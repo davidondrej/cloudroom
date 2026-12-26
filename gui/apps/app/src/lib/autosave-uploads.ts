@@ -211,7 +211,10 @@ export async function runAttachmentCloudSave(
       paths: list,
       error: getMutationErrorMessage({
         error,
-        fallbackMessage: "The files did not upload. Try again.",
+        fallbackMessage:
+          list.length === 1
+            ? "The file did not upload."
+            : "The files did not upload.",
       }),
     });
   }

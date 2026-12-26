@@ -12,6 +12,7 @@ import {
 import type {
   ComposerDraftReplacement,
   ComposerDraftSnapshot,
+  ComposerInsertOptions,
   ComposerMention,
   ComposerSubmitOptions,
   ComposerView,
@@ -21,6 +22,8 @@ import type {
   RoomContext,
 } from "@cloudroom/plugin-sdk";
 import {
+  appendComposerDraft,
+  composerInsertValue,
   createComposerDraftActions,
   reconcileComposerMentions,
 } from "@cloudroom/plugin-sdk/internal/composer-handle";
@@ -40,6 +43,7 @@ import {
 } from "@/components/plugin/plugin-context";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import {
+  getComposerOnScreen,
   requestComposerFocus,
   setComposerTextEffect,
 } from "@/lib/composer/registry";
@@ -118,7 +122,9 @@ function toPluginMention(mention: PromptTextMention): ComposerMention {
   }
 }
 
-function toMentionResource(mention: ComposerMention): PromptMentionResource {
+export function toMentionResource(
+  mention: ComposerMention,
+): PromptMentionResource {
   const { success, data } = promptMentionResourceSchema.safeParse(
     mention.kind === "plugin"
       ? {
@@ -221,6 +227,7 @@ function createHandle(
   const getDraft = () => getSnapshot(source.host.getCurrent());
   const focus = () => source.host.focus();
   const isAvailable = () => source.host.isOpen?.() ?? true;
+  const onScreen = () => getComposerOnScreen(source.host.textEffectKey);
   /** For the older methods: plugins don't expect those to throw. */
   const write = (next: PromptDraftState) => {
     if (isAvailable()) source.host.setDraft(next);
@@ -311,12 +318,26 @@ function createHandle(
       });
       focus();
     },
+    insert(
+      parts: Parameters<PluginComposerApi["insert"]>[0],
+      { at = "cursor", block = false }: ComposerInsertOptions = {},
+    ) {
+      const value = composerInsertValue(parts, pluginId);
+      if (at === "end") {
+        replace((current) => appendComposerDraft(current, value, block));
+        return;
+      }
+      if (!onScreen()?.insertAtCaret(value, block)) {
+        throw new Error("This composer isn't on screen.");
+      }
+    },
     submit,
     /** BB's old name. */
     experimental_submit: submit,
-    // Cloudroom has no composer popups, pickers for plugins or row status here.
-    experimental_openPopup: () => false,
-    experimental_closePopup: () => false,
+    experimental_openPopup: (popupId: string) =>
+      onScreen()?.openPopup(pluginId, popupId) ?? false,
+    experimental_closePopup: () => onScreen()?.closePopup(pluginId) ?? false,
+    // Cloudroom has no pickers for plugins or row status here.
     setThreadRowStatus() {},
     isSubmittingBlocked: false,
     submittingBlockedReason: null,

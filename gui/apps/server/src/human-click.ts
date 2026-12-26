@@ -554,13 +554,14 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU), or double a sandbox's memory, nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, or double a sandbox's memory, nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
       ((action === "mac-access" ||
         action === "thread-access" ||
         action === "cloud-vps" ||
         action === "interaction-respond" ||
-        action === "memory-offer") &&
+        action === "memory-offer" ||
+        action === "team-script") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
@@ -571,7 +572,8 @@ export function installHumanClick(
       action === "mac-access" ||
       action === "thread-access" ||
       action === "interaction-respond" ||
-      action === "memory-offer"
+      action === "memory-offer" ||
+      action === "team-script"
     )
       return next();
     // The app's own click failed: it didn't start this server.

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   getAppSettings,
   getStoredProviderModelCatalog,
@@ -131,6 +134,12 @@ function setupCatalogHost(
   };
 }
 
+function reloadSettings(harness: TestAppHarness) {
+  return harness.app.request("/api/v1/system/config/reload", {
+    method: "POST",
+  });
+}
+
 function modelIds(response: { models: readonly { model: string }[] }) {
   return response.models.map((model) => model.model);
 }
@@ -231,6 +240,7 @@ describe("provider model catalog store", () => {
       expect(response.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "failed",
+        canRestart: true,
         detail: "model list command_failed",
       });
       expect(modelIds(response)).toEqual(
@@ -649,6 +659,200 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("restarts Claude Code's discovery, and lists at once after settings reload but keeps the list if that fails (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-claude-cli-upgrade" });
+      const reload = () => reloadSettings(harness);
+      const listed = ["claude-opus-5-5", "claude-opus-5-6"];
+      host.setAnswer(() => catalogAnswer(modelList(listed[0]!)));
+      await host.read("claude-code");
+      host.setAnswer(() => catalogAnswer(modelList(...listed)));
+      const restarted = await restartSystemModelDiscovery(harness.deps, {
+        hostId: host.hostId,
+        providerId: "claude-code",
+      });
+      expect(modelIds(restarted)).toEqual(listed);
+      expect(host.listRequests().at(-1)?.restart).toBe(true);
+
+      listed.push("claude-sonnet-5-6");
+      const held = createDeferredPromise<HostRpcHandlerResult>();
+      host.setAnswer(() => held.promise);
+      expect((await reload()).status).toBe(200);
+      const first = host.read("claude-code");
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(3));
+      // A picker asking while it lists (it reads the clock as it decides), and a machine
+      // asking with its own login, get the new list too.
+      const decided = vi.fn(() => BASE_NOW);
+      Object.defineProperty(host.clock, "now", { get: decided });
+      const second = host.read("claude-code");
+      await vi.waitFor(() => expect(decided).toHaveBeenCalled());
+      const machine = resolveSystemExecutionOptions(
+        harness.deps,
+        { hostId: host.hostId, providerId: "claude-code" },
+        { omitProviderLoginEnv: true },
+      );
+      held.resolve(catalogAnswer(modelList(...listed)));
+      for (const read of [first, second, machine]) {
+        expect(modelIds(await read)).toEqual(listed);
+      }
+      host.setAnswer(() => errorAnswer("command_timeout"));
+      await reload();
+      expect(modelIds(await host.read("claude-code"))).toEqual(listed);
+      expect(host.listRequests()).toHaveLength(5);
+    });
+  });
+
+  it("lists again at once when a machine's CLI status shows another version (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-cli-version" });
+      const note = (currentVersion: string, executablePath = "/opt/claude") =>
+        host.store.noteCli(harness.deps, host.hostId, "claude-code", {
+          currentVersion,
+          executablePath,
+        });
+      note("2.1.352");
+      await host.read("claude-code");
+      note("2.1.352");
+      await host.read("claude-code");
+      expect(host.listRequests()).toHaveLength(1);
+      host.setAnswer(() =>
+        catalogAnswer(modelList("claude-code-model", "claude-opus-5-6")),
+      );
+      note("2.1.358");
+      expect(modelIds(await host.read("claude-code"))).toContain(
+        "claude-opus-5-6",
+      );
+      // On this computer another path (another Node version's claude) lists again, though its file didn't change.
+      seedPrimaryHost(harness.deps, host.hostId);
+      note("2.1.358", "/opt/node-22/bin/claude");
+      await host.read("claude-code");
+      expect(host.listRequests()).toHaveLength(3);
+    });
+  });
+
+  it.each([
+    {
+      answer: catalogAnswer(modelList("claude-code-model", "claude-opus-5-6")),
+      listed: ["claude-code-model", "claude-opus-5-6"],
+    },
+    {
+      // Signed out: the list is kept, and isn't listed again on every read.
+      answer: {
+        ok: true as const,
+        result: { models: [], selectedOnlyModels: [], signedOut: true },
+      },
+      listed: ["claude-code-model"],
+    },
+  ])(
+    "lists this computer's models again once when its CLI file changed after the last listing started (#5223)",
+    async ({ answer, listed }) => {
+      const dir = mkdtempSync(join(tmpdir(), "catalog-cli-"));
+      const cli = join(dir, "claude");
+      writeFileSync(cli, "");
+      await withTestHarness(async (harness) => {
+        const host = setupCatalogHost(harness, { id: "host-cli-file" });
+        // Listed a minute before the CLI file changed (file times are wall-clock times).
+        host.clock.now = Date.now() - MINUTE;
+        seedPrimaryHost(harness.deps, host.hostId);
+        host.store.noteCli(harness.deps, host.hostId, "claude-code", {
+          currentVersion: "2.1.352",
+          executablePath: cli,
+        });
+        await host.read("claude-code");
+        host.clock.now += 2 * MINUTE;
+        host.setAnswer(() => answer);
+        expect(modelIds(await host.read("claude-code"))).toEqual(listed);
+        // A status read that finds the same upgrade doesn't list it again.
+        host.store.noteCli(harness.deps, host.hostId, "claude-code", {
+          currentVersion: "2.1.358",
+          executablePath: cli,
+        });
+        await host.read("claude-code");
+        await host.read("claude-code");
+        expect(host.listRequests()).toHaveLength(2);
+      }).finally(() => rmSync(dir, { recursive: true, force: true }));
+    },
+  );
+
+  it("starts a thread from the saved list after settings reload, and lists again in the background (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-reload-thread" });
+      host.setAnswer(() => catalogAnswer(modelList("gpt-6-astra")));
+      await host.read("codex");
+      await reloadSettings(harness);
+      host.setAnswer(() => errorAnswer("command_timeout"));
+      const threadStart = await resolveSystemProviderModels(harness.deps, {
+        hostId: host.hostId,
+        providerId: "codex",
+        requiredModel: "astra",
+      });
+      expect(modelIds(threadStart)).toEqual(["gpt-6-astra"]);
+      expect(threadStart.modelLoadError).toBeNull();
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+    });
+  });
+
+  it("keeps Pi's models when listing again after settings reload finds none (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-reload-pi" });
+      host.setAnswer(() => catalogAnswer(modelList("gemma-b")));
+      await host.read("pi");
+      await reloadSettings(harness);
+      host.setAnswer(() => catalogAnswer([]));
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(host.listRequests("pi")).toHaveLength(2);
+    });
+  });
+
+  it("keeps a model the account refused off the default after settings reload (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-reload-refused" });
+      host.setAnswer(() =>
+        catalogAnswer([
+          availableModelFixture({ model: "gpt-sol", isDefault: true }),
+          availableModelFixture({ model: "gpt-luna", isDefault: false }),
+        ]),
+      );
+      await host.read("codex");
+      await host.store.refreshRefusedModel(harness.deps, {
+        hostId: host.hostId,
+        provider: requireRegistration(harness, "codex").info,
+        model: "gpt-sol",
+      });
+      await reloadSettings(harness);
+      const listed = await host.read("codex");
+      expect(listed.models.find((model) => model.isDefault)?.model).toBe(
+        "gpt-luna",
+      );
+      expect(host.listRequests()).toHaveLength(2);
+    });
+  });
+
+  it("reports a restart that succeeded while a status read saw a new CLI, then lists once more (#5223)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-restart-cli" });
+      const note = (currentVersion: string) =>
+        host.store.noteCli(harness.deps, host.hostId, "claude-code", {
+          currentVersion,
+          executablePath: "/opt/claude",
+        });
+      note("2.1.352");
+      await host.read("claude-code");
+      const held = createDeferredPromise<HostRpcHandlerResult>();
+      host.setAnswer(() => held.promise);
+      const restart = restartSystemModelDiscovery(harness.deps, {
+        hostId: host.hostId,
+        providerId: "claude-code",
+      });
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+      note("2.1.358");
+      held.resolve(catalogAnswer(modelList("claude-opus-5-6")));
+      expect(modelIds(await restart)).toEqual(["claude-opus-5-6"]);
+      await host.read("claude-code");
+      expect(host.listRequests()).toHaveLength(3);
+    });
+  });
+
   it("persists one row per workspace path for workspace-scoped providers and one host row otherwise", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-workspace" });
@@ -840,6 +1044,7 @@ describe("provider model catalog store", () => {
       expect(failed.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "failed",
+        canRestart: true,
       });
       expect(modelIds(failed)).toEqual(
         fallbackModelIds(harness, "claude-code"),

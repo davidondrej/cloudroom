@@ -1,5 +1,5 @@
 import type { CreateSdkAreaArgs } from "./common.js";
-import type { ServiceTier, TeleportProgress, ThreadListEntry } from "@cloudroom/domain";
+import type { ReasoningLevel, ServiceTier, TeleportProgress, ThreadListEntry } from "@cloudroom/domain";
 
 export interface CloudroomStorage {
   enabled: boolean;
@@ -593,6 +593,13 @@ export interface CloudroomArea {
   /** A skill to save, when this thread just finished a job the user keeps repeating (docs/scopes/skill-suggestions.md). */
   skillSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>;
   skillSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
+  /** Whether the open thread's agent did enough work for the review buttons above the chat input (docs/scopes/review-offers.md).
+   *  `onScreen`: they are up now. */
+  reviewOffer(input: { threadId: string; onScreen: boolean }, signal?: AbortSignal): Promise<{ offer: boolean }>;
+  /** `off`: this was the third ✕, which turned the buttons off in Settings. */
+  reviewOfferEvent(input: { threadId: string; action: "shown" | "dismissed" }): Promise<{ off: boolean }>;
+  /** Asks the thread's own agent for a review by another agent's model, now or once it's done. */
+  startReview(input: { threadId: string; reviewer: { providerId: string; model: string; reasoningLevel: ReasoningLevel; name: string } }): Promise<{ ok: boolean }>;
   searchRank(input: { query: string; items: { id: string; title: string; text: string }[] }, signal?: AbortSignal): Promise<{ probabilities: Record<string, number> | null; ranked: string[] }>;
   /** Cmd+K "Search deeper": a Claude Code agent reads threads and returns its best 5, best first. */
   deepSearch(input: { query: string }, signal?: AbortSignal): Promise<{ threads: ThreadListEntry[] }>;
@@ -629,6 +636,8 @@ export interface CloudroomArea {
   snippets(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Organizations (docs/scopes/organizations.md): passes one request to the website's `/api/desktop/org`, signed in as this account. */
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
+  /** Needs the user's own click in the app. */
+  answerTeamScript(input: { id: string; approve: boolean }): Promise<unknown>;
   /** Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. */
   connectors(input: { action: string } & Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
@@ -1013,6 +1022,9 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
     skillSuggestion: (input, signal) => transport.readJson(request("/skill-suggestion", input, signal)) as Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>,
     skillSuggestionEvent: (input) => transport.readJson(request("/skill-suggestion/event", input)) as Promise<{ ok: boolean }>,
+    reviewOffer: (input, signal) => transport.readJson(request("/review-offer", input, signal)) as Promise<{ offer: boolean }>,
+    reviewOfferEvent: (input) => transport.readJson(request("/review-offer/event", input)) as Promise<{ off: boolean }>,
+    startReview: (input) => transport.readJson(request("/review-offer/start", input)) as Promise<{ ok: boolean }>,
     searchRank: (input, signal) => transport.readJson(request("/search-rank", input, signal)) as Promise<{ probabilities: Record<string, number> | null; ranked: string[] }>,
     deepSearch: (input, signal) => transport.readJson(request("/deep-search", input, signal)) as Promise<{ threads: ThreadListEntry[] }>,
     projectBranches: (projectId, signal) => transport.readJson(request(`/project-branches?project=${encodeURIComponent(projectId)}`, undefined, signal)) as Promise<{defaultBranch:string|null;branches:string[]}>,
@@ -1044,6 +1056,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     tokenUsage: (input) => transport.readJson(request("/token-usage", input)) as Promise<TokenUsageResponse>,
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
+    answerTeamScript: (input) => transport.readJson(request("/team-script", input)),
     connectors: (input, signal) => transport.readJson(request("/connectors", input, signal)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),

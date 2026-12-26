@@ -141,6 +141,10 @@ import {
   type MessageDirectiveRegistry,
   type MountedMessageDirective,
 } from "./markdown-message-directives.js";
+import {
+  PluginCodeFence,
+  type MarkdownPluginFences,
+} from "./markdown-plugin-fence.js";
 import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
 import {
   getImageDimensions,
@@ -185,6 +189,7 @@ interface MarkdownPreviewProps {
   threadMentions?: MarkdownThreadMentions;
   promptMentions?: MarkdownPromptMentions;
   messageDirectives?: MarkdownMessageDirectives;
+  pluginFences?: MarkdownPluginFences;
   urlTransform?: UrlTransform;
 }
 
@@ -217,6 +222,7 @@ interface RuntimeContextValue {
   threadMentions?: MarkdownThreadMentions;
   promptMentions?: MarkdownPromptMentions<PromptMentionIndex>;
   messageDirectives?: MarkdownMessageDirectives;
+  pluginFences?: MarkdownPluginFences;
 }
 
 const EMPTY_THREAD_IDS: readonly string[] = [];
@@ -291,6 +297,7 @@ function arePreviewPropsEqual(
     (prev.imagePolicy ?? "render") === (next.imagePolicy ?? "render") &&
     (prev.incrementalBlocks ?? false) === (next.incrementalBlocks ?? false) &&
     prev.urlTransform === next.urlTransform &&
+    prev.pluginFences === next.pluginFences &&
     eqBy(
       prev.threadMentions,
       next.threadMentions,
@@ -1048,7 +1055,35 @@ function enqueueMarkdownHighlightWorker(args: {
   };
 }
 
+/** A code block, drawn by the plugin that wants its language, if any. */
 function MarkdownCode({
+  "data-fence-index": index,
+  "data-fence-open": isOpen = false,
+  ...props
+}: TagProps<"code"> & {
+  "data-fence-index"?: number;
+  "data-fence-open"?: boolean;
+}) {
+  const { pluginFences } = useContext(RuntimeContext);
+  const original = <MarkdownBuiltInCode {...props} />;
+  const language = getMarkdownCodeLanguage({ className: props.className });
+  if (!pluginFences || index === undefined || !language) return original;
+  return (
+    <PluginCodeFence
+      {...pluginFences}
+      code={getMarkdownCodeText(props.children)}
+      index={index}
+      isOpen={isOpen}
+      language={language}
+      original={original}
+    />
+  );
+}
+
+const getMarkdownCodeText = (children: ReactNode) =>
+  String(children ?? "").replace(/\n$/, "");
+
+function MarkdownBuiltInCode({
   className: codeClassName,
   children,
   node,
@@ -1056,7 +1091,7 @@ function MarkdownCode({
 }: TagProps<"code">) {
   const { imagePolicy, linkRouting, preferredTheme } =
     useContext(RuntimeContext);
-  const codeText = String(children ?? "").replace(/\n$/, "");
+  const codeText = getMarkdownCodeText(children);
   const language = getMarkdownCodeLanguage({ className: codeClassName });
   const isBlock = isMarkdownCodeBlock({ codeText, language });
   const draftMessage = useDraftMessage();
@@ -1946,6 +1981,7 @@ interface ParseCacheKeyInputs {
   hasDirectiveSyntax: boolean;
   hasKatex: boolean;
   hasMessageDirectives: boolean;
+  hasPluginFences: boolean;
   promptMentions?: PromptMentionIndex;
   hasThreadMentions: boolean;
   localFile: MarkdownLocalFileLinkRouting | undefined;
@@ -1984,7 +2020,8 @@ function buildParseCacheKey(opts: ParseCacheKeyInputs): string | null {
     (opts.preserveSoftBreaks ? 4 : 0) |
     (opts.hasThreadMentions ? 8 : 0) |
     (opts.promptMentions ? 16 : 0) |
-    (opts.hasDirectiveSyntax ? 32 : 0);
+    (opts.hasDirectiveSyntax ? 32 : 0) |
+    (opts.hasPluginFences ? 64 : 0);
   const ranges = opts.promptMentions?.size
     ? Array.from(
         opts.promptMentions,
@@ -2104,6 +2141,7 @@ function MarkdownPreviewComponent({
   threadMentions,
   promptMentions,
   messageDirectives,
+  pluginFences,
   urlTransform,
 }: MarkdownPreviewProps) {
   const preferredTheme = usePreferredTheme();
@@ -2116,6 +2154,7 @@ function MarkdownPreviewComponent({
   const hasThreadMentions = threadMentions !== undefined;
   const hasPromptMentions = promptMentions !== undefined;
   const hasMessageDirectives = messageDirectives !== undefined;
+  const hasPluginFences = pluginFences !== undefined;
   const usesIncrementalBlocks =
     incrementalBlocks && !allowHtml && !hasPromptMentions;
   const localFile = linkRouting?.localFile;
@@ -2179,6 +2218,7 @@ function MarkdownPreviewComponent({
       threadMentions,
       promptMentions: resolvedPromptMentions,
       messageDirectives,
+      pluginFences,
     }),
     [
       imagePolicy,
@@ -2189,6 +2229,7 @@ function MarkdownPreviewComponent({
       threadMentions,
       resolvedPromptMentions,
       messageDirectives,
+      pluginFences,
     ],
   );
 
@@ -2232,6 +2273,7 @@ function MarkdownPreviewComponent({
   const renderConfig = useMemo<MarkdownPieceRenderConfig>(
     () => ({
       components,
+      hasPluginFences,
       messageDirectiveRegistry: directiveRegistry,
       rehypePlugins,
       remarkPlugins: baseRemarkPlugins,
@@ -2239,6 +2281,7 @@ function MarkdownPreviewComponent({
     }),
     [
       components,
+      hasPluginFences,
       directiveRegistry,
       rehypePlugins,
       baseRemarkPlugins,
@@ -2252,6 +2295,7 @@ function MarkdownPreviewComponent({
     hasDirectiveSyntax: hasMessageDirectives,
     hasKatex: rehypeKatex !== null,
     hasMessageDirectives: mayContainRegisteredDirective,
+    hasPluginFences,
     promptMentions: resolvedPromptMentions?.mentions,
     hasThreadMentions,
     localFile,

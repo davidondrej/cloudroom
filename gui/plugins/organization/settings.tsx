@@ -266,7 +266,7 @@ function Environment({ org, busy, change, github }: { org: Org; busy: boolean; c
   return (
     <>
       <p className="text-xs text-muted-foreground">
-        Every teammate's Cloud threads in your {org.repos.length === 1 ? "team repo" : `${org.repos.length} team repos`} start with these. A teammate's own key or MCP server with the same name wins. Changes apply the next time a thread wakes.{!admin && " Only admins edit them."}
+        Every teammate's Cloud threads in your {org.repos.length === 1 ? "team repo" : `${org.repos.length} team repos`} start with these. A teammate's own key or MCP server with the same name wins. Changes apply the next time a thread wakes. Each teammate approves a new setup script before it runs.{!admin && " Only admins edit them."}
       </p>
       <div className="grid items-start gap-4 md:grid-cols-2">
         <Named title="API keys" rows={shared.keys.map((name) => ({ name, detail: "••••••••" }))} fields={["ANTHROPIC_API_KEY", "Value"]} secret admin={admin} busy={busy}

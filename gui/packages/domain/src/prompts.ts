@@ -179,6 +179,14 @@ export const promptInputSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type PromptInput = z.infer<typeof promptInputSchema>;
+
+/** How a click on a review button starts its message (docs/scopes/review-offers.md). */
+export const REVIEW_WITH = "Review with ";
+/** Whether a message asks for a code review: a `/…review` skill (not `/…preview`), or a click on a review button. Quoted messages don't count. */
+export function asksForReview(message: string): boolean {
+  const own = message.replace(/<context(?: message="[^"]*")?>\n[\s\S]*?\n<\/context>/gu, "");
+  return /(?:^|\s)\/(?:[\w:-]*[a-oq-z\d_:-])?review\b/iu.test(own) || own.startsWith(REVIEW_WITH);
+}
 type TextPromptInput = Extract<PromptInput, { type: "text" }>;
 
 // Agents get only a file's path, so files can be large. Images reach the model.

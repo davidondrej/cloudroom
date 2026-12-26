@@ -15,6 +15,7 @@ import {
 } from "./layout/DesktopUpdateBanner";
 import { LowDiskBanner } from "./layout/LowDiskBanner";
 import { RenewalBanner } from "./layout/RenewalBanner";
+import { GiftCard } from "./GiftCard";
 import { HalfOffPopup } from "./HalfOffPopup";
 import { InstallAppSheet } from "./InstallAppSheet";
 import { LoopCard } from "./LoopCard";
@@ -84,6 +85,7 @@ export function AppOverlays() {
       <CreditsExplainer />
       <StrikeWarning />
       <MalwareWarning />
+      <GiftCard />
       <Wrapped />
       <LoopCard />
       <PartnerCard />

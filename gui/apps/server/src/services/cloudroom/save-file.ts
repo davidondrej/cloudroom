@@ -204,9 +204,17 @@ export async function placeInStorage(deps: AppDeps, projectId: string, name: str
     if (!(error instanceof ApiError) || error.status !== 409) throw error;
     const { files } = await ask<{ files: { key: string; size: number; modified_at: string }[] }>({ action: "storage-list" });
     const stored = new Map(files.map((each) => [each.key, each]));
+    let collisions = 0;
     for (let copy = 1; ; copy++) {
       const key = `${start}${copy === 1 ? "" : `-${copy}`}${end}`, taken = stored.get(key);
-      if (!taken) return init(key);
+      if (!taken) {
+        try {
+          return await init(key);
+        } catch (conflict: unknown) {
+          if (!(conflict instanceof ApiError) || conflict.status !== 409 || ++collisions >= 5) throw conflict;
+          continue;
+        }
+      }
       if (taken.size === size && (sentAs === undefined ? Date.parse(taken.modified_at) > changedAt : key === sentAs)) return { key, upload: null };
     }
   });
@@ -274,6 +282,7 @@ interface AttachmentBatchRecord {
 
 const attachmentBatches = new Map<string, AttachmentBatchRecord>();
 const attachmentBatchBySignature = new Map<string, string>();
+let attachmentSaveQueue: Promise<void> = Promise.resolve();
 const ATTACHMENT_BATCH_TTL_MS = 30 * 60_000;
 
 function snapshotBatch(state: AttachmentBatchSave): AttachmentBatchSave {
@@ -318,7 +327,9 @@ export function startSaveAttachments(deps: AppDeps, input: unknown): AttachmentB
   };
   attachmentBatches.set(id, { signature, state });
   attachmentBatchBySignature.set(signature, id);
-  void uploadAttachmentBatch(deps, projectId, unique, state)
+  const run = attachmentSaveQueue.then(() => uploadAttachmentBatch(deps, projectId, unique, state));
+  attachmentSaveQueue = run.catch(() => {});
+  void run
     .then(() => {
       state.percent = null;
       scheduleBatchForget(id, signature);
@@ -327,7 +338,7 @@ export function startSaveAttachments(deps: AppDeps, input: unknown): AttachmentB
       const reason = error instanceof ApiError || error instanceof CloudroomError ? error.message : null;
       if (reason === null) deps.logger.warn({ err: error, projectId }, "Uploaded attachments could not be saved to cloud storage");
       state.percent = null;
-      state.error = reason ?? "The files did not upload. Try again.";
+      state.error = reason ?? (unique.length === 1 ? "The file did not upload." : "The files did not upload.");
       scheduleBatchForget(id, signature);
     });
   return snapshotBatch(state);

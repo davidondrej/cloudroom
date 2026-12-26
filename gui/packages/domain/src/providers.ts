@@ -46,6 +46,7 @@ export const availableModelSchema = z.object({
       creditsPer1M: z
         .object({ input: price, output: price, cachedInput: price.optional() })
         .optional(),
+      newUntil: nonEmpty.optional(),
     })
     .optional(),
 });

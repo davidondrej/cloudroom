@@ -158,6 +158,8 @@ function registerClaudeProvider(room: RoomPluginApi): void {
     },
     reasoningLevels: CLAUDE_REASONING_LEVELS,
     composerActions: ["plan"],
+    // `provider models claude-code --restart` lists with a fresh CLI after an upgrade (#5223).
+    experimental_modelDiscoveryRestart: true,
     env: {
       passthrough: ["ROOM_CLAUDE_CODE_EXECUTABLE", "BB_CLAUDE_CODE_EXECUTABLE"],
     },

@@ -11,7 +11,7 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; answer: string | null }[] };
 /** The card after an update: this account's own fixes, then what is new. Three rows in all. */
 export type ReleaseNotes = { version: string; fixed: string[]; lines: string[] };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
@@ -85,25 +85,28 @@ export function usePopupState() {
 // card shows only while that budget has a card left, and keeps its own limit of one a week (docs/scopes/skill-suggestions.md).
 // So does the Sites & files card, shown once per account (components/thread/SitesCard.tsx).
 // So does the "build next" note: it spends none of the budget, and is asked once per round (docs/scopes/build-next.md).
+// The review buttons beside the diff count give way to all of them and have their own limits (docs/scopes/review-offers.md).
+// They don't wait for a card that still loads, or they would blink each time the agent stops.
 // `page` is the bubble in the chat at the first page the agent makes. It takes its turn with them, so two offers never
 // show at once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
-const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star"] as const;
+const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star", "review"] as const;
 type Card = (typeof CARDS)[number];
-const cardWantsAtom = atom<Record<Card, number>>({ update: 0, cloud: 0, page: 0, sites: 0, skill: 0, build: 0, star: 0 });
+/** Every card that asks for the space. Not `sure`: it still loads what it needs to decide. */
+const cardAsksAtom = atom<readonly { card: Card; sure: boolean }[]>([]);
 const REFUSED_WAIT_MS = 10 * 60_000;
 const cardRefusedAtom = atom(false);
 
 /** True when this card may show: nothing more important wants the space above the chat input.
  *  Pass null while this card is still loading what it needs to decide, so a less important card waits for it. */
 export function useCard(card: Card, wants: boolean | null): boolean {
-  const [all, setAll] = useAtom(cardWantsAtom);
-  const holds = wants !== false;
+  const [asks, setAsks] = useAtom(cardAsksAtom);
   useEffect(() => {
-    if (!holds) return;
-    setAll((current) => ({ ...current, [card]: current[card] + 1 }));
-    return () => setAll((current) => ({ ...current, [card]: current[card] - 1 }));
-  }, [card, holds, setAll]);
-  return wants === true && CARDS.find((other) => all[other] > 0) === card;
+    if (wants === false) return;
+    const ask = { card, sure: wants === true };
+    setAsks((all) => [...all, ask]);
+    return () => setAsks((all) => all.filter((other) => other !== ask));
+  }, [card, wants, setAsks]);
+  return wants === true && CARDS.find((other) => asks.some((ask) => ask.card === other && (ask.sure || card !== "review"))) === card;
 }
 
 /** The account's weekly budget for those cards. `left` is null while loading. `claim` spends one card:

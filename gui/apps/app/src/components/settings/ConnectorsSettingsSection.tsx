@@ -4,6 +4,7 @@ import type { ConnectorCatalogItem, ConnectorSummary } from "@cloudroom/sdk/brow
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { sdk } from "@/lib/net/sdk";
 import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { Card, errorText } from "./CloudEnvironmentSettingsSection";
@@ -11,8 +12,36 @@ import { Card, errorText } from "./CloudEnvironmentSettingsSection";
 const CONNECTORS_KEY = ["cloudroom-connectors"];
 const WAIT_MS = 5 * 60_000;
 
+// Our own MCP server (web/lib/mcp.ts), for any app or agent that takes one.
+const MCP_ADDRESS = "https://www.cloudroom.dev/mcp";
+const MCP_GUIDE = "https://www.cloudroom.dev/docs/mcp";
+
 type AuthMode = "auto" | "oauth" | "headers" | "none";
 type Transport = "http" | "sse";
+
+/** The other way round: other apps and agents use Cloudroom. */
+function UseFromAnywhereCard() {
+  const { copied, copy } = useClipboardCopy({ text: MCP_ADDRESS });
+  return (
+    <Card
+      icon="Plug02"
+      title="Use Cloudroom from any AI agent"
+      description="Grok Bot, ChatGPT, Claude, or your own bot can start and check your Cloud threads, even with this computer off."
+      wideAction
+      action={
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button type="button" size="sm" variant="ghost" onClick={() => openUrlInExternalBrowser(MCP_GUIDE)}>
+            How to connect
+            <Icon name="ExternalLink" className="size-3.5" />
+          </Button>
+          <Button type="button" size="sm" onClick={copy}>
+            {copied ? "Copied" : "Copy MCP link"}
+          </Button>
+        </div>
+      }
+    />
+  );
+}
 
 export function ConnectorsSettingsSection() {
   const queryClient = useQueryClient();
@@ -166,6 +195,8 @@ export function ConnectorsSettingsSection() {
           Connect an MCP server once here and every agent in Cloudroom (Local and Cloud, any harness) can use it. OAuth tokens stay encrypted on Cloudroom&apos;s servers and refresh automatically.
         </p>
       </div>
+
+      <UseFromAnywhereCard />
 
       {connectors.length > 0 && (
         <Card

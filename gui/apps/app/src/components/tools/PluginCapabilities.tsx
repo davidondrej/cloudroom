@@ -1,6 +1,7 @@
 import { useId, useState, type AriaRole, type ReactNode } from "react";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { pluginCliCall } from "@cloudroom/domain/plugin-cli";
+import type { ComposerCustomization } from "@cloudroom/plugin-sdk";
 import type {
   PluginCapability,
   SkillListResponse,
@@ -281,6 +282,9 @@ type SurfaceSlotKey =
   | "newThreadPanelActions"
   | "pendingInteractions"
   | "messageActions"
+  | "codeFenceRenderers"
+  | "composerCommands"
+  | "threadActions"
   | "threadHeaderActions"
   | "projectActions"
   | "browserToolbarActions";
@@ -338,6 +342,13 @@ const POST_FOOTER_SURFACES: readonly SurfaceSpec[] = [
     "message-action",
     "Adds an action to messages in threads.",
   ],
+  [
+    "codeFenceRenderers",
+    "code-block",
+    "Draws its own code blocks in agent replies.",
+  ],
+  ["composerCommands", "command", "Adds a command to the thread composer."],
+  ["threadActions", "thread-action", "Adds an item to thread menus."],
   ["threadHeaderActions", "thread-header", "Adds an action to thread headers."],
   ["projectActions", "project-action", "Adds an action to project menus."],
   [
@@ -346,6 +357,20 @@ const POST_FOOTER_SURFACES: readonly SurfaceSpec[] = [
     "Adds an action to Browser tab toolbars.",
   ],
 ];
+
+/** Every part a plugin can add to the composer. */
+const COMPOSER_PARTS = {
+  actions: ["action", "Adds an action beside the thread composer."],
+  banners: ["banner", "Shows information above the thread composer."],
+  plusMenu: ["plus-menu", "Adds an item to the composer\u2019s add menu."],
+  sendMenu: ["send-menu", "Adds an item to the menu beside Send."],
+  experimental_popups: ["popup", "Opens a popup beside the thread composer."],
+  richText: ["rich-text", "Adds rich-text behavior while composing a message."],
+} as const satisfies Record<
+  Exclude<keyof ComposerCustomization, "id" | "scopes">,
+  readonly [kind: string, description: string]
+>;
+type ComposerPart = keyof typeof COMPOSER_PARTS;
 
 const DECLARED_SPECS: ReadonlyArray<
   readonly [PluginCapability["kind"], IconName, string, boolean]
@@ -449,40 +474,14 @@ function collectAppSurfaceRows(
 
   for (const custom of slots.composerCustomizations) {
     if (custom.pluginId !== pluginId) continue;
-    const groups: ReadonlyArray<
-      readonly [
-        string,
-        string,
-        ReadonlyArray<{ id: string; label?: string }> | undefined,
-      ]
-    > = [
-      ["action", "Adds an action beside the thread composer.", custom.actions],
-      [
-        "banner",
-        "Shows information above the thread composer.",
-        custom.banners,
-      ],
-      [
-        "plus-menu",
-        "Adds an item to the composer\u2019s add menu.",
-        custom.plusMenu,
-      ],
-      [
-        "rich-text",
-        "Adds rich-text behavior while composing a message.",
-        custom.richText?.effects,
-      ],
-    ];
-    for (const [kind, desc, entries] of groups) {
-      for (const entry of entries ?? []) {
-        rows.push(
-          makeSurfaceRow(
-            `composer:${custom.id}:${kind}`,
-            entry.id,
-            kind === "plus-menu" ? entry.label : undefined,
-            desc,
-          ),
-        );
+    const parts = { ...custom, richText: custom.richText?.effects };
+    for (const part of Object.keys(COMPOSER_PARTS) as ComposerPart[]) {
+      const [kind, description] = COMPOSER_PARTS[part];
+      const entries: ReadonlyArray<{ id: string; label?: string }> =
+        parts[part] ?? [];
+      for (const { id, label } of entries) {
+        const prefix = `composer:${custom.id}:${kind}`;
+        rows.push(makeSurfaceRow(prefix, id, label, description));
       }
     }
   }

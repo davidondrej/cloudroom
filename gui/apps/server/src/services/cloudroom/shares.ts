@@ -121,7 +121,7 @@ const SECRET_PATTERNS = [
   /\bAIza[0-9A-Za-z_-]{35}/g,
   /\bnpm_[A-Za-z0-9]{36}/g,
   // Cloudroom's own Compute API keys (web/lib/compute-api.ts).
-  /crk_[A-Za-z0-9]{40}/g,
+  /cr[km]_[A-Za-z0-9]{40}/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g,
 ];

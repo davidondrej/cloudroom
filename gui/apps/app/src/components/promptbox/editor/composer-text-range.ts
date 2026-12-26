@@ -30,7 +30,8 @@ function getTextInputHandlers(): Set<ComposerTextInputHandler> | undefined {
   )[TEXT_INPUT_REGISTRY_KEY];
 }
 
-function leaf(node: ProseMirrorNode) {
+/** For `textBetween`: a pill counts as text, a line break as a line break. */
+export function leaf(node: ProseMirrorNode) {
   return node.type.name === "hardBreak" ? "\n" : "\uFFFC";
 }
 

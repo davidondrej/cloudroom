@@ -34,6 +34,7 @@ import {
   projectNudgeEnabledAtom,
   projectNudgeConfidenceAtom,
 } from "@/components/promptbox/ProjectNudge";
+import { reviewOffersEnabledAtom } from "@/components/promptbox/ReviewOffer";
 import { useCloudroomAccount, useSetDeepapi } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/net/sdk";
 import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
@@ -449,6 +450,22 @@ export function SkillSuggestionsSetting() {
     >
       <Switch
         aria-label="Skill suggestions"
+        checked={enabled}
+        onCheckedChange={setEnabled}
+      />
+    </SettingsWithControl>
+  );
+}
+
+export function ReviewOffersSetting() {
+  const [enabled, setEnabled] = useAtom(reviewOffersEnabledAtom);
+  return (
+    <SettingsWithControl
+      label="Review buttons"
+      description="When an agent changed a fair amount of code, buttons above the chat box let another model review it. If you ignore them, they show less often."
+    >
+      <Switch
+        aria-label="Review buttons"
         checked={enabled}
         onCheckedChange={setEnabled}
       />

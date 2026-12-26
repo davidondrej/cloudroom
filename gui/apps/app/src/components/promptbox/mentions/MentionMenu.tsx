@@ -57,6 +57,9 @@ export {
   type TypeaheadSuggestion,
 };
 
+/** The look of everything that opens beside the composer. */
+export const COMPOSER_MENU_CLASS =
+  "overflow-hidden rounded-xl border border-foreground/[0.11] bg-popover text-popover-foreground";
 const ROW_ICON_CLASS = "size-3.5 shrink-0 text-muted-foreground";
 const WINDOW_THRESHOLD = 40;
 const ESTIMATED_ROW_HEIGHT_PX = 29;
@@ -665,7 +668,7 @@ export const MentionMenu = memo(function MentionMenu({
 
   const innerState = state.state;
   return (
-    <div className="overflow-hidden rounded-xl border border-foreground/[0.11] bg-popover text-popover-foreground">
+    <div className={COMPOSER_MENU_CLASS}>
       <div
         ref={scrollContainerRef}
         className="max-h-48 overflow-y-auto"

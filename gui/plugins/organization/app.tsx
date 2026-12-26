@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
+import { ScriptReview } from "./script.js";
 import { button, errorText, primary, SettingsTab } from "./settings.js";
 
 // Organizations v1 (docs/scopes/organizations.md): the Organization page (Settings, like the website's /org, and
@@ -204,8 +205,15 @@ function InvitePopup() {
   );
 }
 
+function ScriptPopup() {
+  const [view, setView] = useOrg();
+  const state = view?.state;
+  return state?.script ? <ScriptReview key={state.script.id} script={state.script} onAnswer={() => setView({ ...view!, state: { ...state, script: null } })} /> : null;
+}
+
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "organization", title: "Organization", icon: "UserRound", path: "org", component: OrgPanel });
   app.slots.experimental_threadHeaderAction({ id: "lock", title: "Share with organization", component: LockButton });
   app.slots.experimental_appOverlay({ id: "invites", component: InvitePopup });
+  app.slots.experimental_appOverlay({ id: "script", component: ScriptPopup });
 });

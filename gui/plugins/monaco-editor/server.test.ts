@@ -48,6 +48,7 @@ describe("monaco-editor server", () => {
       kind: "text",
       content: "hello\n",
       sha256: "sha-1",
+      hostId: "h_1",
       absolutePath: "/data/thr_1/notes/a.md",
       relativePath: "notes/a.md",
     });

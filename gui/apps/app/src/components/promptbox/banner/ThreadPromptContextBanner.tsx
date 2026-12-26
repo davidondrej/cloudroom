@@ -507,10 +507,11 @@ function MinimalGitBanner({
   return (
     <section
       aria-label="Thread context before sending"
-      className={cn(MINIMAL_GIT_BANNER_CLASS, !leading && "ml-auto w-fit")}
+      // A `leading` that renders nothing leaves the banner as it is without one.
+      className={cn(MINIMAL_GIT_BANNER_CLASS, leading ? "has-[[data-leading]:empty]:ml-auto has-[[data-leading]:empty]:w-fit" : "ml-auto w-fit")}
     >
       <div className="flex items-start">
-        {leading ? <div className="min-w-0 flex-1">{leading}</div> : null}
+        {leading ? <div data-leading="" className="min-w-0 flex-1">{leading}</div> : null}
         <button
           type="button"
           id={SECTION_IDS.git.toggle}

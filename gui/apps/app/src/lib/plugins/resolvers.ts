@@ -6,6 +6,7 @@ import {
   rawStringLocalStorage,
 } from "@/lib/settings/storage";
 import type {
+  PluginCodeFenceRendererSlot,
   PluginComposerCustomizationSlot,
   PluginFileOpenerSlot,
   PluginMessageDirectiveSlot,
@@ -19,12 +20,12 @@ interface Contribution {
   generation: number;
   customizationId: string;
 }
-type Item<K extends "actions" | "plusMenu"> = NonNullable<
+type Item<K extends "actions" | "plusMenu" | "sendMenu"> = NonNullable<
   PluginComposerCustomizationSlot[K]
 >[number];
 export type ResolvedComposerAction = Contribution & { action: Item<"actions"> };
-export type ResolvedComposerPlusMenuItem = Contribution & {
-  item: Item<"plusMenu">;
+export type ResolvedComposerMenuItem = Contribution & {
+  item: Item<"plusMenu" | "sendMenu">;
 };
 
 /** Resolves one kind of contribution. The key changes when its plugin loads again. */
@@ -59,6 +60,13 @@ export const resolveComposerBanners = contributionResolver(({ banners = [] }) =>
 );
 export const resolveComposerPlusMenuItems = contributionResolver(
   ({ plusMenu = [] }) => plusMenu.map((item) => [item.id, { item }]),
+);
+export const resolveComposerSendMenuItems = contributionResolver(
+  ({ sendMenu = [] }) => sendMenu.map((item) => [item.id, { item }]),
+);
+export const resolveComposerPopups = contributionResolver(
+  ({ experimental_popups: popups = [] }) =>
+    popups.map((popup) => [popup.id, { popup }]),
 );
 export const resolveComposerEditorEffects = contributionResolver(
   ({ richText: { effects = [] } = {} }) =>
@@ -120,6 +128,33 @@ export function resolveMessageDirectiveRegistry(
     );
   }
   return registry;
+}
+
+export type CodeFenceRenderers = ReadonlyMap<
+  string,
+  PluginCodeFenceRendererSlot | null
+>;
+/** Our own blocks that people act on. */
+const OUR_CODE_FENCES = new Set(["draft", "choices"]);
+
+/** By language. Null where two plugins want the same one: our code block shows. */
+export function resolveCodeFenceRenderers(
+  registrations: readonly PluginCodeFenceRendererSlot[],
+): CodeFenceRenderers {
+  const renderers = new Map<string, PluginCodeFenceRendererSlot | null>();
+  for (const slot of registrations) {
+    for (const language of slot.languages) {
+      const other = renderers.get(language);
+      const isOurs = OUR_CODE_FENCES.has(language);
+      renderers.set(language, isOurs || other !== undefined ? null : slot);
+      if (isOurs || other) {
+        console.warn(
+          `plugin ${slot.pluginId}: code blocks in "${language}" ignored, ${isOurs ? "Cloudroom" : `plugin ${other?.pluginId}`} draws them too`,
+        );
+      }
+    }
+  }
+  return renderers;
 }
 
 export type ResolvedReplacement<Registration> =

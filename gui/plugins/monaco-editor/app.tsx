@@ -35,6 +35,16 @@ type LoadStatus =
   | { state: "fallback"; reason: string }
   | { state: "error"; detail: string };
 
+/** Unsaved text of files that left the screen, by machine and path. Opening the file again picks it up. */
+const parked = new Map<
+  string,
+  {
+    model: Monaco.editor.ITextModel;
+    viewState: Monaco.editor.ICodeEditorViewState | null;
+    sha256: string | null;
+  }
+>();
+
 function scrollToLines(
   ed: Monaco.editor.IStandaloneCodeEditor,
   range: PluginFileOpenerProps["experimental_lineRange"],
@@ -91,23 +101,23 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
 
   const persist = useCallback(
     async (expectedSha256: string | null) => {
-      const ed = editorRef.current;
-      if (!ed) return;
+      const model = editorRef.current?.getModel();
+      if (!model) return;
+      // By the time the answer arrives, another file can be on screen.
+      const left = () => editorRef.current?.getModel() !== model;
       setSaveStatus({ state: "saving" });
       try {
-        const res = await rpc.call("write", {
-          path: currentPath,
-          source,
-          content: ed.getValue(),
-          expectedSha256,
-        });
+        const content = model.getValue();
+        const res = await rpc.call("write", { path: currentPath, source, content, expectedSha256 });
+        if (left()) return;
         if (res.outcome === "conflict") {
           setSaveStatus({ state: "conflict" });
           return;
         }
         digestRef.current = res.sha256;
-        setSaveStatus({ state: "clean" });
+        setSaveStatus({ state: model.getValue() === content ? "clean" : "dirty" });
       } catch (err) {
+        if (left()) return;
         setSaveStatus({ state: "error", detail: err instanceof Error ? err.message : "Save failed" });
       }
     },
@@ -127,11 +137,12 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
     setRefreshing(true);
     try {
       const file = await rpc.call("read", { path: currentPath, source });
-      if (file.kind !== "text") return;
+      if (file.kind !== "text" || editorRef.current !== ed) return;
       digestRef.current = file.sha256;
       ed.setValue(file.content);
       setSaveStatus({ state: "clean" });
     } catch (err) {
+      if (editorRef.current !== ed) return;
       setSaveStatus({ state: "error", detail: err instanceof Error ? err.message : "Reload failed" });
     } finally {
       setRefreshing(false);
@@ -160,7 +171,11 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
 
   useEffect(() => {
     let disposed = false;
+    let close = () => {};
     setLoadStatus({ state: "loading" });
+    setSaveStatus({ state: "clean" });
+    setConfirmDiscard(false);
+    setConfirmSwitchTo(null);
 
     void (async () => {
       try {
@@ -176,13 +191,18 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
         const monaco = await loadMonacoRuntime(baseUrl);
         if (disposed || !hostRef.current) return;
         monacoApiRef.current = monaco;
-        digestRef.current = file.sha256;
+
+        const key = `${file.hostId}:${file.absolutePath}`;
+        const kept = parked.get(key);
+        const model = kept?.model ?? monaco.editor.createModel(file.content, detectLanguage(currentPath));
+        const unsaved = kept && model.getValue() !== file.content;
+        digestRef.current = unsaved ? kept.sha256 : file.sha256;
+        if (unsaved) setSaveStatus({ state: kept.sha256 === file.sha256 ? "dirty" : "conflict" });
 
         const applied = applyEditorTheme(monaco, themeRef.current);
         syncOverflowTheme(applied.base);
         const ed = monaco.editor.create(hostRef.current, {
-          value: file.content,
-          language: detectLanguage(currentPath),
+          model,
           automaticLayout: true,
           lineNumbers: "on",
           theme: applied.name,
@@ -196,6 +216,16 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
           overflowWidgetsDomNode: getOverflowContainer(),
         });
         editorRef.current = ed;
+        parked.delete(key);
+        close = () => {
+          const viewState = ed.saveViewState();
+          clearActiveEditor(ed);
+          editorRef.current = null;
+          ed.dispose();
+          if (saveStatusRef.current.state === "clean") model.dispose();
+          else parked.set(key, { model, viewState, sha256: digestRef.current });
+        };
+        if (kept) ed.restoreViewState(kept.viewState);
         if (currentPath === navRef.current.path) scrollToLines(ed, navRef.current.lineRange);
 
         const focused = { instance: ed, absolutePath: file.absolutePath, relativePath: file.relativePath };
@@ -215,10 +245,7 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
 
     return () => {
       disposed = true;
-      if (editorRef.current) clearActiveEditor(editorRef.current);
-      editorRef.current?.getModel()?.dispose();
-      editorRef.current?.dispose();
-      editorRef.current = null;
+      close();
     };
   }, [currentPath, rpc, setSaveStatus, source]);
 
@@ -260,13 +287,7 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
         message="This file changed on disk since you opened it."
         actions={[
           { label: "Reload", onClick: () => void reloadDisk() },
-          {
-            label: "Overwrite",
-            onClick: () => {
-              digestRef.current = null;
-              void persist(null);
-            },
-          },
+          { label: "Overwrite", onClick: () => void persist(null) },
         ]}
       />
     ) : confirmSwitchTo ? (
@@ -277,9 +298,8 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
           {
             label: "Discard and open",
             onClick: () => {
-              const target = confirmSwitchTo;
-              setConfirmSwitchTo(null);
-              setCurrentPath(target);
+              setSaveStatus({ state: "clean" });
+              setCurrentPath(confirmSwitchTo);
             },
           },
           { label: "Cancel", onClick: () => setConfirmSwitchTo(null) },
@@ -330,7 +350,7 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
         wrapped={wrapped}
         filesOpen={filesOpen}
         onRefresh={() => {
-          if (saveStatusRef.current.state === "dirty") setConfirmDiscard(true);
+          if (["dirty", "error"].includes(saveStatusRef.current.state)) setConfirmDiscard(true);
           else void reloadDisk();
         }}
         onToggleWrap={() => setWrapped((w) => !w)}

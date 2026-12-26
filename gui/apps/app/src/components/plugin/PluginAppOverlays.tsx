@@ -5,6 +5,7 @@ import {
 } from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { createPluginRemountKey } from "./plugin-runtime-helpers";
+import { PluginThreadActionInputs } from "./plugin-thread-actions";
 
 const MountedOverlaySlot = memo(function MountedOverlaySlot({
   overlay,
@@ -25,11 +26,12 @@ const MountedOverlaySlot = memo(function MountedOverlaySlot({
 });
 
 export function PluginAppOverlays() {
-  const { appOverlays } = usePluginSlots();
-  if (appOverlays.length === 0) return null;
+  const { appOverlays, threadActions } = usePluginSlots();
+  if (appOverlays.length + threadActions.length === 0) return null;
 
   return (
     <div data-room-plugin-app-overlays="" className="contents">
+      {threadActions.length > 0 && <PluginThreadActionInputs />}
       {appOverlays.map((overlay) => (
         <MountedOverlaySlot
           key={createPluginRemountKey(overlay)}

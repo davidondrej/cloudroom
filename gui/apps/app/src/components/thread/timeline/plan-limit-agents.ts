@@ -40,6 +40,8 @@ export interface PlanLimitModel {
   detail?: string | null;
   /** Splits fast/low-credit Cloudroom Agent models from optional API-rate frontier models. */
   tier?: "default" | "frontier";
+  /** Set while this model is at its limit. */
+  resetsAt: string | null;
 }
 
 export interface PlanLimitAgent extends PlanLimitModel {
@@ -47,8 +49,6 @@ export interface PlanLimitAgent extends PlanLimitModel {
   name: string;
   icon: ProviderIconComponent;
   tint: CSSProperties | undefined;
-  /** Set while this agent is at its own limit. */
-  resetsAt: string | null;
   /** Every model of this agent, for its own menu. */
   models: PlanLimitModel[];
 }
@@ -151,7 +151,8 @@ export function cloudroomModelLabel(
  *  otherwise the Claude ↔ Codex pair comes first. */
 export function usePlanLimitAgents(
   threadId: string,
-  options: { refusal?: boolean; refusalModel?: string; enabled?: boolean } = {},
+  /** `only`: just these agents, so no other model list loads. */
+  options: { refusal?: boolean; refusalModel?: string; enabled?: boolean; only?: readonly string[] } = {},
 ) {
   const enabled = options.enabled ?? true;
   const thread = useThread(threadId, { enabled }).data;
@@ -182,6 +183,7 @@ export function usePlanLimitAgents(
         (provider) =>
           provider.id !== providerId &&
           provider.available &&
+          (options.only?.includes(provider.id) ?? true) &&
           (!isCloud || cloudCanRunHarness(provider.id)),
       )
     : [];
@@ -274,6 +276,7 @@ export function usePlanLimitAgents(
               : stripModelBrandPrefix(label, provider.strings?.brandPrefix),
           reasoningLevel: pick.reasoningLevel,
           reasoningLabel: reasoningLevelLabel(pick.reasoningLevel, provider),
+          resetsAt: resetOf(provider.id, pick.selectedModel),
           ...(isUncensored
             ? { detail: uncensoredModelDetail(pick.selectedModel) }
             : isCloudroom
@@ -330,7 +333,6 @@ export function usePlanLimitAgents(
           icon: providerIcon(provider),
           tint: getProviderIconTintStyle(provider),
           ...pick,
-          resetsAt: resetOf(provider.id, pick.model),
           models: orderedModels.flatMap((entry) => option(entry.model) ?? []),
         },
       ];

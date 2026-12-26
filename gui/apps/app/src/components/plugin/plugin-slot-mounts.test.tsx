@@ -1416,7 +1416,6 @@ describe("useComposer", () => {
       </MemoryRouter>,
     );
     for (const member of [
-      "insert",
       "removeMention",
       "experimental_removeMention",
       "onSubmitted",

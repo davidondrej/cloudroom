@@ -18,9 +18,12 @@ export const stateSchema = z.object({
   taken: z.array(z.string()),
   // Threads in a named Cloud environment: never the team's, so no sharing check or lock button (#5059). Older websites send none.
   excluded: z.array(z.string()).default([]),
+  // The team's setup script while this member hasn't answered it (web/lib/org-script.ts). Older websites send none.
+  script: z.object({ id: z.string(), text: z.string(), approved: z.string().nullable(), by: z.string().nullable() }).nullable().default(null),
   recheck_ms: z.number().int().positive(),
 });
 export type OrgState = z.infer<typeof stateSchema>;
+export type TeamScript = NonNullable<OrgState["script"]>;
 
 export const messageSchema = z.object({ role: z.enum(["user", "agent"]), text: z.string() });
 export type OrgMessage = z.infer<typeof messageSchema>;

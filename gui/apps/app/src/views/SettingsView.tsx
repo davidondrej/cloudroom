@@ -112,6 +112,7 @@ import {
   DeepapiSettingsSection,
   SmartSearchSettingsSection,
   PromptSuggestionsSetting,
+  ReviewOffersSetting,
   SkillSuggestionsSetting,
   ThreadNamingSettingsSection,
   ThreadPurposeSettingsSection,
@@ -1016,6 +1017,7 @@ export function GeneralSettingsSection({
 
           <PromptSuggestionsSetting />
           <SkillSuggestionsSetting />
+          <ReviewOffersSetting />
 
           <SettingsWithControl
             label="Collapse finished turns"
@@ -1177,6 +1179,8 @@ export function PrivacySettingsSection({
                 Connectors store encrypted credentials on our servers and route
                 Local and Cloud tool calls through cloudroom.dev without logging
                 tool payloads.
+                AI apps and agents you connect to Cloudroom can read your Cloud
+                threads.
                 Short replies that look like refusals, slow or repeated Cloud
                 commands that look like GPU work, parts of finished Cloud
                 threads (to suggest loops), and files checked by room-cli

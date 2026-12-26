@@ -13,7 +13,11 @@ import {
   type AvailableModel,
   type ProviderInfo,
 } from "@cloudroom/domain";
-import type { HostDaemonBridgeLaunch } from "@cloudroom/host-daemon-contract";
+import type {
+  HostDaemonBridgeLaunch,
+  ProviderCliStatus,
+} from "@cloudroom/host-daemon-contract";
+import { cliChangedAt } from "@cloudroom/process-utils";
 import type { SystemExecutionOptionsModelLoadErrorCode } from "@cloudroom/server-contract";
 import { z } from "zod";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
@@ -123,8 +127,17 @@ export interface ProviderModelCatalogStore {
     },
   ): AvailableModel | undefined;
   afterClaudeTurn(deps: WorkSessionDeps, hostId: string, startedAt: number): void;
+  /** The CLI a host's installation status found: a new path or version lists again on the next read (#5223). */
+  noteCli(
+    deps: WorkSessionDeps,
+    hostId: string,
+    providerId: string,
+    status: Pick<ProviderCliStatus, "currentVersion" | "executablePath">,
+  ): void;
   markProviderStale(hostId: string, providerId: string): void;
   markAllStale(): void;
+  /** `settings reload`: every list is listed again, as after a CLI upgrade (#5223). */
+  relistAll(): void;
   forgetHost(deps: WorkSessionDeps, hostId: string): void;
 }
 
@@ -157,6 +170,8 @@ interface CatalogRefresh {
   attempt: number;
   /** An empty listing keeps the models already listed: a busy local server can answer too late to be listed (#3978). */
   keepNonEmpty: boolean;
+  /** Started after a CLI change: a picker that asks meanwhile waits for it (#5223). */
+  relist: boolean;
   /** Resolves to the machine's state when it was offline or suspended: told to those waiting, never cached (#3519). */
   promise: Promise<HostUnavailable | null>;
 }
@@ -175,6 +190,10 @@ interface CatalogEntry {
   recheck?: ReturnType<typeof setTimeout>;
   switched?: boolean;
   claudeLoginSince?: number;
+  /** The CLI changed since the last listing started: a picker read waits for a new one, other reads list in the background (#5223). */
+  relist?: true;
+  /** When the last listing started, whatever its result. */
+  listedAt?: number;
   /** Machine-originated lookup with `env: {}`: stays in memory only, never writes SQLite or notifies the owner picker. */
   readonly machineOnly?: true;
   /**
@@ -440,6 +459,13 @@ function evaluate(
   listsLocalServers: boolean,
   hostUnavailable: HostUnavailable | null,
 ): CatalogDecision {
+  // A picker waits for a listing after a CLI change, also one already running; after waiting once it serves.
+  if (
+    access.kind === "picker" &&
+    (entry.relist || (!refreshed && entry.refresh?.relist))
+  ) {
+    return { kind: "wait" };
+  }
   const { failure, servable } = currentState(entry, fingerprint);
   const active = failure !== null && now - failure.failedAt < FAILURE_TTL_MS;
   if (servable !== null) {
@@ -541,6 +567,11 @@ export function createProviderModelCatalogStore(options: {
   const entries = new Map<string, CatalogEntry>();
   const machineEntries = new Map<string, CatalogEntry>();
   const pendingPushByHost = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Each host's CLI per provider, from its installation status; dropped with the host. */
+  const clis = new Map<
+    string,
+    { path: string | null; version: string | null }
+  >();
   const startedAt = options.now();
   let loginRead = 0;
 
@@ -658,6 +689,7 @@ export function createProviderModelCatalogStore(options: {
 
   /** Reuses a fresh owner catalog only when it is known to have been listed with `env: {}` (no owner login override). */
   function reuseFreshOwnerCatalogWithoutLogin(
+    deps: WorkSessionDeps,
     key: ProviderModelCatalogRowKey,
     fingerprint: string,
     now: number,
@@ -667,6 +699,8 @@ export function createProviderModelCatalogStore(options: {
     if (ownerEntry === undefined || ownerEntry.login !== EMPTY_CATALOG_LOGIN.id) {
       return null;
     }
+    noteCliFile(deps, ownerEntry);
+    if (ownerEntry.relist || ownerEntry.refresh?.relist) return null;
     const { failure, servable } = currentState(ownerEntry, fingerprint);
     if (servable === null) return null;
     if (failure !== null && now - failure.failedAt < FAILURE_TTL_MS) {
@@ -683,6 +717,22 @@ export function createProviderModelCatalogStore(options: {
       models: withoutRefusedDefault(servable.models, ownerEntry.refused),
       selectedOnlyModels: servable.selectedOnlyModels,
     };
+  }
+
+  // This computer's CLI changed on disk after the last listing started (an upgrade in a terminal): a stat, no process (#5223).
+  function noteCliFile(deps: WorkSessionDeps, entry: CatalogEntry): void {
+    const { hostId, providerId } = entry.key;
+    const cliPath = clis.get(`${hostId}\0${providerId}`)?.path;
+    const listedAt = entry.listedAt ?? entry.good?.fetchedAt ?? 0;
+    if (
+      cliPath &&
+      listedAt > 0 &&
+      readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ===
+        hostId &&
+      (cliChangedAt(cliPath) ?? 0) > listedAt
+    ) {
+      entry.relist = true;
+    }
   }
 
   function schedulePush(deps: WorkSessionDeps, hostId: string): void {
@@ -974,6 +1024,10 @@ export function createProviderModelCatalogStore(options: {
     clearTimeout(entry.recheck);
     entry.recheck = undefined;
     fresh ||= Boolean(entry.switched);
+    // A listing after a CLI change never empties a list: a busy CLI or local server can answer with nothing.
+    const relist = Boolean(entry.relist);
+    keepNonEmpty ||= relist && !restart;
+    delete entry.relist;
     const refresh: CatalogRefresh = {
       attempt,
       fingerprint,
@@ -983,9 +1037,11 @@ export function createProviderModelCatalogStore(options: {
       restart,
       fresh,
       keepNonEmpty,
+      relist,
       promise: Promise.resolve(null),
     };
     entry.refresh = refresh;
+    entry.listedAt = refresh.startedAt;
     refresh.promise = callHostOnlineRpc(deps, {
       hostId,
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -1039,6 +1095,7 @@ export function createProviderModelCatalogStore(options: {
       const key = catalogKey(args);
       if (omitLogin) {
         const reused = reuseFreshOwnerCatalogWithoutLogin(
+          deps,
           key,
           fingerprint,
           options.now(),
@@ -1055,6 +1112,7 @@ export function createProviderModelCatalogStore(options: {
         ? loadEntry(deps, key, { machineOnly: true })
         : loadEntryForLogin(deps, key, login, read);
       if (!entry) return errorResult(null);
+      noteCliFile(deps, entry);
       if (args.access.kind === "restart") {
         const previousGood = entry.good;
         const hostUnavailable = await (entry.refresh?.restart &&
@@ -1106,7 +1164,7 @@ export function createProviderModelCatalogStore(options: {
           hostUnavailable,
         );
         if (decision.kind === "serve") {
-          if (decision.backgroundRefresh) {
+          if (decision.backgroundRefresh || entry.relist) {
             void joinOrStartRefresh(
               deps,
               entry,
@@ -1262,6 +1320,36 @@ export function createProviderModelCatalogStore(options: {
         .catch(() => deps.logger.warn({ hostId }, "Claude model refresh after turn failed"));
     },
 
+    noteCli(deps, hostId, providerId, status) {
+      const key = `${hostId}\0${providerId}`;
+      const before = clis.get(key);
+      const { executablePath: path, currentVersion: version } = status;
+      clis.set(key, { path, version });
+      if (
+        before === undefined ||
+        (before.path === path && before.version === version)
+      ) {
+        return;
+      }
+      // On this computer a read compares the same CLI file with the last listing instead, so one upgrade lists once.
+      if (
+        path === null ||
+        path !== before.path ||
+        readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) !==
+          hostId
+      ) {
+        for (const entry of [...entries.values(), ...machineEntries.values()]) {
+          if (
+            entry.key.hostId === hostId &&
+            entry.key.providerId === providerId
+          ) {
+            entry.relist = true;
+          }
+        }
+      }
+      schedulePush(deps, hostId);
+    },
+
     markProviderStale(hostId, providerId) {
       markProviderEntriesStale(hostId, providerId, null);
     },
@@ -1272,6 +1360,12 @@ export function createProviderModelCatalogStore(options: {
       }
       for (const entry of machineEntries.values()) {
         markStale(entry);
+      }
+    },
+
+    relistAll() {
+      for (const entry of [...entries.values(), ...machineEntries.values()]) {
+        entry.relist = true;
       }
     },
 
@@ -1290,6 +1384,9 @@ export function createProviderModelCatalogStore(options: {
       if (timer !== undefined) {
         clearTimeout(timer);
         pendingPushByHost.delete(hostId);
+      }
+      for (const key of clis.keys()) {
+        if (key.startsWith(`${hostId}\0`)) clis.delete(key);
       }
       deleteStoredProviderModelCatalogsForHost(deps.db, hostId);
     },

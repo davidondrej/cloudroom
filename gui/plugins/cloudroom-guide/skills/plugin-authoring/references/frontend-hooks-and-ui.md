@@ -89,7 +89,7 @@ composer.insert("Please summarize this.", { at: "end", block: true });
 Composer customizations:
 
 - Register with `app.composer.customize({ id, scopes?, actions?, plusMenu?,
-banners?, richText? })`. Omitted `scopes` means all thread, queued-message,
+sendMenu?, banners?, richText?, experimental_popups? })`. Omitted `scopes` means all thread, queued-message,
   side-chat, and new-thread composers.
 - `actions` and `banners` are plugin React components. `useComposer()` inside
   them is bound to the composer that mounted the component. Actions render
@@ -100,6 +100,16 @@ banners?, richText? })`. Omitted `scopes` means all thread, queued-message,
   and mobile layout remain correct. Each `ComposerPlusMenuItem` supplies
   `id`, `label`, optional `icon`, `description`, and `disabled`, plus
   `run({ composer })`. `disabled` accepts a boolean or a function of the composer.
+- `sendMenu` rows have the same shape. They sit behind a small arrow beside
+  Send, for other things to do with the draft, like saving it for later.
+- `experimental_popups` are `{ id, label, component }`. Open one with
+  `composer.experimental_openPopup(id)`. It sits where the `@` menu does, or in
+  a drawer on phones. Cloudroom closes it on Escape or a click outside and
+  returns the focus. Close it yourself with `experimental_closePopup()`.
+- `app.composer.experimental_registerCommand({ id, title, defaultShortcut?,
+run({ composer }) })` adds a command to the palette and to Settings →
+  Keyboard. It runs in the composer that has the caret, or else in the main
+  one. Its shortcut does nothing while the user types in another text field.
 - `richText.effects` rules return plain-text `{ from, to }` ranges and a class
   name from plugin CSS. Decorations are paint-only and never mutate the draft.
 - Use a vendored Cloudroom prompt icon-button recipe for native-matching action chrome

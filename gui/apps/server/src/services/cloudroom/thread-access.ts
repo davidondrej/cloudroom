@@ -1,5 +1,5 @@
-import type { DbQueryConnection } from "@cloudroom/db";
-import type { Thread, ThreadQueuedMessage } from "@cloudroom/domain";
+import { getPluginKvValue, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, isMentionableHiddenThread, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { sandboxThread, type SandboxReach } from "./sandboxes.js";
@@ -132,6 +132,21 @@ export const NARROWER_PARENT = "This thread can't move under that one: it lacks 
  *  Like the website's (web/lib/mobile.ts). */
 export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents, its parent (`room-cli thread tell --parent`) and the other threads of its own Cloud environment still work.";
 export const UNCONFIRMED_ENVIRONMENT = "Cloudroom couldn't confirm which Cloud environment that thread is in, so it didn't reach it. Try again.";
+/** A tell to a Director chat the account replaced or archived (#5179). Like the website's (web/lib/mobile/tree.ts). */
+export const PAST_DIRECTOR = "Not delivered: that thread is a past Director chat, which no longer takes messages, and sending it again won't help. Say what it needed in your reply here instead; the user sees it.";
+/** A tell to the Director's chat for the place it doesn't run now (#5179). Like the website's. */
+export const PARKED_DIRECTOR = "Not delivered: that Director chat is parked, since the user set their Director to run elsewhere (in Cloud or on their computer), so nobody reads it now. Sending it again won't help. Say what it needed in your reply here instead; the user sees it.";
+
+/** Why a tell may not reach this Director chat, or null (#5179). The Director plugin's chats are its saved `threadId`
+ *  and `fallbackThreadId` (gui/plugins/director/server.ts `directorId`; a move's old Local chat stays the fallback until
+ *  the move ends). One for the place the user didn't pick (`allowsTarget`) is parked. Any other thread: null. */
+export function directorRefusal(db: DbConnection, thread: Thread): string | null {
+  if (!isMentionableHiddenThread(thread)) return null;
+  const read = (key: string) => { try { return JSON.parse(getPluginKvValue(db, DIRECTOR_PLUGIN_ID, key) ?? "null") as Record<string, unknown> | null; } catch { return null; } };
+  const state = read("state"), environment = read("config")?.environment ?? "auto";
+  if (thread.archivedAt || (thread.id !== state?.threadId && thread.id !== state?.fallbackThreadId)) return PAST_DIRECTOR;
+  return environment === "auto" || environment === (thread.executionTarget === "cloud" ? "cloud" : "local") ? null : PARKED_DIRECTOR;
+}
 
 const SIGN_IN = "Its agent isn't signed in, or its login expired. Needs the user to sign in; do not retry";
 const LIMIT = "Its agent hit a usage, rate or billing limit. Wait or switch accounts before retrying";

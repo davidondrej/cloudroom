@@ -1,4 +1,4 @@
-import { COMPUTER, DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, reasoningLevelSchema } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
 import { stream } from "hono/streaming";
 import type { NativeSessionBatch } from "@cloudroom/sdk";
@@ -86,6 +86,7 @@ import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
 import { answerLoopOffer, loopOffer } from "./loop-offer.js";
 import { answerMemoryOffer } from "./memory-offer.js";
 import { promptSuggestion, promptSuggestionDefaultModel, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
+import { reviewOffer, reviewOfferEvent, startReview } from "../threads/review-offer.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
 import { startsAgentsByHand } from "../system/agent-starts.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
@@ -711,12 +712,19 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
 
   // Organizations (docs/scopes/organizations.md): the Organization plugin's requests, passed to the website as this account.
+  const org = (body: { action: string } & Record<string, unknown>) => cloudroom(deps).sandboxes.org(body).catch((error: unknown) => {
+    const status = error instanceof CloudroomError ? error.status : null;
+    throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
+  }) as Promise<Record<string, unknown>>;
   app.post("/api/v1/cloudroom/account/org", async (context) => {
     const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.org(body).catch((error: unknown) => {
-      const status = error instanceof CloudroomError ? error.status : null;
-      throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>);
+    if (body.action === "script") assertUserClick(deps, context); // Its own route below takes the click.
+    return context.json(await org(body));
+  });
+  // The team's setup script runs next to the user's logins and Mac, so only their own click approves it.
+  app.post("/api/v1/cloudroom/account/team-script", async (context) => {
+    assertUserClick(deps, context);
+    return context.json(await org({ action: "script", ...z.object({ id: z.string().min(1).max(64), approve: z.boolean() }).strict().parse(await context.req.json()) }));
   });
 
   // Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. Tokens never leave the website.
@@ -1242,6 +1250,21 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/skill-suggestion/event", async context => {
     const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "accepted", "dismissed"]) }).strict().parse(await context.req.json());
     await skillSuggestionEvent(deps, input.threadId, input.action);
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/account/review-offer", async context => {
+    const { threadId, onScreen } = z.object({ threadId: z.string().min(1).max(200), onScreen: z.boolean() }).strict().parse(await context.req.json());
+    return context.json({ offer: await reviewOffer(deps, threadId, onScreen) });
+  });
+  app.post("/api/v1/cloudroom/account/review-offer/event", async context => {
+    const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "dismissed"]) }).strict().parse(await context.req.json());
+    return context.json(reviewOfferEvent(deps, input.threadId, input.action));
+  });
+  app.post("/api/v1/cloudroom/account/review-offer/start", async context => {
+    // The model and the name go into a command the agent runs.
+    const reviewer = z.object({ providerId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/u), model: z.string().regex(/^[\w./:@[\]-]{1,120}$/u), reasoningLevel: reasoningLevelSchema, name: z.string().regex(/^[\p{L}\p{N} ._()-]{1,60}$/u) }).strict();
+    const input = z.object({ threadId: z.string().min(1).max(200), reviewer }).strict().parse(await context.req.json());
+    await startReview(deps, input.threadId, input.reviewer);
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/account/search-rank", async context => {

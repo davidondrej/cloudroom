@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, type ReactNode } from "react";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
+import { pluginCommandId } from "@cloudroom/domain";
 import {
   useAppCommandContext,
   useAppCommandHandler,
+  useIndexedAppCommandHandlers,
 } from "@/components/commands/AppCommandProvider";
 import { appToast } from "@/components/ui/app-toast";
+import { listedComposerHandle } from "@/lib/plugins/composer";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
+import { isEditableKeyboardTarget } from "@/lib/settings/shortcuts";
+import { invokePluginCallbackSafely } from "./plugin-runtime-helpers";
 import {
+  getListedPluginComposers,
   PluginComposerHostProvider,
   PluginComposerViewProvider,
   useListPluginComposer,
@@ -48,6 +55,43 @@ async function fetchImageFile(imageUrl: string): Promise<File> {
   );
 }
 
+/**
+ * The composer with the caret runs a plugin's command. Without one, the main composer of the focused pane does,
+ * but another text field keeps its keys.
+ */
+function usePluginComposerCommands(
+  host: PluginComposerHost | null,
+  isMain: boolean,
+): void {
+  const { composerCommands } = usePluginSlots();
+  const commandIds = useMemo(
+    () =>
+      composerCommands.map((slot) => pluginCommandId(slot.pluginId, slot.id)),
+    [composerCommands],
+  );
+  useIndexedAppCommandHandlers(commandIds, (index, { target }) => {
+    const command = composerCommands[index];
+    const composer = getListedPluginComposers().find(
+      (entry) => entry.host === host,
+    );
+    const caret =
+      target instanceof Element ? target.closest("[data-composer-key]") : null;
+    const isOurs = caret
+      ? caret.getAttribute("data-composer-key") === host?.textEffectKey
+      : isMain && !isEditableKeyboardTarget(target);
+    if (!command || !composer || !isOurs) return false;
+    const { id, pluginId, run } = command;
+    invokePluginCallbackSafely({
+      pluginId,
+      slotLabel: "composer command",
+      itemId: id,
+      execute: () =>
+        run({ composer: listedComposerHandle(composer, pluginId) }),
+    });
+    return true;
+  });
+}
+
 export function useComposerExtensionController({
   host,
   view,
@@ -70,6 +114,7 @@ export function useComposerExtensionController({
   }, [collapseIfFocused, focusDefault, host, isFocused, isPrimary]);
   useAppCommandContext("promptAvailable", true);
   useAppCommandHandler("composer.focus", focus);
+  usePluginComposerCommands(host, isFocused && isPrimary);
   useEffect(() => {
     const desktop = getRoomDesktopInfo();
     if (

@@ -1728,7 +1728,8 @@ export interface PluginThreadActionRegistration<Data = undefined> {
    * separator between groups, then by `order` within a group (unset sorts
    * last), then by registration order. bb's groups are
    * {@link PluginSdkApp.experimental_THREAD_ACTION_GROUPS}; any other string
-   * is a group of its own, placed where it sorts.
+   * is a group of its own, placed where it sorts. Cloudroom sorts the same way,
+   * in one section for all plugins, before its own Archive and Delete.
    */
   group: string;
   order?: number;
@@ -3938,7 +3939,9 @@ export interface PluginSdkApp {
    * then plugins' in registration order. Registrations' `useData` hooks run
    * once for the app, so calling this per sidebar row costs one store
    * subscription and a pure `item` call per registration. Pass `keys` for a
-   * row's quick actions. Experimental: see docs/api_to_audit.md.
+   * row's quick actions. In Cloudroom, only what plugins add: its own actions
+   * are in `experimental_ThreadActionsMenu`. Experimental: see
+   * docs/api_to_audit.md.
    */
   experimental_useThreadActions(
     thread: PluginThreadActionTarget,
@@ -3947,7 +3950,7 @@ export interface PluginSdkApp {
   /**
    * Every registered thread action with its static title and icon, in menu
    * order and independent of any thread: what a quick-action picker lists.
-   * Experimental: see docs/api_to_audit.md.
+   * In Cloudroom, only what plugins add. Experimental: see docs/api_to_audit.md.
    */
   experimental_useThreadActionRegistrations(): readonly PluginThreadActionRegistrationInfo[];
   /**

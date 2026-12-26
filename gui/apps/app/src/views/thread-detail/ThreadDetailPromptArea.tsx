@@ -56,7 +56,7 @@ import {
   type PromptSuggestionAction,
 } from "@/components/promptbox/usePromptSuggestion";
 import { appToast } from "@/components/ui/app-toast";
-import { DIRECTOR_TELEPORT_MESSAGE, PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType, isMentionableHiddenThread } from "@cloudroom/domain";
+import { DIRECTOR_TELEPORT_MESSAGE, PERSONAL_PROJECT_ID, asksForReview, cloudGitEnvironmentId, isBackgroundCommandTaskType, isMentionableHiddenThread } from "@cloudroom/domain";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import type {
   ReasoningLevel,
@@ -100,6 +100,7 @@ import { ThreadBackgroundCommandsCard } from "@/components/promptbox/banner/Thre
 import { ThreadModelFallbackCard } from "@/components/promptbox/banner/ThreadModelFallbackCard";
 import { InlineMessageEditorFrame } from "@/components/promptbox/InlineMessageEditorFrame";
 import { useTooBigFiles } from "@/components/promptbox/TooBigFiles";
+import { ReviewOffer } from "@/components/promptbox/ReviewOffer";
 import type { ModelReasoningPickerSelection } from "@/components/pickers/ModelReasoningPicker";
 import type {
   WorkspaceChangedFileSelection,
@@ -170,6 +171,7 @@ import { promptHistoryEntriesToDrafts } from "@/lib/composer/inputs";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
 import {
   emptyPromptDraftState,
+  formatQueuedMessagePreview,
   promptDraftToInput,
   type PromptDraftAttachment,
   type PromptDraftState,
@@ -2511,6 +2513,18 @@ export function ThreadDetailPromptArea({
       ),
     [environmentSummary, thread.archivedAt, thread.providerId],
   );
+  // "Review with GPT-6.3 Astra" (docs/scopes/review-offers.md). Not while a review already waits in the queue.
+  const canOfferReview =
+    isPaneVisible &&
+    thread.parentThreadId === null &&
+    (runtimeDisplayStatus === "idle" || runtimeDisplayStatus === "active") &&
+    !shouldHideComposer &&
+    !isStopRequested &&
+    !moving &&
+    !macOff &&
+    !activePendingInteraction &&
+    (!isCloud || cloudState.data?.awake === true) &&
+    !queuedMessages.some(({ content }) => asksForReview(formatQueuedMessagePreview(content, { truncate: false })));
   const promptStack = useMemo(
     () => (
       <>
@@ -2583,6 +2597,8 @@ export function ThreadDetailPromptArea({
                   setIsBackgroundCommandsExpanded((value) => !value)
                 }
               />
+            ) : canOfferReview ? (
+              <ReviewOffer key={thread.id} threadId={thread.id} running={runtimeDisplayStatus === "active"} />
             ) : null
           }
         />
@@ -2625,6 +2641,7 @@ export function ThreadDetailPromptArea({
     ),
     [
       archivedContext,
+      canOfferReview,
       canUseGitUi,
       childPendingInteractionBanners,
       contextBannerMergeBase,

@@ -36,6 +36,7 @@ const ACTIONS = [
   ],
   ["setup-apply", /^\/api\/v1\/cloudroom\/setup\/apply$/u],
   ["memory-offer", /^\/api\/v1\/cloudroom\/account\/memory-offer$/u],
+  ["team-script", /^\/api\/v1\/cloudroom\/account\/team-script$/u],
 ] as const;
 
 export type HumanClickAction = (typeof ACTIONS)[number][0];

@@ -326,14 +326,14 @@ export function useListPluginComposer(
   }, [token]);
 }
 
-function readListedComposers(): readonly ListedPluginComposer[] {
+export function getListedPluginComposers(): readonly ListedPluginComposer[] {
   return listedSnapshot;
 }
 
 export function useListedPluginComposers(): readonly ListedPluginComposer[] {
   return useSyncExternalStore(
     listedBus.subscribe,
-    readListedComposers,
-    readListedComposers,
+    getListedPluginComposers,
+    getListedPluginComposers,
   );
 }

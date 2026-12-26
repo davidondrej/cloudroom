@@ -64,6 +64,28 @@ export default function plugin(room: RoomPluginApi): void {
           isDefault: false,
         },
         {
+          id: "uncensored/glm-5-4-uncensored",
+          displayName: "GLM 5.4 Uncensored",
+          parameterCount: "754B",
+          modelInfo: {
+            creator: "Z.ai (Zhipu)",
+            parameters: "754B",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 2_820, output: 5_170, cachedInput: 376 },
+            newUntil: "2027-01-02T21:00:00Z",
+          },
+          description: "754B Loop Transformer uncensored coding & reasoning model (256k ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
           id: "uncensored/glm-5-3-abliterated",
           displayName: "GLM 5.3 Abliterated",
           parameterCount: "744B",

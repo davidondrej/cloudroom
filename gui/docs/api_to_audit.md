@@ -1559,7 +1559,7 @@ Before stabilization, audit:
 
 ## `PluginProviderDeclaration.experimental_modelDiscoveryRestart`
 
-Opt-in model-picker recovery. Every ACP agent, Codex, and Pi enable it; other providers remain unchanged. On model discovery failure, the picker offers Restart. The API restarts only that provider's maintenance process and reloads its catalog, without stopping threads or changing credentials. For a provider with workspace-scoped catalogs (Pi, OpenCode, Kilo Code), it also marks the provider's other cached workspace catalogs on that host stale. Experimental until recovery is proven with more providers.
+Opt-in model-picker recovery. Every ACP agent, Codex, Pi, and Claude Code enable it; other providers remain unchanged. On model discovery failure, the picker offers Restart. The API restarts only that provider's maintenance process and reloads its catalog, without stopping threads or changing credentials. For a provider with workspace-scoped catalogs (Pi, OpenCode, Kilo Code), it also marks the provider's other cached workspace catalogs on that host stale. Experimental until recovery is proven with more providers.
 
 ## `bb.providers.register` (`experimental_bridgeOptions`, `experimental_visibility`, and the `experimental_providerBridge` artifact export)
 
@@ -2730,6 +2730,36 @@ it opens `component` as a full page for that project, at
    should refuse that.
 3. **Budget.** Decide a cap, or a submenu, before several plugins add an item.
 4. **Badge.** Free text today. Decide whether it should be a fixed set.
+
+## `app.slots.experimental_codeFenceRenderer` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Draws fenced code blocks of the claimed languages in
+agent replies. Used by Generative UI.
+
+**Audit before stabilizing.** Decide whether a user may pick a plugin when two
+claim one language. Today neither draws it. Decide whether user messages and
+plugin Markdown should draw these blocks too.
+
+## `app.slots.experimental_threadAction`, `experimental_ThreadActionsMenu`, `experimental_ThreadActionsContextMenu`, `experimental_useThreadActions` and `experimental_useThreadActionRegistrations` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Adds items to thread menus, and lets a plugin that
+draws the thread list open our menu. Used by Beside.
+
+**Audit before stabilizing.**
+
+1. **Groups.** Plugin items have one section of their own. BB mixes them with
+   its own items by `group`.
+2. **Our own actions.** The two hooks list only what plugins add, so a plugin's
+   quick-action buttons can't include our Archive or Pin yet.
+3. **Budget.** Decide a cap, or a submenu, before many plugins add items.
+
+## `app.composer.experimental_registerCommand`, `experimental_popups`, `experimental_openPopup` and `experimental_closePopup` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Commands that run in the composer with the caret,
+and popups that open beside it. Used by Plain Paste and Follow Up.
+
+**Audit before stabilizing.** Only one popup is open per composer: a second
+plugin's popup replaces the first. Decide whether that needs a rule.
 
 ## `app.slots.experimental_browserToolbarAction` (`@get-bb/plugin-sdk/app`)
 

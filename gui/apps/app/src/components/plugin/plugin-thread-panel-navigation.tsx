@@ -25,7 +25,7 @@ export function PluginThreadPanelNavigationProvider({
   openThreadPanel,
 }: {
   children: ReactNode;
-  openThreadPanel: PluginThreadPanelOpenHandler;
+  openThreadPanel: PluginThreadPanelOpenHandler | null;
 }) {
   return (
     <ThreadPanelOpenHandlerContext.Provider value={openThreadPanel}>

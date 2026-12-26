@@ -31,7 +31,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ComposerActionsSlot } from "@/components/plugin/PluginComposerActions";
+import {
+  ComposerActionsSlot,
+  ComposerSendMenu,
+} from "@/components/plugin/PluginComposerActions";
 import { voiceUnsupportedMessage } from "@/hooks/voice-input-support";
 import { PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS } from "./banner/PromptStackCard";
 import type { AttachmentFailure, PromptVoiceConfig } from "./prompt-box-types";
@@ -726,11 +729,16 @@ export function PromptActionRow({
                 <Icon name="Mic" className="size-4" />
               </Button>
             ) : (
-              <PromptSubmitButton
-                submit={submit}
-                isCompact={isCompact}
-                className={primaryButtonClass}
-              />
+              <>
+                <PromptSubmitButton
+                  submit={submit}
+                  isCompact={isCompact}
+                  className={primaryButtonClass}
+                />
+                {includePluginActions && submit.canSubmit ? (
+                  <ComposerSendMenu />
+                ) : null}
+              </>
             )}
           </div>
         </ComposerActionsSlot>

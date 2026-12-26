@@ -201,7 +201,7 @@ export function useSidebarThreadIds(): readonly string[] {
 }
 
 /** A row redraws only for its own thread. */
-function useSidebarThreadEntry(threadId: string): ThreadListEntry | null {
+export function useSidebarThreadEntry(threadId: string): ThreadListEntry | null {
   const isLeaving = useAtomValue(pendingArchiveIdsAtom).has(threadId);
   const entry = useThreadSelection(
     (threads) => threads.find(({ id }) => id === threadId) ?? null,

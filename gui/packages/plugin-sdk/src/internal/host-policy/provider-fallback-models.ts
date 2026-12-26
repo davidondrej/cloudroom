@@ -157,6 +157,13 @@ function validateFallbackModelInfo(
       rawInfo.creditsPer1M,
     );
   }
+  if (rawInfo.newUntil !== undefined) {
+    info.newUntil = requireProviderText(
+      providerId,
+      `${field}.modelInfo.newUntil`,
+      rawInfo.newUntil,
+    );
+  }
   return Object.keys(info).length > 0 ? Object.freeze(info) : undefined;
 }
 

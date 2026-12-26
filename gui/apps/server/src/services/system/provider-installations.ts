@@ -263,6 +263,12 @@ export async function getProviderInstallations(
             },
           });
           lastInstallationsFor(deps).set(key, { at: Date.now(), status });
+          deps.lifecycleDedupers.providerModelCatalogs.noteCli(
+            deps,
+            args.hostId,
+            provider.id,
+            status,
+          );
           return status;
         } catch (error) {
           if (!canOmitProviderInstallationStatusError(error)) {

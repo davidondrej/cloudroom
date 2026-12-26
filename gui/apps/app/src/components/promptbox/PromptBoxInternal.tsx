@@ -43,6 +43,7 @@ import type {
   PromptDraftObserver,
 } from "./editor/prompt-decoration-extension";
 import { ComposerTypeaheadIsland } from "./ComposerTypeaheadIsland";
+import { PluginComposerPopup } from "./PluginComposerPopup";
 import {
   DEFAULT_COMPOSER_SCOPE,
   resolveTypeaheadMentionLink,
@@ -243,9 +244,10 @@ export function PromptBoxInternal({
   });
   const composerView = useOptionalPluginComposerView() ?? ownView;
   const latestView = useLatest(composerView);
-  const registered = useResolvedComposerEditor(
-    suppressPluginComposerCustomizations ? null : composerView.scope.kind,
-  );
+  const pluginScopeKind = suppressPluginComposerCustomizations
+    ? null
+    : composerView.scope.kind;
+  const registered = useResolvedComposerEditor(pluginScopeKind);
   const decorations = useMemo(
     () => pluginTextEffects(registered, textEffects, () => latestView.current),
     [latestView, registered, textEffects],
@@ -693,6 +695,15 @@ export function PromptBoxInternal({
               locationCommands={locationCommands}
               telemetryExecution={telemetryExecution}
             />
+
+            {pluginHost ? (
+              <PluginComposerPopup
+                composerKey={pluginHost.textEffectKey}
+                editor={doc}
+                placement={mentionMenuPlacement}
+                scopeKind={pluginScopeKind}
+              />
+            ) : null}
 
             {isCompact ? null : (
               <div data-promptbox-expanded-only="" inert={coveredByVoice}>

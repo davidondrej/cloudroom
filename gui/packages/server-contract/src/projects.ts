@@ -290,12 +290,13 @@ const NOT_PLAIN_TEXT = new RegExp(
 /** The `/command` spans that stand alone in plain text. */
 export function findStandaloneSlashCommands(
   text: string,
+  pattern = /(?<!\S)\/([a-z][a-z0-9-]*)(?!\S)/g,
 ): Array<{ name: string; start: number; end: number }> {
   const plain = text
     // Rare letters like 𠮷 are two signs here, not a letter.
     .replace(/[\u{10000}-\u{10FFFF}]/gu, "##")
     .replace(NOT_PLAIN_TEXT, (part) => part.replace(/\S/g, "#"));
-  return [...plain.matchAll(/(?<!\S)\/([a-z][a-z0-9-]*)(?!\S)/g)].map(
+  return [...plain.matchAll(pattern)].map(
     ({ 0: command, 1: name = "", index }) => ({
       name,
       start: index,

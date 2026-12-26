@@ -168,6 +168,7 @@ type ModelInfo = {
   vision?: boolean;
   zeroDataRetention?: boolean;
   creditsPer1M?: { input: number; output: number; cachedInput?: number };
+  newUntil?: string;
 };
 type Grant = {
   token: string;
@@ -237,6 +238,8 @@ function parseModelInfo(value: unknown): Record<string, ModelInfo> | undefined {
         };
       }
     }
+    if (typeof item.newUntil === "string" && item.newUntil.trim())
+      info.newUntil = item.newUntil.trim();
     if (Object.keys(info).length > 0) out[id] = info;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -255,6 +258,7 @@ const FIRST: Omit<Grant, "token"> = {
   parameterCounts: {
     "kimi-k3-1-pro-abliterated": "2.8T",
     "amazon-ergo-abliterated": "1.1T",
+    "glm-5-4-uncensored": "754B",
     "glm-5-3-abliterated": "744B",
     "deepseek-v4-1-flash-1214-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
@@ -275,6 +279,15 @@ const FIRST: Omit<Grant, "token"> = {
       vision: true,
       zeroDataRetention: true,
       creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
+    },
+    "glm-5-4-uncensored": {
+      creator: "Z.ai (Zhipu)",
+      parameters: "754B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 2_820, output: 5_170, cachedInput: 376 },
+      newUntil: "2027-01-02T21:00:00Z",
     },
     "glm-5-3-abliterated": {
       creator: "Z.ai (Zhipu)",
@@ -331,6 +344,25 @@ const FIRST: Omit<Grant, "token"> = {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       thinkingLevelMap: {
         off: "none",
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
+    {
+      id: "glm-5-4-uncensored",
+      name: "GLM 5.4 Uncensored",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: {
+        off: null,
         minimal: null,
         low: "low",
         medium: null,

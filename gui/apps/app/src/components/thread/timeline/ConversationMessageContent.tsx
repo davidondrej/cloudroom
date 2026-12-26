@@ -61,6 +61,7 @@ import {
   useMessageDirectiveRegistry,
   type MarkdownMessageDirectives,
 } from "@/components/ui/markdown-message-directives.js";
+import { usePluginFences } from "@/components/ui/markdown-plugin-fence";
 import { DraftMessageProvider } from "./DraftEditor";
 import { ChoiceMessageProvider } from "./MessageChoices";
 import {
@@ -796,6 +797,17 @@ function AssistantConversationMessage({
       return link === null ? false : onOpenLocalFileLink(link);
     };
   }, [onOpenLocalFileLink, workspaceRootPath]);
+  const message = useMemo(
+    () => ({ id, threadId, turnId, projectId: projectId ?? null }),
+    [id, threadId, turnId, projectId],
+  );
+  const pluginFences = usePluginFences(text, {
+    message,
+    openThreadPanel: onOpenPluginPanel,
+    streaming,
+  });
+  // In two trees, a plugin's code block would lose its state when it settles.
+  const isSplit = streamingSplit !== null && pluginFences === undefined;
   // Codex citations become links even before (or without) any plugin
   // registering a directive, e.g. on the phone with the Mac off (#4474).
   const hasCodexCitation = text.includes(":codex-file-citation");
@@ -809,22 +821,14 @@ function AssistantConversationMessage({
     }
     return {
       registry: messageDirectiveRegistry ?? EMPTY_MESSAGE_DIRECTIVE_REGISTRY,
-      message: {
-        id,
-        threadId,
-        turnId,
-        projectId: projectId ?? null,
-      },
+      message,
       openWorkspaceFile: openDirectiveWorkspaceFile,
       openThreadPanel: onOpenPluginPanel ?? null,
     };
   }, [
     messageDirectiveRegistry,
     hasCodexCitation,
-    id,
-    threadId,
-    turnId,
-    projectId,
+    message,
     openDirectiveWorkspaceFile,
     onOpenPluginPanel,
   ]);
@@ -846,19 +850,18 @@ function AssistantConversationMessage({
             <ChoiceMessageProvider value={choiceMessage}>
               <MarkdownPreview
                 className={
-                  streamingSplit === null
-                    ? undefined
-                    : STREAMING_SETTLED_MARKDOWN_CLASS_NAME
+                  isSplit ? STREAMING_SETTLED_MARKDOWN_CLASS_NAME : undefined
                 }
                 content={
-                  streamingSplit === null ? liveMarkdown : streamingSplit.settled
+                  (streamingSplit?.settled ?? "") + (isSplit ? "" : liveMarkdown)
                 }
                 incrementalBlocks
                 linkRouting={linkRouting}
                 messageDirectives={messageDirectives}
+                pluginFences={pluginFences}
                 threadMentions={ASSISTANT_THREAD_MENTIONS}
               />
-              {streamingSplit === null ? null : (
+              {isSplit && (
                 <MarkdownPreview
                   className={STREAMING_TAIL_MARKDOWN_CLASS_NAME}
                   content={liveMarkdown}

@@ -21,6 +21,7 @@ import type { Editor } from "@tiptap/react";
 import { recordFeatureUse } from "@/lib/feature-usage";
 import { appToast } from "@/components/ui/app-toast";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { leaf } from "./editor/composer-text-range";
 import {
   pillSpacer,
   promptCommandResourceFromSuggestion,
@@ -34,6 +35,7 @@ import {
   type ModelShortcutCommandSuggestion,
   type TypeaheadSuggestion,
 } from "./mentions/typeahead-types";
+import { isSkillMention } from "./mentions/prompt-mention-display";
 import {
   isPromptActionAtCursor,
   promptActionCommand,
@@ -72,6 +74,8 @@ export type CommandSources = Pick<
 >;
 
 const DEFAULT_MENTION_TRIGGERS = [DEFAULT_PLUGIN_MENTION_TRIGGER] as const;
+/** Any skill's `/name`, alone or right before punctuation. */
+const SKILL_NAME = /(?<!\S)\/([\w-]+(?::[\w-]+)*)(?=[.,:;!?)]*(?!\S))/g;
 
 function listOwnCommands(
   query: string,
@@ -250,8 +254,39 @@ export function usePromptTypeahead({
     announce(next);
   };
 
+  /** Turns the skills an inserted snippet names into the tags a menu pick makes. */
+  const tagSnippetSkills = (snippet: Transaction) => {
+    const editor = api.ref.current;
+    if (!editor) return;
+    const { tr } = editor.state;
+    snippet.mapping.maps[0]?.forEach((_oldFrom, _oldTo, from, to) => {
+      const $from = tr.doc.resolve(from);
+      const { parent } = $from;
+      const text = parent.textBetween(0, parent.content.size, "", leaf);
+      const named = findStandaloneSlashCommands(text, SKILL_NAME);
+      // Last one first, so the positions before it stay right.
+      for (const { name, start, end } of named.reverse()) {
+        const tagFrom = $from.start() + start;
+        const tagTo = $from.start() + end;
+        if (tagFrom < from || tagTo > to) continue;
+        const resource = (command.catalog ?? command.suggestions)
+          .filter((item) => item.name === name)
+          .map((suggestion) =>
+            promptCommandResourceFromSuggestion({ suggestion, trigger: "/" }),
+          )
+          .find(isSkillMention);
+        if (!resource) continue;
+        const attrs = { resource, serializedText: `/${name}` };
+        tr.replaceWith(tagFrom, tagTo, editor.schema.node("mention", attrs));
+      }
+    });
+    if (!tr.docChanged) return;
+    api.silently(() => editor.view.dispatch(tr.setMeta("snippet", true)));
+  };
+
   /** Keep a dismissed trigger's range attached to its text as the surrounding draft changes. */
   const trackEdit = (transaction: Transaction) => {
+    if (transaction.getMeta("snippet")) tagSnippetSkills(transaction);
     const dismissal = track.current.dismissal;
     if (!dismissal || !transaction.docChanged || track.current.restoringPill) {
       return;

@@ -208,6 +208,9 @@ function parseSingleModelInfo(
   }
   const credits = parseCreditsEntry(item["creditsPer1M"]);
   if (credits) info.creditsPer1M = credits;
+  if (typeof item["newUntil"] === "string" && item["newUntil"].trim()) {
+    info.newUntil = item["newUntil"].trim();
+  }
   return Object.keys(info).length > 0 ? info : undefined;
 }
 

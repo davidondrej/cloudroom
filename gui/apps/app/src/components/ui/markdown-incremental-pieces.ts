@@ -22,6 +22,7 @@ import {
   parseMathFenceClose,
   parseMathFenceOpen,
 } from "./markdown-math-fences.js";
+import { visit } from "./markdown-visit.js";
 import {
   closesAnyIndentMarkdownFence,
   isMarkdownFenceClose,
@@ -38,6 +39,8 @@ type MergePolicy = "always" | "on-list" | "never";
 
 export interface MarkdownPieceRenderConfig {
   components: Components;
+  /** Then every code block knows its place in the reply. */
+  hasPluginFences?: boolean;
   messageDirectiveRegistry: MessageDirectiveRegistry | null;
   rehypePlugins: PluginList;
   remarkPlugins: PluginList;
@@ -219,6 +222,36 @@ function annotateImageOffsets(root: Root, sourceOffset: number): void {
   }
 }
 
+/** Numbers the code blocks per language, and tells which one still misses its end. */
+function annotateFences(
+  root: Root,
+  source: string,
+  runningOffsets: ReadonlyMap<string, number>,
+): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  visit(root, "code", (node) => {
+    if (!node.lang) return;
+    const key = `fence:${node.lang.toLowerCase()}`;
+    const local = counts.get(key) ?? 0;
+    counts.set(key, local + 1);
+    const [first, last] = edgeLines(sliceNode(node, source) ?? "");
+    const fence = parseMarkdownFenceStart(first);
+    const isClosed =
+      fence !== null &&
+      last !== null &&
+      // Inside a list or a quote, its marker comes first.
+      closesAnyIndentMarkdownFence(last.replace(/^[ \t>]+/u, ""), fence);
+    node.data = {
+      ...node.data,
+      hProperties: {
+        "data-fence-index": local + (runningOffsets.get(key) ?? 0),
+        "data-fence-open": !isClosed,
+      },
+    };
+  });
+  return counts;
+}
+
 interface PieceMetadata {
   endsOpen: boolean;
   hasGlobalRefs: boolean;
@@ -320,8 +353,12 @@ function parsePiece(
       },
     ]);
   }
+  let fenceCounts = EMPTY_OFFSETS;
   plugins.push(() => (tree: Root) => {
     annotateImageOffsets(tree, sourceOffset);
+    if (config.hasPluginFences) {
+      fenceCounts = annotateFences(tree, source, runningOffsets);
+    }
   });
 
   const root = ReactMarkdown({
@@ -341,7 +378,7 @@ function parsePiece(
     mounts:
       directives.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : directives,
     source,
-    tagCounts,
+    tagCounts: new Map([...tagCounts, ...fenceCounts]),
   };
 }
 

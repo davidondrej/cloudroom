@@ -116,6 +116,7 @@ const DEFINITIONS = [
     DEFAULT_PROMPT_SUGGESTION_PROMPT,
   ),
   preference("skillSuggestions.enabled", flag, true),
+  preference("reviewOffers.enabled", flag, true),
   preference("projectNudge.enabled", flag.nullable(), null),
   preference("projectNudge.confidence", fromOne.max(99), 70),
   preference("deepSeekOffer.shownAt", count, 0),
@@ -233,6 +234,8 @@ const DESCRIPTIONS: Record<UiPreferenceKey, string> = {
     "The instructions the small model follows when predicting the user's next prompt.",
   "skillSuggestions.enabled":
     "When a thread finishes a job the user keeps asking for by hand, offer to save it as a skill, on a card above the chat input. Uses Haiku 5.5 on Claude Code, else GPT-6 Luna on Codex, at low effort, at most once a day.",
+  "reviewOffers.enabled":
+    "After an agent worked 8+ minutes and changed 30+ lines of code, show buttons above the chat input that ask another agent's best model for a review. They show less often when ignored; closing them 3 times turns this off.",
   "projectNudge.enabled":
     "While you type a new thread's prompt, suggest the right project when it looks like it belongs in another one. null is on for paid plans and off for Free.",
   "projectNudge.confidence":

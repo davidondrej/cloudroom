@@ -14,11 +14,12 @@ import {
  * any side effects registered against a crashing slot instance.
  */
 function createSlotCrashBook() {
-  const crashedKeys = new Set<string>();
+  const crashedKeys = new Map<string, string | undefined>();
   const cleanupsByKey = new Map<string, Map<symbol, () => void>>();
 
   return {
-    isCrashed: (key: string): boolean => crashedKeys.has(key),
+    isCrashed: (key: string, retryKey: string | undefined): boolean =>
+      crashedKeys.has(key) && crashedKeys.get(key) === retryKey,
 
     bindCleanup(key: string, token: symbol, teardown: () => void): void {
       const bucket = cleanupsByKey.get(key) ?? new Map<symbol, () => void>();
@@ -33,10 +34,10 @@ function createSlotCrashBook() {
       if (bucket.size === 0) cleanupsByKey.delete(key);
     },
 
-    tripCrash(key: string): void {
+    tripCrash(key: string, retryKey: string | undefined): void {
       const bucket = cleanupsByKey.get(key);
       cleanupsByKey.delete(key);
-      crashedKeys.add(key);
+      crashedKeys.set(key, retryKey);
       if (!bucket) return;
       for (const teardown of bucket.values()) {
         teardown();
@@ -45,7 +46,7 @@ function createSlotCrashBook() {
 
     clearForPlugin(pluginId: string): void {
       const prefix = `${pluginId}/`;
-      for (const key of [...crashedKeys]) {
+      for (const key of [...crashedKeys.keys()]) {
         if (key.startsWith(prefix)) crashedKeys.delete(key);
       }
     },
@@ -71,10 +72,17 @@ interface CrashGuardProps {
   fallback?: ReactNode;
   onCrash?: (pluginId: string) => void;
   pluginId: string;
+  /** A crashed slot gets another try when this changes. */
+  retryKey?: string;
   slotKey: string;
 }
 
-class SlotCrashGuard extends Component<CrashGuardProps, { tripped: boolean }> {
+interface CrashGuardState {
+  retryKey: string | undefined;
+  tripped: boolean;
+}
+
+class SlotCrashGuard extends Component<CrashGuardProps, CrashGuardState> {
   private readonly ownedCleanups = new Map<symbol, () => void>();
 
   private readonly ownership: PluginSlotOwnershipRegistry = {
@@ -88,16 +96,26 @@ class SlotCrashGuard extends Component<CrashGuardProps, { tripped: boolean }> {
     },
   };
 
-  override state = { tripped: slotCrashBook.isCrashed(this.props.slotKey) };
+  override state: CrashGuardState = {
+    retryKey: this.props.retryKey,
+    tripped: slotCrashBook.isCrashed(this.props.slotKey, this.props.retryKey),
+  };
 
-  static getDerivedStateFromError(): { tripped: boolean } {
+  static getDerivedStateFromError(): Partial<CrashGuardState> {
     return { tripped: true };
   }
 
+  static getDerivedStateFromProps(
+    { retryKey }: CrashGuardProps,
+    state: CrashGuardState,
+  ): CrashGuardState | null {
+    return retryKey === state.retryKey ? null : { retryKey, tripped: false };
+  }
+
   override componentDidCatch(err: Error, info: ErrorInfo): void {
-    const { onCrash, pluginId, slotKey } = this.props;
+    const { onCrash, pluginId, retryKey, slotKey } = this.props;
     this.ownedCleanups.clear();
-    slotCrashBook.tripCrash(slotKey);
+    slotCrashBook.tripCrash(slotKey, retryKey);
     console.warn(
       `[plugin:${pluginId}] slot "${slotKey}" crashed and is disabled for this session: ${err.message}`,
       info.componentStack,
@@ -124,8 +142,8 @@ class SlotCrashGuard extends Component<CrashGuardProps, { tripped: boolean }> {
   }
 
   override render(): ReactNode {
-    const { children, fallback, pluginId, slotKey } = this.props;
-    if (this.state.tripped || slotCrashBook.isCrashed(slotKey)) {
+    const { children, fallback, pluginId, retryKey, slotKey } = this.props;
+    if (this.state.tripped || slotCrashBook.isCrashed(slotKey, retryKey)) {
       return fallback !== undefined ? (
         fallback
       ) : (
@@ -150,6 +168,7 @@ export function PluginSlotMount({
   crashFallback,
   instanceId,
   onCrash,
+  retryKey,
 }: {
   pluginId: string;
   slotKind: string;
@@ -158,6 +177,7 @@ export function PluginSlotMount({
   crashFallback?: ReactNode;
   instanceId?: string;
   onCrash?: (pluginId: string) => void;
+  retryKey?: string;
 }) {
   useSlowRenderSpan(pluginId === "terminal" ? "terminal" : "plugin");
   usePluginCss(pluginId);
@@ -171,6 +191,7 @@ export function PluginSlotMount({
     <PluginContext.Provider value={pluginId}>
       <SlotCrashGuard
         pluginId={pluginId}
+        retryKey={retryKey}
         slotKey={slotKey}
         fallback={crashFallback}
         onCrash={onCrash}

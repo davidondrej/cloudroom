@@ -60,33 +60,6 @@ function formatComposerKey(scope: PluginComposerScope): string {
   }
 }
 
-function formatMentionDisplayText(mention: ComposerMention): string {
-  switch (mention.kind) {
-    case "thread":
-      return `@thread:${mention.threadId}`;
-    case "project":
-      return `@project:${mention.projectId}`;
-    case "section":
-      return `@section:${mention.sectionId}`;
-    case "command":
-      return `${mention.trigger}${mention.name}`;
-    case "plugin":
-    case "attachment":
-      return `@${mention.label}`;
-    case "path": {
-      const displayPath =
-        mention.source === "thread-storage"
-          ? `thread-storage:${mention.path}`
-          : mention.path;
-      const suffix =
-        mention.entryKind === "directory" && !displayPath.endsWith("/")
-          ? "/"
-          : "";
-      return `@${displayPath}${suffix}`;
-    }
-  }
-}
-
 function formatQuoteBlock(raw: string): string | null {
   const trimmed = raw.replace(/\r\n|\r/gu, "\n").trim();
   if (trimmed === "") return null;
@@ -243,7 +216,6 @@ function bindComposerHandle(
   const handle = createComposerHandleBinding(formatComposerKey(state.scope), {
     pluginId: state.pluginId,
     target,
-    mentionText: formatMentionDisplayText,
     setTextEffect(effect) {
       if (!state.active) return;
       log.textEffect = effect;

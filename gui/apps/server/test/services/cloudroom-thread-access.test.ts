@@ -3,7 +3,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { getThread, cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
+import { getThread, cloudroomThreads, createQueuedThreadMessage, createThread, setPluginKvValue, threads } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, threadScope, turnScope } from "@cloudroom/domain";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { appRequestId } from "../../src/services/cloudroom/cloud-threads.js";
@@ -1007,6 +1007,62 @@ it("stops Local threads for the Director or Full-access Cloud sandboxes and enfo
       service.rt.client = async () => { throw new SandboxAsleep(); };
       expect(await askStop(dir.id, shared.id)).toMatchObject({ output: { id: shared.id, state: "asleep" } });
       service.rt.client = origClient;
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("a Cloud thread's tell reaches the Director plugin's current Local chat under Thread access, and nothing else reaches a Director chat (#5179)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals;
+    let level = "full";
+    service.sandboxes.call = async (body, path) => {
+      if (path === "thread-access") return { level };
+      if (body.action === "secrets") return { secrets: null, found: true, environment: null };
+      throw new Error(`Unexpected website call ${path} ${body.action}`);
+    };
+    const tellLocal = vi.fn(async () => ({ state: "queued" }));
+    service.rt.host.tellLocal = tellLocal;
+    await service.rt.me();
+    try {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const run = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: run.id, coreUrl: `sandbox:${run.id}`, sessionId: "cr_run", nativeId: "native", startRequestId: "start_run", model: "test-model", reasoning: "medium" }).run();
+      // The plugin's chat, one it replaced, and one archived.
+      const [dir, old, gone] = [null, null, Date.now()].map((archivedAt) => {
+        const thread = seedThread(harness.deps, { projectId: project.id, title: "Director" });
+        harness.db.update(threads).set({ visibility: "hidden", originPluginId: DIRECTOR_PLUGIN_ID, archivedAt }).where(eq(threads.id, thread.id)).run();
+        return thread;
+      });
+      setPluginKvValue(harness.db, DIRECTOR_PLUGIN_ID, "state", JSON.stringify({ threadId: dir!.id }));
+      const answers: unknown[] = [];
+      const client = { answerChild: vi.fn(async (_session: string, _id: string, answer: unknown) => { answers.push(answer); }) };
+      let sequence = 0;
+      const ask = async (data: object) => {
+        sequence += 1;
+        await service.children.threadRequest(binding(harness.db, run.id), client, { kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
+        return answers.pop();
+      };
+      expect(await ask({ action: "tell", thread: dir!.id, text: "done" })).toMatchObject({ output: { id: dir!.id, state: "queued" } });
+      expect(tellLocal).toHaveBeenCalledWith(expect.objectContaining({ id: dir!.id }), "done", run.id);
+      for (const thread of [old!, gone!]) expect(await ask({ action: "tell", thread: thread.id, text: "done" })).toEqual({ error: expect.stringMatching(/^Not delivered: that thread is a past Director chat/) });
+      level = "read";
+      expect(await ask({ action: "tell", thread: dir!.id, text: "done" })).toEqual({ error: expect.stringMatching(/not messaging/) });
+      level = "full";
+      for (const action of ["read", "queue_list", "stop"]) expect(await ask({ action, thread: dir!.id })).toEqual({ error: expect.stringMatching(GONE) });
+      // The plugin's Local fallback is the Director too: after a switch to Local, which parks the Cloud chat as
+      // `threadId`, and during an Auto fallback or a move to Cloud. Pinned to Cloud, a Local chat is parked.
+      const save = (state: object, environment: string) => {
+        setPluginKvValue(harness.db, DIRECTOR_PLUGIN_ID, "state", JSON.stringify(state));
+        setPluginKvValue(harness.db, DIRECTOR_PLUGIN_ID, "config", JSON.stringify({ environment }));
+      };
+      for (const environment of ["local", "auto"]) {
+        save({ threadId: "thr_cloudchat", fallbackThreadId: dir!.id, migratingFromThreadId: environment === "auto" ? dir!.id : null }, environment);
+        expect(await ask({ action: "tell", thread: dir!.id, text: "done" })).toMatchObject({ output: { id: dir!.id, state: "queued" } });
+      }
+      save({ threadId: "thr_cloudchat", fallbackThreadId: dir!.id }, "cloud");
+      expect(await ask({ action: "tell", thread: dir!.id, text: "done" })).toEqual({ error: expect.stringMatching(/^Not delivered: that Director chat is parked/) });
+      expect(tellLocal).toHaveBeenCalledTimes(3);
     } finally { service.stop(); }
   });
 }, 30_000);

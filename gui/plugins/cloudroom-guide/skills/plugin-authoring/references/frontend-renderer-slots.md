@@ -67,6 +67,28 @@ openWorkspaceFile }` — register a leaf
   rather than trusting paths. Reference implementation:
   `plugins/inline-vis` (the sidebar's path-shaped, sandboxed worktree
   iframe preview, including relative assets and normal web loading).
+- `experimental_codeFenceRenderer` → draws fenced code blocks of your own
+  languages in agent replies. Registration: `{ id, languages, component }`,
+  with lowercase `languages` such as `["chart"]`. Your component keeps its
+  state while the reply streams in. Props: `code` so far, `language`,
+  `status` (`"streaming"`, `"closed"`, or `"unclosed"` after an interrupted
+  reply), `index` among the blocks of that language in the message, `message`,
+  and `Original`, Cloudroom's own code block. Render `Original` until `code`
+  is complete or when it does not parse. Cloudroom's block also shows when
+  your component throws and when two plugins claim one language. `draft` and
+  `choices` stay Cloudroom's.
+
+  ```tsx
+  app.slots.experimental_codeFenceRenderer({
+    id: "chart",
+    languages: ["chart"],
+    component: ({ code, status, Original }) =>
+      status === "streaming" ? <Original /> : <Chart source={code} />,
+  });
+  ```
+
+  Experimental: see `docs/api_to_audit.md`.
+
 - `messageAction` → an action on chat messages: an icon button in the
   per-message action bar (user and assistant messages) and an entry in the
   assistant-message text-selection menu. Host-rendered chrome, no plugin

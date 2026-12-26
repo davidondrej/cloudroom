@@ -46,8 +46,10 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // `apart`: the Partner card and the invite ticket both ask to bring people, so one waits APART_DAYS after the other. Not
 // longer: the Partner card is back after 14 days, and the ticket would never get a turn.
 // `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+// `gift` says free credits landed. The website opens its showing when it adds them, and it stays until closed.
 const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
   invite: {},
+  gift: {},
   call: { everyDays: 3 },
   checklist: {},
   wrapped: {},

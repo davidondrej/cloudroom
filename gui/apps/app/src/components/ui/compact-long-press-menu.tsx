@@ -25,6 +25,7 @@ const claimedPressEvents = new WeakSet<Event>();
 
 interface CompactLongPressMenuProps {
   children: ReactNode;
+  disabled?: boolean;
   items: ReactNode;
   label: string;
   onOpenChange?: (open: boolean) => void;
@@ -46,6 +47,7 @@ function cancelPress(state: GestureState): void {
 
 export function CompactLongPressMenu({
   children,
+  disabled = false,
   items,
   label,
   onOpenChange,
@@ -66,6 +68,14 @@ export function CompactLongPressMenu({
     return () => cancelPress(gesture);
   }, []);
 
+  // A drag can start during the press, or with the menu already open.
+  useEffect(() => {
+    if (!disabled) return;
+    cancelPress(gestureRef.current);
+    setMenu((prev) => ({ ...prev, open: false }));
+    onOpenChangeRef.current?.(false);
+  }, [disabled]);
+
   const openMenu = (suppressNextClick: boolean) => {
     const gesture = gestureRef.current;
     cancelPress(gesture);
@@ -84,6 +94,7 @@ export function CompactLongPressMenu({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLElement>) => {
     if (
+      disabled ||
       (event.pointerType !== "touch" && event.pointerType !== "pen") ||
       !event.isPrimary ||
       claimedPressEvents.has(event.nativeEvent)
@@ -122,7 +133,7 @@ export function CompactLongPressMenu({
   };
 
   const handleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
-    if (event.defaultPrevented) return;
+    if (disabled || event.defaultPrevented) return;
     event.preventDefault();
     openMenu(gestureRef.current.press !== null);
   };

@@ -9,6 +9,14 @@ import { PluginNewThreadComposer } from "@/components/plugin/PluginNewThreadComp
 import { PluginPermissionModePicker } from "@/components/plugin/PluginPermissionModePicker";
 import { PluginProviderModelPicker } from "@/components/plugin/PluginProviderModelPicker";
 import { PluginSourceCode } from "@/components/plugin/PluginSourceCode";
+import {
+  PluginThreadActionsContextMenu,
+  PluginThreadActionsMenu,
+} from "@/components/plugin/PluginThreadActionsMenu";
+import {
+  usePluginThreadActionRegistrations,
+  usePluginThreadActions,
+} from "@/components/plugin/plugin-thread-actions";
 import { PluginThreadChat } from "@/components/plugin/PluginThreadChat";
 import { PluginUrlLink } from "@/components/plugin/PluginUrlLink";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
@@ -82,6 +90,8 @@ export const pluginSdkAppImplementation = {
   experimental_ProviderIcon: ProviderIcon,
   experimental_ProviderModelPicker: PluginProviderModelPicker,
   experimental_SourceCode: PluginSourceCode,
+  experimental_ThreadActionsContextMenu: PluginThreadActionsContextMenu,
+  experimental_ThreadActionsMenu: PluginThreadActionsMenu,
 
   useComposer,
   useComposerView,
@@ -103,6 +113,8 @@ export const pluginSdkAppImplementation = {
   experimental_useSidebarThreadPullRequest: sidebar.useSidebarThreadPullRequest,
   experimental_useSidebarThreadSplit: sidebar.useSidebarThreadSplit,
   experimental_useSidebarThreads: sidebar.useSidebarThreads,
+  experimental_useThreadActionRegistrations: usePluginThreadActionRegistrations,
+  experimental_useThreadActions: usePluginThreadActions,
   experimental_useThreadVoice: usePluginThreadVoice,
 
   // BB's names. Plugins made for BB must keep working (ADR 0183).

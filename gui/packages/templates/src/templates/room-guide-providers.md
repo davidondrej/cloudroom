@@ -37,10 +37,10 @@ default by that provider on the target machine (falling back to the first
 catalog model when none is marked).
 
 `room-cli provider models acp-cursor --restart` (or any `acp-*` provider, `codex`,
-`pi`) restarts that provider's model-discovery process and reloads its models. It
-preserves conversation threads, credentials, and project files. Use it when model
-loading fails, or when the model list looks stale after a CLI upgrade, a Pi
-`models.json` edit, or an `opencode.json` provider change; it does not
+`pi`, `claude-code`) restarts that provider's model-discovery process and reloads
+its models. It preserves conversation threads, credentials, and project files.
+Use it when model loading fails, or when the model list looks stale after a CLI
+upgrade, a Pi `models.json` edit, or an `opencode.json` provider change; it does not
 repair login or installation problems. Other providers must explicitly support
 this action. OpenCode and Kilo Code list models per project, since a project's
 `opencode.json` can hide providers. `provider models` lists the calling thread's
@@ -48,7 +48,10 @@ project; pass `--project <id>` for another project, or `--environment <id>`.
 
 Model lists answer from the machine's last stored list while a background
 refresh runs, so a list can be hours old. A provider whose refresh keeps
-failing or timing out keeps answering from its last stored list.
+failing or timing out keeps answering from its last stored list. After a CLI
+upgrade in a terminal, the next read lists again: on this computer when the
+CLI file changed, on any machine once `room-cli updates status` (or the app)
+sees a new version, and everywhere after `room-cli settings reload`.
 
 Provider-native memory can be controlled from each harness's Settings page
 (Settings → Agents → Harness → ⋯ → Settings…, or Settings → Plugins). Codex memory controls

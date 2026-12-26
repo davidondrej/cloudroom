@@ -238,6 +238,8 @@ export type TelemetryEvent =
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
   /** "Do this every day at 9:00?" under a finished Cloud thread (docs/scopes/loops.md). */
   | { name: "loop_offer"; properties: { action: "shown" | "accepted" | "dismissed" } }
+  /** `reviewer`: the clicked button's agent. */
+  | { name: "review_offer"; properties: { action: "shown" | "accepted" | "dismissed"; reviewer?: string } }
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
@@ -269,7 +271,7 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. `friend` is the
  *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
  *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page"] as const;
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];

@@ -154,6 +154,35 @@ app.slots.experimental_projectAction({
 });
 ```
 
+### An item in every thread's menu
+
+`app.slots.experimental_threadAction` adds an item to the thread's ⋯ menu, its
+right-click menu, and the phone drawer. Plugin items have their own section,
+sorted by `group`, then `order`. Return `null` from `item` to hide it, or
+`choices` for a submenu.
+
+```tsx
+app.slots.experimental_threadAction({
+  id: "mute",
+  title: "Mute",
+  icon: "BellOff",
+  group: experimental_THREAD_ACTION_GROUPS.state,
+  useData: () => useMutedThreads(),
+  item: ({ thread, data }) => ({
+    label: data.has(thread.id) ? "Unmute" : "Mute",
+    icon: "BellOff",
+    run: () => toggleMute(thread.id),
+  }),
+});
+```
+
+`useData` is a hook that runs once for the whole app. Load there, so the item
+is ready before the menu opens. It gets the `threadIds` with a menu on screen.
+`item` must be pure.
+
+A plugin that draws the thread list itself opens Cloudroom's own menu with
+`experimental_ThreadActionsMenu` and `experimental_ThreadActionsContextMenu`.
+
 ### A control in the thread header
 
 `app.slots.experimental_threadHeaderAction` renders a component in the thread

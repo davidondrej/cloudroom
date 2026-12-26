@@ -8,10 +8,7 @@ import {
 } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
 import { setAppIcons } from "@cloudroom/shared-ui/icon-registry";
 
-type Collected = Omit<
-  CollectedPluginAppRegistrations,
-  "contentScripts" | "threadActions"
->;
+type Collected = Omit<CollectedPluginAppRegistrations, "contentScripts">;
 type Lists = {
   [K in keyof Collected]: readonly Collected[K][number][] | undefined;
 };
@@ -33,18 +30,20 @@ type Slot<Registration> = Registration & {
   generation: number;
 };
 type ReshapedKind =
-  | "codeFenceRenderers"
   | "commandPaletteActions"
   | "experimentalSidebarFooterItems"
   | "sidebarFooterActions";
+type Command<Target> = Extract<
+  CollectedPluginCommandRegistration,
+  { target: Target }
+>;
 export type PluginSlotSnapshot = {
   readonly [K in Exclude<keyof Collected, ReshapedKind>]: readonly Slot<
     Collected[K][number]
   >[];
 } & {
-  readonly commandPaletteActions: readonly Slot<
-    Extract<CollectedPluginCommandRegistration, { target: "app" }>
-  >[];
+  readonly commandPaletteActions: readonly Slot<Command<"app">>[];
+  readonly composerCommands: readonly Slot<Command<"composer">>[];
   readonly sidebarFooterItems: readonly Slot<CollectedSidebarFooterItem>[];
 };
 type Kind = keyof PluginSlotSnapshot;
@@ -54,7 +53,9 @@ type Entries = Record<Kind, readonly Slot<object>[]>;
 export type ExperimentalAppOverlaySlot = SlotOf<"appOverlays">;
 export type ExperimentalSidebarNavigationSlot =
   SlotOf<"experimentalSidebarNavigations">;
+export type PluginCodeFenceRendererSlot = SlotOf<"codeFenceRenderers">;
 export type PluginCommandPaletteActionSlot = SlotOf<"commandPaletteActions">;
+export type PluginComposerCommandSlot = SlotOf<"composerCommands">;
 export type PluginComposerCustomizationSlot = SlotOf<"composerCustomizations">;
 export type PluginDiffRendererSlot = SlotOf<"diffRenderers">;
 export type PluginFileOpenerSlot = SlotOf<"fileOpeners">;
@@ -68,6 +69,7 @@ export type PluginPendingInteractionSlot = SlotOf<"pendingInteractions">;
 export type PluginSettingsSectionSlot = SlotOf<"settingsSections">;
 export type PluginSidebarFooterItemSlot = SlotOf<"sidebarFooterItems">;
 export type PluginSourceCodeRendererSlot = SlotOf<"sourceCodeRenderers">;
+export type PluginThreadActionSlot = SlotOf<"threadActions">;
 export type PluginThreadListSlot = SlotOf<"threadLists">;
 export type PluginThreadPanelActionSlot = SlotOf<"threadPanelActions">;
 export type PluginTimelineRendererSlot = SlotOf<"timelineRenderers">;
@@ -84,15 +86,18 @@ export const EMPTY_PLUGIN_SLOT_SNAPSHOT: PluginSlotSnapshot = {
   sidebarFooterItems: [],
   experimentalSidebarNavigations: [],
   threadLists: [],
+  threadActions: [],
   threadHeaderActions: [],
   projectActions: [],
   browserToolbarActions: [],
   fileOpeners: [],
   sourceCodeRenderers: [],
   diffRenderers: [],
+  codeFenceRenderers: [],
   messageDirectives: [],
   messageActions: [],
   commandPaletteActions: [],
+  composerCommands: [],
   providerIcons: [],
   icons: [],
   timelineRenderers: [],
@@ -119,32 +124,15 @@ function perKind(list: (kind: Kind) => readonly Slot<object>[]): Entries {
   return entries;
 }
 
-function warnUnsupported(pluginId: string, set: PluginRegistrationSet): void {
-  const ignored = [
-    ...(set.commandPaletteActions ?? [])
-      .filter((action) => action.target === "composer")
-      .map((action) => `composer command "${action.id}"`),
-    ...(set.codeFenceRenderers ?? []).map(
-      (renderer) => `code fence renderer "${renderer.id}"`,
-    ),
-    ...(set.composerCustomizations ?? [])
-      .flatMap((customization) => customization.sendMenu ?? [])
-      .map((item) => `send menu item "${item.id}"`),
-  ];
-  for (const registration of ignored) {
-    console.warn(
-      `plugin ${pluginId}: ${registration} ignored — not supported in Cloudroom yet`,
-    );
-  }
-}
-
 /** Entries are made once per set, never per read: React compares them by identity. */
 function toEntries(pluginId: string, set: PluginRegistrationSet): Entries {
-  warnUnsupported(pluginId, set);
   const lists: Partial<Record<Kind, readonly object[]>> = {
     ...set,
     commandPaletteActions: set.commandPaletteActions?.filter(
       (action) => action.target === "app",
+    ),
+    composerCommands: set.commandPaletteActions?.filter(
+      (action) => action.target === "composer",
     ),
     sidebarFooterItems: getCollectedSidebarFooterItems(set) ?? [
       ...set.sidebarFooterActions.map(adaptSidebarFooterAction),

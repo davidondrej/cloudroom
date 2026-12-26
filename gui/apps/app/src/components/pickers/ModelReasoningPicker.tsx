@@ -195,8 +195,15 @@ type ModelNavRow =
   | { kind: "more-toggle" };
 
 const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
+const GLM_5_4 = "uncensored/glm-5-4-uncensored";
 const CLOUDROOM_AUTO = "cloudroom/cloudroom-agent";
-const FLASH_1214_NEW_UNTIL = Date.parse("2026-12-21T22:00:00Z");
+const GLM_5_4_NEW_UNTIL = Date.parse("2027-01-02T21:00:00Z");
+
+function modelNewUntil(option: ModelPickerOption): number | null {
+  const parsed = option.modelInfo?.newUntil ? Date.parse(option.modelInfo.newUntil) : Number.NaN;
+  if (Number.isFinite(parsed)) return parsed;
+  return option.value === GLM_5_4 ? GLM_5_4_NEW_UNTIL : null;
+}
 
 export function buildModelNavRows({
   modelOptions,
@@ -747,13 +754,24 @@ export function ModelReasoningPicker({
   const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
   const uncensored = activeProviderId === "uncensored";
   const cloudroom = activeProviderId === "cloudroom-agent";
-  const [flashIsNew, setFlashIsNew] = useState(() => Date.now() < FLASH_1214_NEW_UNTIL);
+  const [badgeNow, setBadgeNow] = useState(Date.now);
+  const nextBadgeExpiry = useMemo(() => {
+    if (!open) return null;
+    let earliest: number | null = null;
+    for (const option of [...filteredModelOptions, ...filteredMoreModelOptions]) {
+      const until = modelNewUntil(option);
+      if (until !== null && until > badgeNow && (earliest === null || until < earliest)) {
+        earliest = until;
+      }
+    }
+    return earliest;
+  }, [open, filteredModelOptions, filteredMoreModelOptions, badgeNow]);
   useEffect(() => {
-    if (!open || !uncensored || !flashIsNew) return;
-    const timer = setTimeout(() => setFlashIsNew(false), FLASH_1214_NEW_UNTIL - Date.now());
+    if (nextBadgeExpiry === null) return;
+    const delay = Math.min(Math.max(0, nextBadgeExpiry - Date.now()), 2_147_483_647);
+    const timer = setTimeout(() => setBadgeNow(Date.now()), delay);
     return () => clearTimeout(timer);
-  }, [open, uncensored, flashIsNew]);
-  const newModelId = uncensored && flashIsNew ? FLASH_1214 : null;
+  }, [nextBadgeExpiry]);
   const pinnedModelId = uncensored ? FLASH_1214 : cloudroom ? CLOUDROOM_AUTO : null;
   const navRows = useMemo(() => {
     const rows = buildModelNavRows({
@@ -1671,6 +1689,7 @@ export function ModelReasoningPicker({
                             previewSelectionBlocked ||
                             (Boolean(activeModelSwitchDisabledReason) &&
                               !isSelected);
+                          const newUntil = modelNewUntil(option);
                           return (
                             <Fragment key={option.value}>
                               <MenuRowButton
@@ -1685,7 +1704,7 @@ export function ModelReasoningPicker({
                                 emphasizeLabel={cloudroom}
                                 qualifier={option.routeProviderId}
                                 parameterCount={uncensored ? undefined : option.parameterCount}
-                                isNew={option.value === newModelId}
+                                isNew={newUntil !== null && badgeNow < newUntil}
                                 modelInfo={cloudroom ? undefined : option.modelInfo}
                                 local={local}
                                 selected={isSelected}

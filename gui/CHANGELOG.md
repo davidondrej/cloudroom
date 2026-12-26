@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 224
+
+Another AI model reviews your code (2026-12-26)
+
+### Changes
+
+- After longer coding work, one click asks a model from another AI lab to review what your agent changed.
+- ChatGPT, Claude, and any other AI agent can start and check your Cloud threads through the new Cloudroom MCP.
+- Plugins can add shortcuts, popups, send options, and thread menu items, and draw their own code blocks in replies.
+- The File Editor keeps your unsaved text when you switch files, tabs, or threads.
+- Security fixes.
+
 ## 223
 
 Upload files up to 50 GB (2026-12-26)

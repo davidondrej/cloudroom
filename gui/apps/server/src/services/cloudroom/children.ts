@@ -6,6 +6,7 @@ import {
   COMPUTER,
   DIRECTOR_PLUGIN_ID,
   directorSenderNote,
+  isMentionableHiddenThread,
   rawThreadIdSchema,
   reasoningLevelSchema,
   serviceTierSchema,
@@ -37,7 +38,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, ancestorsHold, chatAnswer, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -532,7 +533,7 @@ export class CloudChildren {
         // once the website refused or didn't know it (Core's `via_app`), so only as `threadRequest` would allow it. Nor
         // one whose sandbox its own doesn't hold, which is outside its tree, as on the website (#5045).
         const text = input.action === "tell" ? input.text : undefined;
-        if (child && text && await this.servable(child.id, look)) {
+        if (child && text && await this.servable(child.id, look, "tell")) {
           await this.outsideRefusal(parent, "tell", child, look)
             .then((refusal) => {
               if (refusal) throw new ApiError(403, "thread_access", refusal);
@@ -671,7 +672,7 @@ export class CloudChildren {
     const request = parsed.data, home = this.rt.isHome(parent.threadId);
     // Each thread's row and sandbox are read once for this request (`reachLookup`).
     const look = reachLookup(this.rt, parent);
-    const held = request.action === "search" ? null : await this.servable(request.thread, look);
+    const held = request.action === "search" ? null : await this.servable(request.thread, look, request.action);
     // A search adds this computer's Local threads wherever the thread was started; a thread no computer holds gets
     // its answer from home.
     if (!held && !home && request.action !== "search") return;
@@ -756,10 +757,10 @@ export class CloudChildren {
 
   /** A thread only this computer serves (ADR 0286): a Local one, or a subagent sharing its parent's sandbox under the
    *  signed-in account. The website answers for every other Cloud thread, so one it doesn't know is never read here:
-   *  it may be another account's, or deleted. */
-  private async servable(threadId: string, look: ReachLookup) {
+   *  it may be another account's, or deleted. Of hidden threads, only a tell reaches a Director chat (#5179). */
+  private async servable(threadId: string, look: ReachLookup, action: ThreadRequest["action"]) {
     const target = this.rt.host.getThread(threadId);
-    if (!target || target.deletedAt || target.visibility === "hidden") return null;
+    if (!target || target.deletedAt || (target.visibility === "hidden" && (action !== "tell" || !isMentionableHiddenThread(target)))) return null;
     const saved = look.row(target.id, target);
     if (target.executionTarget !== "cloud") return target;
     return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
@@ -781,6 +782,8 @@ export class CloudChildren {
   }
 
   private async tellOther(sender: string, target: Thread, said: string, id: string) {
+    const director = directorRefusal(this.rt.host.db, target);
+    if (director) throw new ApiError(409, "director_chat", director);
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
     // An older Core passes an agent's words on as they were written.
     const text = defuseInstructions(said);

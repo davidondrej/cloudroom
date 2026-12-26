@@ -80,6 +80,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Prompt suggestions", "predict next prompt ghost text tab autocomplete"],
     ["Prompt suggestion model", "predict next prompt sonnet haiku luna helium antigravity model"],
     ["Skill suggestions", "save as skill card repeat workflow hint nudge"],
+    ["Review buttons", "code review second opinion another model gpt opus gemini offer"],
     ["Collapse finished turns", "timeline worked for flat expand fold"],
     ["Default thread followup behavior", "queue steer enter follow up message"],
   ]),
@@ -208,6 +209,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Show Ultra effort levels", "ultracode ultra reasoning effort thinking parallel agents codex claude"],
   ]),
   ...entries("connectors", "Connectors", [
+    ["Use Cloudroom from any AI agent", "cloudroom mcp server hosted grok bot grokbot chatgpt dot claude hermes openclaw telegram outside external agent app phone remote control"],
     ["Popular connectors", "connectors mcp oauth auth gateway integrations apps tools linear notion stripe supabase vercel sentry posthog cloudflare atlassian neon clickup granola context7 deepwiki"],
     ["Custom MCP server", "connectors add mcp url api key header sse streamable http"],
     ["Connected", "connectors mcp oauth reconnect refresh remove tools"],

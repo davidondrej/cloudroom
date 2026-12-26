@@ -192,7 +192,7 @@ const raw = String.raw;
 // Keys with a known start. Each also matches unfinished at the end of the text, so a key is covered while it streams in.
 const TOKENS = [
   raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`,
-  raw`\b(?:(?:sk|rk|pk)_(?:live|test)_|sk-|github_pat_|glpat-|xox[abeprs]-|crk_|xai-|sb_secret_|whsec_|polar_(?:oat|pat)_|tskey-)(?:[\w.-]{12,}|[\w.-]*$)`,
+  raw`\b(?:(?:sk|rk|pk)_(?:live|test)_|sk-|github_pat_|glpat-|xox[abeprs]-|cr[km]_|xai-|sb_secret_|whsec_|polar_(?:oat|pat)_|tskey-)(?:[\w.-]{12,}|[\w.-]*$)`,
   // After these starts a key is letters and digits only, unlike npm_package_version or hf_hub_download.
   raw`\b(?:gh[pousr]_|npm_|hf_|gsk_|sbp_)(?:[A-Za-z0-9]{20,}|[A-Za-z0-9]*$)`,
   raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`,

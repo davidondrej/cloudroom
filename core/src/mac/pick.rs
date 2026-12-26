@@ -86,7 +86,7 @@ pub struct Answer {
 }
 /// The app also answers no by itself, with no card, for a thread that can't be unlocked (`followAccessUnlock` in
 /// computer-picks.ts), and Core can't tell the two apart.
-const NOT_GIVEN: &str = "This thread did not get that access. Either the user said no on the card in the chat, or Cloudroom refused without asking them, as it does for a thread with an Organization's shared Cloud environment. Do not assume the user said no. Continue without it.";
+const NOT_GIVEN: &str = "This thread did not get that access. Either the user said no on the card in the chat, or Cloudroom refused without asking them, as it does for a security scan or a thread in a named Cloud environment. Do not assume the user said no. Continue without it.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

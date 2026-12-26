@@ -6,6 +6,8 @@ import {
   resolveComposerDraftObservers,
   resolveComposerEditorEffects,
   resolveComposerPlusMenuItems,
+  resolveComposerPopups,
+  resolveComposerSendMenuItems,
 } from "@/lib/plugins/resolvers";
 import {
   EMPTY_PLUGIN_SLOT_SNAPSHOT,
@@ -14,70 +16,47 @@ import {
   type PluginComposerCustomizationSlot,
 } from "@/lib/plugins/slots";
 
-type ScopeKindOrNull = PluginComposerScope["kind"] | null;
+type ScopeKind = PluginComposerScope["kind"];
 
-const EMPTY_ARRAY: never[] = [];
-const EMPTY_EDITOR_STATE = { effects: [], observers: [] };
-
-function readComposerCustomizations(): readonly PluginComposerCustomizationSlot[] {
-  return getPluginSlotSnapshot().composerCustomizations;
+/** What plugins add to one kind of composer. Null: this composer shows nothing of theirs. */
+function createContributionHook<Contributions>(
+  resolve: (
+    slots: readonly PluginComposerCustomizationSlot[],
+    scopeKind: ScopeKind,
+  ) => Contributions,
+) {
+  const nothing = resolve([], "thread");
+  return function useContributions(scopeKind: ScopeKind | null): Contributions {
+    const slots = useSyncExternalStore(
+      subscribePluginSlots,
+      () => getPluginSlotSnapshot().composerCustomizations,
+      () => EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations,
+    );
+    return useMemo(
+      () => (scopeKind === null ? nothing : resolve(slots, scopeKind)),
+      [scopeKind, slots],
+    );
+  };
 }
 
-function readServerComposerCustomizations(): readonly PluginComposerCustomizationSlot[] {
-  return EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations;
-}
-
-function useComposerCustomizations() {
-  return useSyncExternalStore(
-    subscribePluginSlots,
-    readComposerCustomizations,
-    readServerComposerCustomizations,
-  );
-}
-
-export function useResolvedComposerActions(scopeKind: ScopeKindOrNull) {
-  const slots = useComposerCustomizations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? EMPTY_ARRAY
-        : resolveComposerActions(slots, scopeKind),
-    [scopeKind, slots],
-  );
-}
-
-export function useResolvedComposerBanners(scopeKind: ScopeKindOrNull) {
-  const slots = useComposerCustomizations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? EMPTY_ARRAY
-        : resolveComposerBanners(slots, scopeKind),
-    [scopeKind, slots],
-  );
-}
-
-export function useResolvedComposerPlusMenuItems(scopeKind: ScopeKindOrNull) {
-  const slots = useComposerCustomizations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? EMPTY_ARRAY
-        : resolveComposerPlusMenuItems(slots, scopeKind),
-    [scopeKind, slots],
-  );
-}
-
-export function useResolvedComposerEditor(scopeKind: ScopeKindOrNull) {
-  const slots = useComposerCustomizations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? EMPTY_EDITOR_STATE
-        : {
-            effects: resolveComposerEditorEffects(slots, scopeKind),
-            observers: resolveComposerDraftObservers(slots, scopeKind),
-          },
-    [scopeKind, slots],
-  );
-}
+export const useResolvedComposerActions = createContributionHook(
+  resolveComposerActions,
+);
+export const useResolvedComposerBanners = createContributionHook(
+  resolveComposerBanners,
+);
+export const useResolvedComposerPlusMenuItems = createContributionHook(
+  resolveComposerPlusMenuItems,
+);
+export const useResolvedComposerSendMenuItems = createContributionHook(
+  resolveComposerSendMenuItems,
+);
+export const useResolvedComposerPopups = createContributionHook(
+  resolveComposerPopups,
+);
+export const useResolvedComposerEditor = createContributionHook(
+  (slots, scopeKind) => ({
+    effects: resolveComposerEditorEffects(slots, scopeKind),
+    observers: resolveComposerDraftObservers(slots, scopeKind),
+  }),
+);

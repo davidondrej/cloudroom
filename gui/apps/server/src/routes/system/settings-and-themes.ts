@@ -457,6 +457,14 @@ export function registerSystemSettingsAndThemeRoutes(
         error instanceof Error ? error.message : String(error),
       );
     }
+    // Agent CLIs upgraded in a terminal: list models again and recheck versions (#5223).
+    deps.lifecycleDedupers.providerModelCatalogs.relistAll();
+    for (const hostId of deps.hub.listConnectedHostIds()) {
+      deps.hub.notifyHost(hostId, [
+        "provider-cli-status-changed",
+        "provider-model-catalog-changed",
+      ]);
+    }
     return context.json({ ok: true });
   });
 

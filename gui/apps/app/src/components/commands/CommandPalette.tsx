@@ -182,12 +182,13 @@ export function CommandPalette({
     readonly PluginSettingsCandidate[]
   >([]);
   const pluginSlots = usePluginSlots();
+  const { commandPaletteActions, composerCommands } = pluginSlots;
   const pluginCommandIds = useMemo(
     () =>
-      pluginSlots.commandPaletteActions.map((command) =>
+      [...commandPaletteActions, ...composerCommands].map((command) =>
         pluginCommandId(command.pluginId, command.id),
       ),
-    [pluginSlots.commandPaletteActions],
+    [commandPaletteActions, composerCommands],
   );
   const pluginShortcuts = useAppCommandShortcuts(pluginCommandIds);
   const sections = useSettingsNavSections(pluginSlots.fileOpeners);
@@ -237,23 +238,37 @@ export function CommandPalette({
         dispatch: runner.dispatch,
         shortcuts,
       }),
-      ...buildPluginPaletteActions({
-        slots: pluginSlots.commandPaletteActions,
-        threadId,
-        projectId,
-        openThreadPanel: getActiveThreadPanelOpener(),
-      }).map((action) => ({
+      ...[
+        ...buildPluginPaletteActions({
+          slots: commandPaletteActions,
+          threadId,
+          projectId,
+          openThreadPanel: getActiveThreadPanelOpener(),
+        }),
+        ...composerCommands.flatMap(({ id, pluginId, title }) => {
+          const command = pluginCommandId(pluginId, id);
+          // Picked by hand, it also runs when another text field had the caret.
+          const composer =
+            target instanceof Element
+              ? target.closest("[data-composer-key]")
+              : null;
+          const run = () => void runner.dispatch(command, composer);
+          return runner.isCommandAvailable(command, target)
+            ? { group: "Plugins", id: command, run, shortcut: null, title }
+            : [];
+        }),
+      ].map((action) => ({
         ...action,
         shortcut:
           pluginShortcuts.get(pluginCommandIdSchema.parse(action.id)) ?? null,
       })),
     ],
     [
+      commandPaletteActions,
+      composerCommands,
       projectId,
-      pluginSlots.commandPaletteActions,
       pluginShortcuts,
-      runner.dispatch,
-      runner.isCommandAvailable,
+      runner,
       shortcuts,
       threadId,
     ],

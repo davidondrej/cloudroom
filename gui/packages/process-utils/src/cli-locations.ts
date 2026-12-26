@@ -135,6 +135,36 @@ export function isClaudeNpmPlaceholder(candidate: string): boolean {
   }
 }
 
+/**
+ * When the CLI at `path` last changed on disk, without running it: the newest
+ * time on the link or shim itself and on the file it leads to. An in-place
+ * upgrade moves it forward, even through a native `versions/` symlink, a
+ * Homebrew link, npm's Windows `.cmd` shim, or an installer that keeps mtimes
+ * (ctime and birth time still move). A time in the future is skipped, so a
+ * skewed file can't make every check look changed. Null when it can't be read.
+ */
+export function cliChangedAt(path: string): number | null {
+  try {
+    const shim = resolveWindowsShim({ command: path, args: [] });
+    const now = Date.now();
+    let newest = 0;
+    for (const file of new Set([
+      path,
+      realpathSync(path),
+      shim.args[0] ?? shim.command,
+    ])) {
+      const { mtimeMs, ctimeMs, birthtimeMs } = lstatSync(file);
+      // Whole milliseconds, like Date.now(): a file written this millisecond isn't in the future.
+      for (const time of [mtimeMs, ctimeMs, birthtimeMs].map(Math.floor)) {
+        if (time <= now) newest = Math.max(newest, time);
+      }
+    }
+    return newest;
+  } catch {
+    return null;
+  }
+}
+
 function homeDir(env: NodeJS.ProcessEnv): string {
   return env.HOME?.trim() || homedir();
 }

@@ -1492,6 +1492,7 @@ export interface PluginProviderFallbackModel {
       output: number;
       cachedInput?: number;
     };
+    newUntil?: string;
   };
 }
 

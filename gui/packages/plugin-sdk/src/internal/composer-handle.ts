@@ -57,7 +57,6 @@ export interface ComposerHandleTarget {
 export interface ComposerHandleController {
   pluginId: string;
   target: ComposerHandleTarget;
-  mentionText(mention: ComposerMention): string;
   setTextEffect(effect: PluginComposerTextEffect | null): void;
   setInputLock(locked: boolean): void;
   onSubmitted(listener: () => void): () => void;
@@ -118,9 +117,38 @@ function validProviderId(provider: string): string | null {
   return trimmed.length === 0 || trimmed.includes(":") ? null : trimmed;
 }
 
-function insertValue(
+/** What a draft's text holds where a mention shows as a pill. */
+function mentionText(mention: ComposerMention): string {
+  switch (mention.kind) {
+    case "thread":
+      return `@thread:${mention.threadId}`;
+    case "project":
+      return `@project:${mention.projectId}`;
+    case "section":
+      return `@section:${mention.sectionId}`;
+    case "command":
+      return `${mention.trigger}${mention.name}`;
+    case "plugin":
+    case "attachment":
+      return `@${mention.label}`;
+    case "path": {
+      const displayPath =
+        mention.source === "thread-storage"
+          ? `thread-storage:${mention.path}`
+          : mention.path;
+      const suffix =
+        mention.entryKind === "directory" && !displayPath.endsWith("/")
+          ? "/"
+          : "";
+      return `@${displayPath}${suffix}`;
+    }
+  }
+}
+
+/** The text and mentions that `insert` puts into a draft. */
+export function composerInsertValue(
   parts: ComposerInsertPart | readonly ComposerInsertPart[],
-  controller: ComposerHandleController,
+  pluginId: string,
 ): ComposerDraft {
   const list: readonly ComposerInsertPart[] = Array.isArray(parts)
     ? parts
@@ -145,13 +173,13 @@ function insertValue(
         to: 0,
         label: part.label.trim() || part.id,
         kind: "plugin",
-        pluginId: controller.pluginId,
+        pluginId,
         provider,
         id: part.id,
         icon: null,
       };
     }
-    const serialized = controller.mentionText(mention);
+    const serialized = mentionText(mention);
     mentions.push({
       ...mention,
       from: text.length,
@@ -284,7 +312,7 @@ export function createComposerHandleBinding(
     options: ComposerInsertOptions = {},
   ) => {
     requireAvailable();
-    const value = insertValue(parts, controller);
+    const value = composerInsertValue(parts, controller.pluginId);
     const block = options.block === true;
     if ((options.at ?? "cursor") === "cursor") {
       if (!target().insertAtCursor(value, block)) {

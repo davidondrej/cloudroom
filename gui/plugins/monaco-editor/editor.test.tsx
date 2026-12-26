@@ -20,6 +20,7 @@ const mockEditor = vi.hoisted(() => ({
   onDidChangeModelContent: vi.fn(),
   addCommand: vi.fn(),
   updateOptions: vi.fn(),
+  saveViewState: vi.fn(),
   dispose: vi.fn(),
 }));
 
@@ -29,7 +30,7 @@ vi.mock("./src/monaco.js", async (orig) => {
   return {
     ...actual,
     loadMonacoRuntime: async () => ({
-      editor: { create: mockCreate, defineTheme: vi.fn() },
+      editor: { create: mockCreate, createModel: () => ({ dispose: vi.fn() }), defineTheme: vi.fn() },
       KeyMod: { CtrlCmd: 1 },
       KeyCode: { KeyS: 2 },
     }),

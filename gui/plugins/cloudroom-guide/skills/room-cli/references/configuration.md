@@ -35,7 +35,8 @@
 - Use `room-cli settings usage [--machine <id-or-name>]` for provider limits.
   `--host` is an alias for `--machine`.
 - Use `room-cli settings version [--force]` for release information.
-- Use `room-cli settings reload` to reload Cloudroom-managed configuration.
+- Use `room-cli settings reload` to reload Cloudroom-managed configuration. It
+  also lists provider models again, as after a CLI upgrade in a terminal.
 - These commands support `--json`.
 
 ## Agent Instructions

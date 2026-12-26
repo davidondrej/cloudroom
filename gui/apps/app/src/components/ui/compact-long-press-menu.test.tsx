@@ -110,6 +110,30 @@ describe("CompactLongPressMenu", () => {
     expect(onRowClick).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels the press when it gets disabled, like by a drag of the row", () => {
+    vi.useFakeTimers();
+    const onOpenChange = vi.fn();
+    const menu = (disabled: boolean) => (
+      <CompactViewportOverrideProvider isCompactViewport>
+        <CompactLongPressMenu
+          label="Thread actions"
+          items={null}
+          disabled={disabled}
+          onOpenChange={onOpenChange}
+        >
+          <p>Row</p>
+        </CompactLongPressMenu>
+      </CompactViewportOverrideProvider>
+    );
+    const { rerender } = render(menu(false));
+    touchPointerDown(screen.getByText("Row"));
+    rerender(menu(true));
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).not.toHaveBeenCalledWith(true);
+  });
+
   it("cancels the press when the finger moves or lifts early, and ignores mouse pointers", () => {
     vi.useFakeTimers();
     const { row, onOpenChange, onRowClick } = renderRow();

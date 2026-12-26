@@ -130,6 +130,9 @@ branches cloudroom creates after the change.
   room-cli settings version [--force]
   room-cli settings reload
 
+`room-cli settings reload` also lists every provider's models again on the
+next read and refreshes the app's CLI update status.
+
 `room-cli settings ai-services` shows the helper-inference and voice-transcription
 settings (`ROOM_INFERENCE`, `ROOM_INFERENCE_FALLBACK`, `ROOM_TRANSCRIPTION`, set in
 `config.json`) and the plugin-registered AI services they may name as

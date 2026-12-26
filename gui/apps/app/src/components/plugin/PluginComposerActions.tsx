@@ -6,7 +6,12 @@ import type {
 } from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
-import { DropdownMenuItem } from "@cloudroom/shared-ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -22,9 +27,12 @@ import {
 import { useComposer, useComposerView } from "@/lib/plugins/composer";
 import type {
   ResolvedComposerAction,
-  ResolvedComposerPlusMenuItem,
+  ResolvedComposerMenuItem,
 } from "@/lib/plugins/resolvers";
-import { useResolvedComposerActions } from "./composer-slot-hooks";
+import {
+  useResolvedComposerActions,
+  useResolvedComposerSendMenuItems,
+} from "./composer-slot-hooks";
 import { PluginIcon } from "./PluginIcon";
 import { PluginSlotMount } from "./PluginSlotMount";
 import {
@@ -41,9 +49,9 @@ interface ActionPluginBucket {
   readonly entries: ResolvedComposerAction[];
 }
 
-export type PluginComposerPlusMenuContribution = ResolvedComposerPlusMenuItem;
+export type PluginComposerMenuContribution = ResolvedComposerMenuItem;
 
-export interface PluginComposerPlusMenuSelection {
+export interface PluginComposerMenuSelection {
   restoreComposerFocus(): void;
   selectedElement: Element | null;
 }
@@ -242,7 +250,42 @@ export function ComposerActionsSlot({
   );
 }
 
-function PlusMenuEntryInner({
+/** Other things to do with the draft than sending it now. Only plugins add any. */
+export function ComposerSendMenu() {
+  const view = useOptionalPluginComposerView();
+  const items = useResolvedComposerSendMenuItems(view?.scope.kind ?? null);
+  if (items.length === 0) return null;
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          aria-label="More ways to send"
+          className="h-8 w-5 rounded-full text-muted-foreground max-md:pointer-coarse:h-10 max-md:pointer-coarse:w-8"
+        >
+          <Icon name="ChevronDown" className="size-3.5" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="end"
+        side="top"
+        aria-label="More ways to send"
+        mobileTitle="More ways to send"
+      >
+        {items.map((contribution) => (
+          <PluginComposerMenuEntry
+            key={contribution.key}
+            contribution={contribution}
+          />
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function MenuEntryInner({
   pluginId,
   item,
   onSelected,
@@ -251,7 +294,7 @@ function PlusMenuEntryInner({
 }: {
   pluginId: string;
   item: ComposerPlusMenuItem;
-  onSelected(selection: PluginComposerPlusMenuSelection): void;
+  onSelected?(selection: PluginComposerMenuSelection): void;
   className?: string;
   iconClassName?: string;
 }) {
@@ -270,7 +313,7 @@ function PlusMenuEntryInner({
     } catch (failure) {
       const reason = formatPluginError(failure);
       console.error(
-        `[plugin:${pluginId}] composer plus-menu item "${item.id}" failed: ${reason}`,
+        `[plugin:${pluginId}] composer menu item "${item.id}" failed: ${reason}`,
         failure,
       );
       appToast.error("Plugin action failed", { description: reason });
@@ -283,7 +326,7 @@ function PlusMenuEntryInner({
       aria-description={item.description}
       className={className}
       onSelect={() => {
-        onSelected({
+        onSelected?.({
           restoreComposerFocus: () => composer.focus(),
           selectedElement: document.activeElement,
         });
@@ -300,14 +343,14 @@ function PlusMenuEntryInner({
   );
 }
 
-export function PluginComposerPlusMenuEntry({
+export function PluginComposerMenuEntry({
   contribution,
   onSelected,
   className,
   iconClassName,
 }: {
-  contribution: PluginComposerPlusMenuContribution;
-  onSelected(selection: PluginComposerPlusMenuSelection): void;
+  contribution: PluginComposerMenuContribution;
+  onSelected?(selection: PluginComposerMenuSelection): void;
   className?: string;
   iconClassName?: string;
 }) {
@@ -316,11 +359,11 @@ export function PluginComposerPlusMenuEntry({
     <PluginSlotMount
       key={key}
       pluginId={pluginId}
-      slotKind="composerPlusMenuItem"
+      slotKind="composerMenuItem"
       slotId={`${customizationId}/${item.id}`}
       crashFallback={<></>}
     >
-      <PlusMenuEntryInner
+      <MenuEntryInner
         pluginId={pluginId}
         item={item}
         onSelected={onSelected}

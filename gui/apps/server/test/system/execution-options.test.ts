@@ -991,6 +991,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "claude-code",
           code: "failed",
+          canRestart: true,
           detail: "Provider failed",
         });
         expect(response.models.map((model) => model.model)).toEqual([
@@ -1129,6 +1130,7 @@ describe("resolveSystemExecutionOptions", () => {
       expect(response.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "timeout",
+        canRestart: true,
         detail: "Model probe timed out",
       });
       expect(response.models.map((model) => model.model)).toEqual([

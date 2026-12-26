@@ -35,6 +35,7 @@ export const rpcContract = defineRpcContract({
         kind: z.literal("text"),
         content: z.string(),
         sha256: z.string(),
+        hostId: z.string().optional(),
         absolutePath: z.string(),
         relativePath: z.string(),
       }),
@@ -174,6 +175,7 @@ export default async function registerFileEditor(api: RoomPluginApi) {
         kind: "text" as const,
         content: data.content,
         sha256: data.sha256,
+        hostId: target.hostId,
         absolutePath: target.path,
         relativePath: lib.relative(target.rootPath, target.path) || lib.basename(target.path),
       };
@@ -205,7 +207,8 @@ export default async function registerFileEditor(api: RoomPluginApi) {
         ...target,
         content,
         contentEncoding: "utf8",
-        expectedSha256,
+        // Null comes from "Overwrite". Here it means any version, but files.write reads it as "must not exist yet".
+        expectedSha256: expectedSha256 ?? undefined,
       });
       return res.outcome === "written"
         ? { outcome: "written" as const, sha256: res.sha256 }
