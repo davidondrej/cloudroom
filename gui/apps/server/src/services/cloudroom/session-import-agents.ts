@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { existsSync, statSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -110,6 +110,8 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
   // Prefer each summary's own transcripts, CLI first. A file can contain only system messages,
   // so wait until after scanning to pick a copy and count each missing chat once.
   const byPath = new Map<string, (typeof rows)[number]>(), pending = new Map<string, string>();
+  const candidatePaths = new Set<string>();
+  const candidateEntries: Array<{ path: string; row: (typeof rows)[number] }> = [];
   for (const own of [true, false]) for (const row of rows) {
     if (typeof row.id !== "string" || !SAFE_ID.test(row.id) || (options.ids && !options.ids.has(row.id))) continue;
     const subagent = row.parentId?.trim() || (row.depth ?? 0) > 0;
@@ -120,9 +122,25 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
       const logs = join(root, "brain", row.id, ".system_generated", "logs");
       for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
         const path = join(logs, name);
-        if (!byPath.has(path) && existsSync(path)) byPath.set(path, row);
+        if (!candidatePaths.has(path)) {
+          candidatePaths.add(path);
+          candidateEntries.push({ path, row });
+        }
       }
     }
+  }
+  const existsFlags = new Array<boolean>(candidateEntries.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(16, candidateEntries.length) }, async () => {
+      while (!options.signal?.aborted && cursor < candidateEntries.length) {
+        const idx = cursor++;
+        existsFlags[idx] = await access(candidateEntries[idx]!.path).then(() => true, () => false);
+      }
+    }),
+  );
+  for (let i = 0; i < candidateEntries.length; i++) {
+    if (existsFlags[i]) byPath.set(candidateEntries[i]!.path, candidateEntries[i]!.row);
   }
   const chats = await scanFiles([...byPath.keys()], options, async (path, info) => {
     const row = byPath.get(path)!;

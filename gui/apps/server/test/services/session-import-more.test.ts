@@ -11,7 +11,7 @@ import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProj
 import { turnScope } from "@cloudroom/domain";
 import { groupHostDaemonEvents, type HostDaemonEventEnvelope } from "@cloudroom/host-daemon-contract";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
+import { createMovedClaudeFolderFs, importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { antigravitySessions } from "../../src/services/cloudroom/session-import-agents.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
@@ -568,6 +568,16 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       ["C:\\Users\\me\\AppData\\Roaming\\Claude-Old\\scratch\\abc", ["pkg"], [moved("pkg")], "win32"],
       [old, ["pkg"], [moved("pkg")], "darwin"],
     ] as [string, string[], string[], NodeJS.Platform][]) expect(movedClaudeFolder(cwd, platform, env, fs(packages, existing))).toBe(cwd);
+    let statCalls = 0, listCalls = 0;
+    const baseFs = fs(["pkg", "other"], [moved("pkg")]);
+    const cachedFs = createMovedClaudeFolderFs({
+      stat: (path: string) => { statCalls++; return baseFs.stat(path); },
+      list: (dir: string) => { listCalls++; return baseFs.list(dir); },
+    });
+    expect(movedClaudeFolder(old, "win32", env, cachedFs)).toBe(moved("pkg"));
+    expect(movedClaudeFolder(old, "win32", env, cachedFs)).toBe(moved("pkg"));
+    expect(listCalls).toBe(1);
+    expect(statCalls).toBe(3);
   });
 
   it("names the chats it leaves out: one by one when a person may expect them, else a count per reason (#2314)", async () => {
