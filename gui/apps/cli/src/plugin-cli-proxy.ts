@@ -449,26 +449,43 @@ export async function runPluginCliCommand(
     await pause(retryIn);
   }
 
-  const payload = (await res.json().catch(() => null)) as {
+  const raw = await res.text().catch(() => "");
+  let payload: {
     exitCode?: unknown;
     stdout?: unknown;
     stderr?: unknown;
     error?: unknown;
     code?: unknown;
     message?: unknown;
-  } | null;
+  } | null = null;
+  let plain = "";
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    plain = raw.slice(0, 4096).replace(/[\s\p{Cc}]+/gu, " ").trim();
+  }
 
   if (!payload || typeof payload.exitCode !== "number") {
     const codeTag = typeof payload?.code === "string" ? ` ${payload.code}` : "";
+    // A 4xx turned the request away before it ran: nothing was created, and a relay's plain text says why.
+    const refused = res.status >= 400 && res.status < 500;
+    const refusal =
+      refused && !plain.startsWith("<")
+        ? [...plain].slice(0, 200).join("")
+        : "";
     const msg =
       typeof payload?.error === "string"
         ? payload.error
         : typeof payload?.message === "string"
           ? `${payload.message} (HTTP ${res.status}${codeTag})`
-          : `Unexpected response from the plugin CLI endpoint (HTTP ${res.status})`;
+          : refusal
+            ? `${refusal} (HTTP ${res.status})`
+            : `Unexpected response from the plugin CLI endpoint (HTTP ${res.status})`;
     // A wake is created before the plugin answers, so a lost answer may hide a live timer (#3414).
     const lostWake =
-      pluginId === "automations" && finalArgv[0] === "wake" && (!payload || res.status >= 500)
+      pluginId === "automations" &&
+      finalArgv[0] === "wake" &&
+      (res.status >= 500 || (!payload && !refused))
         ? `\nThe wake event may already exist. Check room-cli wake list before you send it again.`
         : "";
     await writeFlushed(streams.stderr, msg + lostWake);
