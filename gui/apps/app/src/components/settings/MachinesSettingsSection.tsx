@@ -161,8 +161,7 @@ export function MachineRowContent({
     <div
       data-machine-row
       className={cn(
-        SETTINGS_CARD_ROW_CLASS,
-        "group min-w-0 cursor-pointer transition-colors hover:bg-state-hover focus-within:bg-state-hover",
+        "@container group flex min-h-12 w-full min-w-0 cursor-pointer flex-col justify-center px-4 py-2.5 text-sm transition-colors hover:bg-state-hover focus-within:bg-state-hover",
       )}
       onClick={(event) => {
         // Menus render in a portal, but React still bubbles their clicks here: only a click inside the card opens it.
@@ -170,111 +169,122 @@ export function MachineRowContent({
         navigate(detailPath);
       }}
     >
-      <Link
-        to={detailPath}
-        aria-label={`Open ${host.name}`}
-        className="flex min-w-0 flex-1 items-center gap-3 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {os === null ? (
-          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-foreground">
-            <MachineIcon
-              host={host}
-              machineProvider={machineProvider}
-              className="size-4"
-            />
-          </span>
-        ) : (
-          <OsTile os={os} />
-        )}
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-sm text-foreground">
-              {host.name}
-            </span>
-            {host.type === "persistent" ? <PlaceChip place="local" /> : null}
-            {isThisMachine ? <SettingsBadge>This {COMPUTER}</SettingsBadge> : null}
-            {showPrimaryBadge && !isThisMachine ? <SettingsBadge>primary</SettingsBadge> : null}
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
-            <span className="inline-flex min-w-0 items-center gap-1.5">
-              <MachineStatusDot tone={machineStatusTone(host)} />
-              <span className="min-w-0 truncate">{connectionLabel}</span>
-            </span>
-            {platformLabel === null ? null : (
-              <span className="truncate">{platformLabel}</span>
-            )}
-            <span className="shrink-0">{projectLabel}</span>
-            {updateStatus === null ? null : (
-              <span className="min-w-0 text-warning-text">{updateStatus}</span>
-            )}
-          </div>
-        </div>
-      </Link>
-      {accessory}
-      <div className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100">
-        <TooltipProvider delayDuration={250}>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 shrink-0 data-[state=open]:bg-state-active data-[state=open]:text-foreground"
-                aria-label={`${host.name} actions`}
-              >
-                <Icon name="MoreHorizontal" className="size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-max min-w-0" onCloseAutoFocus={(event) => {
-              if (openingRemoveDialog.current) event.preventDefault();
-              openingRemoveDialog.current = false;
-            }}>
-              <DropdownMenuItem
-                className={MACHINE_MENU_ITEM_CLASS}
-                onSelect={onRename}
-              >
-                <Icon name="Edit" aria-hidden />
-                <span className="min-w-0 truncate">Rename</span>
-              </DropdownMenuItem>
-              {hostCanRetryUpdate(host) ? (
-                <DropdownMenuItem
-                  className={MACHINE_MENU_ITEM_CLASS}
-                  disabled={retryUpdatePending}
-                  onSelect={onRetryUpdate}
-                >
-                  <Icon name={RETRY_ACTION_ICON} aria-hidden />
-                  <span className="min-w-0 truncate">
-                    {retryUpdatePending ? "Retrying update…" : "Retry update"}
-                  </span>
-                </DropdownMenuItem>
-              ) : null}
-              <MachineLifecycleActions
+      <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @xl:flex @xl:items-center @xl:gap-3">
+        <Link
+          to={detailPath}
+          aria-label={`Open ${host.name}`}
+          className="flex min-w-0 items-center gap-3 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring @xl:flex-1"
+        >
+          {os === null ? (
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-foreground">
+              <MachineIcon
                 host={host}
                 machineProvider={machineProvider}
-                pending={lifecycleActionPending}
-                presentation="menu"
-                onSuspend={onSuspend}
-                onResume={onResume}
-                onRetryCleanup={onRetryCleanup}
+                className="size-4"
               />
-              {isPrimary ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>{removeItem}</TooltipTrigger>
-                  <TooltipContent side="left">
-                    {PRIMARY_REMOVE_DISABLED_REASON}
-                  </TooltipContent>
-                </Tooltip>
-              ) : (
-                removeItem
+            </span>
+          ) : (
+            <OsTile os={os} />
+          )}
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+              <span className="max-w-full truncate text-sm text-foreground">
+                {host.name}
+              </span>
+              <span className="inline-flex shrink-0 flex-wrap items-center gap-1.5 empty:hidden">
+                {host.type === "persistent" ? <PlaceChip place="local" /> : null}
+                {isThisMachine ? <SettingsBadge>This {COMPUTER}</SettingsBadge> : null}
+                {showPrimaryBadge && !isThisMachine ? <SettingsBadge>primary</SettingsBadge> : null}
+              </span>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-subtle-foreground/75 @xl:gap-x-3">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <MachineStatusDot tone={machineStatusTone(host)} />
+                <span className="min-w-0 truncate">{connectionLabel}</span>
+              </span>
+              {platformLabel === null ? null : (
+                <span className="truncate">{platformLabel}</span>
               )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </TooltipProvider>
+              <span className="shrink-0">{projectLabel}</span>
+              {updateStatus === null ? null : (
+                <span className="min-w-0 text-warning-text">{updateStatus}</span>
+              )}
+            </div>
+          </div>
+        </Link>
+        <div
+          data-machine-row-actions
+          className="col-span-full flex flex-wrap items-center gap-2 pl-11 empty:hidden @xl:col-auto @xl:shrink-0 @xl:pl-0"
+        >
+          {accessory}
+        </div>
+        <div className="col-start-2 row-start-1 flex shrink-0 items-center gap-1.5 @xl:gap-3">
+          <div className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100">
+            <TooltipProvider delayDuration={250}>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 data-[state=open]:bg-state-active data-[state=open]:text-foreground"
+                    aria-label={`${host.name} actions`}
+                  >
+                    <Icon name="MoreHorizontal" className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-max min-w-0" onCloseAutoFocus={(event) => {
+                  if (openingRemoveDialog.current) event.preventDefault();
+                  openingRemoveDialog.current = false;
+                }}>
+                  <DropdownMenuItem
+                    className={MACHINE_MENU_ITEM_CLASS}
+                    onSelect={onRename}
+                  >
+                    <Icon name="Edit" aria-hidden />
+                    <span className="min-w-0 truncate">Rename</span>
+                  </DropdownMenuItem>
+                  {hostCanRetryUpdate(host) ? (
+                    <DropdownMenuItem
+                      className={MACHINE_MENU_ITEM_CLASS}
+                      disabled={retryUpdatePending}
+                      onSelect={onRetryUpdate}
+                    >
+                      <Icon name={RETRY_ACTION_ICON} aria-hidden />
+                      <span className="min-w-0 truncate">
+                        {retryUpdatePending ? "Retrying update…" : "Retry update"}
+                      </span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  <MachineLifecycleActions
+                    host={host}
+                    machineProvider={machineProvider}
+                    pending={lifecycleActionPending}
+                    presentation="menu"
+                    onSuspend={onSuspend}
+                    onResume={onResume}
+                    onRetryCleanup={onRetryCleanup}
+                  />
+                  {isPrimary ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>{removeItem}</TooltipTrigger>
+                      <TooltipContent side="left">
+                        {PRIMARY_REMOVE_DISABLED_REASON}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    removeItem
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </TooltipProvider>
+          </div>
+          <Icon
+            name="ChevronRight"
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden
+          />
+        </div>
       </div>
-      <Icon
-        name="ChevronRight"
-        className="size-4 shrink-0 text-muted-foreground"
-        aria-hidden
-      />
     </div>
   );
 }
@@ -507,8 +517,8 @@ function CloudRow() {
     >
       <OsTile os="cloud" />
       <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="min-w-0 truncate text-sm text-foreground">Cloudroom Cloud</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+          <span className="max-w-full truncate text-sm text-foreground">Cloudroom Cloud</span>
           <PlaceChip place="cloud" />
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
