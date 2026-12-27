@@ -1834,6 +1834,88 @@ it("vm run on a sandbox that slept at its cached address wakes it and runs once,
   }
 }, 20_000);
 
+// A full disk can stop setup or Core, so the normal clear (through Core) can't run: the website clears the disk before
+// setup and wakes it. An older website refuses the action (400), and the first error stays. Not cleared: Core answered
+// meanwhile. Its reply lost: it may have run, so it never goes again. Busy: it says so. A refused wake asks no more.
+it("clear-disk on a sandbox whose Core can't come up asks the website to clear it before setup (#4442)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let reachable = false, dropped = false, refuse = false, website: "old" | "busy" | "clears" | "answered" | "lost" = "old", wakes = 0, clears = 0, runs = 0;
+  const core = createServer((req, res) => {
+    if (!reachable || dropped) { res.writeHead(502, { "Content-Type": "text/plain", "x-cloudroom-tunnel-error": "1" }); return void res.end(`cloudroom: ${dropped ? "tunnel reconnected mid-request" : "tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042"}\n`); }
+    if (req.url?.split("?")[0] === "/v1/vm/run") runs++;
+    res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ code: 0, stdout: Buffer.from("123\n").toString("hex"), stderr: "", truncated: false }));
+  });
+  const coreUrl = await listen(core);
+  const awake = (thread: unknown) => ({ thread, state: "awake", generation: 2, issue: null, origin: coreUrl, token: "t".repeat(64) });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    const reply = (status: number, value: unknown) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/api/desktop/logins") return reply(200, { claude: false, codex: false, pi: false, github: false });
+    if (input.action === "awake") return reply(200, { sandboxes: [], recheck_ms: 60_000 });
+    if (input.action === "wake") { wakes++; return refuse ? reply(403, { error: "This account is not enabled." }) : reply(502, { error: "Could not write /etc/cloudroom/core.env in the sandbox." }); }
+    if (input.action === "clear_disk") {
+      clears++;
+      if (website === "old") return reply(400, { error: "Invalid sandbox request." });
+      if (website === "busy") return reply(409, { error: "This sandbox is busy with another operation. Try again in a few seconds.", code: "sandbox_claim_busy" });
+      reachable = true;
+      return reply(200, { ...awake(input.thread), cleared: website !== "answered", freed_bytes: website === "clears" ? 3e9 : null });
+    }
+    reply(200, { thread: input.thread, state: "asleep", generation: 1, issue: null });
+  });
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+    const clear = async () => {
+      const response = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      return { status: response.status, body: await response.json() as { freedBytes?: number; message?: string }, wakes, clears, runs };
+    };
+    // An older website: the wake's own failure, not the website's 400.
+    const old = await clear();
+    expect(old).toMatchObject({ status: 503, wakes: 1, clears: 1, runs: 0 });
+    expect(old.body.message).not.toContain("Invalid sandbox request");
+    // Another wake holds it: it says so, and nothing else runs.
+    website = "busy";
+    const busy = await clear();
+    expect(busy).toMatchObject({ wakes: 1, clears: 2, runs: 0 });
+    expect(busy.body.message).toContain("busy with another operation");
+    // The wake is in its backoff now, so Core can't be reached: the website clears it, and nothing ran through Core.
+    website = "clears";
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 3e9 }, wakes: 1, clears: 3, runs: 0 });
+    // Its Core answers at the address the website returned: the next clear runs there, with no wake.
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 123 }, wakes: 1, clears: 3, runs: 1 });
+    // Core came up meanwhile and nothing was cleared: Core clears it, once.
+    [reachable, website] = [false, "answered"];
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 123 }, clears: 4, runs: 2 });
+    // The website's clear went, but its reply was lost: never 0 bytes, never through Core again.
+    [reachable, website] = [false, "lost"];
+    const unknown = await clear();
+    expect(unknown).toMatchObject({ status: 503, clears: 5, runs: 2 });
+    expect(unknown.body.message).toContain("how much it freed is unknown");
+    // Its reply was lost after Core got it: it may have run, so the website never clears it a second time.
+    dropped = true;
+    const lost = await clear();
+    expect(lost).toMatchObject({ status: 503, clears: 5 });
+    expect(lost.body.message).toContain("The command may have run, so it was not sent again.");
+    // Refused: by the website (a 4xx) or here (another account's thread). Its own error, and nothing more is asked.
+    refuse = true;
+    const refused = await clear();
+    expect(refused).toMatchObject({ status: 503, wakes: lost.wakes + 1, clears: 5 });
+    expect(refused.body.message).toContain("This account is not enabled.");
+    harness.deps.db.update(cloudroomThreads).set({ accountId: "22222222-2222-4222-8222-222222222222" }).where(eq(cloudroomThreads.threadId, thread.id)).run();
+    const other = await clear();
+    expect(other).toMatchObject({ wakes: refused.wakes, clears: 5 });
+    expect(other.body.message).toContain("Sign in to the account that owns this thread.");
+  } finally {
+    service.stop();
+    core.close(); websiteServer.close();
+  }
+}, 20_000);
+
 it("Windows MCP paths and %VARIABLES% stay on this PC", async () => {
   const { WINDOWS_LOCAL_PATH } = await import("../../src/services/cloudroom/sandboxes.js");
   for (const local of ["C:\\tools\\server.js", "--root=D:/data", "\\\\server\\share", "%USERPROFILE%\\x", "%ProgramFiles(x86)%\\x", "%MCP_HOME2%"])

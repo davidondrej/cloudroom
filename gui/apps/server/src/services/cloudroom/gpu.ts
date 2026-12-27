@@ -16,7 +16,7 @@ const CARD_MS = 60 * 60_000;
 const RECHECK_MS = 60_000;
 
 const approvalSchema = z.object({ id: z.string().uuid(), title: z.string().max(200), payload: z.object({ max_credits: z.number() }).passthrough() });
-const resizeApprovalSchema = z.object({ id: z.string().uuid(), title: z.string().max(200), payload: z.object({ target_vcpus: z.number(), target_memory_mib: z.number() }).passthrough() });
+const resizeApprovalSchema = z.object({ id: z.string().uuid(), title: z.string().max(200), payload: z.object({ target_vcpus: z.number(), target_memory_mib: z.number(), target_disk_gb: z.number().optional() }).passthrough() });
 type Approval = z.infer<typeof approvalSchema>;
 type ResizeApproval = z.infer<typeof resizeApprovalSchema>;
 
@@ -46,7 +46,7 @@ export class GpuApprovals {
     const named = z.object({ id: z.string().uuid() }).safeParse(record.data);
     if (named.success) this.ask(threadId, named.data.id, api, RESIZE_RENDERER_ID,
       async () => z.object({ approval: resizeApprovalSchema.optional() }).parse(await api({ card: named.data.id })).approval,
-      (approval: ResizeApproval, approve) => api({ decide: { id: approval.id, approve, target_vcpus: approval.payload.target_vcpus, target_memory_mib: approval.payload.target_memory_mib } }));
+      (approval: ResizeApproval, approve) => api({ decide: { id: approval.id, approve, target_vcpus: approval.payload.target_vcpus, target_memory_mib: approval.payload.target_memory_mib, target_disk_gb: approval.payload.target_disk_gb } }));
   }
 
   /** A card from the website's reply to this server's own call: Local threads, and a click on a GPU offer

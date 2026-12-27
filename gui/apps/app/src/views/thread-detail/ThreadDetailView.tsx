@@ -3081,14 +3081,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
               type="button"
               variant="ghost"
               size="sm"
-              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100 @max-md/page-header:hidden"
               onClick={reportBug}
             >
               <Icon name="Bug" className="size-3.5" />
               Report a bug
             </Button>
           )}
-          {lock ? null : <ThreadShareButton key={thread.id} threadId={thread.id} />}
+          {lock ? null : <ThreadShareButton key={thread.id} threadId={thread.id} projectId={thread.projectId} />}
         </>
       }
       threadId={thread.id}

@@ -2,7 +2,7 @@ import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, ENV_GUARD, fin
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
@@ -28,7 +28,7 @@ import {
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient, type Harness, type TeleportManifest } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { FAILURE_NOTE, homeFolder, PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
 import { staleSandboxAddress } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -53,7 +53,7 @@ export type CloudFork = z.infer<typeof cloudForkSchema>;
 type Code = { data: Buffer; origin: string; ref: string; full?: () => Promise<Buffer> };
 export const isFiles = (data: Buffer) => data[0] === 0x1f && data[1] === 0x8b;
 /** Untracked dependencies and caches a Git source leaves out, so a repo without a .gitignore fits the copy (#604). */
-const UNPACKED = ["node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", ".cache", "target"];
+export const UNPACKED = ["node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", ".cache", "target"];
 const skippedNames = () => [...SKIPPED, ".cloudroom"].map((name) => `-name ${quote(name)}`).join(" -o ");
 /** `applyForkCode`'s exit code when the folder lacks history the bundle needs. */
 const MISSING_HISTORY = 3;
@@ -100,7 +100,7 @@ export { FORK_HARNESSES };
 export const FORK_HINT = "[Cloud fork]\nThis conversation was forked from another thread and now runs in its own new sandbox. Cloudroom is copying that thread's code (its commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
 // Core takes teleport uploads in 1 MB parts.
 const PART = 1024 * 1024;
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+export const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const exec = promisify(execFile);
 
 export function cloudForkOf(input: string | undefined): CloudFork | null {
@@ -108,7 +108,7 @@ export function cloudForkOf(input: string | undefined): CloudFork | null {
   return fork ? cloudForkSchema.parse(fork) : null;
 }
 
-/** A child's parent (`code_from`), whose code it starts with (ADR 0229). */
+/** A child's parent (`code_from`), Cloud or Local, whose code it starts with (ADR 0229, 20261226-203400). */
 export function codeFromOf(input: string | undefined): string | undefined {
   return input ? z.object({ code_from: z.string().optional() }).parse(JSON.parse(input)).code_from : undefined;
 }
@@ -304,7 +304,7 @@ function wrapForkSourceLookup(error: unknown, codeOnly = false): never {
 
 /** Runs `read` against a Cloud source thread's sandbox. Translates website archived/deleted refusals cleanly, and
  *  forgets a stale cached Core address (404/410/401) once so a sleeping source wakes instead of looking deleted. */
-async function withSourceClient<T>(
+export async function withSourceClient<T>(
   deps: Parameters<typeof cloudroom>[0],
   sourceId: string,
   read: (client: CloudroomClient) => Promise<T>,
@@ -502,6 +502,22 @@ export function forkModel(deps: Pick<AppDeps, "db">, threadId: string): string |
 
 export const CHILD_HINT = "[Cloud child]\nYou run in your own sandbox. Cloudroom is copying your parent thread's code (its commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
 
+/** For a child of a thread on the user's computer: its edits go straight back there (child-edits.ts). */
+export const LOCAL_CHILD_HINT = `${CHILD_HINT} When your turn ends, Cloudroom copies your edits to your parent's computer. Don't push them to GitHub unless your task says to.`;
+
+/** Whether a Local thread works in a Git checkout on this computer, whose code its Cloud child can start from. Never a
+ *  home folder's (`localCode`). */
+export async function hasLocalCode(deps: Parameters<typeof cloudroom>[0], thread: Pick<Thread, "environmentId">): Promise<boolean> {
+  const folder = localFolder(deps, thread), repo = folder ? await localRepo(folder).catch(() => null) : null;
+  return Boolean(repo?.head && !homeFolder(repo.top));
+}
+
+/** A thread's folder, when it is on this computer. */
+export function localFolder(deps: Parameters<typeof cloudroom>[0], thread: Pick<Thread, "environmentId">): string | null {
+  const environment = thread.environmentId ? getEnvironment(deps.db, thread.environmentId) : null;
+  return environment?.path && environment.hostId === resolvePrimaryHostId(deps as AppDeps) ? environment.path : null;
+}
+
 const MAX_PACK_MB = 500;
 /** How long a parent's pack waits for siblings started in the same fan-out, so they share it. */
 export const GATHER_MS = 5_000;
@@ -510,7 +526,7 @@ const nextPack = new Map<string, Promise<Code | Error | null>>();
 const lastPack = new Map<string, Promise<unknown>>();
 
 /** Runs `task` once the parent's earlier packs, thin or full, are done. */
-function queuePack<T>(threadId: string, task: () => Promise<T>): Promise<T> {
+export function queuePack<T>(threadId: string, task: () => Promise<T>): Promise<T> {
   const run = (lastPack.get(threadId) ?? Promise.resolve()).catch(() => {}).then(task);
   lastPack.set(threadId, run);
   const done = () => { if (lastPack.get(threadId) === run) lastPack.delete(threadId); };
@@ -518,8 +534,9 @@ function queuePack<T>(threadId: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** A Cloud parent's code (its branch plus uncommitted changes) for a child in a sandbox of its own (ADR 0229),
- *  applied with `landForkCode` like a fork's. Null when the parent has no folder. A parent packs one copy at a time,
+/** A parent's code (its branch plus uncommitted changes) for a child in a sandbox of its own (ADR 0229): from its sandbox,
+ *  or its folder on this computer for a Local parent (ADR 20261226-203400). It is applied with `landForkCode` like a
+ *  fork's. Null when the parent has no folder. A parent packs one copy at a time,
  *  so a fan-out can't fill its disk: children that ask within `GATHER_MS`, or while a pack runs, share the next one,
  *  which starts after they asked and so holds everything the parent wrote for them. */
 export function threadCode(deps: Parameters<typeof cloudroom>[0], threadId: string, id: string): Promise<Code | Error | null> {
@@ -560,8 +577,9 @@ async function idle(client: CloudroomClient, sessionId: string): Promise<void> {
 }
 
 /** The source's branch plus its uncommitted changes as one extra commit, packed as a Git bundle. A folder with no Git
- *  history (a project not on GitHub) goes as its files instead, without dependencies or build output. The source is untouched. */
-export async function sourceCode(from: CloudroomClient, workspace: string, id: string): Promise<Code | null> {
+ *  history (a project not on GitHub) goes as its files instead, without dependencies or build output. The source is untouched.
+ *  `edits`: only what the thread itself changed, as one commit; null when its parent has it all (`codeScript`). */
+export async function sourceCode(from: CloudroomClient, workspace: string, id: string, edits?: Edits): Promise<Code | null> {
   return packCode({
     run: async (script, signal = AbortSignal.timeout(PACK_TIMEOUT)) => (await vm(from, script, signal)).toString(),
     read: (path) => download(from, path, MAX_PACK_MB, (command) => retry(() => vm(from, command, AbortSignal.timeout(PIECE_TIMEOUT)))).catch((error: unknown) => {
@@ -569,25 +587,25 @@ export async function sourceCode(from: CloudroomClient, workspace: string, id: s
       throw new ApiError(413, "cloud_file_too_large", `The code is over ${MAX_PACK_MB} MB, usually from large untracked files. Commit and push the source thread's branch, then fetch it`);
     }),
     remove: (path) => vm(from, `rm -f ${quote(path)}`, AbortSignal.timeout(PIECE_TIMEOUT)),
-  }, workspace, id);
+  }, workspace, id, edits);
 }
 
-/** A folder's repo on this computer: its common dir (a real path), whether it is a linked worktree, and whether HEAD
- *  has a commit. Null outside a repo. Throws for a linked worktree whose `commondir` points outside the repo that holds
+/** A folder's repo on this computer: its common dir (a real path), whether it is a linked worktree, its top folder, and
+ *  whether HEAD has a commit. Null outside a repo. Throws for a linked worktree whose `commondir` points outside the repo that holds
  *  its Git dir: Git keeps that Git dir in the repo's `worktrees` folder, and sandboxed agents can write in it. */
-type LocalRepo = { commonDir: string; linked: boolean; head: boolean };
-async function localRepo(folder: string): Promise<LocalRepo | null> {
+type LocalRepo = { commonDir: string; linked: boolean; top: string; head: boolean };
+export async function localRepo(folder: string): Promise<LocalRepo | null> {
   // Exits 1, with both dirs printed, when HEAD has no commit yet. Relative dirs are from the folder's real path.
-  const found = await exec("git", [...gitSafetyArgs(), "-C", folder, "rev-parse", "--git-dir", "--git-common-dir", "--verify", "-q", "HEAD"], { env: { ...process.env, ...GIT_NO_FETCH_ENV }, windowsHide: true })
+  const found = await exec("git", [...gitSafetyArgs(), "-C", folder, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel", "--verify", "-q", "HEAD"], { env: { ...process.env, ...GIT_NO_FETCH_ENV }, windowsHide: true })
     .then(({ stdout }) => ({ stdout, head: true }), (error: { stdout?: unknown }) => ({ stdout: String(error.stdout ?? ""), head: false }));
-  const [gitDir, commonDir] = found.stdout.split(/\r?\n/u);
+  const [gitDir, commonDir, top = ""] = found.stdout.split(/\r?\n/u);
   if (!gitDir || !commonDir) return null;
   const cwd = await realpath(folder);
   const [git, common] = await Promise.all([realpath(resolvePath(cwd, gitDir)), realpath(resolvePath(cwd, commonDir))]);
   // Joined, not resolved: a `worktrees` link to the real folder fails too.
   if (git !== common && dirname(git) !== join(common, "worktrees"))
     throw new Error(`${join(git, "commondir")} points outside the repository that holds it, so Cloudroom did not copy this folder's code`);
-  return { commonDir: common, linked: git !== common, head: found.head };
+  return { commonDir: common, linked: git !== common, top, head: found.head };
 }
 
 /** The checkout a Cloudroom worktree came from: the project's, or a nested repo's (#971). Agents can't change it, so the
@@ -603,7 +621,7 @@ function worktreeCheckout(deps: { db: DbConnection }, environment: EnvironmentRo
  *  can't send it to a config that guard never read (Git ignores the common config's `core.worktree` there anyway).
  *  Disabled clean filters fail during `git add`, before Git writes raw objects to `.git/objects`. Fails with the
  *  script's error output. Windows uses Git for Windows' shell, which prints MSYS paths such as `/c/Users/…`. */
-async function localShell(script: string, workspace: string, repo: LocalRepo): Promise<string> {
+export async function localShell(script: string, workspace: string, repo: LocalRepo): Promise<string> {
   const shell = process.platform === "win32" ? await gitShell() : { command: "sh", env: process.env };
   const base: NodeJS.ProcessEnv = repo.linked ? { ...shell.env, GIT_COMMON_DIR: repo.commonDir } : shell.env;
   // A folder that is gone runs no Git: the script's `cd` into it exits first.
@@ -644,6 +662,16 @@ async function localShell(script: string, workspace: string, repo: LocalRepo): P
 async function localCode(workspace: string, id: string, checkout?: string): Promise<Code | null> {
   const repo = await localRepo(workspace);
   if (!repo?.head) return null;
+  // The copy takes the whole repo: one at a home folder (dotfiles) holds other projects' files and logins (#1120).
+  if (homeFolder(repo.top)) throw new Error(`${repo.top} is a home folder or holds one, so Cloudroom did not copy its code`);
+  // Checked before Git reads them all into its own folder, which happens for every subagent: untracked datasets can be huge.
+  const untracked = (await exec("git", [...gitSafetyArgs(), "-C", repo.top, "ls-files", "-z", "--others", "--exclude-standard"], { env: { ...process.env, ...GIT_NO_FETCH_ENV }, maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout.split("\0")
+    .filter((path) => path && !path.split("/").some((name) => UNPACKED.includes(name)));
+  let bytes = 0;
+  for (const path of untracked) {
+    bytes += (await lstat(join(repo.top, path)).catch(() => null))?.size ?? 0;
+    if (bytes > MAX_PACK_MB * 1024 * 1024) throw new Error(`its untracked files are over ${MAX_PACK_MB} MB. Add large ones to .gitignore`);
+  }
   if (checkout !== undefined && (await localRepo(checkout))?.commonDir !== repo.commonDir)
     throw new Error(`${workspace} is no longer a worktree of ${checkout}, so Cloudroom did not copy its code`);
   const windows = process.platform === "win32";
@@ -777,10 +805,10 @@ export async function localForkBranch(workspace: string, checkout: string): Prom
   }
 }
 
-async function packCode(at: { run: (script: string, signal?: AbortSignal) => Promise<string>; read: (path: string) => Promise<Buffer>; remove: (path: string) => Promise<unknown> }, workspace: string, id: string): Promise<Code | null> {
+async function packCode(at: { run: (script: string, signal?: AbortSignal) => Promise<string>; read: (path: string) => Promise<Buffer>; remove: (path: string) => Promise<unknown> }, workspace: string, id: string, edits?: Edits): Promise<Code | null> {
   const pack = async (thin: boolean): Promise<Code | null> => {
     // A dropped request ends the script's shell, not always its tar, so the script's own cleanup may never run.
-    const output = await at.run(codeScript(workspace, id, thin)).catch(async (error: unknown) => {
+    const output = await at.run(codeScript(workspace, id, thin, edits)).catch(async (error: unknown) => {
       await at.run(removeTransfer(id), AbortSignal.timeout(CLEANUP_TIMEOUT)).catch(() => {});
       throw error;
     });
@@ -805,8 +833,8 @@ async function packCode(at: { run: (script: string, signal?: AbortSignal) => Pro
 
 /** Commits the folder's uncommitted work on top of HEAD to `ref`. A temporary index keeps the folder's own staging
  *  area as it was (an empty file is not a valid index). `keep: false` deletes the ref when the script exits. Untracked
- *  files in folders named in `skip` stay out; tracked changes there still count. */
-function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []): string[] {
+ *  files in folders named in `skip` stay out; tracked changes there still count. `beforeTree` runs once all is staged. */
+export function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = [], beforeTree = ""): string[] {
   const add = skip.length
     ? `add -u && add -A ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
     : "add -A";
@@ -827,34 +855,54 @@ function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []
     }`,
     `{ ${add}; } >/dev/null 2>"$err" || { cat "$err" >&2; exit 1; }`,
     `[ ! -s "$subs" ] || (cd -P "./$(git rev-parse --show-cdup)" && GIT_INDEX_FILE="$index" git update-index --add --remove --ignore-skip-worktree-entries --stdin < "$subs") || exit 1`,
+    ...(beforeTree ? [beforeTree] : []),
     `tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
-    `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p HEAD -m 'Cloudroom fork: uncommitted changes') || exit 1`,
+    `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p HEAD -m '${SNAPSHOT}') || exit 1`,
     `git update-ref ${ref} "$commit" || exit 1`,
   ];
 }
 
 /** How long a failed transfer's cleanup may hold its error, and the parent's next pack, when Core doesn't answer. */
 const CLEANUP_TIMEOUT = 15_000;
+/** The code a child or fork started with, kept in its sandbox so its own edits can be told apart (child-edits.ts).
+ *  Set only once that code landed: before, all it never got would look deleted by it. */
+const START_REF = "refs/cloudroom/start";
+/** The title of the commit that holds a folder's uncommitted changes. */
+export const SNAPSHOT = "Cloudroom fork: uncommitted changes";
+/** A child's own edits. `known`: the tree of the copy its parent's repo already has. */
+type Edits = { known: string | undefined };
+/** What Cloudroom itself puts in a project's `.cloudroom` folder. The rest, like its `AGENTS.md`, is the user's. */
+const OWN_FILES = [".cloudroom/attachments", ".cloudroom/local-edits", ".cloudroom/teleport", FAILURE_NOTE];
 /** Removes one transfer's files: its archive, the archive's file list, or its bundle (and the lock `git bundle` writes first). */
 const removeTransfer = (id: string) => `rm -f ${["tgz", "tgz.list", "bundle", "bundle.lock"].map((end) => `~/.cache/cloudroom/${id}.${end}`).join(" ")}`;
 /** Deletes transfer files a cut-off pack or landing left behind, once a day old, so no running transfer loses one (#2222). */
 const SWEEP = String.raw`find ~/.cache/cloudroom -maxdepth 1 -type f \( -name 'child_*' -o -name 'fork_*' -o -name 'teleport_*' \) \( -name '*.tgz' -o -name '*.tgz.list' -o -name '*.bundle' -o -name '*.bundle.lock' \) -mmin +1440 -delete >/dev/null 2>&1`;
 
-function codeScript(workspace: string, id: string, thin: boolean): string {
+/** `edits`: one commit with all that changed since `START_REF`, and nothing when its parent has that. If the code it
+ *  started from never landed, that is since GitHub's default branch. Files Cloudroom put there never count: the `.env`
+ *  files it copied and `OWN_FILES`. */
+function codeScript(workspace: string, id: string, thin: boolean, edits?: Edits): string {
   const ref = `refs/cloudroom/${id}`;
+  const snapshot = edits ? [
+    ...snapshotScript(ref, false, UNPACKED, `{ printf '%s\\0' ${OWN_FILES.join(" ")}; cat "$(git rev-parse --git-common-dir)/cloudroom-env-files" 2>/dev/null; } | xargs -0 env GIT_INDEX_FILE="$index" git reset -q "$start" -- || exit 1`),
+    `[ "$tree" != ${edits.known ?? '"$(git rev-parse "$start^{tree}")"'} ] || exit 0`,
+    `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p "$start" -m 'Edits from a Cloud subagent') && git update-ref ${ref} "$commit" || exit 1`,
+  ] : snapshotScript(ref, false, UNPACKED);
   return [
     SWEEP,
     `cd ${quote(workspace)} 2>/dev/null || exit 0`,
+    ...(edits ? [`start=$({ git rev-parse -q --verify ${START_REF} || git merge-base HEAD refs/remotes/origin/HEAD; } 2>/dev/null) || { echo "It never got a copy of this folder, so its edits can't be told apart" >&2; exit 1; }`] : []),
     `if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then f=~/.cache/cloudroom/${id}.tgz && mkdir -p ~/.cache/cloudroom || exit 1`,
     // Listed first, so a folder find can't read fails the copy instead of leaving files out. A file that changes or
     // vanishes while packing (a log) is only a warning: tar exits 1 for it.
     `  l="$f.list" && find . -mindepth 1 \\( ${skippedNames()} \\) -prune -o \\( -type f -o -type l \\) -print0 > "$l" && { tar -czf "$f" --ignore-failed-read --warning=no-file-changed --null -T "$l"; [ $? -le 1 ] && [ -s "$f" ]; } && echo "$f"; code=$?; rm -f "$l"; [ $code -eq 0 ] || rm -f "$f"; exit $code`,
     "fi",
-    ...snapshotScript(ref, false, UNPACKED),
+    ...snapshot,
     "mkdir -p ~/.cache/cloudroom || exit 1",
     `f=~/.cache/cloudroom/${id}.bundle`,
     thin
-      ? `{ git bundle create -q "$f" ${ref} --not --remotes 2>/dev/null || git bundle create -q "$f" ${ref}; } && echo "$f" || exit 1`
+      // A parent has the code its child started with, so that never travels back.
+      ? `{ git bundle create -q "$f" ${ref} --not --remotes ${edits ? '"$start" ' : ""}2>/dev/null || git bundle create -q "$f" ${ref}; } && echo "$f" || exit 1`
       : `git bundle create -q "$f" ${ref} && echo "$f" || exit 1`,
     // A thin bundle needs the commits it leaves out, so a target folder with no Git fetches them from here.
     "git remote get-url origin 2>/dev/null; true",
@@ -913,7 +961,7 @@ async function applyForkCode(client: CloudroomClient, workspace: string, id: str
       `if git rev-parse -q --verify HEAD >/dev/null && ! git diff --quiet HEAD; then echo 'The folder already had changes, so they were kept and the code was not copied in' >&2; rm -f ~/${file}; exit 1; fi`,
       // A thin bundle leaves out commits the source's remote has: fetch them, or ask for a complete bundle.
       `git bundle verify -q ~/${file} >/dev/null 2>&1 || GIT_TERMINAL_PROMPT=0 git fetch -q origin >/dev/null 2>&1; git bundle verify -q ~/${file} >/dev/null 2>&1 || { rm -f ~/${file}; exit ${MISSING_HISTORY}; }`,
-      `git fetch -q ~/${file} refs/cloudroom/${code.ref} && git reset -q --hard FETCH_HEAD && git reset -q --soft HEAD~1 && git read-tree -m HEAD`,
+      `git fetch -q ~/${file} refs/cloudroom/${code.ref} && git reset -q --hard FETCH_HEAD && git reset -q --soft HEAD~1 && git read-tree -m HEAD && git update-ref ${START_REF} FETCH_HEAD`,
       // The source's new .env files arrive untracked, so a commit that adds one is refused (#2824).
       `code=$?; rm -f ~/${file}; [ $code = 0 ] && git diff-tree -r -z --name-only --no-renames --diff-filter=A HEAD FETCH_HEAD | ${guard(workspace)}; exit $code`,
     ].join("\n"),

@@ -164,6 +164,14 @@ function validateFallbackModelInfo(
       rawInfo.newUntil,
     );
   }
+  if (rawInfo.selfhosted !== undefined) {
+    if (typeof rawInfo.selfhosted !== "boolean") {
+      throw new Error(
+        `provider "${providerId}" ${field}.modelInfo.selfhosted must be a boolean`,
+      );
+    }
+    info.selfhosted = rawInfo.selfhosted;
+  }
   return Object.keys(info).length > 0 ? Object.freeze(info) : undefined;
 }
 

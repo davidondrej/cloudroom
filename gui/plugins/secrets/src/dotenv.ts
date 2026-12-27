@@ -58,7 +58,11 @@ export function assertNoDuplicateAssignments(
   }
 }
 
+// Plain tokens stay unquoted: `docker --env-file` keeps quotes literally.
+const PLAIN_VALUE = /^[A-Za-z0-9_./:@%+,-]+$/u;
+
 function encodeValue(value: string): string {
+  if (PLAIN_VALUE.test(value)) return value;
   if (!value.includes("'")) {
     return `'${value}'`;
   }

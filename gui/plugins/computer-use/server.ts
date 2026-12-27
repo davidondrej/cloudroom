@@ -30,7 +30,7 @@ import {
   WHOLE_SCREEN,
 } from "./driver.js";
 import { fasterRoute } from "./routes.js";
-import { holdToApp, nested, stepsReply, tooManyZooms } from "./steps.js";
+import { holdToApp, nested, stepsReply } from "./steps.js";
 
 const APPROVAL_WAIT_MS = 90_000;
 const APP_BUSY_MS = 60_000;
@@ -92,7 +92,7 @@ export function decideGate(args: {
   const { tool, input } = args;
   if (BLOCKED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} is not available to agents in Cloudroom.` };
-  const outside = tool === "run_steps" ? (holdToApp(input) ?? tooManyZooms(input)) : null;
+  const outside = tool === "run_steps" ? holdToApp(input) : null;
   if (outside) return { kind: "error", message: outside };
   if (tool === "browser_prepare" && input.allow_launch === true)
     return { kind: "isolated_browser" };
@@ -109,8 +109,11 @@ export function decideGate(args: {
           message: "launch_app needs bundle_id, name, aumid, path, launch_path, or urls.",
         };
   }
-  if (tool === "get_desktop_state" || tool === "move_cursor" || tool === "start_recording")
-    return { kind: "screen" };
+  // metadata_only reads the display's size or the pointer and takes no screenshot: Cua's get_screen_size and
+  // get_cursor_position before 0.86. Cua refuses it with screenshot options.
+  if (tool === "get_desktop_state" && (input.metadata_only === "display" || input.metadata_only === "pointer"))
+    return { kind: "free" };
+  if (tool === "get_desktop_state" || tool === "start_recording") return { kind: "screen" };
   // The clipboard can hold passwords and tokens, and a write replaces what the user copied (#1960).
   if (tool === "clipboard_read" || tool === "clipboard_write")
     return { kind: "clipboard" };

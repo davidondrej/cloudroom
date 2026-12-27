@@ -78,6 +78,12 @@ export function pluginInstructionMetadata(
   return byPlugin;
 }
 
+/** A blank line before a plugin's header or one of Cloudroom's notes: where Core (children.rs `inherited_prompt`) and
+ *  the website (source-threads.ts `SECTION`) end the Director's role in a prompt they pass on. An edited role's own such
+ *  line gets a space on that blank line, so no part of the role reaches children (#5018). */
+const SECTION_START =
+  /(?<=^|\n)\n(?=The following instructions come from the Cloudroom plugin "|## Limited access(?:\n|$)|## Warm start(?:\n|$)|This project has no supported Git remote)/g;
+
 /** Plugins whose instructions also reach Cloud threads, in their system prompt. Local threads get every plugin's
  *  (thread-runtime-config.ts); others, like Connect's remote-viewing hint, only fit Local threads. */
 export function cloudPluginInstructions(
@@ -93,7 +99,14 @@ export function cloudPluginInstructions(
   const sections = contributions.flatMap(({ pluginId, provider }) => {
     let text: string | null = null;
     try { text = provider({ ...context, pluginMetadata: metadataByPlugin.get(pluginId) ?? EMPTY_PLUGIN_METADATA }); } catch { return []; }
-    return text?.trim() ? [`The following instructions come from the Cloudroom plugin "${pluginId}":\n${text.slice(0, pluginInstructionMaxChars(pluginId))}`] : [];
+    const body = text?.trim()
+      ? text.slice(0, pluginInstructionMaxChars(pluginId))
+      : "";
+    return body
+      ? [
+          `The following instructions come from the Cloudroom plugin "${pluginId}":\n${pluginId === DIRECTOR_PLUGIN_ID ? body.replace(SECTION_START, " \n") : body}`,
+        ]
+      : [];
   });
   return sections.length ? sections.join("\n\n") : undefined;
 }

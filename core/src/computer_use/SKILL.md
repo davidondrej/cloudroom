@@ -46,8 +46,8 @@ Look once. Then send all the steps you already know in one call.
    - Use `element_token` for a row without a clear name. Send those steps first: any lookup by name makes tokens stale.
    - Pixels come from the latest screenshot of that window. Never guess.
    - Fields, sliders, and popups: `{"set_value":{…,"value":"Ada"}}`.
-   - Keys: `{"type_text":{"text":"Ada"}}`, `{"press_key":{"key":"return"}}`, `{"hotkey":{"keys":["ctrl","s"]}}`.
-   - Also `double_click`, `right_click`, `scroll`, and `drag`.
+   - Keys: `{"type_text":{"text":"Ada"}}`, `{"press_key":{"key":"return"}}`, `{"press_key":{"key":"s","modifiers":["ctrl"]}}`.
+   - `click` takes `"count":2` for a double-click and `"button":"right"` for a right-click. Also `scroll` and `drag`.
    - `wait_for` waits before the next step. For a new window, give its title and a `role`, as above. Later steps then stay in it.
    - `expect` checks a step. Give `text`, or a `role` and `name` with `value`, `selected`, `enabled`, or `gone`.
    - Add `window_id` to stay in one window. Leave it out when a step opens another.

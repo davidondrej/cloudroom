@@ -705,7 +705,7 @@ impl Mac {
         match report.filter(|(_, at)| at.elapsed() < REPORTED) {
             Some((AppReport { unsupported: true, .. }, _)) => ("unsupported", "Mac unavailable: the user's Cloudroom app on Windows is too old to let cloud agents use their computer. If you need it, ask them to update Cloudroom, then pick Computer access in its sidebar; otherwise continue cloud work.".into()),
             Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom on that computer: Settings → Machines → its row → Mac access (Computer access on Linux and Windows), or the Off chip at the bottom of the sidebar; otherwise continue cloud work.".into()),
-            Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Machines, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
+            Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Account, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
             Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there.")),
             Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect. If it stays this way, the user can restart Cloudroom on their Mac.")),
             _ => left.map_or(("never_connected", UNAVAILABLE.into()), |at| ("disconnected", format!("Mac unavailable: the paired Mac disconnected {} ago. It may be asleep, offline, or have Mac access turned off.", ago(at)))),
@@ -1988,47 +1988,68 @@ fn save_shots(stdout: &[u8], mark: &str, id: &str) -> io::Result<Vec<u8>> {
     Ok(format!("{}\n", serde_json::to_string_pretty(&value)?).into_bytes())
 }
 
-/// Saves each inline `NAME_png_b64`/`_jpeg_b64` image to `dir` and puts its path at `NAME_file`. Also used by
-/// `room-cli computer-use`, whose zoom answers inline (#3799).
+/// Saves Cua's known inline screenshot fields (`screenshot_{png,jpeg,jpg}_b64`) at top-level or `observation.state`
+/// to `dir` with internally generated filenames, and puts the path at `screenshot_file`. Untrusted nested payloads
+/// (such as raw `browser_cdp` results) and arbitrary JSON keys are never converted or used in paths (#3799).
 pub(crate) fn shots_to_files(
     value: &mut Value,
     dir: &str,
     id: &str,
     count: &mut usize,
 ) -> io::Result<()> {
-    match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .try_for_each(|item| shots_to_files(item, dir, id, count)),
-        Value::Object(map) => {
-            for key in map.keys().cloned().collect::<Vec<_>>() {
-                let image = key
-                    .strip_suffix("_b64")
-                    .and_then(|key| key.rsplit_once('_'))
-                    .filter(|(_, kind)| matches!(*kind, "png" | "jpeg" | "jpg"));
-                if let Some((name, kind)) = image
-                    && let Some(data) = map.get(&key).and_then(Value::as_str)
-                {
-                    *count += 1;
-                    let bytes = crate::fs::unbase64(data);
-                    // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
-                    let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
-                    let file = format!(
-                        "{dir}/{name}-{id}-{count}.{}",
-                        if kind == "png" && !jpeg { "png" } else { "jpg" }
-                    );
-                    fs::create_dir_all(dir)?;
-                    fs::write(&file, bytes)?;
-                    map.remove(&key);
-                    map.insert(format!("{name}_file"), file.into());
-                } else if let Some(entry) = map.get_mut(&key) {
-                    shots_to_files(entry, dir, id, count)?;
-                }
+    let safe_id: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
             }
-            Ok(())
-        }
-        _ => Ok(()),
+        })
+        .collect();
+    let Some(root) = value.as_object_mut() else {
+        return Ok(());
+    };
+    save_object_shots(root, dir, &safe_id, count)?;
+    if let Some(state) = root
+        .get_mut("observation")
+        .and_then(Value::as_object_mut)
+        .and_then(|obs| obs.get_mut("state"))
+        .and_then(Value::as_object_mut)
+    {
+        save_object_shots(state, dir, &safe_id, count)?;
     }
+    Ok(())
+}
+
+fn save_object_shots(
+    map: &mut serde_json::Map<String, Value>,
+    dir: &str,
+    safe_id: &str,
+    count: &mut usize,
+) -> io::Result<()> {
+    const SHOT_KEYS: [(&str, bool); 3] = [
+        ("screenshot_png_b64", true),
+        ("screenshot_jpeg_b64", false),
+        ("screenshot_jpg_b64", false),
+    ];
+    for (key, is_png) in SHOT_KEYS {
+        if let Some(data) = map.get(key).and_then(Value::as_str) {
+            *count += 1;
+            let bytes = crate::fs::unbase64(data);
+            // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+            let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
+            let file = format!(
+                "{dir}/screenshot-{safe_id}-{count}.{}",
+                if is_png && !jpeg { "png" } else { "jpg" }
+            );
+            fs::create_dir_all(dir)?;
+            fs::write(&file, bytes)?;
+            map.remove(key);
+            map.insert("screenshot_file".into(), file.into());
+        }
+    }
+    Ok(())
 }
 
 async fn print_result(value: Value) -> io::Result<i32> {
@@ -2065,16 +2086,36 @@ mod tests {
     fn a_shot_is_named_by_its_bytes_not_its_key() {
         // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
         let id = format!("test-{}", std::process::id());
-        let mut value = serde_json::json!({ "screenshot_png_b64": "/9j/4A==", "nested": { "shot_png_b64": "iVBORw==" } });
+        let mut value = serde_json::json!({
+            "screenshot_png_b64": "/9j/4A==",
+            "observation": { "state": { "screenshot_png_b64": "iVBORw==" } },
+            "../../escape_png_b64": "iVBORw==",
+            "result": {
+                "../../escape_png_b64": "iVBORw==",
+                "screenshot_png_b64": "iVBORw=="
+            }
+        });
         let mut count = 0;
         super::shots_to_files(&mut value, super::SHOTS, &id, &mut count).unwrap();
+        assert_eq!(count, 2);
         let (jpeg, png) = (
             value["screenshot_file"].as_str().unwrap(),
-            value["nested"]["shot_file"].as_str().unwrap(),
+            value["observation"]["state"]["screenshot_file"]
+                .as_str()
+                .unwrap(),
         );
-        assert!(jpeg.ends_with(".jpg"), "{jpeg}");
-        assert!(png.ends_with(".png"), "{png}");
+        assert!(
+            jpeg.starts_with(super::SHOTS) && jpeg.ends_with(".jpg"),
+            "{jpeg}"
+        );
+        assert!(
+            png.starts_with(super::SHOTS) && png.ends_with(".png"),
+            "{png}"
+        );
         assert_eq!(std::fs::read(jpeg).unwrap(), [0xff, 0xd8, 0xff, 0xe0]);
+        assert_eq!(value["../../escape_png_b64"], "iVBORw==");
+        assert_eq!(value["result"]["../../escape_png_b64"], "iVBORw==");
+        assert_eq!(value["result"]["screenshot_png_b64"], "iVBORw==");
         let _ = (std::fs::remove_file(jpeg), std::fs::remove_file(png));
     }
 

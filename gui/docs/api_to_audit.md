@@ -2398,7 +2398,8 @@ one toast.
 2. **Fallback discoverability.** Confirm one toast is the right signal when a
    crash silently swaps the user's sidebar back.
 3. **Region boundary.** The plugin gets the scrolling list and nothing else:
-   the New-thread button, search action, plugin nav rows, and footer stay
+   the New-thread button, search action, plugin nav rows, the plugin row slot
+   above the list (`data-sidebar-top-slot`, #4955), and footer stay
    host-rendered, because they are shared surfaces (other plugins live in two
    of them) and a replaced list must not remove them. Confirm no real sidebar
    needs to claim more, and that passing those regions down as props — letting
@@ -2681,6 +2682,10 @@ The host places it at the left end of the row, before the workspace button, git
 actions, the panel toggle, maximize, and close — the same slot the backend
 actions already use. It mounts once per pane, each with that pane's `threadId`.
 A crash removes just that control and leaves the rest of the header working.
+
+`placement: "share"` (added 2026-12-27) mounts it in the header's Share menu instead, as a
+row under "This chat", only while the menu is open. The built-in Organization and
+Shared projects plugins use it to say who sees the thread.
 
 **Audit before stabilizing.**
 

@@ -228,6 +228,23 @@ export function DownloadFallbackButton({
   );
 }
 
+/** Loads a media file again from a new URL: the browser's media cache keeps old bytes per URL. */
+function MediaRetryButton({ onRetry }: { onRetry?: () => void }) {
+  if (!onRetry) return null;
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="mt-3 mr-2"
+      onClick={onRetry}
+    >
+      <Icon name="RotateCcw" aria-hidden />
+      Retry
+    </Button>
+  );
+}
+
 export function FilePreviewCode({
   file,
   lineOverflowMode,
@@ -516,11 +533,13 @@ export function FilePreviewAudio({
   path,
   sizeBytes,
   onDownload,
+  onRetry,
 }: {
   url: string;
   path: string;
   sizeBytes: number | null;
   onDownload?: (path: string) => void;
+  onRetry?: () => void;
 }) {
   const [duration, setDuration] = useState<number | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
@@ -528,6 +547,7 @@ export function FilePreviewAudio({
   if (failedUrl === url) {
     return (
       <FilePreviewMessage message="Failed to load audio." role="alert">
+        <MediaRetryButton onRetry={onRetry} />
         <DownloadFallbackButton path={path} onDownload={onDownload} />
       </FilePreviewMessage>
     );
@@ -571,11 +591,13 @@ export function FilePreviewVideo({
   title,
   path,
   onDownload,
+  onRetry,
 }: {
   url: string;
   title: string;
   path: string;
   onDownload?: (path: string) => void;
+  onRetry?: () => void;
 }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [speed, setSpeed] = useState(1);
@@ -591,6 +613,7 @@ export function FilePreviewVideo({
   if (failedUrl === url) {
     return (
       <FilePreviewMessage message="Failed to load video." role="alert">
+        <MediaRetryButton onRetry={onRetry} />
         <DownloadFallbackButton path={path} onDownload={onDownload} />
       </FilePreviewMessage>
     );

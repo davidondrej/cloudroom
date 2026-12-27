@@ -1061,7 +1061,10 @@ export async function createThreadFromRequest(
   const pluginMetadata = resolveCreateThreadPluginMetadata(rawRequestInput);
   const requestInput = { ...rawRequestInput };
   requestInput.input = (
-    await appendPluginMentionContext({ input: requestInput.input })
+    await appendPluginMentionContext(
+      { input: requestInput.input },
+      cloudroom(deps).sandboxes.currentPlan(),
+    )
   ).input;
   assertProjectWorkspaceCompatibility(project, requestInput);
   const { environment } = requestInput;

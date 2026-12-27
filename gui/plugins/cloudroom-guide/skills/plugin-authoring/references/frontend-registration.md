@@ -204,6 +204,9 @@ accessible name. A split layout renders one header
 per pane, so your component mounts once per visible thread — keep per-thread
 state in the component, never in a module-level singleton.
 
+To say who can see the thread, set `placement: "share"`. The component is then
+a row in the header's Share menu, mounted while the menu is open.
+
 A common pairing with a replaced sidebar: hide child threads from the list and
 surface them here instead, filtering `experimental_useSidebarThreads()` by
 `parentThreadId === threadId`.
@@ -261,6 +264,8 @@ The user can pin Cloudroom's list or a specific provider under
 Your component gets the scrolling list and nothing else. The New-thread button,
 the search action, the plugin nav rows, and the footer stay host-rendered —
 other plugins live in two of those, so a replaced list must not remove them.
+So does the row above the list where plugins like the Director draw
+(`data-sidebar-top-slot`): don't render that slot yourself.
 Put your own controls at the top of your scroll area instead.
 
 If the chosen plugin is disabled, uninstalled, or its component throws, Cloudroom

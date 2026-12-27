@@ -710,8 +710,8 @@ describe("ModelReasoningPicker", () => {
       );
       const signIn = (id = "acp-antigravity", command = "agy acp --login") =>
         act(async () => start(id, command, "Antigravity"));
-      const done = () =>
-        fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      const closeButton = (name: "Cancel" | "Done") =>
+        fireEvent.click(screen.getByRole("button", { name }));
       const exit = (exitCode: number) =>
         act(async () =>
           terminalView.onSessionChange({
@@ -722,7 +722,7 @@ describe("ModelReasoningPicker", () => {
         );
 
       await signIn();
-      done();
+      closeButton("Cancel");
       await signIn();
       fireEvent.keyDown(document, { key: "Escape" });
       expect(message).toHaveBeenCalledTimes(2);
@@ -735,9 +735,9 @@ describe("ModelReasoningPicker", () => {
       await exit(0);
       await signIn();
       await exit(1);
-      done();
+      closeButton("Done");
       await signIn("claude-code", "claude /login");
-      done();
+      closeButton("Done");
       expect(message).toHaveBeenCalledTimes(2);
       expect(onDone).toHaveBeenCalledTimes(5);
     });

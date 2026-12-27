@@ -10,7 +10,7 @@ export const nested = (value: unknown): Args[] =>
  * Cua lets each step, check and read of a run_steps call pick its own window, and matches apps by part of their name.
  * That could reach an app we never checked, even Cloudroom, so everything stays on the call's own pid: whatever names
  * a window gets that pid too, because Cua needs all of them to match. Returns why the call is refused, or null.
- * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.84.1. Read them again on each driver update.
+ * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.86.0. Read them again on each driver update.
  */
 export function holdToApp(call: Args): string | null {
   for (const part of nested(call)) {
@@ -23,7 +23,7 @@ export function holdToApp(call: Args): string | null {
 }
 
 // Reads Cua skips between steps (batch_tools.rs OBSERVATION_TOOLS), plus any tool named like "screenshot".
-const READS = new Set(["get_window_state", "get_desktop_state", "get_browser_state", "list_windows", "verify_state", "zoom"]);
+const READS = new Set(["get_window_state", "get_desktop_state", "get_browser_state", "list_windows", "verify_state"]);
 const STEP_KEYS = new Set(["tool", "args", "wait_for", "expect", "timeout_ms"]);
 
 function readStep(step: unknown): [string, Args] | null {
@@ -51,30 +51,17 @@ function tailReads(call: Args): [string, Args][] {
 
 /**
  * The get_window_state arguments of a run_steps call's end read, as Cua builds them: the reads the call ends with become
- * that read. The last get_window_state gives its arguments under `observe`'s, a "screenshot" step asks for a
- * screenshot, and a final zoom needs one to crop.
+ * that read. The last get_window_state gives its arguments under `observe`'s, and a "screenshot" step asks for a
+ * screenshot.
  */
 export function endRead(call: Args): Args {
   let last: Args | undefined;
-  let zoom = false;
   for (const [tool, args] of tailReads(call)) {
-    if (tool === "zoom") zoom = true;
-    else if (tool === "get_window_state") last ??= args;
+    if (tool === "get_window_state") last ??= args;
     else if (tool === "screenshot") last ??= { include_screenshot: true };
   }
   const observe = call.observe && typeof call.observe === "object" ? (call.observe as Args) : {};
-  return { ...last, ...observe, ...(zoom && { include_screenshot: true }) };
-}
-
-/**
- * Each zoom a run_steps call ends with sends its image inline, after the steps acted. Cua sends at most 8 images in one
- * reply (ring.rs SLOTS) and fails the whole reply past that, so the agent loses what its steps did. The end read can
- * take one slot, so 7 zooms is the most that always fits. Core's `too_many_zooms` refuses the same in Cloud.
- */
-export function tooManyZooms(call: Args): string | null {
-  return tailReads(call).filter(([tool]) => tool === "zoom").length > 7
-    ? "run_steps can end with at most 7 zoom steps: one reply carries at most 8 images, and the end read can take one. Zoom the rest in another call."
-    : null;
+  return { ...last, ...observe };
 }
 
 const replySchema = z.object({

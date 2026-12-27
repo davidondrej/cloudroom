@@ -51,6 +51,7 @@ import {
   serviceTierSchema,
 } from "./rpc-types.js";
 import { interpreterForPath } from "./script-files.js";
+import { AUTOMATION_SCRIPT_FILE_MAX_LENGTH } from "./limits.js";
 import { signedOut } from "./run.js";
 import { matchesAutomationStatusFilters } from "../lib/format-schedule.js";
 
@@ -1113,7 +1114,8 @@ async function buildExecution(
       ...(content !== undefined
         ? {
             script: content,
-            ...(scriptSource ? { scriptFile: scriptSource.path } : {}),
+            // Only the extension is read back; keep the path's tail within the server's limit (#5447).
+            ...(scriptSource ? { scriptFile: scriptSource.path.slice(-AUTOMATION_SCRIPT_FILE_MAX_LENGTH) } : {}),
           }
         : current?.scriptFile !== undefined
           ? { scriptFile: current.scriptFile }

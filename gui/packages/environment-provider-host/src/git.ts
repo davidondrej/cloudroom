@@ -3,7 +3,7 @@ import {
   experimental_spawnPortableOutputProcess as spawnPortableOutputProcess,
 } from "@cloudroom/plugin-sdk/host";
 import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +45,8 @@ export interface RunGitOptions extends GitProcessOptions {
   trustCheckoutConfig?: boolean;
   /** `-c` arguments kept out of error messages, since credential helpers can hold a token. */
   configArgs?: string[];
+  /** For `-z` output: keeps only the records it accepts, as they arrive, so a long list fits the output limit. */
+  keepRecords?: (record: string) => boolean;
 }
 
 /**
@@ -585,6 +587,79 @@ export async function withConfigHooksOff(
   return (await repoConfigSafety(cwd, { env, hooksOnly: true })).env;
 }
 
+/**
+ * The first submodule or nested repository set up in `cwd` (a gitlink in its index, at any depth) with uncommitted or
+ * untracked files, or null. A status that looks inside one (`--ignore-submodules=none`) starts a Git there that runs
+ * its own config's programs, so each is read by its own Git under its own `repoConfigSafety()` (#5367). A link, a
+ * folder a link takes out of `cwd`, or one not set up is skipped. Throws when Git or the disk can't tell.
+ */
+export async function findDirtySubmodule(
+  cwd: string,
+  options: Pick<RunGitOptions, "shellPath" | "signal" | "timeoutMs"> = {},
+): Promise<string | null> {
+  const missing = (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  };
+  const root = await realpath(cwd);
+  // "<mode> <object> <stage>\t<path>"; only gitlinks are kept, so an index of any size fits the output limit.
+  const listed = await runGit(
+    ["--no-optional-locks", "ls-files", "--stage", "-z"],
+    {
+      ...options,
+      cwd: root,
+      // Git never answers for the folder around one: a broken `.git` fails instead.
+      env: { ...GIT_NO_FETCH_ENV, GIT_CEILING_DIRECTORIES: path.dirname(root) },
+      keepRecords: (record) => record.startsWith("160000 "),
+    },
+  );
+  const gitlinks = new Set(
+    listed.stdout
+      .split("\0")
+      .filter((record) => record !== "")
+      .map((record) => record.slice(record.indexOf("\t") + 1)),
+  );
+  for (const gitlink of gitlinks) {
+    // A name that isn't UTF-8 would read as another folder.
+    if (gitlink.includes("\uFFFD"))
+      throw new Error(`Can't read the submodule path ${gitlink}`);
+    const folder = path.join(root, gitlink);
+    const real = await realpath(folder).catch(missing);
+    const inside = path.relative(root, real ?? root);
+    if (
+      real === null ||
+      inside === "" ||
+      inside === ".." ||
+      inside.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(inside) ||
+      !(await lstat(folder)).isDirectory() ||
+      (await stat(path.join(real, ".git")).catch(missing)) === null
+    )
+      continue;
+    const status = await runGit(
+      [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=dirty",
+      ],
+      {
+        ...options,
+        cwd: real,
+        env: {
+          ...GIT_NO_FETCH_ENV,
+          GIT_CEILING_DIRECTORIES: path.dirname(real),
+        },
+      },
+    );
+    if (status.stdout.trim() !== "") return gitlink;
+    const nested = await findDirtySubmodule(real, options);
+    if (nested !== null) return `${gitlink}/${nested}`;
+  }
+  return null;
+}
+
 /** Git for Windows' `helper-selector` opens its chooser window even with every no-prompt setting (#4262). */
 const HELPER_SELECTOR =
   /(?:^|[\\/])(?:git-credential-)?helper-selector(?:\.exe)?["']?(?:\s|$)/iu;
@@ -821,7 +896,28 @@ export async function runGit(
       };
     };
 
-    child.stdout.on("data", readInto(stdout));
+    const keep = options.keepRecords;
+    const store = readInto(stdout);
+    let rest = Buffer.alloc(0);
+    child.stdout.on(
+      "data",
+      keep === undefined
+        ? store
+        : (chunk: Buffer) => {
+            const data = Buffer.concat([rest, chunk]);
+            let start = 0;
+            let end = data.indexOf(0);
+            while (end !== -1) {
+              if (keep(data.toString("utf8", start, end)))
+                store(data.subarray(start, end + 1));
+              start = end + 1;
+              end = data.indexOf(0, start);
+            }
+            rest = data.subarray(start);
+            // One record never ends: count it against the limit.
+            if (rest.length > MAX_OUTPUT_BYTES) store(rest);
+          },
+    );
     child.stderr.on("data", readInto(stderr));
 
     child.on("error", (error) => {

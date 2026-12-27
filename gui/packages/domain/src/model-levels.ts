@@ -65,11 +65,19 @@ export function sameLevelModel(
 
 const FAMILY = /^(?:(?:gpt|gemini)-\d+(?:\.\d+)*-([a-z]+)|claude-([a-z]+)-\d+(?:-\d{1,2})?(?:-\d{8})?|([a-z]+))(\[1m\])?$/;
 
+/** The Cloudroom harness's default model, and where Never Stop bridges to. */
+export const NEVER_STOP_DEFAULT_MODEL = "cloudroom/deepseek-v4.1-flash-1214";
+/** "Auto" until 2026-12-27. Saved chats, loops, and defaults still hold its ID. */
+export const RETIRED_AUTO_MODEL = "cloudroom/cloudroom-agent";
+export const currentModel = (model: string): string =>
+  model === RETIRED_AUTO_MODEL ? NEVER_STOP_DEFAULT_MODEL : model;
+
 /** The model a pick runs as (ADR 20261214-222358). A bare family ("astra") is the newest of it the harness lists. A
  *  followed version (a loop's, unless pinned) moves only up, to a newer one of its family in the same context size:
  *  catalogs leave out models that still run (claude-opus-5-5), so a missing one is never a reason to go down. Any
  *  other pick, an unknown family, or one the list lacks stays as it is. */
 export function followModel(model: string, listed: readonly string[], follow = false): string {
+  if (model === RETIRED_AUTO_MODEL) return currentModel(model);
   const match = FAMILY.exec(model);
   const family = match?.[1] ?? match?.[2] ?? match?.[3];
   if (!family) return model;

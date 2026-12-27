@@ -91,7 +91,7 @@ room-cli thread spawn --project PROJECT --machine cloud --provider codex \
 ```
 
 - Retry an unconfirmed start, Local or Cloud, with the same `--request-id` (an unanswered spawn prints it). For a rejected start, use `room-cli cloud retry-start THREAD`. Do not blindly resend uncertain work.
-- A Local parent's Cloud child (`--parent-self --machine cloud --provider PROVIDER --model MODEL`) starts from GitHub, so push first and pass `--base-branch BRANCH`. It messages the parent when it finishes.
+- A Local parent's Cloud child (`--parent-self --machine cloud --provider PROVIDER --model MODEL`) starts with a copy of your folder, uncommitted changes included. Take its edits with `room-cli thread take THREAD`: it saves your folder first and merges them in. With `--base-branch BRANCH` or `--secrets` it starts from GitHub instead, so push first.
 - Queues, a full disk, the phone, `room-cli vm`, and what Cloud agents can do themselves: "Cloud threads" in [thread operation](references/thread-operation.md).
 
 ### Schedule work

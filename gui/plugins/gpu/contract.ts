@@ -12,6 +12,10 @@ export const sandboxResizeApprovalPayloadSchema = z.object({
   target_memory_gb: z.number(),
   target_memory_mib: z.number(),
   extra_ram_credits_per_hour: z.number(),
+  /** Missing from a website that can't grow disks yet. */
+  from_disk_gb: z.number().optional(),
+  target_disk_gb: z.number().optional(),
+  extra_disk_credits_per_day: z.number().optional(),
   credits_left: z.number().nullable(),
   reason: z.string(),
   error: z.string().max(300).optional(),

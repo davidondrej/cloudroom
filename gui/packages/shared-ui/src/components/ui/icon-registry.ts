@@ -119,6 +119,7 @@ export const EXTENDED_ICON_NAMES = [
   "Smile",
   "Sort",
   "Square",
+  "SquareLock02",
   "SquareUnlock02",
   "Star",
   "TextWrap",

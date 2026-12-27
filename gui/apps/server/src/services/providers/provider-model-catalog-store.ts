@@ -10,6 +10,7 @@ import {
   availableModelSchema,
   followModel,
   providerModelCatalogDependsOnWorkspace,
+  versionsOf,
   type AvailableModel,
   type ProviderInfo,
 } from "@cloudroom/domain";
@@ -431,6 +432,16 @@ function withoutRefusedDefault(
       ? { ...model, isDefault: model === next }
       : model,
   );
+}
+
+/** Cloudroom's list keeps older versions for chats already on them. They stay valid, but no picker offers them. */
+function hideOldVersions({ models, selectedOnlyModels }: Pick<CatalogGood, "models" | "selectedOnlyModels">) {
+  const isOld = (model: AvailableModel) =>
+    model.id.startsWith("cloudroom/") && versionsOf(model.id, models)[0] !== model;
+  return {
+    models: models.filter((model) => !isOld(model)),
+    selectedOnlyModels: [...selectedOnlyModels, ...models.filter(isOld)],
+  };
 }
 
 // Claude accepts exact versions it omits until the first turn. Offer only public version IDs
@@ -918,7 +929,7 @@ export function createProviderModelCatalogStore(options: {
     let fields: Record<string, unknown>;
     if (settlement.ok) {
       // A signed-out list lacks the plan's models: it never replaces one, and is due again within a minute.
-      const listed = settlement.signedOut && existingGood ? existingGood : settlement;
+      const listed = hideOldVersions(settlement.signedOut && existingGood ? existingGood : settlement);
       const { selectedOnlyModels } = listed;
       let { models } = listed;
       // Pi rechecks its local servers separately. Honor direct refusals and manual rescans.

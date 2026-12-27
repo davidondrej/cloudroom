@@ -135,9 +135,7 @@ function pickDefaultReasoningEffort(
 
 function formatModelDescription(model: PiCatalogModel): string {
   if (model.provider === "cloudroom") {
-    return model.id === "cloudroom-agent"
-      ? "A mix of frontier models"
-      : "Cloudroom Inference";
+    return "Cloudroom Inference";
   }
   if (model.provider === "uncensored") {
     if (model.id.startsWith("e2ee-")) {

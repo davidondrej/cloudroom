@@ -347,7 +347,7 @@ const retryTurnRequestSchema = z.strictObject({
   accountSwitch: z
     .strictObject({ provider: nonEmpty, from: nonEmpty, to: nonEmpty })
     .optional(),
-  /** The user clicked Retry for this exact model after the provider rejected it. */
+  /** The user clicked Retry for this exact model: the one that failed, or another one picked since. */
   confirmedModel: optionalText,
   /** A new session that gets the conversation so far, for one the agent can't reopen (#335). */
   freshSession: onlyTrue,

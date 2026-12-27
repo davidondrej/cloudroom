@@ -2437,6 +2437,11 @@ export default async function plugin(room: RoomPluginApi) {
         }
       },
       "antigravity.start": async (input) => {
+        if (input?.mac && !input?.cloud) {
+          const started = await agyLogin.start(os.homedir(), true);
+          agyMacLogins.add(started.sessionId);
+          return started;
+        }
         // Before the local probe, so Approve for Cloud on Windows never asks for an `agy` sign-in it can't use (#3437).
         assertAgyLoginSupported();
         if (input?.mac && input?.cloud) {
@@ -2453,11 +2458,6 @@ export default async function plugin(room: RoomPluginApi) {
             await fs.rm(tempHome, { recursive: true, force: true });
             throw error;
           }
-        }
-        if (input?.mac) {
-          const started = await agyLogin.start(os.homedir(), true);
-          agyMacLogins.add(started.sessionId);
-          return started;
         }
         const add = { kind: "new" as const, startedAt: Date.now() };
         telemetry.add("acp-antigravity", add, "started", "login");

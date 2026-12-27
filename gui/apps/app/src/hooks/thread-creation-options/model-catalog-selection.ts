@@ -1,4 +1,6 @@
 import {
+  RETIRED_AUTO_MODEL,
+  currentModel,
   defaultReasoningLevel,
   reasoningLevelSchema,
   reconcileReasoningLevel,
@@ -66,7 +68,7 @@ function toModelPickerOption(
 }
 
 export function resolveModelCatalogSelection({
-  models,
+  models: listed,
   selectedOnlyModels,
   selectedModel: rawSelectedModel,
   preferredReasoningLevel,
@@ -74,6 +76,10 @@ export function resolveModelCatalogSelection({
   includeUnlisted,
   formatModelLabel,
 }: ResolveModelCatalogSelectionArgs): ResolvedModelCatalogSelection {
+  // A chat saved on Auto shows the model it runs. It keeps its ID, as a new one would switch a Cloud session's agent.
+  const models = rawSelectedModel === RETIRED_AUTO_MODEL
+    ? listed.map((m) => m.model === currentModel(rawSelectedModel) ? { ...m, model: rawSelectedModel } : m)
+    : listed;
   // The catalog describes options. Only a thread with no choice inherits its default.
   const activeModel = rawSelectedModel
     ? models.find((m) => m.model === rawSelectedModel) ??
@@ -107,7 +113,7 @@ export function resolveModelCatalogSelection({
     activeModel,
     modelOptions,
     moreModelOptions: selectedOnlyModels
-      .filter((model) => !modelOptions.some((option) => option.value === model.model))
+      .filter((model) => !model.model.startsWith("cloudroom/") && !modelOptions.some((option) => option.value === model.model))
       .map((model) => toModelPickerOption(model, formatModelLabel)),
     reasoningLevel,
     reasoningOptions,

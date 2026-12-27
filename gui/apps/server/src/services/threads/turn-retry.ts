@@ -317,11 +317,12 @@ function refuseRejectedModelReplay(
  *
  * After a switch to another provider the old tuple names the old provider's
  * model, which the new one rejects (#1571), so the retry resolves the thread's
- * current settings, as a new message would.
+ * current settings, as a new message would. The same when the user confirmed
+ * another model for this retry ("Continue with Auto"): it runs on that one.
  */
 function retryExecution(
   deps: Pick<TurnRetryDeps, "db">,
-  args: { threadId: string; failed: FailedTurnRecord },
+  args: { threadId: string; failed: FailedTurnRecord; confirmedModel?: string | undefined },
 ): {
   model?: string;
   reasoningLevel?: SendMessageRequest["reasoningLevel"];
@@ -335,6 +336,8 @@ function retryExecution(
   )
     return {};
   const { execution } = args.failed.request;
+  if (args.confirmedModel && args.confirmedModel !== execution.model)
+    return { model: args.confirmedModel };
   const permissionMode = permissionModeSchema.safeParse(
     execution.permissionMode,
   ).data;
@@ -448,7 +451,7 @@ export async function retryFailedTurn(
     );
   }
   // Automatic retries must still stop on an unknown model (#3048).
-  if (!request.confirmedModel || request.confirmedModel !== failed.request.execution.model) {
+  if (!request.confirmedModel) {
     refuseRejectedModelReplay(deps, { thread, failed });
   }
   const chain = retryChain(failed.request);
@@ -498,7 +501,7 @@ export async function retryFailedTurn(
         // again is something to wait behind rather than to interrupt.
         mode: "queue-if-active",
         ...retryInput(deps, { ...acceptance, accepted, providerId: thread.providerId }),
-        ...retryExecution(deps, { threadId: thread.id, failed }),
+        ...retryExecution(deps, { threadId: thread.id, failed, confirmedModel: request.confirmedModel }),
         ...(request.sendAt === null ? {} : { sendAt: request.sendAt }),
       },
       source: { kind: "inline" },

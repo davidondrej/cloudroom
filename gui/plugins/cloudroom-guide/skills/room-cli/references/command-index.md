@@ -263,6 +263,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread tell`
 - `room-cli thread chat`
 - `room-cli thread retry`
+- `room-cli thread take`
 - `room-cli thread stop`
 - `room-cli thread compact`
 - `room-cli thread context`

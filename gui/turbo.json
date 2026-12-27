@@ -497,7 +497,8 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/apps/host-daemon/src/**",
         "$TURBO_ROOT$/plugins/automations/src/**",
-        "$TURBO_ROOT$/plugins/drafts/server.ts"
+        "$TURBO_ROOT$/plugins/drafts/server.ts",
+        "$TURBO_ROOT$/plugins/environment-git-worktree/host/**"
       ]
     },
     "@cloudroom/plugin-build#typecheck": {
@@ -921,6 +922,16 @@
     },
     "room-plugin-provider-codex#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    // It bundles the Pi request rules Core also uses.
+    "room-plugin-provider-pi#topo": {
+      "dependsOn": ["^topo"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/../core/src/runtime/pi-requests.mjs",
+        "$TURBO_ROOT$/../core/src/runtime/pi-requests.d.mts",
+        "$TURBO_ROOT$/vitest.shared.ts"
+      ]
     },
     "room-plugin-provider-pi#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]

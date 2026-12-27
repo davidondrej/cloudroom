@@ -204,6 +204,11 @@
       "types": "./src/components/ui/select.tsx",
       "default": "./src/components/ui/select.tsx"
     },
+    "./share-row": {
+      "source": "./src/components/ui/share-row.tsx",
+      "types": "./src/components/ui/share-row.tsx",
+      "default": "./src/components/ui/share-row.tsx"
+    },
     "./shine": {
       "source": "./src/components/ui/shine.tsx",
       "types": "./src/components/ui/shine.tsx",

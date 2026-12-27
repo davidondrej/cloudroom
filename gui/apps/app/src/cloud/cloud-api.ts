@@ -45,6 +45,7 @@ export interface CloudUsage {
   resets_at?: string | null;
   extra_credits?: number;
   extra_credits_total?: number;
+  locked_models?: string[];
   recheck_seconds?: number;
 }
 

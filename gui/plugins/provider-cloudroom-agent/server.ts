@@ -1,5 +1,5 @@
 import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
-import { AUTO_MODEL_ID, FALLBACK_SPECS, PI_PROVIDER, parseModelInfo, parsePiModels, type LabModelInfo } from "./src/catalog.js";
+import { FALLBACK_SPECS, PI_PROVIDER, parseModelInfo, parsePiModels, type LabModelInfo } from "./src/catalog.js";
 
 // Cloudroom (docs/scopes/cloudroom-agent.md): Pi on curated frontier models through Cloudroom's AI Gateway proxy,
 // paid with Cloud Credits. Keeps a 7-day scoped token in memory and passes it to src/host.ts with every command.
@@ -13,16 +13,14 @@ type Grant = {
   token: string;
   expiresAt: number;
   baseUrl: string;
-  model: ModelDef;
-  models?: ModelDef[];
+  models: ModelDef[];
   modelInfo?: Record<string, LabModelInfo>;
 };
 
 function parseGrant(value: unknown): Grant {
   const grant = value as Partial<Grant> | null;
   const models = parsePiModels(grant?.models) as ModelDef[] | null;
-  const single = grant?.model && typeof grant.model.id === "string" ? grant.model : models?.[0];
-  if (typeof grant?.token !== "string" || typeof grant.expiresAt !== "number" || typeof grant.baseUrl !== "string" || !single) {
+  if (typeof grant?.token !== "string" || typeof grant.expiresAt !== "number" || typeof grant.baseUrl !== "string" || !models) {
     throw new Error("Cloudroom sent no token.");
   }
   const modelInfo = parseModelInfo(grant.modelInfo);
@@ -30,8 +28,7 @@ function parseGrant(value: unknown): Grant {
     token: grant.token,
     expiresAt: grant.expiresAt,
     baseUrl: grant.baseUrl,
-    model: single,
-    ...(models ? { models } : {}),
+    models,
     ...(modelInfo ? { modelInfo } : {}),
   };
 }
@@ -77,14 +74,14 @@ export default function plugin(room: RoomPluginApi): void {
     env: { passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS", "ROOM_BUNDLED_PI_CLI"] },
     models: {
       scope: "host",
-      fallback: FALLBACK_SPECS.map(([id, displayName, lab]) => ({
+      fallback: FALLBACK_SPECS.map(([id, displayName, lab], index) => ({
         id: `${PI_PROVIDER}/${id}`,
         displayName,
-        description: id === AUTO_MODEL_ID ? "A mix of frontier models" : `${displayName} via Cloudroom`,
+        description: `${displayName} via Cloudroom`,
         ...(lab ? { modelInfo: { creator: lab } } : {}),
         supportedReasoningEfforts: EFFORTS,
         defaultReasoningEffort: "medium",
-        isDefault: id === AUTO_MODEL_ID,
+        isDefault: index === 0,
       })),
     },
     capabilities: {

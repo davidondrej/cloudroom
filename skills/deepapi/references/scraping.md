@@ -13,7 +13,6 @@ Use this reference to collect structured public data for research, monitoring, l
 | Outcome | Start with | Continue with |
 | --- | --- | --- |
 | Extract a site or document | `/v1/scrape/website` or `/v1/scrape/pdf` | Follow discovered pages only when the task needs them |
-| Research developers or software | `/v1/scrape/github/search` | GitHub repository, profile, issues, pulls, contents, or commits |
 | Research scientific papers | `/v1/scrape/arxiv/search` or `/latest` | `/paper` with a `question` reads inside one |
 | Research people, companies, or hiring across sources | `/v1/scrape/deep` | Use source links to verify facts and investigate gaps |
 | Research creators and content | `/v1/scrape/youtube/search` or `/v1/scrape/tiktok/search` | YouTube transcript, channel, or shorts; TikTok profile, posts, comments, or transcript |
@@ -48,10 +47,9 @@ Example request body (use the shared auth and Idempotency-Key headers):
 ### Important constraints
 
 - `maxCostUsd` is a spending allowance, not a charge: every scrape bills only what it actually returned and releases the unspent budget. Endpoints with a minimum cap (for example Google Places) are rejecting a too-small allowance, not quoting a price — typical calls cost far less than the floor. Preview any call's exact hold for free with `dryRun: true`.
-- Do not send a GitHub token or OAuth credential; DeepAPI handles GitHub authentication server-side and returns public resources only.
 - Website and PDF extraction requires public URLs. PDFs must have a readable text layer; image-only scans are not OCRed.
 - Bound large pages, documents, and transcripts with `maxChars` or `maxPages`. A `truncated: true` result reached that cap.
-- Continue pagination by returning `nextPageToken` unchanged as `pageToken` with the same filters. GitHub profile repository pagination additionally requires `includeRepos: true` and one username.
+- Continue pagination by returning `nextPageToken` unchanged as `pageToken` with the same filters.
 - Threads posts: send one URL or up to 10 URLs to `/v1/scrape/threads/posts`. Read `missingUrls` on the final response. A backup scraper retries only missing exact posts; the endpoint does not accept `maxItems`.
 
 ### Meta Ads Library research recipe (`/v1/scrape/facebook/ads`)
@@ -93,11 +91,6 @@ Per-item prices are cents or fractions of cents — depth is cheap and shallow r
 ### Top Scraper Signatures (`*` = required; shared `maxCostUsd`/`dryRun` omitted)
 
 - `POST /v1/scrape/website` (`scrape.website`): `maxItems` (integer), `*urls` (any), `maxPages` (integer), `maxDepth` (integer), `includeUrls` (any), `excludeUrls` (any), `contentFormat` (string=markdown|text), `maxChars` (integer=250000)
-- `POST /v1/scrape/github/repo` (`scrape.github.repo`): `*repository` (string)
-- `POST /v1/scrape/github/issues` (`scrape.github.issues`): `maxItems` (integer=30), `pageToken` (string), `*repository` (string), `state` (string=open|closed|all), `labels` (any), `assignee` (string), `creator` (string), `mentioned` (string), `milestone` (string), `since` (string), `sort` (string=created|updated|comments), `direction` (string=asc|desc)
-- `POST /v1/scrape/github/pulls` (`scrape.github.pulls`): `maxItems` (integer=10), `pageToken` (string), `*repository` (string), `state` (string=open|closed|all), `head` (string), `base` (string), `sort` (string=created|updated|popularity|long-running), `direction` (string=asc|desc)
-- `POST /v1/scrape/github/search` (`scrape.github.search`): `maxItems` (integer=30), `pageToken` (string), `*type` (string=repositories|issues|pulls|code), `*query` (string), `repository` (string), `language` (string), `sort` (string=stars|forks|help-wanted-issues|updated|comments|created|indexed), `direction` (string=asc|desc)
-- `POST /v1/scrape/github/contents` (`scrape.github.contents`): `maxItems` (integer=100), `pageToken` (string), `*repository` (string), `path` (string), `ref` (string)
 - `POST /v1/scrape/twitter/search` (`scrape.twitter.search`): `maxItems` (integer), `query` (string), `handles` (any), `urls` (any), `sort` (string=latest|top)
 - `POST /v1/scrape/twitter/user` (`scrape.twitter.user`): `maxItems` (integer), `*handles` (any), `includeFollowers` (boolean=false), `includeFollowing` (boolean=false)
 - `POST /v1/scrape/youtube/transcript` (`scrape.youtube.transcript`): `maxItems` (integer), `*url` (string), `language` (string="en"), `includeSegments` (boolean=true), `maxChars` (integer=250000)

@@ -55,11 +55,15 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
 
+/** A name in a key list that takes access away, like the website's `isMark` (web/lib/loop-secrets.ts): an outside
+ *  app's or a scan's. A list without one gets more than the list with it. */
+const isMark = (key: string) => key === "app:outside" || key.startsWith("scan:");
+
 /** Whether a sandbox with `holder`'s reach holds every key, Mac access and trust scope of `target`'s, like the website's
  *  `sandboxHolds` (web/lib/loop-secrets.ts, #5004): a narrower Cloud parent never steers, reads or hears from a wider
- *  thread under it. What an older website doesn't say fails closed. */
+ *  thread under it. Each mark of the holder's list is in the target's too. What an older website doesn't say fails closed. */
 export function reachHolds(holder: SandboxReach, target: SandboxReach): boolean {
-  if (holder.keys !== null && (target.keys === null || !target.keys.every((key) => holder.keys!.includes(key)))) return false;
+  if (holder.keys !== null && (target.keys === null || !target.keys.every((key) => holder.keys!.includes(key)) || !holder.keys.every((key) => !isMark(key) || target.keys!.includes(key)))) return false;
   if (!target.environment && (target.macJobs ?? true) && !holder.allowMac) return false;
   return Boolean(target.environment || target.unlockable === false || holder.unlockable);
 }

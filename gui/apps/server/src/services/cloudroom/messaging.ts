@@ -2,20 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import {
-  LIMITED_NOTE,
-  cliSelectsModel,
-  cloudLoginProvider,
-  defaultReasoningLevel,
-  isStandaloneBuiltinClearCommand,
-  isStandaloneBuiltinCompactCommand,
-  PERSONAL_PROJECT_ID,
-  promptInputSchema,
-  reasoningLevelSchema,
-  reconcileReasoningLevel,
-  type ReasoningLevel,
-  type Thread,
-} from "@cloudroom/domain";
+import { LIMITED_NOTE, cliSelectsModel, cloudLoginProvider, defaultReasoningLevel, isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, PERSONAL_PROJECT_ID, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, EditMessageRequest, EditMessageResponse, SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudAccountAuth } from "./account-auth.js";
@@ -23,36 +10,10 @@ import { authRequiredMessages, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
 import { appendStartProgress, isCloudProvider, isPi, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
-import { cloudForkOf, releaseForkThread } from "./fork.js";
+import { cloudForkOf, hasLocalCode, releaseForkThread } from "./fork.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
-import {
-  assertCloudPiModel, assertCodexModel, automaticReasoning, cloudOffersTier, cloudPromptLimit,
-  cloudStep,
-  commandReasoning,
-  connectionFailure,
-  coreModel,
-  feature,
-  followUpPayload,
-  harnessProfile,
-  isCloudThread,
-  modelPickSchema,
-  noAnswer,
-  promptPayload,
-  publicError,
-  reasoningLevels,
-  refusal,
-  ROOT_WORKSPACE,
-  sameStoredPrompt,
-  startsWork,
-  takesNoEffort,
-  telemetryErrorCode,
-  unsentWork,
-  validateFollowUpReasoning,
-  validateReasoning,
-  type Capabilities,
-  type CloudMessageRequest,
-} from "./protocol.js";
+import { assertCloudPiModel, assertCodexModel, automaticReasoning, cloudOffersTier, cloudPromptLimit, cloudStep, commandReasoning, connectionFailure, coreModel, feature, followUpPayload, harnessProfile, isCloudThread, modelPickSchema, noAnswer, promptPayload, publicError, reasoningLevels, refusal, ROOT_WORKSPACE, sameStoredPrompt, startsWork, takesNoEffort, telemetryErrorCode, unsentWork, validateFollowUpReasoning, validateReasoning, type Capabilities, type CloudMessageRequest } from "./protocol.js";
 import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import { retryHermes } from "./hermes-retry.js";
@@ -108,6 +69,10 @@ export class CloudMessaging {
     if (parentId) this.rt.host.assertValidParent(parentId, Boolean(codeFrom));
     const sandbox = await this.rt.newThreadsInSandboxes();
     const connection = sandbox ? null : await this.rt.connection();
+    // A Local parent's child starts from its folder too, so nothing has to be pushed first (ADR 20261226-203400). One that names
+    // a pushed branch, or gets fewer keys (that folder can hold .env files), starts from GitHub.
+    const localCode = !codeFrom && parent && sandbox && !limited && !request.baseBranch && request.projectId === parent.projectId && request.projectId !== PERSONAL_PROJECT_ID
+      && await hasLocalCode(this.rt.host.deps, parent) ? parent.id : undefined;
     const envFiles = request.cloudSecrets?.split(",").some((name) => name.trim() === ".env");
     const keys = { ...await keyFields(this.rt, codeFrom), ...(limited ? { secrets: request.cloudSecrets, ...(envFiles ? {} : { no_env: true }) } : {}), allow_mac: request.cloudAllowMac };
     const project = this.rt.host.getProject(request.projectId);
@@ -195,7 +160,7 @@ export class CloudMessaging {
           ...this.rt.host.snapshotSystemPrompt(tx, made, this.rt.sandboxes, projectNote, !sandbox),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
-          ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),
+          ...(codeFrom ?? localCode ? { code_from: codeFrom ?? localCode } : {}), ...keys, ...personal(request),
           // Keep the default marker for request ID comparisons and pin Uncensored's actual effort for delivery.
           ...(piDefault ? { default_reasoning: true } : {}),
           ...(piDefault && providerId === "uncensored" ? { reasoning } : {}),

@@ -463,6 +463,8 @@ export interface FilePreviewProps {
   statusLabel?: WorkspaceFilePreviewStatusLabel | null;
 }
 
+let mediaRefreshSeq = 0;
+
 export function FilePreview({
   state,
   notice,
@@ -545,15 +547,18 @@ export function FilePreview({
         ? "@container/page flex min-h-full flex-col"
         : "@container/page min-h-full";
 
-  const handleRefresh = onRefresh
-    ? () => {
-        setMediaRefresh((cur) => ({
-          count: cur.path === path ? cur.count + 1 : 1,
-          path,
-        }));
-        onRefresh();
-      }
-    : undefined;
+  // Refetches the file and loads media from a URL this page never used: the media cache keeps old bytes per URL.
+  const refreshMedia = () => {
+    setMediaRefresh({ count: ++mediaRefreshSeq, path });
+    onRefresh?.();
+  };
+  const handleRefresh = onRefresh ? refreshMedia : undefined;
+  // Only Retry remounts the player: Refresh keeps a playing clip whose URL stays the same.
+  const [mediaRetryKey, setMediaRetryKey] = useState(0);
+  const retryMedia = () => {
+    setMediaRetryKey((key) => key + 1);
+    refreshMedia();
+  };
 
   return (
     <div className={rootClass}>
@@ -590,6 +595,8 @@ export function FilePreview({
         viewMode={bodyViewMode}
         markdownLinkRouting={markdownLinkRouting}
         mediaRefreshCount={mediaRefreshCount}
+        mediaRetryKey={mediaRetryKey}
+        onMediaRetry={retryMedia}
         onSelectionAddToChat={onSelectionAddToChat}
         onDownload={onDownload}
       />
@@ -604,6 +611,8 @@ function FilePreviewBody({
   viewMode,
   markdownLinkRouting,
   mediaRefreshCount,
+  mediaRetryKey,
+  onMediaRetry,
   onSelectionAddToChat,
   onDownload,
 }: {
@@ -613,6 +622,8 @@ function FilePreviewBody({
   viewMode: FilePreviewViewMode;
   markdownLinkRouting?: MarkdownLinkRouting;
   mediaRefreshCount: number;
+  mediaRetryKey: number;
+  onMediaRetry: () => void;
   onSelectionAddToChat?: (text: string) => void;
   onDownload?: (path: string) => void;
 }) {
@@ -644,19 +655,23 @@ function FilePreviewBody({
     case "video":
       return (
         <FilePreviewVideo
+          key={mediaRetryKey}
           url={appendMediaRefreshParam(state.url, mediaRefreshCount)}
           title={path}
           path={path}
           onDownload={onDownload}
+          onRetry={onMediaRetry}
         />
       );
     case "audio":
       return (
         <FilePreviewAudio
+          key={mediaRetryKey}
           url={appendMediaRefreshParam(state.url, mediaRefreshCount)}
           path={path}
           sizeBytes={state.sizeBytes}
           onDownload={onDownload}
+          onRetry={onMediaRetry}
         />
       );
     case "iframe":

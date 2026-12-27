@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type SVGProps } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 import type { CloudroomUncensoredStatus } from "@cloudroom/sdk";
 import { getSettingsRoutePath } from "@cloudroom/client-core";
+import { versionsOf } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import {
@@ -15,13 +16,12 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { refreshLockedModels } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/net/sdk";
-import { billingUrl, inNativeApp, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { billingUrl, inNativeApp, reportUpgradePromptClick, useUpgradePromptViewed, type UpgradePrompt } from "@/lib/upgrade-prompt";
+import { CARD_NOISE_BG, LockedModelCards, lockedModelName } from "./LockedModelCards";
 
 type GlyphProps = SVGProps<SVGSVGElement>;
-
-const CARD_NOISE_BG =
-  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.95' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .85 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")";
 
 /** gui/plugins/provider-uncensored/icons/uncensored.svg */
 function UncensoredHornedIcon(props: GlyphProps) {
@@ -62,7 +62,7 @@ const SONAR_ARCS = Array.from({ length: 12 }, (_, i) => ({
 
 /** The main button. During a sale the website reports (`sale`), a red bar on top counts down to its end (David,
  *  2026-12-26, design 4 of 4, ADR 20261226-145245). Then the normal price is back by itself. */
-function UpgradeToPro({ sale, onClick }: { sale: CloudroomUncensoredStatus["sale"]; onClick: () => void }) {
+function UpgradeToPro({ sale, where, onClick }: { sale: CloudroomUncensoredStatus["sale"]; where: UpgradePrompt; onClick: () => void }) {
   const [now, setNow] = useState(Date.now);
   const minutes = sale ? Math.ceil((Date.parse(sale.endsAt) - now) / 60_000) : 0;
   const days = Math.floor(minutes / 1440), hours = Math.floor((minutes % 1440) / 60);
@@ -74,7 +74,7 @@ function UpgradeToPro({ sale, onClick }: { sale: CloudroomUncensoredStatus["sale
   }, [ticking]);
   return (
     <a
-      href={billingUrl("uncensored_gate")}
+      href={billingUrl(where)}
       target="_blank"
       rel="noreferrer"
       onClick={onClick}
@@ -103,7 +103,19 @@ export type UncensoredGateState =
   | { kind: "signed_out" }
   | { kind: "ineligible"; status: CloudroomUncensoredStatus }
   | { kind: "confirm"; status: CloudroomUncensoredStatus }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }
+  /** Not Uncensored: one of Cloudroom's paid models, which Free can't use without extra credits (docs/scopes/cloudroom-agent.md).
+   *  The same pop-up sells it, in its own words. */
+  | { kind: "locked_model"; model: string; sale?: CloudroomUncensoredStatus["sale"] };
+
+/** Asks again before it sells: the account may have paid a moment ago. The sale on Pro comes from the Uncensored check. */
+export async function checkLockedModel(model: string): Promise<UncensoredGateState | "ready"> {
+  const [locked, sale] = await Promise.all([
+    refreshLockedModels().catch(() => [model]),
+    sdk.cloudroom.uncensored({ action: "refresh" }).then((status) => status.sale, () => undefined),
+  ]);
+  return versionsOf(model, locked.map((id) => ({ id }))).length > 0 ? { kind: "locked_model", model, sale } : "ready";
+}
 
 export async function checkUncensoredGate(
   refresh = false,
@@ -176,17 +188,19 @@ export function UncensoredGateDialog({
   const [error, setError] = useState<string | null>(null);
   const [lastKind, setLastKind] = useState(gate?.kind);
   const pendingBillingRef = useRef(false);
-  const gateStep = gate && gate.kind !== "error" ? gate.kind : undefined;
-  useUpgradePromptViewed(gateStep ? "uncensored_gate" : null, gateStep);
-
-  const handleDismiss = () => {
-    if (gateStep) reportUpgradePromptClick("uncensored_gate", "dismissed");
-    onClose();
-  };
-
   // Keeps its content while it fades out.
   const [shownGate, setShownGate] = useState(gate);
   if (gate !== null && gate !== shownGate) setShownGate(gate);
+  const lockedModel = shownGate?.kind === "locked_model" ? shownGate.model : null;
+  const where = lockedModel ? "locked_model" : "uncensored_gate";
+  const isOffer = gate !== null && gate.kind !== "error";
+  useUpgradePromptViewed(isOffer ? where : null, isOffer && gate.kind !== "locked_model" ? gate.kind : undefined);
+
+  const handleDismiss = () => {
+    if (isOffer) reportUpgradePromptClick(where, "dismissed");
+    onClose();
+  };
+
   if (gate?.kind !== lastKind) {
     setLastKind(gate?.kind);
     if (gate !== null) {
@@ -198,21 +212,24 @@ export function UncensoredGateDialog({
   }
 
   useEffect(() => {
-    if (gate?.kind !== "ineligible") {
+    if (gate?.kind !== "ineligible" && gate?.kind !== "locked_model") {
       pendingBillingRef.current = false;
       return;
     }
+    const check = () => gate.kind === "locked_model" ? checkLockedModel(gate.model) : checkUncensoredGate(true);
     const onFocus = () => {
       if (!pendingBillingRef.current) return;
       pendingBillingRef.current = false;
-      void checkUncensoredGate(true).then((next) => {
-        if (next === "ready") onConfirmed();
-        else onGateChange(next);
+      void check().then((next) => {
+        if (next === "ready") return onConfirmed();
+        // Not paid yet, or the payment is still on its way: the next return asks again.
+        pendingBillingRef.current = true;
+        onGateChange(next);
       });
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [gate?.kind, onConfirmed, onGateChange]);
+  }, [gate, onConfirmed, onGateChange]);
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -242,7 +259,8 @@ export function UncensoredGateDialog({
   };
 
   const nativeApp = inNativeApp();
-  const isFlagshipPaywall = shownGate?.kind === "ineligible" && !nativeApp;
+  const sells = shownGate?.kind === "ineligible" || shownGate?.kind === "locked_model";
+  const isFlagshipPaywall = sells && !nativeApp;
 
   return (
     <Dialog open={gate !== null} onOpenChange={(open) => { if (!open) handleDismiss(); }}>
@@ -345,7 +363,7 @@ export function UncensoredGateDialog({
               </div>
             </DialogFooter>
           </>
-        ) : shownGate?.kind === "ineligible" && !nativeApp ? (
+        ) : sells && !nativeApp ? (
           /* Dual Flagship Bento paywall (David, 2026-12-18, option 1). Never shown in the native app (App Review 3.1.3(f)). */
           <div className="relative grid h-full grid-cols-1 md:grid-cols-[476px_344px]">
             <section className="flex flex-col justify-between gap-7 px-6 py-7 md:gap-0 md:px-10 md:pt-10 md:pb-[38px]">
@@ -358,21 +376,26 @@ export function UncensoredGateDialog({
                       "inset 0 1px 0 rgba(255,255,255,0.15),inset 0 0 0 1px rgba(255,255,255,0.07),0 10px 24px -10px #000",
                   }}
                 >
-                  <UncensoredHornedIcon className="size-[27px]" />
+                  {lockedModel ? (
+                    <Icon name="SquareLock02" className="size-[25px]" aria-hidden />
+                  ) : (
+                    <UncensoredHornedIcon className="size-[27px]" />
+                  )}
                 </span>
                 <DialogTitle className="mt-[26px] text-[35px] leading-[40px] font-[620] tracking-[-0.034em] text-[#f3f3f4]">
-                  Unlock Uncensored
+                  Unlock {lockedModel ? lockedModelName(lockedModel) : "Uncensored"}
                 </DialogTitle>
                 <DialogDescription className="mt-2.5 text-[15.5px] leading-[23px] tracking-[-0.008em] text-[#a5a5ab]">
-                  Private models that never refuse authorized work.
+                  {lockedModel ? "And every other model in Cloudroom." : "Private models that never refuse authorized work."}
                 </DialogDescription>
               </header>
               <div>
                 <UpgradeToPro
-                  sale={shownGate.status.sale}
+                  sale={shownGate.kind === "locked_model" ? shownGate.sale : shownGate.status.sale}
+                  where={where}
                   onClick={() => {
                     pendingBillingRef.current = true;
-                    reportUpgradePromptClick("uncensored_gate", "plan");
+                    reportUpgradePromptClick(where, "plan");
                   }}
                 />
                 <div className="mt-[26px] mb-[11px] flex items-center justify-between text-[13px] leading-[18px] tracking-[-0.003em]">
@@ -384,13 +407,13 @@ export function UncensoredGateDialog({
                   {[20, 50, 100, 200].map((usd) => (
                     <a
                       key={usd}
-                      href={billingUrl("uncensored_gate", usd * 1000)}
+                      href={billingUrl(where, usd * 1000)}
                       target="_blank"
                       rel="noreferrer"
                       aria-label={`Add $${usd} of credits`}
                       onClick={() => {
                         pendingBillingRef.current = true;
-                        reportUpgradePromptClick("uncensored_gate", "credits");
+                        reportUpgradePromptClick(where, "credits");
                       }}
                       className={cn(
                         "inline-flex h-12 items-center justify-center rounded-[11px] border text-[16px] tracking-[-0.012em] tabular-nums transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40",
@@ -413,6 +436,7 @@ export function UncensoredGateDialog({
                 boxShadow: "inset 1px 0 0 rgba(255,255,255,0.08)",
               }}
             >
+              {lockedModel ? <LockedModelCards model={lockedModel} /> : <>
               <p className="absolute left-[22px] top-[14px] flex h-8 items-center text-[13px] font-[550] tracking-[-0.004em] text-[#b1b3bd]">
                 Uncensored models
               </p>
@@ -535,6 +559,7 @@ export function UncensoredGateDialog({
                 <span className="text-[12.5px] text-[#8f86ae]">Abliterated</span>
                 <small className="ml-auto text-[12.5px] text-[#8b8a97]">+ GLM 5.3 Flash</small>
               </article>
+              </>}
             </section>
             <DialogClose
               aria-label="Close"
@@ -543,7 +568,7 @@ export function UncensoredGateDialog({
               <Icon name="X" className="size-[19px]" aria-hidden />
             </DialogClose>
           </div>
-        ) : shownGate?.kind === "ineligible" ? (
+        ) : sells ? (
           /* Neutral native-app requirement view: no prices or purchase links (App Review 3.1.3(f), #4746). */
           <>
             <DialogHeader className="gap-1.5">
@@ -551,7 +576,7 @@ export function UncensoredGateDialog({
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-recessed text-foreground">
                   <Icon name="Lock" className="size-4" aria-hidden />
                 </div>
-                <DialogTitle>Unlock Uncensored</DialogTitle>
+                <DialogTitle>Unlock {lockedModel ? lockedModelName(lockedModel) : "Uncensored"}</DialogTitle>
               </div>
               <DialogDescription>Requires either of the following:</DialogDescription>
             </DialogHeader>

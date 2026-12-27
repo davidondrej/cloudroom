@@ -55,6 +55,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 function toModel(raw: unknown): CloudroomInferenceModel | null {
   if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id.trim()) return null;
   const id = raw.id.trim();
+  // "Auto" until 2026-12-27. The website still lists it for older apps.
+  if (id === "cloudroom-agent") return null;
   return {
     id,
     name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id,
@@ -290,11 +292,12 @@ function editKimiCloudroomToml(
     return parts.length ? `${parts.join("\n\n")}\n` : "";
   }
 
-  // Only seed default_model when missing or empty; never overwrite a user's chosen model.
-  const hasDefault = root.some((l) => /^\s*default_model\s*=\s*["'][^"']+["']/u.test(l));
+  // Only seed default_model when missing, empty, or the retired Auto we seeded; never overwrite a user's chosen model.
+  const isAuto = (l: string) => /^\s*default_model\s*=\s*"cloudroom\/cloudroom-agent"/u.test(l);
+  const hasDefault = root.some((l) => /^\s*default_model\s*=\s*["'][^"']+["']/u.test(l) && !isAuto(l));
   if (!hasDefault) {
-    const defLine = `default_model = ${JSON.stringify(`cloudroom/${grant.models[0]?.id ?? "cloudroom-agent"}`)}`;
-    const emptyIdx = root.findIndex((l) => /^\s*default_model\s*=\s*["']["']/u.test(l));
+    const defLine = `default_model = ${JSON.stringify(`cloudroom/${grant.models[0]!.id}`)}`;
+    const emptyIdx = root.findIndex((l) => /^\s*default_model\s*=\s*["']["']/u.test(l) || isAuto(l));
     if (emptyIdx !== -1) root[emptyIdx] = defLine;
     else root.unshift(defLine);
   }

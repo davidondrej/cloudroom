@@ -119,8 +119,8 @@ true`;
 const RESULT = /\.(?:mov|mp4|m4v|mkv|webm|avi|mxf|wav|aiff?|flac|psd|tiff?|zip|tar|tgz|gz|zst|7z|pdf|csv)$/i;
 
 /** The file to offer on a low Cloud disk: a result the agent told the user about, so never junk. Null when there is none.
- *  As few as needed: the smallest that ends the warning (Core's ends at 6 GB free), or else the biggest. Never wakes a
- *  sandbox. */
+ *  As few as needed: the smallest that ends the warning (at 24% free, web/lib/sandbox/runtime.ts), or else the biggest.
+ *  Never wakes a sandbox. */
 export async function movableFile(deps: AppDeps, threadId: string): Promise<{ path: string; size: number } | null> {
   const thread = requirePublicThread(deps.db, threadId), disk = cloudroom(deps).threadStatus(threadId)?.disk;
   if (!isCloudThread(thread) || !disk) return null;
@@ -132,8 +132,8 @@ export async function movableFile(deps: AppDeps, threadId: string): Promise<{ pa
   // Two files with one name are told apart by their folder.
   const files = results.filter(({ path }) => named(results.filter((other) => basename(other.path) === basename(path)).length > 1 ? path.split("/").slice(-2).join("/") : basename(path)))
     .sort((a, b) => a.size - b.size);
-  const free = (disk.totalBytes ?? 0) - (disk.usedBytes ?? 0);
-  return files.find(({ size }) => free + size >= 6e9) ?? files.at(-1) ?? null;
+  const total = disk.totalBytes ?? 0, free = total - (disk.usedBytes ?? 0);
+  return files.find(({ size }) => free + size >= Math.min(total * 0.24, 13.2e9)) ?? files.at(-1) ?? null;
 }
 
 /** A moved file leaves the sandbox, unless it changed since its upload began or something is using it. A note takes its

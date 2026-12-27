@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  AUTO_MODEL_ID,
   CATALOG_REFRESH_MS,
   createCloudroomHostStore,
   DEFAULT_BASE_URL,
@@ -21,9 +20,11 @@ test("cached sign-in grants update token without overwriting a live /v1/models c
   try {
     let clock = 1_000_000;
     const liveModels = [
-      { id: AUTO_MODEL_ID, name: "Auto" },
+      { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214" },
       { id: "glm-5.4", name: "GLM 5.4" },
       { id: "new-frontier-model", name: "New Frontier" },
+      // The website lists the retired Auto for older apps only.
+      { id: "cloudroom-agent", name: "DeepSeek V4.1 Flash 1214 (was Auto)" },
     ];
     const liveInfo = { "glm-5.4": { creator: "zai" }, "new-frontier-model": { creator: "newlab" } };
     let fetches = 0;
@@ -50,7 +51,7 @@ test("cached sign-in grants update token without overwriting a live /v1/models c
     const auth = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8"));
     assert.equal(auth[PI_PROVIDER].key, "cra_fresh_token");
     const models = JSON.parse(readFileSync(join(dir, "models.json"), "utf8")).providers[PI_PROVIDER].models;
-    assert.deepEqual(models.map((m: { id: string }) => m.id), [AUTO_MODEL_ID, "glm-5.4", "new-frontier-model"]);
+    assert.deepEqual(models.map((m: { id: string }) => m.id), ["deepseek-v4.1-flash-1214", "glm-5.4", "new-frontier-model"]);
     const meta = JSON.parse(readFileSync(join(dir, "model-meta.json"), "utf8"));
     assert.equal(meta.modelInfo["new-frontier-model"].creator, "newlab");
 
@@ -60,7 +61,7 @@ test("cached sign-in grants update token without overwriting a live /v1/models c
     await store.refreshCatalog(dir);
     assert.equal(fetches, 2);
     const repaired = JSON.parse(readFileSync(join(dir, "models.json"), "utf8")).providers[PI_PROVIDER].models;
-    assert.deepEqual(repaired.map((m: { id: string }) => m.id), [AUTO_MODEL_ID, "glm-5.4", "new-frontier-model"]);
+    assert.deepEqual(repaired.map((m: { id: string }) => m.id), ["deepseek-v4.1-flash-1214", "glm-5.4", "new-frontier-model"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -78,7 +79,7 @@ test("init upgrades a stale models.json that lacks adaptive thinking flags on Cl
             baseUrl: DEFAULT_BASE_URL,
             api: "anthropic-messages",
             models: [
-              { id: AUTO_MODEL_ID, name: "Auto", compat: { allowEmptySignature: true } },
+              { id: "cloudroom-agent", name: "Auto", compat: { allowEmptySignature: true } },
               { id: "claude-opus-5.5", name: "Claude Opus 5.5", compat: { allowEmptySignature: true } },
             ],
           },

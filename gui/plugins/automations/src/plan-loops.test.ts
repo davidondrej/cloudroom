@@ -106,8 +106,8 @@ describe("planLoops and enablePlanLoops", () => {
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toMatchObject({ mode: "existing-paid", activeLoops: 2 });
     state.local.p_local.push({ name: "Local 3", enabled: true, trigger: { triggerType: "schedule" } });
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toBeNull();
-    // Only the two pop-ups that show list Codex's models (#3907).
-    expect(state.modelReads).toBe(2);
+    // Only the two pop-ups that show list models, Codex's and Claude Code's (#3907).
+    expect(state.modelReads).toBe(4);
   });
 
   it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, uses a 1x/day cadence on Free, and skips Personal-only accounts", async () => {

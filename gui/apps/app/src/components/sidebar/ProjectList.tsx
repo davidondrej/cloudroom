@@ -3,7 +3,9 @@ export {
   ProjectListNavigationLoadingState,
   ProjectListNewThreadAction,
   ProjectListSearchThreadsAction,
+  PluginThreadListTopSlot,
   ProjectListShell,
+  TopSlotAboveContext,
 } from "./project-list/action-buttons";
 export {
   getSelectedThreadSidebarExpansion,

@@ -643,8 +643,8 @@ type ModelList = {
   modelLoadError: unknown;
 };
 
-/** A template's agent with a model its signed-in account runs: its own when the provider lists it (or can't say, as for a
- *  thread), else that provider's default model at a level it takes, so a loop never saves a model the account lacks (#3907). */
+/** A template's agent on the newest version of its model that its signed-in account lists and that takes its level. If the
+ *  account lacks the model, it gets that provider's default, so a loop never saves a model the account lacks (#3907). */
 export async function offeredAgent<
   T extends {
     providerId: string;
@@ -655,30 +655,17 @@ export async function offeredAgent<
   agent: T,
   listModels: (providerId: string) => Promise<ModelList>,
 ): Promise<T> {
-  let list: ModelList | undefined;
-  const unoffered = await unofferedModelMessage(
-    agent.providerId,
-    agent.model,
-    async () => (list = await listModels(agent.providerId)),
-  );
-  const fallback =
-    unoffered === null
-      ? undefined
-      : // The newest of its own family first, then the provider's default.
-        (list?.models.find((model) => model.model === followModel(agent.model, list?.models.map((entry) => entry.model) ?? [])) ??
-        list?.models.find((model) => model.isDefault) ??
-        list?.models[0]);
+  const list = await (async () => listModels(agent.providerId))().catch(() => null);
+  if (!list || list.modelLoadError) return agent;
+  const takesLevel = (entry: ModelList["models"][number]) =>
+    !agent.reasoningLevel || entry.supportedReasoningEfforts.some((effort) => effort.reasoningEffort === agent.reasoningLevel);
+  const id = followModel(agent.model, list.models.map((entry) => entry.model), true);
+  const newest = list.models.find((entry) => entry.model === id);
+  if (newest && takesLevel(newest)) return { ...agent, model: id };
+  if ((await unofferedModelMessage(agent.providerId, agent.model, async () => list)) === null) return agent;
+  const fallback = newest ?? list.models.find((entry) => entry.isDefault) ?? list.models[0];
   if (!fallback) return agent;
-  const level = fallback.supportedReasoningEfforts.some(
-    (effort) => effort.reasoningEffort === agent.reasoningLevel,
-  )
-    ? agent.reasoningLevel
-    : agent.reasoningLevel && fallback.defaultReasoningEffort;
-  return {
-    ...agent,
-    model: fallback.model,
-    ...(level ? { reasoningLevel: level } : {}),
-  };
+  return { ...agent, model: fallback.model, ...(takesLevel(fallback) ? {} : { reasoningLevel: fallback.defaultReasoningEffort }) };
 }
 
 function parseVersionParts(raw: string): number[] | null {

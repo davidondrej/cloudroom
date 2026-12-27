@@ -1,4 +1,6 @@
 import {
+  createContext,
+  useContext,
   useLayoutEffect,
   useRef,
   type MouseEventHandler,
@@ -207,7 +209,25 @@ function useMirrorTopSlotHeightVar() {
   return { stackRef, slotRef };
 }
 
+// True under a plugin's thread list: the sidebar draws the slot above it (PluginThreadListTopSlot),
+// so the built-in list the plugin embeds, or falls back to, draws none.
+export const TopSlotAboveContext = createContext(false);
+
+/** The plugin row's slot above a plugin's thread list, which replaces ProjectListShell's (#4955). Outside the scroller, so it stays on top. */
+export function PluginThreadListTopSlot({ hidden }: { hidden: boolean }) {
+  return (
+    <div
+      data-sidebar-top-slot=""
+      className={cn(
+        "flow-root shrink-0 px-2 pt-2 empty:hidden",
+        hidden && "hidden",
+      )}
+    />
+  );
+}
+
 export function ProjectListShell({ children }: { children: ReactNode }) {
+  const slotAbove = useContext(TopSlotAboveContext);
   const { stackRef, slotRef } = useMirrorTopSlotHeightVar();
 
   return (
@@ -216,12 +236,14 @@ export function ProjectListShell({ children }: { children: ReactNode }) {
       data-sidebar-sticky-density="compact-actions"
     >
       <SidebarGroupContent>
-        <div
-          // A plugin's own row above Pinned (the Director draws into it). It stays on top while the list scrolls.
-          ref={slotRef}
-          data-sidebar-top-slot=""
-          data-sidebar-sticky-tier="top-slot"
-        />
+        {slotAbove ? null : (
+          <div
+            // A plugin's own row above Pinned (the Director draws into it). It stays on top while the list scrolls.
+            ref={slotRef}
+            data-sidebar-top-slot=""
+            data-sidebar-sticky-tier="top-slot"
+          />
+        )}
         {children}
       </SidebarGroupContent>
     </SidebarStickyStack>

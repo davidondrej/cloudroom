@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 225
+
+Bigger disks for Cloud sandboxes (2026-12-27)
+
+### Changes
+
+- Give a Cloud thread a disk of up to 128 GB: on paid plans, one click on the low-disk warning adds 32 GB.
+- When a slow command maxes out its CPUs, paid plans can double them in one click.
+- New versions of the top AI models show up in Cloudroom's model list on their own.
+- Subagents in Cloud start with the code your agent is working on, and their edits come back with one command.
+- Scrolling through long chats is smoother.
+- Security fixes.
+
 ## 224
 
 Another AI model reviews your code (2026-12-26)

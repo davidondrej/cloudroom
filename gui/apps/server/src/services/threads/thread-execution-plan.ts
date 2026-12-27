@@ -11,6 +11,7 @@ import {
 import {
   THREAD_PLAN_EXIT_OPERATION,
   availableModelSchema,
+  currentModel,
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
   type AvailableModel,
@@ -488,16 +489,18 @@ export async function resolveExistingThreadExecutionPlan(
   })
     ? kept
     : args.input;
-  const model = resolveRequiredField<string>([
+  const pickedModel = resolveRequiredField<string>([
     input.model?.value,
     thread.modelOverride ?? undefined,
     cloudModel,
     lastExecution?.model,
     projectExecution?.model,
   ]);
-  if (!model) {
+  if (!pickedModel) {
     throw createMissingThreadExecutionModelError(args.threadId);
   }
+  // A Cloud session keeps the ID it started with: the website runs a retired one.
+  const model = thread.executionTarget === "cloud" ? pickedModel : currentModel(pickedModel);
 
   const fromThreadCreate = args.projectDefaults !== undefined;
   const lastExecutionPermissionMode =

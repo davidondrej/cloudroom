@@ -176,7 +176,7 @@ describe("@cloudroom/templates", () => {
     );
     expect(ownCore).not.toMatch(/\{\{|\n\n\n/u);
     // A Local parent reads the Cloud child's destination from the spawn output.
-    expect(local).toContain("Add `--machine cloud` for a Cloud child.");
+    expect(local).toContain("A Cloud child starts with your code");
     expect(local).toContain("The spawn output says where it runs.");
     expect(local).not.toContain("in its own cloud sandbox");
   });

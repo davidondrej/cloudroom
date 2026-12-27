@@ -905,6 +905,35 @@ describe("FilePreview", () => {
     expect(screen.getByRole("cell", { name: "10" })).not.toBeNull();
   });
 
+  it("retries a failed video from a new URL", () => {
+    const onRefresh = vi.fn();
+    const ui = (
+      <FilePreview
+        path="out/demo.mp4"
+        state={{ kind: "video", url: "/v.mp4" }}
+        onRefresh={onRefresh}
+      />
+    );
+    const retry = () => {
+      fireEvent.error(container.querySelector("video")!);
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      return container.querySelector("video")?.getAttribute("src");
+    };
+    let { container, unmount } = render(ui);
+
+    const first = retry();
+    unmount();
+    ({ container } = render(ui));
+
+    expect(first).toMatch(/^\/v\.mp4\?v=\d+$/u);
+    expect(retry()).not.toBe(first);
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    // Refresh keeps the player, so an inline clip keeps playing.
+    const video = container.querySelector("video");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    expect(container.querySelector("video")).toBe(video);
+  });
+
   it("does not show the file preview actions menu for non-text previews", () => {
     render(
       <FilePreview

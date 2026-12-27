@@ -42,6 +42,7 @@ import { importRoomThreads, requireThisComputer } from "./bb-import.js";
 import { claudeHome, findSessions, importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
+import { takeEdits } from "./child-edits.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
 import { cancelMacCodexLogin, cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
 import { CloudroomError } from "./client.js";
@@ -85,6 +86,7 @@ import { projectSuggestion } from "./project-nudge.js";
 import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
 import { answerLoopOffer, loopOffer } from "./loop-offer.js";
 import { answerMemoryOffer } from "./memory-offer.js";
+import { answerCpuOffer, cpuOffer } from "./cpu-offer.js";
 import { promptSuggestion, promptSuggestionDefaultModel, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { reviewOffer, reviewOfferEvent, startReview } from "../threads/review-offer.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
@@ -126,7 +128,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     unarchive: (thread) => { const restored = unarchiveThreadKeepingOpenParent(deps, thread.id, true); if (restored) emitPluginThreadUnarchived(restored); },
     remove: (thread) => deleteThreadOnMac(deps, thread),
   };
-  cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, cloud: true, ...(turnId ? { turnId } : {}) });
+  cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId, edits) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, cloud: true, ...(turnId ? { turnId } : {}), ...(edits ? { edits } : {}) });
   cloudroom(deps).childNotStarted = (childThreadId, reason, queued) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason, queued });
   cloudroom(deps).childTold = (parent, childId, text, queue) => acceptThreadSendRequest(deps, { thread: parent, payload: { input: [{ type: "text", text, mentions: [] }], mode: queue ? "queue-if-active" : "steer-if-active", senderThreadId: childId } });
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
@@ -209,6 +211,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { path, move } = z.object({ path: savePathSchema, move: z.boolean().optional() }).strict().parse(await context.req.json());
     return context.json(startSave(deps, context.req.param("id"), path, move));
   });
+  app.get("/api/v1/cloudroom/threads/:id/disk-use", async context => context.json(await cloudroom(deps).diskUse(context.req.param("id"))));
   app.get("/api/v1/cloudroom/threads/:id/movable-file", async context => context.json(await movableFile(deps, context.req.param("id"))));
   // Auto-saving uploaded chat attachments to Cloud Storage (docs/scopes/storage-offering.md#auto-save-uploads).
   app.post("/api/v1/cloudroom/save-attachments", async context => context.json(startSaveAttachments(deps, await context.req.json())));
@@ -544,7 +547,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }));
   });
   app.post("/api/v1/cloudroom/bug-reports", async (context) => {
-    const parsed = z.object({ message: z.string().trim().min(1).max(4000), threadId: z.string().min(1).max(200).optional() }).strict().safeParse(await context.req.json().catch(() => null));
+    const parsed = z.object({ message: z.string().trim().min(1).max(4000), threadId: z.string().min(1).max(200).optional(), rating: z.number().int().min(1).max(4).optional() }).strict().safeParse(await context.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "invalid_request", "Feedback must be 1 to 4,000 characters. Send a longer report as several messages.");
     return context.json(await reportBug(deps, parsed.data));
   });
@@ -1223,6 +1226,24 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     await answerMemoryOffer(deps.db, cloudroom(deps).sandboxes, threadId, action);
     return context.json({ ok: true });
   });
+  app.post("/api/v1/cloudroom/account/cpu-offer", async context => {
+    const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
+    return context.json(await cpuOffer(deps, threadId).catch((error: unknown) => {
+      deps.logger.debug({ error }, "CPU offer check failed");
+      return {};
+    }));
+  });
+  app.post("/api/v1/cloudroom/account/cpu-offer/answer", async context => {
+    assertUserClick(deps, context);
+    const { threadId, action } = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["accepted", "dismissed"]) }).strict().parse(await context.req.json());
+    await answerCpuOffer(deps, threadId, action);
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/account/more-disk", async context => {
+    const { threadId, accept } = z.object({ threadId: z.string().min(1).max(200), accept: z.object({ add_gb: z.number(), disk_gb: z.number(), credits_per_day: z.number() }).strict().optional() }).strict().parse(await context.req.json());
+    if (accept) assertUserClick(deps, context);
+    return context.json(await cloudroom(deps).moreDisk(threadId, accept));
+  });
   app.post("/api/v1/cloudroom/account/refusal-check", async context => {
     const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());
     const refused = await cloudroom(deps).sandboxes.isSoftRefusal(input, context.req.raw.signal).catch((error: unknown) => {
@@ -1374,6 +1395,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     await cloudroom(deps).continueFromCopy(context.req.param("id"));
     return context.json({ ok: true });
   });
+  app.post("/api/v1/cloudroom/threads/:id/take", async (context) => context.json({ message: await takeEdits(deps, context.req.param("id")) }));
   app.post("/api/v1/cloudroom/threads/:id/retry-copy", async (context) => {
     const result = await cloudroom(deps).retryCopy(context.req.param("id"));
     return context.json({ ok: true, ...result });

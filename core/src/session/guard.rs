@@ -19,9 +19,6 @@ const MEMORY_NOTE_EVERY: Duration = Duration::from_secs(10 * 60);
 const OOM_LOOP_KILLS: u64 = 3;
 const OOM_LOOP_WINDOW: Duration = Duration::from_secs(10 * 60);
 const OOM_LOOP_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-/// Folds saved history into gzip segments (#280). Off for one release: Core before it can't open a compacted journal,
-/// so a rollback must find none. Follow-up: turn it on once every Core reads segments.
-const COMPACT_HISTORY: bool = false;
 
 impl Manager {
     pub async fn check_storage(&self) -> Snapshot {
@@ -431,8 +428,9 @@ impl Manager {
                     _ = manager.uploads.notified() => true,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => false,
                 };
-                // Apart from uploads: a fully saved journal compacts at startup, and a failed pass retries.
-                if COMPACT_HISTORY
+                // Folds saved history into gzip segments (#280). Apart from uploads: a fully saved journal compacts at
+                // startup, and a failed pass retries. Never ahead of an upload a drain or stop waits for.
+                if !asked
                     && Instant::now() >= compact_at
                     && !manager.compact_history(&mut compacted).await
                 {

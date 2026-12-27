@@ -83,6 +83,8 @@ export interface ChildThreadTurnNotificationBatchItem {
    * current only while it runs (#2255).
    */
   continued?: { failureSequence: number };
+  /** How the parent takes a Cloud child's edits (ADR 20261226-203400). */
+  edits?: string;
   failureReason?: string | null;
   /** Reported by the server for a Local child, not by the Cloud hook (#2887). */
   local?: true;
@@ -140,6 +142,8 @@ interface QueueChildThreadTurnNotificationArgs {
   turnStatus: ThreadEventTurnStatus;
   /** Reported by the Cloud runtime's hook: the server doesn't own that turn's events (#2887). */
   cloud?: true;
+  /** How the parent takes a Cloud child's edits, now in its repo (ADR 20261226-203400). */
+  edits?: string;
 }
 
 interface QueueChildThreadNeedsAttentionNotificationArgs {
@@ -508,9 +512,11 @@ function buildChildThreadTurnStatusBatchSegments(
   args: RenderChildThreadTurnStatusBatchTextArgs,
 ): ParentSystemInputSegment[] {
   if (args.lines.length === 1 && args.lines[0]) {
-    return buildSingleChildThreadTurnStatusSegments({
-      line: args.lines[0],
-    });
+    const { edits } = args.lines[0].item;
+    return [
+      ...buildSingleChildThreadTurnStatusSegments({ line: args.lines[0] }),
+      ...(edits ? [{ kind: "text" as const, text: `\n\n${edits}` }] : []),
+    ];
   }
 
   const segments: ParentSystemInputSegment[] = [];
@@ -524,6 +530,8 @@ function buildChildThreadTurnStatusBatchSegments(
       formatChildThreadQueuedRetry(item, item.childThread.id) ??
       formatChildThreadSignedOut(item, item.childThread.id);
     if (retry !== null) segments.push({ kind: "text", text: `\n\n${retry}` });
+    if (item.edits)
+      segments.push({ kind: "text", text: `\n\n${item.childThread.id}: ${item.edits}` });
   }
   if (args.lines.some((line) => line.item.continued)) {
     segments.push({
@@ -1524,7 +1532,8 @@ function childTurnReport(
   return {
     childThreadId: item.childThread.id,
     parentThreadId,
-    reply: item.terminalOutput,
+    // New edits are news, even in the same words.
+    reply: item.edits ? `${item.terminalOutput ?? ""}\n${item.edits}` : item.terminalOutput,
     turnId: item.turnId,
     turnStatus: item.turnStatus,
     // A "continued" line is no failure of its own (#2255).
@@ -1546,6 +1555,7 @@ function queueChildThreadTurnNotificationBatchItem(
     childThread: args.childThread,
     failureReason: getChildThreadFailureReason(deps, args),
     ...(args.cloud ? {} : { local: true as const }),
+    ...(args.edits === undefined ? {} : { edits: args.edits }),
     ...(args.turnId === undefined ? {} : { turnId: args.turnId }),
     terminalOutput: getChildThreadCompletionOutput(deps, args),
     turnStatus: args.turnStatus,

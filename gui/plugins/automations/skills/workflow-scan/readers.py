@@ -26,7 +26,11 @@ PROJECT = os.environ.get("ROOM_PROJECT_ID") or "proj_personal"
 WIN = sys.platform == "win32"
 CMD = os.environ.get("ROOM_CLI_CMD") or ""  # the app's own room-cli.cmd: it starts even when room-cli is not on PATH (#2810)
 CLI = ((CMD if os.path.isfile(CMD) else shutil.which("room-cli")) if WIN else None) or "room-cli"
-ID = re.compile(r"(?<![A-Za-z0-9-])([a-z]-[0-9a-f]{8})(?![A-Za-z0-9])(?:, *| +)?")  # a chat ID as extract.py writes it, plus the separator after it
+# A chat ID as extract.py writes it, or one a reader shortened, lengthened or uppercased (4-12 hex with a digit), plus the
+# separator after it. drop_invented checks the odd ones only where chat IDs go, so names like A-1234 stay (#5536).
+ID = re.compile(r"(?<![A-Za-z0-9-])([a-z]-[0-9a-f]{8}|(?=[A-Za-z]-[0-9A-Fa-f]*\d)[A-Za-z]-[0-9A-Fa-f]{4,12})(?![A-Za-z0-9])(?:, *| +)?")
+EXACT = re.compile(r"[a-z]-[0-9a-f]{8}")
+ONLY_IDS = re.compile(r"[\s,;`*]*(?:[A-Za-z]-[0-9A-Za-z]+[\s,;`*]*)+")  # a stretch of text that holds nothing but chat IDs
 LEAD = re.compile(r"[\s#|*_`>\[(\d.)+-]*")  # markup before a chat line's own ID: headings, tables, lists, bold, code
 NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the Cyber reader's clone-error row, on any line, fenced or not (#2710)
 CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
@@ -236,9 +240,14 @@ def drop_invented(output, ids):
     markup only, are all invented); changes nothing else."""
     if not ids:
         return output, 0
-    kept, invented = [], set()
+    kept, invented, patterns = [], set(), False
     for line in output.split("\n"):
-        found = list(ID.finditer(line))
+        patterns = patterns or bool(re.match(r"\W*Patterns\b", line))  # reader.md: chat lines, then Patterns: lines
+        # A chat line's ID column (before its first |), or a Patterns line's chat IDs (after its last —)
+        lead = LEAD.match(line).end()
+        a, b = (line.rfind("—") + 1 or len(line), len(line)) if patterns else (lead, line.find("|", lead))
+        spots = [(a, b)] if a < b and ONLY_IDS.fullmatch(line, a, b) else []
+        found = [m for m in ID.finditer(line) if EXACT.fullmatch(m[1]) or any(a <= m.start() < b for a, b in spots)]
         bad = {m[1] for m in found if m[1] not in ids}
         invented |= bad
         if not bad:
@@ -250,7 +259,8 @@ def drop_invented(output, ids):
                 break
             own.append(m)
         if not (LEAD.fullmatch(line, 0, found[0].start()) and all(m[1] in bad for m in own)):
-            kept.append(ID.sub(lambda m: m[0] if m[1] in ids else "", line).rstrip(", "))
+            drop = {m.start() for m in found if m[1] in bad}
+            kept.append(ID.sub(lambda m: "" if m.start() in drop else m[0], line).rstrip(", "))
     return "\n".join(kept).strip(), len(invented)
 
 

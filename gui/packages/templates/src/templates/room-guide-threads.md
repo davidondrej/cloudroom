@@ -61,7 +61,10 @@ Spawning:
   --base-branch BRANCH starts it from that pushed GitHub branch. Native
   environment options, worktrees, scheduling, and forks remain unsupported.
   A Local parent's Cloud child gets its own sandbox and reports back like a Local
-  child. It starts from GitHub, so push work it needs first.
+  child. It starts with a copy of the parent's folder, uncommitted changes
+  included. `room-cli thread take THREAD` merges its edits into that folder,
+  which it saves first. With --base-branch or --secrets, or when that folder
+  has no Git commits, it starts from GitHub instead and shares work there.
   An idle status does not prove a queued message completed; verify its output.
 
   Execution defaults resolve from explicit flags, live parent execution, and

@@ -1143,7 +1143,8 @@ export function PrivacySettingsSection({
                 When sharing is on, Cloudroom counts threads, messages, tokens,
                 and feature use.
                 Reports include your agent and public model, clicks on offers,
-                and short, letters-only settings searches that find no matches.
+                the stars you give Cloudroom, and short, letters-only settings
+                searches that find no matches.
                 The iOS and Android apps also report one open a day, and with each
                 Cloud message whether your computer was on.
                 If you use the Director, they include its settings changes and

@@ -16,7 +16,7 @@ export const stateSchema = z.object({
   invites: z.array(z.object({ orgId: z.string(), name: z.string(), admins: z.array(z.string()).default([]) })),
   mine: z.array(z.object({ thread: z.string(), shared: z.boolean(), locked: z.boolean().default(false) })),
   taken: z.array(z.string()),
-  // Threads in a named Cloud environment: never the team's, so no sharing check or lock button (#5059). Older websites send none.
+  // Threads in a named Cloud environment: never the team's, so no sharing check or lock (#5059). Older websites send none.
   excluded: z.array(z.string()).default([]),
   // The team's setup script while this member hasn't answered it (web/lib/org-script.ts). Older websites send none.
   script: z.object({ id: z.string(), text: z.string(), approved: z.string().nullable(), by: z.string().nullable() }).nullable().default(null),
@@ -63,7 +63,7 @@ export const orgRpcContract = defineRpcContract({
   list: { input: z.object({}).strict(), output: z.object({ threads: z.array(sharedThreadSchema) }) },
   view: { input: ref, output: z.object({ title: z.string(), messages: z.array(messageSchema) }) },
   takeover: { input: ref, output: z.object({ threadId: z.string() }) },
-  thread: { input: z.object({ threadId: z.string() }).strict(), output: z.object({ eligible: z.boolean(), shared: z.boolean(), adminsSee: z.boolean() }) },
+  thread: { input: z.object({ threadId: z.string() }).strict(), output: z.object({ eligible: z.boolean(), decided: z.boolean(), shared: z.boolean(), adminsSee: z.boolean() }) },
   share: { input: z.object({ threadId: z.string(), shared: z.boolean() }).strict(), output: z.object({ shared: z.boolean() }) },
   invite: { input: z.object({ orgId: z.string(), accept: z.boolean() }).strict(), output: view },
   settings: { input: z.object({ change: z.looseObject({ action: z.string() }).optional() }).strict(), output: settingsSchema },

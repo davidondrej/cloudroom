@@ -113,9 +113,11 @@ export const isCommandRules = (part: PromptInput): boolean =>
  * They go first, so no harness runs the typed `/swarm` as a command of its own.
  * A message is one when it has the command's chip, or contains it as a standalone typed `/command`.
  * A skill or the user's own command of the same name, picked as a chip, stays theirs.
+ * `toCloud`: a Local thread whose agents go to Cloud, which has rules of its own.
  */
 export async function resolvePluginCommandInputs(
   input: readonly PromptInput[],
+  toCloud = false,
 ): Promise<PromptInput[]> {
   // A retry already carries the rules.
   if (input.some(isCommandRules)) return [];
@@ -143,7 +145,7 @@ export async function resolvePluginCommandInputs(
     if (!used) continue;
     const outcome = await resolvePluginMention({
       pluginId: command.pluginId,
-      itemId: `command:${command.name}`,
+      itemId: `command:${command.name}${toCloud ? "-cloud" : ""}`,
     });
     // Plugin off: the message goes as typed.
     if (!outcome.ok) continue;

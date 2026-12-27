@@ -47,6 +47,7 @@ export const availableModelSchema = z.object({
         .object({ input: price, output: price, cachedInput: price.optional() })
         .optional(),
       newUntil: nonEmpty.optional(),
+      selfhosted: flag.optional(),
     })
     .optional(),
 });

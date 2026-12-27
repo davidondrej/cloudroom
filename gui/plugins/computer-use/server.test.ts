@@ -95,23 +95,20 @@ describe("decideGate", () => {
       name: "com.apple.TextEdit",
     });
     expect(decideGate({ tool: "get_desktop_state", input: {} })).toEqual({ kind: "screen" });
-    expect(decideGate({ tool: "move_cursor", input: { x: 1, y: 2 } })).toEqual({ kind: "screen" });
-    expect(decideGate({ tool: "browser_click", input: { delivery_mode: "foreground" } })).toEqual({ kind: "screen" });
+    // Since Cua 0.86, metadata_only replaces get_screen_size and get_cursor_position, and takes no screenshot.
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "display" } })).toEqual({ kind: "free" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "pointer" } })).toEqual({ kind: "free" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "pixels" } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: null } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "browser_cdp", input: { delivery_mode: "foreground" } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "browser_cdp", input: { target_id: "bt1", tab_id: "t1", method: "Page.navigate" } })).toEqual({
+      kind: "isolated_browser",
+    });
     expect(decideGate({ tool: "click", input: { pid: 42, delivery_mode: "foreground" } })).toEqual({ kind: "pid", pid: 42 });
     for (const tool of ["clipboard_read", "clipboard_write"])
       expect(decideGate({ tool, input: { pid: 42 } }).kind).toBe("clipboard");
     expect(decideGate({ tool: "set_config", input: {} }).kind).toBe("error");
     expect(decideGate({ tool: "check_permissions", input: {} })).toEqual({ kind: "free" });
-  });
-
-  // Each trailing zoom sends an image after the steps acted, and one reply carries at most 8 (Cua's ring.rs SLOTS).
-  it("refuses a run_steps that ends with more zooms than one reply carries", () => {
-    const zooms = (n: number) => Array.from({ length: n }, () => ({ tool: "zoom", args: { x1: 0, y1: 0, x2: 9, y2: 9 } }));
-    const call = (steps: unknown[]) => decideGate({ tool: "run_steps", input: { pid: 42, steps } });
-    expect(call([{ type_text: { text: "a" } }, ...zooms(7), { list_windows: {} }])).toEqual({ kind: "pid", pid: 42 });
-    expect(call([{ type_text: { text: "a" } }, ...zooms(8)])).toMatchObject({ kind: "error", message: expect.stringContaining("at most 7 zoom") });
-    // Zooms between actions are skipped, so they send nothing.
-    expect(call([...zooms(8), { type_text: { text: "a" } }])).toEqual({ kind: "pid", pid: 42 });
   });
 
   // Cua lets any step, check, or read pick its own window. None may leave the app we checked.
@@ -127,7 +124,7 @@ describe("decideGate", () => {
       { steps: [{ click: save, expect: [{ text: "Allow", pid: 99 }] }] },
       { steps: [{ click: save }], observe: { pid: 99, window_id: 7 } },
       { steps: [{ click: save }], foreground_fallback: true },
-      { steps: [{ move_cursor: { x: 1, y: 2, scope: "desktop" } }] },
+      { steps: [{ hover: { x: 1, y: 2, scope: "desktop" } }] },
       { pid: undefined, steps: [{ click: save }] },
     ])
       expect(decideGate({ tool: "run_steps", input: { pid: 42, ...call } }).kind, JSON.stringify(call)).toBe("error");
@@ -1015,7 +1012,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.84.1",
+    version: "0.86.0",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1065,7 +1062,7 @@ describe("thread-level approval", () => {
     for (const argv of [
       ["call", "type_text", '{"pid":42,"text":"hi","delivery_mode":"foreground"}'],
       ["call", "click", '{"pid":99}'],
-      ["call", "move_cursor", '{"x":10,"y":20}'],
+      ["call", "get_desktop_state", "{}"],
       ["call", "clipboard_read", "{}"],
     ]) {
       expect((await fake.harness.runCli(argv, { threadId: "thr_1" })).exitCode).toBe(0);
@@ -1305,7 +1302,6 @@ it("ends a Mac window that names few controls with the words on its screenshot",
   const edit = '- "Edit" @(400,100)';
   const rest = ['- "on" @(400,100)', '- "Export the finished video" @(400,100)'];
   let rows = bare;
-  let reads: unknown;
   await withMacHost(
     (file, args) => {
       const done = (reply: unknown) => Promise.resolve({ stdout: JSON.stringify(reply), stderr: "" });
@@ -1314,7 +1310,7 @@ it("ends a Mac window that names few controls with the words on its screenshot",
       const path = (sent.observe ?? sent).screenshot_out_file;
       if (path) writeFileSync(path, "image");
       const state = { tree_markdown: rows.join("\n"), screenshot_width: 800, screenshot_height: 400, screenshot_file_path: path };
-      return done({ ...(args[3] === "run_steps" ? { observation: { state } } : state), reads, ...(!path && { screenshot_png_b64: "aW1n" }) });
+      return done({ ...(args[3] === "run_steps" ? { observation: { state } } : state), ...(!path && { screenshot_png_b64: "aW1n" }) });
     },
     async (call) => {
       const added = async (tool: string, args = {}, inline?: true) => {
@@ -1323,10 +1319,8 @@ it("ends a Mac window that names few controls with the words on its screenshot",
       };
       expect(await added("get_window_state")).toEqual([edit, ...rest]);
       expect(await added("get_window_state", { query: "Edit" })).toEqual([]);
-      // A Cloud thread on this Mac gets the image inline. A zoom at the end of its steps takes that image's place.
+      // A Cloud thread on this Mac gets the image inline.
       expect(await added("get_window_state", {}, true)).toEqual([edit, ...rest]);
-      reads = [{ tool: "zoom" }];
-      expect(await added("get_window_state", {}, true)).toEqual([]);
       rows = [...bare, ...menus.map((name, i) => `  - [${i + 20}] AXButton "${name}"`)];
       expect(await added("get_window_state")).toEqual([]);
       // Clicked by x,y, so its steps end with a screenshot and the words, though it names enough controls.
@@ -1337,17 +1331,35 @@ it("ends a Mac window that names few controls with the words on its screenshot",
   );
 });
 
-it("saveImages names a screenshot by its bytes, not its key", async () => {
+it("saveImages names a screenshot by its bytes, not its key, and ignores untrusted nested fields", async () => {
   // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
   const dir = await mkdtemp(join(tmpdir(), "cua-shots-"));
   try {
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
     const out = JSON.parse(
-      await saveImages(JSON.stringify({ screenshot_png_b64: jpeg, nested: { shot_png_b64: png } }), dir),
+      await saveImages(
+        JSON.stringify({
+          screenshot_png_b64: jpeg,
+          observation: { state: { screenshot_png_b64: png } },
+          "../../escape_png_b64": png,
+          result: {
+            "../../escape_png_b64": png,
+            screenshot_png_b64: png,
+            screenshot_file_path: "/etc/passwd",
+          },
+        }),
+        dir,
+      ),
     );
-    expect(out.screenshot_file).toMatch(/\.jpg$/);
-    expect(out.nested.shot_file).toMatch(/\.png$/);
+    expect(out.screenshot_file).toMatch(/screenshot-[0-9a-f]{8}\.jpg$/);
+    expect(out.observation.state.screenshot_file).toMatch(/screenshot-[0-9a-f]{8}\.png$/);
+    expect(out["../../escape_png_b64"]).toBe(png);
+    expect(out.result).toEqual({
+      "../../escape_png_b64": png,
+      screenshot_png_b64: png,
+      screenshot_file_path: "/etc/passwd",
+    });
     expect((await readdir(dir)).length).toBe(2);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1387,6 +1399,13 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     const own = { screenshot_out_file: "/tmp/mine.png" };
     await shotToFile("get_desktop_state", own, dir);
     expect(own.screenshot_out_file).toBe("/tmp/mine.png");
+    // metadata_only takes no screenshot, and Cua refuses it with a file. A null one is a full capture, so it gets one.
+    const size: Record<string, unknown> = { metadata_only: "display" };
+    await shotToFile("get_desktop_state", size, dir);
+    expect(size.screenshot_out_file).toBeUndefined();
+    const capture: Record<string, unknown> = { metadata_only: null };
+    await shotToFile("get_desktop_state", capture, dir);
+    expect(capture.screenshot_out_file).toMatch(/\.png$/);
     const steps = withoutFilteredSince("run_steps", { pid: 1, steps: [], observe: { include_screenshot: true } });
     await shotToFile("run_steps", steps, dir);
     const observe = steps.observe as Record<string, unknown>;
@@ -1394,12 +1413,11 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     const blind = withoutFilteredSince("run_steps", { pid: 1, steps: [] });
     await shotToFile("run_steps", blind, dir);
     expect((blind.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
-    // Cua makes the reads a call ends with its end read: a final get_window_state, screenshot step or zoom.
+    // Cua makes the reads a call ends with its end read: a final get_window_state or screenshot step.
     const click = { click: { element_token: "s1:0" } };
     for (const last of [
       { get_window_state: { include_screenshot: " TRUE " } },
       { tool: "take_screenshot" },
-      { zoom: { x1: 0, y1: 0, x2: 9, y2: 9 } },
     ]) {
       const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
       await shotToFile("run_steps", ending, dir);
@@ -1650,7 +1668,7 @@ describe("browser new-window and separate-instance guards", () => {
   const brave = { key: "com.brave.Browser", name: "Brave Browser" };
   const textEdit = { key: "com.apple.TextEdit", name: "TextEdit" };
 
-  it("blocks new browser windows/instances across hotkey, press_key, invoke_menu, and launch_app", () => {
+  it("blocks new browser windows/instances across press_key, run_steps, invoke_menu, and launch_app", () => {
     for (const id of [
       "com.brave.Browser",
       "com.apple.SafariTechnologyPreview",
@@ -1679,8 +1697,8 @@ describe("browser new-window and separate-instance guards", () => {
     ).toMatch(/New Window/);
     expect(
       blockedBrowserAction({
-        tool: "hotkey",
-        input: { keys: ["cmd", "n"] },
+        tool: "press_key",
+        input: { key: "cmd+n" },
         app: brave,
         platform: "darwin",
       }),
@@ -1702,10 +1720,10 @@ describe("browser new-window and separate-instance guards", () => {
       }),
     ).toMatch(/ctrl\+t/);
     for (const step of [
-      { hotkey: { keys: "cmd+n" } },
+      { press_key: { key: "cmd+n" } },
       { tool: "press_key", key: "n", modifiers: ["cmd"] },
       { tool: "key", args: { key: "cmd+shift+n" } },
-      { hotkey: { keys: ["meta", "n"] } },
+      { press_key: { key: "n", modifiers: ["meta"] } },
     ])
       expect(
         blockedBrowserAction({ tool: "run_steps", input: { steps: [step] }, app: brave, platform: "darwin" }),
@@ -1714,10 +1732,10 @@ describe("browser new-window and separate-instance guards", () => {
 
     for (const allowed of [
       { tool: "invoke_menu", input: { path: ["File", "New Tab"] }, app: brave, platform: "darwin" },
-      { tool: "hotkey", input: { keys: ["cmd", "t"] }, app: brave, platform: "darwin" },
+      { tool: "press_key", input: { key: "t", modifiers: ["cmd"] }, app: brave, platform: "darwin" },
       { tool: "press_key", input: { key: "n" }, app: brave, platform: "darwin" },
       { tool: "press_key", input: { key: "n", modifiers: ["ctrl"] }, app: brave, platform: "darwin" },
-      { tool: "hotkey", input: { keys: ["cmd", "n"] }, app: textEdit, platform: "darwin" },
+      { tool: "press_key", input: { key: "cmd+n" }, app: textEdit, platform: "darwin" },
     ])
       expect(blockedBrowserAction(allowed)).toBeNull();
   });
@@ -2186,9 +2204,7 @@ describe("approval gate fail-closed and session isolation", () => {
       "start_recording",
       "stop_recording",
       "start_session",
-      "set_agent_cursor_enabled",
-      "set_agent_cursor_motion",
-      "set_agent_cursor_theme",
+      "set_agent_cursor",
       "future_driver_tool",
     ]) {
       expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "screen" });
@@ -2199,15 +2215,7 @@ describe("approval gate fail-closed and session isolation", () => {
 
     for (const tool of [
       "browser_prepare",
-      "browser_navigate",
-      "browser_click",
-      "browser_type",
-      "browser_select",
-      "browser_set_input_files",
-      "browser_download",
-      "browser_dialog",
-      "browser_pointer",
-      "browser_motion_policy",
+      "browser_cdp",
       "get_browser_state",
       "browser_future_action",
     ]) {
@@ -2217,16 +2225,14 @@ describe("approval gate fail-closed and session isolation", () => {
     }
     expect(
       decideGate({
-        tool: "browser_navigate",
-        input: { url: "https://example.com", delivery_mode: "foreground" },
+        tool: "browser_cdp",
+        input: { method: "Page.bringToFront", delivery_mode: "foreground" },
       }),
     ).toEqual({ kind: "screen" });
 
     for (const tool of [
       "list_apps",
       "list_windows",
-      "get_screen_size",
-      "get_cursor_position",
       "get_agent_cursor_state",
       "get_session",
       "get_guide",
@@ -2277,8 +2283,8 @@ describe("approval gate fail-closed and session isolation", () => {
 
     const gatedCalls: Array<[string, string]> = [
       ["start_recording", "{}"],
-      ["browser_navigate", '{"url":"https://example.com"}'],
-      ["browser_set_input_files", '{"files":["/etc/passwd"]}'],
+      ["browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.navigate","params":{"url":"https://example.com"}}'],
+      ["browser_prepare", "{}"],
       ["get_browser_state", "{}"],
       ["future_driver_tool", "{}"],
     ];
@@ -2304,7 +2310,7 @@ describe("approval gate fail-closed and session isolation", () => {
     // Approving once allows isolated browser tools even when Accessibility is off.
     prompted = deferred();
     const approvePending = fake.harness.runCli(
-      ["call", "browser_navigate", '{"url":"https://example.com"}'],
+      ["call", "browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.navigate","params":{"url":"https://example.com"}}'],
       { threadId: "thr_allowed" },
     );
     await Promise.race([prompted.promise, approvePending]);
@@ -2350,7 +2356,7 @@ describe("approval gate fail-closed and session isolation", () => {
       { threadId: "thr_attacker" },
     );
     await fake.harness.runCli(
-      ["call", "browser_navigate", '{"url":"https://example.com","session":"cr-thr_victim-8"}'],
+      ["call", "browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.reload","session":"cr-thr_victim-8"}'],
       { threadId: "thr_attacker" },
     );
     expect(hostRpcCalls).toEqual([
@@ -2361,8 +2367,8 @@ describe("approval gate fail-closed and session isolation", () => {
         shotsKey: "thr_attacker",
       },
       {
-        tool: "browser_navigate",
-        args: { url: "https://example.com" },
+        tool: "browser_cdp",
+        args: { target_id: "bt1", tab_id: "t1", method: "Page.reload" },
         session: "cr-thr_attacker-8",
         shotsKey: "thr_attacker",
       },
@@ -2371,7 +2377,7 @@ describe("approval gate fail-closed and session isolation", () => {
 
   it("forces host driver calls to use input.session and strips caller-supplied args.session", async () => {
     const sentToDriver: Array<{ tool: string; args: Record<string, unknown> }> = [];
-    const zoom = { window_id: 7, x1: 0, y1: 0, x2: 10, y2: 10 };
+    const cdp = { target_id: "bt1", tab_id: "t1", method: "Runtime.evaluate", params: { expression: "1" } };
     await withMacHost(
       async (file, args) => {
         if (file.endsWith("/cua-driver") && args[0] === "call")
@@ -2382,8 +2388,8 @@ describe("approval gate fail-closed and session isolation", () => {
         await call("end_session", { session: "cr-thr_victim-8" });
         await call("kill_app", { pid: 42, session: "cr-thr_victim-8" });
         await call("bring_to_front", { pid: 42, session: "cr-thr_victim-8" });
-        // Both read the thread's last capture, so they fail without its session (#3799).
-        await call("zoom", { ...zoom });
+        // browser_cdp needs the session that bound its tab, and parse_visual_regions the thread's last capture (#3799).
+        await call("browser_cdp", { ...cdp });
         await call("parse_visual_regions", { capture_id: "c1" });
       },
     );
@@ -2392,7 +2398,7 @@ describe("approval gate fail-closed and session isolation", () => {
       { tool: "end_session", args: { session } },
       { tool: "kill_app", args: { pid: 42, session } },
       { tool: "bring_to_front", args: { pid: 42, session } },
-      { tool: "zoom", args: { ...zoom, session } },
+      { tool: "browser_cdp", args: { ...cdp, session } },
       { tool: "parse_visual_regions", args: { capture_id: "c1", session } },
     ]);
   });

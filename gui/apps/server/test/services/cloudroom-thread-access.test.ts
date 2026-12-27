@@ -480,6 +480,17 @@ it("a Cloud parent steers, reads, stops and hears from a thread under it only wh
       reach.set(granted.id, { ...full, allow_mac: false, mac_jobs: undefined });
       await command(noMac.id, granted.id, "tell");
       expect(saved(granted.id)).toEqual([]);
+      // An outside app's thread holds only children with its mark: one without it has the MCP servers it lacks (the
+      // website's `isMark`). It steers and hears from one that kept it.
+      const app = cloud(), escaped = cloud(app.id), appKid = cloud(app.id), marked = { ...full, secrets: ["app:outside"], keys: ["app:outside"], allow_mac: false, mac_jobs: false };
+      reach.set(app.id, marked);
+      reach.set(appKid.id, marked);
+      reach.set(escaped.id, { ...marked, secrets: [], keys: [] });
+      for (const action of ["tell", "stop"]) await command(app.id, escaped.id, action);
+      await service.children.noticeCloudParent(escaped.id, "completed", "turn-1");
+      await command(app.id, appKid.id, "tell");
+      await service.children.noticeCloudParent(appKid.id, "completed", "turn-1");
+      expect([saved(escaped.id), saved(appKid.id), saved(app.id)]).toEqual([[], [["prompt", app.id]], [["prompt", null]]]);
       // One archived while that is checked steers nothing.
       during = () => harness.db.update(threads).set({ archivedAt: Date.now() }).where(eq(threads.id, boss.id)).run();
       await expect(command(boss.id, kid.id, "tell")).rejects.toThrow(/sending thread is no longer active/);

@@ -9,7 +9,7 @@ import { antigravitySignInRequired, CloudroomClient, CloudroomError } from "./cl
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, startStepRunning, type StartStep } from "./events.js";
-import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, startCloudFork, threadCode } from "./fork.js";
+import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, LOCAL_CHILD_HINT, startCloudFork, threadCode } from "./fork.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { hedge } from "./hedge.js";
 import type { CloudLifecycle } from "./lifecycle.js";
@@ -549,11 +549,11 @@ export class CloudDelivery {
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.text, content: cloudTextContent(parsed.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       // A fork's first message is a native fork of the copied conversation (fork.ts).
       const fork = pending.id === `first_${threadId}` ? cloudForkOf(pending.input) : null;
-      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial && Boolean(JSON.parse(pending.input).code_from);
+      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial ? codeFromOf(pending.input) : undefined;
       let context = parsed.workspaceContext;
       if (context === undefined || (recovered && !context)) {
         const copying = (isInitial || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
-        const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
+        const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? binding(this.rt.host.db, child) ? CHILD_HINT : LOCAL_CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
         context = promptContext(this.rt, threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
         this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(pending.input), workspaceContext: context }) }).where(eq(cloudroomCommands.id, pending.id)).run();
       }

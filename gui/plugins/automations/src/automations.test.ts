@@ -3870,6 +3870,31 @@ describe("automation CLI --script-file", () => {
     }
   });
 
+  it("accepts a --script-file path longer than 200 characters (#5447)", async () => {
+    const t = await setup();
+    const dir = join(t.srcDir, ".gui-cloudroom", "plugins", "environment-git-worktree", "x".repeat(120), "scripts");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "check.sh"), "echo hi\n");
+    try {
+      const created = await t.cli.run(
+        ["create", "--project", "proj_test", "--name", "long", "--in", "30m", "--script-file", "check.sh"],
+        { cwd: dir },
+      );
+      expect(join(dir, "check.sh").length).toBeGreaterThan(200);
+      expect(created.stderr).toBeUndefined();
+      const id = idFrom(created.stdout);
+      const updated = await t.cli.run(["update", id, "--project", "proj_test", "--script-file", "check.sh"], { cwd: dir });
+      expect(updated.exitCode).toBe(0);
+      // Stored value must still pass older apps' 200-char check.
+      const row = t.db.prepare("SELECT execution FROM automations WHERE id = ?").get(id) as { execution: string };
+      const stored = JSON.parse(row.execution).scriptFile as string;
+      expect(stored.length).toBeLessThanOrEqual(200);
+      expect(stored.endsWith("/scripts/check.sh")).toBe(true);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
   it("reads the file on the thread's environment host or the --host override", async () => {
     const t = await setup();
     const sourcePath = join(t.srcDir, "hello.sh");
@@ -5918,6 +5943,26 @@ describe("workflow scan chat redaction", () => {
     expect(Number(seconds)).toBeLessThan(1);
     expect(cleaned).toBe(
       `${"[masked] ".repeat(6)}密钥是[masked] api.telegram.org/bot[masked]/sendMessage ${kept}`,
+    );
+  });
+});
+
+describe("scan readers drop invented chat IDs", () => {
+  it("wait drops shortened, overlong and uppercased chat IDs, not names like A-1234 or v-2026.12.27 (#5536)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `import sys; sys.path.insert(0, sys.argv[1]); import readers
+print(readers.drop_invented(sys.argv[2], {"c-1a2b3c4d", "c-abcdefab"}))`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+        "c-1a2b3c4d | x-face, v-2026.12.27, CVE-2024-1234 | docs\nc-1a2b3c | short\nC-1A2B3C4D | upper\nc-1a2b3c4d9 | long\nPatterns:\nA-1234 | follow-ups — 2 chats — c-1a2b3c4d, c-abcdefab\nA-1234 follow-ups — 3 chats — c-abcdefab, c-1a2b3",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.stdout.trim()).toBe(
+      "('c-1a2b3c4d | x-face, v-2026.12.27, CVE-2024-1234 | docs\\nPatterns:\\nA-1234 | follow-ups — 2 chats — c-1a2b3c4d, c-abcdefab\\nA-1234 follow-ups — 3 chats — c-abcdefab', 4)",
     );
   });
 });

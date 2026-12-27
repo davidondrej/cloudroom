@@ -104,6 +104,8 @@ export function useDirectorThreadWarmup(
   sidebarRef: RefObject<HTMLElement | null>,
   activeThreadId: string | undefined,
   disabled: boolean,
+  /** The Director's slot is drawn by whoever owns the list, so it is a new element when this flips (#4955). */
+  pluginList: boolean,
 ): void {
   const queryClient = useQueryClient();
   const setWarmDirector = useSetAtom(warmDirectorThreadAtom);
@@ -150,7 +152,7 @@ export function useDirectorThreadWarmup(
       window.cancelAnimationFrame(rafId);
       observer.disconnect();
     };
-  }, [disabled, sidebarRef]);
+  }, [disabled, pluginList, sidebarRef]);
 
   const selectDirectorThread = useCallback(
     (threads: ThreadListEntry[]) => {

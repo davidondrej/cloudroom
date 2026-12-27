@@ -256,7 +256,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "codex_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty", "free_cap"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "locked_model", "publish_site", "cloud_disk", "credits_empty", "free_cap"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
@@ -270,8 +270,9 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. `friend` is the
  *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
- *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift"] as const;
+ *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). `rating` is the pill that asks for
+ *  stars (docs/scopes/marketing.md#rating-pill-david-2026-12-26): its `variant` is the stars, then the review site opened. */
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift", "rating"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];

@@ -35,7 +35,7 @@ const ACTIONS = [
     /^\/api\/v1\/threads\/[^/]+\/interactions\/[^/]+\/respond$/u,
   ],
   ["setup-apply", /^\/api\/v1\/cloudroom\/setup\/apply$/u],
-  ["memory-offer", /^\/api\/v1\/cloudroom\/account\/memory-offer$/u],
+  ["resize-offer", /^\/api\/v1\/cloudroom\/account\/(?:memory-offer|cpu-offer\/answer|more-disk)$/u],
   ["team-script", /^\/api\/v1\/cloudroom\/account\/team-script$/u],
 ] as const;
 

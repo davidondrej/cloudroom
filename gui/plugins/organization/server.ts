@@ -179,13 +179,15 @@ export default async function plugin(room: RoomPluginApi) {
     view: async ({ owner, thread }) => z.object({ title: z.string(), messages: z.array(messageSchema) }).parse(await website({ action: "view", owner, thread })),
     takeover: ({ owner, thread }) => takeover(owner, thread),
     thread: async ({ threadId }) => {
-      const org = state?.org, adminsSee = org?.admins_see_locked ?? true;
-      if (!org || org.member_view === "none") return { eligible: false, shared: false, adminsSee };
+      const org = state?.org, adminsSee = org?.admins_see_locked ?? true, no = { eligible: false, decided: false, shared: false, adminsSee };
+      if (!org || org.member_view === "none") return no;
       const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
-      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && inOrg(thread.projectId) && !state?.excluded.includes(threadId));
+      if (!thread || thread.executionTarget !== "cloud" || thread.parentThreadId || thread.archivedAt || !inOrg(thread.projectId) || state?.excluded.includes(threadId)) return no;
+      // The poll brings only the newest threads, so an older one is asked for. Still none: Jev hasn't decided yet.
+      const row = state?.mine.find((item) => item.thread === threadId)
+        ?? z.object({ mine: stateSchema.shape.mine.element.nullable() }).parse(await website({ action: "thread", thread: threadId })).mine;
       // Whether teammates see it: shared, or with "all team threads" unless its owner locked it.
-      const row = state?.mine.find((item) => item.thread === threadId);
-      return { eligible, shared: eligible && Boolean(row) && (org.member_view === "all" ? !row?.locked : Boolean(row?.shared)), adminsSee };
+      return { eligible: true, decided: Boolean(row), shared: Boolean(row && (org.member_view === "all" ? !row.locked : row.shared)), adminsSee };
     },
     share: async ({ threadId, shared }) => {
       const thread = await room.sdk.threads.get({ threadId });

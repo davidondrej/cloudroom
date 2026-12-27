@@ -39,7 +39,6 @@ type SwitchPhase =
   | { kind: "stopping"; target: PlanLimitAgent; gen: number; deadlineAt: number }
   | { kind: "switching"; target: PlanLimitAgent; gen: number };
 
-const CLOUDROOM_AUTO_MODEL = "cloudroom/cloudroom-agent";
 const STOP_WAIT_TIMEOUT_MS = 30_000;
 
 function switchBlockReason(args: {
@@ -54,19 +53,6 @@ function switchBlockReason(args: {
     return "Finish queued messages first";
   }
   return null;
-}
-
-function resolveCloudroomTarget(agent: PlanLimitAgent): {
-  target: PlanLimitAgent;
-  subtitle: string;
-} {
-  const auto = agent.models.find((m) => m.model === CLOUDROOM_AUTO_MODEL);
-  const target = auto ? { ...agent, ...auto } : agent;
-  const subtitle =
-    target.model === CLOUDROOM_AUTO_MODEL || target.modelLabel === "Auto"
-      ? "Auto · mix of frontier models"
-      : target.modelLabel;
-  return { target, subtitle };
 }
 
 function dismissalStorageKey(threadId: string): string {
@@ -399,10 +385,7 @@ function RefusalFallbackCard({
 
   const uncensoredStatus = ctaFor(UNCENSORED_AGENT_ID);
   const cloudroomStatus = ctaFor(CLOUDROOM_AGENT_ID);
-  const cloudroomChoice = cloudroomAgent
-    ? resolveCloudroomTarget(cloudroomAgent)
-    : null;
-  const hasOptions = Boolean(uncensoredAgent || cloudroomChoice);
+  const hasOptions = Boolean(uncensoredAgent || cloudroomAgent);
 
   const original = modelLabel(fallback.originalModel);
   const target = modelLabel(fallback.fallbackModel);
@@ -463,22 +446,22 @@ function RefusalFallbackCard({
               cta={uncensoredStatus.cta}
               pending={uncensoredStatus.pending}
               disabled={switchDisabled}
-              isLast={!cloudroomChoice}
+              isLast={!cloudroomAgent}
               onClick={() => void switchUncensored(uncensoredAgent)}
             />
           ) : null}
-          {cloudroomChoice ? (
+          {cloudroomAgent ? (
             <SwitchTreeRow
-              name={cloudroomChoice.target.name}
-              subtitle={cloudroomChoice.subtitle}
-              icon={cloudroomChoice.target.icon}
-              tint={cloudroomChoice.target.tint}
+              name={cloudroomAgent.name}
+              subtitle={cloudroomAgent.modelLabel}
+              icon={cloudroomAgent.icon}
+              tint={cloudroomAgent.tint}
               primary={false}
               cta={cloudroomStatus.cta}
               pending={cloudroomStatus.pending}
               disabled={switchDisabled}
               isLast={true}
-              onClick={() => switchCloudroom(cloudroomChoice.target)}
+              onClick={() => switchCloudroom(cloudroomAgent)}
             />
           ) : null}
           {blockReason ? (

@@ -85,11 +85,13 @@ export function usePopupState() {
 // card shows only while that budget has a card left, and keeps its own limit of one a week (docs/scopes/skill-suggestions.md).
 // So does the Sites & files card, shown once per account (components/thread/SitesCard.tsx).
 // So does the "build next" note: it spends none of the budget, and is asked once per round (docs/scopes/build-next.md).
-// The review buttons beside the diff count give way to all of them and have their own limits (docs/scopes/review-offers.md).
-// They don't wait for a card that still loads, or they would blink each time the agent stops.
+// The review buttons beside the diff count have their own limits (docs/scopes/review-offers.md).
+// The rating pill needs that budget too, and shows once per person (components/thread/RatingPill.tsx). It comes last: an
+// ignored pill stays up, so before the review buttons it would hide them.
+// They and the rating pill don't wait for a card that still loads, or they would blink each time the agent stops.
 // `page` is the bubble in the chat at the first page the agent makes. It takes its turn with them, so two offers never
 // show at once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
-const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star", "review"] as const;
+const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star", "review", "rating"] as const;
 type Card = (typeof CARDS)[number];
 /** Every card that asks for the space. Not `sure`: it still loads what it needs to decide. */
 const cardAsksAtom = atom<readonly { card: Card; sure: boolean }[]>([]);
@@ -106,7 +108,7 @@ export function useCard(card: Card, wants: boolean | null): boolean {
     setAsks((all) => [...all, ask]);
     return () => setAsks((all) => all.filter((other) => other !== ask));
   }, [card, wants, setAsks]);
-  return wants === true && CARDS.find((other) => asks.some((ask) => ask.card === other && (ask.sure || card !== "review"))) === card;
+  return wants === true && CARDS.find((other) => asks.some((ask) => ask.card === other && (ask.sure || (card !== "review" && card !== "rating")))) === card;
 }
 
 /** The account's weekly budget for those cards. `left` is null while loading. `claim` spends one card:
@@ -127,8 +129,18 @@ export function useCardBudget() {
   return { left: isPending ? null : !refused && (data?.cardsLeft ?? 0) > 0, claim };
 }
 
+/** On how many different days Cloudroom was used on this computer. Read at most once an hour, and only while a card could show. */
+export const useDaysUsed = (enabled: boolean) => useQuery({
+  queryKey: ["cloudroom-days-used"], enabled, staleTime: 60 * 60_000, retry: false,
+  queryFn: async ({ signal }) => {
+    const response = await fetchWithAppSurface("/api/v1/cloudroom/time-in-app", { signal });
+    if (!response.ok) throw new Error("The days used are unavailable.");
+    return Object.keys((await response.json() as { days?: Record<string, number> }).days ?? {}).length;
+  },
+});
+
 /** Claims a showing in the account's card record, or saves the answer. `ok` false: it may not show. Null: it could not be reached. */
-export async function sendCorner(card: "build" | "sites" | "friend" | "page", key: string, event: "shown" | "opened" | "closed", variant?: string): Promise<boolean | null> {
+export async function sendCorner(card: "build" | "sites" | "friend" | "page" | "rating", key: string, event: "shown" | "opened" | "closed", variant?: string): Promise<boolean | null> {
   const response = await fetchWithAppSurface("/api/v1/cloudroom/corner", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card, key, event, ...(variant ? { variant } : {}) }),
   }).catch(() => null);

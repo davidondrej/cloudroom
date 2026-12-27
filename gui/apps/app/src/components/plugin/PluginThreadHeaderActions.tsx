@@ -6,9 +6,12 @@ import { createPluginRemountKey } from "./plugin-runtime-helpers";
 export function PluginThreadHeaderActions({
   threadId,
   projectId,
+  placement,
 }: {
   threadId: string;
   projectId: string;
+  /** Unset for the header's action row. */
+  placement?: "share";
 }) {
   const { threadHeaderActions } = usePluginSlots();
   const compact = useIsCompactViewport();
@@ -18,7 +21,15 @@ export function PluginThreadHeaderActions({
   return (
     <>
       {threadHeaderActions.map((actionSlot) => {
+        if (actionSlot.placement !== placement) return null;
         const HeaderWidget = actionSlot.component;
+        const widget = (
+          <HeaderWidget
+            threadId={threadId}
+            projectId={projectId}
+            isCompactViewport={compact}
+          />
+        );
         return (
           <PluginSlotMount
             key={createPluginRemountKey(actionSlot, { suffix: [threadId] })}
@@ -28,17 +39,17 @@ export function PluginThreadHeaderActions({
             instanceId={threadId}
             crashFallback={null}
           >
-            <span
-              role="group"
-              aria-label={actionSlot.title}
-              className="flex max-h-7 max-w-64 shrink-0 items-center"
-            >
-              <HeaderWidget
-                threadId={threadId}
-                projectId={projectId}
-                isCompactViewport={compact}
-              />
-            </span>
+            {placement === "share" ? (
+              widget
+            ) : (
+              <span
+                role="group"
+                aria-label={actionSlot.title}
+                className="flex max-h-7 max-w-64 shrink-0 items-center"
+              >
+                {widget}
+              </span>
+            )}
           </PluginSlotMount>
         );
       })}

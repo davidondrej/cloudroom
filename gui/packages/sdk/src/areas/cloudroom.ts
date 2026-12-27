@@ -74,6 +74,8 @@ export interface CloudroomStatus {
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
   planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
+  /** The built-in agent's models this account can't use without a plan or extra credits, such as `gpt-6.3-astra`. Older servers omit this. */
+  lockedModels?: string[];
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
    *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
@@ -584,8 +586,14 @@ export interface CloudroomArea {
   acceptGpuOffer(input: { threadId: string; itemId: string }): Promise<{ ok: boolean }>;
   /** The question under a finished Cloud thread that did a job worth repeating, like "Do this every day at 9:00", or the user's answer to it (docs/scopes/loops.md). */
   loopOffer(input: { threadId: string; action?: "accepted" | "dismissed" }, signal?: AbortSignal): Promise<{ offer: { say: string } | null }>;
-  /** The user's click on "Out of memory · Double it", or on its ✕ (docs/scopes/sandboxes.md). Refused for an agent. */
+  /** The user's click on "Out of memory | Click to double", or on its ✕ (docs/scopes/sandboxes.md). Refused for an agent. */
   answerMemoryOffer(input: { threadId: string; action: "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
+  /** Whether the command a Cloud thread runs waits on a full CPU: `cpus` a click gives, or when to ask again. Neither: not for this command. */
+  cpuOffer(input: { threadId: string }, signal?: AbortSignal): Promise<{ cpus?: number; againMs?: number }>;
+  /** The user's click on "CPU maxed out | Click to double", or on its ✕. Refused for an agent. */
+  answerCpuOffer(input: { threadId: string; action: "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
+  /** What "Add 32 GB" on a low Cloud disk may offer, or null. With `accept`, the user's click on it (docs/scopes/sandboxes.md). Refused for an agent. */
+  moreDisk(input: { threadId: string; accept?: MoreDisk }, signal?: AbortSignal): Promise<{ offer: MoreDisk | null }>;
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionModel(signal?: AbortSignal): Promise<{ model: string | null }>;
@@ -710,6 +718,10 @@ export interface CloudroomArea {
   retryHermes(threadId: string): Promise<void>;
   /** Clears package caches and Git-ignored dependency and build folders on a Cloud thread's sandbox, even while a full disk pauses its agent. */
   clearDisk(threadId: string): Promise<{ freedBytes: number }>;
+  /** Merges a Cloud subagent's edits into its parent's folder on this computer. `message` says how it went. */
+  takeEdits(threadId: string): Promise<{ message: string }>;
+  /** The biggest folders on a Cloud thread's disk, and what `clearDisk` would free. Works while a full disk pauses its agent. */
+  diskUse(threadId: string, signal?: AbortSignal): Promise<{ folders: { path: string; bytes: number; cache: boolean }[]; cacheBytes: number }>;
   /** Copies a Cloud thread's project into its folder again after the copy failed. */
   retryCopy(threadId: string): Promise<{ status?: "cloning" | "copied" | "folder_not_empty" }>;
   /** During an outage, continues a Cloud thread from its older copy instead of waiting; newer work is lost. */
@@ -912,6 +924,9 @@ export interface ThreadPublish {
   form: { slug: string; public?: boolean };
 }
 
+/** `add_gb` more disk for a Cloud thread, the size that makes, and what that part costs, awake or asleep. */
+export type MoreDisk = { add_gb: number; disk_gb: number; credits_per_day: number };
+
 /** A thread's file and its copy in cloud storage, for the file preview's Save card. */
 export interface ThreadFileSave {
   /** In bytes. Null while the file can't be read, like in a sleeping sandbox. */
@@ -1016,6 +1031,9 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     acceptGpuOffer: (input) => transport.readJson(request("/gpu-offer/accept", input)) as Promise<{ ok: boolean }>,
     loopOffer: (input, signal) => transport.readJson(request("/loop-offer", input, signal)) as Promise<{ offer: { say: string } | null }>,
     answerMemoryOffer: (input) => transport.readJson(request("/memory-offer", input)) as Promise<{ ok: boolean }>,
+    cpuOffer: (input, signal) => transport.readJson(request("/cpu-offer", input, signal)) as Promise<{ cpus?: number; againMs?: number }>,
+    answerCpuOffer: (input) => transport.readJson(request("/cpu-offer/answer", input)) as Promise<{ ok: boolean }>,
+    moreDisk: (input, signal) => transport.readJson(request("/more-disk", input, signal)) as Promise<{ offer: MoreDisk | null }>,
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionModel: (signal) => transport.readJson(request("/prompt-suggestion/model", undefined, signal)) as Promise<{ model: string | null }>,
@@ -1178,7 +1196,9 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,
     retryStart: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     retryHermes: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-hermes`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
+    takeEdits: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/take`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ message: string }>,
     clearDisk: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ freedBytes: number }>,
+    diskUse: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/disk-use`, { signal })) as Promise<{ folders: { path: string; bytes: number; cache: boolean }[]; cacheBytes: number }>,
     setupExport: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/export`)) as Promise<Record<string, unknown>>,
     setupShare: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ share: SetupShareLink | null }>,
     setupPreview: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<SetupApplySummary>,

@@ -2104,6 +2104,122 @@ describe("latest timeline selection memo", () => {
     }
   });
 
+  it("keeps two entries over half the cap warm, and lets one that doesn't fit go of off-page output only when that makes room", () => {
+    const cap = 250_000;
+    setTimelineSelectionMemoMaxDataCharsForTesting(cap);
+    try {
+      withTestThread((testThread) => {
+        const args = { ...latestArgs("default"), eventBudget: 4 };
+        const other = (): TestThread => ({
+          ...testThread,
+          thread: createThread(testThread.db, noopNotifier, {
+            projectId: testThread.projectId,
+            providerId: "codex",
+            status: "active",
+          }),
+        });
+        // Two turns of messages, which have no output to let go of.
+        const chatty = [testThread, other()];
+        for (const thread of chatty) {
+          append(thread, startTurn(initialState()));
+          for (let index = 0; index < 32; index += 1) {
+            append(thread, [
+              itemRow("item/completed", "turn-1", {
+                id: `message-${index}`,
+                text: `${index} `.padEnd(5_000, "m"),
+                type: "agentMessage",
+              }),
+            ]);
+          }
+        }
+        const busy = other();
+        append(busy, startTurn(initialState()));
+        for (let index = 0; index < 45; index += 1) {
+          const output = `${index} `.padEnd(2_000, "x");
+          const item = {
+            approvalStatus: null,
+            command: `cat file-${index}`,
+            cwd: "/tmp/memo",
+            id: `command-${index}`,
+            type: "commandExecution",
+          } as const;
+          append(busy, [
+            itemRow("item/started", "turn-1", { ...item, status: "pending" }),
+            deltaRow(
+              "item/commandExecution/outputDelta",
+              "turn-1",
+              item.id,
+              output,
+            ),
+            itemRow("item/completed", "turn-1", {
+              ...item,
+              aggregatedOutput: output,
+              exitCode: 0,
+              status: "completed",
+            }),
+          ]);
+        }
+        const threads = [...chatty, busy];
+        for (const thread of threads)
+          expectWarmEqualsCold(thread, args, "cold");
+        expect(
+          readTimelineSelectionMemoDataChars(testThread.db),
+        ).toBeGreaterThan(cap);
+        expect(
+          readTimelineSelectionMemoDataChars(testThread.db),
+        ).toBeLessThanOrEqual(2 * cap);
+        for (const thread of threads) {
+          append(thread, [messageDelta("turn-1", "message-live", "more ")]);
+          const warm = expectWarmEqualsCold(thread, args, "warm");
+          expect(selectionWasReused(warm.profile)).toBe(true);
+        }
+        // A verbose command's small rows decode to more than their stored
+        // JSON, so letting go of older output would push it over its cap.
+        const verbose = other();
+        const live = {
+          approvalStatus: null,
+          command: "pnpm test",
+          cwd: "/tmp/memo",
+          id: "command-live",
+          type: "commandExecution",
+        } as const;
+        append(verbose, [
+          ...startTurn(initialState()),
+          ...Array.from({ length: 30 }, (_, index) =>
+            itemRow("item/completed", "turn-1", {
+              ...live,
+              aggregatedOutput: `${index} `.padEnd(1_000, "x"),
+              exitCode: 0,
+              id: `command-${index}`,
+              status: "completed",
+            }),
+          ),
+          itemRow("item/started", "turn-1", { ...live, status: "pending" }),
+        ]);
+        const pass = (index: number): RowSpec =>
+          deltaRow(
+            "item/commandExecution/outputDelta",
+            "turn-1",
+            live.id,
+            `PASS ${index}\n`,
+          );
+        append(
+          verbose,
+          Array.from({ length: 4_000 }, (_, index) => pass(index)),
+        );
+        expectWarmEqualsCold(verbose, args, "verbose cold");
+        append(verbose, [pass(4_000)]);
+        const warm = expectWarmEqualsCold(verbose, args, "verbose warm");
+        expect(selectionWasReused(warm.profile)).toBe(true);
+        expect(
+          readTimelineSelectionMemoDataChars(testThread.db),
+        ).toBeLessThanOrEqual(2 * cap);
+      });
+    } finally {
+      setTimelineSelectionMemoMaxDataCharsForTesting(null);
+    }
+  });
+
   it("covers a parent from its first child row on, and uncovers it at its completion in the same batch", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");

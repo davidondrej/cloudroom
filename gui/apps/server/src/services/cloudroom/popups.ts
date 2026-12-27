@@ -47,6 +47,7 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // longer: the Partner card is back after 14 days, and the ticket would never get a turn.
 // `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
 // `gift` says free credits landed. The website opens its showing when it adds them, and it stays until closed.
+// `rating` is the pill above the chat input that asks for stars, once (docs/scopes/marketing.md#rating-pill-david-2026-12-26).
 const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
   invite: {},
   gift: {},
@@ -60,6 +61,7 @@ const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; after
   sites: {},
   friend: { everyDays: 14, apart: "partner" },
   page: {},
+  rating: {},
 };
 const QUIET_DAYS = 3;
 const APART_DAYS = 7;

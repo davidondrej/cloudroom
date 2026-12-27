@@ -2080,6 +2080,9 @@ for line in sys.stdin:
         (self.root / "home/.gemini/antigravity-cli/conversations" / f"{state()['native_id']}.db").touch()
         self.service.stop(); offline.write_text("99"); self.start(); send("kept")
         until(lambda: state().get("startup_error") == "startup_timeout", "Google stays unreachable", 20)
+        # Core reports the timeout before the old process exits. Resume needs it gone.
+        pids = lambda: [r["data"]["pid"] for r in self.service.records("cr_agy") if r["kind"] == "harness"]
+        until(lambda: pids()[-1] is None, "timed-out Antigravity process exited", 20)
         self.assertEqual(state()["queue"], ["kept"])
         offline.unlink()
         self.service.request("POST", "/v1/sessions/cr_agy/resume", {"request_id": "again"}, 202)

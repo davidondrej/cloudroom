@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
+import { ShareVisibilityRow } from "@cloudroom/shared-ui/share-row";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
 import { ScriptReview } from "./script.js";
 import { button, errorText, primary, SettingsTab } from "./settings.js";
 
 // Organizations v1 (docs/scopes/organizations.md): the Organization page (Settings, like the website's /org, and
-// teammates' Threads), the lock button, and the invite popup.
+// teammates' Threads), the Share menu's team row, and the invite popup.
 type View = { state: OrgState | null; error: string | null };
 const when = (at: string) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -142,28 +143,28 @@ function OrgPanel() {
   );
 }
 
-// Next to the thread's "…" menu: private (lock) or shared with the organization. Only on the owner's Cloud threads in
-// the organization's repos. It overrides Jev.
-function LockButton({ threadId }: { threadId: string }) {
+// The lock: a row in the thread's Share menu that says whether your team sees the thread, and hides or shows it. Only on
+// the owner's Cloud threads in the organization's repos. It overrides Jev, also before Jev decided.
+function TeamRow({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof orgRpcContract>();
-  const [status, setStatus] = useState<{ eligible: boolean; shared: boolean; adminsSee: boolean } | null>(null);
+  const [status, setStatus] = useState<{ eligible: boolean; decided: boolean; shared: boolean; adminsSee: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   const load = useCallback(() => { void rpc.call("thread", { threadId }).then(setStatus, () => setStatus(null)); }, [rpc, threadId]);
   useEffect(load, [load]);
   useRealtime(STATE_CHANNEL, load);
   if (!status?.eligible) return null;
+  const { decided, shared, adminsSee } = status, visible = shared || !decided;
   const toggle = async () => {
-    setBusy(true);
-    try { setStatus({ eligible: true, adminsSee: status.adminsSee, ...(await rpc.call("share", { threadId, shared: !status.shared })) }); } catch { load(); } finally { setBusy(false); }
+    setBusy(true); setProblem(null);
+    try { setStatus({ eligible: true, decided: true, adminsSee, ...(await rpc.call("share", { threadId, shared: !visible })) }); }
+    catch (failure) { setProblem(errorText(failure)); load(); }
+    finally { setBusy(false); }
   };
-  const label = status.shared ? "Your teammates can see this thread. Click to hide it from them."
-    : status.adminsSee ? "Hidden from teammates. Admins can still see it. Click to share it with your team." : "Private. Click to share it with your team.";
-  return (
-    <button type="button" title={label} aria-label={label} disabled={busy} onClick={() => void toggle()}
-      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50">
-      <Icon name={status.shared ? "UserRound" : "Lock"} className="size-3.5" />
-    </button>
-  );
+  const line = !decided ? "May be shared after the first reply"
+    : shared ? "Teammates can read this chat"
+    : adminsSee ? "Only you and admins can see it" : "Only you can see it";
+  return <ShareVisibilityRow title="Your team" tag={decided ? undefined : "Not shared yet"} visible={visible} line={line} error={problem} busy={busy} onToggle={() => void toggle()} />;
 }
 
 // Who runs a team you're invited to, by full email and never cut off: its name is anyone's to pick, since anyone can
@@ -213,7 +214,7 @@ function ScriptPopup() {
 
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "organization", title: "Organization", icon: "UserRound", path: "org", component: OrgPanel });
-  app.slots.experimental_threadHeaderAction({ id: "lock", title: "Share with organization", component: LockButton });
+  app.slots.experimental_threadHeaderAction({ id: "team", title: "Your team", placement: "share", component: TeamRow });
   app.slots.experimental_appOverlay({ id: "invites", component: InvitePopup });
   app.slots.experimental_appOverlay({ id: "script", component: ScriptPopup });
 });

@@ -13,6 +13,7 @@ use std::{
 use tokio::process::Command;
 
 const CONTEXT: &str = include_str!("pi-context.ts");
+const REQUESTS: &str = include_str!("pi-requests.mjs");
 // Oldest tested Pi; sandboxes on older images keep running it while new images ship newer releases.
 const PI_MINIMUM: &str = "0.85.1";
 fn unique() -> String {
@@ -169,7 +170,7 @@ pub(super) fn command(
         .arg(&path)
         .arg(&helper)
         .arg(format!(
-            "{}\nconst commandGuardEnabled = {command_guard_enabled};\n{CONTEXT}",
+            "{}\n{REQUESTS}\nconst commandGuardEnabled = {command_guard_enabled};\n{CONTEXT}",
             super::command_guard::SOURCE
         ))
         .arg(&profile.binary)

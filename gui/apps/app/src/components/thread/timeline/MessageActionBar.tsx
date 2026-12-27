@@ -55,7 +55,13 @@ interface MessageActionBarProps {
 }
 
 interface MessageOverflowAction {
-  icon: "Copy" | "Edit" | "ArrowTurnDown" | "Fork" | "ArrowTurnBackward" | "AlertTriangle";
+  icon:
+    | "Copy"
+    | "Edit"
+    | "ArrowTurnDown"
+    | "Fork"
+    | "ArrowTurnBackward"
+    | "AlertTriangle";
   plugin?: { pluginId: string | null; icon: string | null };
   key?: string;
   label: string;
@@ -309,20 +315,59 @@ const BUBBLE_ALIGN_INSET_PX = 13;
 const PROSE_ALIGN_INSET_PX = -4;
 const OVERFLOW_TRIGGER_TIGHTEN_PX = 4;
 
+interface MessageTimeFormatters {
+  tzOffset: number;
+  full: Intl.DateTimeFormat;
+  today: Intl.DateTimeFormat;
+  older: Intl.DateTimeFormat;
+}
+
+let cachedTimeFormatters: MessageTimeFormatters | null = null;
+
+function getMessageTimeFormatters(now: Date): MessageTimeFormatters {
+  const tzOffset = now.getTimezoneOffset();
+  if (
+    cachedTimeFormatters !== null &&
+    cachedTimeFormatters.tzOffset === tzOffset
+  ) {
+    return cachedTimeFormatters;
+  }
+  cachedTimeFormatters = {
+    tzOffset,
+    full: new Intl.DateTimeFormat(undefined, {
+      dateStyle: "full",
+      timeStyle: "medium",
+    }),
+    today: new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    }),
+    older: new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }),
+  };
+  return cachedTimeFormatters;
+}
+
 function formatFullMessageTime(date: Date): string {
-  return date.toLocaleString(undefined, {
-    dateStyle: "full",
-    timeStyle: "medium",
-  });
+  return getMessageTimeFormatters(new Date()).full.format(date);
 }
 
 function formatMessageTime(date: Date): string {
-  const isToday = date.toDateString() === new Date().toDateString();
-  return date.toLocaleString(undefined, {
-    ...(isToday ? {} : { month: "short", day: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  const now = new Date();
+  const formatters = getMessageTimeFormatters(now);
+  const isToday =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return (isToday ? formatters.today : formatters.older).format(date);
+}
+
+function FullMessageTime({ createdAt }: { createdAt: number }) {
+  return <>{formatFullMessageTime(new Date(createdAt))}</>;
 }
 
 // Touch has no hover, so the send time sits in whichever action row or menu
@@ -380,7 +425,7 @@ function MessageTimestamp({
         side={ACTION_TOOLTIP_SIDE}
         collisionBoundary={collisionBoundary}
       >
-        {formatFullMessageTime(date)}
+        <FullMessageTime createdAt={createdAt} />
       </TooltipContent>
     </Tooltip>
   );
@@ -482,16 +527,23 @@ export function MessageActionBar({
   const [collisionBoundary, setCollisionBoundary] = useState<
     HTMLElement | undefined
   >();
+  const desktopSlotNodeRef = useRef<HTMLDivElement | null>(null);
   const useMobileOverflowPopover = isCompactViewport && isPointerCoarse;
-  const { measureRef, width: availableWidth } = useMeasuredWidth({
-    enabled: !(useMobileOverflowPopover && mobileActionDisplay === "overflow"),
+  const sharedColumnWidth = useContext(MessageColumnWidthContext);
+  const editBlockedReason = useContext(MessageEditBlockedContext);
+  const reuseSharedWidthForSlot =
+    !useMobileOverflowPopover &&
+    alignment === "start" &&
+    sharedColumnWidth !== null;
+  const { measureRef, width: measuredSlotWidth } = useMeasuredWidth({
+    enabled:
+      !(useMobileOverflowPopover && mobileActionDisplay === "overflow") &&
+      !reuseSharedWidthForSlot,
   });
   const { measureRef: measureTimeRef, width: measuredTimeWidth } =
     useMeasuredWidth({
       enabled: useMobileOverflowPopover && createdAt !== undefined,
     });
-  const sharedColumnWidth = useContext(MessageColumnWidthContext);
-  const editBlockedReason = useContext(MessageEditBlockedContext);
   const { measureRef: measureColumnRef, width: ownColumnWidth } =
     useMeasuredWidth({
       enabled: sharedColumnWidth === null,
@@ -504,8 +556,17 @@ export function MessageActionBar({
         ? undefined
         : sharedColumnWidth.width -
           (alignment === "start" ? PROSE_COLUMN_INSET_PX : 0);
+  const availableWidth = reuseSharedWidthForSlot
+    ? columnWidth
+    : measuredSlotWidth;
   const [expanded, setExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [mobileMenuMounted, setMobileMenuMounted] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  if (useMobileOverflowPopover && mobileMenuOpen) {
+    setMobileMenuOpen(false);
+    setMenuOpen(false);
+  }
   const expandedRowRef = useRef<HTMLDivElement | null>(null);
   const slotRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -516,11 +577,18 @@ export function MessageActionBar({
   );
   const desktopSlotRef = useCallback(
     (node: HTMLDivElement | null) => {
+      desktopSlotNodeRef.current = node;
       slotRef(node);
-      setCollisionBoundary(findMessageActionTooltipCollisionBoundary(node));
     },
     [slotRef],
   );
+  const syncCollisionBoundary = useCallback(() => {
+    if (collisionBoundary !== undefined) return;
+    const next = findMessageActionTooltipCollisionBoundary(
+      desktopSlotNodeRef.current,
+    );
+    if (next !== undefined) setCollisionBoundary(next);
+  }, [collisionBoundary]);
   useEffect(() => {
     if (!expanded) return;
     const handlePointerDown = (event: PointerEvent) => {
@@ -617,7 +685,13 @@ export function MessageActionBar({
       onSelect: action.onSelect,
     })),
     ...(onReport
-      ? [{ icon: "AlertTriangle" as const, label: "Report", onSelect: onReport }]
+      ? [
+          {
+            icon: "AlertTriangle" as const,
+            label: "Report",
+            onSelect: onReport,
+          },
+        ]
       : []),
   ];
 
@@ -782,6 +856,8 @@ export function MessageActionBar({
       <div
         ref={desktopSlotRef}
         className={cn(slotClass, "h-5 max-md:pointer-coarse:h-7")}
+        onPointerEnter={syncCollisionBoundary}
+        onFocusCapture={syncCollisionBoundary}
       >
         <div className={rowClass} data-menu-open={menuOpen || undefined}>
           {actions.slice(0, layout.inlineCount).map((action) => (
@@ -821,25 +897,57 @@ export function MessageActionBar({
             </DropdownMenu>
           ) : null}
           {mobileActionDisplay === "overflow" ? (
-            <DropdownMenu onOpenChange={setMenuOpen}>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className={MOBILE_OVERFLOW_TRIGGER_CLASS}
-                  aria-label="Message actions"
-                  data-no-sidebar-swipe=""
-                >
-                  <Icon name="MoreHorizontal" className="size-3" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                align={alignment === "end" ? "end" : "start"}
-                mobileTitle="Message actions"
-                className={MENU_CONTENT_WIDTH_CLASS}
+            mobileMenuMounted ? (
+              <DropdownMenu
+                open={mobileMenuOpen}
+                onOpenChange={(next) => {
+                  setMobileMenuOpen(next);
+                  setMenuOpen(next);
+                }}
               >
-                <MessageActionMenuItems actions={actions} />
-              </DropdownMenuContent>
-            </DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className={MOBILE_OVERFLOW_TRIGGER_CLASS}
+                    aria-label="Message actions"
+                    data-no-sidebar-swipe=""
+                  >
+                    <Icon name="MoreHorizontal" className="size-3" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align={alignment === "end" ? "end" : "start"}
+                  mobileTitle="Message actions"
+                  className={MENU_CONTENT_WIDTH_CLASS}
+                >
+                  <MessageActionMenuItems actions={actions} />
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <button
+                type="button"
+                className={MOBILE_OVERFLOW_TRIGGER_CLASS}
+                aria-label="Message actions"
+                aria-haspopup="menu"
+                aria-expanded={false}
+                data-no-sidebar-swipe=""
+                onClick={() => {
+                  setMobileMenuMounted(true);
+                  setMobileMenuOpen(true);
+                  setMenuOpen(true);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setMobileMenuMounted(true);
+                    setMobileMenuOpen(true);
+                    setMenuOpen(true);
+                  }
+                }}
+              >
+                <Icon name="MoreHorizontal" className="size-3" />
+              </button>
+            )
           ) : null}
         </div>
         {createdAt === undefined ? null : (

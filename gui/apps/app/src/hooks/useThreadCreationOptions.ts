@@ -9,6 +9,7 @@ import {
   cloudHarness,
   useCloudroomAccount,
   useCloudroomConnection,
+  useLockedModels,
 } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/net/sdk";
 import {
@@ -33,7 +34,12 @@ import type {
   ReasoningLevel,
   ServiceTier,
 } from "@cloudroom/domain";
-import { reasoningLevelSchema } from "@cloudroom/domain";
+import {
+  NEVER_STOP_DEFAULT_MODEL,
+  currentModel,
+  reasoningLevelSchema,
+  versionsOf,
+} from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -684,13 +690,23 @@ export function useThreadCreationOptions(
   const effectiveProviderMatchesInitialProvider =
     effectiveProviderId.length > 0 &&
     effectiveProviderId === renderedThreadSelections.selectedProviderId;
-  const rawSelectedModel = usesStoredCreateSelections
+  const lockedModels = useLockedModels();
+  const pickedModel = usesStoredCreateSelections
     ? (corePicked && piCoreOnly && piCoreModel) ||
       storedSelectedModel ||
       (effectiveProviderMatchesInitialProvider
         ? renderedThreadSelections.selectedModel
         : "")
     : renderedThreadSelections.selectedModel;
+  // A new thread starts on the newest version of a Cloudroom model, never on one this account can't use.
+  const newest =
+    usesStoredCreateSelections && pickedModel.startsWith("cloudroom/")
+      ? (versionsOf(currentModel(pickedModel), hostModels ?? [])[0]?.model ?? currentModel(pickedModel))
+      : pickedModel;
+  const rawSelectedModel =
+    usesStoredCreateSelections && lockedModels.includes(newest)
+      ? NEVER_STOP_DEFAULT_MODEL
+      : newest;
   const rawServiceTier = usesStoredCreateSelections
     ? storedServiceTier ||
       (effectiveProviderMatchesInitialProvider

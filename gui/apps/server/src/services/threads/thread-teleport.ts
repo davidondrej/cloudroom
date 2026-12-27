@@ -20,7 +20,9 @@ import { macAccess } from "../cloudroom/previews.js";
 import { binding, teleportProgress } from "../cloudroom/store.js";
 import { assertTeleportAllowed, teleports } from "../cloudroom/teleport.js";
 import {
+  TELEPORT_LOCAL_HARNESSES,
   teleportingToLocal,
+  teleportsToLocal,
   teleportToLocal,
 } from "../cloudroom/teleport-local.js";
 import { appendThreadEvent } from "./thread-events.js";
@@ -306,6 +308,17 @@ export async function handleCloudAgentTeleportToLocal(
       THREAD_TELEPORT_LOCAL_OPERATION,
       "failed",
       DIRECTOR_TELEPORT_MESSAGE,
+    );
+    return;
+  }
+  // An older sandbox's Core still accepts any harness (#5521): fail now, not after a deferred move that can't run.
+  if (!teleportsToLocal(thread.providerId)) {
+    appendTeleportOperation(
+      deps,
+      thread,
+      THREAD_TELEPORT_LOCAL_OPERATION,
+      "failed",
+      TELEPORT_LOCAL_HARNESSES,
     );
     return;
   }

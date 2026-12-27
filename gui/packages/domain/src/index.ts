@@ -20,6 +20,7 @@ export * from "./host-path.js";
 export * from "./interactions.js";
 export * from "./json.js";
 export * from "./live-changes.js";
+export * from "./latest-models.js";
 export * from "./model-levels.js";
 export * from "./old-events.js";
 export * from "./permission-modes.js";

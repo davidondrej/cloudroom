@@ -27,6 +27,7 @@ const BUILTIN_MODELS = new Set([
   "uncensored/amazon-ergo-abliterated",
   "amazon-ergo-abliterated",
   "Amazon Ergo Abliterated",
+  "Amazon Ergo Cyber",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;

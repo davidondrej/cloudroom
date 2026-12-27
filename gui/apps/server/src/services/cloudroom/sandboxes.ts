@@ -28,6 +28,10 @@ import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSi
 export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
 export class SandboxAsleep extends Error {}
+/** Core could not be reached or could not start, so a command never ran (#4442): a failed connection, a wake's local
+ *  backoff or the website's codeless 5xx for a failed start, all codeless with no status or a 5xx. Never a refusal
+ *  (signed out, a 4xx, archived, credits, plan limits, Cloud paused: all with a status or a code), nor busy. */
+export const coreDown = (error: unknown) => error instanceof CloudroomError && !(error instanceof SandboxBusyError) && !error.code && (error.status === null || error.status >= 500);
 
 /** Only a failed fetch or an interrupted reply. Busy servers and local retry waits also use
  *  CloudroomConnectionError, but neither proves that the connection failed. */
@@ -2418,7 +2422,7 @@ export class SandboxDirectory {
 
   private plan: string | null = null;
   currentPlan(): string | null { return this.plan; }
-  private usage: { value: PlanUsage | null; next: number } | null = null;
+  private usage: { value: PlanUsage | null; next: number; lockedModels?: string[] } | null = null;
   private usageRefresh: Promise<void> | null = null;
   private lastForcedUsageAt = 0;
   /** When Free's monthly thread cap resets: with its credits (ADR 20261124-160120). An hour from now when not known yet. */
@@ -2445,7 +2449,7 @@ export class SandboxDirectory {
     this.usageRefresh = this.call({ action: "usage" }).then((value) => {
       // A website without credits (say, rolled back) shows no card rather than old units.
       const parsed = z.object({ plan: z.string(), credits: z.number().nullable(), credits_limit: z.number(), resets_at: z.string().nullable().catch(null),
-        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0), call_eligible: z.boolean().optional(), threads_left: z.number().nullable().catch(null), threads_hour_left: z.number().nullable().catch(null) }).safeParse(value);
+        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0), call_eligible: z.boolean().optional(), threads_left: z.number().nullable().catch(null), threads_hour_left: z.number().nullable().catch(null), locked_models: z.array(z.string()).catch([]) }).safeParse(value);
       const recheck = z.object({ recheck_seconds: z.number().default(600) }).parse(value).recheck_seconds;
       // The website returns awake families above its low mark, and marks the hot ones. A line, once shown, stays
       // until its family drops below that mark, so it never blinks on and off. Older websites send none; `null` means
@@ -2462,9 +2466,10 @@ export class SandboxDirectory {
         value: parsed.success ? { plan: parsed.data.plan, credits: parsed.data.credits, creditsLimit: parsed.data.credits_limit, resetsAt: parsed.data.resets_at,
           extraCredits: parsed.data.extra_credits, extraCreditsTotal: parsed.data.extra_credits_total, callEligible: parsed.data.call_eligible ?? parsed.data.plan !== "free",
           threadsLeft: parsed.data.threads_left, threadsHourLeft: parsed.data.threads_hour_left } : null,
+        lockedModels: parsed.data?.locked_models ?? [],
         next: Date.now() + Math.max(recheck, 60) * 1000,
       };
-    }, () => { this.usage = { value: this.usage?.value ?? null, next: Date.now() + RECHECK_MS }; }).finally(() => { this.usageRefresh = null; });
+    }, () => { this.usage = { ...this.usage, value: this.usage?.value ?? null, next: Date.now() + RECHECK_MS }; }).finally(() => { this.usageRefresh = null; });
     return this.usageRefresh;
   }
   /** Refreshes plan, limit state, and Cloud Credits right away when returning from /billing, at most once per 15 s. */
@@ -2473,9 +2478,16 @@ export class SandboxDirectory {
     if (now - this.lastForcedUsageAt < 15_000) return;
     this.lastForcedUsageAt = now;
     await this.checkMode().catch(() => {});
-    if (!this.plan || this.queue) return;
+    if (!this.plan) return;
     if (this.usage) this.usage = { ...this.usage, next: 0 };
     await this.fetchUsage();
+  }
+  /** The built-in agent's models this account can't use, as the website says (docs/scopes/cloudroom-agent.md). Accounts in the
+   *  cloud queue or a blocked region have no usage card, so they ask once per run, and again after paying. */
+  lockedModels(): string[] {
+    if (this.plan !== "free") return [];
+    if (this.queue && !this.usage?.value && !this.usageRefresh && Date.now() >= (this.usage?.next ?? 0)) void this.fetchUsage();
+    return this.usage?.lockedModels ?? [];
   }
   /** The account's usage; null while billing is off, in the cloud queue, or before the website answers. Its plan is
    *  refreshed with forNewThreads(); the usage itself as often as the website says, unless `refresh` is false. */
@@ -2654,6 +2666,19 @@ export class SandboxDirectory {
     this.backoff.delete(thread);
     this.restoreProgress.delete(thread);
     this.clearRestoreRetry(thread);
+  }
+  /** The user's "Clear caches & builds" on a sandbox whose Core can't come up (#4442): the website clears its disk
+   *  before setup, then wakes it as usual. `cleared` false: its Core answered and nothing ran. `freed` null: the clear
+   *  went, but its reply was lost. */
+  async clearDisk(thread: string): Promise<{ cleared: boolean; freed: number | null }> {
+    const value = await this.call({ action: "clear_disk", thread, harnesses: await macHarnessVersions() });
+    const { cleared, freed_bytes: freed } = z.object({ cleared: z.boolean(), freed_bytes: z.number().nullable() }).parse(value);
+    this.remember(viewSchema.parse(value));
+    this.backoff.delete(thread);
+    this.restoreProgress.delete(thread);
+    this.clearRestoreRetry(thread);
+    this.markLocalWake(thread);
+    return { cleared, freed };
   }
   /** Moves a VPS thread to Cloud: the website copies it off the VPS, and its next wake starts it in Cloud. Looks it up
    *  every 5 s (a lookup never wakes) until it lands in Cloud or the copy fails, for up to 35 minutes. */

@@ -1392,6 +1392,13 @@ impl Manager {
             ] {
                 fields.remove(key);
             }
+            // A start repeated across the update that left a Director's role out of children (#5018).
+            if let Some(prompt) = fields.get("system_prompt").and_then(Value::as_str) {
+                match children::inherited_prompt(prompt.to_owned()) {
+                    Some(kept) => fields.insert("system_prompt".into(), json!(kept)),
+                    None => fields.remove("system_prompt"),
+                };
+            }
         }
         input
     }

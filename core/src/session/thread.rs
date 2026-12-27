@@ -537,18 +537,28 @@ async fn teleport_local(
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>, Failure> {
     let session = caller(&m, peer, "thread teleport")?;
-    let is_child = m
-        .local
-        .lock()
-        .unwrap()
-        .sessions
-        .get(&session)
-        .is_some_and(|s| s.parent_session.is_some() || s.parent_thread().is_some());
+    let (is_child, harness) =
+        m.local
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session)
+            .map_or((false, None), |s| {
+                (
+                    s.parent_session.is_some() || s.parent_thread().is_some(),
+                    Some(s.harness),
+                )
+            });
     if is_child {
         return Err(fail(
             StatusCode::CONFLICT,
             "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
         ));
+    }
+    // The app can only bring these harnesses' chats to Local (teleport-local.ts `VM_SESSIONS`); say so now, not
+    // after a turn ends with the thread still in Cloud (#5521).
+    if harness.is_some_and(|h| !teleports_to_local(h)) {
+        return Err(fail(StatusCode::CONFLICT, TELEPORT_LOCAL_HARNESSES));
     }
     let id = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
     let _ = record(&m, &session, "teleport_local", json!({"id": id}))?;
@@ -557,6 +567,16 @@ async fn teleport_local(
         "target": "local",
         "note": "Asked your open Cloudroom app to move this thread to Local once your turn ends (scoped loops or lower Mac access ask for one click to approve). End your turn now; if the app is offline, older, or declined, the thread stays in Cloud.",
     })))
+}
+
+const TELEPORT_LOCAL_HARNESSES: &str = "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.";
+
+fn teleports_to_local(harness: crate::runtime::Kind) -> bool {
+    use crate::runtime::Kind;
+    matches!(
+        harness,
+        Kind::Codex | Kind::Pi | Kind::Claude | Kind::Cursor | Kind::OpenCode | Kind::Antigravity
+    )
 }
 
 /// Stops and archives every thread under `id` now: the app archives them too, but never stops them,
@@ -3242,6 +3262,14 @@ mod tests {
             resumed(&mut child, &chat);
             assert_eq!(child, failed);
         }
+    }
+
+    // #5521: Hermes and other harnesses the app can't bring to Local are refused at once, not after the turn.
+    #[test]
+    fn teleport_to_local_names_only_harnesses_the_app_moves() {
+        use crate::runtime::Kind;
+        assert!(super::teleports_to_local(Kind::Claude) && super::teleports_to_local(Kind::Pi));
+        assert!(!super::teleports_to_local(Kind::Hermes) && !super::teleports_to_local(Kind::Kimi));
     }
 
     // #3980: a gateway matching several sessions is no detached caller, so it keeps main's refusal exactly.

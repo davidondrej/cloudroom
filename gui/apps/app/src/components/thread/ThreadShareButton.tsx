@@ -9,10 +9,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
-import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { isLastInputKeyboard } from "@cloudroom/shared-ui/overlay-trigger";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import { ShareRow, ShareRowButton as RowButton, type ShareRowProps } from "@cloudroom/shared-ui/share-row";
+import { PluginThreadHeaderActions } from "@/components/plugin/PluginThreadHeaderActions";
 import { ActionMenuItem } from "@/components/ui/action-menu-items";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { HOSTING_PRICE, useRunning, useThreadSite } from "@/hooks/useThreadSite";
@@ -43,41 +45,9 @@ const clicked = (threadId: string, action: "opened" | "copied") => void fetchWit
 type ChatAction = "save" | "stop" | "auto-on" | "auto-off";
 const address = (url: string) => url.replace(/^https?:\/\/(www\.)?/, "");
 
-/** One thing to share: what it is, its link or what went wrong, and its buttons. */
-function Row({ icon, title, tag, line, error, children }: { icon: IconName; title: string; tag?: string; line: string; error: Error | null; children: ReactNode }) {
-  const text = error ? getMutationErrorMessage({ error, fallbackMessage: "Request failed" }) : line;
-  return (
-    <div role="group" aria-label={title} className="flex items-center gap-3 p-2">
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.08]"><Icon name={icon} className="size-[18px] text-foreground/80" /></span>
-      <div className="grid min-w-0 flex-1 gap-0.5">
-        <p className="flex items-baseline gap-1.5 text-[13px] font-medium">{title}{tag ? <span className="text-[11px] font-normal text-muted-foreground">{tag}</span> : null}</p>
-        {/* A long address is cut off. A sentence never is: it may name the price. */}
-        <p role={error ? "alert" : undefined} title={text} className={cn("text-xs", error ? "text-destructive" : "text-muted-foreground", !text.includes(" ") && "truncate")}>{text}</p>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">{children}</div>
-    </div>
-  );
-}
-
-/** Gray, or white for the one we'd like them to try. It keeps its width, and the focus while it's busy. */
-function RowButton({ white, busy, onClick, children }: { white?: boolean; busy?: boolean; onClick: () => void; children: ReactNode }) {
-  return (
-    <Button
-      type="button"
-      variant="secondary"
-      aria-disabled={busy}
-      onClick={() => { if (!busy) onClick(); }}
-      className={cn(
-        "h-8 w-[92px] gap-1.5 px-0 text-xs focus-visible:ring-foreground/35 aria-disabled:cursor-default aria-disabled:opacity-60 max-md:pointer-coarse:h-10 [&_[data-icon-root]]:size-3.5",
-        white
-          ? "bg-foreground text-background hover:bg-foreground/90 dark:bg-[#f3f3f3] dark:text-[#111] dark:hover:bg-[#f3f3f3]/90"
-          : "bg-foreground/[0.1] text-foreground hover:bg-foreground/[0.15]",
-      )}
-    >
-      {children}
-    </Button>
-  );
-}
+/** A row whose error comes from a request. */
+const Row = ({ error, ...row }: Omit<ShareRowProps, "error"> & { error: Error | null }) =>
+  <ShareRow {...row} error={error && getMutationErrorMessage({ error, fallbackMessage: "Request failed" })} />;
 
 const CopyLabel = ({ copied }: { copied: boolean }) => <><Icon name={copied ? "Check" : "Copy"} />{copied ? "Copied" : "Copy"}</>;
 
@@ -147,9 +117,9 @@ function SiteRow({ site: { online, ready, hasFolder, run, doing, error }, copied
   );
 }
 
-/** Shares the chat and the site it built, each in its own row. Neutral on purpose: David wants no lime here
- *  (docs/scopes/hosting-offering.md#share-menu). */
-export function ThreadShareButton({ threadId }: { threadId: string }) {
+/** Shares the chat and the site it built, each in its own row. Plugins add who else sees the chat. Neutral on purpose:
+ *  David wants no lime here (docs/scopes/hosting-offering.md#share-menu). */
+export function ThreadShareButton({ threadId, projectId }: { threadId: string; projectId: string }) {
   const [open, setOpen] = useState(false);
   // Read when a request ends. `open` won't do: the click that leaves this chat closes the menu too, and a hidden chat never renders that.
   const openNow = useRef(false), isOpen = () => openNow.current;
@@ -259,6 +229,7 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
             {signedIn ? <RowButton busy={busy || share.isPending} onClick={() => run.mutate("save")}>{doing === "save" ? "Creating…" : "Create link"}</RowButton> : null}
           </Row>
         )}
+        <PluginThreadHeaderActions placement="share" threadId={threadId} projectId={projectId} />
         {site.found ? (
           <>
             <div className="mx-2 h-px bg-foreground/[0.08]" />

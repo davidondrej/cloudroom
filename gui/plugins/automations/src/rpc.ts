@@ -642,7 +642,7 @@ export function createRpcHandlers(
           : ready.has("uncensored")
             ? { providerId: UNCENSORED_DEEPSEEK_1214.providerId, model: UNCENSORED_DEEPSEEK_1214.model, reasoningLevel: "high" }
             : ready.has("cloudroom-agent")
-              ? { providerId: "cloudroom-agent", model: "cloudroom/cloudroom-agent", reasoningLevel: "high" }
+              ? { providerId: "cloudroom-agent", model: "cloudroom/deepseek-v4.1-flash-1214", reasoningLevel: "high" }
               : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
       }
       const lead = await offeredAgent(

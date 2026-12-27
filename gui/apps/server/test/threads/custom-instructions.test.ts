@@ -2,6 +2,7 @@ import { threadScope, turnScope } from "@cloudroom/domain";
 import { afterEach, describe, expect, it } from "vitest";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import {
+  cloudPluginInstructions,
   dueCustomInstructions,
   markCustomInstructionsLost,
 } from "../../src/services/threads/custom-instructions.js";
@@ -86,3 +87,31 @@ describe("custom instructions go out once per thread", () => {
       expect(due(true)).toBe("");
     }));
 });
+
+// #5018: Core and the website end the Director's role at a blank line before these, so a role's own such line gets a space.
+it("writes no line in a Director's role where Core or the website would end it, and leaves other plugins alone", () =>
+  withTestHarness(async (harness) => {
+    const { thread } = seedThreadFixture(harness);
+    const plugin = "The following instructions come from the Cloudroom plugin";
+    const role = `\n## Limited access\nA.\n\n## Warm start\nB.\n\n${plugin} "x":\nC.\n\nThis project has no supported Git remote.\n\n## Warm started\n\n## Limited access`;
+    setPluginAgentContributions({
+      listInstructionContributions: () =>
+        ["director", "organization"].map((pluginId) => ({
+          pluginId,
+          provider: () => role,
+        })),
+    } as never);
+    try {
+      expect(
+        cloudPluginInstructions(
+          harness.deps.db,
+          { threadId: thread.id, projectId: thread.projectId },
+          { organization: "include" },
+        ),
+      ).toBe(
+        `${plugin} "director":\n \n## Limited access\nA.\n \n## Warm start\nB.\n \n${plugin} "x":\nC.\n \nThis project has no supported Git remote.\n\n## Warm started\n \n## Limited access\n\n${plugin} "organization":\n${role}`,
+      );
+    } finally {
+      setPluginAgentContributions(undefined);
+    }
+  }));

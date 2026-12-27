@@ -3,14 +3,16 @@
 //   {account-auth, status-previews, transfers, children, lifecycle, queue, messaging, stream, delivery}.ts
 import type { DbConnection, DbTransaction } from "@cloudroom/db";
 import type { PromptInput, ReasoningLevel, ServiceTier, Thread } from "@cloudroom/domain";
+import type { MoreDisk } from "@cloudroom/sdk";
 import type { CreateThreadRequest, EditMessageRequest, ForkThreadRequest, SendMessageRequest } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { CloudAccountAuth } from "./account-auth.js";
 import { CloudChildren } from "./children.js";
-import type { CloudroomClient, VmRun } from "./client.js";
+import { CloudroomError, type CloudroomClient, type VmRun } from "./client.js";
 import { burnCoachNote } from "./delivery-notes.js";
 import { CloudDelivery } from "./delivery.js";
+import { clearDisk, diskUse } from "./disk.js";
 import { CloudHostBridge, importedThreadIds, type CloudHostDeps } from "./host-bridge.js";
 import { CloudLifecycle } from "./lifecycle.js";
 import { CloudMessaging } from "./messaging.js";
@@ -21,6 +23,7 @@ import {
   HOSTED_WEBSITE,
   isCloudThread,
   promptPayload,
+  publicError,
   requireNativeThread,
   trustedWebsite,
   type CloudMessageRequest,
@@ -200,7 +203,29 @@ class CloudroomService {
   terminalConnection(threadId: string) { return this.rt.terminalConnection(threadId); }
   requireOwnThread(saved: Binding) { return this.rt.requireOwnThread(saved); }
   threadOwnerCheck() { return this.rt.threadOwnerCheck(); }
-  clearDisk(threadId: string) { return this.rt.clearDisk(threadId); }
+  /** "Clear caches & builds" through Core. A sandbox whose Core can't be reached, often for the full disk itself, is
+   *  cleared by the website before setup, then woken (#4442), but only when Core could not be reached or start, so the
+   *  command never ran (`down`): one that may have run, or a refused wake, keeps its error and asks nothing more. An
+   *  older website can't (400): the first error says more. Not cleared by the website:
+   *  Core answered meanwhile, so Core clears it. Its reply lost: it may have run, so it never goes again. */
+  async clearDisk(threadId: string): Promise<{ freedBytes: number }> {
+    try { return await clearDisk(this.rt, threadId); }
+    catch (error) {
+      const down = error instanceof ApiError && error.status === 503 && error.body.code === "cloudroom_vm_run" && (error.body.details as { down?: boolean } | undefined)?.down === true;
+      const sandbox = down && sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
+      if (!sandbox) throw error;
+      const { cleared, freed } = await this.rt.sandboxes.clearDisk(sandbox).catch((failure: unknown) => {
+        if (failure instanceof CloudroomError && failure.status === 400) throw error;
+        throw new ApiError(failure instanceof CloudroomError && (failure.status === 409 || failure.status === 429) ? failure.status : 503, "cloud_disk_clear", publicError(failure));
+      });
+      if (!cleared) return clearDisk(this.rt, threadId);
+      void this.measureDisk(threadId).catch(() => {});
+      if (freed === null) throw new ApiError(503, "cloud_disk_clear", "The sandbox is running again. The clear may have run, but its reply was lost, so how much it freed is unknown.");
+      return { freedBytes: freed };
+    }
+  }
+  moreDisk(threadId: string, accept?: MoreDisk) { return this.rt.moreDisk(threadId, accept); }
+  diskUse(threadId: string) { return diskUse(this.rt, threadId); }
   /** Reads the disk again after a file left it, so its notice is right at once. */
   async measureDisk(threadId: string) { await this.stream.measureDisk(threadId, await this.rt.threadClient(threadId, false), true); }
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
@@ -271,7 +296,7 @@ class CloudroomService {
   // Messaging, queue & controls
   create(request: CreateThreadRequest, awaitingCore?: boolean, fork?: { sourceThreadId: string; endSequence: number }) { return this.messaging.create(request, awaitingCore, fork); }
   macLimit(threadId: string) { return this.rt.macLimit(threadId); }
-  threadStatus(threadId: string) { return this.messaging.threadStatus(threadId); }
+  threadStatus(threadId: string) { this.stream.refreshDisk(threadId); return this.messaging.threadStatus(threadId); }
   updateReasoningOverride(thread: Thread, reasoningLevel: ReasoningLevel | null) { return this.messaging.updateReasoningOverride(thread, reasoningLevel); }
   updateSpeed(thread: Thread, speed: ServiceTier) { return this.queueEngine.updateSpeed(thread, speed); }
   saveSpeed(thread: Thread, speed: ServiceTier, tx?: DbTransaction) { this.queueEngine.saveSpeed(thread, speed, tx); }

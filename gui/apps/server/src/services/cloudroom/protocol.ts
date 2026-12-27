@@ -41,34 +41,8 @@ export const retiredVmMessage = "This thread ran on the old shared cloud VM, whi
 export const CUT_SHORT = "The project copy was cut short, so some files may be missing.";
 export const STALLED = `The project copy did not finish in ${COPY_DEADLINE / 60_000} minutes, so some files may be missing.`;
 
-/** "Clear caches & builds" on a full Cloud disk: moves caches/builds to a single trash folder first, then deletes last. */
-export const CLEAR_DISK = String.raw`avail() { df -B1 --output=avail "$HOME" | tail -1; }
-before=$(avail)
-trash="$HOME/.cache/cloudroom-trash"
-rm -rf "$trash" && mkdir -p "$trash" || exit 1
-dev=$(stat -c %d "$trash")
-bin() {
-  [ -e "$1" ] || return 0
-  if [ "$(stat -c %d -- "$1")" = "$dev" ] && d=$(mktemp -d "$trash/XXXXXX") && mv -- "$1" "$d/x"; then :; else rm -rf -- "$1"; fi
-}
-cache=$(sed -n 's/.*"cache_dir":"\([^"]*\)".*/\1/p' /etc/cloudroom/storage.json 2>/dev/null)
-[ -n "$cache" ] && bin "$cache/npm/_cacache"
-for c in ~/.npm/_cacache ~/.cache/pip ~/.cache/uv ~/.cache/yarn ~/.cache/pnpm ~/.cache/go-build ~/.cache/node-gyp ~/.local/share/pnpm/store ~/.bun/install/cache; do bin "$c"; done
-for repo in /code/*/ /repos/*/ /repos/*/*/; do
-  [ -e "$repo.git" ] || continue
-  git -C "$repo" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null | while IFS= read -r -d '' path; do
-    case "$path" in */) ;; *) continue ;; esac
-    dir="$repo$path"
-    case "$(basename "$path")" in
-      node_modules) bin "$dir" ;;
-      .next|.nuxt|.svelte-kit|.turbo|.parcel-cache|.vite|dist|build|target|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|coverage|.gradle)
-        [ -z "$(find "$dir" \( -name '.env*' -o -name .git \) -print -quit 2>/dev/null)" ] && bin "$dir" ;;
-    esac
-  done
-done
-rm -rf "$trash"
-sync -f "$HOME" 2>/dev/null
-echo $(( $(avail) - before ))`;
+/** The website's answer to what "Add 32 GB" on a low Cloud disk may offer. */
+export const moreDiskSchema = z.object({ offer: z.object({ add_gb: z.number(), disk_gb: z.number(), credits_per_day: z.number() }).nullable() });
 
 const asOrigin = (value: string) => URL.canParse(value) && new URL(value).origin === value ? new URL(value) : null;
 const isLoopback = (url: URL) => url.protocol === "http:" && url.hostname === "127.0.0.1" && Boolean(url.port);

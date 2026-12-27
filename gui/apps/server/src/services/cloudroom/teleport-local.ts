@@ -74,6 +74,8 @@ const VM_SESSIONS: Record<Harness, string> = {
   "acp-opencode": "$HOME/.local/share/opencode",
   "acp-antigravity": "$HOME/.gemini/antigravity-cli/conversations",
 };
+export const TELEPORT_LOCAL_HARNESSES = "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.";
+export const teleportsToLocal = (harness: string | null | undefined): harness is Harness => !!harness && Object.hasOwn(VM_SESSIONS, harness);
 const CHUNK = 3 * 1024 * 1024;
 const PREVIEW_MB = 20;
 const DOWNLOAD_MB = 200;
@@ -203,8 +205,8 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     const hostId = thread.environmentId ? getEnvironment(deps.db, thread.environmentId)?.hostId : undefined;
     throw new ApiError(409, "teleport_unavailable", hostId && hostId === readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ? `This thread is already on this ${computer}.` : "This thread is not in Cloud.");
   }
-  if (!thread || thread.parentThreadId || thread.archivedAt || thread.deletedAt || !harness || !(harness in VM_SESSIONS))
-    throw new ApiError(409, "teleport_unavailable", "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.");
+  if (!thread || thread.parentThreadId || thread.archivedAt || thread.deletedAt || !teleportsToLocal(harness))
+    throw new ApiError(409, "teleport_unavailable", TELEPORT_LOCAL_HARNESSES);
   const nativeId = getLastProviderThreadId(deps, threadId);
   if (!saved?.sessionId || !nativeId || !/^[A-Za-z0-9_-]+$/.test(nativeId))
     throw new ApiError(409, "teleport_unavailable", "This cloud thread has no saved conversation yet.");
@@ -270,7 +272,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     if (bundle) {
       const tempBranch = `cloudroom/${transferId}`;
       const pathKey = `${threadId}-${transferId}`;
-      await fetchBundleBranch(checkout.path, transferId, tempBranch, bundle, "teleport_unavailable", deps.config.dataDir);
+      await fetchBundle(checkout.path, `refs/cloudroom/${transferId}:refs/heads/${tempBranch}`, bundle, "teleport_unavailable", deps.config.dataDir);
       try {
         worktreePathKey = pathKey;
         environment = await createTeleportWorktree(deps, thread, checkout, worktreeRecord!, tempBranch, transferId, pathKey);
@@ -346,14 +348,14 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
 const WORKTREE_SETUP_TIMEOUT_MS = 20 * 60_000;
 type PackedBundle = { data: Buffer; origin: string; full?: () => Promise<Buffer> };
 
-/** Fetches a packed Cloud Git bundle into `folder`'s .git without touching its working tree or HEAD. */
-async function fetchBundleBranch(folder: string, id: string, branch: string, code: PackedBundle, errorCode: string, dataDir: string): Promise<void> {
+/** Fetches `refspec` from a packed Cloud Git bundle into `folder`'s .git without touching its working tree or HEAD. */
+export async function fetchBundle(folder: string, refspec: string, code: PackedBundle, errorCode: string, dataDir: string): Promise<void> {
   const temporary = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-bundle-"));
   try {
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
     // GIT_ALLOW_PROTOCOL=file: a checkout's `url.*.insteadOf` can't turn the local bundle into a proxy or SSH fetch.
-    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: (await repoConfigSafety(folder, { env: bundleOnlyEnv() })).env, windowsHide: true });
+    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, refspec], { env: (await repoConfigSafety(folder, { env: bundleOnlyEnv() })).env, windowsHide: true });
     await fetch().catch(async () => {
       await repoConfigSafety(folder, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
         .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
@@ -553,7 +555,7 @@ async function landLocalForkCode(deps: AppDeps, client: CloudroomClient, source:
   const code = personal || named || switching || !hostId || (await git(folder, ["rev-parse", "--git-dir"])) === null ? null : await sourceCode(client, cloudPath, id).then((packed) => packed && !isFiles(packed.data) ? packed : null);
   if (!code) return { environment: requested, note: "The Cloud thread's code was not copied here." };
   const branch = `cloudroom/fork-${id}`;
-  await fetchBundleBranch(folder, id, branch, code, "fork_code_unavailable", deps.config.dataDir);
+  await fetchBundle(folder, `refs/cloudroom/${id}:refs/heads/${branch}`, code, "fork_code_unavailable", deps.config.dataDir);
   return {
     environment: { type: "provider", environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree, machine: { type: "existing", hostId: hostId! }, inputs: worktreeProviderInputs({ kind: "named", name: branch }, undefined, { kind: "default" }) },
     note: `It runs in a new worktree based on branch ${branch}, which holds the Cloud thread's code. The last commit, "Cloudroom fork: uncommitted changes", holds the work the Cloud thread had not committed.`,
@@ -1037,7 +1039,7 @@ export async function localCommits(cwd: string): Promise<string | null> {
 }
 
 /** Stdout, or null when Git fails. Runs no program the checkout's own config names, and never lazy-fetches. */
-async function git(cwd: string, args: string[]): Promise<string | null> {
+export async function git(cwd: string, args: string[]): Promise<string | null> {
   return repoConfigSafety(cwd, { env: { ...process.env, ...GIT_NO_FETCH_ENV } })
     .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }))
     .then((result) => result.stdout, () => null);

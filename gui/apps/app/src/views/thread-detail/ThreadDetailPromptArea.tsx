@@ -13,6 +13,7 @@ import { SitesCard } from "@/components/thread/SitesCard";
 import { SkillSuggestionCard } from "@/components/thread/SkillSuggestionCard";
 import { BuildNextCard } from "@/components/thread/BuildNextCard";
 import { StarCard } from "@/components/StarPrompt";
+import { RatingPill } from "@/components/thread/RatingPill";
 import { DesktopUpdateCard } from "@/components/layout/DesktopUpdateBanner";
 import { ProjectCopyNotice } from "@/components/thread/ProjectCopyNotice";
 import { FixPrompt } from "@/components/ui/fix-prompt";
@@ -2820,6 +2821,7 @@ export function ThreadDetailPromptArea({
         onUse={(prompt) => { setBottomComposerText(prompt, []); void handleSend(); }} />
       <BuildNextCard working={runtimeDisplayStatus === "active" && !isStopRequested && !pendingInteractionNode} attached={cardsOnInput} />
       <StarCard active={thread.status === "active"} attached={cardsOnInput} />
+      <RatingPill />
       <DesktopUpdateCard attached={cardsOnInput} />
     </>
   );

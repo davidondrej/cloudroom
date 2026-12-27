@@ -207,6 +207,15 @@ export class CloudStream {
     this.rt.notify(threadId);
   }
 
+  /** Keeps the numbers right while a notice shows: the app asks for the status every 1.5 s, and this reads the disk every
+   *  10 s at most. Never wakes a sandbox. */
+  refreshDisk(threadId: string): void {
+    const entry = this.rt.peek(threadId), now = Date.now();
+    if (!entry?.disk || now - (entry.diskReadAt ?? 0) < 10_000) return;
+    entry.diskReadAt = now;
+    this.rt.threadClient(threadId, false).then((client) => this.measureDisk(threadId, client)).catch(() => {});
+  }
+
   /** Records only say paused or not, so each one also reads the disk size for the card's meter. */
   private noteDisk(threadId: string, client: CloudroomClient, data: unknown): void {
     const record = z.object({ paused: z.boolean().optional(), reason: z.string().optional() }).catch({}).parse(data);
@@ -463,7 +472,9 @@ export class CloudStream {
     const behind = owned ? await this.children.reports.queued(saved.threadId) : false;
     const unsent = owned && !behind ? await this.children.noticeCloudParent(saved.threadId, owned, turn).then(() => false, () => true) : false;
     const teleporting = Boolean(owned) && !behind && this.children.teleportingParent(saved.threadId);
-    const held = owned && (behind || unsent || teleporting) ? owned : null;
+    // A Local parent hears once the child's edits are in its repo, so the report waits for them.
+    const homing = owned !== null && !behind && !teleporting && this.children.edits(saved.threadId, turn, owned) !== null;
+    const held = owned && (behind || unsent || teleporting || homing) ? owned : null;
     if (held) await this.children.reports.hold(saved.threadId, held, turn, cause);
     const receipt = fresh && record.kind === "receipt" ? record.data as { request_id?: string; command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
     if (receipt?.state === "accepted" && receipt.command === "stop") {
@@ -505,7 +516,7 @@ export class CloudStream {
       this.rt.refreshGitStatus(saved.threadId);
     }
     // One behind a queued one, or for a moving parent, goes now; one whose check just failed waits for the retry.
-    if (held) this.children.reports.wait(behind || teleporting);
+    if (held) this.children.reports.wait(behind || teleporting || homing);
     else if (owned) {
       this.children.tellLocalParent(saved.threadId, owned, turn, cause);
       this.children.reports.retryKept();

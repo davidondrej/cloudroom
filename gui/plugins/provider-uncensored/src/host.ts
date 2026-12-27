@@ -169,6 +169,7 @@ type ModelInfo = {
   zeroDataRetention?: boolean;
   creditsPer1M?: { input: number; output: number; cachedInput?: number };
   newUntil?: string;
+  selfhosted?: boolean;
 };
 type Grant = {
   token: string;
@@ -240,6 +241,7 @@ function parseModelInfo(value: unknown): Record<string, ModelInfo> | undefined {
     }
     if (typeof item.newUntil === "string" && item.newUntil.trim())
       info.newUntil = item.newUntil.trim();
+    if (typeof item.selfhosted === "boolean") info.selfhosted = item.selfhosted;
     if (Object.keys(info).length > 0) out[id] = info;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -256,29 +258,30 @@ const COMPAT_BASE = {
 const FIRST: Omit<Grant, "token"> = {
   baseUrl: "https://www.cloudroom.dev/api/uncensored/v1",
   parameterCounts: {
-    "kimi-k3-1-pro-abliterated": "2.8T",
-    "amazon-ergo-abliterated": "1.1T",
-    "glm-5-4-uncensored": "754B",
-    "glm-5-3-abliterated": "744B",
     "deepseek-v4-1-flash-1214-uncensored": "552B",
+    "kimi-k3-1-pro-abliterated": "2.8T",
+    "glm-5-4-uncensored": "754B",
+    "amazon-ergo-abliterated": "1.1T",
     "glm-5-3-flash-uncensored": "320B",
+    "glm-5-3-abliterated": "744B",
   },
   modelInfo: {
+    "deepseek-v4-1-flash-1214-uncensored": {
+      creator: "DeepSeek",
+      parameters: "552B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
+      selfhosted: true,
+    },
     "kimi-k3-1-pro-abliterated": {
       creator: "Moonshot AI",
       parameters: "2.8T",
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 4_700, output: 23_500, cachedInput: 470 },
-    },
-    "amazon-ergo-abliterated": {
-      creator: "Amazon",
-      parameters: "1.1T",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
+      creditsPer1M: { input: 2_450, output: 12_250, cachedInput: 245 },
     },
     "glm-5-4-uncensored": {
       creator: "Z.ai (Zhipu)",
@@ -289,21 +292,13 @@ const FIRST: Omit<Grant, "token"> = {
       creditsPer1M: { input: 2_820, output: 5_170, cachedInput: 376 },
       newUntil: "2027-01-02T21:00:00Z",
     },
-    "glm-5-3-abliterated": {
-      creator: "Z.ai (Zhipu)",
-      parameters: "744B",
-      contextWindow: 256_000,
-      vision: false,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
-    },
-    "deepseek-v4-1-flash-1214-uncensored": {
-      creator: "DeepSeek",
-      parameters: "552B",
+    "amazon-ergo-abliterated": {
+      creator: "Amazon",
+      parameters: "1.1T",
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
+      creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
     },
     "glm-5-3-flash-uncensored": {
       creator: "Z.ai (Zhipu)",
@@ -313,11 +308,19 @@ const FIRST: Omit<Grant, "token"> = {
       zeroDataRetention: true,
       creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
     },
+    "glm-5-3-abliterated": {
+      creator: "Z.ai (Zhipu)",
+      parameters: "744B",
+      contextWindow: 256_000,
+      vision: false,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
+    },
   },
   models: [
     {
-      id: "kimi-k3-1-pro-abliterated",
-      name: "Kimi K3.1 Pro Abliterated",
+      id: "deepseek-v4-1-flash-1214-uncensored",
+      name: "DeepSeek V4.1 Flash 1214 Uncensored",
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 256_000,
@@ -335,8 +338,8 @@ const FIRST: Omit<Grant, "token"> = {
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
-      id: "amazon-ergo-abliterated",
-      name: "Amazon Ergo Abliterated",
+      id: "kimi-k3-1-pro-abliterated",
+      name: "Kimi K3.1 Pro Abliterated",
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 256_000,
@@ -373,27 +376,8 @@ const FIRST: Omit<Grant, "token"> = {
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
-      id: "glm-5-3-abliterated",
-      name: "GLM 5.3 Abliterated",
-      reasoning: true,
-      input: ["text"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: {
-        off: "none",
-        minimal: null,
-        low: "low",
-        medium: null,
-        high: "high",
-        xhigh: null,
-        max: "max",
-      },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "deepseek-v4-1-flash-1214-uncensored",
-      name: "DeepSeek V4.1 Flash 1214 Uncensored",
+      id: "amazon-ergo-abliterated",
+      name: "Amazon Ergo Cyber",
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 256_000,
@@ -420,6 +404,25 @@ const FIRST: Omit<Grant, "token"> = {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       thinkingLevelMap: {
         off: null,
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
+    {
+      id: "glm-5-3-abliterated",
+      name: "GLM 5.3 Abliterated",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: {
+        off: "none",
         minimal: null,
         low: "low",
         medium: null,

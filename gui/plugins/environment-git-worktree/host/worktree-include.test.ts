@@ -20,6 +20,31 @@ afterEach(async () => {
   );
 });
 
+it.each([
+  ["NUL", Buffer.from("a/\0\n")],
+  ["oversized", `a/${"x".repeat(140_000)}\n`],
+  ["parent-directory", "../a\n"],
+])(
+  "reads %s patterns without unsafe Git arguments",
+  async (_name, contents) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "include-")));
+    roots.push(root);
+    const sourcePath = join(root, "repo");
+    const targetPath = join(root, "worktree");
+    await Promise.all([sourcePath, targetPath].map((dir) => mkdir(dir)));
+    execFileSync("git", ["init", "-q"], { cwd: sourcePath });
+    await writeFile(join(sourcePath, ".worktreeinclude"), contents);
+
+    await expect(
+      copyWorktreeIncludeFiles({ sourcePath, targetPath }),
+    ).resolves.toEqual({
+      ran: true,
+      copied: [],
+      skipped: [],
+    });
+  },
+);
+
 // An agent can write the checkout but not read Cloudroom's data folder. A hard link there must not carry a hidden
 // file into the worktree, which the agent can read (docs/scopes/security.md).
 it.skipIf(process.platform === "win32")(

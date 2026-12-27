@@ -68,8 +68,8 @@ export interface HostHooks {
   teleportRecovery?: () => void;
   /** Main's archive of a thread and its idle children; `websiteHasIt`: the website already has this thread archived. */
   archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
-  /** `failureReason`: Core's error on a failed turn's receipt (#2513). */
-  childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string) => void;
+  /** `failureReason`: Core's error on a failed turn's receipt (#2513). `edits`: how a Local parent takes the child's edits. */
+  childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string, edits?: string) => void;
   moveRequest?: (threadId: string, project: string) => void;
   teleportLocalRequest?: (threadId: string, options?: { expired?: boolean }) => void;
   /** A Cloud child that hasn't started after 10 minutes, and why, for its parent on this computer (ADR 20261128-121637).

@@ -880,6 +880,19 @@ export function registerActionsCommands(
     );
 
   parent
+    .command("take <id>")
+    .description(
+      "Merge a Cloud subagent's edits into its parent's folder on this computer, which is saved first",
+    )
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (id: string, opts: { json?: boolean }) => {
+        const result = await createCliRoomSdk(getUrl()).cloudroom.takeEdits(id);
+        if (!outputJson(opts, result)) console.log(result.message);
+      }),
+    );
+
+  parent
     .command("retry [id]")
     .description("Retry the failed turn on a Local thread")
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")

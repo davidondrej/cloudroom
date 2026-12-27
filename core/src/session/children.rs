@@ -45,7 +45,7 @@ impl Manager {
         if let Some(window) = session.codex_context_window() {
             input["codex_context_window"] = json!(window);
         }
-        if let Some(system_prompt) = session.system_prompt() {
+        if let Some(system_prompt) = session.system_prompt().and_then(inherited_prompt) {
             input["system_prompt"] = json!(system_prompt);
         }
         if let Some(project) = session.project_id() {
@@ -588,6 +588,43 @@ pub struct ForkOptions {
     pub provider: Option<String>,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
+}
+
+/// The app's header for each plugin's instructions in a Cloud thread's system prompt (custom-instructions.ts).
+const PLUGIN_HEADER: &str = "The following instructions come from the Cloudroom plugin \"";
+
+/// Notes Cloudroom itself adds after the plugins' sections: fewer keys (`LIMITED_NOTE`), a warm start (web
+/// `WARM_NOTE`) and a project too large to copy (`localProjectNote`).
+const NOTES: [&str; 3] = [
+    "## Limited access\n",
+    "## Warm start\n",
+    "This project has no supported Git remote",
+];
+
+/// A system prompt as a child or side chat inherits it: without the Director plugin's role, which is only the Director
+/// thread's own (#5018). Its section ends at the next plugin's header or one of Cloudroom's notes, which stay. Users
+/// edit the role, so its words are never matched: the app puts a space on the blank line before a role's own such line
+/// (custom-instructions.ts). A prompt saved before that keeps the rest of such a role in.
+pub(super) fn inherited_prompt(prompt: String) -> Option<String> {
+    let director = format!("{PLUGIN_HEADER}director\":\n");
+    let marks: Vec<String> = std::iter::once(PLUGIN_HEADER)
+        .chain(NOTES)
+        .map(|next| format!("\n\n{next}"))
+        .collect();
+    let mut cuts: Vec<usize> = marks
+        .iter()
+        .flat_map(|mark| prompt.match_indices(mark.as_str()).map(|(i, _)| i))
+        .collect();
+    cuts.sort_unstable();
+    let (mut from, mut kept) = (0, Vec::new());
+    for cut in cuts.into_iter().chain([prompt.len()]) {
+        if !prompt[from..cut].starts_with(&director) {
+            kept.push(&prompt[from..cut]);
+        }
+        from = cut + 2;
+    }
+    let kept = kept.join("\n\n");
+    (!kept.trim().is_empty()).then_some(kept)
 }
 
 /// The session a side chat was forked from.
@@ -1325,7 +1362,7 @@ impl Manager {
             if let Some(window) = p.codex_context_window() {
                 input["codex_context_window"] = json!(window);
             }
-            if let Some(system_prompt) = p.system_prompt() {
+            if let Some(system_prompt) = p.system_prompt().and_then(inherited_prompt) {
                 input["system_prompt"] = json!(system_prompt);
             }
             if let Some(project) = p.project_id() {
@@ -1584,7 +1621,7 @@ impl Manager {
             if let Some(window) = s.codex_context_window() {
                 input["codex_context_window"] = json!(window);
             }
-            if let Some(system_prompt) = s.system_prompt() {
+            if let Some(system_prompt) = s.system_prompt().and_then(inherited_prompt) {
                 input["system_prompt"] = json!(system_prompt);
             }
             if let Some(thread) = &req_thread_id {
@@ -2182,6 +2219,46 @@ mod tests {
             false,
         );
         assert!(relayed.ends_with(&format!("{safe}\n\n{note}")), "{relayed}");
+    }
+
+    /// #5018: a child or side chat never gets a Director's role, wherever it sits, but keeps the rest byte for byte.
+    #[test]
+    fn a_child_inherits_everything_but_the_directors_role() {
+        let role =
+            format!("{PLUGIN_HEADER}director\":\nOnly coordinate.\n\n## Rules\nNever do tasks.");
+        let org = format!("{PLUGIN_HEADER}organization\":\nRun the tests.");
+        let child = |parts: &[&str]| inherited_prompt(parts.join("\n\n"));
+        assert_eq!(
+            child(&["Base", &role, &org]),
+            Some(format!("Base\n\n{org}"))
+        );
+        assert_eq!(child(&[&org, &role]), Some(org.clone()));
+        assert_eq!(child(&[&role, &org]), Some(org.clone()));
+        assert_eq!(child(&[&role]), None);
+        // Cloudroom's own notes after the role stay. A role's own heading, as the app writes it, stays in the role.
+        let limited = "## Limited access\n- Fewer keys.";
+        assert_eq!(
+            child(&["Base", &role, limited]),
+            Some(format!("Base\n\n{limited}"))
+        );
+        assert_eq!(
+            child(&[&format!("{role}\n \n## Warm start\nMine."), limited]),
+            Some(limited.into())
+        );
+        let plain = format!("Base\n\n{org}\n\n{PLUGIN_HEADER}directory\":\nKept.");
+        assert_eq!(inherited_prompt(plain.clone()), Some(plain));
+        // A child start an older Core took with the role is the same start when repeated without it; nothing else is.
+        let start = |prompt: &str, model: &str| {
+            Manager::content(&json!({"harness":"codex","model":model,"system_prompt":prompt}))
+        };
+        let old = format!("Base\n\n{role}\n\n{org}");
+        assert_eq!(start(&old, "m"), start(&format!("Base\n\n{org}"), "m"));
+        assert_ne!(start(&old, "m"), start(&format!("Base\n\n{org}"), "n"));
+        assert_ne!(start(&old, "m"), start("Base", "m"));
+        assert_eq!(
+            Manager::content(&json!({"system_prompt": role})),
+            Manager::content(&json!({}))
+        );
     }
 
     #[test]

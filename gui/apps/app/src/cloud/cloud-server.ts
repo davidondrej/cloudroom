@@ -2,6 +2,7 @@ import {
   COMPUTER,
   DEFAULT_PROMPT_SUGGESTION_PROMPT,
   DIRECTOR_PLUGIN_ID,
+  NEVER_STOP_DEFAULT_MODEL,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
   type AvailableModel,
@@ -1374,6 +1375,11 @@ class CloudServer {
     ) {
       return json({ ok: true });
     }
+    // Back from paying: the next account read asks the website again.
+    if (path === "/api/v1/cloudroom/account/refresh-usage") {
+      this.usage = null;
+      return empty();
+    }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {
         this.warmedAt = Date.now();
@@ -1553,7 +1559,7 @@ class CloudServer {
     const options = await withCloud(computer, provider);
     options.providers = options.providers.filter(({ id }) => cloudCanRunHarness(id));
     if (provider === "cloudroom-agent") {
-      return { ...options, models: computer.models.length ? computer.models : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
+      return { ...options, models: computer.models.length ? computer.models : [{ id: NEVER_STOP_DEFAULT_MODEL, model: NEVER_STOP_DEFAULT_MODEL, displayName: "DeepSeek V4.1 Flash 1214", description: "Cloudroom Inference", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
     }
     if (provider === "uncensored") {
       const fromGrant = Array.isArray(this.uncensoredGrant?.value.models)
@@ -1573,7 +1579,7 @@ class CloudServer {
     return options;
   }
 
-  private usage: { value: Json | null; next: number } | null = null;
+  private usage: { value: Json | null; lockedModels: string[]; next: number } | null = null;
 
   /** The account's Cloud Credits from the website, so they match the Mac's (phone roadmap Phase 5c). Asked again after
    *  the website's `recheck_seconds`, like the Mac. Undefined when the website didn't answer: the saved card stays. */
@@ -1592,7 +1598,7 @@ class CloudServer {
               extraCreditsTotal: usage.extra_credits_total ?? 0,
             }
           : null;
-      this.usage = { value, next: Date.now() + Math.max(usage.recheck_seconds ?? 600, 60) * 1000 };
+      this.usage = { value, lockedModels: usage.locked_models ?? [], next: Date.now() + Math.max(usage.recheck_seconds ?? 600, 60) * 1000 };
       return value;
     } catch {
       return undefined;
@@ -1622,7 +1628,7 @@ class CloudServer {
 
   private async account(): Promise<Json> {
     const [saved, usage] = await Promise.all([this.saved("/api/v1/cloudroom/account"), this.liveUsage()]);
-    const live = usage === undefined ? {} : { planUsage: usage, ...(usage ? { plan: object(usage).plan } : {}) };
+    const live = usage === undefined ? {} : { planUsage: usage, lockedModels: this.usage?.lockedModels ?? [], ...(usage ? { plan: object(usage).plan } : {}) };
     if (saved?.account)
       return {
         ...saved,

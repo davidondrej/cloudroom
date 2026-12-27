@@ -150,6 +150,12 @@ interface TimelineSelectionMemo {
 export const TIMELINE_SELECTION_MEMO_MAX_ENTRIES = 64;
 export const TIMELINE_SELECTION_MEMO_MAX_ROWS = 100_000;
 const TIMELINE_SELECTION_MEMO_MAX_DATA_CHARS = 16_000_000;
+/**
+ * Full-size entries the memo holds at once, so two long running turns, or one
+ * at two page sizes, don't evict each other on every refresh (#2898).
+ */
+const TIMELINE_SELECTION_MEMO_FULL_ENTRIES = 2;
+/** One entry's cap; the memo's is TIMELINE_SELECTION_MEMO_FULL_ENTRIES times it. */
 let maxDataChars = TIMELINE_SELECTION_MEMO_MAX_DATA_CHARS;
 const TIMELINE_SELECTION_MEMO_MAX_APPENDED_ROWS = 512;
 const TIMELINE_SELECTION_MEMO_MAX_COVERED_DELEGATING_IDS = 256;
@@ -484,10 +490,11 @@ export function pageAvoidsReleasedOutputs(
 }
 
 /**
- * An oversized entry keeps the output of the items on the page and a few
- * leaves before it, so a page that drifts a little older stays warm. Other
- * output is display-only text of rows off the page, so it is let go. The rest
- * is then charged by what it holds once decoded, not by its stored JSON.
+ * An entry over its cap, or over the memo's room, keeps the output of the
+ * items on the page and a few leaves before it, so a page that drifts a little
+ * older stays warm. Other output is display-only text of rows off the page, so
+ * it is let go. The rest is then charged by what it holds once decoded, not by
+ * its stored JSON.
  */
 function releaseOffPageOutputs(
   entry: TimelineSelectionMemoEntry,
@@ -537,10 +544,21 @@ function storeMemoEntry(
   page?: TimelineMemoPage,
 ): void {
   deleteMemoEntry(memo, key);
-  const entry =
-    page !== undefined && candidate.dataChars > maxDataChars
-      ? releaseOffPageOutputs(candidate, page)
-      : candidate;
+  const maxMemoDataChars = maxDataChars * TIMELINE_SELECTION_MEMO_FULL_ENTRIES;
+  const overCap = candidate.dataChars > maxDataChars;
+  let entry = candidate;
+  if (
+    page !== undefined &&
+    (overCap || memo.dataChars + candidate.dataChars > maxMemoDataChars)
+  ) {
+    // An entry the memo has no room for lets go only if that makes room. Its
+    // decoded charge can exceed its stored one, so a release may free too
+    // little or push it over its cap; it then stays whole and others go.
+    const released = releaseOffPageOutputs(candidate, page);
+    if (overCap || memo.dataChars + released.dataChars <= maxMemoDataChars) {
+      entry = released;
+    }
+  }
   if (
     entry.dataChars > maxDataChars ||
     entry.retainedRows > TIMELINE_SELECTION_MEMO_MAX_ROWS
@@ -552,7 +570,7 @@ function storeMemoEntry(
   memo.retainedRows += entry.retainedRows;
   while (
     memo.entries.size > TIMELINE_SELECTION_MEMO_MAX_ENTRIES ||
-    memo.dataChars > maxDataChars ||
+    memo.dataChars > maxMemoDataChars ||
     memo.retainedRows > TIMELINE_SELECTION_MEMO_MAX_ROWS
   ) {
     const oldest = memo.entries.keys().next().value;

@@ -141,6 +141,22 @@ describe("computer-use parsing and chapters", () => {
     ]);
   });
 
+  it("labels Cua 0.86's click, key and browser shapes", () => {
+    const label = (call: string) => {
+      const action = parseComputerUseRow(cmdRow(`room-cli computer-use call ${call}`));
+      return `${action?.completedLabel} ${action?.target}`;
+    };
+    expect(label(`click '{"pid":7,"element_token":"s1:2","count":2}'`)).toBe("Double-clicked element");
+    expect(label(`click '{"pid":7,"x":5,"y":5,"button":"right"}'`)).toBe("Right-clicked element");
+    expect(label(`click '{"pid":7,"x":5,"y":5,"button":"none"}'`)).toBe("Pointed at element");
+    expect(label(`press_key '{"pid":7,"key":"s","modifiers":["cmd"]}'`)).toBe("Pressed cmd+s");
+    expect(label(`browser_cdp '{"target_id":"bt1","tab_id":"t1","method":"Page.navigate","params":{"url":"https://example.com/a"}}'`)).toMatch(/^Opened example\.com/);
+    expect(parseComputerUseRow(cmdRow(`room-cli computer-use call set_agent_cursor '{"enabled":false}'`))?.isLowNoise).toBe(true);
+    expect(label(`get_desktop_state '{"metadata_only":"display"}'`)).toBe("Checked screen size");
+    expect(label(`get_desktop_state '{"metadata_only":"pointer"}'`)).toBe("Checked pointer");
+    expect(label(`get_desktop_state '{}'`)).toBe("Inspected screen");
+  });
+
   it("keeps chapter active while a streaming pending reasoning row trails it (#1)", () => {
     const viewRows = buildTimelineViewRows([
       cmdRow(`room-cli computer-use call get_window_state '{"pid": 59736}'`),

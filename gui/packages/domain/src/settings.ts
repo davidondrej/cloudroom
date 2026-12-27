@@ -4,6 +4,7 @@ import {
   resolvedCodeThemeSchema,
 } from "./code-colors.js";
 import { isValidGitBranchName } from "./git-state.js";
+import { NEVER_STOP_DEFAULT_MODEL } from "./model-levels.js";
 import { flag, nonEmpty, num, positive, text } from "./shapes.js";
 import { completedTurnDisplaySchema } from "./thread-basics.js";
 
@@ -29,7 +30,6 @@ export const defaultFaviconColor: FaviconColorPreference = "default";
 
 export const MANAGED_BRANCH_PREFIX_MAX_LENGTH = 64;
 export const DEFAULT_MANAGED_BRANCH_PREFIX = "room/";
-export const NEVER_STOP_DEFAULT_MODEL = "cloudroom/deepseek-v4.1-flash-1214";
 
 export const CODEX_CONTEXT_WINDOW_MIN = 100_000;
 export const CODEX_CONTEXT_WINDOW_MAX = 872_000;

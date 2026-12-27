@@ -9,12 +9,12 @@ import {
   type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished } from "vitest";
+import { fitImages, summarizeFromCache } from "../../../../../core/src/runtime/pi-requests.mjs";
 import { getSupportedThinkingLevels } from "./catalog.js";
 import {
   fitLocalCompaction,
   fitLocalMaxTokens,
   fitLocalSystemPrompt,
-  fitUncensoredRequest,
   registerLocalProviders,
   ROOM_PI_EXTENSION_SOURCE,
   shouldContinueLocalLength,
@@ -22,13 +22,50 @@ import {
 } from "./room-pi-extension.js";
 
 it("sends Uncensored at most 10 images and under 4 MiB, dropping the oldest (#3829)", () => {
-  const shot = (n: number) => ({ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${n}${"A".repeat(440_000)}` } }] });
+  const shot = (n: number, size = 440_000) => ({ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${n}${"A".repeat(size)}` } }] });
   const payload = { model: "m", messages: [...Array.from({ length: 11 }, (_, n) => shot(n)), { role: "user", content: "hi" }] };
   expect(JSON.stringify(payload).length).toBeGreaterThan(4.5 * 1024 * 1024);
-  fitUncensoredRequest(payload);
+  fitImages(payload, "uncensored");
   const urls = payload.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).map((p) => ("image_url" in p ? p.image_url!.url.slice(22, 24) : "-"));
   expect(urls).toEqual(["-", "-", "2A", "3A", "4A", "5A", "6A", "7A", "8A", "9A", "10"]);
   expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(4 * 1024 * 1024);
+
+  // With a reply after each image, half go at once and the same ones stay out, so the prompt cache breaks once per six images.
+  const omitted = (images: number) =>
+    fitImages({ messages: Array.from({ length: images }, (_, n) => [shot(n, 9), { role: "assistant", content: "ok" }]).flat().slice(0, -1) }, "uncensored");
+  expect([10, 11, 16, 17].map(omitted)).toEqual([0, 6, 6, 12]);
+});
+
+it("compacts our own models from the prompt cache, and leaves anything doubtful to Pi", async () => {
+  const entry = (id: string, message: object) => ({ type: "message", id, message });
+  const reply = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }] };
+  const result = (text: string) => ({ role: "toolResult", toolCallId: "c", content: [{ type: "text", text }] });
+  const chat = [entry("task", { role: "user" }), entry("reply", reply), entry("result", result("x".repeat(9_000))), entry("next", { role: "user" }), entry("later", { role: "assistant" })];
+  const last = { payload: { tools: ["read"], max_tokens: 1, messages: ["system", "task"] }, leaf: "task", provider: "uncensored", model: "m", at: Date.now(), tokens: 200_000 };
+  let sent: { messages: unknown[] } | undefined;
+  const compact = async (text: string, { stopReason = "stop", kept = "reply", at = last.at } = {}) => {
+    sent = undefined;
+    const complete = async (_model: unknown, context: { messages: unknown[] }, options: { maxTokens: number; onPayload: (payload: object) => typeof sent }) => {
+      sent = options.onPayload({ max_tokens: options.maxTokens, messages: context.messages });
+      return { stopReason, content: [{ type: "text", text }] };
+    };
+    const preparation = { firstKeptEntryId: kept, tokensBefore: 1, fileOps: { read: new Set(["a.ts"]), written: new Set(), edited: new Set() } };
+    const done = await summarizeFromCache({ ...last, at }, { preparation, branchEntries: chat, signal: new AbortController().signal }, { model: { provider: "uncensored", id: "m", maxTokens: 32_768 }, modelRegistry: { complete } });
+    return done?.compaction.summary;
+  };
+  const checkpoint = "## Goal\nShip it\n## Next Steps\n1. Test";
+  expect(await compact(`Sure.\n${checkpoint}`)).toBe(`${checkpoint}\n\n<read-files>\na.ts\n</read-files>`);
+  // The last request word for word, then only its answer, then the ask.
+  expect(sent).toEqual({ tools: ["read"], max_tokens: 32_768, messages: ["system", "task", reply, result("x".repeat(2_000)), expect.objectContaining({ role: "user" })] });
+
+  expect(await compact("The ## Goal is clear. I fixed the bug.")).toBeUndefined();
+  expect(await compact("## Goal\nI can't help with that.")).toBeUndefined();
+  expect(await compact(checkpoint, { stopReason: "length" })).toBeUndefined();
+  // Too old for the cache, or Pi would drop a message this request never showed the model.
+  for (const doubt of [{ at: Date.now() - 301_000 }, { kept: "later" }]) {
+    expect(await compact(checkpoint, doubt)).toBeUndefined();
+    expect(sent).toBeUndefined();
+  }
 });
 
 it("undoes Pi's max_tokens 1 for a local server with a small context (#3978)", () => {
@@ -228,6 +265,8 @@ it("sends Ollama reasoning_effort none only for None, even on compaction's unhoo
   };
   expect(hooked("ollama", "none")).toEqual({ reasoning_effort: "none" });
   expect(hooked("ollama", "medium")).toEqual({});
+  expect(hooked("lmstudio", "none")).toEqual({ reasoning_effort: "none" });
+  expect(hooked("lm-studio", "medium")).toEqual({});
   expect(hooked("llamacpp", "none")).toEqual({});
 });
 

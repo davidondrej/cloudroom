@@ -9,6 +9,7 @@ import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { relayConnectionError, OtherMacUnavailableError, viewingOtherMac } from "@/cloud/mac-connection";
 import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { appQueryClient } from "@/lib/net/app-query";
 import { sdk } from "@/lib/net/sdk";
 import { noteModelNames } from "@/lib/settings/caches";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
@@ -314,6 +315,22 @@ export function useOutOfCredits(): boolean {
   return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
     select: ({ planUsage: usage }: CloudroomStatus) =>
       Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits) }).data ?? false;
+}
+
+const NO_LOCKED_MODELS: string[] = [];
+const lockedModelsOf = ({ lockedModels }: CloudroomStatus) =>
+  lockedModels?.length ? lockedModels.map((id) => `cloudroom/${id}`) : NO_LOCKED_MODELS;
+/** Cloudroom's models that need a plan or extra credits this account doesn't have, by the ID every agent lists them under
+ *  (docs/scopes/cloudroom-agent.md). The website decides and enforces it. Empty while unknown. Only reads what the app's
+ *  other users of the account loaded. */
+export function useLockedModels(): string[] {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, select: lockedModelsOf }).data ?? NO_LOCKED_MODELS;
+}
+
+/** Asks the website again, so credits bought a moment ago, here or on another device, count at once. */
+export async function refreshLockedModels(): Promise<string[]> {
+  await fetchWithAppSurface("/api/v1/cloudroom/account/refresh-usage", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  return lockedModelsOf(await appQueryClient.fetchQuery({ queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, staleTime: 0 }));
 }
 
 export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];

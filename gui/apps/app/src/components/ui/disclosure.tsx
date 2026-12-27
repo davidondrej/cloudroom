@@ -164,30 +164,134 @@ function SwappableHeightBody({
   collapsedContent,
   contentClassName,
   isExpanded,
+  lockHeightRef,
+  targetExpanded,
   body,
 }: {
   collapsedContent: ReactNode;
   contentClassName?: string;
   isExpanded: boolean;
+  lockHeightRef: { current: (() => void) | null };
+  targetExpanded: boolean;
   body: ReactNode;
 }) {
   const clipRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const easeUntilRef = useRef(0);
-  const initializedRef = useRef(false);
+  const prevExpandedRef = useRef(isExpanded);
+  const lockedRef = useRef(false);
+  const pendingToggleRef = useRef(targetExpanded !== isExpanded);
+  const lockFallbackFrameRef = useRef<number | null>(null);
+
+  const clearLockFallback = () => {
+    if (lockFallbackFrameRef.current === null) return;
+    window.cancelAnimationFrame(lockFallbackFrameRef.current);
+    lockFallbackFrameRef.current = null;
+  };
+
+  const lockCurrentHeight = () => {
+    const clip = clipRef.current;
+    const inner = innerRef.current;
+    if (!clip || !inner) return;
+    clip.style.transitionDuration = "0s";
+    clip.style.height = `${inner.offsetHeight}px`;
+    // Commit the starting pixel height before the DOM swaps so CSS can
+    // transition cleanly in either direction.
+    void clip.offsetHeight;
+    lockedRef.current = true;
+    clearLockFallback();
+    // Safety net: if a toggle is canceled or no-ops, never leave a row clipped.
+    lockFallbackFrameRef.current = window.requestAnimationFrame(() => {
+      lockFallbackFrameRef.current = null;
+      if (
+        !lockedRef.current ||
+        pendingToggleRef.current ||
+        performance.now() < easeUntilRef.current
+      ) {
+        return;
+      }
+      lockedRef.current = false;
+      clip.style.transitionDuration = "0s";
+      clip.style.height = "auto";
+    });
+  };
 
   useIsomorphicLayoutEffect(() => {
-    if (!initializedRef.current) {
-      initializedRef.current = true;
-      return;
-    }
+    lockHeightRef.current = lockCurrentHeight;
+    return () => {
+      lockHeightRef.current = null;
+      clearLockFallback();
+    };
+  }, [lockHeightRef]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (prevExpandedRef.current === isExpanded) return;
+    prevExpandedRef.current = isExpanded;
     easeUntilRef.current = performance.now() + PANEL_TRANSITION_MS;
   }, [isExpanded]);
+
+  // Lock the current pixel height before a deferred expand commits, and
+  // immediately clear any stale lock if the toggle is canceled before commit.
+  useIsomorphicLayoutEffect(() => {
+    const isPending = targetExpanded !== isExpanded;
+    pendingToggleRef.current = isPending;
+    if (isPending) {
+      if (!lockedRef.current) {
+        lockCurrentHeight();
+      }
+      return;
+    }
+    if (lockedRef.current && performance.now() >= easeUntilRef.current) {
+      clearLockFallback();
+      lockedRef.current = false;
+      const clip = clipRef.current;
+      if (clip) {
+        clip.style.transitionDuration = "0s";
+        clip.style.height = "auto";
+      }
+    }
+  }, [isExpanded, targetExpanded]);
 
   useIsomorphicLayoutEffect(() => {
     const clip = clipRef.current;
     const inner = innerRef.current;
     if (!clip || !inner) return;
+    const remaining = easeUntilRef.current - performance.now();
+    if (remaining <= 0) {
+      if (!lockedRef.current) {
+        clip.style.transitionDuration = "0s";
+        clip.style.height = "auto";
+      }
+      return;
+    }
+
+    clearLockFallback();
+    lockedRef.current = false;
+    let settleId: number | null = null;
+    let unobserve: (() => void) | undefined;
+
+    const finish = () => {
+      if (settleId !== null) {
+        window.clearTimeout(settleId);
+        settleId = null;
+      }
+      unobserve?.();
+      unobserve = undefined;
+      clip.style.transitionDuration = "0s";
+      clip.style.height = "auto";
+    };
+
+    const scheduleSettle = (delayMs: number) => {
+      settleId = window.setTimeout(() => {
+        settleId = null;
+        const left = easeUntilRef.current - performance.now();
+        if (left > 0) {
+          scheduleSettle(left);
+          return;
+        }
+        finish();
+      }, delayMs);
+    };
 
     const read = (entry: ResizeObserverEntry | undefined) => ({
       ease: performance.now() < easeUntilRef.current,
@@ -196,13 +300,25 @@ function SwappableHeightBody({
         inner.offsetHeight,
     });
     const write = ({ ease, px }: { ease: boolean; px: number }) => {
-      clip.style.transitionDuration = ease ? "" : "0s";
+      if (!ease) {
+        finish();
+        return;
+      }
+      clip.style.transitionDuration = "";
       clip.style.height = `${px}px`;
     };
 
     write(read(undefined));
-    if (typeof ResizeObserver === "undefined") return;
-    return observeSharedResize(inner, { read, write });
+    scheduleSettle(remaining);
+    if (typeof ResizeObserver !== "undefined") {
+      unobserve = observeSharedResize(inner, { read, write });
+    }
+    return () => {
+      if (settleId !== null) {
+        window.clearTimeout(settleId);
+      }
+      unobserve?.();
+    };
   }, [body, collapsedContent, isExpanded]);
 
   return (
@@ -250,6 +366,7 @@ export function ExpandablePanel({
   contentClassName?: string;
 }) {
   const hasCollapsedContent = collapsedContent != null;
+  const lockHeightRef = useRef<(() => void) | null>(null);
   const deferredExpanded = useDeferredValue(isExpanded);
   const liveBody = useMemo(
     () => (deferredExpanded ? (renderBody ? renderBody() : children) : null),
@@ -263,6 +380,12 @@ export function ExpandablePanel({
     hasCollapsedContent,
   );
   useTrackLayoutAnimation(isBodyExpanded);
+  const handleToggle = onToggle
+    ? () => {
+        lockHeightRef.current?.();
+        onToggle();
+      }
+    : undefined;
 
   return (
     <div className={cn("rounded-md text-muted-foreground", className)}>
@@ -270,7 +393,7 @@ export function ExpandablePanel({
         <CollapsibleHeader
           isExpanded={isExpanded}
           forceChevronVisible={forceHeaderChevronVisible}
-          onToggle={onToggle}
+          onToggle={handleToggle}
           toneClassName={headerToneClass}
           className={cn("px-2 py-1", headerClassName)}
           summaryClassName={summaryContentClassName}
@@ -282,6 +405,8 @@ export function ExpandablePanel({
           collapsedContent={collapsedContent}
           contentClassName={contentClassName}
           isExpanded={isBodyExpanded}
+          lockHeightRef={lockHeightRef}
+          targetExpanded={isExpanded}
           body={isBodyExpanded ? renderedBody : null}
         />
       ) : (

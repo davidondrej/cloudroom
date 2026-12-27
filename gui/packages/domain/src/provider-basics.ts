@@ -1,3 +1,4 @@
+import { RETIRED_AUTO_MODEL } from "./model-levels.js";
 import type { ProviderModelCatalogScope } from "./providers.js";
 
 /** These CLIs resolve the requested model on launch, so a spare sandbox's catalog is only a picker hint. */
@@ -32,6 +33,8 @@ export async function unofferedModelMessage(
   }>,
 ): Promise<string | null> {
   if (providerId === "claude-code" || providerId === "pi") return null;
+  // It runs as the model that replaced it (currentModel).
+  if (model === RETIRED_AUTO_MODEL) return null;
   if (providerId.startsWith("acp-") && model === ACP_DEFAULT) return null;
 
   const catalog = await (async () => loadCatalog())().catch(() => null);

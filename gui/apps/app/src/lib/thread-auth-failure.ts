@@ -13,7 +13,8 @@ export function hasThreadAuthFailure(rows: readonly TimelineRow[]): boolean {
       row.systemKind === "error" &&
       (row.title === PROVIDER_AUTH_FAILED_TITLE ||
         recoveryKind === "credits-empty" ||
-        recoveryKind === "free-cap")
+        recoveryKind === "free-cap" ||
+        recoveryKind === "locked-model")
     ) {
       return true;
     }

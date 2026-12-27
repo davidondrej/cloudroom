@@ -2,40 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
-import {
-  COMPUTER,
-  DIRECTOR_PLUGIN_ID,
-  directorSenderNote,
-  isMentionableHiddenThread,
-  rawThreadIdSchema,
-  reasoningLevelSchema,
-  serviceTierSchema,
-  type PromptInput,
-  type Thread,
-  type ThreadEventTurnStatus,
-} from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, directorSenderNote, isMentionableHiddenThread, rawThreadIdSchema, reasoningLevelSchema, serviceTierSchema, type PromptInput, type Thread, type ThreadEventTurnStatus } from "@cloudroom/domain";
 import type { CreateThreadRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { ChildReports, type ChildReport } from "./child-reports.js";
+import type { AppDeps } from "../../types.js";
 import { CloudroomClient, CloudroomError, type SessionRecord } from "./client.js";
 import { sharedChildId } from "./cloud-threads.js";
+import { codeFromOf } from "./fork.js";
+import { bringEditsHome } from "./child-edits.js";
 import { appProvider, HARNESS_NAMES, isCloudProvider, isPi, projectFollowUp, type CloudProvider } from "./events.js";
 import { defuseInstructions } from "./host-bridge.js";
-import {
-  AGENT_FORK_WAIT,
-  AGENT_FORKS,
-  feature,
-  harnessProfile,
-  isCloudThread,
-  LABEL_FIELDS,
-  LOOP_RUN_SESSION,
-  LOOPS_PLUGIN_ID,
-  publicError,
-  takesNoEffort,
-  WEBSITE_CHILD,
-  type Capabilities,
-  type LabelChange,
-} from "./protocol.js";
+import { AGENT_FORK_WAIT, AGENT_FORKS, feature, harnessProfile, isCloudThread, LABEL_FIELDS, LOOP_RUN_SESSION, LOOPS_PLUGIN_ID, publicError, takesNoEffort, WEBSITE_CHILD, type Capabilities, type LabelChange } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
 import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
@@ -57,6 +35,8 @@ export class CloudChildren {
   private readonly told = new Map<string, unknown>();
   /** Child turn reports that couldn't go when the turn ended (`sendReport`). */
   readonly reports: ChildReports;
+  /** Each child turn's edits still on their way to its Local parent (`edits`). */
+  private readonly homing = new Map<string, Promise<string | undefined>>();
   /** Each parent's Cloud child tells still going out, in order (tellParent). */
   private readonly telling = new Map<string, Promise<void>>();
 
@@ -431,12 +411,32 @@ export class CloudChildren {
     return teleportBlocked(this.rt.host.db, threadId) || localTeleports.has(threadId);
   }
 
+  /** Says how a Local parent takes the edits it hasn't heard of yet, from a child that started from its folder; null for any
+   *  other child. A completed turn's are copied into its repo first, as the turn ends, so a swarm's copies run side by side.
+   *  It never throws and gives up after 2 minutes, so the parent always hears of the turn. */
+  edits(childId: string, turn: string, status: string): Promise<string | undefined> | null {
+    const parent = this.reportedParent(this.rt.host.getThread(childId)), key = `${childId}:${turn}`;
+    if (!parent || isCloudThread(parent) || this.moving(parent.id) || codeFromOf(command(this.rt.host.db, `first_${childId}`)?.input) !== parent.id) return null;
+    const known = this.homing.get(key);
+    if (known) return known;
+    const copy = bringEditsHome(this.rt.host.deps as AppDeps, childId, parent, status === "completed").catch((error: unknown) => {
+      this.rt.host.warn("A Cloud child's edits could not be copied to its parent", error, { threadId: childId });
+      // The sandbox can write part of this text.
+      const reason = defuseInstructions((error instanceof Error ? error.message : String(error)).trim().slice(0, 500));
+      return `Its edits could not be copied to this ${COMPUTER}: ${reason.replace(/\.?$/, ".")} They are still in its sandbox. Send it a message to try again, or ask it for a patch.`;
+    });
+    this.homing.set(key, copy);
+    return copy;
+  }
+
   /** Sends one queued report, or drops one gone stale: "waiting" while its parent moves. */
   private async sendReport(report: ChildReport): Promise<"done" | "waiting"> {
+    const edits = await this.edits(report.child, report.turn, report.status);
     const thread = this.rt.host.getThread(report.child), parent = this.reportedParent(thread), status = report.status as ThreadEventTurnStatus;
     if (parent && this.moving(parent.id)) return "waiting";
+    this.homing.delete(`${report.child}:${report.turn}`);
     if (parent && isCloudThread(parent)) await this.noticeCloudParent(report.child, status, report.turn, undefined, true);
-    else if (parent && thread?.parentThreadId) this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn);
+    else if (parent && thread?.parentThreadId) this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn, ...(edits ? [edits] : []));
     return "done";
   }
 
@@ -483,8 +483,10 @@ export class CloudChildren {
         : status === "interrupted"
           ? `[Cloudroom] Child thread ${name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask.`
           : `[Cloudroom] Child thread ${name} failed or its outcome is uncertain.${cause ? ` Cause: ${cause.trim().replace(/\.$/, "")}.` : ""} ${status === "not_started" ? "It did not start." : "Its turn did not finish; resend the task if it still matters."}`;
+    // It started from this parent's code, which moved to Cloud since: nothing copies its edits there (`edits`).
+    const apart = status === "completed" && codeFromOf(first?.input) === parent.id ? "\n\nIts edits are in its own sandbox. To use them, ask it to push its branch." : "";
     // The child's title, reply and cause never carry the envelope Cloudroom's own instructions come in.
-    if (this.queuePrompt(parent.id, `notice_${createHash("sha256").update(`${child.id}:${turn}`).digest("hex").slice(0, 40)}`, defuseInstructions(text)) && !moving) this.rt.host.rememberChildReport(report);
+    if (this.queuePrompt(parent.id, `notice_${createHash("sha256").update(`${child.id}:${turn}`).digest("hex").slice(0, 40)}`, defuseInstructions(text) + apart) && !moving) this.rt.host.rememberChildReport(report);
   }
 
   /** Whether a child's Core reports its turns itself: its session's start named a parent thread, which an agent switch

@@ -482,8 +482,10 @@ export async function shotToFile(tool: string, args: Record<string, unknown>, sh
       : steps && args.observe && typeof args.observe === "object"
         ? (args.observe as Record<string, unknown>)
         : null;
-  if (!target) return;
-  // run_steps reads its end read from a final get_window_state, screenshot or zoom step too. Ours wins over it.
+  // metadata_only takes no screenshot, and Cua refuses it with screenshot_out_file. A null one still captures.
+  if (!target || (tool === "get_desktop_state" && (args.metadata_only === "display" || args.metadata_only === "pointer")))
+    return;
+  // run_steps reads its end read from a final get_window_state or screenshot step too. Ours wins over it.
   const read = steps ? endRead(args) : target;
   // The agent's own file gets every screenshot of this read, run_steps' recovery one too, so none comes inline.
   if (read.screenshot_out_file) return;
@@ -503,6 +505,11 @@ export async function shotToFile(tool: string, args: Record<string, unknown>, sh
   target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
 }
 
+const INLINE_SHOT_KEYS = ["screenshot_png_b64", "screenshot_jpeg_b64", "screenshot_jpg_b64"] as const;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
 export async function saveImages(stdout: string, shotsDir: string) {
   if (!stdout.includes("_b64") && !stdout.includes("screenshot_file_path")) return stdout;
   let parsed: unknown;
@@ -511,31 +518,43 @@ export async function saveImages(stdout: string, shotsDir: string) {
   } catch {
     return stdout;
   }
+  if (!isPlainObject(parsed)) return stdout;
   const writes: { file: string; data: Buffer }[] = [];
   let renamed = false;
-  const visit = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(visit);
-    if (!value || typeof value !== "object") return value;
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      const match = /^(.*)_(png|jpeg|jpg)_b64$/.exec(key);
-      if (match && typeof entry === "string") {
-        const data = Buffer.from(entry, "base64");
-        // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
-        const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
-        const ext = jpeg ? "jpg" : match[2] === "png" ? "png" : "jpg";
-        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
-        writes.push({ file, data });
-        out[`${match[1]}_file`] = file;
-      } else if (key === "screenshot_file_path" && typeof entry === "string") {
-        // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
-        out.screenshot_file = entry.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
-        renamed = true;
-      } else out[key] = visit(entry);
+  // Only convert Cua's own screenshot fields at known locations (top-level and run_steps' observation.state).
+  // Tools like browser_cdp return raw untrusted browser JSON under `result`, which must never control paths or files.
+  const convert = (obj: Record<string, unknown>): Record<string, unknown> => {
+    let changed = false;
+    const out: Record<string, unknown> = { ...obj };
+    for (const key of INLINE_SHOT_KEYS) {
+      const entry = out[key];
+      if (typeof entry !== "string") continue;
+      const data = Buffer.from(entry, "base64");
+      // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+      const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+      const ext = !jpeg && key === "screenshot_png_b64" ? "png" : "jpg";
+      const file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
+      writes.push({ file, data });
+      delete out[key];
+      out.screenshot_file = file;
+      changed = true;
     }
-    return out;
+    if (typeof out.screenshot_file_path === "string") {
+      // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
+      out.screenshot_file = out.screenshot_file_path.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+      delete out.screenshot_file_path;
+      renamed = true;
+      changed = true;
+    }
+    return changed ? out : obj;
   };
-  const result = visit(parsed);
+  const result = convert(parsed);
+  if (isPlainObject(result.observation) && isPlainObject(result.observation.state)) {
+    const state = convert(result.observation.state);
+    if (state !== result.observation.state) {
+      result.observation = { ...result.observation, state };
+    }
+  }
   if (writes.length === 0) return renamed ? JSON.stringify(result, null, 2) : stdout;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   await Promise.all(writes.map(({ file, data }) => writeFile(file, data, { mode: 0o600 })));

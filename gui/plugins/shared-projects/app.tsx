@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
+import { ShareVisibilityRow } from "@cloudroom/shared-ui/share-row";
 import { usePortalScopeProps } from "@cloudroom/shared-ui/lib/portal-scope";
 import { useSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
 import { STATE_CHANNEL, type Invite, type Person, type SharedMessage, type SharedThread, type SharePage, type sharesRpcContract, type Teammate } from "./contract.js";
 
 // Shared projects (docs/scopes/shared-projects.md): "Share project" in every project's menu, the page it opens, the
-// lock button on threads in shared projects, and the invite card in the sidebar.
+// Share menu's row on threads in shared projects, and the invite card in the sidebar.
 const PAGE = "share", BILLING_URL = "https://www.cloudroom.dev/billing?from=shared_projects";
 const button = "inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs disabled:opacity-50 enabled:hover:bg-muted";
 const primary = "inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50";
@@ -194,27 +195,24 @@ function TeammateChip({ mate, disabled, onShare }: { mate: Teammate; disabled: b
 
 const status = (person: Person) => [person.role === "owner" ? "Shared this project" : person.joined ? "Joined" : "Invited", person.you && "You"].filter(Boolean).join(" · ");
 
-// Next to the thread's "…" menu, only on the owner's Cloud threads in a shared project: shown to the people the
-// project is shared with, or hidden from them (lock).
-function LockButton({ threadId }: { threadId: string }) {
+// The lock: a row in the thread's Share menu, only on the owner's Cloud threads in a shared project that it shares. It
+// says whether the people the project is shared with see the thread, and hides or shows it.
+function ProjectRow({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof sharesRpcContract>();
   const [state, setState] = useState<{ eligible: boolean; hidden: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   const load = useCallback(() => { void rpc.call("thread", { threadId }).then(setState, () => setState(null)); }, [rpc, threadId]);
   useEffect(load, [load]);
   useRealtime(STATE_CHANNEL, load);
   if (!state?.eligible) return null;
   const toggle = async () => {
-    setBusy(true);
-    try { setState({ eligible: true, ...(await rpc.call("hide", { threadId, hidden: !state.hidden })) }); } catch { load(); } finally { setBusy(false); }
+    setBusy(true); setProblem(null);
+    try { setState({ eligible: true, ...(await rpc.call("hide", { threadId, hidden: !state.hidden })) }); }
+    catch (failure) { setProblem(errorText(failure)); load(); }
+    finally { setBusy(false); }
   };
-  const label = state.hidden ? "Hidden from the people you share this project with. Click to show it to them." : "The people you share this project with can see this thread. Click to hide it from them.";
-  return (
-    <button type="button" title={label} aria-label={label} disabled={busy} onClick={() => void toggle()}
-      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50">
-      <Icon name={state.hidden ? "Lock" : "UserRound"} className="size-3.5" />
-    </button>
-  );
+  return <ShareVisibilityRow title="Shared project" visible={!state.hidden} line={state.hidden ? "Its members can't see this chat" : "Its members can read this chat"} error={problem} busy={busy} onToggle={() => void toggle()} />;
 }
 
 function InviteCard() {
@@ -264,6 +262,6 @@ function InviteCard() {
 
 export default definePluginApp((app) => {
   app.slots.experimental_projectAction({ id: PAGE, title: "Share project", icon: "UserRoundPlus", badge: "NEW", component: ShareProjectPage });
-  app.slots.experimental_threadHeaderAction({ id: "lock", title: "Share with project", component: LockButton });
+  app.slots.experimental_threadHeaderAction({ id: "project", title: "Shared project", placement: "share", component: ProjectRow });
   app.slots.experimental_appOverlay({ id: "invites", component: InviteCard });
 });

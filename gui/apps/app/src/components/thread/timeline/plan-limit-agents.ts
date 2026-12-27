@@ -14,6 +14,7 @@ import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/mo
 import {
   cloudCanRunHarness,
   useCloudroomThread,
+  useLockedModels,
 } from "@/hooks/queries/cloudroom-queries";
 import {
   systemExecutionOptionsQueryOptions,
@@ -120,10 +121,8 @@ export function splitCloudroomModels<T extends { model: string }>(
     ...models.filter(
       (entry) =>
         entry.model !== CLOUDROOM_DEFAULT_MODEL &&
-        entry.model !== "cloudroom/cloudroom-agent" &&
         !isCloudroomFrontierModel(entry.model),
     ),
-    ...models.filter((entry) => entry.model === "cloudroom/cloudroom-agent"),
   ];
   const frontier = models.filter((entry) =>
     isCloudroomFrontierModel(entry.model),
@@ -136,7 +135,6 @@ export function cloudroomModelLabel(
 ): string {
   const slug = model.replace(/^cloudroom\//u, "");
   if (slug === "deepseek-v4.1-flash-1214") return "DeepSeek 1214";
-  if (slug === "cloudroom-agent") return "Auto";
   if (displayName) {
     return displayName
       .replace(/^DeepSeek V4\.1 Flash 1214$/iu, "DeepSeek 1214")
@@ -236,6 +234,7 @@ export function usePlanLimitAgents(
     if (/^daily/iu.test(label)) return "daily limit";
     return "plan limit";
   })();
+  const lockedModels = useLockedModels();
   const paired = (id: string) => sameLevelModel("", providerId, id) !== null;
   const sameAs = (agent: PlanLimitAgent) => baseModel(agent.model) === baseModel(currentModel);
   const agents = others
@@ -248,9 +247,9 @@ export function usePlanLimitAgents(
       ) {
         return [];
       }
-      const models = isCloud
-        ? catalog.models.filter((entry) => !entry.localOnly)
-        : catalog.models;
+      const models = catalog.models.filter(
+        (entry) => !(isCloud && entry.localOnly) && !lockedModels.includes(entry.model),
+      );
       const selectedOnlyModels = isCloud
         ? catalog.selectedOnlyModels.filter((entry) => !entry.localOnly)
         : catalog.selectedOnlyModels;

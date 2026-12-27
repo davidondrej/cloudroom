@@ -34,6 +34,7 @@ type TrackedEntry =
       resizeId: string;
       targetVcpus: number;
       targetMemoryMib: number;
+      targetDiskGb: unknown;
       interaction: PluginPendingInteraction;
     }
   | {
@@ -382,6 +383,7 @@ export class CloudInteractions {
           resizeId,
           targetVcpus: approval.payload.target_vcpus,
           targetMemoryMib: approval.payload.target_memory_mib,
+          targetDiskGb: approval.payload.target_disk_gb,
           interaction,
         });
         this.ensureGpuWatch();
@@ -501,6 +503,7 @@ export class CloudInteractions {
             approve: obj.approve,
             target_vcpus: entry.targetVcpus,
             target_memory_mib: entry.targetMemoryMib,
+            target_disk_gb: entry.targetDiskGb,
           },
         });
       }
@@ -549,6 +552,7 @@ export class CloudInteractions {
           approve: false,
           target_vcpus: entry.targetVcpus,
           target_memory_mib: entry.targetMemoryMib,
+          target_disk_gb: entry.targetDiskGb,
         },
       });
     }

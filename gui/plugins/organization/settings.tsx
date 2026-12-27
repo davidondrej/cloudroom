@@ -332,7 +332,7 @@ function Permissions({ org, busy, change }: { org: Org; busy: boolean; change: C
       <ul className="divide-y divide-border">
         {pick("Who edits the system prompt", "Who can change the team and repo system prompts.", org.rules_editors, [["admins", "Admins"], ["everyone", "Everyone"]], (rulesEditors) => save({ rulesEditors }))}
         {pick("What members see", "Which teammates' Cloud threads members can open. Only threads in team repos count.", org.member_view, [["shared", "What owners share"], ["all", "Everything"], ["none", "Nothing"]], (memberView) => save({ memberView }))}
-        {pick("What admins see", "Which teammates' Cloud threads admins can open. Everything includes locked threads.", org.admin_view ? "all" : "same", [["same", "Same as members"], ["all", "Everything"]], (view) => save({ adminView: view === "all" }))}
+        {pick("What admins see", "Which teammates' Cloud threads admins can open. Everything includes hidden threads.", org.admin_view ? "all" : "same", [["same", "Same as members"], ["all", "Everything"]], (view) => save({ adminView: view === "all" }))}
       </ul>
     </Section>
   );
@@ -370,7 +370,7 @@ function SharingNote() {
           <li>Start a Cloud thread in a team repo. <mark className={mark}>Jev</mark> reads its first messages.</li>
           <li>Jev <mark className={mark}>shares it</mark> with your team, or keeps it private.</li>
         </ol>
-        <p className="mt-3.5 text-xs text-[#5a5a5a]">The lock button always wins. Local threads are never shared.</p>
+        <p className="mt-3.5 text-xs text-[#5a5a5a]">Hiding or showing a thread yourself always wins. Local threads are never shared.</p>
       </aside>
     </div>
   );

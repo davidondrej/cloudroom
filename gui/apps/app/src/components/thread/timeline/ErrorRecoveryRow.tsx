@@ -13,10 +13,12 @@ import {
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
 import {
+  checkLockedModel,
   checkUncensoredGate,
   UncensoredGateDialog,
   type UncensoredGateState,
 } from "@/components/pickers/UncensoredGateDialog";
+import { lockedModelName } from "@/components/pickers/LockedModelCards";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import {
   useCloudroomAccount,
@@ -44,6 +46,7 @@ import {
 } from "./PlanLimitRow";
 import {
   CLOUDROOM_AGENT_ID,
+  CLOUDROOM_DEFAULT_MODEL,
   lastRowBeforeWarnings,
   usePlanLimitAgents,
   type PlanLimitAgent,
@@ -66,6 +69,7 @@ export type ErrorRecoveryKind =
   | "opencode-error"
   | "provider-auth"
   | "pi-auth"
+  | "locked-model"
   | "model-unavailable"
   | "host-disconnected";
 
@@ -83,6 +87,8 @@ export interface ErrorRecoveryMatch {
   hideCloudroom?: boolean;
   hideUncensored?: boolean;
   hideOtherAgents?: boolean;
+  /** The paid model Free can't use, by the ID the pickers list. */
+  lockedModel?: string;
 }
 
 const UNCENSORED_PAYWALL_RE = /Uncensored requires a paid Cloudroom plan/iu;
@@ -100,6 +106,9 @@ const PROVIDER_AUTH_GENERIC_RE =
   /Authentication required: provider authentication required/iu;
 const PI_AUTH_RE =
   /No API key found for ([a-z0-9_-]+)|Pi did not start with model .*Check that the provider is authenticated|log into a provider via OAuth or API key/iu;
+/** The website's refusal of a paid model on Free (`paid_model` in web/lib/inference.ts), then its words before 2026-12-26. */
+const LOCKED_MODEL_RE =
+  /Free no longer offers the selected model, ([\w.-]+)\. |model \\?"([\w.-]+)\\?" is not offered on Free/iu;
 const MODEL_UNAVAILABLE_RE =
   /issue with the selected model|no longer offers the selected model|doesn't know the selected model|model "[^"]+" (?:rejected:|is not offered)|refused model |\bmodel_not_found\b/iu;
 const HOST_DISCONNECTED_RE =
@@ -221,6 +230,19 @@ export function matchErrorRecovery(
       detailLabel: "Pi's message",
       retryable: true,
       cloudroomPrimary: true,
+    };
+  }
+  const locked = LOCKED_MODEL_RE.exec(text);
+  if (locked) {
+    const model = (locked[1] ?? locked[2])!;
+    return {
+      kind: "locked-model",
+      title: `${lockedModelName(model)} needs Pro or credits`,
+      pinnedProvider: CLOUDROOM_AGENT_ID,
+      lockedModel: `cloudroom/${model}`,
+      hideCloudroom: true,
+      hideUncensored: true,
+      hideOtherAgents: true,
     };
   }
   const unavailable = row.title === "Model unavailable" || MODEL_UNAVAILABLE_RE.test(text);
@@ -664,9 +686,26 @@ export function ErrorRecoveryRow({
           }),
     meta: { showErrorToast: false },
   });
+  const update = useUpdateThread({ threadId: row.threadId, errorMessage: "Couldn't continue with DeepSeek." });
+  // Free's way on from a locked model: the thread moves to DeepSeek, which runs the same message again.
+  const free = useMutation({
+    mutationFn: async (): Promise<unknown> => {
+      const model = (sw.model || "cloudroom/").replace(/[^/]*$/u, CLOUDROOM_DEFAULT_MODEL.split("/")[1]!);
+      if (sw.isCloud)
+        return update.mutateAsync({ id: row.threadId, providerId: sw.thread?.providerId, model, resend: true });
+      await update.mutateAsync({ id: row.threadId, model });
+      return sdk.threads.retry({ threadId: row.threadId, reason: "Continued with DeepSeek", confirmedModel: model });
+    },
+    meta: { showErrorToast: false },
+  });
+  const [lockedGate, setLockedGate] = useState<UncensoredGateState | null>(null);
+  const unlock = useMutation({
+    mutationFn: (model: string) => checkLockedModel(model),
+    onSuccess: (gate) => (gate === "ready" ? onRetry() : setLockedGate(gate)),
+  });
   const useCloudRetry = sw.isCloud && Boolean(cloudState?.failedStart);
-  const retrying = useCloudRetry ? retryCloudStart.isPending : retry.isPending;
-  const retryError = useCloudRetry ? retryCloudStart.error : retry.error;
+  const retrying = free.isPending || unlock.isPending || (useCloudRetry ? retryCloudStart.isPending : retry.isPending);
+  const retryError = free.error ?? (useCloudRetry ? retryCloudStart.error : retry.error);
   const onRetry = () => {
     if (useCloudRetry) retryCloudStart.mutate();
     else retry.mutate();
@@ -688,9 +727,11 @@ export function ErrorRecoveryRow({
       ? `${formatModelId(sw.model)} is unavailable`
       : match.kind === "uncensored-paywall" && nativeApp
         ? "Uncensored requires an eligible plan or credits"
-        : match.kind === "provider-auth"
-          ? `${agent?.name ?? "Agent"} needs a working API key`
-          : match.title;
+        : match.lockedModel && nativeApp
+          ? `${lockedModelName(match.lockedModel)} needs an eligible plan or credits`
+          : match.kind === "provider-auth"
+            ? `${agent?.name ?? "Agent"} needs a working API key`
+            : match.title;
   const detailLabel =
     match.kind === "provider-auth" && agent
       ? `${agent.name}'s message`
@@ -800,6 +841,35 @@ export function ErrorRecoveryRow({
         ) : null}
       </p>
       <div className="flex flex-wrap items-center gap-2 pl-7">
+        {match.lockedModel && (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              disabled={retrying}
+              onClick={() => free.mutate()}
+              className="border-transparent bg-foreground text-background hover:bg-foreground/90 dark:bg-[#f3f3f3] dark:text-[#111] dark:hover:bg-[#f3f3f3]/90"
+            >
+              {free.isPending && <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />}
+              Continue with DeepSeek
+            </Button>
+            {!nativeApp && (
+              <Button type="button" size="sm" variant="outline" disabled={retrying} onClick={() => unlock.mutate(match.lockedModel!)}>
+                <Icon name="SquareLock02" className="size-3.5" aria-hidden />
+                Unlock {lockedModelName(match.lockedModel)}
+              </Button>
+            )}
+            <UncensoredGateDialog
+              gate={lockedGate}
+              onClose={() => setLockedGate(null)}
+              onGateChange={setLockedGate}
+              onConfirmed={() => {
+                setLockedGate(null);
+                onRetry();
+              }}
+            />
+          </>
+        )}
         {unavailable && (
           <>
             <Button type="button" size="sm" disabled={retrying}

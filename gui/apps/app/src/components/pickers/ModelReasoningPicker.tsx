@@ -66,6 +66,7 @@ import {
   resolveModelCatalogSelection,
   resolveModelReasoningLevel,
 } from "@/hooks/thread-creation-options/model-catalog-selection";
+import { useLockedModels } from "@/hooks/queries/cloudroom-queries";
 import { isLiteWindow } from "@/hooks/useLiteMode";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
@@ -80,6 +81,7 @@ import { type PickerOption } from "./OptionPicker";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
 import {
   UncensoredGateDialog,
+  checkLockedModel,
   checkUncensoredGate,
   type UncensoredGateState,
 } from "./UncensoredGateDialog";
@@ -196,13 +198,87 @@ type ModelNavRow =
 
 const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
 const GLM_5_4 = "uncensored/glm-5-4-uncensored";
-const CLOUDROOM_AUTO = "cloudroom/cloudroom-agent";
 const GLM_5_4_NEW_UNTIL = Date.parse("2027-01-02T21:00:00Z");
 
 function modelNewUntil(option: ModelPickerOption): number | null {
   const parsed = option.modelInfo?.newUntil ? Date.parse(option.modelInfo.newUntil) : Number.NaN;
   if (Number.isFinite(parsed)) return parsed;
   return option.value === GLM_5_4 ? GLM_5_4_NEW_UNTIL : null;
+}
+
+function isSelfhostedUncensoredModel(option: ModelPickerOption): boolean {
+  return Boolean(option.modelInfo?.selfhosted) || option.value === FLASH_1214;
+}
+
+/**
+ * Uncensored picker order (David, 2026-12-27):
+ * 1. Self-hosted models (our own inference, e.g. DeepSeek 1214) stay on top.
+ * 2. One slot for the user's #1 most-used remaining model (defaults to the first non-NEW catalog model, Kimi).
+ * 3. Active NEW models (e.g. GLM 5.4 while `newUntil` is active), for both new and existing users.
+ * 4. Remaining most-used models, then the rest of the catalog so unused models drift down once NEW ends.
+ */
+export function buildUncensoredModelNavRows({
+  modelOptions,
+  moreModelOptions,
+  showMoreModels,
+  mostUsed = [],
+  now = Date.now(),
+}: {
+  modelOptions: readonly ModelPickerOption[];
+  moreModelOptions: readonly ModelPickerOption[];
+  showMoreModels: boolean;
+  mostUsed?: readonly string[];
+  now?: number;
+}): ModelNavRow[] {
+  const all = [...modelOptions, ...moreModelOptions];
+  const isNew = (option: ModelPickerOption) => {
+    const until = modelNewUntil(option);
+    return until !== null && now < until;
+  };
+  const own = modelOptions.filter((option) => option.value === "");
+  const selfhosted = all.filter(
+    (option) => option.value !== "" && isSelfhostedUncensoredModel(option),
+  );
+  const taken = new Set<ModelPickerOption>([...own, ...selfhosted]);
+  const findAvailable = (id: string) =>
+    all.find((option) => option.value === id && !taken.has(option));
+
+  const second =
+    mostUsed
+      .map(findAvailable)
+      .find((option): option is ModelPickerOption => Boolean(option)) ??
+    modelOptions.find((option) => !taken.has(option) && !isNew(option));
+  if (second) taken.add(second);
+
+  const fresh = all.filter((option) => !taken.has(option) && isNew(option));
+  for (const option of fresh) taken.add(option);
+
+  const otherMostUsed: ModelPickerOption[] = [];
+  for (const id of mostUsed) {
+    const found = findAvailable(id);
+    if (!found) continue;
+    taken.add(found);
+    otherMostUsed.push(found);
+  }
+
+  const toRow = (option: ModelPickerOption): ModelNavRow => ({
+    kind: "model",
+    option,
+  });
+  const rows = [
+    ...own,
+    ...selfhosted,
+    ...(second ? [second] : []),
+    ...fresh,
+    ...otherMostUsed,
+    ...modelOptions.filter((option) => !taken.has(option)),
+  ].map(toRow);
+  const more = moreModelOptions.filter((option) => !taken.has(option));
+  if (more.length === 0) return rows;
+
+  rows.push({ kind: "more-toggle" });
+  if (showMoreModels) rows.push(...more.map(toRow));
+  return rows;
 }
 
 export function buildModelNavRows({
@@ -750,10 +826,16 @@ export function ModelReasoningPicker({
     ? EMPTY_MODEL_OPTIONS
     : activeMoreModelOptions;
 
-  const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
-  const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
   const uncensored = activeProviderId === "uncensored";
   const cloudroom = activeProviderId === "cloudroom-agent";
+  const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
+  const lockedModels = useLockedModels();
+  const mostUsed = useMemo(
+    () => mostUsedModels(modelPicks).filter((id) => !lockedModels.includes(id)),
+    [modelPicks, lockedModels],
+  );
+  // In Cloudroom's own list, the models Free can use come first, then a line, then the locked ones.
+  const splitsLocked = cloudroom && !isSearching && lockedModels.length > 0;
   const [badgeNow, setBadgeNow] = useState(Date.now);
   const nextBadgeExpiry = useMemo(() => {
     if (!open) return null;
@@ -772,8 +854,16 @@ export function ModelReasoningPicker({
     const timer = setTimeout(() => setBadgeNow(Date.now()), delay);
     return () => clearTimeout(timer);
   }, [nextBadgeExpiry]);
-  const pinnedModelId = uncensored ? FLASH_1214 : cloudroom ? CLOUDROOM_AUTO : null;
   const navRows = useMemo(() => {
+    if (uncensored && !isSearching) {
+      return buildUncensoredModelNavRows({
+        modelOptions: filteredModelOptions,
+        moreModelOptions: filteredMoreModelOptions,
+        showMoreModels,
+        mostUsed,
+        now: badgeNow,
+      });
+    }
     const rows = buildModelNavRows({
       modelOptions: filteredModelOptions,
       moreModelOptions: filteredMoreModelOptions,
@@ -781,22 +871,24 @@ export function ModelReasoningPicker({
       showMoreModels,
       mostUsed,
     });
-    if (!pinnedModelId || isSearching) return rows;
-    // Pin the harness's default model first (DeepSeek 1214 for Uncensored, Auto for Cloudroom).
+    if (!cloudroom || isSearching) return rows;
+    // Cloudroom's locked models go last.
     const rank = (row: ModelNavRow) => {
       if (row.kind === "more-toggle") return 0;
-      if (!row.option.value) return -2;
-      if (row.option.value === pinnedModelId) return -1;
-      return 0;
+      if (!row.option.value) return -1;
+      return lockedModels.includes(row.option.value) ? 1 : 0;
     };
     return rows.sort((a, b) => rank(a) - rank(b));
   }, [
+    uncensored,
+    cloudroom,
+    badgeNow,
     mostUsed,
     filteredModelOptions,
     filteredMoreModelOptions,
     isSearching,
     showMoreModels,
-    pinnedModelId,
+    lockedModels,
   ]);
 
   const highlightedIndex =
@@ -920,18 +1012,19 @@ export function ModelReasoningPicker({
             }
           : {}),
       };
+      const locked = lockedModels.includes(model);
       if (
-        activeProviderId !== "uncensored" ||
-        uncensoredReadyRef.current
+        !locked &&
+        (activeProviderId !== "uncensored" || uncensoredReadyRef.current)
       ) {
         commitModelSelect(selection);
         return;
       }
       const reqId = ++uncensoredReqRef.current;
-      void checkUncensoredGate().then((result) => {
+      void (locked ? checkLockedModel(model) : checkUncensoredGate()).then((result) => {
         if (uncensoredReqRef.current !== reqId) return;
         if (result === "ready") {
-          uncensoredReadyRef.current = true;
+          if (!locked) uncensoredReadyRef.current = true;
           commitModelSelect(selection);
         } else {
           pendingUncensoredModelRef.current = selection;
@@ -950,6 +1043,7 @@ export function ModelReasoningPicker({
       commitModelSelect,
       isPreviewing,
       lockModelSelection,
+      lockedModels,
       modelValue,
       previewQuery.data,
       previewSelection,
@@ -1080,10 +1174,13 @@ export function ModelReasoningPicker({
     (index, { target }) => {
       if (!ownsCycleChord(target)) return false;
       if (lockModelSelection || modelSwitchDisabledReason) return true;
+      const cycleOptions = modelOptions.filter(
+        ({ value }) => value === modelValue || !lockedModels.includes(value),
+      );
       const next =
         index === 0
-          ? nextCycleValue(modelOptions, modelValue ?? "")
-          : previousCycleValue(modelOptions, modelValue ?? "");
+          ? nextCycleValue(cycleOptions, modelValue ?? "")
+          : previousCycleValue(cycleOptions, modelValue ?? "");
       if (next !== null) {
         onModelChange(next);
         setPreviewProviderId(null);
@@ -1411,7 +1508,7 @@ export function ModelReasoningPicker({
       }}
       onGateChange={setUncensoredGate}
       onConfirmed={() => {
-        uncensoredReadyRef.current = true;
+        if (uncensoredGate?.kind !== "locked_model") uncensoredReadyRef.current = true;
         setUncensoredGate(null);
         const pending = pendingUncensoredModelRef.current;
         pendingUncensoredModelRef.current = null;
@@ -1618,10 +1715,12 @@ export function ModelReasoningPicker({
                                 : hasActiveModelOptions && !activeModelIsLoading
                                   ? "pt-1"
                                   : undefined),
-                            // Five rows plus the bottom padding, then scroll.
+                            // Five rows plus the bottom padding, and the line above locked models, then scroll.
                             hasActiveModelOptions &&
                               !activeModelIsLoading &&
-                              "max-h-[calc(5*var(--model-row-height)+0.5rem)] [&>button]:h-(--model-row-height) [&>button]:shrink-0",
+                              (splitsLocked
+                                ? "max-h-[calc(5*var(--model-row-height)+0.875rem)] [&>button]:h-(--model-row-height) [&>button]:shrink-0"
+                                : "max-h-[calc(5*var(--model-row-height)+0.5rem)] [&>button]:h-(--model-row-height) [&>button]:shrink-0"),
                           ),
                     )}
                   >
@@ -1683,6 +1782,10 @@ export function ModelReasoningPicker({
                             !mostUsed.includes(option.value) &&
                             next !== undefined &&
                             !(next.kind === "model" && isLocalModel(next.option));
+                          const locked = lockedModels.includes(option.value);
+                          const endsFreeModels =
+                            splitsLocked && !locked &&
+                            next?.kind === "model" && lockedModels.includes(next.option.value);
                           const isSelected =
                             !isPreviewing && option.value === modelValue;
                           const modelRowDisabled =
@@ -1708,6 +1811,7 @@ export function ModelReasoningPicker({
                                 modelInfo={cloudroom ? undefined : option.modelInfo}
                                 local={local}
                                 selected={isSelected}
+                                locked={locked}
                                 disabled={modelRowDisabled}
                                 disabledTitle={
                                   modelRowDisabled
@@ -1716,7 +1820,7 @@ export function ModelReasoningPicker({
                                 }
                                 onClick={() => handleModelSelect(option.value)}
                               />
-                              {endsLocalModels ? (
+                              {endsLocalModels || endsFreeModels ? (
                                 <div
                                   aria-hidden
                                   className="mx-2 my-1 h-px shrink-0 bg-foreground/[0.08]"
@@ -1946,6 +2050,7 @@ function MenuRowButton({
   id,
   role,
   local = false,
+  locked = false,
 }: {
   label: string;
   /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
@@ -1957,6 +2062,8 @@ function MenuRowButton({
   modelInfo?: ModelInfo;
   /** A model on this computer: marked green so it stands out. */
   local?: boolean;
+  /** Needs a plan or credits: dimmed, with a lock. A click offers both. */
+  locked?: boolean;
   selected: boolean;
   disabled?: boolean;
   disabledTitle?: string | undefined;
@@ -1968,7 +2075,13 @@ function MenuRowButton({
   const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
-  const checkIcon = (
+  const checkIcon = locked ? (
+    <Icon
+      name="SquareLock02"
+      className="size-3.5 shrink-0 text-muted-foreground"
+      aria-label="Locked"
+    />
+  ) : (
     <Icon
       name="Check"
       className={cn(
@@ -2017,7 +2130,7 @@ function MenuRowButton({
           [label, lab, qualifier, parameterCount].filter(Boolean).join(" · ")
         }
       >
-        <span className="truncate">
+        <span className={cn("truncate", locked && "opacity-55")}>
           {local ? (
             <span
               aria-hidden

@@ -89,6 +89,7 @@ import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
+import { CpuOffer } from "./CpuOffer.js";
 import { GpuOffer } from "./GpuOffer.js";
 import {
   MemoryOffer,
@@ -2217,6 +2218,14 @@ function TimelineExpandableRowView({
       itemId={row.callId}
       startedAt={row.startedAt}
       className="ml-0.5"
+      otherwise={
+        <CpuOffer
+          threadId={row.threadId}
+          itemId={row.callId}
+          startedAt={row.startedAt}
+          className="ml-0.5"
+        />
+      }
     />
   ) : null;
 
@@ -2545,6 +2554,8 @@ function getThreadWindowingMeasurements(
   return next;
 }
 
+const TOP_LEVEL_WINDOWING_MIN_ITEM_COUNT = 10;
+
 function estimateTimelineWindowedRowHeight(
   row: ThreadTimelineViewRow,
   spacing: TimelineRowsListSpacing,
@@ -2557,6 +2568,14 @@ function estimateTimelineWindowedRowHeight(
       return 260;
     }
     return spacing === "top-level" ? 28 : spacing === "bundle" ? 24 : 28;
+  }
+  if (
+    row.role === "user" &&
+    row.sender?.pluginId == null &&
+    (row.initiator === "system" ||
+      (row.initiator === "agent" && row.senderThreadId !== null))
+  ) {
+    return 56;
   }
   const charsPerLine =
     spacing === "top-level" ? (row.role === "user" ? 76 : 95) : 64;
@@ -2721,7 +2740,9 @@ function TimelineRowsList({
             getScrollElement={getWindowingScrollElement}
             itemKeys={itemKeys}
             measurements={measurements}
-            minItemCount={spacing === "top-level" ? 10 : 20}
+            minItemCount={
+              spacing === "top-level" ? TOP_LEVEL_WINDOWING_MIN_ITEM_COUNT : 20
+            }
             scrollLogThreadId={spacing === "top-level" ? threadId : undefined}
             renderItem={(index, windowedState) => {
               const item = items[index];
@@ -3147,7 +3168,13 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                     <TimelineWindowingEnabledContext.Provider
                       value={props.timelineWindowingEnabled ?? false}
                     >
-                      <AutoHeightContainer snapRevision={heightSnapRevision}>
+                      <AutoHeightContainer
+                        disabled={
+                          Boolean(props.timelineWindowingEnabled) &&
+                          rows.length >= TOP_LEVEL_WINDOWING_MIN_ITEM_COUNT
+                        }
+                        snapRevision={heightSnapRevision}
+                      >
                         <ThreadRunningContext.Provider value={scopeActive}>
                         <NewerStartContext.Provider value={newerStart}>
                         <LatestCloudLoginRowIdContext.Provider

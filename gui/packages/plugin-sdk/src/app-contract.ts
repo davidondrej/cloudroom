@@ -1559,6 +1559,11 @@ export interface PluginThreadHeaderActionRegistration {
    * accessible name.
    */
   title: string;
+  /**
+   * `share` puts it in the header's Share menu instead, as a row about who
+   * sees the thread. It mounts while the menu is open, with no height limit.
+   */
+  placement?: "share";
   component: ComponentType<PluginThreadHeaderActionProps>;
 }
 

@@ -36,9 +36,8 @@ function closeTerminal(terminalId: string | null): void {
 }
 
 // Antigravity on this computer signs in with the same paste-the-code field as Cloud and added accounts, through the
-// Accounts plugin, never a terminal. Another machine, and Windows (no sign-in terminal there yet), keep the terminal.
-const ANTIGRAVITY_LOGIN = /^agy acp --login\b/;
-const WINDOWS = typeof navigator !== "undefined" && navigator.platform.startsWith("Win");
+// Accounts plugin, never a terminal. Another machine keeps the terminal.
+const ANTIGRAVITY_PROVIDER_ID = "acp-antigravity";
 const PI_LOGIN_TOAST = "pi-login";
 // Logins that end by themselves once signed in, so closing one that still runs stops it early (#3475). Pi, `dsh web`,
 // an older Claude's `claude /login` and the rest stay open after signing in, or aren't known to end.
@@ -67,7 +66,11 @@ const piErrors: Partial<Record<LoginOutcome, string>> = {
 export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
   const titleId = useId();
   const [session, setSession] = useState<TerminalSession | null>(null);
-  const [{ displayName, isPi }, setProvider] = useState({ displayName: "", isPi: false });
+  const [{ displayName, isPi, endsItself }, setProvider] = useState({
+    displayName: "",
+    isPi: false,
+    endsItself: false,
+  });
   const [chooser, setChooser] = useState<{
     options: LoginOption[];
     select: (option?: LoginOption) => void;
@@ -136,8 +139,12 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
     setSession(null);
     setChooser(null);
     setStarting(false);
-    setProvider({ displayName: name, isPi: providerId === "pi" });
-    if (ANTIGRAVITY_LOGIN.test(command) && onHost === primaryHostId && !WINDOWS) {
+    setProvider({
+      displayName: name,
+      isPi: providerId === "pi",
+      endsItself: current.endsItself,
+    });
+    if (providerId === ANTIGRAVITY_PROVIDER_ID && onHost === primaryHostId) {
       setAntigravity(true);
       return;
     }
@@ -197,6 +204,7 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
     }
   };
 
+  const autoClosing = endsItself && session?.status !== "exited";
   const drawer = antigravity ? (
     <AntigravityMacSignIn
       onClose={(signedIn) => {
@@ -238,7 +246,9 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
               {isPi && !direct
                 ? <>Type <code>/login</code> below, choose a provider, then click Done after signing in.</>
                 : direct ? "Follow Pi’s prompts below. Cloudroom will check your models when you finish."
-                : "Follow the steps below. Your browser may open to finish signing in."}
+                : autoClosing
+                  ? "Follow the steps below. This window closes automatically once you finish signing in."
+                  : "Follow the steps below. Your browser may open to finish signing in."}
             </p>
           </div>
           <div className="h-80 overflow-hidden rounded-md border border-border bg-sidebar">
@@ -266,8 +276,12 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
               />
             ) : null}
           </div>
-          <Button className="w-full" onClick={() => close()}>
-            Done
+          <Button
+            variant={autoClosing ? "outline" : "default"}
+            className="w-full"
+            onClick={() => close()}
+          >
+            {autoClosing ? "Cancel" : "Done"}
           </Button>
         </div>
       )}

@@ -121,6 +121,19 @@ fails startup rather than silently dropping the guard.
 `src/runtime/command-guard.mjs` owns the shared rules and hook source. The GUI's
 plugin SDK imports this same file for Local threads.
 
+## Pi and the prompt cache
+
+A model re-reads a chat from the first change on. `src/runtime/pi-requests.mjs` keeps
+the start of a chat the same for the `uncensored` and `cloudroom` providers. The GUI's
+Pi plugin uses the same file for Local threads.
+
+- **Compaction:** it repeats the chat's last answered request word for word and adds one
+  message that asks for the summary, so nearly all of it comes from the cache. Pi's own
+  compaction sends the chat again as new text. Pi's way still runs when the last
+  request is over 5 minutes old, came mostly uncached, or the reply is not a full summary.
+- **Images:** a request holds at most 10 images on `uncensored`, and 4 MiB on both. Past
+  a limit, the oldest go until about half are left, and the same ones stay out later.
+
 ## Cursor implementation preview
 
 The core discovers `cursor-agent` in the agent account's `.local/bin` or `/usr/local/bin`, with an existing `.cursor` home. Use `harness: "cursor"` in the API; the GUI provider remains `acp-cursor`. No new Cloudroom service environment variables are required. After upgrading core and the GUI, use **Settings → Cloudroom → Cursor → Manage connection**, or `room-cli cloud cursor login --request-id ID` followed by `room-cli cloud cursor status`. Browser login runs on the VM, with `NO_OPEN_BROWSER=1` confined to the Cursor login child. Credentials stay in the shared native account home.

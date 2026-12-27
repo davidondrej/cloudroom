@@ -42,6 +42,14 @@ describe("dotenv reconciliation", () => {
     expect(parseEnv(result.content)).toEqual(values);
   });
 
+  it("writes plain tokens unquoted so docker --env-file reads them", () => {
+    const values = { A: "sk-FAKE.1:2@3%4+5,6/7_-", B: "a b" };
+    const { content } = reconcileDotenv("A='old'\n", values);
+    expect(content).toBe("A=sk-FAKE.1:2@3%4+5,6/7_-\nB='a b'\n");
+    expect(parseEnv(content)).toEqual(values);
+    expect(reconcileDotenv(content, values).unchanged).toBe(2);
+  });
+
   it("rejects duplicate active assignments before collecting secrets", () => {
     expect(() =>
       assertNoDuplicateAssignments("API_KEY=one\nexport API_KEY=two\n", [

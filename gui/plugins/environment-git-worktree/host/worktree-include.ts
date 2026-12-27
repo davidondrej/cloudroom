@@ -69,6 +69,11 @@ async function readIncludeFile(sourcePath: string): Promise<string | null> {
 }
 
 function rootedPathspecs(contents: string): string[] | null {
+  // Process arguments reject NUL and have platform-specific size limits. Git can read the same patterns from the
+  // include file, so only use pathspec filtering for arguments that are safe on every supported platform.
+  if (contents.includes("\0") || contents.length > 4_096) {
+    return null;
+  }
   const pathspecs: string[] = [];
   for (const line of contents.split(/\r?\n/u)) {
     const pattern = line.trimEnd().replace(/\/+$/u, "");
@@ -85,7 +90,11 @@ function rootedPathspecs(contents: string): string[] | null {
     if (end <= 0) {
       return null;
     }
-    pathspecs.push(`:(literal)${rooted.slice(0, end)}`);
+    const literalRoot = rooted.slice(0, end);
+    if (literalRoot.split("/").includes("..")) {
+      return null;
+    }
+    pathspecs.push(`:(literal)${literalRoot}`);
   }
   return pathspecs;
 }

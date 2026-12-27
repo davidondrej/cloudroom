@@ -421,6 +421,23 @@ describe("thread teleport coordination", () => {
     });
   });
 
+  it("fails a Hermes agent's Teleport to Local at once, with no dialog or deferred move (#5521)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      harness.db.update(threads).set({ providerId: "acp-hermes-agent" }).where(eq(threads.id, thread.id)).run();
+      await setMacAccess(harness.deps, "full");
+      const teleportSpy = vi.spyOn(teleportLocalMod, "teleportToLocal");
+
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+
+      expect(teleportSpy).not.toHaveBeenCalled();
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as { requests: unknown[] };
+      expect(list.requests).toHaveLength(0);
+      const ops = listEvents(harness.db, { threadId: thread.id }).filter((e) => e.type === "system/operation");
+      expect(ops.some((e) => e.data.includes("Teleport to Local needs a Codex"))).toBe(true);
+    });
+  });
+
   it("cancels pending teleport and dismisses waiting approval dialog on user Stop", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedCloudParent(harness, "active");

@@ -1493,6 +1493,7 @@ export interface PluginProviderFallbackModel {
       cachedInput?: number;
     };
     newUntil?: string;
+    selfhosted?: boolean;
   };
 }
 

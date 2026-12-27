@@ -105,7 +105,7 @@ export function AppPageHeader({
         data-testid="app-page-header-content-row"
         className={cn(
           CHROME_ROW_CLASS,
-          "relative z-10 gap-1 md:gap-2",
+          "@container/page-header relative z-10 gap-1 md:gap-2",
           usesDesktopChrome && MACOS_CHROME_CONTROL_AXIS_CLASS,
           // With the name shown, the reserve moves inside the left side so
           // the name stays centered on the header.

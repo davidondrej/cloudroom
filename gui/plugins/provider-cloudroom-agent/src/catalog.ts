@@ -3,14 +3,15 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { join } from "node:path";
 
 export const PI_PROVIDER = "cloudroom";
-export const AUTO_MODEL_ID = "cloudroom-agent";
+/** "Auto" until 2026-12-27. The website still lists it for older apps, so drop it here. */
+const RETIRED_AUTO_ID = "cloudroom-agent";
 export const DEFAULT_BASE_URL = "https://www.cloudroom.dev/api/inference";
 export const MAX_OUTPUT = 16_000;
 export const CONTEXT_WINDOW = 256_000;
 export const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
 
-export type LabModelInfo = { creator: string };
+export type LabModelInfo = { creator: string; newUntil?: string };
 export type PiModelDef = { id: string } & Record<string, unknown>;
 export type CatalogConfig = { baseUrl: string; models: PiModelDef[]; modelInfo?: Record<string, LabModelInfo> };
 export type Grant = CatalogConfig & { token: string };
@@ -20,14 +21,14 @@ const ADAPTIVE_MODEL_IDS = new Set(["claude-opus-5.5", "claude-sonnet-5.5"]);
 
 /** Offline fallback matching web/lib/inference-model.ts. Live refreshes from /api/inference/v1/models replace it. */
 export const FALLBACK_SPECS: readonly (readonly [id: string, name: string, lab?: string, adaptiveThinking?: boolean])[] = [
-  [AUTO_MODEL_ID, "Auto"],
+  ["deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "deepseek"],
+  ["mistral-5-flash", "Mistral 5 Flash", "mistral"],
   ["claude-opus-5.5", "Claude Opus 5.5", "anthropic", true],
   ["claude-sonnet-5.5", "Claude Sonnet 5.5", "anthropic", true],
   ["gpt-6.3-astra", "GPT-6.3 Astra", "openai"],
   ["gpt-6.2-sol", "GPT-6.2 Sol", "openai"],
   ["gemini-4-neon", "Gemini 4 Neon", "google"],
   ["gemini-4-hydrogen", "Gemini 4 Hydrogen", "google"],
-  ["deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "deepseek"],
   ["kimi-k3.1-pro", "Kimi K3.1 Pro", "moonshot"],
   ["glm-5.4", "GLM 5.4", "zai"],
 ];
@@ -60,16 +61,20 @@ export function parseModelInfo(value: unknown): Record<string, LabModelInfo> | u
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: Record<string, LabModelInfo> = {};
   for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
-    const creator = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { creator?: unknown }).creator : undefined;
-    if (typeof creator === "string" && creator.trim()) out[id] = { creator: creator.trim() };
+    const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { creator?: unknown; newUntil?: unknown }) : undefined;
+    const creator = rec?.creator;
+    const newUntil = typeof rec?.newUntil === "string" && rec.newUntil.trim() ? rec.newUntil.trim() : undefined;
+    if (typeof creator === "string" && creator.trim()) {
+      out[id] = { creator: creator.trim(), ...(newUntil ? { newUntil } : {}) };
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function parsePiModels(value: unknown): PiModelDef[] | null {
-  if (!Array.isArray(value) || value.length === 0) return null;
-  if (!value.every((m) => m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string")) return null;
-  return value as PiModelDef[];
+  if (!Array.isArray(value) || !value.every((m) => m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string")) return null;
+  const models = (value as PiModelDef[]).filter((m) => m.id !== RETIRED_AUTO_ID);
+  return models.length > 0 ? models : null;
 }
 
 function readText(path: string): string | null {
@@ -130,12 +135,12 @@ function savedModelsConfig(text: string): { config: CatalogConfig | null; needsU
     const provider = (JSON.parse(text) as { providers?: Record<string, { baseUrl?: unknown; models?: unknown; apiKey?: unknown }> }).providers?.[PI_PROVIDER];
     const models = parsePiModels(provider?.models);
     const baseUrl = typeof provider?.baseUrl === "string" && /^https?:\/\//.test(provider.baseUrl) ? provider.baseUrl : null;
-    const isOldSingle = Boolean(models && models.length === 1 && models[0]?.id === AUTO_MODEL_ID);
+    const hadAuto = models !== null && models.length !== (provider?.models as unknown[]).length;
     const missingAdaptive = Boolean(
       models?.some((m) => ADAPTIVE_MODEL_IDS.has(m.id) && (m.compat as { forceAdaptiveThinking?: unknown } | undefined)?.forceAdaptiveThinking !== true),
     );
     const config = baseUrl && models ? { baseUrl, models } : null;
-    return { config, needsUpgrade: !config || provider?.apiKey !== undefined || isOldSingle || missingAdaptive };
+    return { config, needsUpgrade: !config || provider?.apiKey !== undefined || hadAuto || missingAdaptive };
   } catch {
     return { config: null, needsUpgrade: true };
   }
@@ -150,7 +155,7 @@ export function describeCatalog(dir: string, { baseUrl, models, modelInfo }: Cat
     join(dir, "settings.json"),
     JSON.stringify({
       defaultProvider: PI_PROVIDER,
-      defaultModel: models.find((m) => m.id === AUTO_MODEL_ID)?.id ?? models[0]!.id,
+      defaultModel: models[0]!.id,
       enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
       quietStartup: true,
     }, null, 2),
@@ -163,7 +168,7 @@ export function grantOf(line: string): Grant | null {
     const raw = (JSON.parse(line) as { params?: { options?: { providerOptions?: { cloudroomAgent?: Record<string, unknown> } } } })
       .params?.options?.providerOptions?.cloudroomAgent;
     if (!raw || typeof raw.token !== "string" || !raw.token || typeof raw.baseUrl !== "string") return null;
-    const models = parsePiModels(raw.models) ?? (raw.model && typeof (raw.model as { id?: unknown }).id === "string" ? [raw.model as PiModelDef] : null);
+    const models = parsePiModels(raw.models);
     if (!models) return null;
     const modelInfo = parseModelInfo(raw.modelInfo);
     return { token: raw.token, baseUrl: raw.baseUrl, models, ...(modelInfo ? { modelInfo } : {}) };
