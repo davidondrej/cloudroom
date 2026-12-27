@@ -23,13 +23,18 @@ const ACP_SERVICE_TIERS = [
 
 const DEFAULT_FORK = "none" as const;
 
-// Grok (#1160), Cursor and Antigravity report a signed-out CLI as auth_required:
-// the picker offers its login, then restarts discovery once the user signed in.
-const SIGN_IN_DIALECTS = new Set(["grok", "cursor", "antigravity", "dsh"]);
+// These agents report auth_required, so the picker can offer login and restart discovery.
+const SIGN_IN_DIALECTS: Record<string, true> = {
+  grok: true,
+  cursor: true,
+  antigravity: true,
+  dsh: true,
+  kimi: true,
+};
 function offersSignIn(agent: AcpAgentDefinition): boolean {
   return (
     agent.dialect !== undefined &&
-    SIGN_IN_DIALECTS.has(agent.dialect) &&
+    SIGN_IN_DIALECTS[agent.dialect] === true &&
     agent.signInCommand !== undefined
   );
 }

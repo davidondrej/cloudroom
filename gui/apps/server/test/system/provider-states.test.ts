@@ -9,6 +9,7 @@ import {
   seedEnvironment,
   seedHost,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
 } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
@@ -52,6 +53,39 @@ function healthForInstalledOnlyProvider(
 }
 
 describe("getProviderStates", () => {
+  it("keeps installed-only agents unverified even on the primary host", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: () => ({
+          ok: true,
+          result: {
+            supported: true,
+            health: {
+              ...readyHealth("acp-kimi"),
+              status: "unknown",
+              installationOnly: true,
+              accountEmail: null,
+              loginCommand: "kimi login",
+            },
+          },
+        }),
+      });
+      const { providers } = await getProviderStates(harness.deps, {
+        hostId: host.id,
+        providerId: "acp-kimi",
+      });
+      expect(providers[0]).toMatchObject({
+        status: "unknown",
+        installationOnly: true,
+        loginCommand: "kimi login",
+      });
+    });
+  });
+
   it("reports paused readiness without probing a suspended host", async () => {
     await withTestHarness(async (harness) => {
       const host = seedHost(harness.deps, {

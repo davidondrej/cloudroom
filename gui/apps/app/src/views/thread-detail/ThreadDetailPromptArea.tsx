@@ -436,6 +436,7 @@ async function runWhileFollowUpShortcutSending(
 }
 
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
+import { useReviewTeleport } from "@/components/thread/TeleportReview";
 import { useLocalThreadAuthGate } from "@/components/promptbox/banner/CloudClaudeStrip";
 import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, createCloudroomRequestId, clearCloudroomRequestId, cloudReasoningLevels, resolveCloudFollowUpReasoningOptions, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness, canCloudChangeModelInSession } from "@/hooks/queries/cloudroom-queries";
 import { reasoningLevelSchema, reconcileReasoningLevel } from "@cloudroom/domain";
@@ -511,7 +512,11 @@ export function ThreadDetailPromptArea({
   const isDirectorThread = isMentionableHiddenThread(thread);
   const canTeleport = canTeleportThread(thread);
   const cloudLocked = useCloudLocked();
-  const startTeleport = useCallback(() => cloudLocked ? showCloudSignIn() : teleport.mutate("start"), [cloudLocked, teleport]);
+  const reviewTeleport = useReviewTeleport();
+  const startTeleport = useCallback(() => {
+    if (cloudLocked) return showCloudSignIn();
+    reviewTeleport({ title: getThreadDisplayTitle(thread), start: () => teleport.mutate("start") });
+  }, [cloudLocked, reviewTeleport, teleport, thread]);
   const teleportLocal = useTeleportLocal(thread.id);
   const movingToLocal = useTeleportDirection(thread) === "local";
   const canTeleportLocal = canTeleportLocalThread(thread) && !movingToLocal;
