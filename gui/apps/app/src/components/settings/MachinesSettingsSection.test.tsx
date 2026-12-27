@@ -620,6 +620,9 @@ describe("MachinesSettingsSection", () => {
     expect(row?.className).toContain("@container");
     expect(primaryName.className).toContain("max-w-full");
     expect(primaryName.parentElement?.className).toContain("flex-wrap");
+    const badgeGroup = primaryName.nextElementSibling;
+    expect(badgeGroup?.className).toContain("max-w-full");
+    expect(badgeGroup?.className).toContain("flex-wrap");
     const actions = row?.querySelector("[data-machine-row-actions]");
     expect(actions?.className).toContain("col-span-full");
     expect(actions?.className).toContain("empty:hidden");

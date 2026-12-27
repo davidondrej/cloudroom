@@ -191,7 +191,7 @@ export function MachineRowContent({
               <span className="max-w-full truncate text-sm text-foreground">
                 {host.name}
               </span>
-              <span className="inline-flex shrink-0 flex-wrap items-center gap-1.5 empty:hidden">
+              <span className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 empty:hidden">
                 {host.type === "persistent" ? <PlaceChip place="local" /> : null}
                 {isThisMachine ? <SettingsBadge>This {COMPUTER}</SettingsBadge> : null}
                 {showPrimaryBadge && !isThisMachine ? <SettingsBadge>primary</SettingsBadge> : null}

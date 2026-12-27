@@ -122,7 +122,7 @@ export function MacAccessControl({ label = true }: { label?: boolean }) {
   const status = useCloudroomAccount();
   const { current, select, saving } = useMacAccessLevel();
   if (!status.data?.account || status.data.signingIn || status.data.macAccessSupported === false) return null;
-  return <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
+  return <div className="flex max-w-full shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
     {label && <span className="text-xs text-subtle-foreground/75">{MAC_ACCESS_TITLE}</span>}
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
