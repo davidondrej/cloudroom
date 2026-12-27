@@ -257,8 +257,10 @@ describe("acpProviderDeclaration", () => {
     expect(byId.get("acp-opencode")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "opencode",
     });
+    expect(byId.get("acp-kimi")?.strings?.signInCommand).toBe("kimi login");
     expect(byId.get("acp-kimi")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "kimi",
+      acpLoginCommand: "kimi login",
       // The global mirror; the bridge swaps in code.kimi.com on a machine in mainland China (#4396).
       acpInstaller: {
         scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",

@@ -53,6 +53,7 @@ import { openTeleportLogin } from "@/lib/cloud-reconnect";
 import { showMutationErrorToast } from "@/lib/display/errors";
 import { useTeleportDirection, useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-queries";
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
+import { useReviewTeleport } from "./TeleportReview";
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
 import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
@@ -380,10 +381,13 @@ function ThreadActionsMenuItems({
   const threadName = getThreadDisplayTitle(thread);
   const teleport = useTeleportThread(thread.id);
   const cloudLocked = useCloudLocked();
-  const startTeleport = async () => {
+  const reviewTeleport = useReviewTeleport();
+  const startTeleport = () => {
     if (cloudLocked) return showCloudSignIn();
-    try { await teleport.mutateAsync("start"); }
-    catch (error) { if (!openTeleportLogin(error, thread.providerId)) showMutationErrorToast({ error, fallbackMessage: "Could not start Teleport" }); }
+    reviewTeleport({ title: threadName, start: async () => {
+      try { await teleport.mutateAsync("start"); }
+      catch (error) { if (!openTeleportLogin(error, thread.providerId)) showMutationErrorToast({ error, fallbackMessage: "Could not start Teleport" }); }
+    } });
   };
   const canTeleport = canTeleportThread(thread);
   const teleportLocal = useTeleportLocal(thread.id);

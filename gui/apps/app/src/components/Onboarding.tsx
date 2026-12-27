@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { SettingsSignInCode, SIGN_IN_CODE_LENGTH, formatSignInCode, useLateSignIn, useSignInCode } from "./SignInCode";
+import * as Dialog from "@radix-ui/react-dialog";
 import { useAtom, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,7 +22,7 @@ import { useCreateProject } from "@/hooks/mutations/project-mutations";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { cloudCanRunHarness, useCloudroomAccount, useCloudroomSignIn, useImportRoom, useInstalledMacAgents, useMacAgents, useNativeSessions, useProjectSuggestions, useSetCopyLogins, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { useStartFirstAgent, type SetupConnectedAgents } from "@/hooks/useFirstAgent";
+import { FirstRun } from "./FirstRun";
 import { useHostDaemon, useThisComputer } from "@/hooks/useHostDaemon";
 import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
@@ -29,10 +30,7 @@ import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { usePromptBoxProviderPreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import {
-  booleanLocalStorage,
-  createLocalStorageSyncStorage,
-} from "@/lib/settings/storage";
+import { booleanLocalStorage } from "@/lib/settings/storage";
 import { getRoomDesktopInfo, MACOS_APP_REGION_NO_DRAG_CLASS, MACOS_WINDOW_DRAG_CLASS } from "@/lib/room-desktop";
 import {
   copyTextToClipboard,
@@ -52,9 +50,6 @@ import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import cloudUrl from "../../../../assets/room-cloud.png";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });
-// Auto-open sign-in at most once on a fresh desktop install (ADR 20261215-123826, docs/scopes/onboarding.md).
-// Legacy "auto_done" from the retired 20% holdout also counts as done.
-const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false, createLocalStorageSyncStorage<boolean>({ parse: (value) => value === "true" || value === '"auto_done"', serialize: String }), { getOnInit: true });
 
 const STEPS = ["Sign in", "Connect an agent", "Connect GitHub", "Import your work"];
 const STEP_IDS = ["account", "agent", "github", "project"] as const;
@@ -128,26 +123,34 @@ export function Onboarding() {
   // Stay open once shown: adding a folder or importing chats creates projects, which would otherwise end the first run mid-step.
   useEffect(() => { if (firstRun) setOpen(true); }, [firstRun, setOpen]);
   const visible = open || firstRun;
-  // Started here, not in Setup: this component stays mounted after setup closes, so the first-agent launch can finish.
-  const startFirstAgent = useStartFirstAgent();
+  const theme = usePreferredTheme();
   if (!visible) return null;
-  const close = (agents: SetupConnectedAgents, autoStart = true) => {
-    if (autoStart && !dismissed && getRoomDesktopInfo() !== null) startFirstAgent(agents);
+  const close = () => {
     setDismissed(true);
     setOpen(false);
   };
-  return <Setup signedOut={signedOut} fresh={projects?.length === 0} close={close} />;
+  if (!dismissed && getRoomDesktopInfo() !== null) {
+    return (
+      <FirstRun
+        close={close}
+        renderCloudSetup={(back, local) => <Setup signedOut={signedOut} close={close} back={back} local={local} />}
+        palette={PALETTE[theme]}
+        notice={<SharingNote className="max-w-[48ch]" />}
+      />
+    );
+  }
+  return <Setup signedOut={signedOut} close={close} />;
 }
 
-function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fresh: boolean; close: (agents: SetupConnectedAgents, autoStart?: boolean) => void }) {
+function Setup({ signedOut, close, back, local }: { signedOut: boolean; close: () => void; back?: () => void; local?: () => void }) {
   const theme = usePreferredTheme();
   const progress = useSetupProgress();
-  const close = (autoStart = true) => closeSetup(progress.agents, autoStart);
   const { done, account } = progress;
   const lab = progress.gitlab.state;
   const gitlabChosen = lab?.waiting || (lab?.login && !lab.expired && progress.github.data?.state !== "connected");
   const [ownCoreForm, setOwnCoreForm] = useState(false);
-  const [choices, setChoices] = useState({ macAccess: true, copyLogins: true });
+  const cloudTitle = useRef<HTMLHeadingElement>(null);
+  const [choices, setChoices] = useState({ macAccess: false, copyLogins: false });
   // Only choices the user actually saw on Step 1 are ever saved; Skip setup saves nothing.
   const shownChoices = useRef({ mac: false, logins: false });
   const markChoiceShown = useCallback((kind: "mac" | "logins") => { shownChoices.current[kind] = true; }, []);
@@ -166,9 +169,8 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
       shownChoices.current.logins && saves && account.data?.copyLogins !== choices.copyLogins && saveCopyLogins.mutateAsync(choices.copyLogins),
     ]);
   };
-  const leave = (autoStart = true) => {
-    void saveShownChoices();
-    close(autoStart);
+  const leave = () => {
+    void saveShownChoices().then(close, (error: Error) => appToast.error(error.message));
   };
   const [pickedExtra, setPickedExtra] = useState(false);
   const pickedExtraRef = useRef(false);
@@ -257,6 +259,46 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     if (knownSignedIn.current === false && signedIn) track("account", "done");
     knownSignedIn.current = signedIn;
   }, [progress.checking, signedIn]);
+  if (back && local && (progress.checking || account.isError || (signedOut && step === 0))) {
+    const goBack = ownCoreForm ? () => setOwnCoreForm(false) : back;
+    return (
+      <Dialog.Root open onOpenChange={(open) => { if (!open) goBack(); }}>
+        <Dialog.Portal>
+          <Dialog.Content className="first-run" style={PALETTE[theme]} aria-describedby={undefined}
+            onOpenAutoFocus={(event) => { event.preventDefault(); cloudTitle.current?.focus(); }}>
+            <Dialog.Title ref={cloudTitle} tabIndex={-1} className="sr-only">Set up Cloud</Dialog.Title>
+            <header className={MACOS_WINDOW_DRAG_CLASS}>
+              <div className="fr-brand"><RoomLogo className="size-8" />cloudroom</div>
+              <div className={MACOS_APP_REGION_NO_DRAG_CLASS}>
+                <button type="button" onClick={goBack}><Icon name="ArrowLeft" aria-hidden /> Back</button>
+              </div>
+            </header>
+            <main>
+              <section className="fr-account fr-work">
+                <img width="62" height="62" alt="" src={cloudUrl} />
+                {progress.checking ? <p role="status">Checking your account…</p> : account.isError ? (
+                  <>
+                    <p role="alert">Couldn’t check your account. Check your connection and try again.</p>
+                    <button className="fr-primary" type="button" onClick={() => void account.refetch()}>Try again</button>
+                  </>
+                ) : ownCoreForm ? <OwnCoreStep /> : (
+                  <>
+                    <AccountStep email={null} signingIn={account.data?.signingIn === true} signInUrl={account.data?.signInUrl ?? null} error={account.data?.signInError ?? null} next={next} skip={local} />
+                    {!account.data?.signingIn && (
+                      <button className="fr-link" type="button" onClick={() => setOwnCoreForm(true)}>
+                        <Icon name="Server" aria-hidden /> Use my own Core
+                      </button>
+                    )}
+                  </>
+                )}
+              </section>
+            </main>
+            <footer><SharingNote className="max-w-[48ch]" /></footer>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    );
+  }
   if (progress.checking) return null;
 
   return (
@@ -330,7 +372,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
           <div key={step} className={cn("my-auto w-full duration-300 animate-in fade-in-0 slide-in-from-bottom-1", step === 3 ? "max-w-[860px]" : "max-w-[600px]")}>
             {step === 1 && stamped ? <TickStamp key={`${claude}-${codex}`} /> : <RoomLogo className="mb-6 size-[72px] -rotate-[5deg]" />}
             <p className="font-serif text-base text-(--ob-muted) italic">Step {step + 1} of 4</p>
-            {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} signInUrl={account.data?.signInUrl ?? null} error={account.data?.signInError ?? null} next={next} fresh={fresh} skip={signedOut ? skip : null} />)}
+            {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} signInUrl={account.data?.signInUrl ?? null} error={account.data?.signInError ?? null} next={next} skip={signedOut ? skip : null} />)}
             {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} onPickExtra={markPickedExtra} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
             {step === 2 && <GithubStep progress={progress} next={next} stay={()=>setPicked(2)} />}
             {step === 3 && <ProjectStep close={leave} added={added} setAdded={setAdded} imported={imported} setImported={setImported} />}
@@ -486,15 +528,17 @@ function UnopenedLink({ url }: { url: string }) {
   );
 }
 
-const SIGN_IN_COUNTDOWN = 3;
 /** Waiting state for Step 1 (Design 01 "Quiet line"): clean for 5s, then one faint link expands an auto-submitting paste field. */
 function AccountWaiting({ url, unopened, openCodePage, cancel }: { url: string | null; unopened: string | null; openCodePage: (url: string | null) => void; cancel: () => void }) {
   const [codeOpen, setCodeOpen] = useState(false);
   const codeInput = useSignInCode();
   const late = useLateSignIn(true, url);
   return (
-    <div className="relative mt-8 max-w-[420px]">
-      <Cta disabled className="w-full"><Icon name="Loading" className="animate-spin" aria-hidden />{codeInput.checking ? "Signing you in…" : "Waiting for your browser…"}</Cta>
+    <div className="fr-waiting relative mt-8 w-full max-w-[420px]">
+      <div role="status" className="flex min-h-12 items-center justify-center gap-2.5 rounded-md border border-(--ob-line) bg-(--ob-card) px-3 font-medium text-(--ob-ink)">
+        <Icon name="Loading" className="size-4 motion-safe:animate-spin" aria-hidden />
+        {codeInput.checking ? "Signing you in…" : "Waiting for your browser…"}
+      </div>
       <div className={cn("grid transition-[grid-template-rows,margin-top] duration-300 ease-out", codeOpen ? "mt-3 grid-rows-[1fr]" : "grid-rows-[0fr]")}>
         <div className="min-h-0 overflow-hidden">
           {codeOpen && (
@@ -528,7 +572,7 @@ function AccountWaiting({ url, unopened, openCodePage, cancel }: { url: string |
         </Note>
       </div>
       {late && !codeOpen && (
-        <p className="absolute top-full left-0 mt-2.5 text-[13px] text-(--ob-muted) duration-1000 ease-out animate-in fade-in-0 fill-mode-both">
+        <p className="absolute inset-x-0 top-full mt-2.5 text-[13px] text-(--ob-muted) motion-safe:animate-in motion-safe:fade-in-0">
           Not working? <button type="button" className={QUIET_LINK} onClick={() => { setCodeOpen(true); openCodePage(url); }}>Use a sign-in code</button>
         </p>
       )}
@@ -536,22 +580,11 @@ function AccountWaiting({ url, unopened, openCodePage, cancel }: { url: string |
   );
 }
 
-/** `skip` closes setup with no account: the app works without sign-in (ADR 20261116-210853). */
-function AccountStep({ email, signingIn, signInUrl, error, next, fresh, skip }: { email: string | null; signingIn: boolean; signInUrl: string | null; error: string | null; next: () => void; fresh: boolean; skip: (() => void) | null }) {
+function AccountStep({ email, signingIn, signInUrl, error, next, skip }: { email: string | null; signingIn: boolean; signInUrl: string | null; error: string | null; next: () => void; skip: (() => void) | null }) {
   const signIn = useCloudroomSignIn();
   const busy = signingIn || signIn.isPending;
   const activeUrl = signIn.data ?? signInUrl;
-  const [autoDone, setAutoDone] = useAtom(autoSignInDoneAtom);
-  const start = (detail: SetupDetail | null = null) => { track("account", "started", detail); signIn.mutate("signIn"); };
-  const begin = () => { setAutoDone(true); if (!busy && !email) start("auto"); };
-  const [left, setLeft] = useCountdown(true, begin);
-  const openNow = () => { setLeft(null); begin(); };
-  const cancel = () => { setLeft(null); setAutoDone(true); };
-  // Only the desktop app on a new install, and only once: Cancel or a finished countdown never auto-opens again.
-  const offered = fresh && !email && !autoDone && getRoomDesktopInfo() !== null;
-  useEffect(() => {
-    if (offered && !busy && left === null) setLeft(SIGN_IN_COUNTDOWN);
-  }, [offered, busy, left, setLeft]);
+  const start = () => { track("account", "started"); signIn.mutate("signIn"); };
   return (
     <>
       <Heading lead="Sign in to" mark="Cloudroom" />
@@ -562,25 +595,12 @@ function AccountStep({ email, signingIn, signInUrl, error, next, fresh, skip }: 
         </div>
       ) : busy ? (
         <AccountWaiting url={activeUrl} unopened={signIn.unopened} openCodePage={signIn.openCodePage} cancel={() => signIn.mutate("cancel")} />
-      ) : left !== null ? (
-        <>
-          <p className="mt-3 text-base text-(--ob-muted)">Use the account you made on cloudroom.dev.</p>
-          <div className="mt-8 flex items-center gap-5">
-            <Cta onClick={openNow}>Opening your browser in {left}…</Cta>
-            <Note>
-              <button type="button" className={LINK} onClick={openNow}>Open now</button> · <button type="button" className={LINK} onClick={cancel}>Cancel</button>
-              {skip && <> · <button type="button" className={LINK} onClick={skip}>Use without an account</button></>}
-            </Note>
-          </div>
-          <CountdownBar seconds={SIGN_IN_COUNTDOWN} />
-          <p className="mt-6 text-sm text-(--ob-muted)">Already signed in on cloudroom.dev? You come right back.</p>
-        </>
       ) : (
         <>
-          <p className="mt-3 text-base text-(--ob-muted)">Use the account you made on cloudroom.dev.</p>
-          <div className="mt-8 flex flex-col items-start gap-4">
+          <p className="mt-3 text-base text-(--ob-muted)">Sign in to run agents in the cloud, even when your computer is asleep.</p>
+          <div className="fr-sign-in mt-8 flex flex-col items-start gap-4">
             <div className="flex flex-wrap items-center gap-3">
-              <Cta onClick={() => start()}>Sign in with browser <Icon name="ArrowRight" aria-hidden /></Cta>
+              <Cta className="fr-primary" onClick={start}>Sign in with browser <Icon name="ArrowRight" aria-hidden /></Cta>
               {skip && <button type="button" onClick={skip} className="inline-flex h-12 items-center justify-center border border-(--ob-strong) px-7 text-[15.5px] font-semibold text-(--ob-ink) transition-colors hover:bg-(--ob-card)">Use without an account</button>}
             </div>
             {error ? <p role="alert" className="text-[13px] text-(--ob-error)">{error}</p> : <Note>Already signed in there? You come right back.</Note>}
@@ -605,10 +625,14 @@ function OwnCoreStep() {
       <Heading lead="Connect your own" mark="Core" />
       <p className="mt-3 text-base text-(--ob-muted)">Use its address and the API token from /etc/cloudroom/core.env.</p>
       <form className="mt-8 flex max-w-[460px] flex-col gap-3" onSubmit={(event) => { event.preventDefault(); connect.mutate({ url, token }); }}>
-        <input aria-label="Core URL" className={FIELD} placeholder="https://my-core.example.ts.net" value={url} onChange={(event) => setUrl(event.target.value)} autoComplete="off" spellCheck={false} />
-        <input aria-label="Core API token" type="password" className={FIELD} placeholder="API token" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" />
+        <label className="grid gap-1 text-left text-sm font-medium">Core URL
+          <input type="url" className={FIELD} placeholder="https://my-core.example.ts.net" value={url} onChange={(event) => setUrl(event.target.value)} autoComplete="off" spellCheck={false} />
+        </label>
+        <label className="grid gap-1 text-left text-sm font-medium">Core API token
+          <input type="password" className={FIELD} value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" />
+        </label>
         <div className="mt-3 flex items-center gap-5">
-          <Cta type="submit" disabled={connect.isPending || !url.trim() || !token.trim()}>{connect.isPending ? "Connecting…" : <>Connect <Icon name="ArrowRight" aria-hidden /></>}</Cta>
+          <Cta className="fr-primary" type="submit" disabled={connect.isPending || !url.trim() || !token.trim()}>{connect.isPending ? "Connecting…" : <>Connect <Icon name="ArrowRight" aria-hidden /></>}</Cta>
           {failure ? <p role="alert" className="text-[13px] text-(--ob-error)">{failure}</p> : <Note>No Cloudroom account needed.</Note>}
         </div>
       </form>
@@ -786,7 +810,7 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
         <div className={cn("mt-4 grid grid-rows-[1fr] transition-[grid-template-rows,margin-top] duration-300 motion-reduce:transition-none", !choicesFromStart && "starting:mt-0 starting:grid-rows-[0fr]")}>
           <div className="flex min-h-0 gap-6 overflow-y-clip text-[12.5px] text-(--ob-muted) duration-300 animate-in fade-in-0">
             {ask.logins && <Choice checked={copyLogins} onChange={(value) => { setChoices({ ...choices, copyLogins: value }); if (account.data?.copyLogins != null && account.data.copyLogins !== value) saveCopyLogins.mutate(value); }} label="Copy logins to the cloud" detail="Agent logins, API keys, and model providers." />}
-            {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Far more powerful agents. Turn off anytime." />}
+            {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Allow cloud agents to run commands and access files here." />}
           </div>
         </div>
       )}
@@ -1136,7 +1160,7 @@ function GithubStep({ progress, next, stay }: { progress: ReturnType<typeof useS
 type AddedFolder = { name: string; path: string };
 
 function ProjectStep({ close, added, setAdded, imported, setImported }: {
-  close: (autoStart?: boolean) => void;
+  close: () => void;
   added: AddedFolder[];
   setAdded: (update: (list: AddedFolder[]) => AddedFolder[]) => void;
   imported: boolean;
@@ -1179,7 +1203,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
     if (canUseNativeFolderPicker) return add.mutate(undefined);
     selectCloudForNewThreads();
     track("project", "started", "folder");
-    close(false);
+    close();
     quickCreate.openCreateDialog();
   };
   const bringWorkOver = () => {
@@ -1203,7 +1227,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
   return (
     <>
       {empty ? <Heading lead="Start your first" mark="project" /> : <Heading lead="Import your" mark="work" />}
-      <p className="mt-3 max-w-[560px] text-base text-(--ob-muted)">{empty ? "No agent chats to import. Pick a folder and your first agent starts there." : "Your agent chats move over. Originals stay untouched."}</p>
+      <p className="mt-3 max-w-[560px] text-base text-(--ob-muted)">{empty ? "No agent chats to import. Pick a folder for your first thread." : "Import a copy of your chats. The originals stay where they are."}</p>
       <div className={cn("mt-7 max-w-[640px]", !empty && "rounded-lg bg-(--ob-card) px-4 py-3.5")}>
         <ImportChats
           onStart={() => { track("project", "started", "chat_import"); setImported(true); }}

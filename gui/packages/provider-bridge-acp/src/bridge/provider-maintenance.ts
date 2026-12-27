@@ -419,6 +419,7 @@ function healthResult(args: {
     | "unknown";
   accountEmail?: string | null;
   installedVersion?: string | null;
+  installationOnly?: true;
   statusMessage?: string | null;
 }): ProviderHealthResult {
   const { maintenance } = args.target;
@@ -430,6 +431,7 @@ function healthResult(args: {
       accountEmail: args.accountEmail ?? null,
       planLabel: null,
       installedVersion: args.installedVersion ?? null,
+      ...(args.installationOnly && { installationOnly: true as const }),
       minimumSupportedVersion: args.target.minimumVersion ?? null,
       canInstall: canInstallTarget(args.target),
       canUpdate: maintenance !== undefined && args.status !== "not_installed",
@@ -572,7 +574,9 @@ export async function getAcpProviderHealth(
   if (maintenance === undefined) {
     return healthResult({
       target,
-      status: "ready",
+      status: "unknown",
+      installationOnly: true,
+      statusMessage: "Installed. Sign-in hasn’t been checked.",
       installedVersion: version,
     });
   }

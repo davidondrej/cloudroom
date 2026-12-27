@@ -157,8 +157,8 @@ describe("ACP provider maintenance", () => {
   // #1156: legacy Kilo 0.x has no `kilo acp` and exits with a piped-input error.
   it.skipIf(process.platform === "win32").each([
     { version: "0.26.1", unsupported: true, health: "unsupported_version" },
-    { version: "7.8.27", unsupported: false, health: "ready" },
-    { version: "unparseable", unsupported: false, health: "ready" },
+    { version: "7.8.27", unsupported: false, health: "unknown" },
+    { version: "unparseable", unsupported: false, health: "unknown" },
   ])(
     "gates a CLI below its minimum version ($version)",
     async ({ version, unsupported, health }) => {
@@ -297,7 +297,11 @@ describe("ACP provider maintenance", () => {
           command,
         };
         expect(await getAcpProviderHealth(target)).toMatchObject({
-          health: { status: "ready", installedVersion: null },
+          health: {
+            status: "unknown",
+            installationOnly: true,
+            installedVersion: null,
+          },
         });
         expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
           installed: true,
@@ -347,7 +351,11 @@ describe("ACP provider maintenance", () => {
         });
         await writeFile(stamp, `{"displayVersion":"0.23.6"}\n`);
         expect(await getAcpProviderHealth(target)).toMatchObject({
-          health: { status: "ready", installedVersion: "0.23.6" },
+          health: {
+            status: "unknown",
+            installationOnly: true,
+            installedVersion: "0.23.6",
+          },
         });
         expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
           versionUnsupported: false,

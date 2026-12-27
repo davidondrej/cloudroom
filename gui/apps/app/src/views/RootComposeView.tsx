@@ -5,7 +5,6 @@ import {
   useEffect,
   useMemo,
   useState,
-  type CSSProperties,
 } from "react";
 import { useAtom, useStore } from "jotai";
 import { useLocation, useNavigate } from "react-router";
@@ -32,12 +31,6 @@ import {
 } from "@/components/promptbox/NewThreadComposer";
 import { ProviderCliVersionBanner } from "@/components/promptbox/banner/ProviderCliVersionBanner";
 import { DesktopUpdateCard } from "@/components/layout/DesktopUpdateBanner";
-import {
-  FIRST_AGENT_COUNTDOWN_SECONDS,
-  claimFirstAgentSubmit,
-  reportFirstAgentStep,
-  useFirstAgentCountdown,
-} from "@/hooks/useFirstAgent";
 import {
   buildProviderCliIssue,
   hasProviderCliAction,
@@ -600,18 +593,8 @@ export function RootComposeView() {
         : fields;
       // The Pinned header's "New thread" pins the thread instead of filing it in a section.
       const pinNewThread = rootComposeSectionId === "pinned";
-      // Send pressed during the first agent's count-off: an untouched prompt still starts the first agent.
-      const firstText =
-        request.input.length === 1 && request.input[0]?.type === "text"
-          ? request.input[0].text
-          : "";
-      const firstAgent =
-        forkSeed === null && sendAt === undefined
-          ? claimFirstAgentSubmit(jotaiStore, firstText)
-          : null;
-      const createRequest = firstAgent
-        ? firstAgent.request
-        : forkSeed === null
+      const createRequest =
+        forkSeed === null
           ? {
               ...requestFields,
               ...(rootComposeSectionId && !pinNewThread
@@ -662,10 +645,7 @@ export function RootComposeView() {
                 ...(sendAt === undefined ? {} : { sendAt }),
               },
         );
-        if (firstAgent) {
-          reportFirstAgentStep("done", firstAgent.inCloud ? "cloud" : "local");
-        } else if (forkSeed === null && request.model) {
-          // Only threads started by hand count toward the model picker's order.
+        if (forkSeed === null && request.model) {
           jotaiStore.set(recordModelPickAtom, request.providerId, request.model);
         }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
@@ -698,7 +678,6 @@ export function RootComposeView() {
         // The composer comes back, with the prompt still in it. A thread that
         // was made keeps this screen up until its own replaces it.
         setStartingThread(null);
-        if (firstAgent) reportFirstAgentStep("skipped", "failed");
         throw error;
       }
     },
@@ -2027,39 +2006,11 @@ function RootComposeSurface({
     />
   );
 
-  const setFirstAgentPromptText = useCallback(
-    (text: string) => {
-      promptDraft.setTextAndMentions(text, []);
-    },
-    [promptDraft],
-  );
-  const clearFirstAgentPromptIfUnchanged = useCallback(
-    (expectedText: string) => {
-      if (promptDraft.getCurrent().text === expectedText) {
-        promptDraft.clear();
-      }
-    },
-    [promptDraft],
-  );
-  const getFirstAgentPromptText = useCallback(
-    () => promptDraft.getCurrent().text,
-    [promptDraft],
-  );
-  const firstAgent = useFirstAgentCountdown({
-    promptText: promptDraft.text,
-    getPromptText: getFirstAgentPromptText,
-    setPromptText: setFirstAgentPromptText,
-    clearPromptIfUnchanged: clearFirstAgentPromptIfUnchanged,
-    selectionKey: selectedProviderId
-      ? `${projectId ?? ""}\0${selectedProviderId}\0${parsedEnvironment?.type ?? ""}:${parsedEnvironment?.type === "provider" ? parsedEnvironment.environmentProviderId : parsedEnvironment?.type === "reuse" ? (parsedEnvironment.environmentId ?? "") : ""}`
-      : undefined,
-  });
-
   if (!projects && sidebarNavigationError) {
     return <ProjectsLoadError />;
   }
 
-  const renderedPromptBox = renderPromptBox({
+  const promptBox = renderPromptBox({
     id: "root-compose-prompt",
     autoFocus: !isHidden && !isProviderCliVersionBlocked,
     allowSoftKeyboardAutoFocus: isCompactViewport,
@@ -2086,28 +2037,6 @@ function RootComposeSurface({
       baseBranch: isForkDraft,
     },
   });
-
-  // The first agent's count-off: a thin ring draws around the send button (app.css), then the prompt sends itself.
-  // The wrapper is always there, so the box is not rebuilt (and does not lose focus) when the count-off starts or ends.
-  const promptBox = (
-    <div
-      className="contents"
-      data-first-agent-countdown={
-        firstAgent.launch
-          ? firstAgent.sending
-            ? "sending"
-            : "counting"
-          : undefined
-      }
-      style={
-        {
-          "--room-send-ring-duration": `${FIRST_AGENT_COUNTDOWN_SECONDS}s`,
-        } as CSSProperties
-      }
-    >
-      {renderedPromptBox}
-    </div>
-  );
 
   return (
     <>

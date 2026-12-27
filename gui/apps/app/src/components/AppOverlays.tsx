@@ -30,6 +30,7 @@ import { ProviderLoginListener } from "./settings/ProviderLoginButton";
 import { SharedThreadOpener } from "./SharedThreadOpener";
 import { StarPrompt } from "./StarPrompt";
 import { StrikeWarning } from "./StrikeWarning";
+import { TeleportReview } from "./thread/TeleportReview";
 import { Wrapped } from "./Wrapped";
 
 const LazyOnboarding = lazy(() =>
@@ -66,6 +67,7 @@ export function AppOverlays() {
     <>
       <ProviderCliInstallLogDialogHost />
       <ProviderLoginListener />
+      <TeleportReview />
       <CornerHost />
       {!phone ? (
         <>
