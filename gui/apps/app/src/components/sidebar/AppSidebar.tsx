@@ -168,9 +168,7 @@ export function AppSidebar({
         )}
         data-testid="app-sidebar-navigation-divider"
       />
-      {isCompactCustomizeModeActive ? null : (
-        <SidebarNeedsYou onNavigate={closeOnMobile} />
-      )}
+      {customizeActive ? null : <SidebarNeedsYou onNavigate={closeOnMobile} />}
       <SidebarContent
         // The footer's Archived list shrinks before the threads do.
         className={cn("min-h-24", customizeActive && "hidden")}
