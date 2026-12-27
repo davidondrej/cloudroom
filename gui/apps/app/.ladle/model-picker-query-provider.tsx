@@ -1,5 +1,4 @@
 import { useMemo, type ReactNode } from "react";
-import { makeSystemConfig } from "../src/test/fixtures/system-config";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AvailableModel,
@@ -8,16 +7,17 @@ import type {
   ReasoningLevel,
 } from "@cloudroom/domain";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
+import type { PickerOption } from "../src/components/pickers/OptionPicker";
+import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import {
   hostsQueryKey,
   systemConfigQueryKey,
   systemExecutionOptionsQueryKey,
 } from "../src/hooks/queries/query-keys";
-import type { PickerOption } from "../src/components/pickers/OptionPicker";
-import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
+import { makeSystemConfig } from "../src/test/fixtures/system-config";
 import {
-  STORY_CLAUDE_CODE_MORE_MODELS,
   STORY_CLAUDE_CODE_MODELS,
+  STORY_CLAUDE_CODE_MORE_MODELS,
   STORY_CLAUDE_REASONING,
   STORY_CODEX_MODELS,
   STORY_CODEX_REASONING,
@@ -27,12 +27,9 @@ import {
   STORY_SERVICE_TIER_SUPPORT,
 } from "./story-fixtures";
 
-const permissionModes = ["accept-edits", "auto", "full"] as const;
+const PERMISSION_MODES = ["accept-edits", "auto", "full"] as const;
 
-const STORY_COMPOSER_ACTIONS_BY_PROVIDER: Record<
-  string,
-  readonly ProviderComposerAction[]
-> = {
+const COMPOSER_ACTIONS: Record<string, readonly ProviderComposerAction[]> = {
   codex: [
     { kind: "skills", trigger: "/" },
     {
@@ -54,143 +51,106 @@ const STORY_COMPOSER_ACTIONS_BY_PROVIDER: Record<
   pi: [],
 };
 
-const STORY_PROVIDER_INFOS: ProviderInfo[] = STORY_PROVIDER_OPTIONS.map(
-  (provider) => ({
-    id: provider.value,
-    pluginId: `provider-${provider.value}`,
-    displayName: provider.label,
-    logoUrl: null,
-    available: true,
-    maintenance: { health: true, usage: true, installation: true },
-    composerActions: [
-      ...(STORY_COMPOSER_ACTIONS_BY_PROVIDER[provider.value] ?? []),
-    ],
-    completedTurnDisplay:
-      provider.value === "claude-code" ? "flat" : "collapse",
-    capabilities: {
-      supportsThreadArchive: true,
-      supportsThreadRename: true,
-      supportsServiceTier: STORY_SERVICE_TIER_SUPPORT[provider.value] ?? false,
-      supportsNativeUserQuestion: true,
-      supportsFork: true,
-      supportsSessionRewind: true,
-      modelCatalogScope: "workspace",
-      permissionModes: [...permissionModes],
-    },
-  }),
-);
+const PROVIDERS: ProviderInfo[] = STORY_PROVIDER_OPTIONS.map((p) => ({
+  id: p.value,
+  pluginId: `provider-${p.value}`,
+  displayName: p.label,
+  logoUrl: null,
+  available: true,
+  maintenance: { health: true, usage: true, installation: true },
+  composerActions: [...(COMPOSER_ACTIONS[p.value] ?? [])],
+  completedTurnDisplay: "collapse",
+  capabilities: {
+    supportsThreadArchive: true,
+    supportsThreadRename: true,
+    supportsServiceTier: STORY_SERVICE_TIER_SUPPORT[p.value] ?? false,
+    supportsNativeUserQuestion: true,
+    supportsFork: true,
+    supportsSessionRewind: true,
+    modelCatalogScope: "workspace",
+    permissionModes: [...PERMISSION_MODES],
+  },
+}));
 
-function makeSupportedReasoningEfforts(
-  reasoningOptions: readonly PickerOption<ReasoningLevel>[],
-) {
-  return reasoningOptions.map((option) => ({
-    reasoningEffort: option.value,
-    description: option.label,
-  }));
-}
-
-function makeAvailableModels({
-  models,
-  reasoningOptions,
-  markFirstDefault = true,
-}: {
-  models: readonly (ModelPickerOption & {
+function toAvailableModels(
+  list: readonly (ModelPickerOption & {
     reasoningOptions?: readonly PickerOption<ReasoningLevel>[];
-  })[];
-  reasoningOptions: readonly PickerOption<ReasoningLevel>[];
-  markFirstDefault?: boolean;
-}): AvailableModel[] {
-  return models.map((model, index) => {
-    const modelReasoning = model.reasoningOptions ?? reasoningOptions;
-    const defaultReasoningEffort =
-      modelReasoning.find((option) => option.value === "medium")?.value ??
-      modelReasoning[0]?.value ??
+  })[],
+  fallbackReasoning: readonly PickerOption<ReasoningLevel>[],
+  markFirstDefault = true,
+): AvailableModel[] {
+  return list.map((item, idx) => {
+    const levels = item.reasoningOptions ?? fallbackReasoning;
+    const defaultEffort =
+      levels.find((o) => o.value === "medium")?.value ??
+      levels[0]?.value ??
       "medium";
     return {
-      id: model.value,
-      model: model.value,
-      displayName: model.label,
-      ...(model.routeProviderId
-        ? { routeProviderId: model.routeProviderId }
+      id: item.value,
+      model: item.value,
+      displayName: item.label,
+      ...(item.routeProviderId
+        ? { routeProviderId: item.routeProviderId }
         : {}),
       description: "",
-      supportedReasoningEfforts: makeSupportedReasoningEfforts(modelReasoning),
-      defaultReasoningEffort,
-      isDefault: markFirstDefault && index === 0,
+      supportedReasoningEfforts: levels.map((o) => ({
+        reasoningEffort: o.value,
+        description: o.label,
+      })),
+      defaultReasoningEffort: defaultEffort,
+      isDefault: markFirstDefault && idx === 0,
     };
   });
 }
 
-function makeExecutionOptions(
+function buildOptions(
   models: AvailableModel[],
-  selectedOnlyModels: AvailableModel[] = [],
+  more: AvailableModel[] = [],
 ): SystemExecutionOptionsResponse {
   return {
-    providers: STORY_PROVIDER_INFOS,
+    providers: PROVIDERS,
     models,
-    selectedOnlyModels,
+    selectedOnlyModels: more,
     permissionCeiling: "full",
     modelLoadError: null,
   };
 }
 
-function createStoryQueryClient(environmentId: string | null): QueryClient {
-  const queryClient = new QueryClient({
+function seedClient(environmentId: string | null): QueryClient {
+  const client = new QueryClient({
     defaultOptions: {
-      queries: {
-        gcTime: Infinity,
-        retry: false,
-        staleTime: Infinity,
-      },
+      queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
     },
   });
 
-  const executionOptionsByProviderId: Record<
-    string,
-    SystemExecutionOptionsResponse
-  > = {
-    codex: makeExecutionOptions(
-      makeAvailableModels({
-        models: STORY_CODEX_MODELS,
-        reasoningOptions: STORY_CODEX_REASONING,
-      }),
+  const byProvider: Record<string, SystemExecutionOptionsResponse> = {
+    codex: buildOptions(
+      toAvailableModels(STORY_CODEX_MODELS, STORY_CODEX_REASONING),
     ),
-    "claude-code": makeExecutionOptions(
-      makeAvailableModels({
-        models: STORY_CLAUDE_CODE_MODELS,
-        reasoningOptions: STORY_CLAUDE_REASONING,
-      }),
-      makeAvailableModels({
-        models: STORY_CLAUDE_CODE_MORE_MODELS,
-        reasoningOptions: STORY_CLAUDE_REASONING,
-        markFirstDefault: false,
-      }),
+    "claude-code": buildOptions(
+      toAvailableModels(STORY_CLAUDE_CODE_MODELS, STORY_CLAUDE_REASONING),
+      toAvailableModels(
+        STORY_CLAUDE_CODE_MORE_MODELS,
+        STORY_CLAUDE_REASONING,
+        false,
+      ),
     ),
-    pi: makeExecutionOptions(
-      makeAvailableModels({
-        models: STORY_PI_MODELS,
-        reasoningOptions: STORY_PI_REASONING,
-      }),
-    ),
+    pi: buildOptions(toAvailableModels(STORY_PI_MODELS, STORY_PI_REASONING)),
   };
 
-  for (const [providerId, executionOptions] of Object.entries(
-    executionOptionsByProviderId,
-  )) {
-    queryClient.setQueryData<SystemExecutionOptionsResponse>(
+  for (const [providerId, data] of Object.entries(byProvider)) {
+    client.setQueryData(
       systemExecutionOptionsQueryKey({
         environmentId,
         hostId: null,
         providerId,
       }),
-      executionOptions,
+      data,
     );
   }
-
-  queryClient.setQueryData(hostsQueryKey(), []);
-  queryClient.setQueryData(systemConfigQueryKey(), makeSystemConfig());
-
-  return queryClient;
+  client.setQueryData(hostsQueryKey(), []);
+  client.setQueryData(systemConfigQueryKey(), makeSystemConfig());
+  return client;
 }
 
 export function ModelPickerStoryQueryProvider({
@@ -200,12 +160,6 @@ export function ModelPickerStoryQueryProvider({
   children: ReactNode;
   environmentId?: string | null;
 }) {
-  const queryClient = useMemo(
-    () => createStoryQueryClient(environmentId),
-    [environmentId],
-  );
-
-  return (
-    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-  );
+  const client = useMemo(() => seedClient(environmentId), [environmentId]);
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }

@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { JsonValue } from "@get-bb/plugin-sdk";
-import type { JsonObject } from "@get-bb/plugin-sdk/provider-bridge";
+import type { JsonValue } from "@cloudroom/plugin-sdk";
+import type { JsonObject } from "@cloudroom/plugin-sdk/provider-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   completeCodexInference,
@@ -858,7 +858,7 @@ describe("Codex ChatGPT client", () => {
     expect(thrown).toMatchObject({
       detailCode: "codex_service_unavailable",
       message:
-        "Codex transcription request failed with HTTP 403: chatgpt.com answered with a Cloudflare challenge that bb cannot solve. Retry, or set BB_TRANSCRIPTION to an openai/ model with OPENAI_API_KEY.",
+        "Codex transcription request failed with HTTP 403: chatgpt.com answered with a Cloudflare challenge that bb cannot solve. Retry, or set ROOM_TRANSCRIPTION to an openai/ model with OPENAI_API_KEY.",
     });
   });
 

@@ -1,4 +1,8 @@
-import { upsertHost } from "@cloudroom/db";
+import {
+  noopNotifier,
+  runAfterTransactionCommit,
+  upsertHost,
+} from "@cloudroom/db";
 import { isLoopbackAddress } from "@cloudroom/config/loopback";
 import {
   hostDaemonEnrollKeyRequestSchema,
@@ -93,16 +97,29 @@ export function registerInternalHostRoutes(app: Hono, deps: AppDeps): void {
       const enrollment = await deps.machineAuth.enrollHost({
         hostId: payload.hostId,
         token,
+        onEnrolled(tx, metadata) {
+          upsertHost(
+            tx,
+            {
+              ...noopNotifier,
+              notifyHost(hostId, changes) {
+                runAfterTransactionCommit(tx, () => {
+                  deps.hub.notifyHost(hostId, changes);
+                });
+              },
+            },
+            {
+              ...(connectMachineId !== undefined ? { connectMachineId } : {}),
+              id: metadata.hostId,
+              name: payload.hostName,
+            },
+          );
+        },
       });
 
       if (!enrollment) {
         throw new ApiError(401, "unauthorized", "Unauthorized");
       }
-      upsertHost(deps.db, deps.hub, {
-        ...(connectMachineId !== undefined ? { connectMachineId } : {}),
-        id: enrollment.metadata.hostId,
-        name: payload.hostName,
-      });
 
       return context.json(
         {

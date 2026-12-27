@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clampPermissionModeToCeiling } from "../src/shared-types.js";
+import { clampPermissionModeToCeiling } from "../src/prompts.js";
 
 describe("clampPermissionModeToCeiling", () => {
   it("keeps a mode that is already at or below the ceiling", () => {

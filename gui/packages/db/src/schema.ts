@@ -304,6 +304,8 @@ export const installedPlugins = sqliteTable("plugins", {
   removedAt: integer("removed_at"),
   installedAt: integer("installed_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
+  /** Last time the user changed this plugin: install, update, on/off, or a setting. Null on older rows: use installedAt. */
+  changedAt: integer("changed_at"),
 });
 
 export const pluginArtifacts = sqliteTable(
@@ -386,7 +388,7 @@ export const pluginStateSnapshots = sqliteTable(
     }).notNull(),
     rollbackCandidateVersion: text("rollback_candidate_version"),
     rollbackSourceFingerprint: text("rollback_source_fingerprint"),
-    rollbackBbVersion: text("rollback_bb_version"),
+    rollbackRoomVersion: text("rollback_room_version"),
     rollbackSdkVersion: text("rollback_sdk_version"),
     rollbackDetail: text("rollback_detail"),
     createdAt: integer("created_at").notNull(),
@@ -566,6 +568,7 @@ export const threads = sqliteTable(
     reasoningLevelOverride: text(
       "reasoning_level_override",
     ).$type<ReasoningLevel>(),
+    serviceTierOverride: text("service_tier_override").$type<ServiceTier>(),
     title: text("title"),
     titleFallback: text("title_fallback"),
     purpose: text("purpose", { mode: "json" }).$type<ThreadPurpose>(),
@@ -598,6 +601,11 @@ export const threads = sqliteTable(
     storageDeletedAt: integer("storage_deleted_at"),
     lastReadAt: integer("last_read_at"),
     latestAttentionAt: integer("latest_attention_at").notNull(),
+    lastActivityAt: integer("last_activity_at"),
+    lastTurnModel: text("last_turn_model"),
+    lastTurnReasoningLevel: text("last_turn_reasoning_level"),
+    lastSenderThreadId: text("last_sender_thread_id"),
+    historyMigratedAt: integer("history_migrated_at"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -643,6 +651,12 @@ export const threads = sqliteTable(
     index("threads_active_maintenance_idx")
       .on(table.status)
       .where(sql`${table.deletedAt} IS NULL`),
+    index("threads_deleted_at_idx")
+      .on(table.deletedAt)
+      .where(sql`${table.deletedAt} IS NOT NULL`),
+    index("threads_local_starting_idx")
+      .on(table.executionTarget, table.status)
+      .where(sql`${table.status} = 'starting' AND ${table.deletedAt} IS NULL`),
   ],
 );
 
@@ -668,12 +682,15 @@ export const cloudroomThreads = sqliteTable("cloudroom_threads", {
 export const cloudroomCommands = sqliteTable("cloudroom_commands", {
   id: text("id").primaryKey(),
   threadId: text("thread_id").notNull().references(() => cloudroomThreads.threadId, { onDelete: "cascade" }),
-  command: text("command", { enum: ["prompt", "stop", "resume", "sleep", "edit", "cancel", "reorder", "steer", "compact", "goal", "rewind", "attach", "title", "teleport", "side_chat", "model", "unarchive_session"] }).notNull(),
+  command: text("command", { enum: ["prompt", "stop", "resume", "sleep", "edit", "cancel", "reorder", "steer", "compact", "clear", "goal", "rewind", "attach", "title", "teleport", "side_chat", "model", "unarchive_session"] }).notNull(),
   input: text("input").notNull(),
   state: text("state").notNull().default("sending"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   index("cloudroom_commands_thread_created_idx").on(table.threadId, table.createdAt),
+  index("cloudroom_commands_sending_thread_idx")
+    .on(table.threadId)
+    .where(sql`${table.state} = 'sending'`),
 ]);
 
 export const threadPluginMetadata = sqliteTable(
@@ -810,6 +827,9 @@ export const events = sqliteTable(
       table.threadId,
       table.sequence,
     ),
+    index("events_provider_thread_id_idx")
+      .on(table.providerThreadId)
+      .where(sql`${table.providerThreadId} IS NOT NULL`),
     index("events_delegating_item_lookup_idx")
       .on(table.threadId, table.itemId, table.sequence, table.itemKind)
       .where(sql`${table.itemKind} IN ('toolCall', 'delegation')`),

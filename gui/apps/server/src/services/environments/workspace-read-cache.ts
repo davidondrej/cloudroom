@@ -2,179 +2,213 @@ import type { EnvironmentChangeKind } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
 import type { ServerChangedMessage } from "../../ws/hub.js";
 
-const IGNORED_ENVIRONMENT_CHANGES: ReadonlySet<EnvironmentChangeKind> = new Set(
+const DEFAULT_TTLS = {
+  pullRequest: 10_000,
+  status: 3_000,
+} as const;
+
+const PASSIVE_ENVIRONMENT_CHANGES: ReadonlySet<EnvironmentChangeKind> = new Set(
   ["metadata-changed", "thread-storage-changed"],
 );
 
-interface CacheEntry<TValue> {
-  expiresAt: number;
-  hostId: string;
-  value: TValue;
+type CacheEntry<T> =
+  | {
+      environmentId: string;
+      hostId: string;
+      promise: Promise<T>;
+      state: "loading";
+    }
+  | {
+      environmentId: string;
+      expiresAt: number;
+      hostId: string;
+      state: "ready";
+      value: T;
+    };
+
+function addIndexKey(
+  index: Map<string, Set<string>>,
+  owner: string,
+  cacheKey: string,
+): void {
+  const bucket = index.get(owner);
+  if (bucket !== undefined) {
+    bucket.add(cacheKey);
+    return;
+  }
+  index.set(owner, new Set([cacheKey]));
 }
 
-interface InFlightEntry<TValue> {
-  hostId: string;
-  promise: Promise<TValue>;
+function removeIndexKey(
+  index: Map<string, Set<string>>,
+  owner: string,
+  cacheKey: string,
+): void {
+  const bucket = index.get(owner);
+  if (bucket === undefined) {
+    return;
+  }
+  bucket.delete(cacheKey);
+  if (bucket.size === 0) {
+    index.delete(owner);
+  }
 }
 
-interface EnvironmentReadCacheReadArgs<TValue> {
-  environmentId: string;
-  hostId: string;
-  key: string;
-  load: () => Promise<TValue>;
-}
-
-interface EnvironmentReadCacheOptions {
-  now: () => number;
-  ttlMs: number;
-}
-
-interface EnvironmentReadCacheInvalidation {
-  invalidateEnvironment(environmentId: string): void;
-  invalidateHost(hostId: string): void;
-}
-
-export class EnvironmentReadCache<
-  TValue,
-> implements EnvironmentReadCacheInvalidation {
+/**
+ * Single-flight TTL cache keyed by `(environmentId, key)` with O(k) secondary
+ * indexes for host-level and environment-level invalidation.
+ */
+export class EnvironmentReadCache<TValue> {
   private readonly entries = new Map<string, CacheEntry<TValue>>();
-  private readonly inFlight = new Map<string, InFlightEntry<TValue>>();
+  private readonly keysByEnv = new Map<string, Set<string>>();
+  private readonly keysByHost = new Map<string, Set<string>>();
+  private readonly nowFn: () => number;
+  private readonly ttlMs: number;
 
-  constructor(private readonly options: EnvironmentReadCacheOptions) {}
+  constructor(options: { now: () => number; ttlMs: number }) {
+    this.nowFn = options.now;
+    this.ttlMs = options.ttlMs;
+  }
 
-  read(args: EnvironmentReadCacheReadArgs<TValue>): Promise<TValue> {
-    const cacheKey = `${args.environmentId} ${args.key}`;
-    const cached = this.entries.get(cacheKey);
-    if (cached && cached.expiresAt > this.options.now()) {
-      return Promise.resolve(cached.value);
+  read(args: {
+    environmentId: string;
+    hostId: string;
+    key: string;
+    load: () => Promise<TValue>;
+  }): Promise<TValue> {
+    const compositeKey = `${args.environmentId}\u0000${args.key}`;
+    const existing = this.entries.get(compositeKey);
+
+    if (existing !== undefined) {
+      if (existing.state === "loading") {
+        return existing.promise;
+      }
+      if (existing.expiresAt > this.nowFn()) {
+        return Promise.resolve(existing.value);
+      }
+      this.dropKey(compositeKey);
     }
-    if (cached) {
-      this.entries.delete(cacheKey);
-    }
 
-    const pending = this.inFlight.get(cacheKey);
-    if (pending) {
-      return pending.promise;
-    }
+    const token: Extract<CacheEntry<TValue>, { state: "loading" }> = {
+      environmentId: args.environmentId,
+      hostId: args.hostId,
+      promise: undefined as unknown as Promise<TValue>,
+      state: "loading",
+    };
 
-    const promise = args.load().then(
-      (value) => {
-        if (this.inFlight.get(cacheKey)?.promise === promise) {
-          this.inFlight.delete(cacheKey);
-          this.entries.set(cacheKey, {
-            expiresAt: this.options.now() + this.options.ttlMs,
+    const settled = args.load().then(
+      (result) => {
+        if (this.entries.get(compositeKey) === token) {
+          this.entries.set(compositeKey, {
+            environmentId: args.environmentId,
+            expiresAt: this.nowFn() + this.ttlMs,
             hostId: args.hostId,
-            value,
+            state: "ready",
+            value: result,
           });
         }
-        return value;
+        return result;
       },
-      (error: unknown) => {
-        if (this.inFlight.get(cacheKey)?.promise === promise) {
-          this.inFlight.delete(cacheKey);
+      (failure: unknown) => {
+        if (this.entries.get(compositeKey) === token) {
+          this.dropKey(compositeKey);
         }
-        throw error;
+        throw failure;
       },
     );
-    this.inFlight.set(cacheKey, { hostId: args.hostId, promise });
-    return promise;
+
+    token.promise = settled;
+    this.entries.set(compositeKey, token);
+    addIndexKey(this.keysByEnv, args.environmentId, compositeKey);
+    addIndexKey(this.keysByHost, args.hostId, compositeKey);
+    return settled;
   }
 
   invalidateEnvironment(environmentId: string): void {
-    const prefix = `${environmentId} `;
-    this.dropWhere((cacheKey) => cacheKey.startsWith(prefix));
+    this.evictIndexBucket(this.keysByEnv, environmentId);
   }
 
   invalidateHost(hostId: string): void {
-    this.dropWhere((_cacheKey, entryHostId) => entryHostId === hostId);
+    this.evictIndexBucket(this.keysByHost, hostId);
   }
 
-  private dropWhere(
-    predicate: (cacheKey: string, hostId: string) => boolean,
+  private evictIndexBucket(
+    index: Map<string, Set<string>>,
+    ownerId: string,
   ): void {
-    for (const [cacheKey, entry] of this.entries) {
-      if (predicate(cacheKey, entry.hostId)) {
-        this.entries.delete(cacheKey);
-      }
+    const matching = index.get(ownerId);
+    if (matching === undefined) {
+      return;
     }
-    for (const [cacheKey, entry] of this.inFlight) {
-      if (predicate(cacheKey, entry.hostId)) {
-        this.inFlight.delete(cacheKey);
-      }
+    for (const cacheKey of [...matching]) {
+      this.dropKey(cacheKey);
     }
   }
-}
 
-const WORKSPACE_STATUS_CACHE_TTL_MS = 3_000;
-const WORKSPACE_PULL_REQUEST_CACHE_TTL_MS = 10_000;
-
-interface WorkspaceReadCachesDeps {
-  hub: {
-    onChangedMessage(
-      listener: (message: ServerChangedMessage) => void,
-    ): () => void;
-  };
-  now?: () => number;
+  private dropKey(cacheKey: string): void {
+    const entry = this.entries.get(cacheKey);
+    if (entry === undefined) {
+      return;
+    }
+    this.entries.delete(cacheKey);
+    removeIndexKey(this.keysByEnv, entry.environmentId, cacheKey);
+    removeIndexKey(this.keysByHost, entry.hostId, cacheKey);
+  }
 }
 
 export class WorkspaceReadCaches {
-  readonly status: EnvironmentReadCache<
-    HostDaemonOnlineRpcResult<"workspace.status">
-  >;
   readonly pullRequest: EnvironmentReadCache<
     HostDaemonOnlineRpcResult<"workspace.pull_request">
   >;
+  readonly status: EnvironmentReadCache<
+    HostDaemonOnlineRpcResult<"workspace.status">
+  >;
 
-  constructor(deps: WorkspaceReadCachesDeps) {
-    const now = deps.now ?? Date.now;
+  constructor(deps: {
+    hub: {
+      onChangedMessage(
+        listener: (message: ServerChangedMessage) => void,
+      ): () => void;
+    };
+    now?: () => number;
+  }) {
+    const clock = deps.now ?? Date.now;
     this.status = new EnvironmentReadCache({
-      now,
-      ttlMs: WORKSPACE_STATUS_CACHE_TTL_MS,
+      now: clock,
+      ttlMs: DEFAULT_TTLS.status,
     });
     this.pullRequest = new EnvironmentReadCache({
-      now,
-      ttlMs: WORKSPACE_PULL_REQUEST_CACHE_TTL_MS,
+      now: clock,
+      ttlMs: DEFAULT_TTLS.pullRequest,
     });
-    deps.hub.onChangedMessage((message) => {
-      this.handleChangedMessage(message);
-    });
-  }
-
-  private get caches(): EnvironmentReadCacheInvalidation[] {
-    return [this.status, this.pullRequest];
+    deps.hub.onChangedMessage((event) => this.handleHubChange(event));
   }
 
   invalidateEnvironment(environmentId: string): void {
-    for (const cache of this.caches) {
-      cache.invalidateEnvironment(environmentId);
-    }
+    this.status.invalidateEnvironment(environmentId);
+    this.pullRequest.invalidateEnvironment(environmentId);
   }
 
   invalidateHost(hostId: string): void {
-    for (const cache of this.caches) {
-      cache.invalidateHost(hostId);
-    }
+    this.status.invalidateHost(hostId);
+    this.pullRequest.invalidateHost(hostId);
   }
 
-  private handleChangedMessage(message: ServerChangedMessage): void {
-    if (message.entity === "environment") {
-      const relevant = message.changes.some(
-        (change) => !IGNORED_ENVIRONMENT_CHANGES.has(change),
-      );
-      if (!relevant) {
-        return;
-      }
-      this.invalidateEnvironment(message.id);
+  private handleHubChange(event: ServerChangedMessage): void {
+    if (
+      event.entity === "environment" &&
+      event.changes.some((kind) => !PASSIVE_ENVIRONMENT_CHANGES.has(kind))
+    ) {
+      this.invalidateEnvironment(event.id);
       return;
     }
     if (
-      message.entity === "host" &&
-      message.changes.some(
-        (change) =>
-          change === "host-connected" || change === "host-disconnected",
+      event.entity === "host" &&
+      event.changes.some(
+        (kind) => kind === "host-connected" || kind === "host-disconnected",
       )
     ) {
-      this.invalidateHost(message.id);
+      this.invalidateHost(event.id);
     }
   }
 }

@@ -61,7 +61,16 @@ def private_json(path):
 
 def tls():
     bundled = os.path.join(sys.prefix, 'cacert.pem')
-    return ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    context = ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    # A self-hosted Core's private CA, added to the normal roots as the app's Node does (#3118). Like Node, an unreadable
+    # or invalid file is skipped (ssl.SSLError is an OSError).
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    if extra:
+        try:
+            context.load_verify_locations(cafile=extra)
+        except OSError:
+            pass
+    return context
 
 
 class Remote:
@@ -421,6 +430,13 @@ def wait_unlocked(folder, deadline):
                 time.sleep(.1)
 
 
+def service_env():
+    """The background helper's environment. It trusts the same extra CA as tls(), as an absolute path because the
+    helper runs from another folder (#3118)."""
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    return {'PATH': os.environ.get('PATH', os.defpath), **({'NODE_EXTRA_CA_CERTS': os.path.abspath(extra)} if extra else {})}
+
+
 def systemd(folder, label, stop):
     unit = label + '.service'
     path = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user' / unit
@@ -437,7 +453,8 @@ def systemd(folder, label, stop):
     quote = lambda value: '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
     command = ' '.join(quote(part) for part in [sys.executable, '-B', '-E', '-s', folder / 'client.py', 'run', folder])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'[Service]\nExecStart={command}\nEnvironment={quote("PATH=" + os.environ.get("PATH", os.defpath))}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
+    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in service_env().items())
+    path.write_text(f'[Service]\nExecStart={command}\n{env}Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
     systemctl('daemon-reload')
     systemctl('enable', '--now', unit)
 
@@ -465,7 +482,7 @@ def launch(folder, stop=False):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as output:
-        plistlib.dump({'Label': label, 'ProgramArguments': [sys.executable, '-B', '-E', '-s', str(folder / 'client.py'), 'run', str(folder)], 'EnvironmentVariables': {'PATH': os.environ.get('PATH', os.defpath)}, 'RunAtLoad': True, 'KeepAlive': True, 'ProcessType': 'Background', 'ThrottleInterval': 5}, output)
+        plistlib.dump({'Label': label, 'ProgramArguments': [sys.executable, '-B', '-E', '-s', str(folder / 'client.py'), 'run', str(folder)], 'EnvironmentVariables': service_env(), 'RunAtLoad': True, 'KeepAlive': True, 'ProcessType': 'Background', 'ThrottleInterval': 5}, output)
     subprocess.run(['launchctl', 'bootstrap', domain, str(path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

@@ -1,110 +1,107 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
-import { installedPlugins, pluginArtifacts } from "../schema.js";
+import { installedPlugins, pluginArtifacts as artifacts } from "../schema.js";
 import { likePrefixPattern } from "./sql-like.js";
+import {
+  allOf,
+  deleteWhere,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  updateManyRows,
+} from "./table-ops.js";
 
-export type PluginArtifactRow = typeof pluginArtifacts.$inferSelect;
+export type PluginArtifactRow = typeof artifacts.$inferSelect;
 
-interface PluginArtifactInputBase {
-  id: string;
-  pluginId: string;
-  path: string;
+interface ArtifactCommonInput {
   contentHash: string | null;
-  validationResult: "pending" | "valid";
+  id: string;
+  path: string;
+  pluginId: string;
   validatedAt: number | null;
+  validationResult: "pending" | "valid";
 }
 
-export type CreatePluginArtifactInput = PluginArtifactInputBase &
+export type CreatePluginArtifactInput = ArtifactCommonInput &
   (
     | {
-        sourceKind: "npm";
-        npmResolvedVersion: string;
-        gitResolvedCommit: null;
         gitCheckoutRoot: null;
+        gitResolvedCommit: null;
         integrity: string;
+        npmResolvedVersion: string;
+        sourceKind: "npm";
       }
     | {
-        sourceKind: "git";
-        npmResolvedVersion: null;
-        gitResolvedCommit: string;
         gitCheckoutRoot: string;
+        gitResolvedCommit: string;
         integrity: string | null;
+        npmResolvedVersion: null;
+        sourceKind: "git";
       }
   );
+
+const BY_CREATED = [asc(artifacts.createdAt), asc(artifacts.id)] as const;
+const BY_PATH = [asc(artifacts.path), asc(artifacts.id)] as const;
+
+function validateSourceFields(input: CreatePluginArtifactInput): void {
+  const ok =
+    input.sourceKind === "npm"
+      ? Boolean(input.npmResolvedVersion) &&
+        typeof input.integrity === "string" &&
+        input.gitResolvedCommit === null &&
+        input.gitCheckoutRoot === null
+      : Boolean(input.gitResolvedCommit) &&
+        Boolean(input.gitCheckoutRoot) &&
+        input.npmResolvedVersion === null;
+  if (!ok) {
+    throw new Error(
+      "plugin artifact resolution fields do not match its source kind",
+    );
+  }
+}
+
+function buildSubtreePattern(directory: string, separator: string): string {
+  return likePrefixPattern(
+    directory.endsWith(separator) ? directory : `${directory}${separator}`,
+  );
+}
 
 export function createPluginArtifact(
   db: DbConnection,
   artifact: CreatePluginArtifactInput,
 ): PluginArtifactRow {
-  if (
-    (artifact.sourceKind === "npm" &&
-      (typeof artifact.npmResolvedVersion !== "string" ||
-        artifact.npmResolvedVersion.length === 0 ||
-        typeof artifact.integrity !== "string" ||
-        artifact.gitResolvedCommit !== null ||
-        artifact.gitCheckoutRoot !== null)) ||
-    (artifact.sourceKind === "git" &&
-      (typeof artifact.gitResolvedCommit !== "string" ||
-        artifact.gitResolvedCommit.length === 0 ||
-        typeof artifact.gitCheckoutRoot !== "string" ||
-        artifact.gitCheckoutRoot.length === 0 ||
-        artifact.npmResolvedVersion !== null))
-  ) {
-    throw new Error(
-      "plugin artifact resolution fields do not match its source kind",
-    );
-  }
+  validateSourceFields(artifact);
   const now = Date.now();
-  db.insert(pluginArtifacts)
-    .values({ ...artifact, createdAt: now, updatedAt: now })
-    .run();
-  const row = getPluginArtifact(db, artifact.id);
-  if (!row) throw new Error(`plugin artifact missing after insert: ${artifact.id}`);
-  return row;
+  return insertOneRow(db, artifacts, { ...artifact, createdAt: now, updatedAt: now });
 }
 
 export function getPluginArtifact(
   db: DbConnection,
   id: string,
 ): PluginArtifactRow | undefined {
-  return db.select().from(pluginArtifacts).where(eq(pluginArtifacts.id, id)).get();
+  return findOneRow(db, artifacts, eq(artifacts.id, id)) ?? undefined;
 }
 
 export function listPluginArtifacts(
   db: DbConnection,
   pluginId: string,
 ): PluginArtifactRow[] {
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(eq(pluginArtifacts.pluginId, pluginId))
-    .orderBy(asc(pluginArtifacts.createdAt), asc(pluginArtifacts.id))
-    .all();
+  return findManyRows(db, artifacts, {
+    where: eq(artifacts.pluginId, pluginId),
+    orderBy: BY_CREATED,
+  });
 }
 
 export function listPendingGitPluginArtifacts(
   db: DbConnection,
 ): PluginArtifactRow[] {
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(
-      and(
-        eq(pluginArtifacts.sourceKind, "git"),
-        eq(pluginArtifacts.validationResult, "pending"),
-      ),
-    )
-    .orderBy(asc(pluginArtifacts.createdAt), asc(pluginArtifacts.id))
-    .all();
-}
-
-function directoryContentsPattern(
-  directory: string,
-  separator: string,
-): string {
-  return likePrefixPattern(
-    directory.endsWith(separator) ? directory : `${directory}${separator}`,
-  );
+  return findManyRows(db, artifacts, {
+    where: allOf(
+      eq(artifacts.sourceKind, "git"),
+      eq(artifacts.validationResult, "pending"),
+    ),
+    orderBy: BY_CREATED,
+  });
 }
 
 export function listPluginArtifactsUnderPath(
@@ -112,13 +109,11 @@ export function listPluginArtifactsUnderPath(
   directory: string,
   separator: string,
 ): PluginArtifactRow[] {
-  const pattern = directoryContentsPattern(directory, separator);
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(sql`${pluginArtifacts.path} LIKE ${pattern} ESCAPE '\\'`)
-    .orderBy(asc(pluginArtifacts.path), asc(pluginArtifacts.id))
-    .all();
+  const pattern = buildSubtreePattern(directory, separator);
+  return findManyRows(db, artifacts, {
+    where: sql`${artifacts.path} LIKE ${pattern} ESCAPE '\\'`,
+    orderBy: BY_PATH,
+  });
 }
 
 export function listPluginArtifactsAtOrUnderPath(
@@ -126,30 +121,24 @@ export function listPluginArtifactsAtOrUnderPath(
   directory: string,
   separator: string,
 ): PluginArtifactRow[] {
-  const pattern = directoryContentsPattern(directory, separator);
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(
-      or(
-        eq(pluginArtifacts.path, directory),
-        sql`${pluginArtifacts.path} LIKE ${pattern} ESCAPE '\\'`,
-      ),
-    )
-    .orderBy(asc(pluginArtifacts.path), asc(pluginArtifacts.id))
-    .all();
+  const pattern = buildSubtreePattern(directory, separator);
+  return findManyRows(db, artifacts, {
+    where: or(
+      eq(artifacts.path, directory),
+      sql`${artifacts.path} LIKE ${pattern} ESCAPE '\\'`,
+    ),
+    orderBy: BY_PATH,
+  });
 }
 
 export function listPluginArtifactsInGitCheckout(
   db: DbConnection,
   checkoutRoot: string,
 ): PluginArtifactRow[] {
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(eq(pluginArtifacts.gitCheckoutRoot, checkoutRoot))
-    .orderBy(asc(pluginArtifacts.path), asc(pluginArtifacts.id))
-    .all();
+  return findManyRows(db, artifacts, {
+    where: eq(artifacts.gitCheckoutRoot, checkoutRoot),
+    orderBy: BY_PATH,
+  });
 }
 
 export function listRecentPluginArtifacts(
@@ -157,59 +146,40 @@ export function listRecentPluginArtifacts(
   pluginId: string,
   limit: number,
 ): PluginArtifactRow[] {
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(
-      and(
-        eq(pluginArtifacts.pluginId, pluginId),
-        eq(pluginArtifacts.validationResult, "valid"),
-      ),
-    )
-    .orderBy(desc(pluginArtifacts.updatedAt), desc(pluginArtifacts.id))
-    .limit(limit)
-    .all();
+  return findManyRows(db, artifacts, {
+    where: allOf(
+      eq(artifacts.pluginId, pluginId),
+      eq(artifacts.validationResult, "valid"),
+    ),
+    orderBy: [desc(artifacts.updatedAt), desc(artifacts.id)],
+    limit,
+  });
 }
 
 export function getPluginArtifactByResolution(
   db: DbConnection,
   resolution:
     | {
-        sourceKind: "npm";
-        pluginId: string;
-        path: string;
-        version: string;
         integrity: string;
+        path: string;
+        pluginId: string;
+        sourceKind: "npm";
+        version: string;
       }
-    | { sourceKind: "git"; pluginId: string; path: string; commit: string },
+    | { commit: string; path: string; pluginId: string; sourceKind: "git" },
 ): PluginArtifactRow | undefined {
-  if (resolution.sourceKind === "npm") {
-    return db
-      .select()
-      .from(pluginArtifacts)
-      .where(
-        and(
-          eq(pluginArtifacts.sourceKind, "npm"),
-          eq(pluginArtifacts.pluginId, resolution.pluginId),
-          eq(pluginArtifacts.path, resolution.path),
-          eq(pluginArtifacts.npmResolvedVersion, resolution.version),
-          eq(pluginArtifacts.integrity, resolution.integrity),
-        ),
-      )
-      .get();
-  }
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(
-      and(
-        eq(pluginArtifacts.sourceKind, "git"),
-        eq(pluginArtifacts.pluginId, resolution.pluginId),
-        eq(pluginArtifacts.path, resolution.path),
-        eq(pluginArtifacts.gitResolvedCommit, resolution.commit),
-      ),
-    )
-    .get();
+  const filter = allOf(
+    eq(artifacts.sourceKind, resolution.sourceKind),
+    eq(artifacts.pluginId, resolution.pluginId),
+    eq(artifacts.path, resolution.path),
+    resolution.sourceKind === "npm"
+      ? allOf(
+          eq(artifacts.npmResolvedVersion, resolution.version),
+          eq(artifacts.integrity, resolution.integrity),
+        )
+      : eq(artifacts.gitResolvedCommit, resolution.commit),
+  );
+  return findOneRow(db, artifacts, filter) ?? undefined;
 }
 
 export function setPluginArtifactValidation(
@@ -218,21 +188,20 @@ export function setPluginArtifactValidation(
   validation:
     | {
         contentHash: string;
-        validationResult: "pending";
         validatedAt: null;
+        validationResult: "pending";
       }
     | {
         contentHash: string;
-        validationResult: "valid";
         validatedAt: number;
+        validationResult: "valid";
       },
 ): boolean {
   return (
-    db
-      .update(pluginArtifacts)
-      .set({ ...validation, updatedAt: Date.now() })
-      .where(eq(pluginArtifacts.id, id))
-      .run().changes > 0
+    updateManyRows(db, artifacts, eq(artifacts.id, id), {
+      ...validation,
+      updatedAt: Date.now(),
+    }) > 0
   );
 }
 
@@ -242,29 +211,25 @@ export function setPluginArtifactGitCheckoutRoot(
   checkoutRoot: string,
 ): boolean {
   return (
-    db
-      .update(pluginArtifacts)
-      .set({ gitCheckoutRoot: checkoutRoot, updatedAt: Date.now() })
-      .where(
-        and(
-          eq(pluginArtifacts.id, id),
-          eq(pluginArtifacts.sourceKind, "git"),
-          isNull(pluginArtifacts.gitCheckoutRoot),
-        ),
-      )
-      .run().changes > 0
+    updateManyRows(
+      db,
+      artifacts,
+      allOf(
+        eq(artifacts.id, id),
+        eq(artifacts.sourceKind, "git"),
+        isNull(artifacts.gitCheckoutRoot),
+      ),
+      { gitCheckoutRoot: checkoutRoot, updatedAt: Date.now() },
+    ) > 0
   );
 }
 
 export function deletePluginArtifact(db: DbConnection, id: string): boolean {
   return db.transaction((tx) => {
-    tx.update(installedPlugins)
-      .set({ activeArtifactId: null, updatedAt: Date.now() })
-      .where(eq(installedPlugins.activeArtifactId, id))
-      .run();
-    return (
-      tx.delete(pluginArtifacts).where(eq(pluginArtifacts.id, id)).run()
-        .changes > 0
-    );
+    updateManyRows(tx, installedPlugins, eq(installedPlugins.activeArtifactId, id), {
+      activeArtifactId: null,
+      updatedAt: Date.now(),
+    });
+    return deleteWhere(tx, artifacts, eq(artifacts.id, id)) > 0;
   });
 }

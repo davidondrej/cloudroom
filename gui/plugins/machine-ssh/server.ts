@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { SSH_CONNECTION_FAILED_EXIT_CODE, sshExecutor } from "./ssh.js";
 
@@ -22,7 +22,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export default async function machineSshPlugin(room: BbPluginApi): Promise<void> {
+export default async function machineSshPlugin(room: RoomPluginApi): Promise<void> {
   room.experimental_machines.register({
     id: "ssh",
     displayName: "SSH",

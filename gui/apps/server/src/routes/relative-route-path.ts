@@ -1,30 +1,26 @@
-import path from "node:path";
 import { ApiError } from "../errors.js";
 
-interface SafeRelativeRoutePath {
-  relativePath: string;
+const FORBIDDEN_RAW_CHARS = /[\0\\]/u;
+const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set(["", ".", ".."]);
+
+function isSafePosixRelativePath(candidate: string): boolean {
+  if (
+    candidate.length === 0 ||
+    candidate.startsWith("/") ||
+    FORBIDDEN_RAW_CHARS.test(candidate)
+  ) {
+    return false;
+  }
+  return candidate
+    .split("/")
+    .every((segment) => !FORBIDDEN_SEGMENTS.has(segment));
 }
 
-export function parseSafeRelativeRoutePath(
-  relativePath: string,
-): SafeRelativeRoutePath {
-  if (
-    relativePath.length === 0 ||
-    relativePath.includes("\0") ||
-    relativePath.includes("\\") ||
-    path.posix.isAbsolute(relativePath)
-  ) {
+export function parseSafeRelativeRoutePath(input: string): {
+  relativePath: string;
+} {
+  if (!isSafePosixRelativePath(input)) {
     throw new ApiError(400, "invalid_path", "Invalid file path");
   }
-
-  const segments = relativePath.split("/");
-  if (
-    segments.some(
-      (segment) => segment.length === 0 || segment === "." || segment === "..",
-    )
-  ) {
-    throw new ApiError(400, "invalid_path", "Invalid file path");
-  }
-
-  return { relativePath };
+  return { relativePath: input };
 }

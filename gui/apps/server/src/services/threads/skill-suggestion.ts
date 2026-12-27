@@ -13,16 +13,18 @@ import { similarThreads, type StartedThread } from "./skill-repeats.js";
 import { clip, purposeModels } from "./thread-purpose.js";
 
 // Skill suggestions (docs/scopes/skill-suggestions.md): when a thread finishes a job the user keeps asking for by hand,
-// the app offers to save it as a skill. Only for accounts in the bottom 20% by skills run per agent. A text match on
+// the app offers to save it as a skill. Only for accounts in the bottom 30% by skills run per agent. A text match on
 // this computer picks the look-alike threads for free; one small-model call, at most once a day, confirms them.
 
 const DAY = 86_400_000;
 const WINDOW_DAYS = 14;
 const RANK_EVERY_MS = 7 * DAY, RANK_RETRY_MS = 60 * 60_000, CARD_EVERY_MS = 7 * DAY;
-const MAX_ANSWERED = 300, MAX_CACHED_THREADS = 200;
+const MAX_ANSWERED = 300, MAX_CACHED_THREADS = 200, MAX_COMPARED = 1000;
 const NAME = /^[a-z0-9]+(-[a-z0-9]+){0,2}$/u;
 const FILE = "cloudroom-skill-suggestions.json";
 const HAND_STARTED = /^(phone_|[0-9a-f]{8}-[0-9a-f]{4}-)/u;
+/** What "Save as skill" sends, in David's words (2026-11-30). */
+const CREATE_SKILL_PROMPT = "turn what we're doing here into a new Agent Skill (either global or project-specific, whatever makes sense), so that the next time we're doing this process it's faster & smoother, and this skill auto-loads when relevant. keep the skill very short & focused.";
 
 export interface SkillSuggestion {
   /** The skill's name, like `release`. */
@@ -31,7 +33,7 @@ export interface SkillSuggestion {
   what: string;
   /** How many threads asked for this job, with this one. */
   count: number;
-  /** The message that asks this thread's agent to write the skill. */
+  /** The message "Save as skill" sends to this thread's agent. */
   prompt: string;
 }
 type Kept = { threadId: string; seq: number; suggestion: SkillSuggestion; threads: string[] };
@@ -51,7 +53,7 @@ async function readState(deps: AppDeps): Promise<State> {
 }
 const writeState = (deps: AppDeps, state: State) => writeFile(file(deps), JSON.stringify(state), { mode: 0o600 });
 
-/** Whether the website ranks this account in the bottom 20%. Asked once a week; a failed ask waits an hour. */
+/** Whether the website ranks this account in the bottom 30%. Asked once a week; a failed ask waits an hour. */
 async function inBottom(deps: AppDeps, state: State, now: number): Promise<boolean> {
   const account = await cloudroom(deps).sandboxes.account().catch(() => null);
   if (!account) return false;
@@ -65,17 +67,19 @@ async function inBottom(deps: AppDeps, state: State, now: number): Promise<boole
   return bottom;
 }
 
-/** Top-level threads a person started in the app since `since` and never ran a skill in, newest first. Loop runs, forks and threads agents or scripts started are left out. */
-export function startedThreads(db: DbConnection, since: number): StartedThread[] {
+/** Top-level threads a person started in the app since `since` and never ran a skill in, newest first. Loop runs, forks and threads agents or scripts started are left out.
+ *  Reads only `threadId`, or the newest MAX_COMPARED: a script started 25,000 in 8 days, and reading them all blocked the server for 20 s (F#10648). */
+export function startedThreads(db: DbConnection, since: number, threadId?: string): StartedThread[] {
   const rows = db.all<{ id: string; title: string | null; data: string | null; skill: number; cloudStart: string | null }>(sql`
     SELECT t.id AS id, coalesce(t.title, t.title_fallback) AS title,
       (SELECT c.start_request_id FROM cloudroom_threads AS c WHERE c.thread_id = t.id) AS cloudStart,
       (SELECT e.data FROM events AS e WHERE e.thread_id = t.id AND e.type = 'client/turn/requested' ORDER BY e.sequence LIMIT 1) AS data,
       EXISTS (SELECT 1 FROM events AS e, json_each(e.data, '$.input') AS item, json_each(item.value, '$.mentions') AS mention
         WHERE e.thread_id = t.id AND e.type = 'client/turn/requested' AND json_extract(mention.value, '$.resource.source') = 'skill') AS skill
-    FROM threads AS t
-    WHERE t.created_at >= ${since} AND t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.visibility = 'visible'
-      AND t.origin_kind IS NULL AND t.origin_plugin_id IS NULL
+    FROM (SELECT * FROM threads
+      WHERE created_at >= ${since} AND parent_thread_id IS NULL AND deleted_at IS NULL AND visibility = 'visible'
+        AND origin_kind IS NULL AND origin_plugin_id IS NULL ${threadId ? sql`AND id = ${threadId}` : sql``}
+      ORDER BY created_at DESC LIMIT ${MAX_COMPARED}) AS t
     ORDER BY t.created_at DESC
   `);
   return rows.flatMap((row) => {
@@ -114,11 +118,10 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
   if (state.kept?.threadId === threadId) return state.kept.suggestion;
   // At most one card a week and one model call a day.
   if (now - state.shownAt < CARD_EVERY_MS || now - state.checkedAt < DAY || !(await inBottom(deps, state, now))) return null;
-  const answered = new Set(state.answered);
-  const started = startedThreads(deps.db, now - WINDOW_DAYS * DAY).filter((thread) => !answered.has(thread.id));
-  const mine = started.find((thread) => thread.id === threadId);
-  if (!mine) return null;
-  const alike = similarThreads(mine, started.filter((thread) => thread !== mine));
+  const since = now - WINDOW_DAYS * DAY, answered = new Set(state.answered);
+  const [mine] = startedThreads(deps.db, since, threadId);
+  if (!mine || answered.has(threadId)) return null;
+  const alike = similarThreads(mine, startedThreads(deps.db, since).filter((thread) => thread.id !== threadId && !answered.has(thread.id)));
   if (alike.length < 2) return null;
   const models = await purposeModels(deps, null);
   if (!models) return null;
@@ -133,6 +136,7 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
     maxAttempts: INFERENCE_POLICY.skillSuggestion.maxAttempts,
     primaryModel: models.primary,
     fallbackModel: models.fallback,
+    priority: "background",
     prompt: renderTemplate("detectRepeatWorkflow", {
       threads: threads.map((thread, index) => `${index + 1}. Title: ${clip(thread.title, 120)}\n   First message: ${clip(thread.prompt, 500)}`).join("\n"),
     }),
@@ -146,7 +150,7 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
   if (!answer?.repeat || same[0] !== mine || same.length < 3 || !NAME.test(name) || !what) return null;
   const suggestion: SkillSuggestion = {
     name, what, count: same.length,
-    prompt: renderTemplate("createSkillFromRepeats", { name, what, threads: same.slice(1).map((thread) => `- ${thread.id}: ${clip(thread.title, 80)}`).join("\n") }),
+    prompt: CREATE_SKILL_PROMPT,
   };
   state.kept = { threadId, seq, suggestion, threads: same.map((thread) => thread.id) };
   await writeState(deps, state);

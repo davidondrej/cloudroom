@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  isStandaloneBuiltinClearCommand,
-  isStandaloneBuiltinCompactCommand,
-} from "../src/shared-types.js";
+import { isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand } from "../src/prompts.js";
 import type { PromptInput, PromptMentionCommandOrigin } from "../src/index.js";
 
 function promptCommandInput(

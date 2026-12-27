@@ -1,9 +1,17 @@
+import { LOOP_GRANT_ENV, loopGrant } from "@cloudroom/config/caller-proof";
 import {
   providerLoginEnvironment,
   resolveHostEnvironment,
   mergeHostAndProviderEnvironment,
 } from "../hosts/host-environment.js";
-import { getAppSettings, getEnvironment, getHost, getProject } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getEnvironment,
+  getHost,
+  getProject,
+  type EnvironmentRow,
+  type ProjectRow,
+} from "@cloudroom/db";
 import { stripGitUrlCredentials } from "@cloudroom/domain";
 import type {
   DynamicTool,
@@ -21,6 +29,16 @@ import type { LoggedWorkSessionDeps } from "../../types.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
 import { requireLiveThreadStoragePath } from "./thread-storage.js";
 import {
+  ASK_USER_QUESTION_TOOL_NAME,
+  isMachineAllowedPluginAgentTool,
+} from "../../machine-access-guard.js";
+import {
+  isPrimaryHost,
+  readPrimaryHostIdFromDataDir,
+} from "../hosts/primary-host.js";
+import type { PluginAgentConfigurationContext } from "../plugins/plugin-api.js";
+import { daemonSpokeSince, silentDaemonSession } from "../hosts/online-rpc.js";
+import {
   listPluginAgentTools,
   listPluginInstructionContributions,
   getPluginSkillRootContributions,
@@ -31,6 +49,7 @@ import { discoverPluginSkillIds } from "../skills/injected-skills.js";
 import { resolveWorkspaceProjectSkills } from "../skills/workspace-skills.js";
 import { resolveSharedSkills } from "../skills/shared-skills.js";
 import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL } from "./thread-environment-directory.js";
+import { buildConnectorToolContributions, resolveConnectedConnectorNames } from "./thread-connectors.js";
 import {
   DATA_DIR_AGENT_INSTRUCTIONS_RELATIVE_PATH,
   WORKSPACE_AGENT_INSTRUCTIONS_RELATIVE_PATH,
@@ -42,12 +61,63 @@ import { resolveDeprecatedWorkspaceProvisionType } from "../environments/environ
 import {
   cloudroomSystemPrompt,
   CUSTOM_INSTRUCTIONS_PLUGIN_ID,
+  EMPTY_PLUGIN_METADATA,
   pluginInstructionMaxChars,
+  pluginInstructionMetadata,
 } from "./custom-instructions.js";
 
 // Claude Code's native question tool and the ask-user-question plugin tool
-// share this name, so one setting hides question cards for every provider.
-const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+// share ASK_USER_QUESTION_TOOL_NAME, so one setting hides question cards for every provider.
+
+export function buildPluginAgentConfigurationContext(args: {
+  environment: EnvironmentRow;
+  host: { id: string; name: string };
+  model: string;
+  project: ProjectRow;
+  providerRegistry: LoggedWorkSessionDeps["providerRegistry"];
+  thread: Thread;
+}): Omit<PluginAgentConfigurationContext, "pluginMetadata"> {
+  return {
+    thread: {
+      id: args.thread.id,
+      title: args.thread.title,
+      parentThreadId: args.thread.parentThreadId,
+      sourceThreadId: args.thread.sourceThreadId,
+    },
+    project: {
+      id: args.project.id,
+      kind: args.project.kind,
+      name: args.project.name,
+      // Plugins never see a legacy row's username or token (#2190).
+      gitRemoteUrl:
+        args.project.gitRemoteUrl &&
+        stripGitUrlCredentials(args.project.gitRemoteUrl),
+    },
+    environment: {
+      id: args.environment.id,
+      name: args.environment.name,
+      path: args.environment.path,
+      branchName: args.environment.branchName,
+      workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
+        args.environment.environmentProviderId,
+      ),
+    },
+    host: { id: args.host.id, name: args.host.name },
+    provider: {
+      id: args.thread.providerId,
+      model: args.model,
+      capabilities: {
+        supportsNativeUserQuestion:
+          args.providerRegistry.get(args.thread.providerId)?.info.capabilities
+            .supportsNativeUserQuestion ?? false,
+      },
+    },
+    origin: {
+      kind: args.thread.originKind,
+      pluginId: args.thread.originPluginId,
+    },
+  };
+}
 
 const UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS =
   "If the user asks you to move this thread to a new worktree, run `room-cli thread worktree --carry <the uncommitted files this thread changed>` and end your turn—Cloudroom moves the thread and resumes you there automatically (never carry other agents' files or create a worktree yourself). If they ask to move it to another existing checkout or directory, make sure it exists, then call `update_environment_directory` with its absolute path. After it succeeds, stop work in the current turn; future turns will run in the updated environment. If they ask to move it to another Cloudroom project, run `room-cli thread move --self --project PROJECT` and end your turn.";
@@ -62,8 +132,19 @@ export interface ThreadRuntimeCommandEnvironment {
 interface ResolveThreadRuntimeCommandConfigArgs {
   environment: ThreadRuntimeCommandEnvironment;
   model: string;
+  /** A message to a running agent: a slow host gets the thread's last config instead. */
+  reuseLastIfSlow?: boolean;
   thread: Thread;
 }
+
+// A busy host can take 30 s per file scan, and a message to a running agent
+// waited on all of them before it was even saved (#3493).
+const REUSE_LAST_CONFIG_AFTER_MS = 5_000;
+const LAST_CONFIGS_MAX = 100;
+const lastConfigs = new Map<
+  string,
+  { at: number; config: ResolvedThreadRuntimeCommandConfig; key: string }
+>();
 
 export interface ResolvedThreadRuntimeCommandConfig {
   contributedEnv: HostDaemonContributedEnvEntry[];
@@ -96,6 +177,7 @@ interface DynamicToolContribution {
 
 function resolveDynamicTools(
   pluginTools: ReturnType<typeof listPluginAgentTools>,
+  connectedConnectors: string[],
 ): DynamicToolContribution[] {
   return [
     {
@@ -103,6 +185,7 @@ function resolveDynamicTools(
       instructions: UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS,
       pluginId: null,
     },
+    ...buildConnectorToolContributions(connectedConnectors),
     ...pluginTools.map((contribution) => ({
       tool: contribution.tool,
       instructions: contribution.instructions,
@@ -111,7 +194,62 @@ function resolveDynamicTools(
   ];
 }
 
+/** The thread's config as read now. With `reuseLastIfSlow`, a read that takes over 5 s gives the config the thread
+ *  last got for the same place and model, if the daemon has spoken since the read began; the read still finishes and
+ *  serves the next one. A failed read fails. */
 export async function resolveThreadRuntimeCommandConfig(
+  deps: LoggedWorkSessionDeps,
+  args: ResolveThreadRuntimeCommandConfigArgs,
+): Promise<ResolvedThreadRuntimeCommandConfig> {
+  const threadId = args.thread.id;
+  const key = JSON.stringify([
+    args.thread.providerId,
+    args.thread.projectId,
+    args.environment.id,
+    args.environment.hostId,
+    args.environment.path,
+    args.model,
+  ]);
+  const at = Date.now();
+  const read = readThreadRuntimeCommandConfig(deps, args).then((config) => {
+    // An older read that ends late never replaces a newer one.
+    if ((lastConfigs.get(threadId)?.at ?? at) <= at) {
+      lastConfigs.delete(threadId);
+      lastConfigs.set(threadId, { at, config, key });
+      const oldest = lastConfigs.keys().next().value;
+      if (lastConfigs.size > LAST_CONFIGS_MAX && oldest !== undefined)
+        lastConfigs.delete(oldest);
+    }
+    return config;
+  });
+  const last = lastConfigs.get(threadId);
+  const hostId = args.environment.hostId;
+  // A silent daemon wouldn't take the turn either, so the send waits for the
+  // read and its error queues the message instead of losing it.
+  if (
+    !args.reuseLastIfSlow ||
+    last?.key !== key ||
+    silentDaemonSession(deps, hostId) !== null
+  ) {
+    return read;
+  }
+  read.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read,
+      new Promise<ResolvedThreadRuntimeCommandConfig>((resolve) => {
+        timer = setTimeout(() => {
+          if (daemonSpokeSince(deps, hostId, at)) resolve(last.config);
+        }, REUSE_LAST_CONFIG_AFTER_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readThreadRuntimeCommandConfig(
   deps: LoggedWorkSessionDeps,
   args: ResolveThreadRuntimeCommandConfigArgs,
 ): Promise<ResolvedThreadRuntimeCommandConfig> {
@@ -150,62 +288,35 @@ export async function resolveThreadRuntimeCommandConfig(
     skillTreeRegistry: deps.skillTreeRegistry,
   });
   const conditionalConfiguration = await resolvePluginAgentConfiguration({
-    context: {
-      thread: {
-        id: args.thread.id,
-        title: args.thread.title,
-        parentThreadId: args.thread.parentThreadId,
-        sourceThreadId: args.thread.sourceThreadId,
-      },
-      project: {
-        id: project.id,
-        kind: project.kind,
-        name: project.name,
-        // Plugins never see a legacy row's username or token (#2190).
-        gitRemoteUrl:
-          project.gitRemoteUrl && stripGitUrlCredentials(project.gitRemoteUrl),
-      },
-      environment: {
-        id: environment.id,
-        name: environment.name,
-        path: environment.path,
-        branchName: environment.branchName,
-        workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
-          environment.environmentProviderId,
-        ),
-      },
-      host: { id: host.id, name: host.name },
-      provider: {
-        id: args.thread.providerId,
-        model: args.model,
-        capabilities: {
-          supportsNativeUserQuestion:
-            deps.providerRegistry.get(args.thread.providerId)?.info.capabilities
-              .supportsNativeUserQuestion ?? false,
-        },
-      },
-      origin: {
-        kind: args.thread.originKind,
-        pluginId: args.thread.originPluginId,
-      },
-    },
+    context: buildPluginAgentConfigurationContext({
+      environment,
+      host,
+      model: args.model,
+      project,
+      providerRegistry: deps.providerRegistry,
+      thread: args.thread,
+    }),
     skillIdsByPlugin,
   });
   const contributedEnv = mergeHostAndProviderEnvironment(
     [
+      // This app's `~/.deepapi` exists only on this computer, so other computers' threads get the key here (#3119).
+      // A machine setting of the same name comes later and wins.
+      ...(readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ===
+      host.id
+        ? []
+        : cloudroom(deps).sandboxes.deepapiEnvironment()),
       ...(await resolveHostEnvironment(deps, {
         hostId: host.id,
         projectId: project.id,
       })),
-      ...(args.thread.providerId === "codex"
-        ? await cloudroom(deps).codexAccounts.environment()
-        : []),
     ],
     await providerLoginEnvironment(deps, {
       hostId: host.id,
       providerId: args.thread.providerId,
       threadId: args.thread.id,
       projectId: project.id,
+      ...(args.model ? { model: args.model } : {}),
     }),
   );
   const injectedSkillSources = resolveSkillCatalog(deps, {
@@ -217,19 +328,56 @@ export async function resolveThreadRuntimeCommandConfig(
     deps.logger,
     deps.config.dataDir,
   );
+  const primaryHost = isPrimaryHost(deps, host.id);
+  // Its sandboxed commands can't prove, so its loop run's report and self-archive go by this grant (#5023).
+  const grant = primaryHost
+    ? loopGrant(deps.config.dataDir, args.thread.id)
+    : null;
+  if (grant !== null) {
+    contributedEnv.push({
+      name: LOOP_GRANT_ENV,
+      value: grant,
+      reason: "Lets room-cli report this thread's loop run from a sandbox",
+      source: { core: "machine-environment" },
+    });
+  }
   const questionsEnabled = getAppSettings(deps.db).agentQuestionsEnabled;
+  const connectedConnectors = primaryHost
+    ? await resolveConnectedConnectorNames(deps)
+    : [];
+  const eligiblePluginTools = conditionalConfiguration.tools.filter(
+    (contribution) => {
+      if (
+        !primaryHost &&
+        !isMachineAllowedPluginAgentTool(
+          contribution.pluginId,
+          contribution.tool.name,
+        )
+      ) {
+        return false;
+      }
+      if (
+        !questionsEnabled &&
+        contribution.tool.name === ASK_USER_QUESTION_TOOL_NAME
+      ) {
+        return false;
+      }
+      return true;
+    },
+  );
   const dynamicToolContributions = resolveDynamicTools(
-    questionsEnabled
-      ? conditionalConfiguration.tools
-      : conditionalConfiguration.tools.filter(
-          (contribution) =>
-            contribution.tool.name !== ASK_USER_QUESTION_TOOL_NAME,
-        ),
+    eligiblePluginTools,
+    connectedConnectors,
   );
   const dynamicTools = dynamicToolContributions.map(
     (contribution) => contribution.tool,
   );
-  const systemPrompt = cloudroomSystemPrompt(deps.db, "local");
+  const systemPrompt = cloudroomSystemPrompt(deps.db, "local", {
+    uncensored: args.thread.providerId === "uncensored",
+    free: cloudroom(deps).sandboxes.currentPlan() === "free",
+    harness: args.thread.providerId,
+    model: args.model,
+  });
   const instructionSections: string[] = systemPrompt ? [systemPrompt] : [];
   for (const contribution of dynamicToolContributions) {
     if (!contribution.instructions) continue;
@@ -242,13 +390,21 @@ export async function resolveThreadRuntimeCommandConfig(
       );
     }
   }
-  for (const contribution of listPluginInstructionContributions()) {
-    if (contribution.pluginId === CUSTOM_INSTRUCTIONS_PLUGIN_ID) continue;
+  const instructionContributions = listPluginInstructionContributions().filter(
+    ({ pluginId }) => pluginId !== CUSTOM_INSTRUCTIONS_PLUGIN_ID,
+  );
+  const instructionMetadata = pluginInstructionMetadata(
+    deps.db,
+    args.thread.id,
+    instructionContributions.map(({ pluginId }) => pluginId),
+  );
+  for (const contribution of instructionContributions) {
     let text: string | null;
     try {
       text = contribution.provider({
         threadId: args.thread.id,
         projectId: args.thread.projectId,
+        pluginMetadata: instructionMetadata.get(contribution.pluginId) ?? EMPTY_PLUGIN_METADATA,
       });
     } catch (error) {
       deps.logger.warn(

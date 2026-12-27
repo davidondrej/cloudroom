@@ -7,5 +7,6 @@
     "rootDir": "../../..",
     "types": ["node"]
   },
-  "include": ["scripts", "src", "test", "tests", "fixtures", "stories"]
+  "include": ["scripts", "src", "test", "tests", "fixtures", "stories"],
+  "exclude": ["test/fixtures/**"]
 }

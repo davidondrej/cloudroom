@@ -2,65 +2,50 @@ import type {
   PendingInteraction,
   PendingInteractionUserQuestionQuestion,
 } from "@cloudroom/domain";
-import {
-  isApprovalPendingInteractionPayload,
-  isUserQuestionPendingInteractionPayload,
-} from "@cloudroom/domain";
 import { assertNever } from "./assert-never.js";
 import { describePendingInteractionToolUse } from "./pending-interaction-tool-use.js";
-
-interface FormatPendingInteractionSummaryArgs {
-  interaction: PendingInteraction;
-}
-
-interface FormatPendingInteractionUserQuestionOptionLabelArgs {
-  question: PendingInteractionUserQuestionQuestion;
-  value: string;
-}
 
 export function formatPendingInteractionUserQuestionOptionLabel({
   question,
   value,
-}: FormatPendingInteractionUserQuestionOptionLabelArgs): string {
+}: {
+  question: PendingInteractionUserQuestionQuestion;
+  value: string;
+}): string {
   return (
     question.options?.find((option) => option.value === value)?.label ?? value
   );
 }
 
-export function formatPendingInteractionSummary(
-  args: FormatPendingInteractionSummaryArgs,
-): string {
-  const { interaction } = args;
-
-  if (isUserQuestionPendingInteractionPayload(interaction.payload)) {
-    return interaction.payload.questions[0]?.prompt ?? "User answer requested";
+export function formatPendingInteractionSummary({
+  interaction,
+}: {
+  interaction: PendingInteraction;
+}): string {
+  const { payload } = interaction;
+  if (payload.kind === "user_question") {
+    return payload.questions[0]?.prompt ?? "User answer requested";
+  }
+  if (payload.kind !== "approval") {
+    return payload.title;
+  }
+  if (payload.reason) {
+    return payload.reason;
   }
 
-  if (!isApprovalPendingInteractionPayload(interaction.payload)) {
-    return interaction.payload.title;
-  }
-
-  if (interaction.payload.reason) {
-    return interaction.payload.reason;
-  }
-
-  switch (interaction.payload.subject.kind) {
+  const { subject } = payload;
+  switch (subject.kind) {
     case "command":
-      return interaction.payload.subject.command;
+      return subject.command;
     case "file_change":
       return "File changes pending approval";
     case "plan":
       return "Plan ready for review";
     case "tool_use":
-      return describePendingInteractionToolUse({
-        ...interaction.payload,
-        subject: interaction.payload.subject,
-      }).title;
+      return describePendingInteractionToolUse({ ...payload, subject }).title;
     case "permission_grant":
-      break;
+      return subject.toolName ?? "Permission request";
     default:
-      return assertNever(interaction.payload.subject);
+      return assertNever(subject);
   }
-
-  return interaction.payload.subject.toolName ?? "Permission request";
 }

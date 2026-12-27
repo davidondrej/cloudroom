@@ -237,6 +237,23 @@ export function Environment() {
           />
         </RowStage>
       </StoryRow>
+      <StoryRow label="kept on disk">
+        <RowStage>
+          <EnvironmentRow
+            thread={makeThread()}
+            environment={makeEnvironment({
+              lifecycle: {
+                phase: "retiring",
+                keepReason:
+                  "Its own ignored files are over 200 MB, too big to save automatically. Deleting the thread removes them",
+                retireAt: Date.now() + 3_600_000,
+                teardown: null,
+              },
+            })}
+            environmentDisplayHost={localEnvironmentDisplayHost}
+          />
+        </RowStage>
+      </StoryRow>
     </StoryCard>
   );
 }

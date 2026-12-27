@@ -1,8 +1,8 @@
 export type {
   CallerExecutionInputSource,
-  ContextSnapshot,
   ContextCategory,
   ContextEntry,
+  ContextSnapshot,
   GitBranchSelection,
   JsonValue,
   PermissionMode,
@@ -20,19 +20,42 @@ export type {
   WorkspaceArgs,
 } from "@cloudroom/server-contract";
 
-export type * from "./realtime.js";
+export type {
+  BbRealtime,
+  BbRealtimeCallback,
+  BbRealtimeConnectionEvent,
+  BbRealtimeConnectionState,
+  BbRealtimeEventMap,
+  BbRealtimeEventName,
+  BbRealtimeSubscribeArgs,
+  BbRealtimeSubscribeArgsUnion,
+  BbRealtimeUnsubscribe,
+  EnvironmentRealtimeEvent,
+  EnvironmentRealtimeSubscribeArgs,
+  HostRealtimeEvent,
+  HostRealtimeSubscribeArgs,
+  ProjectRealtimeEvent,
+  ProjectRealtimeSubscribeArgs,
+  RealtimeConnectionSubscribeArgs,
+  RoomRealtime,
+  RoomRealtimeCallback,
+  RoomRealtimeConnectionEvent,
+  RoomRealtimeConnectionState,
+  RoomRealtimeEventMap,
+  RoomRealtimeEventName,
+  RoomRealtimeSubscribeArgs,
+  RoomRealtimeSubscribeArgsUnion,
+  RoomRealtimeUnsubscribe,
+  SystemConfigRealtimeSubscribeArgs,
+  SystemRealtimeEvent,
+  SystemRealtimeSubscribeArgs,
+  ThreadRealtimeEvent,
+  ThreadRealtimeSubscribeArgs,
+} from "./ws-realtime.js";
+
 export type * from "./areas/cloudroom.js";
-export type * from "./areas/environments.js";
-export type * from "./areas/files.js";
 export type * from "./areas/guide.js";
-export type * from "./areas/hosts.js";
-export type * from "./areas/plugins.js";
-export type * from "./areas/projects.js";
-export type * from "./areas/providers.js";
-export type * from "./areas/status.js";
-export type * from "./areas/system.js";
-export type * from "./areas/terminals.js";
-export type * from "./areas/theme.js";
-export type * from "./areas/thread-sections.js";
+export type * from "./areas/workspace.js";
+export type * from "./areas/platform.js";
+export type * from "./areas/extensions.js";
 export type * from "./areas/threads.js";
-export type * from "./areas/desktop-browsers.js";

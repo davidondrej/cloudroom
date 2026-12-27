@@ -6,7 +6,7 @@ import type { DiffFileContentsResult, RequestDiffFileContents } from "@/componen
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
-} from "@/lib/code-overflow-mode";
+} from "@/lib/diffs/worker-gate";
 import { GitDiffToolbar } from "@/components/diff/diff-panel";
 import type { GitDiffDisplayMode, GitDiffSelectionOption } from "@/components/diff/diff-store";
 import {

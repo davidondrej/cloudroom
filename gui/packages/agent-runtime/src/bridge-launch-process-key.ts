@@ -1,54 +1,59 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import type { AgentRuntimeBridgeLaunch } from "./types.js";
 
-type StableJsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | StableJsonValue[]
-  | { [key: string]: StableJsonValue };
-
-function toStableJsonValue(value: unknown): StableJsonValue {
+function feedCanonicalJson(hash: Hash, value: unknown): void {
   if (
     value === null ||
-    typeof value === "string" ||
+    typeof value === "boolean" ||
     typeof value === "number" ||
-    typeof value === "boolean"
+    typeof value === "string"
   ) {
-    return value;
+    hash.update(JSON.stringify(value));
+    return;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => toStableJsonValue(item));
+    hash.update("[");
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hash.update(",");
+      feedCanonicalJson(hash, value[i]);
+    }
+    hash.update("]");
+    return;
   }
   if (typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter((entry) => entry[1] !== undefined)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, entryValue]) => [key, toStableJsonValue(entryValue)]),
-    );
+    const keys = Object.keys(value as Record<string, unknown>)
+      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+      .sort((a, b) => a.localeCompare(b));
+    hash.update("{");
+    for (let i = 0; i < keys.length; i += 1) {
+      if (i > 0) hash.update(",");
+      const key = keys[i]!;
+      hash.update(JSON.stringify(key));
+      hash.update(":");
+      feedCanonicalJson(hash, (value as Record<string, unknown>)[key]);
+    }
+    hash.update("}");
+    return;
   }
   throw new Error(`Cannot fingerprint value of type ${typeof value}.`);
 }
 
-function fingerprintStableJson(value: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify(toStableJsonValue(value)))
-    .digest("hex")
-    .slice(0, 16);
-}
-
-type BridgeLaunchProcessKeyInput = Pick<
+type BridgeLaunchFingerprintSource = Pick<
   AgentRuntimeBridgeLaunch,
   "capabilities" | "providerOptions"
-> & { source: Pick<AgentRuntimeBridgeLaunch["source"], "digest"> };
+> & {
+  source: Pick<AgentRuntimeBridgeLaunch["source"], "digest">;
+};
 
 export function bridgeLaunchProcessKey(
-  bridgeLaunch: BridgeLaunchProcessKeyInput,
+  launch: BridgeLaunchFingerprintSource,
 ): string {
-  return `${bridgeLaunch.source.digest.slice(0, 16)}.${fingerprintStableJson({
-    capabilities: bridgeLaunch.capabilities,
-    providerOptions: bridgeLaunch.providerOptions,
-  })}`;
+  const hasher = createHash("sha256");
+  feedCanonicalJson(hasher, {
+    capabilities: launch.capabilities,
+    providerOptions: launch.providerOptions,
+  });
+  const configHash = hasher.digest("hex").slice(0, 16);
+  const artifactPrefix = launch.source.digest.slice(0, 16);
+  return `${artifactPrefix}.${configHash}`;
 }

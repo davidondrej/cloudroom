@@ -2,10 +2,12 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { runInstallCommand } from "./install-sources.js";
 
+const UNTRUSTED_RC_FILES = [".npmrc", ".yarnrc", ".yarnrc.yml"] as const;
+
 export async function installGitDependencies(rootDir: string): Promise<void> {
-  for (const name of [".npmrc", ".yarnrc", ".yarnrc.yml"]) {
-    await rm(join(rootDir, name), { force: true });
-  }
+  await Promise.all(
+    UNTRUSTED_RC_FILES.map((file) => rm(join(rootDir, file), { force: true })),
+  );
   await runInstallCommand("npm", [
     "install",
     "--prefix",

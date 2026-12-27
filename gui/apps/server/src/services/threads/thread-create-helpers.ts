@@ -1,21 +1,19 @@
-import { createHash } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import {
   createThread,
   events,
   getEnvironment,
   getThreadSectionById,
-  getProjectSourceByHost,
   getProject,
   getThread,
   isSqliteForeignKeyConstraint,
   queuedThreadMessages,
 } from "@cloudroom/db";
+import { requestThreadId } from "@cloudroom/config/spawn-request";
 import type { DbNotifier } from "@cloudroom/db";
 import type { HostDaemonCommand } from "@cloudroom/host-daemon-contract";
 import {
-  GENERATED_ID_ALPHABET,
-  GENERATED_ID_SUFFIX_LENGTH,
+  followModel,
   isValidGitBranchName,
   type LocalPathProjectSource,
   type PromptInput,
@@ -23,6 +21,10 @@ import {
 } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import {
+  getCachedProjectSourceByHost,
+  type CheckoutInspectionCache,
+} from "../environments/provider-availability.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { uploadedAttachmentName } from "../projects/attachments.js";
 import type {
@@ -70,13 +72,20 @@ export function requireSourceForHost(
   deps: Pick<AppDeps, "db">,
   projectId: string,
   hostId: string,
+  checkoutInspectionCache?: CheckoutInspectionCache,
 ): LocalPathProjectSource {
-  const source = getProjectSourceByHost(deps.db, projectId, hostId);
+  const source = getCachedProjectSourceByHost(deps.db, {
+    ...(checkoutInspectionCache !== undefined
+      ? { cache: checkoutInspectionCache }
+      : {}),
+    hostId,
+    projectId,
+  });
   if (!source || source.type !== "local_path") {
     throw new ApiError(
       409,
       "invalid_request",
-      "No project source configured for this host",
+      `No project source configured for this host. Add one with \`room-cli project source add ${projectId} --machine ${hostId} --path <path>\`.`,
     );
   }
   return source;
@@ -108,18 +117,6 @@ export function buildEnvironmentProvisionCommand(
         ? args.hookBaseBranch
         : null,
   };
-}
-
-/** A Local spawn's request ID names its thread within its project, so a retry
- *  after an unanswered request finds that thread instead of a duplicate (#860). */
-export function requestThreadId(projectId: string, requestId: string): string {
-  const digest = createHash("sha256")
-    .update(`spawn:${projectId}:${requestId}`)
-    .digest();
-  const suffix = [...digest.subarray(0, GENERATED_ID_SUFFIX_LENGTH)].map(
-    (byte) => GENERATED_ID_ALPHABET[byte % GENERATED_ID_ALPHABET.length],
-  );
-  return `thr_${suffix.join("")}`;
 }
 
 /** What a spawn asked for. A missing field was not given, so it never conflicts. */
@@ -172,6 +169,38 @@ export function spawnIntent(
   };
 }
 
+const SPAWN_REQUESTED_FAMILY_LIMIT = 1_000;
+/** Remembers whether a thread created in this process asked for a bare family name (`"sol"`) or an exact ID (`null`). */
+const spawnRequestedFamilyByThread = new Map<string, string | null>();
+
+export function isBareFamilyModel(
+  providerId: string | null | undefined,
+  model: string | null | undefined,
+): model is string {
+  return (
+    typeof model === "string" &&
+    (providerId === "codex" || providerId === "acp-antigravity") &&
+    /^[a-z]+$/u.test(model)
+  );
+}
+
+export function rememberSpawnModelRequest(
+  threadId: string,
+  requestedFamily: string | null,
+): void {
+  spawnRequestedFamilyByThread.delete(threadId);
+  spawnRequestedFamilyByThread.set(threadId, requestedFamily);
+  while (spawnRequestedFamilyByThread.size > SPAWN_REQUESTED_FAMILY_LIMIT) {
+    const oldest = spawnRequestedFamilyByThread.keys().next().value;
+    if (oldest === undefined) break;
+    spawnRequestedFamilyByThread.delete(oldest);
+  }
+}
+
+export function forgetSpawnModelRequest(threadId: string): void {
+  spawnRequestedFamilyByThread.delete(threadId);
+}
+
 /** What the thread saved. A canceled scheduled first message leaves only the thread's own fields. */
 export function savedSpawnIntent(
   deps: Pick<AppDeps, "db">,
@@ -208,10 +237,13 @@ export function savedSpawnIntent(
       : null;
   // A fork's first saved turn may be its source's copied history.
   const fork = thread.originKind !== null;
+  const recordedFamily = spawnRequestedFamilyByThread.get(thread.id);
   return {
     prompt: fork ? undefined : promptKey(first?.input ?? []),
     providerId: thread.providerId,
-    model: fork ? undefined : first?.execution?.model,
+    model: fork
+      ? undefined
+      : (recordedFamily ?? first?.execution?.model),
     reasoningLevel: fork ? undefined : first?.execution?.reasoningLevel,
     hostId:
       thread.environmentId === null
@@ -225,11 +257,29 @@ export function savedSpawnIntent(
 export function spawnConflicts(
   retry: SpawnIntent,
   first: SpawnIntent,
+  options?: { allowRestartedFamilyMatch?: boolean },
 ): boolean {
   return Object.entries(retry).some(([key, value]) => {
     const saved = first[key as keyof SpawnIntent];
-    return value !== undefined && saved !== undefined && value !== saved;
+    if (value === undefined || saved === undefined || value === saved) {
+      return false;
+    }
+    if (
+      key === "model" &&
+      options?.allowRestartedFamilyMatch &&
+      typeof value === "string" &&
+      typeof saved === "string" &&
+      isBareFamilyModel(first.providerId, value) &&
+      followModel(value, [saved]) === saved
+    ) {
+      return false;
+    }
+    return true;
   });
+}
+
+export function hasRecordedSpawnModelRequest(threadId: string): boolean {
+  return spawnRequestedFamilyByThread.has(threadId);
 }
 
 export function requestConflict(message = "with different content"): ApiError {
@@ -266,6 +316,7 @@ export function createThreadRecord(
       providerId: args.request.providerId,
       title: args.request.title ?? null,
       titleFallback: args.request.titleFallback,
+      pinned: args.request.pinned,
       sectionId,
       parentThreadId: args.request.parentThreadId ?? null,
       sourceThreadId: args.request.sourceThreadId ?? null,
@@ -273,6 +324,7 @@ export function createThreadRecord(
       originPluginId: args.request.originPluginId ?? null,
       pluginMetadata: args.request.pluginMetadata,
       visibility: args.request.visibility,
+      serviceTierOverride: args.request.serviceTier,
       createdAt: args.createdAt,
       latestAttentionAt: args.latestAttentionAt,
       // Every thread starts `pending`, with no exception to parameterise.

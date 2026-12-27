@@ -125,7 +125,7 @@ function defaultThreadInput(text: string): CreateThreadRequest["input"] {
 }
 
 function defaultModelForProvider(providerId: string): string {
-  return listPreferredTestModels(providerId)[0] ?? `${providerId}-model`;
+  return listPreferredTestModels(providerId)[0] ?? "fake-model";
 }
 
 function toWorkspaceArgs(

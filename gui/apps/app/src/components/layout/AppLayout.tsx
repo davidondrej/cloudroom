@@ -3,12 +3,20 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { pluginCommandId } from "@cloudroom/domain";
 import { flushSync } from "react-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { Link, matchPath, useLocation, useNavigate } from "react-router";
-import type { ProjectResponse } from "@cloudroom/server-contract";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { RESOURCE_ROUTE_LABEL_EVENT } from "@cloudroom/shared-ui/resource-route-label";
@@ -24,9 +32,12 @@ import {
   ThreadTitleMentionResourcesProvider,
   useSidebarThreadTitleMentionResources,
 } from "@/components/thread/ThreadTitleMentions";
+import { OptionalLazy } from "@/components/AppErrorBoundary";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
-import { CommandPalette } from "@/components/commands/CommandPalette";
-import { NotificationCenter } from "@/components/notifications/NotificationCenter";
+import type { CommandPaletteInitialOpen } from "@/components/commands/CommandPalette";
+import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
+import { buildPluginPaletteActions } from "@/lib/shell/palette";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import {
   resolveAutomationBreadcrumbs,
   resolvePluginsWorkspaceHeaderMeta,
@@ -34,18 +45,9 @@ import {
   resolveToolsBreadcrumbs,
 } from "@/components/tools/tools-navigation";
 import { AppBreadcrumbs } from "./AppBreadcrumbs";
-import {
-  DesktopUpdateBanner,
-  GitForWindowsBanner,
-} from "./DesktopUpdateBanner";
-import { LowDiskBanner } from "./LowDiskBanner";
-import { CloudLoginBanner } from "./CloudLoginBanner";
-import { ProviderLoginListener } from "@/components/settings/ProviderLoginButton";
-import { CloudPausedBanner } from "./CloudPausedBanner";
-import { OtherMacStatus } from "./OtherMacStatus";
+import { runAppUpdateCheck } from "@/components/settings/app-update-check-store";
 import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
-import { AppPageHeader, HEADER_ICON_BUTTON_CLASS } from "./AppPageHeader";
-import { stripProjectThreads } from "@/hooks/queries/project-queries";
+import { AppPageHeader } from "./AppPageHeader";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import {
   didThreadDetailBootstrapRefreshAfterMount,
@@ -55,32 +57,22 @@ import {
   useThreadPendingInteractions,
 } from "@/hooks/queries/thread-queries";
 import { useRouteState } from "@/hooks/useRouteState";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
-import { ProjectActionsMenu } from "@/components/project/ProjectActionsMenu";
 import { ProjectActionsProvider } from "@/components/project/ProjectActionsProvider";
-import {
-  PluginPanelHeaderActions,
-  PluginPanelHeaderCenter,
-} from "@/components/plugin/PluginPanelHeader";
-import { PluginAppOverlays } from "@/components/plugin/PluginAppOverlays";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
-import {
-  usePluginNavPanelChrome,
-  type PluginNavPanelChrome,
-} from "@/lib/plugin-nav-panel-chrome";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import { usePluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import {
   booleanLocalStorage,
   createLocalStorageSyncStorage,
-} from "@/lib/browser-storage";
+} from "@/lib/settings/storage";
 import {
   BROWSER_COLLAPSED_HEADER_RESERVE_CLASS,
   BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
   CHROME_ROW_CLASS,
   getRoomDesktopInfo,
+  MACOS_APP_REGION_NO_DRAG_CLASS,
   MACOS_CHROME_CONTROL_AXIS_CLASS,
   MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
   MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS,
@@ -95,19 +87,15 @@ import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
 import { useServerDaemonLogsCommand } from "@/hooks/useServerDaemonLogsCommand";
 import { useServerUpdateReload } from "@/hooks/useServerUpdateReload";
 import {
-  getLegacyProjectComposeRoutePath,
-  getSettingsProjectRoutePath,
-  getSettingsRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
-  isProjectlessProjectId,
   PLUGIN_PANEL_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
-import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
-import { useFaviconBadge } from "@/lib/favicon-color-preference";
+import { IframeDragGuardOverlay } from "@/lib/shell/dom";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
+import { useFaviconBadge } from "@/lib/theme/favicon";
 import {
   countAttentionThreads,
   shouldShowFaviconAttentionDot,
@@ -118,6 +106,7 @@ import { CloudroomVersionMark } from "./CloudroomVersionMark";
 import {
   useAppCommandHandler,
   useAppCommandShortcut,
+  useIndexedAppCommandHandlers,
 } from "@/components/commands/AppCommandProvider";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
@@ -129,18 +118,20 @@ import {
   shouldRestoreIOSViewportOnKeyboardDismissal,
   useMobileVisualViewportHeight,
 } from "./useMobileVisualViewportHeight";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 import { isPhoneRelay } from "@/cloud/cloud-mode";
 import { appToast } from "@/components/ui/app-toast";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { findPaneByThread } from "@/lib/split-layout";
-import { applyThreadOpenToLayout } from "@/views/thread-detail/splitThreadNavigation";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { countPanes } from "@/lib/split/layout";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/composer/new-thread";
 import { BackToAppCommandHandler } from "./BackToAppCommandHandler";
 
-const SIDEBAR_WIDTH_KEY = "bb.sidebar.width";
-const SIDEBAR_OPEN_KEY = "bb.sidebar.open";
+const SIDEBAR_WIDTH_KEY = "room.sidebar.width";
+const SIDEBAR_OPEN_KEY = "room.sidebar.open";
 const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 460;
 const SIDEBAR_DEFAULT_WIDTH = 320;
@@ -263,17 +254,67 @@ function TopBanners({
   return <div className={cn("flex shrink-0 flex-col", reserve)}>{children}</div>;
 }
 
+// Plugins and Skills sit outside the main view, like Settings.
+const ADDON_ROUTE_PATTERN = /^\/(plugins|skills)(?=[/?#]|$)/i;
+
+// With the sidebar closed, Settings, Plugins, and Skills keep a one-click way back to the main view.
+function BackToAppChip({ to, className }: { to: string; className: string }) {
+  const shortcut = useAppCommandShortcut("app.back");
+  return (
+    <Link
+      to={to}
+      data-testid="back-to-app-chip"
+      aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
+      className={cn(
+        "group inline-flex h-9 items-center gap-2 rounded-full bg-primary pr-4 pl-3 text-[13px] font-semibold whitespace-nowrap text-primary-foreground shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-[filter] select-none hover:brightness-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none",
+        MACOS_APP_REGION_NO_DRAG_CLASS,
+        className,
+      )}
+    >
+      <Icon name="ArrowLeft" className="size-4" />
+      <span>Back to app</span>
+      {shortcut ? (
+        <span
+          aria-hidden="true"
+          className="-ml-2 max-w-0 overflow-hidden opacity-0 transition-[max-width,margin,opacity] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:ml-0 group-hover:max-w-40 group-hover:opacity-100 group-focus-visible:ml-0 group-focus-visible:max-w-40 group-focus-visible:opacity-100 motion-reduce:transition-none"
+        >
+          <span className="block rounded-full bg-black/15 px-1.5 py-0.5 text-[10px] leading-none">
+            {shortcut.label === "Escape" ? "Esc" : shortcut.label}
+          </span>
+        </span>
+      ) : null}
+    </Link>
+  );
+}
+
 interface SidebarTriggerOverlayProps {
+  backToAppRoutePath: string | null;
+  chipInTopBar: boolean;
+  /** The page's own header sits below the banners (home, threads, plugin panels): a closed sidebar's toggle moves down with it. */
+  belowBanners: boolean;
   reserveMacosTrafficLights: boolean;
   usesDesktopChrome: boolean;
 }
 
 function SidebarTriggerOverlay({
+  backToAppRoutePath,
+  chipInTopBar,
+  belowBanners,
   reserveMacosTrafficLights,
   usesDesktopChrome,
 }: SidebarTriggerOverlayProps) {
   const isCompactViewport = useIsCompactViewport();
   const isSidebarShowing = useIsSidebarShowing();
+  const showBackChip =
+    backToAppRoutePath !== null && !isSidebarShowing && !isCompactViewport;
+  // In the top bar the chip sits right of the controls; otherwise it sits under them.
+  const backChip = (gutterClass: string) =>
+    showBackChip ? (
+      <BackToAppChip
+        to={backToAppRoutePath}
+        className={chipInTopBar ? "absolute left-full ml-2" : gutterClass}
+      />
+    ) : null;
   const closeOnMobile = useCloseMobileSidebar();
   const shortcut = useAppCommandShortcut("sidebar.toggle");
   // While the floating card shows, the toggle rides its top row: move with the card's 8px inset.
@@ -323,6 +364,7 @@ function SidebarTriggerOverlay({
             shortcut={shortcut}
             className="absolute left-full ml-1"
           />
+          {backChip("absolute top-full left-0 mt-[15px]")}
         </div>
       </div>
     );
@@ -351,6 +393,7 @@ function SidebarTriggerOverlay({
             MACOS_CHROME_CONTROL_AXIS_CLASS,
           )}
         />
+        {backChip("absolute top-full left-[12px] mt-2.5")}
       </div>
     );
   }
@@ -364,6 +407,7 @@ function SidebarTriggerOverlay({
       }}
       className={cn(
         "fixed top-[env(safe-area-inset-top)] left-[env(safe-area-inset-left)]",
+        belowBanners && !isSidebarShowing && "mt-[var(--room-update-banner-height,0px)]",
         CHROME_ROW_CLASS,
         BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
         onCardClass,
@@ -374,6 +418,7 @@ function SidebarTriggerOverlay({
         shortcut={shortcut}
         className="absolute left-full ml-1"
       />
+      {backChip("absolute top-full left-[12px] mt-2.5")}
     </div>
   );
 }
@@ -393,88 +438,28 @@ function resolveRouteTitle(pathname: string): { title: string } | undefined {
 }
 
 interface AppHeaderProps {
-  usesProjectChromeStyle: boolean;
   usesDesktopChrome: boolean;
-  projectId?: string;
-  project?: ProjectResponse;
-  pluginPanel?: PluginNavPanelSlot;
-  pluginPanelChrome?: PluginNavPanelChrome;
-  pluginPanelSubPath?: string;
   meta: {
     title: string;
     breadcrumbs?: Array<{ label: string; to?: string }>;
   };
 }
 
-function AppHeader({
-  usesProjectChromeStyle,
-  usesDesktopChrome,
-  projectId,
-  project,
-  pluginPanel,
-  pluginPanelChrome,
-  pluginPanelSubPath,
-  meta,
-}: AppHeaderProps) {
-  const headerBreadcrumbs = meta.breadcrumbs;
-  const headerTitle =
-    headerBreadcrumbs || usesProjectChromeStyle ? undefined : meta.title;
-
-  const hasCenterContent = Boolean(headerBreadcrumbs) || Boolean(headerTitle);
-
-  const center = headerBreadcrumbs ? (
+function AppHeader({ usesDesktopChrome, meta }: AppHeaderProps) {
+  const center = meta.breadcrumbs ? (
     <div className="min-w-0 flex-1">
       <AppBreadcrumbs
-        breadcrumbs={headerBreadcrumbs}
+        breadcrumbs={meta.breadcrumbs}
         usesDesktopChrome={usesDesktopChrome}
       />
     </div>
-  ) : pluginPanelChrome ? (
-    <PluginPanelHeaderCenter chrome={pluginPanelChrome} />
-  ) : hasCenterContent ? (
+  ) : meta.title ? (
     <div className="min-w-0 flex-1">
-      {headerTitle ? (
-        <p className="truncate text-sm font-semibold">{headerTitle}</p>
-      ) : null}
+      <p className="truncate text-sm font-semibold">{meta.title}</p>
     </div>
   ) : null;
 
-  const actions = pluginPanel ? (
-    <PluginPanelHeaderActions
-      panel={pluginPanel}
-      subPath={pluginPanelSubPath ?? ""}
-    />
-  ) : usesProjectChromeStyle &&
-    projectId &&
-    !isProjectlessProjectId(projectId) ? (
-    <>
-      <Link
-        to={getSettingsProjectRoutePath(projectId)}
-        className={cn(
-          HEADER_ICON_BUTTON_CLASS,
-          "inline-flex items-center justify-center transition-colors",
-          "text-muted-foreground hover:bg-state-hover hover:text-foreground",
-        )}
-        aria-label="Project settings"
-      >
-        <Icon name="Settings" />
-      </Link>
-      {project ? (
-        <ProjectActionsMenu
-          project={project}
-          triggerClassName={HEADER_ICON_BUTTON_CLASS}
-        />
-      ) : null}
-    </>
-  ) : null;
-
-  return (
-    <AppPageHeader
-      center={center}
-      actions={actions}
-      className={pluginPanel ? "border-b-0" : undefined}
-    />
-  );
+  return <AppPageHeader center={center} />;
 }
 
 interface AppLayoutProps {
@@ -498,8 +483,7 @@ export function AppLayout({ children }: AppLayoutProps) {
     restoreIOSViewportOnKeyboardDismissal,
   );
   const location = useLocation();
-  const { projectId, threadId, isThreadView, isArchivedView, isRootView } =
-    useRouteState();
+  const { projectId, threadId, isThreadView, isRootView } = useRouteState();
   const [resourceRouteLabel, setResourceRouteLabel] = useAtom(
     resourceRouteLabelAtom,
   );
@@ -535,29 +519,7 @@ export function AppLayout({ children }: AppLayoutProps) {
   const navigate = useNavigate();
   const { appRoutePath, settingsRoutePath } = useAppSettingsRouteMemory();
   const setRootComposeProjectId = useSetRootComposeProjectId();
-  useEffect(
-    () =>
-      wsManager.onThreadOpen((signal) => {
-        const route = getThreadRoutePath({
-          projectId: signal.projectId,
-          threadId: signal.threadId,
-        });
-        const current = store.get(splitLayoutAtom);
-        const alreadyOpen =
-          current !== null &&
-          findPaneByThread(current.root, signal.threadId) !== null;
-        const next = applyThreadOpenToLayout(
-          current,
-          { projectId: signal.projectId, threadId: signal.threadId },
-          isCompactViewport ? "replace" : signal.split,
-        );
-        if (next !== current) {
-          store.set(splitLayoutAtom, next);
-        }
-        void navigate(route, alreadyOpen ? { replace: true } : undefined);
-      }),
-    [isCompactViewport, navigate, store],
-  );
+  const setRootComposeIntent = useSetRootComposeIntent();
   // Alert the local desktop when a new phone or other computer connects over Cloudroom Connect.
   useEffect(
     () =>
@@ -593,9 +555,8 @@ export function AppLayout({ children }: AppLayoutProps) {
     if (projectId !== undefined) {
       setRootComposeProjectId(projectId);
     }
-    void navigate(getRootComposeRoutePath(), {
-      state: { focusPrompt: true },
-    });
+    setRootComposeIntent();
+    void navigate(getRootComposeRoutePath());
     return true;
   });
   useAppCommandHandler("settings.open", () => {
@@ -606,38 +567,57 @@ export function AppLayout({ children }: AppLayoutProps) {
     void navigate(`${SETTINGS_ROUTE_PATH}/servers`);
     return true;
   });
-  // Settings → Updates checks when it loads. While it's open, its own handler checks instead.
+  const queryClient = useQueryClient();
   useAppCommandHandler("settings.checkForUpdates", () => {
-    void navigate(getSettingsRoutePath("updates"));
+    runAppUpdateCheck({
+      desktopApi: getRoomDesktopInfo(),
+      queryClient,
+      notifyResult: true,
+    });
     return true;
   });
   useServerDaemonLogsCommand();
-  const archivedSectionId = isArchivedView
-    ? new URLSearchParams(location.search).get("sectionId")
-    : null;
   const navPanelChrome = usePluginNavPanelChrome();
   const isGlobalSettingsView =
     matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
-  const backToAppRoutePath = isGlobalSettingsView ? appRoutePath : null;
   const pluginPanelMatch = matchPath(
     PLUGIN_PANEL_ROUTE_PATH,
     location.pathname,
   );
-  const pluginPanelEntry = pluginPanelMatch
+  // The last thread or home page, so "Back to app" never lands on a Plugin, Skills, or redirect page.
+  const [lastMainRoutePath, setLastMainRoutePath] = useState(
+    getRootComposeRoutePath,
+  );
+  if ((isRootView || isThreadView) && lastMainRoutePath !== appRoutePath) {
+    setLastMainRoutePath(appRoutePath);
+  }
+  const splitLayout = useAtomValue(splitLayoutAtom);
+  // A plugin pane inside a split is part of the main view.
+  const isSplitPluginPane =
+    pluginPanelMatch !== null &&
+    splitLayout !== null &&
+    countPanes(splitLayout.root) > 1;
+  const isAddonPage =
+    ADDON_ROUTE_PATTERN.test(location.pathname) && !isSplitPluginPane;
+  const backToAppRoutePath =
+    !isGlobalSettingsView && !isAddonPage
+      ? null
+      : isGlobalSettingsView && !ADDON_ROUTE_PATTERN.test(appRoutePath)
+        ? appRoutePath
+        : lastMainRoutePath;
+  // Full-width plugin pages put the chip in the top bar, so it never covers page content.
+  const backChipInTopBar =
+    backToAppRoutePath !== null &&
+    pluginPanelMatch !== null &&
+    !isCompactViewport;
+  const pluginPanel = pluginPanelMatch
     ? navPanelChrome.find(
         (candidate) =>
           candidate.chrome.pluginId === pluginPanelMatch.params.pluginId &&
           candidate.chrome.path === pluginPanelMatch.params.panelPath,
-      )
+      )?.panel
     : undefined;
-  const pluginPanel = pluginPanelEntry?.panel ?? undefined;
-  const pluginPanelChrome = pluginPanelEntry?.chrome;
-  const pluginPanelSubPath = pluginPanelMatch?.params["*"] ?? "";
   const sidebarNavigationQuery = useSidebarNavigation();
-  const projects = useMemo(
-    () => sidebarNavigationQuery.data?.projects.map(stripProjectThreads),
-    [sidebarNavigationQuery.data],
-  );
   const sidebarThreads = useMemo(() => {
     const sidebarNavigation = sidebarNavigationQuery.data;
     if (!sidebarNavigation) {
@@ -671,16 +651,6 @@ export function AppLayout({ children }: AppLayoutProps) {
     desktopInfo,
     windowState: desktopWindowState,
   });
-  const project = projectId
-    ? projects?.find((candidate) => candidate.id === projectId)
-    : undefined;
-  const archivedSectionName = archivedSectionId
-    ? (sidebarNavigationQuery.data?.sections.find(
-        (section) => section.id === archivedSectionId,
-      )?.name ?? archivedSectionId)
-    : null;
-  const projectName = projectId ? project?.name : undefined;
-  const projectLabel = projectName ?? (projectId ? projectId : undefined);
   const {
     data: thread,
     isFetching: isThreadFetching,
@@ -736,35 +706,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             title: "",
             breadcrumbs: resourceWorkspaceHeaderMeta.breadcrumbs,
           }
-        : automationBreadcrumbs !== null
-          ? { title: "", breadcrumbs: automationBreadcrumbs }
-          : isArchivedView && projectId
-            ? isProjectlessProjectId(projectId)
-              ? {
-                  title: "",
-                  breadcrumbs: [
-                    { label: "Threads", to: getRootComposeRoutePath() },
-                    ...(archivedSectionName
-                      ? [{ label: archivedSectionName }]
-                      : []),
-                    { label: "Archived" },
-                  ],
-                }
-              : {
-                  title: "",
-                  breadcrumbs: [
-                    {
-                      label: projectLabel ?? projectId,
-                      to: getLegacyProjectComposeRoutePath(projectId),
-                    },
-                    { label: "Archived" },
-                  ],
-                }
-            : projectId
-              ? {
-                  title: projectLabel ?? projectId,
-                }
-              : (resolveRouteTitle(location.pathname) ?? { title: "" });
+        : (resolveRouteTitle(location.pathname) ?? { title: "" });
 
   const documentTitle = (() => {
     if (isThreadView) {
@@ -779,17 +721,6 @@ export function AppLayout({ children }: AppLayoutProps) {
       return pageLabel === sectionLabel
         ? sectionLabel
         : `${pageLabel} · ${sectionLabel}`;
-    }
-    if (isArchivedView && projectId) {
-      if (isProjectlessProjectId(projectId)) {
-        return archivedSectionName
-          ? `${archivedSectionName} · Archived`
-          : "Threads · Archived";
-      }
-      return `${projectLabel ?? projectId} · Archived`;
-    }
-    if (projectId) {
-      return projectLabel ?? projectId;
     }
     const routeTitle = resolveRouteTitle(location.pathname)?.title;
     return routeTitle && routeTitle.length > 0 ? routeTitle : "Cloudroom";
@@ -921,44 +852,43 @@ export function AppLayout({ children }: AppLayoutProps) {
                 mode={isGlobalSettingsView ? "settings" : "app"}
                 onResizeMouseDown={handleResizeMouseDown}
                 isResizing={isSidebarResizing}
-                appRoutePath={appRoutePath}
+                appRoutePath={backToAppRoutePath ?? appRoutePath}
                 settingsRoutePath={settingsRoutePath}
               />
               <SidebarInset>
                 <div
                   ref={contentShellRef}
                   data-testid="app-layout-content-shell"
-                  className="relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[var(--room-safe-area-bottom,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)]"
+                  className={cn(
+                    "relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[var(--room-safe-area-bottom,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)]",
+                    // Page headers read this to leave room for the chip.
+                    backChipInTopBar && "[--room-back-chip-w:136px]",
+                  )}
                 >
                   {showHeader ? (
                     <AppHeader
                       usesDesktopChrome={usesDesktopChrome}
-                      usesProjectChromeStyle={isRootView || isArchivedView}
-                      projectId={projectId}
-                      project={project}
-                      pluginPanel={pluginPanel}
-                      pluginPanelChrome={pluginPanelChrome}
-                      pluginPanelSubPath={pluginPanelSubPath}
                       meta={meta}
                     />
                   ) : null}
-                  <OtherMacStatus />
+                  {getRoomDesktopInfo() !== null ? (
+                    <OptionalLazy>
+                      <LazyOtherMacStatus />
+                    </OptionalLazy>
+                  ) : null}
                   <TopBanners
                     ownsWindowTopLeft={!showHeader}
                     reserveMacosTrafficLights={reserveMacosTrafficLights}
                   >
-                    <GitForWindowsBanner />
-                    <DesktopUpdateBanner />
-                    <LowDiskBanner />
-                    <CloudPausedBanner />
-                    <CloudLoginBanner
-                      threadId={threadId ?? null}
-                      onLoops={
-                        pluginPanelMatch?.params.pluginId === "automations"
-                      }
-                    />
+                    <OptionalLazy>
+                      <LazyAppTopBanners
+                        threadId={threadId ?? null}
+                        onLoops={
+                          pluginPanelMatch?.params.pluginId === "automations"
+                        }
+                      />
+                    </OptionalLazy>
                   </TopBanners>
-                  <ProviderLoginListener />
                   <main
                     ref={mainRef}
                     className="flex min-h-0 flex-1 flex-col p-4 md:p-5"
@@ -968,34 +898,165 @@ export function AppLayout({ children }: AppLayoutProps) {
                 </div>
               </SidebarInset>
               <SidebarTriggerOverlay
+                backToAppRoutePath={backToAppRoutePath}
+                chipInTopBar={backChipInTopBar}
+                belowBanners={!showHeader}
                 reserveMacosTrafficLights={reserveMacosTrafficLights}
                 usesDesktopChrome={usesDesktopChrome}
               />
             </SidebarStateBridge>
-            <PluginAppOverlays />
+            <OptionalLazy>
+              <LazyPluginAppOverlays />
+            </OptionalLazy>
             <IframeDragGuardOverlay
               active={isSidebarResizing}
               cursor="col-resize"
             />
-            <CommandPalette
+            <DeferredCommandPalette
               threadId={threadId ?? null}
               projectId={projectId ?? null}
             />
-            <NotificationCenter />
-            <ProjectPathDialog
-              target={quickCreateProject.projectPathDialog.target}
-              pending={quickCreateProject.isCreating}
-              platform={quickCreateProject.platform}
-              hostId={quickCreateProject.hostId}
-              hostName={quickCreateProject.hostName}
-              hosts={quickCreateProject.hosts}
-              onOpenChange={quickCreateProject.projectPathDialog.onOpenChange}
-              onSubmit={quickCreateProject.submitProjectPath}
-            />
+            <OptionalLazy>
+              <LazyNotificationCenter />
+            </OptionalLazy>
+            {quickCreateProject.projectPathDialog.target !== null ? (
+              <OptionalLazy>
+                <LazyProjectPathDialog
+                  target={quickCreateProject.projectPathDialog.target}
+                  pending={quickCreateProject.isCreating}
+                  platform={quickCreateProject.platform}
+                  hostId={quickCreateProject.hostId}
+                  hostName={quickCreateProject.hostName}
+                  hosts={quickCreateProject.hosts}
+                  onOpenChange={
+                    quickCreateProject.projectPathDialog.onOpenChange
+                  }
+                  onSubmit={quickCreateProject.submitProjectPath}
+                />
+              </OptionalLazy>
+            ) : null}
           </ThreadActionsProvider>
         </ThreadTitleMentionResourcesProvider>
       </ProjectActionsProvider>
       <CloudroomVersionMark />
     </TooltipProvider>
+  );
+}
+
+const LazyAppTopBanners = lazy(() =>
+  import("@/components/AppOverlays").then((m) => ({
+    default: m.AppTopBanners,
+  })),
+);
+
+const LazyOtherMacStatus = lazy(() =>
+  import("./OtherMacStatus").then((m) => ({
+    default: m.OtherMacStatus,
+  })),
+);
+
+const LazyPluginAppOverlays = lazy(() =>
+  import("@/components/plugin/PluginAppOverlays").then((m) => ({
+    default: m.PluginAppOverlays,
+  })),
+);
+
+const LazyNotificationCenter = lazy(() =>
+  import("@/components/notifications/NotificationCenter").then((m) => ({
+    default: m.NotificationCenter,
+  })),
+);
+
+const LazyCommandPalette = lazy(() =>
+  import("@/components/commands/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+
+const LazyProjectPathDialog = lazy(() =>
+  import("@/components/dialogs/ProjectPathDialog").then((m) => ({
+    default: m.ProjectPathDialog,
+  })),
+);
+
+function DeferredCommandPalette({
+  threadId,
+  projectId,
+}: {
+  threadId: string | null;
+  projectId: string | null;
+}) {
+  const [initialOpen, setInitialOpen] =
+    useState<CommandPaletteInitialOpen | null>(null);
+  const [ready, setReady] = useState(false);
+  const requestOpen = useCallback(
+    (mode: "commands" | "threads", target: EventTarget | null) => {
+      const resolvedTarget =
+        target ??
+        (typeof document === "undefined" ? null : document.activeElement);
+      setInitialOpen((current) => ({
+        mode,
+        target: resolvedTarget,
+        seq: (current?.seq ?? 0) + 1,
+      }));
+    },
+    [],
+  );
+  const handleReady = useCallback(() => {
+    setReady(true);
+  }, []);
+
+  const pluginSlots = usePluginSlots();
+  const pluginCommandIds = useMemo(
+    () =>
+      pluginSlots.commandPaletteActions.map((command) =>
+        pluginCommandId(command.pluginId, command.id),
+      ),
+    [pluginSlots.commandPaletteActions],
+  );
+  useIndexedAppCommandHandlers(pluginCommandIds, (index) => {
+    const slot = pluginSlots.commandPaletteActions[index];
+    if (!slot) return false;
+    const action = buildPluginPaletteActions({
+      slots: [slot],
+      threadId,
+      projectId,
+      openThreadPanel: getActiveThreadPanelOpener(),
+    })[0];
+    if (!action) return false;
+    action.run();
+    return true;
+  });
+
+  useAppCommandHandler(
+    "palette.open",
+    (invocation) => {
+      requestOpen("commands", invocation.target);
+      return true;
+    },
+    -1,
+    !ready,
+  );
+
+  useAppCommandHandler(
+    "thread.search",
+    (invocation) => {
+      requestOpen("threads", invocation.target);
+      return true;
+    },
+    -1,
+    !ready,
+  );
+
+  if (initialOpen === null) return null;
+  return (
+    <OptionalLazy>
+      <LazyCommandPalette
+        threadId={threadId}
+        projectId={projectId}
+        initialOpen={initialOpen}
+        onReady={handleReady}
+      />
+    </OptionalLazy>
   );
 }

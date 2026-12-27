@@ -11,8 +11,11 @@ import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemProviders, useSystemProviderStates } from "@/hooks/queries/system-queries";
-import { getLocalStorage } from "@/lib/browser-storage";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
+import { getLocalStorage } from "@/lib/settings/storage";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
 
 const HIDDEN_KEY = "cloudroom.connectAgents.hidden";
 export const CONNECT_AGENT_IDS = ["claude-code", "codex", "acp-cursor"];
@@ -80,7 +83,7 @@ export function ConnectAgentsButton({
   const connect = (id: string) => {
     if (cloud) return id === "codex" ? openCodexConnection() : openCursorConnection();
     const state = local.data?.providers.find((provider) => provider.providerId === id);
-    if (state?.loginCommand) login.start(state.loginCommand, state.displayName);
+    if (state?.loginCommand) login.start(id, state.loginCommand, state.displayName);
   };
   const hide = () => {
     getLocalStorage()?.setItem(HIDDEN_KEY, "1");

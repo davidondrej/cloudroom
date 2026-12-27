@@ -57,7 +57,6 @@ function toggleStoryCollapsedId(
 interface StoryProjectRow {
   project?: ProjectResponse;
   threadListState: ProjectThreadListState;
-  isActive?: boolean;
   isLocalPathInvalid?: boolean;
   initiallyCollapsed?: boolean;
 }
@@ -74,7 +73,6 @@ function InteractiveProjectList({
   const resolvedRows: ProjectListRowModel[] = rows.map((row) => ({
     project: row.project ?? makeProject(),
     threadListState: row.threadListState,
-    isActive: row.isActive ?? false,
     isLocalPathInvalid: row.isLocalPathInvalid ?? false,
   }));
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(
@@ -102,7 +100,6 @@ function InteractiveProjectList({
           project={row.project}
           threadListState={row.threadListState}
           progressiveDisclosureEnabled
-          isActive={row.isActive}
           isLocalPathInvalid={row.isLocalPathInvalid}
           isCollapsed={collapsedProjectIds.has(row.project.id)}
           collapsedThreadIds={collapsedThreadIds}
@@ -121,7 +118,6 @@ interface SingleProjectArgs {
   threadListState: ProjectThreadListState;
   initialCollapsed?: boolean;
   initialCollapsedThreadIds?: ReadonlySet<string>;
-  isActive?: boolean;
   isLocalPathInvalid?: boolean;
 }
 
@@ -130,7 +126,6 @@ function singleProject({
   threadListState,
   initialCollapsed,
   initialCollapsedThreadIds,
-  isActive,
   isLocalPathInvalid,
 }: SingleProjectArgs) {
   return (
@@ -141,7 +136,6 @@ function singleProject({
             {
               project,
               threadListState,
-              isActive,
               isLocalPathInvalid,
               initiallyCollapsed: initialCollapsed,
             },
@@ -261,7 +255,6 @@ const deepWorktreeB = makeThread({
 const multipleProjects: StoryProjectRow[] = [
   {
     project: makeProject({ id: "proj_bb", name: "bb" }),
-    isActive: true,
     threadListState: {
       status: "ready",
       threads: [
@@ -369,15 +362,6 @@ export function Overview() {
               }),
             ],
           },
-        })}
-      </StoryRow>
-      <StoryRow
-        label="active project route"
-        hint="active project header stays static; only the chevron and row actions hover"
-      >
-        {singleProject({
-          isActive: true,
-          threadListState: { status: "ready", threads: [] },
         })}
       </StoryRow>
       <StoryRow
@@ -630,7 +614,6 @@ const fullProjectCThreads: ThreadListEntry[] = [
 const fullProjects: StoryProjectRow[] = [
   {
     project: makeProject({ id: "proj_full_a", name: "bb" }),
-    isActive: true,
     threadListState: { status: "ready", threads: fullProjectAThreads },
   },
   {

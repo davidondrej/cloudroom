@@ -2,52 +2,49 @@ import { resolveCurrentDevProcessEnv } from "@cloudroom/config/runtime";
 import { runScriptProcess } from "../lib/process-helpers.js";
 import { repoRoot, runMainIfEntrypoint } from "../lib/script-entry.js";
 
-interface CliExecution {
-  args: string[];
+export function resolveCliExecution(argv = process.argv.slice(2)): {
   command: string;
+  args: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
-}
-
-export function resolveCliExecution(
-  cliArgs: string[] = process.argv.slice(2),
-): CliExecution {
-  const forwardedArgs = cliArgs[0] === "--" ? cliArgs.slice(1) : cliArgs;
-  const env = { ...process.env };
+} {
+  const passArgs = argv[0] === "--" ? argv.slice(1) : argv;
+  const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.ROOM_CLI;
   delete env.ROOM_CLI_REEXEC;
-  let args = ["apps/cli/dist/index.js", ...forwardedArgs];
-  if (process.env.NODE_ENV !== "production") {
-    const devEnv = resolveCurrentDevProcessEnv(repoRoot, process.env);
-    env.ROOM_SERVER_URL = process.env.ROOM_SERVER_URL ?? devEnv.BB_SERVER_URL;
-    env.ROOM_HOST_DAEMON_PORT =
-      process.env.ROOM_HOST_DAEMON_PORT ?? devEnv.BB_HOST_DAEMON_PORT;
-    env.ROOM_DATA_DIR = process.env.ROOM_DATA_DIR ?? devEnv.BB_DATA_DIR;
-    args = [
+
+  if (process.env.NODE_ENV === "production") {
+    return {
+      command: process.execPath,
+      args: ["apps/cli/dist/index.js", ...passArgs],
+      cwd: repoRoot,
+      env,
+    };
+  }
+
+  const devEnv = resolveCurrentDevProcessEnv(repoRoot, process.env);
+  env.ROOM_SERVER_URL = process.env.ROOM_SERVER_URL ?? devEnv.ROOM_SERVER_URL;
+  env.ROOM_HOST_DAEMON_PORT =
+    process.env.ROOM_HOST_DAEMON_PORT ?? devEnv.ROOM_HOST_DAEMON_PORT;
+  env.ROOM_DATA_DIR = process.env.ROOM_DATA_DIR ?? devEnv.ROOM_DATA_DIR;
+
+  return {
+    command: process.execPath,
+    args: [
       "--conditions=source",
       "--import",
       "tsx",
       "apps/cli/src/index.ts",
-      ...forwardedArgs,
-    ];
-  }
-  return {
-    args,
-    command: process.execPath,
+      ...passArgs,
+    ],
     cwd: repoRoot,
     env,
   };
 }
 
-async function main(cliArgs: string[] = process.argv.slice(2)): Promise<void> {
-  const execution = resolveCliExecution(cliArgs);
-  process.exitCode = await runScriptProcess({
-    args: execution.args,
-    command: execution.command,
-    cwd: execution.cwd,
-    env: execution.env,
-    stdio: "inherit",
-  });
+async function main(argv = process.argv.slice(2)): Promise<void> {
+  const exec = resolveCliExecution(argv);
+  process.exitCode = await runScriptProcess({ ...exec, stdio: "inherit" });
 }
 
 runMainIfEntrypoint(import.meta.url, main);

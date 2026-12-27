@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -35,6 +35,40 @@ describe("project attachments", () => {
 
     expect(result.content.toString("utf8")).toBe("hello");
     expect(result.mimeType).toBe("text/plain");
+  });
+
+  it("requires a single project ID before looking up an attachment", async () => {
+    const dataDir = await makeTempDir();
+    for (const id of ["", ".", "..", "one/two", "one\\two"]) {
+      await expect(readAttachment(dataDir, id, "draft.txt")).rejects.toMatchObject({
+        status: 400,
+      });
+    }
+  });
+
+  it("refuses a symbolic link in an attachment's directory path", async () => {
+    const dataDir = await makeTempDir();
+    const dir = join(dataDir, "attachments", "proj_test");
+    const notes = join(dir, "notes");
+    await mkdir(notes, { recursive: true });
+    await writeFile(join(notes, "draft.txt"), "fixture");
+    await symlink(notes, join(dir, "linked"), "junction");
+
+    await expect(
+      readAttachment(dataDir, "proj_test", "linked/draft.txt"),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("reads a project attachment when the storage root is relocated", async () => {
+    const dataDir = await makeTempDir();
+    const storage = join(dataDir, "storage");
+    const project = join(storage, "proj_test");
+    await mkdir(project, { recursive: true });
+    await writeFile(join(project, "draft.txt"), "fixture");
+    await symlink(storage, join(dataDir, "attachments"), "junction");
+
+    const attachment = await readAttachment(dataDir, "proj_test", "draft.txt");
+    expect(attachment.content.toString()).toBe("fixture");
   });
 
   it("copies project-scoped attachments without changing their draft paths", async () => {

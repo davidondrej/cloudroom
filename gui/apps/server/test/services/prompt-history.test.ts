@@ -6,6 +6,7 @@ import {
   createProject,
   createPromptHistoryEntry,
   createThread,
+  events,
   markThreadDeleted,
   migrate,
   noopNotifier,
@@ -14,6 +15,7 @@ import {
 } from "@cloudroom/db";
 import type { PromptHistoryScope, PromptInput } from "@cloudroom/domain";
 import {
+  listCloudThreadPromptHistory,
   listProjectPromptHistory,
   listThreadPromptHistory,
   recordAcceptedPromptHistoryEntry,
@@ -540,6 +542,183 @@ describe("prompt history service", () => {
         id: expect.stringMatching(/^phist_/u),
         createdAt: expect.any(Number),
         input: visibleInput,
+      },
+    ]);
+  });
+
+  it("derives cloud thread prompt history from turn-request events and queued prompts", () => {
+    const { db, firstProject } = setup();
+    const thread = createThread(db, noopNotifier, {
+      projectId: firstProject.id,
+      providerId: "claude-code",
+    });
+
+    const insertRequestEvent = (args: {
+      id: string;
+      sequence: number;
+      createdAt: number;
+      data: unknown;
+    }) => {
+      db.insert(events)
+        .values({
+          id: args.id,
+          threadId: thread.id,
+          sequence: args.sequence,
+          type: "client/turn/requested",
+          scopeKind: "thread",
+          data:
+            typeof args.data === "string"
+              ? args.data
+              : JSON.stringify(args.data),
+          createdAt: args.createdAt,
+        })
+        .run();
+    };
+
+    insertRequestEvent({
+      id: "ev_1",
+      sequence: 1,
+      createdAt: 100,
+      data: {
+        initiator: "user",
+        senderThreadId: null,
+        input: textInput("First cloud prompt"),
+      },
+    });
+    insertRequestEvent({
+      id: "ev_2",
+      sequence: 2,
+      createdAt: 150,
+      data: {
+        initiator: "system",
+        senderThreadId: null,
+        input: textInput("Child thread finished"),
+      },
+    });
+    insertRequestEvent({
+      id: "ev_3",
+      sequence: 3,
+      createdAt: 160,
+      data: {
+        initiator: "agent",
+        senderThreadId: "thr_other",
+        input: textInput("Agent message"),
+      },
+    });
+    insertRequestEvent({
+      id: "ev_4",
+      sequence: 4,
+      createdAt: 170,
+      data: {
+        initiator: "user",
+        senderThreadId: null,
+        retryOfRequestId: 1,
+        input: textInput("Retried prompt"),
+      },
+    });
+    insertRequestEvent({
+      id: "ev_5",
+      sequence: 5,
+      createdAt: 180,
+      data: {
+        initiator: "user",
+        senderThreadId: null,
+        input: [
+          {
+            type: "text",
+            text: "Account switch continuation",
+            mentions: [],
+            visibility: "agent-only",
+          },
+        ],
+      },
+    });
+    insertRequestEvent({
+      id: "ev_6",
+      sequence: 6,
+      createdAt: 190,
+      data: "{malformed",
+    });
+    insertRequestEvent({
+      id: "ev_7",
+      sequence: 7,
+      createdAt: 200,
+      data: {
+        initiator: "user",
+        senderThreadId: null,
+        input: [
+          {
+            type: "text",
+            text: "Hidden quote",
+            mentions: [],
+            visibility: "agent-only",
+          },
+          ...textInput("Follow-up prompt"),
+        ],
+      },
+    });
+    insertRequestEvent({
+      id: "ev_8",
+      sequence: 8,
+      createdAt: 200,
+      data: {
+        initiator: "user",
+        senderThreadId: null,
+        input: textInput("Same timestamp newer sequence"),
+      },
+    });
+
+    const entries = listCloudThreadPromptHistory(
+      { db },
+      {
+        threadId: thread.id,
+        limit: 50,
+        queuedMessages: [
+          {
+            id: "cmd_dup",
+            createdAt: 200,
+            initiator: "user",
+            senderThreadId: null,
+            content: textInput("Same timestamp newer sequence"),
+          },
+          {
+            id: "cmd_queued",
+            createdAt: 300,
+            initiator: "user",
+            senderThreadId: null,
+            content: textInput("Queued next prompt"),
+          },
+          {
+            id: "cmd_sys",
+            createdAt: 310,
+            initiator: "system",
+            senderThreadId: null,
+            content: textInput("Queued system notice"),
+          },
+        ],
+      },
+    );
+
+    expect(entries).toEqual([
+      {
+        id: "queued-message:cmd_queued",
+        createdAt: 300,
+        input: textInput("Queued next prompt"),
+      },
+      {
+        id: "queued-message:cmd_dup",
+        createdAt: 200,
+        input: textInput("Same timestamp newer sequence"),
+      },
+      {
+        id: "ev_7",
+        createdAt: 200,
+        input: textInput("Follow-up prompt"),
+      },
+      {
+        id: "ev_1",
+        createdAt: 100,
+        input: textInput("First cloud prompt"),
       },
     ]);
   });

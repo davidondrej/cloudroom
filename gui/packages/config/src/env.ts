@@ -13,8 +13,17 @@ export interface EnvVarParseArgs {
 
 export interface EnvVarDefinition<TValue> {
   description: string;
+  legacyName?: string;
   name: string;
   parse(args: EnvVarParseArgs): TValue;
+}
+
+export function readEnvValue(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  legacyName?: string,
+): string | undefined {
+  return env[name] ?? (legacyName !== undefined ? env[legacyName] : undefined);
 }
 
 export interface EnvLoaderArgs {
@@ -59,7 +68,11 @@ export function resolveEnvLoader(args: EnvLoaderArgs = {}): ResolvedEnvLoader {
 export function readRequiredEnvVar<TValue>(
   args: ReadEnvVarArgs<TValue>,
 ): TValue {
-  const rawValue = args.env[args.definition.name];
+  const rawValue = readEnvValue(
+    args.env,
+    args.definition.name,
+    args.definition.legacyName,
+  );
   if (rawValue === undefined) {
     throw new Error(`${args.definition.name} is required`);
   }
@@ -74,7 +87,11 @@ export function readRequiredEnvVar<TValue>(
 export function readOptionalEnvVar<TValue>(
   args: ReadEnvVarArgs<TValue>,
 ): TValue | undefined {
-  const rawValue = args.env[args.definition.name];
+  const rawValue = readEnvValue(
+    args.env,
+    args.definition.name,
+    args.definition.legacyName,
+  );
   if (rawValue === undefined) {
     return undefined;
   }
@@ -89,7 +106,11 @@ export function readOptionalEnvVar<TValue>(
 export function readEnvVarWithDefault<TValue>(
   args: ReadEnvVarWithDefaultArgs<TValue>,
 ): TValue {
-  const rawValue = args.env[args.definition.name];
+  const rawValue = readEnvValue(
+    args.env,
+    args.definition.name,
+    args.definition.legacyName,
+  );
   if (rawValue === undefined) {
     return args.defaultValue;
   }

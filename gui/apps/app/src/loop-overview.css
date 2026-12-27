@@ -1,0 +1,171 @@
+/* Carbon belongs to the populated Overview, not Templates or the starter page. */
+.loops-page:has(.loop-overview) {
+  --border: color-mix(in srgb, var(--foreground) 11%, transparent);
+  color: var(--foreground);
+
+  & > div { max-width: 1360px; container-type: inline-size; }
+  & [role="tablist"] { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  & [role="tab"] { height: 42px; }
+  & [role="tab"][aria-selected="true"] { font-weight: 650; }
+  & [role="tab"][aria-selected="true"] > span { color: var(--primary-text); }
+  & [role="tablist"] + div { min-width: 0; flex-shrink: 1; }
+  & .loop-new { padding-inline: 14px; font-size: 13px; font-weight: 600; }
+  @container (width < 26rem) {
+    & [role="tablist"] { gap: 10px; }
+    & [role="tab"] { font-size: 12px; gap: 3px; }
+  }
+  @container (width < 21rem) {
+    & [role="tablist"] { gap: 6px; }
+    & [role="tab"] { font-size: 11px; }
+    & [role="tab"] .uppercase { padding-inline: 4px; }
+  }
+}
+
+@media (min-width: 768px) {
+  .loops-page:has(.loop-overview) > div { padding: 18px 28px 24px 40px; }
+}
+
+.dark .loops-page:has(.loop-overview) {
+  --foreground: color-mix(in srgb, var(--ink) 12%, white);
+  --muted-foreground: color-mix(in srgb, var(--ink) 80%, #5e81ac);
+  --subtle-foreground: color-mix(in srgb, var(--muted-foreground) 80%, var(--canvas));
+  background: color-mix(in srgb, var(--canvas) 68%, #060611);
+}
+
+:root:not(.dark) .loops-page:has(.loop-overview) {
+  --loop-accent: var(--primary);
+  & > div {
+    --primary: oklch(from var(--loop-accent) min(l, .51) c h);
+    --primary-text: color-mix(in srgb, var(--primary) 80%, black);
+    --primary-foreground: white;
+    --surface-raised-solid: var(--composer);
+  }
+}
+
+.loop-overview {
+  & nav > div {
+    padding-block: 4px 9px;
+    font-size: 10.5px;
+    font-weight: 680;
+    text-transform: uppercase;
+    letter-spacing: .105em;
+  }
+  & nav button { height: 34px; font-size: 13.5px; }
+  & nav button[aria-pressed="true"] {
+    color: var(--primary-text);
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 19%, transparent);
+    font-weight: 630;
+  }
+  & nav button[aria-pressed="true"] > span { color: inherit; }
+  & nav button:last-child { margin-top: 0; }
+  @container templates (width >= 32rem) {
+    & nav button:last-child { margin-top: 20px; }
+  }
+  & section > div:has(+ .grid) { margin-block: 18px 10px; }
+}
+
+.loop-tile, .loop-orbit-panel {
+  --edge: color-mix(in srgb, var(--foreground) 6%, transparent);
+  background: linear-gradient(160deg, var(--edge), transparent 90%), var(--surface-raised-solid);
+  box-shadow: inset 0 1px var(--edge), 0 2px 6px #0001;
+}
+
+.loop-tile:has(.loop-needs-you) {
+  --edge: color-mix(in srgb, var(--warning) 6%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 42%, var(--background));
+  &:hover { border-color: var(--warning); }
+}
+
+.loop-orbit-panel {
+  background: linear-gradient(115deg, var(--background), var(--surface-raised-solid), var(--edge));
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: radial-gradient(color-mix(in srgb, var(--foreground) 18%, transparent) .7px, transparent 1px) 0 0 / 6px 6px;
+    mask: linear-gradient(90deg, black 16%, transparent 31% 74%, black),
+          linear-gradient(140deg, black 21%, transparent 31% 74%, black 92%);
+    mask-composite: intersect;
+    @container (width < 36rem) { bottom: 54%; }
+  }
+  & .loop-dial {
+    width: 184px;
+    height: 184px;
+    background: linear-gradient(145deg, var(--surface-raised-solid), var(--background) 75%);
+    border-radius: 50%;
+    box-shadow: 0 1px var(--border), inset 0 3px 9px #0004;
+  }
+  & .loop-dial::before {
+    content: "";
+    position: absolute;
+    inset: -7px;
+    border-radius: 50%;
+    background: repeating-conic-gradient(var(--subtle-foreground) 0 .5deg, transparent .5deg 3deg);
+    mask: radial-gradient(transparent 67%, #0009 67.5%);
+  }
+  & .loop-dial-center {
+    display: grid;
+    align-content: center;
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--border), transparent);
+    box-shadow: inset 0 1px var(--border), 0 2px 5px #0004;
+  }
+  & .loop-orbit-comet circle {
+    fill: var(--loop-orbit-pop);
+    stroke: var(--primary);
+    stroke-width: 2;
+  }
+}
+
+.loop-meter {
+  mask: repeating-linear-gradient(90deg, black 0 4px, transparent 4px 6px);
+}
+
+.loop-history [role="img"] {
+  position: relative;
+  overflow: hidden;
+  & > span { width: 5px; height: 8px; border-radius: 1px; }
+  & [data-run="done"] { background: color-mix(in srgb, var(--primary-text) 62%, var(--background)); }
+}
+
+@keyframes loop-glint {
+  0%, 10% { transform: translateX(-100%); }
+  42%, 100% { transform: translateX(100%); }
+}
+
+@keyframes loop-beat {
+  0%, 100% { opacity: .72; }
+  30% { box-shadow: 0 0 0 4px var(--surface-selected), 0 0 10px var(--primary); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .loop-live { animation: loop-beat 2s ease-in-out infinite; }
+  .loop-meter > div { position: relative; overflow: hidden; }
+  /* One sweep per full strip, never light an empty run. */
+  .loop-history [role="img"]:has(> [data-run]:first-child) {
+    mask: repeating-linear-gradient(90deg, black 0 5px, transparent 5px 9px);
+  }
+  .loop-meter > div::after,
+  .loop-history [role="img"]:has(> [data-run]:first-child)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(100deg, transparent 15%, #fff7 50%, transparent 85%);
+    animation: loop-glint 6s linear infinite;
+    animation-delay: var(--glint-delay, 0s);
+  }
+  .loop-orbit-panel button:nth-child(2) { --glint-delay: -5.58s; }
+  .loop-orbit-panel button:nth-child(3) { --glint-delay: -5.16s; }
+  .loop-tile:nth-child(4n+2) { --glint-delay: -5s; }
+  .loop-tile:nth-child(4n+3) { --glint-delay: -4s; }
+  .loop-tile:nth-child(4n) { --glint-delay: -3s; }
+  :is([data-window-blurred], .loop-orbit-panel:has([data-offscreen])) .loop-live,
+  :is([data-window-blurred], .loop-orbit-panel:has([data-offscreen])) .loop-meter > div::after,
+  [data-window-blurred] .loop-history [role="img"]::after {
+    animation-play-state: paused !important;
+  }
+}

@@ -1,14 +1,15 @@
 import { execFile } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
 } from "node:fs";
 import { mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
-import { userInfo } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -102,15 +103,18 @@ function ownPrivateDir(realDataDir: string, name: string, create = true): string
 }
 
 // Plugin processes can run for days, and keep running or loading the files in
-// their temp folder: the Codex Command Guard, Pi's extension, Claude's skill
-// plugins. Nothing less trusted than Cloudroom may write that folder, so it is
+// their temp folder: the Codex Command Guard, Pi's extension. Nothing less
+// trusted than Cloudroom may write that folder, so it is
 // never the OS temp folder. Other accounts can write Linux's /tmp. Code that
 // runs as this account in a sandbox can write the account's own temp folder:
-// macOS Read-only Mac commands may write all of /private/var/folders, and
-// Codex's workspace-write sandbox may write $TMPDIR (%TEMP% on Windows). They
+// macOS Read-only Mac commands may write /tmp/cloudroom.* (all of
+// /private/var/folders and /private/tmp before #1933), and Codex's
+// workspace-write sandbox may write $TMPDIR (%TEMP% on Windows). They
 // cannot write Cloudroom's data folder, so the folder goes in `.cloudroom-tmp`
 // under the plugin's data folder. Its real path is returned, so no symlink in
 // it can be swapped.
+export const DATA_TEMP_DIR_NAME = ".cloudroom-tmp";
+
 async function privateDataTempDir(dataDir: string): Promise<string> {
   await mkdir(dataDir, { recursive: true });
   const realDataDir = await realpath(dataDir);
@@ -120,7 +124,7 @@ async function privateDataTempDir(dataDir: string): Promise<string> {
       `Another account can change ${realDataDir} or a folder above it. Make these folders writable only by you.`,
     );
   }
-  return ownPrivateDir(realDataDir, ".cloudroom-tmp");
+  return ownPrivateDir(realDataDir, DATA_TEMP_DIR_NAME);
 }
 
 /** Makes a plugin process's temp folder in its data folder, never in the OS temp folder. */
@@ -147,7 +151,7 @@ export async function createPluginProcessTempDir(args: {
  * folder above it.
  */
 export function ensureDataTempDir(dataDir: string): string {
-  return ensureDataPrivateDir(dataDir, ".cloudroom-tmp");
+  return ensureDataPrivateDir(dataDir, DATA_TEMP_DIR_NAME);
 }
 
 /**
@@ -178,27 +182,153 @@ export function existingDataPrivateDir(dataDir: string, name: string): string {
  */
 export const CHAT_FILE_COPIES_DIR_NAME = "chat-file-copies";
 
+/**
+ * Where the server keeps chat history (ADR 20261208-123313), each in a folder
+ * on the list below: every Local thread's history (`history/<thread>/`), Cloud
+ * threads' history cached as they are read (`cache/cloud/`), and the search
+ * index (`search/search.db`), a copy of every thread's prompts and replies.
+ * Folders, not files: on Linux a file rule stops holding once a rename
+ * replaces the file or SQLite makes its `-wal` and `-shm` files again. All of
+ * `cache` is listed, not `cache/cloud`: Codex's Linux sandbox doesn't start
+ * when a listed path's parent is a file.
+ */
+export const THREAD_HISTORY_DIR_NAME = "history";
+export const CACHE_DIR_NAME = "cache";
+export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
+export const SEARCH_INDEX_DIR_NAME = "search";
+export const PI_BRIDGE_SESSIONS_DIR_NAME = "pi-bridge-sessions";
+
+// A Pi-based provider's Pi home, in its bridge's data folder
+// (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
+// for each model call, and the token's temp copies. The whole folder: on Linux
+// a file rule stops holding once a rename replaces the file, and the token is
+// replaced at each refresh. Only the provider's own Pi reads it, in Full access.
+const PI_HOME = join("bridge-data", "pi-home");
+// Cloudroom Agent and Uncensored. A new Pi-based provider adds its plugin id.
+const PI_HOME_PLUGINS = ["provider-cloudroom-agent", "provider-uncensored"];
+
+// A file written here proves a caller runs outside any sandbox (#2192), so a
+// project folder that holds the data folder must not reach it. The issuer
+// makes it too (CALLER_PROOF_DIRECTORY_NAME in @cloudroom/config).
+export const CALLER_PROOF_DIR_NAME = "caller-proofs";
+
+// Listed folders that something writes while agents run.
+const PRIVATE_DATA_DIRS = [
+  DATA_TEMP_DIR_NAME,
+  THREAD_HISTORY_DIR_NAME,
+  CACHE_DIR_NAME,
+  SEARCH_INDEX_DIR_NAME,
+  PI_BRIDGE_SESSIONS_DIR_NAME,
+  ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
+  CALLER_PROOF_DIR_NAME,
+];
+
+// Makes these folders in an existing data folder before the list goes to a
+// sandbox: on Linux, a sandbox hides only the listed paths that exist when its
+// command starts, so a folder made later stays readable to a command already
+// running. One that exists then stays hidden, with the files made in it later.
+// The Codex and Claude bridges build the list, so this holds with every daemon
+// version. Each on its own: one that can't be made stays listed, and whatever
+// blocks it also stops its writer from making it.
+function makePrivateDataDirs(root: string): void {
+  if (!existsSync(root)) return;
+  for (const dir of PRIVATE_DATA_DIRS) {
+    try {
+      mkdirSync(join(root, dir), { recursive: true, mode: 0o700 });
+    } catch {
+      // Listed anyway.
+    }
+  }
+}
+
 // Files in the data folder that hold credentials or every thread's data: the
-// host key, the cloud account token, the auth secret, the browser broker token,
-// Codex account tokens, share tokens, plugin state backups, the app database,
-// and chat image copies. Not the whole folder: managed worktrees, attachments,
-// and thread storage live there too, and agents need them.
+// host key, Connect machine credentials and custom ACP env (`config.json`),
+// user-managed API keys (`env.json`), the cloud account token, the auth secret,
+// the browser broker token, Codex and Antigravity account tokens, share tokens,
+// plugin state backups, the app database, chat image copies, chat history and
+// the search index, and the Cloudroom Agent and Uncensored inference tokens.
+// Not the whole folder: managed worktrees, attachments, and thread storage live
+// there too, and agents need them.
 const PRIVATE_DATA_FILES = [
   "auth.json",
   "auth-secret",
+  "config.json",
+  "env.json",
   "machine-environment-key",
   "cloudroom.json",
   "desktop-browser-broker.json",
   "cloudroom-codex-accounts.json",
   "thread-shares.json",
+  "cloudroom.db",
+  "cloudroom.db-wal",
+  "cloudroom.db-shm",
+  "cloudroom.db-journal",
   "bb.db",
   "bb.db-wal",
   "bb.db-shm",
   "bb.db-journal",
+  // v194's search index, in case the server can't delete it at start.
+  "search.db",
+  "search.db-wal",
+  "search.db-shm",
+  "search.db-journal",
   join("plugins", "accounts", "secrets"),
+  join("plugins", "accounts", "antigravity"),
+  join("plugins", "accounts", "antigravity-local-backup.json"),
+  join("plugins", "accounts", "antigravity-mac-cloud"),
   join("plugins", "snapshots"),
   CHAT_FILE_COPIES_DIR_NAME,
+  ...PRIVATE_DATA_DIRS,
 ];
+
+// Outside the data folder, as Read-only Mac access hides them (hidden_folders
+// in core/src/preview/client.py): the desktop app's Electron profile on each
+// release channel, with the built-in browser's plain-text cookies, sessions on
+// the user's other Macs, and a copy of the relay key (a Dev build's is
+// `<data folder>/desktop` or ROOM_DESKTOP_USER_DATA_DIR, run-electron-dev.mjs);
+// every other machine install here, each with its own machine key; and the
+// `cloudroom` CLI's config folder with its Compute API key (cli_folder there,
+// configPath in cli/src/cloudroom.ts). Not this data folder's own. Only ones
+// that exist: one made later is covered from the next session.
+const DESKTOP_APPS = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
+const MACHINE_ROOTS = [".cloudroom-machines", ".bb-machines"];
+
+function appDataPaths(root: string): string[] {
+  const home = homedir();
+  const profiles =
+    process.platform === "darwin"
+      ? join(home, "Library", "Application Support")
+      : process.platform === "win32"
+        ? process.env.APPDATA || join(home, "AppData", "Roaming")
+        : process.env.XDG_CONFIG_HOME || join(home, ".config");
+  const real = (path: string) => {
+    try {
+      return realpathSync.native(path);
+    } catch {
+      return path;
+    }
+  };
+  const own = [root, real(root)];
+  const piSessions = process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim();
+  return [
+    ...[
+      ...DESKTOP_APPS.map((name) => join(profiles, name)),
+      join(root, "desktop"),
+      process.env.ROOM_DESKTOP_USER_DATA_DIR?.trim() || "",
+      join(home, ".gui-cloudroom", PI_BRIDGE_SESSIONS_DIR_NAME),
+      join(home, ".bb", PI_BRIDGE_SESSIONS_DIR_NAME),
+      piSessions ? resolve(piSessions) : "",
+      join(
+        (process.platform === "win32" && process.env.APPDATA) ||
+          join(process.env.HOME || home, ".config"),
+        "cloudroom",
+      ),
+    ].filter((path) => path !== "" && existsSync(path)),
+    ...MACHINE_ROOTS.flatMap((dir) => childPaths(join(home, dir), (name) => name)),
+  ]
+    .map(real)
+    .filter((path) => !own.some((dir) => dir === path || dir.startsWith(path + sep)));
+}
 
 // Real paths, not wildcards: Claude's sandbox matches wildcards differently on
 // Linux. A secret created later is covered from the next session.
@@ -213,30 +343,64 @@ function childPaths(dir: string, pick: (name: string) => string | null): string[
   }
 }
 
-/** Paths a sandboxed agent must never read (#2191); empty without a data folder. */
+/**
+ * Paths a sandboxed agent must never read (#2191) or write (#2192); empty
+ * without a data folder. Makes the listed folders that get written while
+ * agents run first (makePrivateDataDirs).
+ */
 export function privateDataPaths(dataDir: string | undefined): string[] {
   const root = dataDir?.trim();
   if (!root) return [];
+  makePrivateDataDirs(root);
   const plugins = join(root, "plugins");
   const paths = [
     ...new Set([
       ...PRIVATE_DATA_FILES.map((name) => join(root, name)),
       // Every plugin's secret settings and HTTP token.
       ...childPaths(plugins, (name) => join(name, "secrets")),
+      // Any other plugin's Pi home, once it exists.
+      ...childPaths(plugins, (name) =>
+        existsSync(join(plugins, name, PI_HOME)) ? join(name, PI_HOME) : null,
+      ),
       // Claude logins of added accounts (Linux and Windows keep them in a file).
       ...childPaths(join(plugins, "accounts", "profiles"), (name) =>
         join(name, ".credentials.json"),
+      ),
+      // In-flight Antigravity Cloud sign-in folders (antigravity-mac-cloud-<uuid>)
+      // and atomic backup temp files beside the fixed paths above.
+      ...childPaths(join(plugins, "accounts"), (name) =>
+        name.startsWith("antigravity-") ? name : null,
       ),
       // The preview helper's SSH key, including parked account folders.
       ...childPaths(root, (name) =>
         name.startsWith("cloudroom-preview") ? join(name, "id_ed25519") : null,
       ),
+      ...appDataPaths(root),
     ]),
   ];
   // Leave out paths inside a listed folder, like `plugins/snapshots/secrets`:
   // the folder covers them, and Codex's Linux sandbox fails to start when an
   // existing one is hidden under it (#2579).
+  const guarded = [
+    join(root, CALLER_PROOF_DIR_NAME),
+    join(root, DATA_TEMP_DIR_NAME),
+  ];
   return paths.filter(
-    (path) => !paths.some((dir) => path.startsWith(dir + sep)),
+    (path) =>
+      !paths.some((dir) => path.startsWith(dir + sep)) &&
+      (!guarded.includes(path) || !isNonFolder(path)),
   );
+}
+
+// A symlink or file at `caller-proofs` stays off the list: a symlink would
+// make the sandboxes and Claude's instruction checks hide its target, like the
+// project folder (#2192). The issuer refuses it and puts a real folder there
+// at its next start. A missing one stays listed, so a sandbox can still block
+// it if it appears.
+function isNonFolder(path: string): boolean {
+  try {
+    return !lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }

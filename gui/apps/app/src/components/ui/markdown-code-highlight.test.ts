@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
-import { highlight } from "sugar-high";
 import { describe, expect, it, vi } from "vitest";
 import { highlightMarkdownCode } from "./markdown-code-highlight.js";
+import { highlight } from "./markdown-code-highlighter.js";
 
-vi.mock("sugar-high", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("sugar-high")>();
+vi.mock("./markdown-code-highlighter.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./markdown-code-highlighter.js")>();
   return { ...actual, highlight: vi.fn(actual.highlight) };
 });
 
@@ -97,18 +98,18 @@ describe("highlightMarkdownCode", () => {
     for (const role of ["add", "remove", "hunk", "meta"]) {
       expect(html).toContain(`sh__line--diff-${role}`);
       expect(stylesheet).toContain(
-        `.bb-code-highlight .sh__line--diff-${role}`,
+        `.room-code-highlight .sh__line--diff-${role}`,
       );
     }
 
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line\s*\{[^}]*display: inline-block;[^}]*min-width: 100%;[^}]*\}/u,
+      /\.room-code-highlight \.sh__line\s*\{[^}]*display: inline-block;[^}]*min-width: 100%;[^}]*\}/u,
     );
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line--diff-add\s*\{[^}]*var\(--diff-added\)[^}]*\}/u,
+      /\.room-code-highlight \.sh__line--diff-add\s*\{[^}]*var\(--diff-added\)[^}]*\}/u,
     );
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line--diff-remove\s*\{[^}]*var\(--diff-removed\)[^}]*\}/u,
+      /\.room-code-highlight \.sh__line--diff-remove\s*\{[^}]*var\(--diff-removed\)[^}]*\}/u,
     );
   });
 

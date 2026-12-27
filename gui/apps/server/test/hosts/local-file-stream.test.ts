@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openSession } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
-import { registerHostRpcResponder } from "../helpers/host-rpc.js";
+import { registerHostRpcResponder, type HostRpcHandlerResult } from "../helpers/host-rpc.js";
 import {
   seedEnvironment,
   seedHost,
@@ -45,7 +45,7 @@ async function seedColocatedThread(
   registerHostRpcResponder(harness, {
     hostId: host.id,
     sessionId: session.id,
-    handle: (req) => {
+    handle: (req): HostRpcHandlerResult => {
       rpcCalls.push(req.command.type);
       if (req.command.type === "host.read_file") {
         return {
@@ -53,6 +53,18 @@ async function seedColocatedThread(
           errorCode: "file_too_large",
           errorMessage: "File size 99999999 bytes exceeds the 50 MB limit",
         };
+      }
+      if (req.command.type === "host.file_metadata") {
+        return req.command.path.endsWith("exports")
+          ? {
+              ok: false,
+              errorCode: "invalid_path",
+              errorMessage: "Path is a directory, not a file",
+            }
+          : {
+              ok: true,
+              result: { path: req.command.path, modifiedAtMs: 1, sizeBytes: 2 },
+            };
       }
       return { ok: true, result: {} };
     },
@@ -223,6 +235,24 @@ describe("colocated local file streaming", () => {
       );
       expect(diffRes.status).toBe(413);
       expect(rpcCalls).toEqual(["host.read_file"]);
+    });
+  });
+
+  it("reports a host file's metadata and refuses a folder as not a file (#4190)", async () => {
+    const workspaceRoot = await makeTempDir();
+    await withTestHarness(async (harness) => {
+      const { thread } = await seedColocatedThread(harness, workspaceRoot, []);
+      const metadata = (name: string) =>
+        harness.app.request(
+          `/api/v1/threads/${thread.id}/host-files/metadata?path=${encodeURIComponent(path.join(workspaceRoot, name))}`,
+        );
+
+      const file = await metadata("Dockerfile");
+      expect(file.status).toBe(200);
+      expect(await file.json()).toMatchObject({ sizeBytes: 2 });
+      const folder = await metadata("exports");
+      expect(folder.status).toBe(400);
+      expect(JSON.stringify(await folder.json())).toContain("invalid_path");
     });
   });
 });

@@ -16,9 +16,9 @@ import type { ThreadEventBackgroundTaskItem } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { appendThreadEventsInTransaction } from "./thread-events.js";
 
-interface SettleDanglingBackgroundTasksArgs {
-  hostId: string;
-}
+type SettleDanglingBackgroundTasksArgs =
+  | { hostId: string }
+  | { threadId: string };
 
 type SettleDanglingBackgroundTasksDeps = Pick<AppDeps, "db" | "hub" | "logger">;
 type SettleDanglingBackgroundTasksTransactionDeps = {
@@ -50,14 +50,15 @@ export type LostBackgroundTasks = Map<
   { itemId: string; description: string }[]
 >;
 
-/** Settles the host's open background tasks. */
+/** Settles the host's, or one thread's, open background tasks. */
 export function settleDanglingBackgroundTasks(
   deps: SettleDanglingBackgroundTasksDeps,
   args: SettleDanglingBackgroundTasksArgs,
 ): LostBackgroundTasks {
-  const rows = listOpenBackgroundTaskItemRowsForHost(deps.db, {
-    hostId: args.hostId,
-  });
+  const rows =
+    "threadId" in args
+      ? listOpenBackgroundTaskItemRowsForThread(deps.db, args)
+      : listOpenBackgroundTaskItemRowsForHost(deps.db, args);
   if (rows.length === 0) {
     return new Map();
   }

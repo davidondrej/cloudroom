@@ -1,6 +1,7 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";
-import { experimental_acpAgentProbeSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
+import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
+import { experimental_nativeRootsHostContract } from "@cloudroom/plugin-sdk/host";
+import { experimental_acpAgentProbeSchema } from "@cloudroom/plugin-sdk/provider-bridge/acp";
 import { z } from "zod";
 
 export const acpHostContract = defineRpcContract({
@@ -14,5 +15,6 @@ export const acpHostContract = defineRpcContract({
       .strict(),
     output: experimental_acpAgentProbeSchema,
   },
+  ...experimental_aiServicesHostContract,
   ...experimental_nativeRootsHostContract,
 });

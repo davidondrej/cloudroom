@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 // The website's answers (web/lib/project-shares.ts) and the RPC between this plugin's page and its server.
@@ -11,6 +11,8 @@ export const stateSchema = z.object({
   invites: z.array(z.object({ id: z.string(), repo: z.string(), from: z.string() })),
   hidden: z.array(z.string()),
   taken: z.array(z.string()),
+  // When each was taken over. Older websites send none.
+  taken_at: z.record(z.string(), z.string()).default({}),
   recheck_ms: z.number().int().positive(),
   // How often coming back to the app may check for invites before the next poll.
   focus_ms: z.number().int().positive().default(10 * 60_000),

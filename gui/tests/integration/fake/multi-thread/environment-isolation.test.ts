@@ -72,13 +72,15 @@ describe.sequential("fake provider environment-isolation multi-thread integratio
           await deleteThread(harness.api, siblingThread.thread.id);
           await expect
             .poll(
-              async () =>
-                (
+              async () => {
+                await harness.server.sweepEnvironments();
+                return (
                   await getEnvironment(
                     harness.api,
                     worktreeThread.environment.id,
                   )
-                ).lifecycle.phase,
+                ).lifecycle.phase;
+              },
               { timeout: DEFAULT_TIMEOUT_MS },
             )
             .toBe("retiring");
@@ -222,7 +224,7 @@ describe.sequential("fake provider environment-isolation multi-thread integratio
             cwd: harness.repoDir,
           })
         ).trim(),
-      ).toBe("bb: automated commit");
+      ).toBe("cloudroom: automated commit");
       expect(
         (
           await runGit({
@@ -230,6 +232,6 @@ describe.sequential("fake provider environment-isolation multi-thread integratio
             cwd: secondRepoDir,
           })
         ).trim(),
-      ).toBe("bb: automated commit");
+      ).toBe("cloudroom: automated commit");
     }));
 });

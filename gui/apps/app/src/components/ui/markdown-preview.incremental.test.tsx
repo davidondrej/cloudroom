@@ -12,7 +12,7 @@ import {
   it,
   vi,
 } from "vitest";
-import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
+import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
@@ -26,8 +26,8 @@ import {
 } from "./markdown-message-directives";
 import { MarkdownPreview } from "./markdown-preview";
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {

@@ -69,3 +69,19 @@ export function waitForProcessExitWithTimeout(
     }
   });
 }
+
+/** In `<data dir>/logs`: how the host daemon room-runtime ran last died. room-runtime writes it and the server reads it (#2742). */
+export const HOST_DAEMON_EXIT_FILE = "host-daemon-exit.json";
+
+export interface HostDaemonExit {
+  hostId: string;
+  exitedAt: number;
+  code: number | null;
+  signal: string | null;
+  /** `uncaughtException`, `memory` (V8 ran out of heap), or the reason it logged for shutting down (`SIGTERM`, `self-update`). */
+  reason: string | null;
+  uptimeS: number;
+  /** This computer's free and total memory when it died. */
+  freeMb: number;
+  totalMb: number;
+}

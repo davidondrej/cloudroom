@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -14,8 +15,9 @@ import {
   experimental_useSidebarThreads,
   type ExperimentalSidebarFooterDisclosureProps,
   UrlLink,
-  useBbContext,
-} from "@get-bb/plugin-sdk/app";
+  useRoomContext,
+  useRealtime,
+} from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -36,7 +38,7 @@ import {
   formatUsdCents,
   usageBarColorClass,
 } from "@cloudroom/shared-ui/lib/usage-format";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -241,7 +243,7 @@ function rowLabel(label: string): { prefix: string | null; label: string } {
   };
 }
 
-/** Widens an agent's label column to fit its model rows, so all its bars still line up. */
+/** Widens the card's label column to fit its model rows, so every bar lines up, Cloudroom's and each agent's. */
 function labelColumnStyle(
   windows: readonly { label: string }[],
 ): CSSProperties | undefined {
@@ -267,12 +269,14 @@ function UsageLine({
   prefix = null,
   usedPercent,
   detail,
+  trailingSlot = false,
 }: {
   last: boolean;
   label: string;
   prefix?: string | null;
   usedPercent: number;
   detail: string;
+  trailingSlot?: boolean;
 }) {
   return (
     <span className="@container flex items-center gap-[7px] whitespace-nowrap">
@@ -295,11 +299,13 @@ function UsageLine({
       >
         {Math.round(usedPercent)}%
       </span>
+      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. A row's
+          chevron sits over the detail's last 20px, inside it, so every row sizes the same and its bar lines up (#3908). */}
       <span
         aria-hidden="true"
-        className="ml-[1ch] min-w-0 truncate tabular-nums text-subtle-foreground"
+        className="ml-[1ch] min-w-0 grow basis-[10ch] truncate tabular-nums text-subtle-foreground"
       >
-        {detail}
+        {trailingSlot ? <span className="block truncate pr-5">{detail}</span> : detail}
       </span>
     </span>
   );
@@ -318,16 +324,17 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
         <span className="min-w-0 flex-1 truncate text-subtle-foreground">
           {plan.plan}
         </span>
-        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440). */}
-        <UrlLink
+        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440), except in the native
+            app, which shows no purchase links (App Review 3.1.3(f), phone roadmap Phase 5). */}
+        {!("cloudroomNative" in window) && <UrlLink
           href={BILLING_URL}
           target="_blank"
           rel="noreferrer"
           onClick={() => { lastPlanAt = 0; }}
-          className="ml-auto shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
+          className="ml-auto shrink-0 border border-border px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
         >
           + buy more
-        </UrlLink>
+        </UrlLink>}
       </h2>
       {plan.meters.map((meter, index) => (
         <p
@@ -339,7 +346,7 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
               last={!plan.left && index === plan.meters.length - 1}
               label={meter.label}
               usedPercent={planMeterPercent(meter)}
-              detail={meter.label !== "extra" && plan.resetsAt ? refillCountdown(plan.resetsAt) : planMeterLeft(meter)}
+              detail={!plan.resetsAt ? planMeterLeft(meter) : meter.label === "extra" ? planMeterLeft(meter, "") : refillCountdown(plan.resetsAt)}
             />
           </span>
           <span className="sr-only">
@@ -381,10 +388,7 @@ function UsageWindow({
   const row = (
     <button
       type="button"
-      className={cn(
-        "block rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
-        trailing ? "min-w-0 flex-1" : "w-full",
-      )}
+      className="block w-full rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
       title={`${window.label} · ${reset ?? "Reset time not reported"}`}
       aria-label={`${window.label}: ${value}. ${reset ?? "Reset time not reported"}`}
       aria-expanded={showReset}
@@ -396,6 +400,7 @@ function UsageWindow({
         prefix={prefix}
         usedPercent={window.usedPercent}
         detail={countdown ?? "—"}
+        trailingSlot={Boolean(trailing)}
       />
       {showReset ? (
         <span className="block whitespace-normal pl-3.5 text-subtle-foreground">
@@ -407,9 +412,9 @@ function UsageWindow({
   );
   if (!trailing) return row;
   return (
-    <div className="flex items-start">
+    <div className="relative">
       {row}
-      {trailing}
+      <div className="absolute right-0 top-0">{trailing}</div>
     </div>
   );
 }
@@ -457,20 +462,31 @@ function UsageNote({ children }: { children: string }) {
   );
 }
 
-/** Signs in on this Mac; a missing Codex installs first, and `onInstall` gets when that began (ADR 20261111-123959). */
-async function signInMacCodex(onInstall: (since: number | null) => void): Promise<void> {
+/** Signs in on this Mac; a missing Codex installs first, and `onUpdate` gets install start and sign-in URL (ADR 20261111-123959). */
+async function signInMacCodex(
+  onUpdate: (update: { installingSince: number | null; url: string | null }) => void,
+  signal: AbortSignal,
+): Promise<boolean> {
   const call = async (method: "GET" | "POST") => {
-    const response = await fetch("/api/v1/cloudroom/mac/codex-login", method === "POST" ? { method, headers: { "content-type": "application/json" }, body: "{}" } : {});
+    const response = await fetch(
+      "/api/v1/cloudroom/mac/codex-login",
+      method === "POST" ? { method, headers: { "content-type": "application/json" }, body: "{}", signal } : { signal },
+    );
     if (!response.ok) throw new Error("Codex sign-in could not start.");
-    return (await response.json()) as { state: string; message?: string; installing_since?: number | null };
+    return (await response.json()) as { state: string; message?: string; installing_since?: number | null; verification_url?: string | null };
   };
   let status = await call("POST");
   while (status.state === "waiting") {
-    onInstall(status.installing_since ?? null);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    onUpdate({ installingSince: status.installing_since ?? null, url: status.verification_url ?? null });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    if (signal.aborted) return false;
     status = await call("GET");
   }
   if (status.state === "error") throw new Error(status.message ?? "Codex sign-in failed.");
+  return status.state === "done";
 }
 
 /** "sign in" next to the note, styled like "+ buy more" in grey (David, 2026-11-16). */
@@ -482,21 +498,60 @@ function CodexSignIn({ label, onSignedIn }: { label: string; onSignedIn: () => v
   const [state, setState] = useState<"idle" | "waiting" | "error">("idle");
   // Each 2 s poll refreshes the percent.
   const [installing, setInstalling] = useState<number | null>(null);
+  const [url, setUrl] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
   const signIn = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setState("waiting");
-    signInMacCodex((since) => setInstalling(since === null ? null : installPercent(since))).then(
-      () => { setState("idle"); setInstalling(null); onSignedIn(); },
-      (cause: unknown) => { setState("error"); setInstalling(null); setError(cause instanceof Error ? cause.message : String(cause)); },
+    setUrl(null);
+    setCopied(false);
+    setError("");
+    signInMacCodex((update) => {
+      setInstalling(update.installingSince === null ? null : installPercent(update.installingSince));
+      if (update.url) setUrl(update.url);
+    }, controller.signal).then(
+      (done) => {
+        if (abortRef.current !== controller) return;
+        setState("idle"); setInstalling(null); setUrl(null);
+        if (done) onSignedIn();
+      },
+      (cause: unknown) => {
+        if (controller.signal.aborted) return;
+        setState("error"); setInstalling(null); setUrl(null);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      },
     );
+  };
+  const cancel = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setState("idle");
+    setInstalling(null);
+    setUrl(null);
+    void fetch("/api/v1/cloudroom/mac/codex-login", { method: "DELETE", headers: { "content-type": "application/json" } }).catch(() => {});
+  };
+  const copyLink = () => {
+    if (!url) return;
+    void navigator.clipboard?.writeText(url).then(() => setCopied(true), () => {});
   };
   return (
     <div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <UsageNote>{installing !== null ? "installing codex" : state === "waiting" ? "finish in your browser" : label}</UsageNote>
         <button type="button" className={SIGN_IN_CLASS} disabled={state === "waiting"} onClick={signIn}>
           {installing !== null ? `installing ${installing}%` : state === "waiting" ? "waiting…" : "sign in"}
         </button>
+        {state === "waiting" && url ? (
+          <button type="button" className={SIGN_IN_CLASS} onClick={copyLink}>{copied ? "copied" : "copy link"}</button>
+        ) : null}
+        {state === "waiting" ? (
+          <button type="button" className={SIGN_IN_CLASS} onClick={cancel}>cancel</button>
+        ) : null}
       </div>
       {state === "error" ? <p role="alert" className="text-destructive">{error}</p> : null}
     </div>
@@ -628,7 +683,7 @@ const ACCOUNT_AGENTS = new Set([
   "acp-antigravity",
 ]);
 
-/** A quiet grey "+" at the end of an agent's row: opens the Accounts page on that agent. */
+/** A quiet grey "+" at the end of an agent's row that pops on hover: opens the Accounts page on that agent. */
 function AddAccountButton({
   providerId,
   name,
@@ -643,9 +698,9 @@ function AddAccountButton({
       href={`/settings/plugins/accounts?agent=${encodeURIComponent(providerId)}`}
       title={label}
       aria-label={label}
-      className="flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline hover:text-sidebar-foreground"
+      className="group flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline transition-colors duration-150 hover:bg-foreground/15 hover:text-sidebar-foreground"
     >
-      <Icon name="Plus" aria-hidden="true" className="size-3" />
+      <Icon name="Plus" aria-hidden="true" className="size-3 transition-transform duration-[350ms] ease-[cubic-bezier(0.34,1.9,0.64,1)] group-hover:scale-125 motion-reduce:transition-none" />
     </UrlLink>
   );
 }
@@ -661,8 +716,8 @@ function AccountChip({
   const shown =
     accounts.find((account) => account.inUse) ??
     (accounts.length === 1 ? accounts[0] : undefined);
-  // Privacy mode hides emails. A name the user wrote stays.
-  const [privacy] = usePrivacyMode();
+  // Streamer mode hides emails. A name the user wrote stays.
+  const [privacy] = useStreamerMode();
   const name = (account: UsageProvider) => {
     const label = accountName(account);
     return label === null ? null : hideEmail(label, privacy);
@@ -856,7 +911,7 @@ const PLAN_REUSE_MS = 60_000;
 const MONO_CLASS = "font-mono text-[10.5px] leading-[1.75]";
 const CARD_HEADER_CLASS =
   "mx-1.5 flex h-9 min-w-0 shrink-0 items-center gap-1 border-b border-sidebar-border pr-1 font-mono text-[10.5px] text-subtle-foreground";
-const BILLING_URL = "https://www.cloudroom.dev/billing";
+const BILLING_URL = "https://www.cloudroom.dev/billing?from=usage_panel";
 
 function usePlanSummary(): [PlanSummary | null, () => void] {
   const [plan, setPlan] = useState(lastPlan);
@@ -906,7 +961,7 @@ export function ProviderUsageStatusContent({
   reloadPlan?: () => void;
   refreshEnabled?: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [, refreshCountdowns] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(
@@ -1043,6 +1098,13 @@ export function ProviderUsageStatusContent({
           "min-h-0 space-y-1.5 overflow-y-auto px-[11px] pb-2.5 pt-1.5",
           MONO_CLASS,
         )}
+        style={labelColumnStyle(
+          providers.flatMap((provider) =>
+            provider.accounts.flatMap((account) =>
+              account.usage?.status === "ok" ? account.usage.windows : [],
+            ),
+          ),
+        )}
       >
         {plan === null || plan.meters.length === 0 ? null : (
           <PlanUsage plan={plan} />
@@ -1055,15 +1117,7 @@ export function ProviderUsageStatusContent({
           />
         )}
         {providers.map((provider) => (
-          <section
-            key={provider.id}
-            aria-label={provider.displayName}
-            style={labelColumnStyle(
-              provider.accounts.flatMap((account) =>
-                account.usage?.status === "ok" ? account.usage.windows : [],
-              ),
-            )}
-          >
+          <section key={provider.id} aria-label={provider.displayName}>
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="flex min-w-0 flex-1 items-center gap-2 font-normal">
                 <ProviderIcon
@@ -1150,7 +1204,7 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
     getStoreSnapshot,
     getStoreSnapshot,
   );
-  const { threadId } = useBbContext();
+  const { threadId } = useRoomContext();
   const sidebarThreads = experimental_useSidebarThreads();
   const threadMachineId = useMemo(
     () =>
@@ -1159,6 +1213,18 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
     [sidebarThreads.threads, threadId],
   );
   const [plan, reloadPlan] = usePlanSummary();
+  useRealtime(
+    "usage-updated",
+    useCallback(() => {
+      const machines = storeSnapshot.data?.machines ?? [];
+      const active = selectUsageMachine(machines, lastMachineId, threadMachineId);
+      void refreshUsage({
+        force: false,
+        machineIds: active ? [active.id] : null,
+        maxAgeMs: 24 * 60 * 60_000,
+      });
+    }, [threadMachineId]),
+  );
   return (
     <ProviderUsageStatusContent
       {...props}

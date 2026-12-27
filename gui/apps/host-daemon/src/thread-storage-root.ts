@@ -1,14 +1,16 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+
+const THREAD_STORAGE_DIR_NAME = "thread-storage";
 
 export function threadStorageRootPath(dataDir: string): string {
-  return path.join(dataDir, "thread-storage");
+  return join(dataDir, THREAD_STORAGE_DIR_NAME);
 }
 
 export async function ensureThreadStorageRoot(
   dataDir: string,
 ): Promise<string> {
-  const rootPath = threadStorageRootPath(dataDir);
-  await fs.mkdir(rootPath, { recursive: true });
-  return rootPath;
+  const dirPath = threadStorageRootPath(dataDir);
+  await mkdir(dirPath, { recursive: true });
+  return dirPath;
 }

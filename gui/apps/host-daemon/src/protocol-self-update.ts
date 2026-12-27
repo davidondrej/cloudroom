@@ -1,6 +1,21 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+} from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { calculateExponentialBackoffDelay } from "@cloudroom/domain";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
@@ -14,7 +29,8 @@ export const SELF_UPDATE_INITIAL_RETRY_DELAY_MS = 5_000;
 export const SELF_UPDATE_MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
 const ATTEMPT_FILE_NAME = "host-daemon-update-attempt.json";
 const INSTALLED_ARTIFACT_DIGEST_FILE_NAME = "host-artifact.sha256";
-const ARTIFACT_DIGEST_HEADER = "x-bb-artifact-sha256";
+const ARTIFACT_DIGEST_HEADER = "x-room-artifact-sha256";
+const LEGACY_ARTIFACT_DIGEST_HEADER = "x-bb-artifact-sha256";
 const ARTIFACT_DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
 
 interface UpdateVersion {
@@ -48,12 +64,15 @@ interface SelfUpdateProcessRunner {
   ): Promise<void>;
 }
 
+type HostPackage = "bb-app" | "room-runtime";
+
 interface CreateProtocolSelfUpdaterOptions {
   dataDir: string;
   enabled: boolean;
   logger: HostDaemonLogger;
   serverUrl: string;
   fetchFn?: FetchFn;
+  hostPackage?: HostPackage;
   installTarball?: ProtocolSelfUpdateInstaller;
   runProcess?: SelfUpdateProcessRunner;
   now?: () => number;
@@ -136,7 +155,9 @@ async function writeInstalledArtifactDigest(
 }
 
 function responseArtifactDigest(response: Response): string | null {
-  const digest = response.headers.get(ARTIFACT_DIGEST_HEADER);
+  const digest =
+    response.headers.get(ARTIFACT_DIGEST_HEADER) ??
+    response.headers.get(LEGACY_ARTIFACT_DIGEST_HEADER);
   return digest !== null && ARTIFACT_DIGEST_PATTERN.test(digest)
     ? digest
     : null;
@@ -150,6 +171,17 @@ const defaultRunProcess: SelfUpdateProcessRunner = async (
   await execFileAsync(command, args, { ...options, windowsHide: true });
 };
 
+// The npm package this daemon runs from. A machine joined before the rename runs
+// bb-app, whose launchers a room-runtime install can't replace (EEXIST, #3421),
+// so it keeps updating bb-app in place and its service entry point stays valid.
+export function runningHostPackage(moduleUrl = import.meta.url): HostPackage {
+  const packageRoot = resolve(dirname(fileURLToPath(moduleUrl)), "../..");
+  return basename(packageRoot) === "bb-app" &&
+    basename(dirname(packageRoot)) === "node_modules"
+    ? "bb-app"
+    : "room-runtime";
+}
+
 const ROOM_APP_ALLOW_SCRIPTS_ARG =
   "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher";
 
@@ -162,21 +194,36 @@ async function defaultInstallTarball(
   const path = inheritedPath
     ? `${executableDirectory}${delimiter}${inheritedPath}`
     : executableDirectory;
-  const rawConfiguredPrefix = process.env.BB_APP_NPM_PREFIX?.trim();
+  const rawConfiguredPrefix =
+    process.env.ROOM_APP_NPM_PREFIX?.trim() ||
+    process.env.BB_APP_NPM_PREFIX?.trim();
   const configuredPrefix =
     rawConfiguredPrefix === "" ? undefined : rawConfiguredPrefix;
   if (configuredPrefix !== undefined && !isAbsolute(configuredPrefix)) {
-    throw new Error("BB_APP_NPM_PREFIX must be an absolute path");
+    throw new Error("ROOM_APP_NPM_PREFIX must be an absolute path");
   }
   const prefixArgs =
     configuredPrefix === undefined ? [] : ["--prefix", configuredPrefix];
-  await runProcess(
-    "npm",
-    ["install", "-g", ROOM_APP_ALLOW_SCRIPTS_ARG, ...prefixArgs, tarballPath],
-    {
-      env: { ...process.env, PATH: path },
-    },
+  const env = { ...process.env, PATH: path };
+  // The package installs itself, each dependency checked against Cloudroom's
+  // lock before npm sees it (#5437).
+  const unpacked = await mkdtemp(
+    join(dirname(tarballPath), "room-runtime-unpacked-"),
   );
+  try {
+    await runProcess("tar", ["-xzf", tarballPath, "-C", unpacked], { env });
+    await runProcess(
+      process.execPath,
+      [
+        join(unpacked, "package", "dist", "install-locked.mjs"),
+        ROOM_APP_ALLOW_SCRIPTS_ARG,
+        ...prefixArgs,
+      ],
+      { env },
+    );
+  } finally {
+    await rm(unpacked, { force: true, recursive: true });
+  }
 }
 
 export function createProtocolSelfUpdater(
@@ -191,6 +238,7 @@ export function createProtocolSelfUpdater(
         options.runProcess ?? defaultRunProcess,
       ));
   const now = options.now ?? Date.now;
+  const hostPackage = options.hostPackage ?? runningHostPackage();
   const attemptPath = join(options.dataDir, ATTEMPT_FILE_NAME);
   const installedArtifactDigestPath = join(
     options.dataDir,
@@ -204,14 +252,14 @@ export function createProtocolSelfUpdater(
       if (!options.enabled) {
         options.logger.error(
           { daemonProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION },
-          "Daemon auto-update is disabled; install the server's bb-app package manually.",
+          `Daemon auto-update is disabled; install the server's ${hostPackage} package manually.`,
         );
         return "skipped";
       }
       if (!usesSecureInternalFetchTransport(options.serverUrl)) {
         options.logger.error(
           { serverUrl: options.serverUrl },
-          "Refusing daemon auto-update over insecure transport; install the server's bb-app package manually. Keeping the current daemon running and retrying normally.",
+          `Refusing daemon auto-update over insecure transport; install the server's ${hostPackage} package manually. Keeping the current daemon running and retrying normally.`,
         );
         return "failed";
       }
@@ -281,10 +329,13 @@ export function createProtocolSelfUpdater(
 
         const tarballPath = join(
           options.dataDir,
-          `bb-app-update-${process.pid}.tgz`,
+          `room-runtime-update-${process.pid}.tgz`,
         );
         try {
-          const tarballUrl = new URL("/install/bb-app.tgz", options.serverUrl);
+          const tarballUrl = new URL(
+            `/install/${hostPackage}.tgz`,
+            options.serverUrl,
+          );
           const installedDigest = await readInstalledArtifactDigest(
             installedArtifactDigestPath,
           );

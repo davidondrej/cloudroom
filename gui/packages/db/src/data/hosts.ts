@@ -1,11 +1,26 @@
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
-import type { HostChangeKind, HostPlatform, JsonValue, PermissionMode } from "@cloudroom/domain";
+import { eq, inArray, isNull, ne } from "drizzle-orm";
+import type {
+  HostChangeKind,
+  HostPlatform,
+  JsonValue,
+  PermissionMode,
+} from "@cloudroom/domain";
 import type { DbConnection, DbTransaction } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
-import { hosts } from "../schema.js";
 import { createHostId } from "../ids.js";
+import { hosts } from "../schema.js";
+import {
+  allOf,
+  assignDefined,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  updateManyRows,
+  updateOneRow,
+} from "./table-ops.js";
 
-type HostWriteConnection = DbConnection | DbTransaction;
+type HostDb = DbConnection | DbTransaction;
+type HostRow = typeof hosts.$inferSelect;
 
 export interface UpsertHostInput {
   connectMachineId?: string | null;
@@ -45,170 +60,163 @@ export interface UpdateHostInput {
   teardownStatus?: "running" | "failed" | "removed" | null;
 }
 
-function notifyHostMutation(
+const MUTABLE_HOST_KEYS = [
+  "type",
+  "machineOperationId",
+  "launchKey",
+  "inputs",
+  "attempt",
+  "pendingLog",
+  "destroyedAt",
+  "lastRejectedProtocolVersion",
+  "platform",
+  "maxPermissionMode",
+  "name",
+  "machineProviderId",
+  "phase",
+  "resource",
+  "removeRetryAt",
+  "statusMessage",
+  "suspendRetryAt",
+  "suspendedAt",
+  "teardownAttempt",
+  "teardownStatus",
+] as const;
+
+function notifyDestroyedTransition(
   notifier: DbNotifier,
-  previous: ReturnType<typeof getHost>,
-  next: ReturnType<typeof getHost>,
+  before: HostRow | null,
+  after: HostRow | null,
 ): void {
-  if (!previous || !next) {
+  if (!before || !after) {
     return;
   }
-
-  const hostChange = getHostConnectionChange(previous, next);
-  if (!hostChange) {
-    return;
+  const kind: HostChangeKind | null =
+    before.destroyedAt === null && after.destroyedAt !== null
+      ? "host-disconnected"
+      : before.destroyedAt !== null && after.destroyedAt === null
+        ? "host-connected"
+        : null;
+  if (kind) {
+    notifier.notifyHost(after.id, [kind]);
   }
-
-  notifier.notifyHost(next.id, [hostChange]);
-}
-
-function getHostConnectionChange(
-  previous: NonNullable<ReturnType<typeof getHost>>,
-  next: NonNullable<ReturnType<typeof getHost>>,
-): HostChangeKind | null {
-  if (previous.destroyedAt === null && next.destroyedAt !== null) {
-    return "host-disconnected";
-  }
-
-  if (previous.destroyedAt !== null && next.destroyedAt === null) {
-    return "host-connected";
-  }
-
-  return null;
 }
 
 export function upsertHost(
-  db: HostWriteConnection,
+  db: HostDb,
   notifier: DbNotifier,
   input: UpsertHostInput,
-) {
+): HostRow {
   const now = Date.now();
   const id = input.id ?? createHostId();
-  const existing = db.select().from(hosts).where(eq(hosts.id, id)).get();
+  const existing = getHost(db, id);
 
   if (existing) {
-    const updated = db
-      .update(hosts)
-      .set({
-        type: input.type ?? existing.type,
-        connectMachineId:
-          input.connectMachineId !== undefined
-            ? input.connectMachineId
-            : existing.connectMachineId,
-        destroyedAt:
-          input.destroyedAt !== undefined
-            ? input.destroyedAt
-            : existing.destroyedAt,
-        lastSeenAt: existing.lastSeenAt,
-        lastRejectedProtocolVersion: existing.lastRejectedProtocolVersion,
-        updatedAt: now,
-      })
-      .where(eq(hosts.id, id))
-      .returning()
-      .get()!;
-    notifyHostMutation(notifier, existing, updated);
+    const updated = updateOneRow(db, hosts, eq(hosts.id, id), {
+      type: input.type ?? existing.type,
+      connectMachineId:
+        input.connectMachineId === undefined
+          ? existing.connectMachineId
+          : input.connectMachineId,
+      destroyedAt:
+        input.destroyedAt === undefined
+          ? existing.destroyedAt
+          : input.destroyedAt,
+      lastSeenAt: existing.lastSeenAt,
+      lastRejectedProtocolVersion: existing.lastRejectedProtocolVersion,
+      updatedAt: now,
+    })!;
+    notifyDestroyedTransition(notifier, existing, updated);
     return updated;
-  } else {
-    const row = db
-      .insert(hosts)
-      .values({
-        id,
-        name: input.name,
-        type: input.type ?? "persistent",
-        connectMachineId: input.connectMachineId ?? null,
-        machineProviderId: null,
-        resource: null,
-        phase: "active",
-        suspendedAt: null,
-        statusMessage: null,
-        suspendRetryAt: null,
-        removeRetryAt: null,
-        teardownAttempt: 0,
-        teardownStatus: null,
-        destroyedAt: input.destroyedAt ?? null,
-        lastSeenAt: null,
-        lastRejectedProtocolVersion: null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
-    notifier.notifyHost(id, ["host-connected"]);
-    return row;
   }
+
+  const created = insertOneRow(db, hosts, {
+    id,
+    name: input.name,
+    type: input.type ?? "persistent",
+    connectMachineId: input.connectMachineId ?? null,
+    machineProviderId: null,
+    resource: null,
+    phase: "active",
+    suspendedAt: null,
+    statusMessage: null,
+    suspendRetryAt: null,
+    removeRetryAt: null,
+    teardownAttempt: 0,
+    teardownStatus: null,
+    destroyedAt: input.destroyedAt ?? null,
+    lastSeenAt: null,
+    lastRejectedProtocolVersion: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  notifier.notifyHost(id, ["host-connected"]);
+  return created;
 }
 
 export function markHostSeen(
-  db: HostWriteConnection,
+  db: HostDb,
   hostId: string,
   at: number = Date.now(),
 ): void {
-  db.update(hosts)
-    .set({ lastSeenAt: at, updatedAt: at })
-    .where(eq(hosts.id, hostId))
-    .run();
+  updateManyRows(db, hosts, eq(hosts.id, hostId), {
+    lastSeenAt: at,
+    updatedAt: at,
+  });
 }
 
-export function getHost(db: HostWriteConnection, id: string) {
-  return db.select().from(hosts).where(eq(hosts.id, id)).get() ?? null;
+export function getHost(db: HostDb, id: string): HostRow | null {
+  return findOneRow(db, hosts, eq(hosts.id, id));
 }
 
-export function getNonDestroyedHost(db: DbConnection, id: string) {
-  return (
-    db
-      .select()
-      .from(hosts)
-      .where(and(eq(hosts.id, id), isNull(hosts.destroyedAt)))
-      .get() ?? null
+export function getNonDestroyedHost(
+  db: DbConnection,
+  id: string,
+): HostRow | null {
+  return findOneRow(
+    db,
+    hosts,
+    allOf(eq(hosts.id, id), isNull(hosts.destroyedAt)),
   );
 }
 
 export function getNonDestroyedHostByLaunchKey(
-  db: HostWriteConnection,
+  db: HostDb,
   launchKey: string,
-) {
-  return (
-    db
-      .select()
-      .from(hosts)
-      .where(and(eq(hosts.launchKey, launchKey), isNull(hosts.destroyedAt)))
-      .get() ?? null
+): HostRow | null {
+  return findOneRow(
+    db,
+    hosts,
+    allOf(eq(hosts.launchKey, launchKey), isNull(hosts.destroyedAt)),
   );
 }
 
-export function listHosts(db: DbConnection) {
-  return db.select().from(hosts).all();
+export function listHosts(db: DbConnection): HostRow[] {
+  return findManyRows(db, hosts);
 }
 
 export function listPublicHosts(
   db: DbConnection,
   options?: { includeCreating?: boolean },
-) {
-  return db
-    .select()
-    .from(hosts)
-    .where(
-      and(
-        isNull(hosts.destroyedAt),
-        ...(options?.includeCreating ? [] : [ne(hosts.phase, "creating")]),
-      ),
-    )
-    .all();
+): HostRow[] {
+  return findManyRows(db, hosts, {
+    where: allOf(
+      isNull(hosts.destroyedAt),
+      options?.includeCreating ? undefined : ne(hosts.phase, "creating"),
+    ),
+  });
 }
 
 export function listNonDestroyedHostsByIds(
   db: DbConnection,
   hostIds: readonly string[],
-) {
+): HostRow[] {
   if (hostIds.length === 0) {
     return [];
   }
-
-  return db
-    .select()
-    .from(hosts)
-    .where(and(inArray(hosts.id, [...hostIds]), isNull(hosts.destroyedAt)))
-    .all();
+  return findManyRows(db, hosts, {
+    where: allOf(inArray(hosts.id, [...hostIds]), isNull(hosts.destroyedAt)),
+  });
 }
 
 export function updateHost(
@@ -216,65 +224,18 @@ export function updateHost(
   notifier: DbNotifier,
   hostId: string,
   input: UpdateHostInput,
-) {
+): HostRow | null {
   const existing = getHost(db, hostId);
   if (!existing) {
     return null;
   }
 
-  const now = Date.now();
-  db.update(hosts)
-    .set({
-      ...(input.type !== undefined ? { type: input.type } : {}),
-      ...(input.destroyedAt !== undefined
-        ? { destroyedAt: input.destroyedAt }
-        : {}),
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.maxPermissionMode !== undefined
-        ? { maxPermissionMode: input.maxPermissionMode }
-        : {}),
-      ...(input.lastRejectedProtocolVersion !== undefined
-        ? { lastRejectedProtocolVersion: input.lastRejectedProtocolVersion }
-        : {}),
-      ...(input.platform !== undefined ? { platform: input.platform } : {}),
-      ...(input.machineProviderId !== undefined
-        ? { machineProviderId: input.machineProviderId }
-        : {}),
-      ...(input.machineOperationId !== undefined
-        ? { machineOperationId: input.machineOperationId }
-        : {}),
-      ...(input.launchKey !== undefined ? { launchKey: input.launchKey } : {}),
-      ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
-      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
-      ...(input.pendingLog !== undefined
-        ? { pendingLog: input.pendingLog }
-        : {}),
-      ...(input.phase !== undefined ? { phase: input.phase } : {}),
-      ...(input.resource !== undefined ? { resource: input.resource } : {}),
-      ...(input.removeRetryAt !== undefined
-        ? { removeRetryAt: input.removeRetryAt }
-        : {}),
-      ...(input.suspendedAt !== undefined
-        ? { suspendedAt: input.suspendedAt }
-        : {}),
-      ...(input.statusMessage !== undefined
-        ? { statusMessage: input.statusMessage }
-        : {}),
-      ...(input.suspendRetryAt !== undefined
-        ? { suspendRetryAt: input.suspendRetryAt }
-        : {}),
-      ...(input.teardownAttempt !== undefined
-        ? { teardownAttempt: input.teardownAttempt }
-        : {}),
-      ...(input.teardownStatus !== undefined
-        ? { teardownStatus: input.teardownStatus }
-        : {}),
-      updatedAt: now,
-    })
-    .where(eq(hosts.id, hostId))
-    .run();
-
-  const updated = getHost(db, hostId);
-  notifyHostMutation(notifier, existing, updated);
+  const patch = assignDefined(
+    { updatedAt: Date.now() } as Partial<typeof hosts.$inferInsert>,
+    input,
+    MUTABLE_HOST_KEYS,
+  );
+  const updated = updateOneRow(db, hosts, eq(hosts.id, hostId), patch);
+  notifyDestroyedTransition(notifier, existing, updated);
   return updated;
 }

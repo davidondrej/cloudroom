@@ -261,6 +261,11 @@ describe("plugin agent contributions reach thread runtime config", () => {
               throw new Error("resolver exploded");
             });
             bb.providers.experimental_contributeEnv("claude-code", () => new Promise(() => {}));
+            bb.providers.experimental_contributeEnv("acp-antigravity", () => {
+              const err = new Error("broken account login");
+              err.name = "ProviderLoginError";
+              throw err;
+            });
           }
         `,
       });
@@ -277,6 +282,72 @@ describe("plugin agent contributions reach thread runtime config", () => {
       await expect(
         service.resolveProviderEnv({ providerId: "claude-code", context }),
       ).resolves.toEqual({ entries: [] });
+      // A dropped env names its provider in the plugin's own log (#3745).
+      expect(
+        (await service.readLogTail("env-failures", 10))?.map(
+          (line) => (JSON.parse(line) as { message: string }).message,
+        ),
+      ).toEqual([
+        "provider environment for codex failed: resolver exploded",
+        "provider environment for claude-code failed: timed out after 10ms",
+      ]);
+      await expect(
+        service.resolveProviderEnv({ providerId: "acp-antigravity", context }),
+      ).rejects.toMatchObject({
+        status: 409,
+        body: {
+          code: "provider_login_error",
+          message: "broken account login",
+        },
+      });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  // After a restart, a turn's env can be asked for while Accounts still loads (#1190).
+  it("a turn's env waits for plugins still loading at startup", async () => {
+    const db = createConnection(":memory:");
+    migrate(db);
+    const create = () =>
+      createPluginService({
+        aiServices: createAiServiceRegistry(),
+        telemetry: createNoopTelemetryService(),
+        db,
+        hub: {
+          getDaemonSessionIdForHost: () => null,
+          notifyPluginSignal: () => 0,
+          notifySystem: () => {},
+        },
+        logger,
+        dataDir: join(pluginsDir, "startup-data"),
+        appVersion: "0.9.0",
+        loadTimeoutMs: 5_000,
+        bundledPlugins: [],
+      });
+    const root = await writePlugin(pluginsDir, {
+      name: "bb-plugin-slow-account",
+      serverSource: `
+        export default async function plugin(bb) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          bb.providers.experimental_contributeEnv("claude-code", () => [
+            { name: "CLAUDE_CONFIG_DIR", value: "/fake/profile", reason: "test" },
+          ]);
+        }
+      `,
+    });
+    const installer = create();
+    await installer.installPath(root);
+    await installer.stop();
+    const service = create();
+    try {
+      const starting = service.start();
+      const { entries } = await service.resolveProviderEnv({
+        providerId: "claude-code",
+        context: { threadId: "t", projectId: "p", hostId: "h" },
+      });
+      expect(entries.map((entry) => entry.value)).toEqual(["/fake/profile"]);
+      await starting;
     } finally {
       await service.stop();
     }

@@ -1,19 +1,20 @@
-import { isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
-import { BbHttpError, BbRequestTimeoutError } from "@cloudroom/sdk/browser";
+import { isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
+import { RoomHttpError, RoomRequestTimeoutError } from "@cloudroom/sdk/browser";
 import { sendMessageResponseSchema, type SendMessageResponse } from "@cloudroom/server-contract";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, relayConnectionError } from "./mac-connection";
 
-// The server executes a bare /compact or its command chip separately from the message ledger.
+// The server executes a bare /compact or /clear (or its command chip) separately from the message ledger.
 export function canRecoverCloudSend(input: readonly PromptInput[]): boolean {
   const only = input.length === 1 ? input[0] : undefined;
-  return !(only?.type === "text" && only.text.trim() === "/compact") && !isStandaloneBuiltinCompactCommand(input);
+  const bare = only?.type === "text" ? only.text.trim() : null;
+  return bare !== "/compact" && bare !== "/clear" && !isStandaloneBuiltinCompactCommand(input) && !isStandaloneBuiltinClearCommand(input);
 }
 
 function lostReply(error: unknown): boolean {
   return error instanceof OtherMacUnavailableError || error instanceof TypeError ||
-    error instanceof BbRequestTimeoutError || (error instanceof DOMException && error.name === "TimeoutError") ||
-    (error instanceof BbHttpError && !error.code && (error.status === 502 || error.status === 504));
+    error instanceof RoomRequestTimeoutError || (error instanceof DOMException && error.name === "TimeoutError") ||
+    (error instanceof RoomHttpError && !error.code && (error.status === 502 || error.status === 504));
 }
 
 // A reconnect wakes the check immediately. The timer also handles an HTTP outage with an open socket.

@@ -1,5 +1,6 @@
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import {
+  createStandaloneBuiltinClearCommandInput,
   createStandaloneBuiltinCompactCommandInput,
   isStandaloneBuiltinClearCommand,
   type Thread,
@@ -10,7 +11,9 @@ import type {
 } from "@cloudroom/server-contract";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { maybeReturnNeverStopBridge } from "./never-stop.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
+import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import { captureUserMessageSentTelemetry, sendThreadMessage } from "./thread-send.js";
 
 interface AcceptThreadSendRequestArgs {
@@ -26,13 +29,14 @@ export async function acceptThreadSendRequest(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: AcceptThreadSendRequestArgs,
 ): Promise<SendMessageResponse> {
-  // A bare `/compact` from the CLI, a paste, or the queue has no command chip; compact as the chip would (#913).
+  // A bare `/compact` or `/clear` from the CLI, a paste, or the queue has no command chip; run as the chip would (#913).
   const [only, ...rest] = args.payload.input;
+  const bareText =
+    only?.type === "text" && rest.length === 0 && only.mentions.length === 0
+      ? only.text.trim()
+      : null;
   if (
-    only?.type === "text" &&
-    rest.length === 0 &&
-    only.mentions.length === 0 &&
-    only.text.trim() === "/compact" &&
+    bareText === "/compact" &&
     deps.providerRegistry.supportsManualCompaction(args.thread.providerId)
   ) {
     args = {
@@ -40,6 +44,14 @@ export async function acceptThreadSendRequest(
       payload: {
         ...args.payload,
         input: createStandaloneBuiltinCompactCommandInput(),
+      },
+    };
+  } else if (bareText === "/clear") {
+    args = {
+      ...args,
+      payload: {
+        ...args.payload,
+        input: createStandaloneBuiltinClearCommandInput(),
       },
     };
   }
@@ -54,11 +66,31 @@ export async function acceptThreadSendRequest(
       "Agent message sent to an archived thread",
     );
   }
+  // Auto-return a Never Stop bridged thread once its original plan limit has reset.
+  const returned = await maybeReturnNeverStopBridge(
+    deps,
+    args.thread,
+    args.payload,
+  );
+  if (returned.returned) {
+    args = { ...args, thread: returned.thread, payload: returned.payload };
+  }
   if (isCloudThread(args.thread)) {
     const sentAt = Date.now();
     const response = await cloudroom(deps).send(args.thread, args.payload);
     if (!args.payload.senderThreadId && args.payload.input.length > 0) {
-      captureUserMessageSentTelemetry(deps, { execution: cloudExecution(deps, args.thread.id), isChildThread: args.thread.parentThreadId !== null, messageSource: "thread_send", providerId: args.thread.providerId, sentAt, threadId: args.thread.id });
+      captureUserMessageSentTelemetry(deps, {
+        execution: cloudExecution(deps, args.thread.id),
+        isChildThread: args.thread.parentThreadId !== null,
+        messageSource: "thread_send",
+        model: args.payload.model,
+        permissionMode: args.payload.permissionMode,
+        providerId: args.thread.providerId,
+        reasoningLevel: args.payload.reasoningLevel,
+        sentAt,
+        serviceTier: args.payload.serviceTier,
+        threadId: args.thread.id,
+      });
     }
     return response;
   }
@@ -75,6 +107,10 @@ export async function acceptThreadSendRequest(
     return { ok: true, delivery: "sent" };
   }
 
+  args = {
+    ...args,
+    payload: await requireOfferedMessageModel(deps, args.thread, args.payload),
+  };
   // The last attempt's request: a rolled-back one never reaches a turn.
   let requestId: string | undefined;
   const outcome = await attemptDispatch(deps, {

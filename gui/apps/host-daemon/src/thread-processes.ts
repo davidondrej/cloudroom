@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
 
 export interface ProcessRow {
@@ -8,6 +8,7 @@ export interface ProcessRow {
   env: readonly string[];
   started: string;
   exe?: string;
+  command?: string;
 }
 
 export interface ProcessTable {
@@ -16,16 +17,151 @@ export interface ProcessTable {
 }
 
 const THREAD_ID = /^thr_[a-z0-9]+$/u;
+const THREAD_ID_ENV = /^ROOM_THREAD_ID=thr_[a-z0-9]+$/u;
+const USER_HOME_PREFIX = "/(?:Users/[^/]+|home/[^/]+|root)";
 // Any app bundle under /Applications, /System/Applications or ~/Applications,
 // also in a subfolder: "DaVinci Resolve/", "Utilities/".
 const INSTALLED_APP =
   /^(?:\/System|\/Users\/[^/]+)?\/Applications\/(?:[^/]+\/)*?[^/]+\.app\//u;
+// Installed local inference apps whose worker subprocesses can live outside the .app bundle.
+const INSTALLED_INFERENCE_APP =
+  /^(?:\/System|\/Users\/[^/]+)?\/Applications\/(?:[^/]+\/)*?(?:LM Studio(?:\s[^/]+)?|Ollama)\.app\//iu;
+// LM Studio daemon/worker locations (excludes ~/.lmstudio/bin/lms and ~/.cache/lm-studio/bin/lms
+// so thread-owned CLI commands like `lms log stream` stay stoppable and counted).
+const LM_STUDIO_WORKER_EXE = new RegExp(
+  `^${USER_HOME_PREFIX}/(?:\\.lmstudio/(?:\\.internal|llmster|extensions)/|\\.cache/lm-studio/(?!bin(?:/|$))|Library/Application Support/LM Studio/)`,
+  "u",
+);
+const INSTALLED_BIN_DIR = `/(?:opt/homebrew/(?:bin|opt/[^/]+/bin|Cellar/[^/]+/[^/]+/bin)|usr/local/(?:bin|opt/[^/]+/bin|Cellar/[^/]+/[^/]+/bin)|opt/local/bin|usr/bin|${USER_HOME_PREFIX.slice(1)}/\\.local/bin)`;
+const MANAGED_LLAMA_SERVER_EXE = new RegExp(
+  `^${USER_HOME_PREFIX}/\\.cloudroom/local-models/bin(?:/[^/]+)*/llama-server$`,
+  "u",
+);
+const INSTALLED_LLAMA_SERVER_EXE = new RegExp(
+  `^${INSTALLED_BIN_DIR}/llama-server$`,
+  "u",
+);
+const OLLAMA_EXE = new RegExp(`^${INSTALLED_BIN_DIR}/ollama$`, "u");
+const STANDARD_LLAMA_SERVER_PORTS = new Set(["8080", "9931"]);
+const PARENT_SEGMENT = /(?:^|\/)\.\.(?:\/|$)/u;
 const STOP_GRACE_MS = 3_000;
 const PS_TIMEOUT_MS = 10_000;
 
 /** Installed apps are never killed (the user's own Ollama, Python.app...). */
 export function isInstalledApp(row: ProcessRow): boolean {
-  return INSTALLED_APP.test(row.exe ?? "");
+  const exe = row.exe?.trim() ?? "";
+  return !PARENT_SEGMENT.test(exe) && INSTALLED_APP.test(exe);
+}
+
+function hasThreadIdTag(row: ProcessRow): boolean {
+  return row.env.some((entry) => THREAD_ID_ENV.test(entry));
+}
+
+function firstCommandArg(row: ProcessRow): string | undefined {
+  const command = row.command?.trim();
+  if (!command) return undefined;
+  const exe = row.exe?.trim();
+  if (exe && command.startsWith(exe)) {
+    const rest = command.slice(exe.length);
+    if (rest === "" || /^\s/u.test(rest)) {
+      return rest.trimStart().split(/\s+/u)[0] || undefined;
+    }
+  }
+  return command.split(/\s+/u)[1];
+}
+
+/** True when OLLAMA_HOST targets a non-default port (e.g. a thread-local test server). */
+function hasCustomOllamaHost(env: readonly string[]): boolean {
+  const entry = env.find((item) => item.startsWith("OLLAMA_HOST="));
+  if (!entry) return false;
+  const raw = entry.slice("OLLAMA_HOST=".length).trim();
+  if (!raw) return false;
+  const normalized = raw.startsWith(":")
+    ? `http://127.0.0.1${raw}`
+    : /^https?:\/\//iu.test(raw)
+      ? raw
+      : `http://${raw}`;
+  try {
+    const port = new URL(normalized).port;
+    if (port) return port !== "11434";
+    // URL drops explicit default scheme ports (:80, :443), which are still non-11434.
+    return /:\d+(?:\/|$)/u.test(raw);
+  } catch {
+    return true;
+  }
+}
+
+/** True when llama-server is pointed at a non-standard port (neither 8080 nor managed 9931). */
+function hasCustomLlamaServerPort(row: ProcessRow): boolean {
+  const command = row.command ?? "";
+  const cliPort = [...command.matchAll(/(?:^|\s)--port(?:=|\s+)(\S+)/gu)].at(
+    -1,
+  )?.[1];
+  const envEntry = row.env.find((entry) => entry.startsWith("LLAMA_ARG_PORT="));
+  const envPort = envEntry?.slice("LLAMA_ARG_PORT=".length).trim() || undefined;
+  const port = cliPort ?? envPort;
+  return port !== undefined && !STANDARD_LLAMA_SERVER_PORTS.has(port);
+}
+
+function isSharedLocalInferenceProcess(
+  row: ProcessRow,
+  byPid?: ReadonlyMap<number, ProcessRow>,
+): boolean {
+  const exe = row.exe?.trim() ?? "";
+  if (!exe || PARENT_SEGMENT.test(exe)) return false;
+  if (LM_STUDIO_WORKER_EXE.test(exe)) return true;
+  if (MANAGED_LLAMA_SERVER_EXE.test(exe)) {
+    if (hasCustomLlamaServerPort(row)) return false;
+    const parent = byPid?.get(row.ppid);
+    return row.ppid === 1 || !parent || !hasThreadIdTag(parent);
+  }
+  if (INSTALLED_LLAMA_SERVER_EXE.test(exe)) {
+    return row.ppid === 1 && !hasCustomLlamaServerPort(row);
+  }
+  if (OLLAMA_EXE.test(exe)) {
+    const subcommand = firstCommandArg(row);
+    return (
+      (subcommand === "serve" || subcommand === "runner") &&
+      row.ppid === 1 &&
+      !hasCustomOllamaHost(row.env)
+    );
+  }
+  return false;
+}
+
+function isLocalInferenceRoot(
+  row: ProcessRow,
+  byPid?: ReadonlyMap<number, ProcessRow>,
+): boolean {
+  const exe = row.exe?.trim() ?? "";
+  if (!exe || PARENT_SEGMENT.test(exe)) return false;
+  return (
+    INSTALLED_INFERENCE_APP.test(exe) ||
+    isSharedLocalInferenceProcess(row, byPid)
+  );
+}
+
+/**
+ * Processes Cloudroom never counts toward a thread's memory or kills:
+ * installed apps, plus shared external local inference daemons/workers
+ * (LM Studio runtimes/workers, launchd-parented Ollama serve/runner,
+ * managed/shared llama-server) and their child workers.
+ */
+export function isProtectedProcess(
+  row: ProcessRow,
+  byPid?: ReadonlyMap<number, ProcessRow>,
+): boolean {
+  if (isInstalledApp(row) || isSharedLocalInferenceProcess(row, byPid))
+    return true;
+  if (!byPid) return false;
+  const seen = new Set<number>([row.pid]);
+  let parent = byPid.get(row.ppid);
+  while (parent && !seen.has(parent.pid)) {
+    seen.add(parent.pid);
+    if (isLocalInferenceRoot(parent, byPid)) return true;
+    parent = byPid.get(parent.ppid);
+  }
+  return false;
 }
 
 /**
@@ -70,7 +206,11 @@ export function pickThreadProcesses(
     return undefined;
   };
   return rows.filter((row) => {
-    if (!tagged(row) || ancestors.has(row.pid) || isInstalledApp(row))
+    if (
+      !tagged(row) ||
+      ancestors.has(row.pid) ||
+      isProtectedProcess(row, byPid)
+    )
       return false;
     if (args.includeLive === true) return true;
     const under = top(row);
@@ -93,15 +233,21 @@ const linux: ProcessTable = {
     const rows = await Promise.all(
       pids.map(async (pid): Promise<ProcessRow | null> => {
         try {
-          const [stat, env] = await Promise.all([
+          const [stat, env, exe, cmdline] = await Promise.all([
             linuxStat(pid),
             readFile(`/proc/${pid}/environ`, "utf8"),
+            readlink(`/proc/${pid}/exe`).catch(() => undefined),
+            readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => undefined),
           ]);
+          const normalizedExe = exe?.replace(/ \(deleted\)$/u, "");
+          const command = cmdline?.split("\0").filter(Boolean).join(" ");
           return {
             pid: Number(pid),
             ppid: stat.ppid,
             env: env.split("\0").filter(Boolean),
             started: stat.started,
+            ...(normalizedExe ? { exe: normalizedExe } : {}),
+            ...(command ? { command } : {}),
           };
         } catch {
           return null;
@@ -155,6 +301,7 @@ export function macRows(
         env: full.slice(command.length).split(" ").filter(Boolean),
         started: match[2]!,
         exe: match[3]!.trim(),
+        command: command.trim(),
       },
     ];
   });

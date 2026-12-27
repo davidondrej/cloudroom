@@ -66,12 +66,64 @@ describe("BranchPicker search", () => {
 
   it("keeps an empty result in the branches section", () => {
     render(
-      <BranchPicker value={null} options={[]} onChange={vi.fn()} modal={false} />,
+      <BranchPicker
+        value={null}
+        options={[]}
+        onChange={vi.fn()}
+        modal={false}
+      />,
     );
 
     fireEvent.click(screen.getByRole("combobox", { name: "Branch" }));
 
     expect(screen.getByText("Branches")).toBeTruthy();
     expect(screen.getByText("No branches found.").className).toContain("py-3");
+  });
+
+  it("debounces search callbacks and resets on close and unmount", () => {
+    vi.useFakeTimers();
+    try {
+      const onSearchQueryChange = vi.fn();
+      const onChange = vi.fn();
+      const { unmount } = render(
+        <BranchPicker
+          value="main"
+          options={["main", "feature/alpha"]}
+          onChange={onChange}
+          onSearchQueryChange={onSearchQueryChange}
+          modal={false}
+        />,
+      );
+
+      expect(onSearchQueryChange).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("combobox", { name: "Branch" }));
+      fireEvent.change(screen.getByPlaceholderText("Search branches"), {
+        target: { value: "  Alpha " },
+      });
+
+      vi.advanceTimersByTime(119);
+      expect(onSearchQueryChange).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(onSearchQueryChange).toHaveBeenCalledWith("alpha");
+
+      fireEvent.keyDown(screen.getByPlaceholderText("Search branches"), {
+        key: "Enter",
+      });
+      expect(onChange).toHaveBeenCalledWith("feature/alpha");
+      expect(onSearchQueryChange).toHaveBeenLastCalledWith("");
+
+      fireEvent.click(screen.getByRole("combobox", { name: "Branch" }));
+      fireEvent.change(screen.getByPlaceholderText("Search branches"), {
+        target: { value: "main" },
+      });
+      vi.advanceTimersByTime(120);
+      expect(onSearchQueryChange).toHaveBeenLastCalledWith("main");
+
+      unmount();
+      expect(onSearchQueryChange).toHaveBeenLastCalledWith("");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

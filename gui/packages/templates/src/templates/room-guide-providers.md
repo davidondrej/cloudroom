@@ -22,6 +22,10 @@ Disconnect and remove change the user's logins. Run them only when the user asks
 
 Cloud Codex uses a separate VM login. Check it with `room-cli cloud codex status --json`; start official device-code sign-in with `room-cli cloud codex login --request-id ID`, or cancel that attempt with `room-cli cloud codex cancel ID`. Keep the temporary code private. Verify `connected` before retrying a saved task. This does not authenticate Pi or switch local accounts.
 
+Cloud Antigravity uses its own Cloud login (local `agy` logins do not sync to Cloud automatically). Check it with `room-cli cloud antigravity status --json`; start Google sign-in with `room-cli cloud antigravity login`, pipe Google's code into `room-cli cloud antigravity complete <ticket>` (or cancel with `cancel <ticket>`), pipe a Gemini API key into `room-cli cloud antigravity key`, or remove the Cloud login with `room-cli cloud antigravity disconnect` (on the computer running the Cloudroom app). You can also connect it in Settings → Agents → Harness → Antigravity.
+
+Check whether this account can use Uncensored with `room-cli cloud uncensored status --json`: `ready`, or `not-eligible` or `not-accepted` with a `message` saying what to do. `room-cli provider models uncensored` lists its models either way.
+
 Use these before spawning threads if you are unsure which provider or model to use.
 `--host` is an alias for `--machine`. Machine and environment selectors are
 mutually exclusive because an environment already selects its machine. When no
@@ -33,10 +37,10 @@ default by that provider on the target machine (falling back to the first
 catalog model when none is marked).
 
 `room-cli provider models acp-cursor --restart` (or any `acp-*` provider, `codex`,
-`pi`) restarts that provider's model-discovery process and reloads its models. It
-preserves conversation threads, credentials, and project files. Use it when model
-loading fails, or when the model list looks stale after a CLI upgrade, a Pi
-`models.json` edit, or an `opencode.json` provider change; it does not
+`pi`, `claude-code`) restarts that provider's model-discovery process and reloads
+its models. It preserves conversation threads, credentials, and project files.
+Use it when model loading fails, or when the model list looks stale after a CLI
+upgrade, a Pi `models.json` edit, or an `opencode.json` provider change; it does not
 repair login or installation problems. Other providers must explicitly support
 this action. OpenCode and Kilo Code list models per project, since a project's
 `opencode.json` can hide providers. `provider models` lists the calling thread's
@@ -44,10 +48,13 @@ project; pass `--project <id>` for another project, or `--environment <id>`.
 
 Model lists answer from the machine's last stored list while a background
 refresh runs, so a list can be hours old. A provider whose refresh keeps
-failing or timing out keeps answering from its last stored list.
+failing or timing out keeps answering from its last stored list. After a CLI
+upgrade in a terminal, the next read lists again: on this computer when the
+CLI file changed, on any machine once `room-cli updates status` (or the app)
+sees a new version, and everywhere after `room-cli settings reload`.
 
-Provider-native memory can be controlled on the separate Settings → Agents
-→ Codex and Settings → Agents → Claude Code pages. Codex memory controls
+Provider-native memory can be controlled from each harness's Settings page
+(Settings → Agents → Harness → ⋯ → Settings…, or Settings → Plugins). Codex memory controls
 both recall (`memories.use_memories`) and future generation
 (`memories.generate_memories`). Claude Code memory controls native auto-memory
 reads and writes (`autoMemoryEnabled`). Both preferences default on and apply
@@ -87,7 +94,7 @@ settings, or run:
   room-cli plugin config provider-retry set maximumWait "24 hours"
 
   room-cli provider-retry status [thread-id] [--json]    Inspect pending retries
-  room-cli provider-retry cancel <thread-id> [--json]    Cancel an automatic retry
+  room-cli provider-retry cancel <thread-id> [--json]    Cancel a thread's automatic retries
   room-cli provider-retry retry <thread-id> [--json]     Send a pending retry now
 
 A pending retry is a queued row on the thread, so it survives a server restart
@@ -104,6 +111,10 @@ default. Enable them with
 `room-cli plugin config provider-claude-code set chromeEnabled true`. The host needs
 the Chrome extension and a claude.ai login. A change restarts the thread's
 Claude process before its next turn and keeps the conversation.
+
+DeepSeek Harness is `acp-dsh` (`dsh` in Core). Pass the ACP model ID as one argument,
+e.g. `--model '["deepseek-official","deepseek-flash"]'`. The Cloud Credits model
+`'["cloudroom-credits","deepseek-v4.1-flash-1214"]'` bills your Cloudroom balance.
 
 Known ACP agents can appear automatically when their CLI is installed on the
 host. For example, opencode, omp, Grok Build's grok CLI, Hermes' hermes CLI, or
@@ -143,9 +154,8 @@ in the model picker, but the provider must still accept the id: claude-code
 and codex accept unlisted ids, while an ACP agent can reject an id it does
 not know at session start. OpenCode rejects unlisted ids, so add an OpenCode
 model to the OpenCode config instead. Edit the JSON and restart the app;
-there is no set/unset CLI surface. The streamerMode
-General setting hides every entry from these lists; see the customization
-chapter.
+there is no set/unset CLI surface. While Streamer mode is on, only the first
+letter of their names shows on screen; see the customization chapter.
 
 Custom ACP agents live in the ACP providers plugin's customAgents setting, a
 JSON array. Set it with room-cli plugin config provider-acp set customAgents '[...]'.

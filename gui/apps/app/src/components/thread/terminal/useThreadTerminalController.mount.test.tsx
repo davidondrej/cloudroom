@@ -3,7 +3,7 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { TerminalSession } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   shouldMountTerminalViewForPanel,
@@ -12,7 +12,7 @@ import {
 } from "./useThreadTerminalController";
 import { makeTerminalSession } from "@/test/fixtures/terminal-sessions";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { terminals: { list: vi.fn() } },
 }));
 

@@ -1,11 +1,12 @@
-export function getPluginPagePanelStateId({
-  panelPath,
-  paneId,
-  pluginId,
-}: {
+interface PluginPagePanelStateArgs {
   panelPath: string;
   paneId?: string;
   pluginId: string;
-}): string {
-  return `plugin-panel:${pluginId}:${panelPath}:${paneId ?? "standalone"}`;
+}
+
+export function getPluginPagePanelStateId(
+  args: PluginPagePanelStateArgs,
+): string {
+  const surface = args.paneId ?? "standalone";
+  return `plugin-panel:${args.pluginId}:${args.panelPath}:${surface}`;
 }

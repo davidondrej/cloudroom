@@ -7,6 +7,7 @@ import type {
 import { existsSync } from "node:fs";
 import type { RoomDesktopInfo } from "@cloudroom/desktop-contract";
 import { closeInheritedFdsOnLinux } from "./app-process.js";
+import { dropOwnAppImageMountPaths } from "./desktop-shell-path.js";
 import {
   DESKTOP_AUTO_UPDATE_FEED_CONFIG,
   type DesktopAutoUpdateFeedConfig,
@@ -101,8 +102,11 @@ export interface DesktopAutoUpdateService extends DesktopUpdateService {
   installUpdate(): boolean;
   /** Windows and Linux: whether the downloaded installer is still on disk. If not, offers the download again. */
   installerReady(): boolean;
-  /** The last Restart to update didn't change the version: offer the download again, and say so until this app quits. */
-  markInstallFailed(version: string): void;
+  /**
+   * The last install didn't change the version: offer the download again, and say so until this app quits. Without a
+   * version (ShipIt gave up after a plain quit), the next check names the update.
+   */
+  markInstallFailed(version?: string): void;
 }
 
 function createBaseInfo(
@@ -138,7 +142,7 @@ function formatCheckedAt(now: () => number): string {
 export function shouldEnableDesktopAutoUpdate(
   args: ShouldEnableDesktopAutoUpdateArgs,
 ): boolean {
-  return args.isPackaged || args.env.BB_DESKTOP_AUTO_UPDATE === "1";
+  return args.isPackaged || args.env.ROOM_DESKTOP_AUTO_UPDATE === "1";
 }
 
 interface SquirrelUpdater {
@@ -152,19 +156,38 @@ type SpawnLog = (
   stdio?: unknown,
 ) => Promise<boolean>;
 
+// Linux (#2624): electron-updater starts the new AppImage and reports success right away, so one that quit at once
+// left Cloudroom closed. Start it after this app ($1) exits, so it never meets this app's single-instance lock,
+// and once more if it fails within 30 s. A clean exit is the user closing it, so it stays closed.
+const LINUX_RELAUNCH_SCRIPT = `for _ in $(seq 300); do kill -0 "$1" 2>/dev/null || break; sleep 0.2; done
+shift; start=$(date +%s)
+"$@" && exit
+[ $(($(date +%s) - start)) -lt 30 ] && exec "$@"`;
+
 export function createElectronAutoUpdaterAdapter(
   updater: AppUpdater,
   squirrel: SquirrelUpdater,
 ): DesktopAutoUpdaterAdapter {
   // Linux: electron-updater starts the new AppImage with Node's spawn, which hands it every fd
   // Electron left open, the old AppImage's keepalive pipe included, so each update left the
-  // old mount behind (#2155). Start it through the same fd cleanup as bb-app (#1089).
+  // old mount behind (#2155). Start it through the same fd cleanup as room-runtime (#1089).
   const spawner = updater as unknown as { spawnLog?: SpawnLog };
   const spawnLog = spawner.spawnLog?.bind(updater);
   if (process.platform === "linux" && spawnLog) {
     spawner.spawnLog = (cmd, args = [], env = process.env, stdio) => {
       const launch = closeInheritedFdsOnLinux({
-        launch: { args, env, executablePath: cmd },
+        launch: {
+          args: [
+            "-c",
+            LINUX_RELAUNCH_SCRIPT,
+            "sh",
+            String(process.pid),
+            cmd,
+            ...args,
+          ],
+          env,
+          executablePath: "/bin/sh",
+        },
         platform: "linux",
       });
       return spawnLog(launch.executablePath, launch.args, launch.env, stdio);
@@ -196,6 +219,8 @@ export function createElectronAutoUpdaterAdapter(
     },
     quitAndInstall() {
       // Windows: show only the installer's progress window, then reopen Cloudroom.
+      // Linux (#3010): electron-updater runs `mv` and the new AppImage with this env.
+      if (process.platform === "linux") dropOwnAppImageMountPaths(process.env);
       if (process.platform === "win32") updater.quitAndInstall(false, true);
       else updater.quitAndInstall();
     },
@@ -472,16 +497,20 @@ export function createDesktopAutoUpdateService(
       scheduler.updateInfo({ ...scheduler.getInfo(), downloadState: "failed", pendingVersion: null, updateDownloaded: false });
       return false;
     },
-    markInstallFailed(version: string): void {
+    markInstallFailed(version?: string): void {
       scheduler.updateInfo({
         ...scheduler.getInfo(),
         downloadState: "failed",
         installFailed: true,
-        // The Mac's update-attempt.json says "v139"; electron-updater says "139.0.0".
-        latestVersion: version.replace(/^v(\d+)$/u, "$1.0.0"),
         pendingVersion: null,
-        updateAvailable: true,
         updateDownloaded: false,
+        // The Mac's update-attempt.json says "v139"; electron-updater says "139.0.0".
+        ...(version === undefined
+          ? {}
+          : {
+              latestVersion: version.replace(/^v(\d+)$/u, "$1.0.0"),
+              updateAvailable: true,
+            }),
       });
     },
     installUpdate(): boolean {

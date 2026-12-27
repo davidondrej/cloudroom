@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { openAppFixedTabFromDestinations } from "@/lib/app-fixed-tab-navigation";
+import { openAppFixedTabFromDestinations } from "@/lib/shell/navigation";
 import {
   createGitDiffFixedTabDestination,
   GIT_DIFF_FIXED_TAB_REFERENCE,

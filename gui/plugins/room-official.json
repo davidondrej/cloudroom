@@ -1,0 +1,201 @@
+{
+  "accounts": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "ask-user-question": {
+    "category": "thread-content",
+    "screenshots": []
+  },
+  "auto-compact": {
+    "category": "memory-and-context",
+    "screenshots": []
+  },
+  "automations": {
+    "category": "tasks-and-workflows",
+    "screenshots": [
+      "https://www.cloudroom.dev/marketplace/official/automations-catalog.png",
+      "https://www.cloudroom.dev/marketplace/official/automations-sidebar.png"
+    ]
+  },
+  "connect": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "director": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "custom-instructions": {
+    "category": "memory-and-context",
+    "screenshots": []
+  },
+  "inline-vis": {
+    "category": "thread-content",
+    "screenshots": []
+  },
+  "monaco-editor": {
+    "category": "file-viewers-and-editors",
+    "screenshots": []
+  },
+  "editor-3d": {
+    "category": "file-viewers-and-editors",
+    "screenshots": []
+  },
+  "pdf-preview": {
+    "category": "file-viewers-and-editors",
+    "screenshots": []
+  },
+  "video-review": {
+    "category": "file-viewers-and-editors",
+    "screenshots": []
+  },
+  "provider-codex": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-claude-code": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-pi": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-cloudroom-agent": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-uncensored": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-a0lite": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-acp": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "keep-awake": {
+    "category": "utilities",
+    "screenshots": []
+  },
+  "repo-sync": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "computer-use": {
+    "category": "utilities",
+    "screenshots": []
+  },
+  "gpu": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "machine-ssh": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "provider-retry": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "internet-watch": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "provider-usage": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "organization": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "shared-projects": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "time-in-cloudroom": {
+    "category": "utilities",
+    "screenshots": []
+  },
+  "wallpaper": {
+    "category": "themes-and-appearance",
+    "screenshots": []
+  },
+  "streamer-mode": {
+    "category": "security",
+    "screenshots": []
+  },
+  "sites": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "swarm": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "secrets": {
+    "category": "security",
+    "screenshots": []
+  },
+  "snippets": {
+    "category": "thread-content",
+    "screenshots": []
+  },
+  "scheduled-send": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "drafts": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "side-chat": {
+    "category": "thread-content",
+    "screenshots": []
+  },
+  "workflows": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "github": {
+    "category": "code-and-reviews",
+    "screenshots": []
+  },
+  "tasks": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "theme-preview": {
+    "category": "themes-and-appearance",
+    "screenshots": []
+  },
+  "push-notifications": {
+    "category": "notifications",
+    "screenshots": []
+  },
+  "environment-project-checkout": {
+    "category": "environments",
+    "screenshots": []
+  },
+  "environment-git-worktree": {
+    "category": "environments",
+    "screenshots": []
+  },
+  "environment-personal-workspace": {
+    "category": "environments",
+    "screenshots": []
+  },
+  "cloudroom-guide": {
+    "category": "memory-and-context",
+    "screenshots": []
+  },
+  "skill-cleanup": {
+    "category": "memory-and-context",
+    "screenshots": []
+  }
+}

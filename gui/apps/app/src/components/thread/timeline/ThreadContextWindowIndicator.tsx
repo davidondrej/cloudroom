@@ -1,10 +1,16 @@
 import { useId, useState } from "react";
-import { Button } from "@cloudroom/shared-ui/button";
+import { Link } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import type { ThreadContextWindowUsage } from "@cloudroom/server-contract";
+import {
+  CODEX_CONTEXT_WINDOW_DEFAULT,
+  CODEX_CONTEXT_WINDOW_PRESETS,
+  CODEX_CONTEXT_WINDOW_USABLE_RATIO,
+} from "@cloudroom/domain";
 import { useHoverPopover } from "../../ui/hooks/use-hover-popover.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   calculateContextWindowUsagePercent,
   estimateContextTurnsLeft,
@@ -18,8 +24,20 @@ import {
   ThreadContextWindowDetails,
 } from "./ThreadContextWindowDetails.js";
 
+/** Quick switch for the global Codex context window from Settings → Limits. */
+export interface CodexWindowControl {
+  /** Raw window override, or null for each model's default. */
+  value: number | null;
+  /** Says which threads the choice reaches, and when. */
+  hint: string;
+  disabled?: boolean;
+  onChange: (next: number | null) => void;
+}
+
 /** The two ways out of a full context. A missing handler hides its button. */
 export interface ThreadContextWindowActions {
+  /** Codex threads only. */
+  codexWindow?: CodexWindowControl | undefined;
   onCompact?: (() => void) | undefined;
   onFreshThread?: (() => void) | undefined;
   pending?: "compact" | "fresh" | null;
@@ -63,35 +81,63 @@ function turnsLeftLabel(usage: ThreadContextWindowUsage): string {
 function ContextWindowAction({
   icon,
   label,
+  description,
   pendingLabel,
   pending,
   disabled,
   onClick,
+  onPreviewChange,
 }: {
   icon: "CircleArrowShrink" | "MessageSquarePlus";
   label: string;
+  description: string;
   pendingLabel: string;
   pending: boolean;
   disabled: boolean;
   onClick: () => void;
+  onPreviewChange: (active: boolean) => void;
 }) {
+  const interactive = !disabled && !pending;
   return (
-    <Button
+    <button
       type="button"
-      size="sm"
-      variant="outline"
-      className="h-9 gap-1.5"
-      disabled={disabled || pending}
+      disabled={!interactive}
       aria-busy={pending}
-      onClick={onClick}
+      onClick={() => {
+        onPreviewChange(false);
+        onClick();
+      }}
+      onMouseEnter={() => {
+        if (interactive) onPreviewChange(true);
+      }}
+      onMouseLeave={() => onPreviewChange(false)}
+      onFocus={() => {
+        if (interactive) onPreviewChange(true);
+      }}
+      onBlur={() => onPreviewChange(false)}
+      className="group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors duration-200 ease-out hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent motion-reduce:transition-none"
     >
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06] text-foreground transition-colors duration-200 ease-out group-hover:bg-foreground/[0.11] group-focus-visible:bg-foreground/[0.11] group-disabled:bg-foreground/[0.06] motion-reduce:transition-none">
+        <Icon
+          name={pending ? "Spinner" : icon}
+          className={cn("size-3.5", pending && "animate-spin")}
+          aria-hidden
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-xs font-medium text-foreground">
+          {pending ? pendingLabel : label}
+        </span>
+        <span className="block text-[11px] leading-snug text-muted-foreground">
+          {description}
+        </span>
+      </span>
       <Icon
-        name={pending ? "Spinner" : icon}
-        className={cn("size-3.5", pending && "animate-spin")}
+        name="ChevronRight"
+        className="size-3.5 shrink-0 text-muted-foreground/70 transition-[transform,color] duration-200 ease-out group-hover:translate-x-0.5 group-hover:text-foreground group-focus-visible:translate-x-0.5 group-focus-visible:text-foreground group-disabled:translate-x-0 group-disabled:text-muted-foreground/50 motion-reduce:transition-none"
         aria-hidden
       />
-      {pending ? pendingLabel : label}
-    </Button>
+    </button>
   );
 }
 
@@ -105,6 +151,9 @@ export function ThreadContextWindowCard({
     ? usage.snapshot
     : undefined;
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [hoveredAction, setHoveredAction] = useState<
+    "compact" | "fresh" | null
+  >(null);
   const detailsId = useId();
   const usedPercent = calculateContextWindowUsagePercent(usage);
   const usedDots = Math.min(Math.max(usedPercent, 0), DOT_COUNT);
@@ -115,6 +164,21 @@ export function ThreadContextWindowCard({
       (lastTurnContextTokens(usage) / usage.modelContextWindow) * DOT_COUNT,
     ),
   );
+  const autoCompactAtTokens = usage.snapshot?.autoCompactAtTokens ?? null;
+  const autoCompactPercent =
+    autoCompactAtTokens !== null && usage.modelContextWindow > 0
+      ? Math.min(
+          Math.max(
+            Math.round((autoCompactAtTokens / usage.modelContextWindow) * 100),
+            1,
+          ),
+          DOT_COUNT,
+        )
+      : null;
+  const autoCompactDot =
+    autoCompactPercent !== null
+      ? Math.min(Math.max(autoCompactPercent - 1, 0), DOT_COUNT - 1)
+      : null;
   const detailsOpen = details !== undefined && detailsExpanded;
   const usedCategories = detailsOpen
     ? details.categories.filter((category) => category.kind === "used")
@@ -136,27 +200,64 @@ export function ThreadContextWindowCard({
   const pending = actions?.pending ?? null;
   const hasActions =
     actions?.onCompact !== undefined || actions?.onFreshThread !== undefined;
+  const compactTargetDots = Math.min(
+    20,
+    Math.max(1, Math.floor(usedDots * 0.35)),
+  );
+  const codexWindow = actions?.codexWindow;
+  const codexWindowValue = codexWindow?.value ?? null;
+  const codexWindowLabel =
+    codexWindowValue === null
+      ? "Default"
+      : formatCompactTokenCount(
+          codexWindowValue * CODEX_CONTEXT_WINDOW_USABLE_RATIO,
+        );
+  const codexWindowOptions: { raw: number | null; label: string }[] = [
+    { raw: null, label: "Default" },
+    ...CODEX_CONTEXT_WINDOW_PRESETS,
+  ];
+  // A custom size from Settings is its own choice, unless it reads the same
+  // as a preset: "828k" typed there saves 871,579, not the 872,000 preset.
+  if (!codexWindowOptions.some((option) => option.label === codexWindowLabel)) {
+    codexWindowOptions.push({ raw: codexWindowValue, label: codexWindowLabel });
+  }
+  const previewAction =
+    detailsOpen || pending !== null || usedDots === 0
+      ? null
+      : hoveredAction === "compact" && usedDots <= compactTargetDots
+        ? null
+        : hoveredAction === "fresh" && actions?.working === true
+          ? null
+          : hoveredAction;
 
   return (
     <div
       className={cn(
-        "@container/context-window w-85 rounded-xl border bg-popover p-4 text-popover-foreground shadow-lg",
+        "@container/context-window w-85 rounded-xl border border-foreground/[0.09] bg-popover p-4 text-popover-foreground shadow-menu",
         className,
       )}
     >
-      <div className="flex items-end justify-between gap-2">
+      <div className="flex items-baseline justify-between gap-2">
         <div className="flex items-baseline gap-2">
           <span
             className={cn(
-              "text-4xl font-semibold leading-none tracking-tight tabular-nums",
-              toneClass ?? "text-foreground",
+              "text-3xl font-semibold leading-none tracking-tight tabular-nums transition-colors duration-200 motion-reduce:transition-none",
+              previewAction !== null
+                ? "text-muted-foreground/60"
+                : (toneClass ?? "text-foreground"),
             )}
           >
             {usedPercent}%
           </span>
-          <span className="text-xs text-muted-foreground">
-            {usage.estimated ? "context used, estimated" : "context used"}
-          </span>
+          {previewAction !== null ? (
+            <span className="text-sm font-medium tabular-nums text-foreground">
+              {previewAction === "compact" ? `→ ~${compactTargetDots}%` : "→ 0%"}
+            </span>
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              {usage.estimated ? "context used, estimated" : "context used"}
+            </span>
+          )}
         </div>
         {details ? (
           <button
@@ -192,32 +293,67 @@ export function ThreadContextWindowCard({
       <div
         aria-hidden="true"
         className={cn(
-          "mt-4 grid grid-flow-col grid-cols-20 grid-rows-5 gap-1.25",
+          "mt-3.5 grid grid-flow-col grid-cols-[repeat(20,12px)] grid-rows-5 justify-between gap-y-[calc((100cqw-240px)/19)]",
           toneClass,
         )}
       >
-        {Array.from({ length: DOT_COUNT }, (_, dot) => (
-          <span
-            key={dot}
-            className={cn(
-              "aspect-square rounded-full",
-              dot >= usedDots
-                ? "bg-foreground/10"
-                : detailsOpen
-                  ? null
-                  : dot >= usedDots - lastTurnDots
-                    ? "bg-foreground"
-                    : toneClass
-                      ? "bg-current"
-                      : "bg-foreground/45",
-            )}
-            style={
-              detailsOpen && dot < usedDots
-                ? { backgroundColor: categoryColor(dot) }
-                : undefined
-            }
-          />
-        ))}
+        {Array.from({ length: DOT_COUNT }, (_, dot) => {
+          const isFilled = dot < usedDots;
+          const trimmedByPreview =
+            previewAction !== null &&
+            isFilled &&
+            (previewAction === "fresh" || dot >= compactTargetDots);
+          const keptByCompactPreview =
+            previewAction === "compact" && isFilled && dot < compactTargetDots;
+          const delayMs =
+            previewAction !== null && isFilled
+              ? Math.min(
+                  220,
+                  Math.max(
+                    0,
+                    Math.round(
+                      (usedDots - 1 - dot) *
+                        (previewAction === "fresh" ? 2.5 : 3.5),
+                    ),
+                  ),
+                )
+              : 0;
+          // Used space is a dot; free space, and what a preview frees, is a pip.
+          const isPip = isFilled
+            ? trimmedByPreview
+            : dot !== autoCompactDot || detailsOpen;
+          return (
+            <span
+              key={dot}
+              className={cn(
+                "aspect-square rounded-full transition-[scale,background-color] duration-200 ease-out motion-reduce:transition-none",
+                isPip ? "scale-25" : "scale-[0.6667]",
+                !isFilled
+                  ? isPip
+                    ? "bg-foreground/30"
+                    : "bg-transparent ring-[1.5px] ring-inset ring-foreground/45"
+                  : detailsOpen
+                    ? null
+                    : trimmedByPreview
+                      ? "bg-foreground/30"
+                      : keptByCompactPreview
+                        ? "bg-foreground/80"
+                        : dot >= usedDots - lastTurnDots
+                          ? "bg-foreground"
+                          : toneClass
+                            ? "bg-current"
+                            : "bg-foreground/50",
+              )}
+              style={
+                detailsOpen && isFilled
+                  ? { backgroundColor: categoryColor(dot) }
+                  : delayMs > 0
+                    ? { transitionDelay: `${delayMs}ms` }
+                    : undefined
+              }
+            />
+          );
+        })}
       </div>
       {details ? (
         <div className="-mx-2">
@@ -236,7 +372,7 @@ export function ThreadContextWindowCard({
               <>
                 <span
                   aria-hidden="true"
-                  className="size-2 rounded-full bg-foreground"
+                  className="size-1.5 rounded-full bg-foreground"
                 />
                 last turn
               </>
@@ -247,43 +383,144 @@ export function ThreadContextWindowCard({
           </span>
         </div>
       )}
-      {usage.compactions ? (
-        <p className="mt-2 text-xs text-muted-foreground">
+      {!detailsOpen && usage.compactions ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">
           Compacted {usage.compactions}{" "}
           {usage.compactions === 1 ? "time" : "times"}
         </p>
       ) : null}
+      {detailsOpen ||
+      autoCompactPercent === null ||
+      autoCompactAtTokens === null ? null : (
+        <Link
+          to={getSettingsRoutePath("limits")}
+          state={{
+            settingsTarget: "Auto-compact",
+            // The Auto-compact settings show this number next to "Harness default".
+            autoCompactAt: {
+              percent: autoCompactPercent,
+              tokens: autoCompactAtTokens,
+            },
+          }}
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-foreground/[0.06] px-2.5 py-2 text-xs transition-colors duration-200 ease-out hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+        >
+          <span className="flex items-center gap-1.5 text-foreground">
+            <Icon
+              name="Settings"
+              className="size-3.5 text-muted-foreground"
+              aria-hidden
+            />
+            <span>
+              Auto-compacts at{" "}
+              <span className="font-medium tabular-nums">
+                {autoCompactPercent}% (
+                {formatCompactTokenCount(autoCompactAtTokens)})
+              </span>
+            </span>
+          </span>
+          <span className="flex items-center gap-0.5 text-muted-foreground">
+            Change
+            <Icon name="ChevronRight" className="size-3" aria-hidden />
+          </span>
+        </Link>
+      )}
       {note ? (
         <p className="mt-2 text-xs text-muted-foreground">{note}</p>
       ) : null}
+      {codexWindow && !detailsOpen ? (
+        <div className="mt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="whitespace-nowrap text-xs font-medium text-foreground">
+              Codex window
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Codex context window"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5"
+            >
+              {codexWindowOptions.map((option) => {
+                const active = option.label === codexWindowLabel;
+                return (
+                  <button
+                    key={option.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={codexWindow.disabled}
+                    onClick={() => {
+                      if (!active) codexWindow.onChange(option.raw);
+                    }}
+                    className={cn(
+                      "h-7 cursor-pointer rounded-md px-2 text-xs tabular-nums transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default motion-reduce:transition-none",
+                      active
+                        ? "bg-foreground/[0.14] font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+            {codexWindow.hint}
+            {codexWindow.value !== null &&
+            codexWindow.value > CODEX_CONTEXT_WINDOW_DEFAULT ? (
+              <span className="text-warning-text">
+                {" "}
+                API keys bill 2x above 272k.
+              </span>
+            ) : null}
+          </p>
+        </div>
+      ) : null}
       {hasActions ? (
-        <div className="mt-4 flex gap-2 *:flex-1">
+        <div
+          onMouseLeave={() => setHoveredAction(null)}
+          className="-mx-4 -mb-2 mt-3.5 space-y-0.5 border-t border-foreground/[0.08] px-2 pt-2"
+        >
           {actions.onCompact ? (
             <ContextWindowAction
               icon="CircleArrowShrink"
               label="Compact"
+              description={
+                actions.working
+                  ? "Queues behind this turn and summarizes older turns"
+                  : "Summarizes older turns in this thread"
+              }
               pendingLabel="Compacting…"
               pending={pending === "compact"}
               disabled={pending !== null}
               onClick={actions.onCompact}
+              onPreviewChange={(active) =>
+                setHoveredAction((current) =>
+                  active ? "compact" : current === "compact" ? null : current,
+                )
+              }
             />
           ) : null}
           {actions.onFreshThread ? (
             <ContextWindowAction
               icon="MessageSquarePlus"
               label="Fresh thread"
+              description={
+                actions.working
+                  ? "Waits for this turn to finish"
+                  : "New thread with handoff; archives this one"
+              }
               pendingLabel="Starting…"
               pending={pending === "fresh"}
               disabled={pending !== null || actions.working === true}
               onClick={actions.onFreshThread}
+              onPreviewChange={(active) =>
+                setHoveredAction((current) =>
+                  active ? "fresh" : current === "fresh" ? null : current,
+                )
+              }
             />
           ) : null}
         </div>
-      ) : null}
-      {actions?.onFreshThread && actions.working ? (
-        <p className="mt-2.5 text-center text-xs text-muted-foreground">
-          Fresh thread waits for this turn to finish.
-        </p>
       ) : null}
     </div>
   );
@@ -300,18 +537,20 @@ export function ThreadContextWindowIndicator({
     triggerHoverProps,
     contentHoverProps,
     handleOpenChange,
-  } = useHoverPopover({ closeDelayMs: 200 });
+  } = useHoverPopover({ openDelayMs: 150, closeDelayMs: 200 });
   const [pinned, setPinned] = useState(false);
   const open = defaultOpen || hoverOpen || pinned;
 
   const usedPercent = calculateContextWindowUsagePercent(usage);
-  const visualPercent = Math.min(Math.max(usedPercent, 0), 100);
-
-  const radius = 6.5;
+  const strokeWidth = 2.7;
+  const radius = 8 - strokeWidth / 2;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - visualPercent / 100);
+  const arcLength = (usedPercent / 100) * circumference;
+  // Round caps add half a stroke at each end. Short arcs become a single dot.
+  const capLength = Math.min(arcLength, strokeWidth);
 
-  const toneClass = warningToneClass(usedPercent) ?? "text-muted-foreground";
+  const toneClass =
+    warningToneClass(usedPercent) ?? "text-muted-foreground/[0.91]";
   const compactions = usage.compactions ?? 0;
 
   return (
@@ -337,13 +576,15 @@ export function ThreadContextWindowIndicator({
             handleOpenChange(false);
           }}
           className={cn(
-            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            compactions > 0 && "px-2",
+            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full border-4 border-transparent bg-clip-padding transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            compactions > 0 && "px-1",
           )}
           aria-label={`Context window ${usedPercent}% used${compactions > 0 ? `, compacted ${compactions} times` : ""}`}
         >
           <svg
             viewBox="0 0 16 16"
+            fill="none"
+            strokeWidth={strokeWidth}
             className={cn("size-4", toneClass)}
             aria-hidden="true"
           >
@@ -351,22 +592,24 @@ export function ThreadContextWindowIndicator({
               cx="8"
               cy="8"
               r={radius}
-              fill="none"
-              strokeWidth="3"
-              className="stroke-border-hairline"
+              className="stroke-muted-foreground/35"
             />
-            <circle
-              cx="8"
-              cy="8"
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeDasharray={circumference}
-              strokeDashoffset={dashOffset}
-              transform="rotate(-90 8 8)"
-            />
+            {usedPercent > 0 && (
+              <circle
+                cx="8"
+                cy="8"
+                r={radius}
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeDasharray={
+                  usedPercent === 100
+                    ? undefined
+                    : `${arcLength - capLength} ${circumference}`
+                }
+                strokeDashoffset={-capLength / 2}
+                transform="rotate(-90 8 8)"
+              />
+            )}
           </svg>
           {compactions > 0 ? (
             <span className="text-xs tabular-nums text-muted-foreground opacity-40 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-data-[state=open]:opacity-100 motion-reduce:transition-none">

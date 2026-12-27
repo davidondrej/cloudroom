@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { BridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { BridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { ThreadDelta } from "@cloudroom/plugin-sdk/provider-bridge";
 
 import { handleLine } from "./bridge.js";
 import {
@@ -78,7 +78,7 @@ afterEach(async () => {
   rmSync(workspaceDir, { recursive: true, force: true });
 });
 
-it("settles the open delegation as failed when the app-server child dies", async () => {
+async function startThread(): Promise<string> {
   harness.sendRequest(1, "thread/start", {
     threadId: THREAD_ID,
     cwd: workspaceDir,
@@ -92,15 +92,22 @@ it("settles the open delegation as failed when the app-server child dies", async
   if (typeof providerThreadId !== "string") {
     throw new Error(`thread/start failed: ${JSON.stringify(startResponse)}`);
   }
+  return providerThreadId;
+}
 
+function startTurn(providerThreadId: string, text: string): Promise<unknown> {
   harness.sendRequest(2, "turn/start", {
     threadId: THREAD_ID,
     providerThreadId,
-    input: [{ type: "text", text: "/subagent-then-crash", mentions: [] }],
+    input: [{ type: "text", text, mentions: [] }],
     clientRequestId: "creq_chidexit22",
     options: { ...FULL_ACCESS_SESSION_OPTIONS },
   });
-  await harness.waitForResponse(2);
+  return harness.waitForResponse(2);
+}
+
+it("settles the open delegation as failed when the app-server child dies", async () => {
+  await startTurn(await startThread(), "/subagent-then-crash");
 
   const deltas = await waitForDelegationDeltas(
     (all) =>
@@ -119,4 +126,22 @@ it("settles the open delegation as failed when the app-server child dies", async
       item: expect.objectContaining({ type: "delegation" }),
     }),
   );
+}, 30_000);
+
+it("settles a subagent still running after its turn when the session is released (#4194)", async () => {
+  const providerThreadId = await startThread();
+  await startTurn(providerThreadId, "/subagent-then-idle");
+  await waitForDelegationDeltas((all) => all.length === 1);
+
+  harness.sendRequest(3, "thread/stop", {
+    threadId: THREAD_ID,
+    providerThreadId,
+    intent: "release",
+    activeTurnId: null,
+  });
+  await harness.waitForResponse(3);
+  expect(delegationDeltas().map((delta) => delta.kind)).toEqual([
+    "item.open",
+    "item.close",
+  ]);
 }, 30_000);

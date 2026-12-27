@@ -1,8 +1,10 @@
 import {
   getEnvironment,
   getThread,
+  hasQueuedThreadNoticeWaitingForTurnEnd,
   isThreadQueueAutoSendPaused,
   requireThreadLifecycleEventApplied,
+  type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
 import type {
@@ -26,6 +28,7 @@ import {
   prepareTurnSubmitCommandPayload,
   type PreparedTurnSubmitCommandPayload,
 } from "./thread-commands.js";
+import { planStamp } from "../providers/provider-plan-command.js";
 import {
   ensureThreadCanStartRequest,
   prepareReadyThreadTurnCommand,
@@ -37,6 +40,7 @@ import {
   appendPreparedClientTurnRequestedEventWithNotificationInTransaction,
   createClientTurnRequestId,
   getActiveTurnId,
+  isManualCompactionActive,
 } from "./thread-events.js";
 import {
   dispatchTurnDuringReprovision,
@@ -48,12 +52,19 @@ import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   startLiveHostCommand,
 } from "../hosts/live-command.js";
-import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
+  ThreadCompactionInProgressError,
   ThreadContextClearInProgressError,
   withThreadSendGuard,
 } from "./thread-context-mutation-guard.js";
-import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
+import {
+  releaseMovedOnChildNotices,
+  requestQueuedMessageDispatch,
+} from "./queued-message-dispatch.js";
+import {
+  isNoticeHeldByWorkflow,
+  isNoticeWakeStatus,
+} from "./queued-messages.js";
 import { dispatchEnvironmentAndHost } from "./dispatch-hooks.js";
 import { captureQueueDeliveryProblem } from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
@@ -72,6 +83,11 @@ export interface ParentSystemMessageTaxonomy {
   /** Kept the same way, so a queued notice can be dropped once it settles. */
   interactionId?: string;
   /**
+   * A child report that repeats its tell, still being taken by a running
+   * parent turn: it queues instead of joining that turn (#2671).
+   */
+  toldRequest?: QueuedMessageSystemNotice["toldRequest"];
+  /**
    * Set only for a notice a full disk refused: checked right before each
    * write, and the notice is never queued, so its retry stays in memory (#1542).
    */
@@ -81,6 +97,11 @@ export interface ParentSystemMessageTaxonomy {
    * still queue: a queued child report is checked again at delivery (#2255).
    */
   stillAccurate?: () => boolean;
+  /**
+   * Runs once the host accepted the notice, or once it is durably queued.
+   * Never for one only sent and not yet acknowledged (#3574).
+   */
+  delivered?: () => void;
 }
 
 /** Nothing was sent or queued: the notice went stale, or a retry would queue. */
@@ -95,6 +116,22 @@ function throwIfStale(
     (!queues && args.stillAccurate && !args.stillAccurate())
   )
     throw new UnsentParentSystemMessageError();
+}
+
+/** A fresh notice found an older one queued after all (#2253). */
+class NoticeBehindQueuedError extends Error {}
+
+/**
+ * Checked again where a fresh notice is written: a turn may have started, or
+ * a drain claimed an older notice, while it prepared (#2253).
+ */
+function throwIfBehindQueuedNotice(
+  tx: DbQueryConnection,
+  args: { fresh?: boolean },
+  threadId: string,
+): void {
+  if (args.fresh && hasQueuedThreadNoticeWaitingForTurnEnd(tx, threadId))
+    throw new NoticeBehindQueuedError();
 }
 
 interface QueueParentSystemMessageArgs extends ParentSystemMessageTaxonomy {
@@ -149,6 +186,7 @@ interface RenderedParentSystemSlotParts {
 interface QueueReadyParentSystemMessageArgs extends ParentSystemMessageTaxonomy {
   environment: ReadyThreadEnvironment;
   execution: ResolvedThreadExecutionOptions;
+  fresh?: boolean;
   input: PromptInput[];
   sendNow?: boolean;
   thread: Thread;
@@ -156,7 +194,8 @@ interface QueueReadyParentSystemMessageArgs extends ParentSystemMessageTaxonomy 
 
 /**
  * A Stop that landed while the notice was being prepared holds it: throwing
- * rolls the dispatch back, and the caller queues it paused (#917).
+ * rolls the dispatch back, and the caller queues it paused (#917). So does
+ * a workflow a new turn could end (#4543).
  */
 function throwIfStopHoldsNotice(
   tx: DbTransaction,
@@ -167,11 +206,13 @@ function throwIfStopHoldsNotice(
   if (args.sendNow || current === null) return;
   if (
     current.status === "stopping" ||
-    (current.updatedAt !== args.thread.updatedAt &&
-      isThreadQueueAutoSendPaused(tx, current.id))
+    // An idle Stop leaves `updatedAt` alone, so check its pause every time.
+    isThreadQueueAutoSendPaused(tx, current.id) ||
+    isNoticeHeldByWorkflow(tx, current)
   ) {
     throw createQueuedMessageAutoSendPausedError();
   }
+  throwIfBehindQueuedNotice(tx, args, current.id);
 }
 
 interface QueueActiveParentSystemMessageInTransactionArgs extends QueueReadyParentSystemMessageArgs {
@@ -290,10 +331,17 @@ function queueActiveParentSystemMessageInTransaction(
   ) {
     return null;
   }
+  if (isManualCompactionActive({ db: tx }, currentThread)) {
+    throw new ThreadCompactionInProgressError();
+  }
 
   const expectedSteerTurnId = getActiveTurnId({ db: tx }, args.thread.id);
   const request = appendClientTurnEventInTransaction(tx, {
     ...parentSystemTurnRequestFields(args),
+    ...planStamp(
+      args.thread.providerId,
+      args.preparedCommand.options.promptMode,
+    ),
     target: {
       kind: "auto",
       expectedTurnId: expectedSteerTurnId,
@@ -316,34 +364,6 @@ async function queueActiveParentSystemMessage(
   args: QueueReadyParentSystemMessageArgs,
 ): Promise<boolean> {
   const expectedSteerTurnId = getActiveTurnId(deps, args.thread.id);
-  if (expectedSteerTurnId === null) {
-    throwIfStale(args, true);
-    const outcome = queueInputForStartingTurn(deps, {
-      claimed: null,
-      input: {
-        input: args.input,
-        execution: args.execution,
-        payload: { kind: "inline" },
-        senderThreadId: null,
-        systemNotice: {
-          kind: args.systemMessageKind,
-          subject: args.systemMessageSubject,
-          childReport: args.childReport,
-          interactionId: args.interactionId,
-        },
-      },
-      threadId: args.thread.id,
-    });
-    if (outcome.kind === "queued") return true;
-    if (outcome.kind === "dispatched") return false;
-    if (outcome.kind === "retry") {
-      return queueParentSystemMessageForChangedThread(
-        deps,
-        args,
-        outcome.thread,
-      );
-    }
-  }
   await ensureHostSessionReadyForWork(deps, {
     hostId: args.environment.hostId,
   });
@@ -392,6 +412,9 @@ async function queueActiveParentSystemMessage(
         { err: error, threadId: args.thread.id },
         "Live active parent system message command failed",
       );
+    },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
     },
   });
   return true;
@@ -478,6 +501,10 @@ async function queueReadyParentSystemMessage(
       ensureThreadCanStartRequest(args.thread);
       appendPreparedClientTurnRequestedEventWithNotificationInTransaction(tx, {
         ...parentSystemTurnRequestFields(args),
+        ...planStamp(
+          args.thread.providerId,
+          command.command.options.promptMode,
+        ),
         target: { kind: "new-turn" },
         requestId,
       });
@@ -523,6 +550,9 @@ async function queueReadyParentSystemMessage(
         "Live parent system message command failed",
       );
     },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
+    },
   });
   if (activeThread) {
     deps.hub.notifyThread(
@@ -559,15 +589,25 @@ export async function queueParentSystemMessage(
   const hasPendingInteraction =
     deps.pendingInteractions.hasPendingThreadInteraction(parentThread.id);
   // A Stop, a plan limit, or a failed login holds the notice (#917, #1723, #2019).
-  let held = false;
+  // So does an older notice still queued for a turn end, such as one a Stop
+  // held: this one waits behind it, not in the running turn and not on an
+  // interaction that would release it first (#2253).
+  let behind = hasQueuedThreadNoticeWaitingForTurnEnd(
+    deps.db,
+    parentThread.id,
+  );
+  let compacting = isManualCompactionActive(deps, parentThread);
+  let held = behind || compacting;
   // Delivery throws only before it sends anything, so a notice that hit an
   // offline host or a transient fault stays queued instead of being lost: a
   // reconnect, the idle sweep, or the next turn end retries it (#917).
   let failed = false;
-  if (!hasPendingInteraction) {
+  if (!hasPendingInteraction && args.toldRequest === undefined && !held) {
     try {
       const delivered = await deliverParentSystemMessage(deps, {
         childReport: args.childReport,
+        delivered: args.delivered,
+        fresh: true,
         input: args.input,
         interactionId: args.interactionId,
         parentThread,
@@ -597,7 +637,9 @@ export async function queueParentSystemMessage(
       return delivered;
     } catch (error) {
       if (error instanceof UnsentParentSystemMessageError) throw error;
-      held = isQueuedMessageAutoSendPausedError(error);
+      behind = error instanceof NoticeBehindQueuedError;
+      compacting = error instanceof ThreadCompactionInProgressError;
+      held = behind || compacting || isQueuedMessageAutoSendPausedError(error);
       failed = !held && !(error instanceof ThreadContextClearInProgressError);
       if (failed) {
         deps.logger.warn(
@@ -627,11 +669,13 @@ export async function queueParentSystemMessage(
     reasoningLevel: execution.reasoningLevel,
     permissionMode: execution.permissionMode,
     serviceTier: execution.serviceTier,
-    waitingOn: hasPendingInteraction
-      ? { kind: "interaction" }
-      : host?.status === "disconnected"
-        ? { kind: "host-offline", hostName: host.name }
-        : { kind: "thread-busy" },
+    // A held repeat of a tell waits for its turn, not the approval (#2671).
+    waitingOn:
+      hasPendingInteraction && args.toldRequest === undefined && !behind
+        ? { kind: "interaction" }
+        : host?.status === "disconnected"
+          ? { kind: "host-offline", hostName: host.name }
+          : { kind: "thread-busy" },
     sendAt: null,
     payload: { kind: "inline" },
     systemNotice: {
@@ -639,9 +683,28 @@ export async function queueParentSystemMessage(
       subject: args.systemMessageSubject,
       childReport: args.childReport,
       interactionId: args.interactionId,
+      toldRequest: args.toldRequest,
     },
   });
-  if (!hasPendingInteraction && !held && !failed) {
+  args.delivered?.();
+  const current =
+    behind || compacting ? getThread(deps.db, parentThread.id) : null;
+  if (
+    current !== null &&
+    !hasPendingInteraction &&
+    isNoticeWakeStatus(current.status) &&
+    !isThreadQueueAutoSendPaused(deps.db, current.id) &&
+    failureHold(deps.db, current) === null &&
+    !isNoticeHeldByWorkflow(deps.db, current)
+  ) {
+    // This notice would have woken the parent, so the oldest one whose hold
+    // cleared does, and the rest join its turn (#2253). A Stop, plan limit,
+    // or failed login still holds them all, as delivery would (#917, #1723).
+    requestQueuedMessageDispatch(deps, {
+      kind: "notice-wake",
+      threadId: parentThread.id,
+    });
+  } else if (!hasPendingInteraction && !held && !failed) {
     requestQueuedMessageDispatch(deps, {
       kind: "thread-ready",
       threadId: parentThread.id,
@@ -651,6 +714,8 @@ export async function queueParentSystemMessage(
 }
 
 interface DeliverParentSystemMessageArgs extends ParentSystemMessageTaxonomy {
+  /** A notice that never queued, so it must not pass one that did (#2253). */
+  fresh?: boolean;
   input: PromptInput[];
   parentThread: Thread;
   /** An explicit `queue send`, which releases the manual-stop hold. */
@@ -674,9 +739,16 @@ export async function deliverParentSystemMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: DeliverParentSystemMessageArgs,
 ): Promise<boolean> {
-  return withThreadSendGuard(args.parentThread.id, () =>
+  const delivered = await withThreadSendGuard(args.parentThread.id, () =>
     deliverParentSystemMessageWithContextGuard(deps, args),
   );
+  // A child given new input moved on: its parent hears a held report now (#2671).
+  if (delivered)
+    void releaseMovedOnChildNotices(
+      deps,
+      args.parentThread.parentThreadId,
+    ).catch(() => undefined);
+  return delivered;
 }
 
 async function deliverParentSystemMessageWithContextGuard(
@@ -690,9 +762,14 @@ async function deliverParentSystemMessageWithContextGuard(
     parentThread.status === "stopping" ||
     (!args.sendNow &&
       (isThreadQueueAutoSendPaused(deps.db, parentThread.id) ||
-        failureHold(deps.db, parentThread) !== null))
+        failureHold(deps.db, parentThread) !== null ||
+        // Held before any host work, so a held notice prepares nothing (#4543).
+        isNoticeHeldByWorkflow(deps.db, parentThread)))
   ) {
     throw createQueuedMessageAutoSendPausedError();
+  }
+  if (isManualCompactionActive(deps, parentThread)) {
+    throw new ThreadCompactionInProgressError();
   }
   const { environment } = requireThreadEnvironment(deps.db, parentThread.id);
   await restoreParkedWorktree(deps, parentThread.id, environment.id);
@@ -705,7 +782,10 @@ async function deliverParentSystemMessageWithContextGuard(
   );
   if (
     await dispatchTurnDuringReprovision({
-      beforeRequestAppendInTransaction: () => throwIfStale(args),
+      beforeRequestAppendInTransaction: ({ tx }) => {
+        throwIfStale(args);
+        throwIfBehindQueuedNotice(tx, args, parentThread.id);
+      },
       deps,
       environment,
       execution,
@@ -721,10 +801,13 @@ async function deliverParentSystemMessageWithContextGuard(
   }
 
   const readyEnvironment = requireReadyThreadEnvironment(
+    deps,
     getEnvironment(deps.db, environment.id) ?? environment,
   );
   return await queueReadyParentSystemMessage(deps, {
     childReport: args.childReport,
+    delivered: args.delivered,
+    fresh: args.fresh,
     interactionId: args.interactionId,
     thread: parentThread,
     input: args.input,

@@ -11,6 +11,58 @@ export default function (pi: ExtensionAPI) {
     const reason = checkCommand(event.input.command);
     if (reason) return { block: true, reason };
   });
+  // Pi 1.2.0's truncated-output recovery can omit a tool call but keep its result, and MiniMax
+  // then rejects every request (#2839). Send only results that answer a call of the latest reply.
+  pi.on("context", ({ messages }) => {
+    // A list, not a set: OpenAI-compatible providers without call IDs give every call id "".
+    let open: string[] = [];
+    const kept = messages.filter((message) => {
+      if (message.role === "toolResult") {
+        const index = open.indexOf(message.toolCallId);
+        if (index >= 0) open.splice(index, 1);
+        return index >= 0;
+      }
+      // Provider replay skips error and aborted replies; other roles reach it as user turns.
+      if (message.role === "assistant")
+        open =
+          message.stopReason === "error" || message.stopReason === "aborted"
+            ? []
+            : message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
+      else if (message.role !== "system") open = [];
+      return true;
+    });
+    if (kept.length < messages.length) return { messages: kept };
+  });
+  // Uncensored takes at most 10 images and Uncensored and Cloudroom Agent a 4.5 MiB body, but Pi resends every image a
+  // thread has read (#3829), so one big message made every later request fail with 413 (#5166). Swap the oldest images
+  // in this request for a note until it fits; the saved session keeps them. The GUI's room-pi-extension.ts does the same
+  // for Local Uncensored.
+  let omittedBefore = 0;
+  pi.on("before_provider_request", ({ payload }, ctx) => {
+    const provider = ctx.model?.provider;
+    const imageType = provider === "uncensored" ? "image_url" : provider === "cloudroom" ? "image" : undefined;
+    const messages = imageType ? (payload as { messages?: unknown } | null)?.messages : undefined;
+    if (!Array.isArray(messages)) return;
+    // Anthropic's format also puts a read tool's images inside its tool_result.
+    const find = (content: unknown): Record<string, unknown>[] => Array.isArray(content) ? content.flatMap((part) =>
+      part?.type === imageType ? [part] : part?.type === "tool_result" ? find(part.content) : []) : [];
+    const images = messages.flatMap((message) => find(message?.content));
+    let left = images.length, bytes = Buffer.byteLength(JSON.stringify(payload)), omitted = 0;
+    for (const part of images) {
+      if ((provider !== "uncensored" || left <= 10) && bytes <= 4 * 1024 * 1024) break;
+      left--;
+      omitted++;
+      bytes -= JSON.stringify(part).length;
+      delete part.image_url;
+      delete part.source;
+      Object.assign(part, { type: "text", text: `[Earlier image omitted to fit ${provider === "uncensored" ? "Uncensored" : "Cloudroom"}'s request limit.]` });
+      bytes += JSON.stringify(part).length;
+    }
+    // Tell the user once each time more images are left out, not on every step of a turn. Core shows it as a warning.
+    if (omitted > omittedBefore) Writable.prototype.write.call(process.stdout, JSON.stringify({ type: "cloudroom_images_omitted", count: omitted }) + "\n");
+    omittedBefore = omitted;
+  });
+  pi.on("session_compact", () => { omittedBefore = 0; });
   const pending = new Map<string, (reply: { result?: string; error?: string; session_id?: string }) => void>();
   pi.registerCommand("cloudroom_context", {
     description: "Cloudroom context-only notice (v1)",

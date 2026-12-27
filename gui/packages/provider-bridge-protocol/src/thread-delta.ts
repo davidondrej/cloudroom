@@ -1,8 +1,8 @@
 import {
-  contextSnapshotSchema,
   backgroundTaskStatusSchema,
   backgroundTaskUsageSchema,
   clientTurnRequestIdSchema,
+  contextSnapshotSchema,
   extensionKindSchema,
   jsonValueSchema,
   providerErrorCategorySchema,
@@ -21,28 +21,25 @@ import {
 import { z } from "zod";
 
 export const THREAD_DELTA_NOTIFICATION_METHOD = "thread/delta";
+export const THREAD_DELTA_KEY_SEPARATOR = "\u001f";
 
 export const deltaPresentationSchema = threadEventItemPresentationSchema;
 export type DeltaPresentation = z.infer<typeof deltaPresentationSchema>;
 
-export const THREAD_DELTA_KEY_SEPARATOR = "\u001f";
-
-const deltaKeyPartSchema = z
+const keySegmentSchema = z
   .string()
   .min(1)
-  .refine((value) => !value.includes(THREAD_DELTA_KEY_SEPARATOR), {
+  .refine((segment) => !segment.includes(THREAD_DELTA_KEY_SEPARATOR), {
     message:
       "provider keys must not contain the internal key separator (\\u001f)",
   });
 
 export const deltaItemKeySchema = z.object({
-  providerItemId: deltaKeyPartSchema.optional(),
-  channel: deltaKeyPartSchema.optional(),
-  parentRef: deltaKeyPartSchema.optional(),
+  providerItemId: keySegmentSchema.optional(),
+  channel: keySegmentSchema.optional(),
+  parentRef: keySegmentSchema.optional(),
 });
 export type DeltaItemKey = z.infer<typeof deltaItemKeySchema>;
-
-const providerTurnIdSchema = deltaKeyPartSchema;
 
 export const deltaFileChangeSchema = z.object({
   path: z.string(),
@@ -91,7 +88,7 @@ export type DeltaSearchShape = z.infer<typeof deltaSearchShapeSchema>;
 
 export const deltaDelegationShapeSchema = z.object({
   type: z.literal("delegation"),
-  childRef: deltaKeyPartSchema,
+  childRef: keySegmentSchema,
   label: z.string(),
   background: z.boolean(),
   summary: z.string().optional(),
@@ -188,21 +185,20 @@ export type DeltaTextChannel = z.infer<typeof deltaTextChannelSchema>;
 export const deltaOutputChannelSchema = z.enum(["command", "fileChange"]);
 export type DeltaOutputChannel = z.infer<typeof deltaOutputChannelSchema>;
 
-const deltaErrorSchema = z.object({ message: z.string() });
-
-const deltaAttachSchema = z.enum(["open", "currentOrLast"]);
-
 export const deltaNoTurnFallbackSchema = z.object({
   raw: providerRawEventSchema,
   rawType: z.string(),
 });
 export type DeltaNoTurnFallback = z.infer<typeof deltaNoTurnFallbackSchema>;
 
-function requireExtensionPresentation(
-  delta: { item: DeltaItemShape; presentation?: DeltaPresentation },
+const turnAttachModeSchema = z.enum(["open", "currentOrLast"]);
+const turnErrorPayloadSchema = z.object({ message: z.string() });
+
+function enforceExtensionPresentation(
+  value: { item: DeltaItemShape; presentation?: DeltaPresentation },
   ctx: z.RefinementCtx,
 ): void {
-  if (delta.item.type === "extension" && delta.presentation === undefined) {
+  if (value.item.type === "extension" && value.presentation === undefined) {
     ctx.addIssue({
       code: "custom",
       message: "extension items require a presentation on item.open/item.close",
@@ -211,46 +207,45 @@ function requireExtensionPresentation(
   }
 }
 
+const optionalTurnAndFallback = () => ({
+  providerTurnId: keySegmentSchema.optional(),
+  noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+});
+
 export const threadDeltaSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("input.accepted"),
     clientRequestId: clientTurnRequestIdSchema,
-    providerTurnId: providerTurnIdSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("input.provider"),
     text: z.string().min(1),
-    parentRef: deltaKeyPartSchema.optional(),
+    parentRef: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("turn.open"),
-    providerTurnId: providerTurnIdSchema.optional(),
-    parentRef: deltaKeyPartSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
+    parentRef: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("turn.boundary"),
     status: threadEventTurnStatusSchema,
-    error: deltaErrorSchema.optional(),
+    error: turnErrorPayloadSchema.optional(),
     providerCheckpointId: z.string().min(1).optional(),
     claimIfIdle: z.boolean().optional(),
-    providerTurnId: providerTurnIdSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z
     .object({
       kind: z.literal("item.open"),
       key: deltaItemKeySchema,
       item: deltaItemShapeSchema,
       presentation: deltaPresentationSchema.optional(),
-      attach: deltaAttachSchema.optional(),
-      providerTurnId: providerTurnIdSchema.optional(),
-      noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+      attach: turnAttachModeSchema.optional(),
+      ...optionalTurnAndFallback(),
     })
-    .superRefine(requireExtensionPresentation),
-
+    .superRefine(enforceExtensionPresentation),
   z
     .object({
       kind: z.literal("item.close"),
@@ -262,105 +257,86 @@ export const threadDeltaSchema = z.discriminatedUnion("kind", [
       approvalStatus: z.literal("denied").optional(),
       item: deltaItemShapeSchema,
       presentation: deltaPresentationSchema.optional(),
-      providerTurnId: providerTurnIdSchema.optional(),
-      noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+      ...optionalTurnAndFallback(),
     })
-    .superRefine(requireExtensionPresentation),
-
+    .superRefine(enforceExtensionPresentation),
   z.object({
     kind: z.literal("item.progress"),
     key: deltaItemKeySchema,
     message: z.string().optional(),
     snapshot: deltaProgressSnapshotSchema.optional(),
     flush: z.boolean().optional(),
-    providerTurnId: providerTurnIdSchema.optional(),
-    noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+    ...optionalTurnAndFallback(),
   }),
-
   z.object({
     kind: z.literal("item.textDelta"),
     key: deltaItemKeySchema,
     channel: deltaTextChannelSchema,
     text: z.string(),
-    providerTurnId: providerTurnIdSchema.optional(),
-    noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+    ...optionalTurnAndFallback(),
   }),
-
   z.object({
     kind: z.literal("item.textClose"),
     providerCheckpointId: z.string().min(1).optional(),
     key: deltaItemKeySchema,
     channel: deltaTextChannelSchema,
     text: z.string().optional(),
-    providerTurnId: providerTurnIdSchema.optional(),
-    noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+    ...optionalTurnAndFallback(),
   }),
-
   z.object({
     kind: z.literal("item.outputDelta"),
     key: deltaItemKeySchema,
     channel: deltaOutputChannelSchema,
     text: z.string(),
-    providerTurnId: providerTurnIdSchema.optional(),
-    noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+    ...optionalTurnAndFallback(),
   }),
-
   z.object({
     kind: z.literal("command.outputSnapshot"),
     key: deltaItemKeySchema,
     text: z.string(),
     noTurnFallback: deltaNoTurnFallbackSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("usage"),
     total: threadEventTokenUsageBreakdownSchema,
     last: threadEventTokenUsageBreakdownSchema,
     modelContextWindow: z.number().nullable(),
-    providerTurnId: providerTurnIdSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("contextWindow"),
     snapshot: contextSnapshotSchema.optional(),
     used: z.number().nullable(),
     size: z.number().nullable().optional(),
     estimated: z.boolean(),
-    attach: deltaAttachSchema,
-    providerTurnId: providerTurnIdSchema.optional(),
+    attach: turnAttachModeSchema,
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("context.compacted"),
-    providerTurnId: providerTurnIdSchema.optional(),
-    noTurnFallback: deltaNoTurnFallbackSchema.optional(),
+    ...optionalTurnAndFallback(),
   }),
   z.object({ kind: z.literal("context.cleared") }),
-
   z.object({
     kind: z.literal("turn.diff"),
     diff: z.string(),
-    providerTurnId: providerTurnIdSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({ kind: z.literal("thread.started") }),
   z.object({
     kind: z.literal("thread.identity"),
     providerThreadId: z.string().min(1),
   }),
   z.object({ kind: z.literal("thread.name"), name: z.string().min(1) }),
-
   z.object({
     kind: z.literal("extension.state"),
     extensionKind: extensionKindSchema,
     payload: jsonValueSchema,
   }),
-
   z.object({
     kind: z.literal("provider.rateLimits"),
     rateLimits: providerRateLimitStateSchema,
   }),
-
   z.object({
     kind: z.literal("provider.error"),
     message: z.string(),
@@ -369,10 +345,9 @@ export const threadDeltaSchema = z.discriminatedUnion("kind", [
     category: providerErrorCategorySchema.optional(),
     errorInfo: providerErrorInfoSchema.optional(),
     settlesTurn: z.boolean().optional(),
-    providerTurnId: providerTurnIdSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
     threadScoped: z.boolean().optional(),
   }),
-
   z.object({
     kind: z.literal("provider.modelFallback"),
     originalModel: z.string().min(1),
@@ -380,27 +355,24 @@ export const threadDeltaSchema = z.discriminatedUnion("kind", [
     reason: z.enum(["refusal", "provider"]),
     message: z.string(),
   }),
-
   z.object({
     kind: z.literal("provider.warning"),
     summary: z.string().optional(),
     details: z.string().optional(),
     category: threadEventWarningCategorySchema.optional(),
     vouchedTurn: z.boolean().optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({
     kind: z.literal("unhandled"),
     raw: providerRawEventSchema,
     rawType: z.string(),
     vouchedTurn: z.boolean(),
     onlyIfNoTurn: z.boolean().optional(),
-    parentRef: deltaKeyPartSchema.optional(),
-    providerTurnId: providerTurnIdSchema.optional(),
+    parentRef: keySegmentSchema.optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
-
   z.object({ kind: z.literal("session.ended") }),
-
   z.object({ kind: z.literal("session.reset") }),
 ]);
 export type ThreadDelta = z.infer<typeof threadDeltaSchema>;

@@ -1,7 +1,7 @@
 import { describe, expectTypeOf, it } from "vitest";
 import type {
   BbRealtime as RootBbRealtime,
-  BbSdk as RootBbSdk,
+  RoomSdk as RootBbSdk,
   BbRealtimeConnectionEvent as RootRealtimeConnection,
   EnvironmentStatusResult as RootEnvironmentStatus,
   FileReadResult as RootFileRead,
@@ -29,7 +29,7 @@ import type {
   ThreadSpawnResult as RootThreadSpawn,
 } from "@cloudroom/sdk";
 import type {
-  BbSdk as BrowserBbSdk,
+  RoomSdk as BrowserBbSdk,
   BrowserRoomSdk as BrowserRuntimeBbSdk,
   BbRealtimeConnectionEvent as BrowserRealtimeConnection,
   EnvironmentStatusResult as BrowserEnvironmentStatus,
@@ -84,7 +84,7 @@ import type {
   ThreadSpawnResult as CoreThreadSpawn,
 } from "@cloudroom/sdk/core";
 import type {
-  BbSdk as NodeBbSdk,
+  RoomSdk as NodeBbSdk,
   BbRealtimeConnectionEvent as NodeRealtimeConnection,
   EnvironmentStatusResult as NodeEnvironmentStatus,
   FileReadResult as NodeFileRead,
@@ -289,6 +289,7 @@ type ExpectedHostsKey =
   | "providerCliStatus"
   | "experimental_resume"
   | "experimental_retryCleanup"
+  | "experimental_forget"
   | "retryUpdate"
   | "experimental_suspend"
   | "experimental_reconcile"
@@ -393,6 +394,7 @@ type ExpectedThreadsKey =
   | "delete"
   | "editMessage"
   | "events"
+  | "experimental_findByRequestId"
   | "fork"
   | "get"
   | "interactions"
@@ -401,7 +403,6 @@ type ExpectedThreadsKey =
   | "markRead"
   | "markUnread"
   | "move"
-  | "open"
   | "output"
   | "paneAction"
   | "pin"

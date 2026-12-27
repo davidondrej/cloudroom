@@ -1,8 +1,9 @@
 //! `room-cli mac pull` and `push`. Up to 15 MiB still travels in one Mac job. Bigger copies, up to
 //! 2 GiB, go in 8 MiB pieces through the same jobs: staged in a Mac temp folder, then checked with SHA-256.
+//! Every pull is checked with SHA-256 too.
 //! Every piece of a copy runs the same command, with its number in stdin, so the Mac helper's Jev check
 //! (ADR 0224) reviews one command per copy, not one per piece.
-use super::{LIMIT, finished, hex, literal, quote, request};
+use super::{LIMIT, finished, hex, literal, quote, request, send_job};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -23,7 +24,7 @@ const STAGED: i32 = 75;
 const SMALL: u64 = LIMIT as u64 - MIB;
 /// SHA-256 of stdin on macOS and Linux.
 const SHA: &str = "{ sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64";
-/// Read-only Mac access may write in /tmp.
+/// Read-only Mac commands may write in /tmp only under this name and a pull's `MARK` (the Mac helpers' READ_ONLY).
 const MKTEMP: &str = "mktemp -d /tmp/cloudroom.XXXXXX";
 /// Starts each pull's random mark, the line its archive follows.
 const MARK: &str = "cloudroom-copy-";
@@ -107,29 +108,37 @@ async fn copy_in(
     // macOS tar packs a file at the size it had when tar started and still succeeds, so a file that grows or shrinks
     // meanwhile arrives cut short or padded: its size before and after must match (#1104). tar stores a link as itself,
     // so only a regular file is measured; anything else passes, since a login profile may set errexit.
+    // Read-only commands from any sandbox may change "$t" (the Mac helpers' READ_ONLY), so nothing read back from it is
+    // trusted: the SHA-256 comes from tar's own stream, and a failure is an `x` in it (never hex), not a file there,
+    // also when errexit and pipefail are set. The VM unpacks only bytes with that SHA-256; the size read back only says
+    // how many to take.
     let size = "$([ ! -f \"$n\" ] || [ -L \"$n\" ] || wc -c < \"$n\")";
     let pack = format!(
         "p={}; {RESOLVE} t={dir}; (umask 077 && mkdir \"$t\") || exit 1; cd -- \"$(dirname -- \"$p\")\" || {{ rm -rf \"$t\"; exit 1; }}; \
          b={size} || {{ rm -rf \"$t\"; exit 1; }}; \
-         {{ COPYFILE_DISABLE=1 tar --no-xattrs -czf - -- \"$n\" || touch \"$t/failed\"; }} \
-         | head -c {} > \"$t/a.tgz\"; s=$(wc -c < \"$t/a.tgz\" | tr -d ' '); \
+         h=$( {{ {{ COPYFILE_DISABLE=1 tar --no-xattrs -czf - -- \"$n\" || echo x >&3; }} \
+         | head -c {} | tee \"$t/a.tgz\" | {SHA}; }} 3>&1 ) || h=x; s=$(wc -c < \"$t/a.tgz\" | tr -d ' ') || h=x; \
          if [ \"$s\" -gt {MAX} ]; then rm -rf \"$t\"; echo 'The packed files are over the 2 GiB limit' >&2; exit 1; fi; \
-         [ \"{size}\" = \"$b\" ] || {{ touch \"$t/failed\"; \
+         [ \"{size}\" = \"$b\" ] || {{ h=x; \
          echo 'The file changed while it was packed, so nothing was copied; try again when it is complete' >&2; }}; \
-         if [ -e \"$t/failed\" ]; then rm -rf \"$t\"; exit 1; fi; printf '%s\\n' \"$n\" >&2; \
-         if [ \"$s\" -le {SMALL} ]; then printf '\\n%s\\n%s\\n' {mark} \"$s\"; cat \"$t/a.tgz\"; rm -rf \"$t\"; exit 0; fi; \
-         printf '\\n%s\\n%s %s\\n' {mark} \"$s\" \"$(cat \"$t/a.tgz\" | {SHA})\"; exit {STAGED}",
+         case $h in *[!0-9a-f]*|'') rm -rf \"$t\"; exit 1;; esac; printf '%s\\n' \"$n\" >&2; \
+         printf '\\n%s\\n%s %s\\n' {mark} \"$s\" \"$h\"; if [ \"$s\" -le {SMALL} ]; then cat \"$t/a.tgz\"; rm -rf \"$t\"; exit 0; fi; \
+         exit {STAGED}",
         quote(source),
         MAX + 1
     );
     let archive = Temp::file("pull")?;
     let name = match run(socket, pack, &[], false, Value::Null).await? {
         (Some(0), stdout, stderr) => {
-            let (size, data) = framed(&stdout, mark)?;
-            let Some(data) = size.parse().ok().and_then(|size| data.get(..size)) else {
+            let (head, data) = framed(&stdout, mark)?;
+            let Some((data, sha)) = head
+                .split_once(' ')
+                .and_then(|(size, sha)| Some((data.get(..size.parse().ok()?)?, sha)))
+            else {
                 return Err(invalid());
             };
             fs::write(&archive.0, data)?;
+            verify(&archive.0, sha).await?;
             stderr
         }
         (Some(STAGED), stdout, stderr) => {
@@ -229,7 +238,7 @@ async fn fetch(
         file.write_all(&bytes)?;
         progress(i, pieces);
     }
-    verify(path, sha).await
+    verify(path, sha).await.map(drop)
 }
 
 pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result<i32> {
@@ -304,17 +313,24 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
             &job(socket, MKTEMP.into(), &[], false).await?,
         ))?;
         let clean = || job(socket, format!("rm -rf {dir}"), &[], false);
-        if let Err(error) = stage(socket, &dir, &archive.0, size).await {
-            let _ = clean().await;
-            return Err(error);
-        }
+        let sha = match stage(socket, &dir, &archive.0, size).await {
+            Ok(sha) => sha,
+            Err(error) => {
+                let _ = clean().await;
+                return Err(error);
+            }
+        };
         // Only the unpack changes the Mac, so Ask first asks once. It removes the staging itself, and an
         // unknown outcome (`?`) leaves it alone, so cleanup never deletes files an unpack is still reading.
         let unpack = format!(
             "{}cat {dir}/* | tar -xzf - -C \"$x\"; {place}rm -rf {dir}; exit $s",
             unpack(&format!(" {dir}"))
         );
-        match run(socket, unpack, &[], true, copy(Some(&dir))).await? {
+        // Read-only commands from any sandbox may write in /tmp/cloudroom.*, even after `stage` checked it, so the Mac
+        // helper reads the pieces itself and unpacks them only if their SHA-256 is still this job's input. Every Core
+        // relays the input unchanged (a new `copy` field would fail on a Core older than this room-cli), and older
+        // helpers ignore it.
+        match run(socket, unpack, sha.as_bytes(), true, copy(Some(&dir))).await? {
             (Some(0), stdout, _) => stdout,
             (_, _, stderr) => {
                 let _ = clean().await; // Refused, denied, or stopped before the unpack removed the staging.
@@ -347,8 +363,8 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
     Ok(0)
 }
 
-/// Stages `path` in a Mac temp folder piece by piece and checks its SHA-256 there, all read-only.
-async fn stage(socket: &str, dir: &str, path: &Path, size: u64) -> io::Result<()> {
+/// Stages `path` in a Mac temp folder piece by piece and checks its SHA-256 there, all read-only. Returns that SHA-256.
+async fn stage(socket: &str, dir: &str, path: &Path, size: u64) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let pieces = size.div_ceil(PIECE);
     // Each piece lands under a hidden name, then moves into place whole: a late copy of a retried piece
@@ -379,7 +395,12 @@ async fn run(
     if unpack {
         body["copy"] = copy;
     }
-    let value = request(socket, "POST", "/jobs", Some(body)).await?;
+    let value = send_job(socket, body).await?;
+    // A copy's piece can be the first command after the Mac changed, so it says where it ran as `mac run` does (#4425).
+    if let Some(mac) = value["mac"].as_str() {
+        // Never fails the copy: a closed stderr must not stop a pull before it saves its archive.
+        let _ = writeln!(io::stderr(), "Ran on the Mac \"{mac}\".");
+    }
     if let Some(id) = value["job"].as_str().filter(|_| value["state"] == "done") {
         let _ = request(socket, "DELETE", &format!("/jobs/{id}"), None).await;
     }
@@ -476,8 +497,9 @@ fn framed<'a>(stdout: &'a [u8], mark: &str) -> io::Result<(&'a str, &'a [u8])> {
     Ok((line, &rest[end + 1..]))
 }
 
-/// A pull job's output (#1936): its mark line, then a size and the gzip archive, a staged archive's size and SHA-256,
-/// or an empty line and a binary piece. Text that only names a mark, like `ls /tmp`, is no pull.
+/// A pull job's output (#1936): its mark line, then the archive's size and SHA-256 (and the gzip archive unless it is
+/// staged), an older room-cli's size and gzip archive, or an empty line and a binary piece. Text that only names a mark,
+/// like `ls /tmp`, is no pull.
 pub(super) fn archive(stdout: &[u8]) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     // One UTF-8 pass answers every empty header's binary-piece check without rescanning its suffix.
@@ -533,15 +555,18 @@ fn temp_dir(text: &str) -> io::Result<String> {
     }
 }
 
-/// Fails unless the local file's SHA-256 matches the Mac's.
-async fn verify(path: &Path, mac: &str) -> io::Result<()> {
+/// The local file's SHA-256 in lowercase hex, or an error unless it matches the Mac's.
+async fn verify(path: &Path, mac: &str) -> io::Result<String> {
     let out = tokio::process::Command::new("sha256sum")
         .arg(path)
         .output()
         .await?;
     let local = String::from_utf8_lossy(&out.stdout);
-    if out.status.success() && local.get(..64) == Some(last_line(mac)) {
-        return Ok(());
+    if let Some(sha) = local
+        .get(..64)
+        .filter(|sha| out.status.success() && *sha == last_line(mac))
+    {
+        return Ok(sha.to_owned());
     }
     Err(io::Error::other(
         "The copy was damaged on the way (SHA-256 mismatch); try again",

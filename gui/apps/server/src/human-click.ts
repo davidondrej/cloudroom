@@ -5,6 +5,7 @@
 // server checks the request and says what it would do, the app shows that, and
 // a click there runs it.
 import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import {
   createHumanClickVerifier,
@@ -15,20 +16,44 @@ import {
   type HumanClickAction,
 } from "@cloudroom/config/human-click";
 import { getThread } from "@cloudroom/db";
-import { pluginIdSchema } from "@cloudroom/domain";
 import {
+  derivePluginId,
+  PLUGIN_ICON_MAX_BYTES,
+  pluginIdSchema,
+} from "@cloudroom/domain";
+import {
+  catalogPluginRows,
+  describedPlugin,
+  detailRows as rows,
+  listedPluginSource,
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
   registrySkillInstallRequestSchema,
-  type PluginCatalogResolvedSource,
+  shortVersion,
+  type DescribedPlugin,
+  type DetailRow,
+  type PluginCatalogInstallPlan,
+  type PluginSourceSelection,
+  type PluginWords,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
+import { z } from "zod";
 import { ApiError } from "./errors.js";
 import { getGateAuthKind } from "./request-context.js";
 import type { PluginCatalogService } from "./services/plugin-catalog/plugin-catalog-service.js";
-import type { PluginService } from "./services/plugins/plugin-service.js";
+import { loadPluginBrandingAssets } from "./services/plugins/app-bundle.js";
+import {
+  normalizePluginSubdirectory,
+  parsePluginSource,
+} from "./services/plugins/install-sources.js";
+import { readPluginManifest } from "./services/plugins/manifest.js";
+import {
+  compactPath,
+  type PluginService,
+} from "./services/plugins/plugin-service.js";
 import { packageRefForSource } from "./services/skills/registry-parse.js";
 import { resolveRegistrySkillById } from "./services/skills/registry-proxy.js";
+import { describeSetupApply, MAX_SETUP_BUNDLE_BYTES } from "./services/cloudroom/setup-bundle.js";
 import type { ServerAppDeps } from "./types.js";
 
 const HUMAN_CLICK_CONTEXT_KEY = "cloudroomHumanClick";
@@ -54,25 +79,35 @@ const TOO_MANY_MESSAGE =
   "Too many requests are already waiting for a click in the Cloudroom app. Ask the user to answer them first.";
 
 type Status = "waiting" | "running" | "done" | "declined" | "expired";
-
-interface Row {
-  label: string;
-  value: string;
-}
+type ClickRequestAction = HumanClickAction | "teleport-local";
 
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
-  verb: "Install" | "Update";
-  rows: Row[];
+  verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
+  rows: DetailRow[];
+  /** Plugin installs and updates only. */
+  plugin?: DescribedPlugin;
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
   body: unknown;
 }
 
+const cloudVpsActionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("code") }).strict(),
+  z.object({ action: z.literal("disconnect") }).strict(),
+  z
+    .object({
+      action: z.literal("settings"),
+      useForCloud: z.boolean().optional(),
+      fallback: z.boolean().optional(),
+    })
+    .strict(),
+]);
+
 interface ClickRequest extends Described {
   id: string;
-  action: HumanClickAction;
+  action: ClickRequestAction;
   /** The asking thread's title, when room-cli ran in one. The asker says which, so it is only a hint. */
   askedBy: string | null;
   createdAt: number;
@@ -80,6 +115,36 @@ interface ClickRequest extends Described {
   status: Status;
   /** What the action answered, once a person approved it. */
   response: { status: number; body: unknown } | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+export interface InternalHumanClickInput extends Described {
+  action: "teleport-local";
+  askedBy: string | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+interface HumanClickRegistry {
+  enqueue(input: InternalHumanClickInput): { id: string } | null;
+  dismiss(filter: { action: "teleport-local"; path: string }): boolean;
+}
+
+const humanClickRegistries = new WeakMap<object, HumanClickRegistry>();
+
+/** Queues a one-click approval dialog from a trusted server hook (e.g. scoped Cloud agent requesting Teleport to Local). */
+export function enqueueHumanClickRequest(
+  db: object,
+  input: InternalHumanClickInput,
+): { id: string } | null {
+  return humanClickRegistries.get(db)?.enqueue(input) ?? null;
+}
+
+/** Dismisses waiting internal approval dialogs matching `action` and `path` (e.g. when a user stops or cancels). */
+export function dismissHumanClickRequests(
+  db: object,
+  filter: { action: "teleport-local"; path: string },
+): boolean {
+  return humanClickRegistries.get(db)?.dismiss(filter) ?? false;
 }
 
 interface HumanClickReader {
@@ -96,29 +161,114 @@ export function assertHumanClick(context: HumanClickReader): void {
   }
 }
 
-const rows = (pairs: Array<[string, string | undefined | null]>): Row[] =>
-  pairs.flatMap(([label, value]) => (value ? [{ label, value }] : []));
+/** A click that spends credits: the user's own, in the app or on a signed-in phone. Never a remote machine's, and on a
+ *  dev server, which has no key to check, never one from outside a browser. */
+export function assertUserClick(
+  deps: Pick<ServerAppDeps, "config">,
+  context: HumanClickReader & Parameters<typeof getGateAuthKind>[0],
+): void {
+  if (
+    getGateAuthKind(context) === "machine" ||
+    !isHumanClick(context) ||
+    (deps.config.humanClickPublicKey === undefined &&
+      !context.req.header("origin"))
+  ) {
+    throw new ApiError(
+      403,
+      "invalid_request",
+      "Only the user can answer this card, in the Cloudroom app.",
+    );
+  }
+}
 
-function sourceRows(source: PluginCatalogResolvedSource): Row[] {
-  return source.kind === "npm"
-    ? rows([
-        ["npm package", source.package],
-        ["version", source.resolvedVersion ?? source.range ?? source.tag],
-        ["registry", source.registry],
-        ["not resolved", source.unresolvedReason],
-      ])
-    : rows([
-        ["repository", source.url],
-        ["subdirectory", source.subdir],
-        ["ref", source.ref ?? source.range],
-        ["tag", source.resolvedTag],
-        ["commit", source.resolvedCommit],
-        ["not resolved", source.unresolvedReason],
-      ]);
+/** What a folder's manifest says. A folder that is no plugin keeps its folder name: the install then says what is wrong. */
+async function folderWords(folder: string): Promise<PluginWords> {
+  try {
+    const manifest = await readPluginManifest(folder);
+    const { compactIcon } = await loadPluginBrandingAssets(
+      manifest.id,
+      manifest,
+    );
+    return {
+      name: manifest.name,
+      description: manifest.description,
+      icon: manifest.branding.icon ?? null,
+      // Not installed yet, so no address serves its icon: the picture itself goes along.
+      iconUrl:
+        compactIcon !== null &&
+        compactIcon.bytes.byteLength <= PLUGIN_ICON_MAX_BYTES
+          ? `data:image/svg+xml;base64,${Buffer.from(compactIcon.bytes).toString("base64")}`
+          : null,
+    };
+  } catch {
+    return { name: basename(folder) };
+  }
+}
+
+/** A plugin installed straight from a folder, a repository, or npm. Only a folder can be read before the click. */
+async function directPlugin(
+  source: string,
+  selection: PluginSourceSelection | undefined,
+): Promise<DescribedPlugin> {
+  const parsed = parsePluginSource(source);
+  const entry = selection?.kind === "entry" ? selection.name : null;
+  const subdirectory =
+    selection?.kind === "subdirectory"
+      ? normalizePluginSubdirectory(selection.path)
+      : null;
+  if (parsed.kind === "path") {
+    const folder =
+      subdirectory === null ? parsed.path : join(parsed.path, subdirectory);
+    return describedPlugin(
+      entry === null ? await folderWords(folder) : { name: entry },
+      compactPath(folder),
+      false,
+    );
+  }
+  if (parsed.kind === "git") {
+    const picked = subdirectory === null ? "" : `#${subdirectory}`;
+    return describedPlugin(
+      { name: entry ?? basename(subdirectory ?? parsed.cachePath) },
+      source.replace(/^git:/u, "").replace(/^https:\/\//iu, "") + picked,
+      false,
+    );
+  }
+  return describedPlugin(
+    {
+      name: parsed.kind === "npm" ? derivePluginId(parsed.name) : parsed.name,
+    },
+    source,
+    parsed.kind === "builtin",
+  );
+}
+
+/** A catalog plugin. The plan has no description or icon, so they come from its listing. */
+async function catalogPlugin(
+  plan: PluginCatalogInstallPlan,
+  catalog: HumanClickServices["catalog"],
+): Promise<DescribedPlugin> {
+  const listings = await catalog.search(plan.entryId).catch(() => []);
+  const listing = listings.find(
+    (entry) =>
+      entry.pluginId === plan.pluginId &&
+      (plan.kind === "bundled"
+        ? entry.official
+        : entry.marketplace === plan.marketplace),
+  );
+  const words = {
+    name: plan.displayName,
+    description: listing?.description,
+    icon: listing?.icon,
+    // Only a one-color icon can be printed.
+    iconUrl: listing?.iconTinted ? listing.iconUrl : null,
+  };
+  return plan.kind === "bundled"
+    ? describedPlugin(words, "bundled with Cloudroom", true)
+    : describedPlugin(words, listedPluginSource(plan), false);
 }
 
 interface HumanClickServices {
-  catalog: Pick<PluginCatalogService, "installPlan">;
+  catalog: Pick<PluginCatalogService, "installPlan" | "search">;
   plugins: Pick<PluginService, "list" | "listUpdateResults">;
 }
 
@@ -128,7 +278,58 @@ async function describe(
   path: string,
   body: unknown,
   { catalog, plugins }: HumanClickServices,
+  currentVpsName: () => Promise<string | null>,
 ): Promise<Described> {
+  if (action === "setup-apply") {
+    return describeSetupApply(body, { catalog, plugins });
+  }
+  if (action === "cloud-vps") {
+    const input = cloudVpsActionSchema.safeParse(body);
+    if (!input.success) throw new Error("expected a valid VPS action");
+    const data = input.data;
+    const target = "/api/v1/cloudroom/account/vps";
+    if (data.action === "code") {
+      return {
+        title: "Connect a VPS?",
+        verb: "Allow",
+        rows: rows([["replaces", await currentVpsName()]]),
+        path: target,
+        body: data,
+      };
+    }
+    if (data.action === "disconnect") {
+      return {
+        title: "Disconnect your VPS?",
+        verb: "Disconnect",
+        rows: [],
+        path: target,
+        body: data,
+      };
+    }
+    if (data.useForCloud === undefined && data.fallback === undefined) {
+      throw new Error("expected useForCloud or fallback");
+    }
+    return {
+      title: "Update VPS settings?",
+      verb: "Save",
+      rows: rows([
+        [
+          "default for Cloud",
+          data.useForCloud === undefined
+            ? null
+            : data.useForCloud
+              ? "on"
+              : "off",
+        ],
+        [
+          "Cloud fallback",
+          data.fallback === undefined ? null : data.fallback ? "on" : "off",
+        ],
+      ]),
+      path: target,
+      body: data,
+    };
+  }
   if (action === "plugin-update") {
     const id = pluginIdSchema.safeParse(path.split("/")[4]);
     const plugin = id.success
@@ -147,6 +348,11 @@ async function describe(
         ["installed", update?.installed.display ?? plugin.version],
         ["new version", update?.candidate?.display ?? "latest compatible"],
       ]),
+      plugin: describedPlugin(
+        { ...plugin, name: plugin.name ?? plugin.id },
+        `${shortVersion(update?.installed.version ?? plugin.version)} → ${shortVersion(update?.candidate?.version ?? "latest")}`,
+        null,
+      ),
       path: `/api/v1/plugins/${plugin.id}/update`,
       body: {},
     };
@@ -155,15 +361,15 @@ async function describe(
     const input = registrySkillInstallRequestSchema.safeParse(body);
     if (!input.success) throw new Error("expected { registrySkillId }");
     const skill = await resolveRegistrySkillById(input.data.registrySkillId);
-    // A source the installer would refuse is never shown.
-    packageRefForSource(skill.source);
+    // The card shows the exact installer argument, and a source the installer would refuse is never shown.
+    const packageRef = packageRefForSource(skill.source);
     return {
       title: "Install this skill?",
       verb: "Install",
       rows: rows([
         ["skill", skill.name],
         ["registry ID", skill.id],
-        ["source", skill.source],
+        ["source", packageRef],
         ["reviewed", "no: anyone can publish to skills.sh"],
       ]),
       path,
@@ -178,41 +384,33 @@ async function describe(
     if (!plan.compatible) {
       throw new Error(plan.incompatibleReason ?? "incompatible plugin");
     }
-    const bundled = plan.kind === "bundled";
+    if (plan.kind === "bundled") {
+      return {
+        title: "Install this plugin?",
+        verb: "Install",
+        rows: catalogPluginRows(plan),
+        plugin: await catalogPlugin(plan, catalog),
+        path,
+        body: input.data,
+      };
+    }
+    // A card must name the exact commit or version a click installs.
+    const unresolved = plan.resolvedSource.unresolvedReason;
+    if (unresolved !== undefined) {
+      throw new Error(`the listed source could not be resolved: ${unresolved}`);
+    }
     return {
       title: "Install this plugin?",
       verb: "Install",
-      rows: [
-        ...rows([
-          ["plugin", plan.displayName],
-          ["catalog entry", plan.entryId],
-          [
-            "marketplace",
-            bundled
-              ? "bundled with Cloudroom"
-              : `${plan.marketplaceDisplayName} (${plan.marketplace})`,
-          ],
-          [
-            "reviewed",
-            bundled || plan.official
-              ? "by Cloudroom"
-              : "no: a third-party marketplace",
-          ],
-          ["author", bundled || plan.official ? null : plan.author.name],
-        ]),
-        ...(bundled
-          ? rows([["source", plan.source]])
-          : sourceRows(plan.resolvedSource)),
-      ],
+      rows: catalogPluginRows(plan),
+      plugin: await catalogPlugin(plan, catalog),
       path,
-      // The marketplace and source shown here are the ones installed: a changed listing is refused.
-      body: bundled
-        ? input.data
-        : {
-            entryId: plan.entryId,
-            marketplace: plan.marketplace,
-            ...(plan.official ? {} : { confirmedSource: plan.resolvedSource }),
-          },
+      // The marketplace and the exact commit or version shown here are the ones installed: a change is refused.
+      body: {
+        entryId: plan.entryId,
+        marketplace: plan.marketplace,
+        confirmedSource: plan.resolvedSource,
+      },
     };
   }
   const input = pluginInstallRequestSchema.safeParse(body);
@@ -229,6 +427,7 @@ async function describe(
       ],
       ["plugin", selection?.kind === "entry" ? selection.name : null],
     ]),
+    plugin: await directPlugin(input.data.source, selection),
     path,
     body: input.data,
   };
@@ -251,18 +450,76 @@ export function installHumanClick(
         : "Human clicks: plugin and skill installs and raising Mac access need a click in the app",
   );
   const requests = new Map<string, ClickRequest>();
+  let describing = 0;
   const approved = new WeakSet<Request>();
   const ownToken = deps.callerProofs.issueInternal();
   // Kept from now, so a later wrapper around app.fetch can't swap the approved request for a copy.
   const dispatch = app.fetch;
   const changed = (): void => deps.hub.notifySystem(["plugins-changed"]);
 
+  humanClickRegistries.set(deps.db, {
+    enqueue(input) {
+      sweep();
+      const existing = [...requests.values()].find(
+        (request) =>
+          request.status === "waiting" &&
+          request.action === input.action &&
+          request.path === input.path,
+      );
+      if (existing !== undefined) return { id: existing.id };
+      const waiting = [...requests.values()].filter(
+        (request) => request.status === "waiting",
+      );
+      if (waiting.length >= MAX_WAITING) return null;
+      const request: ClickRequest = {
+        ...input,
+        id: randomUUID(),
+        createdAt: Date.now(),
+        answeredAt: null,
+        status: "waiting",
+        response: null,
+      };
+      requests.set(request.id, request);
+      if (request.onSettled) {
+        const timer = setTimeout(() => sweep(), WAIT_MS + 1_000);
+        timer.unref?.();
+      }
+      changed();
+      return { id: request.id };
+    },
+    dismiss(filter) {
+      sweep();
+      let dismissed = false;
+      const now = Date.now();
+      for (const request of requests.values()) {
+        if (
+          request.status === "waiting" &&
+          request.action === filter.action &&
+          request.path === filter.path
+        ) {
+          request.status = "declined";
+          request.answeredAt = now;
+          dismissed = true;
+        }
+      }
+      if (dismissed) changed();
+      return dismissed;
+    },
+  });
+
   function sweep(): void {
     const now = Date.now();
+    let expiredAny = false;
     for (const request of requests.values()) {
       if (request.status === "waiting" && now - request.createdAt > WAIT_MS) {
         request.status = "expired";
         request.answeredAt = now;
+        expiredAny = true;
+        try {
+          request.onSettled?.("expired");
+        } catch {
+          // Expiry notifications must never break sweeping.
+        }
       }
       if (
         request.answeredAt !== null &&
@@ -271,6 +528,7 @@ export function installHumanClick(
         requests.delete(request.id);
       }
     }
+    if (expiredAny) changed();
   }
 
   const refuse = (
@@ -296,18 +554,26 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone may change Mac access or answer an app-only card (GPU), nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, or double a sandbox's memory, nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
-      ((action === "mac-access" || action === "interaction-respond") &&
+      ((action === "mac-access" ||
+        action === "thread-access" ||
+        action === "cloud-vps" ||
+        action === "interaction-respond" ||
+        action === "memory-offer" ||
+        action === "team-script") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
-    // Mac access and interaction responses check for themselves: only raising Mac access or answering an app-only card needs a click.
+    // Mac and Thread access, interaction responses, and memory offers check for themselves: only raising either access, an app-only card, or an offer needs a click.
     if (
       human ||
       action === null ||
       action === "mac-access" ||
-      action === "interaction-respond"
+      action === "thread-access" ||
+      action === "interaction-respond" ||
+      action === "memory-offer" ||
+      action === "team-script"
     )
       return next();
     // The app's own click failed: it didn't start this server.
@@ -315,26 +581,77 @@ export function installHumanClick(
     if (action === "approve" || action === "decline") {
       return refuse(ANSWER_MESSAGE);
     }
-    if (Number(context.req.header("content-length") ?? 0) > MAX_BODY_LENGTH) {
+    const bodyLimit =
+      action === "setup-apply" ? MAX_SETUP_BUNDLE_BYTES + 32_768 : MAX_BODY_LENGTH;
+    if (Number(context.req.header("content-length") ?? 0) > bodyLimit) {
       return refuse("The request is too large.", { status: 413 });
     }
     const text = await context.req.text();
-    if (text.length > MAX_BODY_LENGTH) {
+    if (text.length > bodyLimit) {
       return refuse("The request is too large.", { status: 413 });
     }
+    // Describing a catalog install downloads its release to check it, so requests still being described count too.
+    const waitingCount = (): number => {
+      sweep();
+      return (
+        describing +
+        [...requests.values()].filter((request) => request.status === "waiting")
+          .length
+      );
+    };
+    if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
+    const currentVpsName = async (): Promise<string | null> => {
+      try {
+        const res = await dispatch(
+          new Request(
+            new URL("/api/v1/cloudroom/account/vps", context.req.url),
+            { headers: { [CALLER_TOKEN_HEADER]: ownToken } },
+          ),
+        );
+        if (!res.ok) return null;
+        const vps = (await res.json()) as {
+          connected?: unknown;
+          name?: unknown;
+        };
+        if (vps.connected !== true) return null;
+        return typeof vps.name === "string" && vps.name.length > 0
+          ? vps.name
+          : "current VPS";
+      } catch {
+        return null;
+      }
+    };
     let described: Described;
+    describing += 1;
     try {
-      described = await describe(action, path, JSON.parse(text), services);
+      described = await describe(
+        action,
+        path,
+        JSON.parse(text),
+        services,
+        currentVpsName,
+      );
     } catch (error) {
       return refuse(error instanceof Error ? error.message : String(error), {
         status: 422,
       });
+    } finally {
+      describing -= 1;
     }
-    sweep();
-    const waiting = [...requests.values()].filter(
-      (request) => request.status === "waiting",
-    );
-    if (waiting.length >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
+    if (action === "cloud-vps") {
+      sweep();
+      const bodyKey = JSON.stringify(described.body);
+      const duplicate = [...requests.values()].find(
+        (existing) =>
+          existing.status === "waiting" &&
+          existing.action === "cloud-vps" &&
+          JSON.stringify(existing.body) === bodyKey,
+      );
+      if (duplicate !== undefined) {
+        return refuse(ASK_MESSAGE, { requestId: duplicate.id });
+      }
+    }
+    if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
     const thread = getThread(
       deps.db,
       context.req.header(HUMAN_CLICK_THREAD_HEADER) ?? "",
@@ -366,6 +683,7 @@ export function installHumanClick(
     answeredAt: _answeredAt,
     path: _path,
     body: _body,
+    onSettled: _onSettled,
     ...shown
   }: ClickRequest) => shown;
 
@@ -426,6 +744,11 @@ export function installHumanClick(
     if (request.status === "waiting") {
       request.status = "declined";
       request.answeredAt = Date.now();
+      try {
+        request.onSettled?.("declined");
+      } catch {
+        // Decline notifications must never block answering the dialog.
+      }
       changed();
     }
     return context.json(view(request));

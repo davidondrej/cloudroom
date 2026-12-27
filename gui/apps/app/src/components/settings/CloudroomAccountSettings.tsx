@@ -1,16 +1,19 @@
 import { useEffect, useState } from "react";
+import { SettingsSignInCode, manualSignInUrl } from "@/components/SignInCode";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { COMPUTER } from "@cloudroom/domain";
 import { SettingsRow, SettingsRowList, SettingsSection } from "@/components/ui/settings-section";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/net/sdk";
+import { isPhoneRelay, signOutPhone } from "@/cloud/cloud-mode";
+import { viewingOtherMac } from "@/cloud/mac-connection";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
+import { useCloudroomAccount, useSignInLinkOpener } from "@/hooks/queries/cloudroom-queries";
 import { MacAccessMenuItems, useMacAccessLevel, MAC_ACCESS_TITLE } from "@/components/sidebar/MacAccessChip";
 import { FixPrompt } from "@/components/ui/fix-prompt";
-import { ConfirmDeleteDialog, ConfirmDeleteDialogContent } from "@/components/dialogs/ConfirmDeleteDialog";
+import { ConfirmDialog, ConfirmDialogContent } from "@cloudroom/shared-ui/confirm-dialog";
 import { cloudUnavailableFixPrompt, plainError, syncFixPrompt } from "@/lib/fix-prompts";
 import { AccountOverview, StatusPill } from "./AccountOverview";
 import { SelfHostedCoreForm } from "./SelfHostedCoreForm";
@@ -26,15 +29,22 @@ function useRefreshCloudroom() {
 export function CloudroomAccountSettings() {
   const queryClient = useQueryClient();
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
+  const browser = useSignInLinkOpener();
   const [signOutOpen, setSignOutOpen] = useState(false);
   const status = useCloudroomAccount();
+  const activeSignInUrl = signInUrl ?? status.data?.signInUrl ?? null;
+  const unopenedUrl = browser.unopened !== null && activeSignInUrl !== null
+    && (browser.unopened === activeSignInUrl || browser.unopened === manualSignInUrl(activeSignInUrl))
+    ? browser.unopened
+    : null;
+  const copyLink = useClipboardCopy({ text: unopenedUrl ?? activeSignInUrl ?? "" });
   const refresh = useRefreshCloudroom();
   const action = useMutation({
     mutationFn: async (kind: "sign-in" | "cancel") => {
       if (kind === "sign-in") {
         const { url } = await sdk.cloudroom.signIn();
         setSignInUrl(url);
-        openUrlInExternalBrowser(url);
+        browser.open(url);
       } else {
         await sdk.cloudroom[kind]();
         setSignInUrl(null);
@@ -94,7 +104,13 @@ export function CloudroomAccountSettings() {
         {error && <p role="alert">{error}</p>}
         {status.data?.signingIn ? <>
           <p role="status">Finish signing in and confirm your account in the browser.</p>
-          <div className="flex gap-2">{signInUrl && <Button variant="outline" onClick={() => openUrlInExternalBrowser(signInUrl)}>Open browser again</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
+          {unopenedUrl && <p role="alert" className="break-all">Your browser didn't open. Copy this link into any browser:<span className="mt-1 block text-muted-foreground select-all">{unopenedUrl}</span></p>}
+          <div className="flex gap-2">{activeSignInUrl && <Button variant="outline" onClick={() => browser.open(activeSignInUrl)}>Open browser again</Button>}{unopenedUrl && <Button variant="outline" onClick={() => void copyLink.copy()}>{copyLink.copied ? "Copied" : "Copy link"}</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
+          <SettingsSignInCode
+            key={activeSignInUrl ?? "pending"}
+            url={activeSignInUrl}
+            openCodePage={(target) => { const manual = manualSignInUrl(target); if (manual) browser.open(manual); }}
+          />
         </> : !status.data?.selfHosted && <div className="flex gap-2"><Button disabled={action.isPending || status.isPending || status.isError} onClick={() => action.mutate("sign-in")}>Sign in to Cloudroom</Button></div>}
         {status.data && !account && !status.data.signingIn && <SelfHostedCoreForm connected={status.data.selfHosted === true} ready={status.data.ready} error={status.data.error} />}
       </div>
@@ -137,17 +153,18 @@ export function MacAccessSection() {
 // The confirm step keeps sign-out from being a single stray click.
 export function SignOutDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const refresh = useRefreshCloudroom();
-  const logout = useMutation({ mutationFn: () => sdk.cloudroom.logout(), onSuccess: async () => { onOpenChange(false); window.dispatchEvent(new Event("cloudroom:signed-out")); await refresh(); } });
+  // A phone signs only itself out at the relay, with its Mac on or off: the Mac's logout would sign the Mac out.
+  const logout = useMutation({ mutationFn: () => isPhoneRelay() && !viewingOtherMac() ? signOutPhone() : sdk.cloudroom.logout(), onSuccess: async () => { onOpenChange(false); window.dispatchEvent(new Event("cloudroom:signed-out")); await refresh(); } });
   const resetLogout = logout.reset;
   useEffect(() => { if (open) resetLogout(); }, [open, resetLogout]);
-  return <ConfirmDeleteDialog open={open} onOpenChange={onOpenChange}>
-    <ConfirmDeleteDialogContent
+  return <ConfirmDialog open={open} onOpenChange={onOpenChange}>
+    <ConfirmDialogContent
       title="Sign out of this app?"
-      description={<>Cloud agents keep running and local history stays. To switch accounts, sign out first. Existing cloud threads stay on their original account and VM.{logout.error instanceof Error && <span role="alert" className="mt-2 block text-destructive">{logout.error.message}</span>}</>}
+      description="Cloud agents keep running and local history stays. To switch accounts, sign out first. Existing cloud threads stay on their original account and VM."
+      error={logout.error instanceof Error ? logout.error.message : null}
       confirmLabel="Sign out"
       pending={logout.isPending}
       onConfirm={() => logout.mutate()}
-      onCancel={() => onOpenChange(false)}
     />
-  </ConfirmDeleteDialog>;
+  </ConfirmDialog>;
 }

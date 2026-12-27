@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   renderTemplate,
@@ -28,11 +29,21 @@ describe("@cloudroom/templates", () => {
     expect(guide).not.toContain("workspace-write|readonly");
   });
 
+  it("documents revoking an exposed desktop Cloud token", () => {
+    const guide = renderTemplate("roomGuideMachines", {});
+
+    expect(guide).toContain("`sandboxToken` in `cloudroom.json`");
+    expect(guide).toContain("https://www.cloudroom.dev/password");
+  });
+
   it("documents project-aware thread references", () => {
     const guide = renderTemplate("roomGuideThreads", {});
 
     expect(guide).toContain("@thread:thr_abc123");
     expect(guide).toContain("do not construct thread URLs manually");
+    expect(guide).toContain("Idle burn");
+    expect(guide).toContain("No command running");
+    expect(guide).toContain("usage --threads --json");
   });
 
   it("renders agent thread messages without inline reply guidance", () => {
@@ -50,10 +61,16 @@ describe("@cloudroom/templates", () => {
     );
   });
 
-  const systemPrompt = (kind: "local" | "cloud", windows = false) =>
+  const systemPrompt = (
+    kind: "local" | "cloud",
+    windows = false,
+    ownCore = false,
+  ) =>
     renderTemplate("standardAgentAppendInstructions", {
       local: kind === "local" ? "on" : "",
       cloud: kind === "cloud" ? "on" : "",
+      sandbox: kind === "cloud" && !ownCore ? "on" : "",
+      ownCore: kind === "cloud" && ownCore ? "on" : "",
       bugReports: "",
       mac: windows ? "" : "on",
       vps: "",
@@ -72,6 +89,13 @@ describe("@cloudroom/templates", () => {
       expect(rendered).not.toMatch(/\{\{|\n\n\n/u);
       // #2257: the "Built with Cloudroom" line goes on new PR and issue descriptions, never on reviews.
       expect(rendered).toContain("(the description only, never reviews or comments)");
+      // #4540: a bare `git pull --rebase` on a pushed branch tracking main rewrote pushed commits; pull the push branch, merge main.
+      expect(rendered).toContain(
+        "run `git pull --rebase <remote> <branch>` for the branch you push to",
+      );
+      expect(rendered).toContain(
+        "To bring main into another branch, merge it: `git pull --no-rebase origin main`. Never rebase commits you already pushed.",
+      );
     }
     // Each kind of thread gets only its own lines.
     const local = systemPrompt("local");
@@ -85,14 +109,18 @@ describe("@cloudroom/templates", () => {
       "`/var/lib/cloudroom-setup/status` says `running`? Wait up to 10 minutes",
     );
     expect(local).not.toContain("cloudroom-setup");
-    expect(cloud).not.toMatch(/Local children share|ask before installing/u);
-    // #1281: Cloud agents explain that a GH_TOKEN API key overrides the GitHub login.
-    expect(cloud).toContain("a Cloud API key may be overriding the GitHub login.");
-    expect(local).not.toContain("GH_TOKEN");
-    // #1182: a used-up API quota makes `gh auth status` say "invalid".
-    expect(cloud).toContain(
-      "Check `gh api rate_limit` before you report a bad login.",
+    expect(cloud).not.toMatch(/Local children|ask before installing/u);
+    // #3427: a Git project's Local child gets a worktree; ROOM_ENVIRONMENT_ID shares the folder in the same project; Personal can't make worktrees.
+    expect(local).toContain(
+      "- Local children in a Git project usually get a fresh worktree from the default branch. To share this folder, pass `--environment` with your `ROOM_ENVIRONMENT_ID`. For your own worktree, pass `--new-environment worktree`. In the Personal project, children always share this folder. A child in another project can't share it.",
     );
+    // #1281, #1182: the prompt points GitHub errors to the Cloud `room-cli` skill, which explains that a GH_TOKEN API key
+    // overrides the GitHub login and that a used-up API quota makes `gh auth status` say "invalid".
+    expect(cloud).toContain('Read "GitHub errors" in the `room-cli` skill before you report a bad login.');
+    const errors = readFileSync(new URL("../../../../core/src/mac/room-cli/SKILL.md", import.meta.url), "utf8").split("## GitHub errors")[1];
+    expect(errors).toContain("a Cloud API key may be overriding the GitHub login.");
+    expect(errors).toContain("Check `gh api rate_limit` before you report a bad login.");
+    expect(local).not.toContain("GH_TOKEN");
     // #936: blobless Cloud clones get one batch fetch before history-wide reads.
     expect(cloud).toContain(String.raw`[ -z "$ids" ] || printf '%s\n' "$ids" | GIT_TERMINAL_PROMPT=0 timeout 900 git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --recurse-submodules=no --no-write-fetch-head origin --stdin`);
     expect(local).not.toContain("negotiationAlgorithm");
@@ -108,20 +136,49 @@ describe("@cloudroom/templates", () => {
       "Put generated executables in `/tmp` or the project.",
     );
     expect(local).not.toContain("/var/tmp");
-    // #2538: a quiet background wait can stop after 10 minutes (Metal), so agents set a wake instead.
-    expect(cloud).toContain("a quiet wait (polling, `sleep`, a Monitor) can stop after 10 minutes.");
+    // #2538 + 2026-12-03: quiet background waits stop after 10 minutes; CI waits use `room-cli wait ci`.
+    expect(cloud).toContain("a quiet wait (polling, `sleep`, a background watcher) stops after 10 minutes.");
+    expect(cloud).toContain("Wait for GitHub CI with `room-cli wait ci");
     expect(cloud).not.toContain("awake for 2 hours, then stop");
+    // #4443: only Cloud threads have an MCP Sign in button; Local ones sign in with `/mcp` in that account's `claude`,
+    // started in the thread's folder (project-scoped servers) on the machine it runs on (SSH, paired).
+    expect(cloud).toContain("click Sign in above the message box.");
+    expect(local).not.toContain("above the message box");
+    expect(local).toContain(
+      "run `claude` in this thread's folder on the computer it runs on, with this thread's exact `CLAUDE_CONFIG_DIR` (if set), then `/mcp` and send the next message.",
+    );
+    expect(cloud).not.toContain("then `/mcp`");
   });
 
-  it("offers Mac access everywhere and Local computer use only off Windows", () => {
+  it("offers Mac access and Local computer use on every platform", () => {
     expect(systemPrompt("cloud")).toContain("room-cli mac pull");
     expect(systemPrompt("local")).toContain("read the `computer-use` skill");
     expect(systemPrompt("local") + systemPrompt("cloud")).not.toMatch(/\bMac\b(?! access)|laptop/u);
     // #958: Windows Cloud threads reach the user's computer through Git Bash, like a Mac.
     expect(systemPrompt("cloud", true)).toContain("room-cli mac pull");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("run it on the user's computer");
-    expect(systemPrompt("local", true)).not.toContain("read the `computer-use` skill");
+    expect(systemPrompt("local", true)).toContain("read the `computer-use` skill");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("Windows computer");
+  });
+
+  it("promises the virtual desktop and sudo only in a Cloud sandbox, not on the user's own Core server (#3106)", () => {
+    const sandbox = systemPrompt("cloud"),
+      ownCore = systemPrompt("cloud", false, true),
+      local = systemPrompt("local");
+    expect(sandbox).toContain("read the `cloud-computer-use` skill.");
+    expect(sandbox).not.toMatch(/own Core server|sudo -n true/u);
+    expect(ownCore).not.toContain("cloud-computer-use");
+    expect(ownCore).toContain(
+      "It has no virtual desktop, so `room-cli computer-use` doesn't work here.",
+    );
+    expect(ownCore).toContain(
+      "sudo works only if its owner allows it. Check with `sudo -n true`.",
+    );
+    expect(ownCore).not.toMatch(/\{\{|\n\n\n/u);
+    // A Local parent reads the Cloud child's destination from the spawn output.
+    expect(local).toContain("Add `--machine cloud` for a Cloud child.");
+    expect(local).toContain("The spawn output says where it runs.");
+    expect(local).not.toContain("in its own cloud sandbox");
   });
 
   it("renders child thread needs-attention messages with blocker summaries", () => {
@@ -200,9 +257,13 @@ describe("@cloudroom/templates", () => {
         "Previous note:",
         "Goal: Fixing login.",
         "Percent: 50",
-        "Keep the goal word for word.",
-        "Change it only when the user changed the main goal, or to the past tense once it is reached.",
-        "If the latest reply brought nothing new, keep the state word for word too.",
+        "Keep the goal if the thread is still working on that exact same specific subject.",
+        "Update or narrow the goal when:",
+        "- the thread moved from exploring or picking to a specific feature, bug, or topic",
+        "- an earlier task finished and the thread moved on to a new task",
+        "- the previous goal is too generic to identify this thread on its own",
+        "- the goal is now reached (switch to past tense)",
+        "If none of the agent's replies below changes where things stand, keep the state too.",
         "",
         "Thread name: Fix login",
         "",

@@ -76,6 +76,13 @@ export async function setCloudSkills(deps: Deps, choice: CloudSkillChoice): Prom
   await writeFile(cloudSkillsFile(deps), JSON.stringify(choice), { mode: 0o600 });
 }
 export const skillInCloud = (choice: CloudSkillChoice) => (name: string) => choice.chosen[name] ?? choice.auto;
+let cloudSkillWrites: Promise<unknown> = Promise.resolve();
+/** Serializes Cloud skill preference updates so Settings toggles and skill adds never race. */
+export function withCloudSkillChange<T>(fn: () => Promise<T>): Promise<T> {
+  const run = cloudSkillWrites.then(fn);
+  cloudSkillWrites = run.catch(() => {});
+  return run;
+}
 
 export async function setupSync(deps: Deps): Promise<void> {
   const choice = await copyLogins(deps);
@@ -103,6 +110,8 @@ export async function importPiLogin(deps: Deps): Promise<void> {
 export async function macPiSetup(deps: Deps): Promise<{ providers: Record<string, unknown>; packages: unknown[] } | null> {
   const { stdout } = await promisify(execFile)(CLOUDROOM_PYTHON_PATH, ["-B", "-E", "-s", script, "pi-setup", folder(deps)], { timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true });
   const setup = z.object({ providers: z.record(z.string(), z.unknown()), packages: z.array(z.unknown()) }).parse(JSON.parse(stdout));
+  delete setup.providers.uncensored; // The sandbox writes its own (ADR 20261206-131201).
+  delete setup.providers.cloudroom; // The sandbox writes its own (docs/scopes/cloudroom-agent.md).
   return Object.keys(setup.providers).length || setup.packages.length ? setup : null;
 }
 

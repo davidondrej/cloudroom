@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveEnvironmentMergeBaseBranch } from "../src/environment.js";
+import { resolveEnvironmentMergeBaseBranch } from "../src/workspaces.js";
 
 describe("resolveEnvironmentMergeBaseBranch", () => {
   it("prefers an explicit merge-base override", () => {

@@ -11,19 +11,21 @@ import {
   vi,
   type Mock,
 } from "vitest";
-import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
-import { useRoomNavigate } from "@/lib/plugin-sdk-hooks";
+import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk";
+import { useRoomNavigate } from "@/lib/plugins/sdk-hooks";
 import { MarkdownPreview } from "./markdown-preview";
 import {
   buildMessageDirectiveRegistry,
   MESSAGE_DIRECTIVE_MOUNT_LIMIT,
+  MessageDirectiveMountsContext,
   MessageDirectiveRegistryProvider,
+  MessageDirectiveView,
 } from "./markdown-message-directives";
 import {
   resetAllCrashedPluginSlotsForTest,
   resetCrashedPluginSlots,
 } from "@/components/plugin/PluginSlotMount";
-import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots";
+import type { PluginMessageDirectiveSlot } from "@/lib/plugins/slots";
 import { ConversationMessageContent } from "@/components/thread/timeline/ConversationMessageContent";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -37,7 +39,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { makePluginRegistrationSet as emptyRegistrationSet } from "@/test/fixtures/plugins";
 
 function InlineVis(props: PluginMessageDirectiveProps) {
@@ -290,6 +292,29 @@ describe("MarkdownPreview message directives", () => {
     resetCrashedPluginSlots("demo");
   });
 
+  it("keeps pathless, nested, and unfinished Codex citations readable", () => {
+    const registry = buildMessageDirectiveRegistry([
+      slot({ id: "inline-vis", pluginId: "demo", component: InlineVis }),
+    ]);
+    const { container } = render(
+      <MarkdownPreview
+        content={
+          'A :codex-file-citation{purpose="output"} B [see :codex-file-citation{path="/tmp/a.md"}](https://example.com) C :codex-file-citation{path="/tmp/rep'
+        }
+        messageDirectives={{
+          registry,
+          message: MESSAGE,
+          openWorkspaceFile: null,
+        }}
+      />,
+    );
+
+    expect(container.querySelector("p")?.textContent).toBe(
+      'A  B see /tmp/a.md C :codex-file-citation{path="/tmp/rep',
+    );
+    expect(container.querySelectorAll("a")).toHaveLength(1);
+  });
+
   it("does not activate directives without the messageDirectives prop", () => {
     render(<MarkdownPreview content={'::inline-vis{file="demo.html"}'} />);
     expect(screen.queryByTestId("inline-vis")).toBeNull();
@@ -388,6 +413,46 @@ describe("MarkdownPreview message directives", () => {
     expect(screen.getByTestId("stateful-vis")).toBeTruthy();
     expect(screen.getByText("Later streamed prose.")).toBeTruthy();
     expect(mountCount).toBe(1);
+  });
+
+  it("ignores empty or non-integer directive indices instead of mounting index 0", () => {
+    const inlineSlot = slot({
+      id: "inline-vis",
+      pluginId: "demo",
+      component: InlineVis,
+    });
+    const mounts = [
+      {
+        attributes: { file: "zero.html" },
+        index: 0,
+        slot: inlineSlot,
+        source: '::inline-vis{file="zero.html"}',
+      },
+    ];
+    render(
+      <MessageDirectiveMountsContext.Provider value={mounts}>
+        <MessageDirectiveView
+          data-directive-index=""
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+        <MessageDirectiveView
+          data-directive-index="-1"
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+        <MessageDirectiveView
+          data-directive-index="0.5"
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+      </MessageDirectiveMountsContext.Provider>,
+    );
+
+    expect(screen.queryByTestId("inline-vis")).toBeNull();
   });
 });
 
@@ -537,6 +602,83 @@ describe("ConversationMessageContent assistant directives", () => {
       screen.getByRole("button", { name: "Open workspace file" }),
     );
     expect(onOpenLocalFileLink).not.toHaveBeenCalled();
+  });
+
+  it("opens Codex file citations as web and workspace file links (#4474)", () => {
+    const onOpenLocalFileLink = vi.fn(() => true);
+    const registry = buildMessageDirectiveRegistry([
+      slot({ id: "inline-vis", pluginId: "demo", component: InlineVis }),
+    ]);
+    const doc = "https://docs.google.com/document/d/abc/edit";
+    const { container } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <RouteNavigationProvider>
+            <MessageDirectiveRegistryProvider registry={registry}>
+              <ConversationMessageContent
+                role="assistant"
+                attachments={null}
+                id="msg_a"
+                threadId="thr_a"
+                turnId="turn_a"
+                showActions={false}
+                text={[
+                  `Doc :codex-file-citation{path="${doc}" purpose="output"}, :codex-file-citation{path=out/a.xlsx purpose=output} and :codex-file-citation{path="/workspace/project/b%20c.md"}`,
+                  "",
+                  '::codex-file-citation{path="C:\\repo\\a.md"}',
+                ].join("\n")}
+                workspaceRootPath="/workspace/project"
+                onOpenLocalFileLink={onOpenLocalFileLink}
+              />
+            </MessageDirectiveRegistryProvider>
+          </RouteNavigationProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const links = [...container.querySelectorAll("a")];
+    expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      [doc, doc],
+      ["out/a.xlsx", "file:///workspace/project/out/a.xlsx"],
+      ["/workspace/project/b%20c.md", "file:///workspace/project/b%2520c.md"],
+      ["C:/repo/a.md", "file:///C:/repo/a.md"],
+    ]);
+    expect(container.textContent).not.toContain("codex-file-citation");
+    fireEvent.click(links[2]!);
+    expect(onOpenLocalFileLink).toHaveBeenCalledWith({
+      lineRange: null,
+      path: "/workspace/project/b%20c.md",
+    });
+  });
+
+  it("links Codex citations when no plugin registered a directive (#4474)", () => {
+    const doc = "https://docs.google.com/spreadsheets/d/abc/edit";
+    const { container } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <RouteNavigationProvider>
+            <ConversationMessageContent
+              role="assistant"
+              attachments={null}
+              id="msg_a"
+              threadId="thr_a"
+              turnId="turn_a"
+              showActions={false}
+              text={`Sheet :codex-file-citation{path="${doc}"}\n\n::codex-file-citation{path="a.md"}  `}
+              workspaceRootPath="/workspace/project"
+              onOpenLocalFileLink={vi.fn(() => true)}
+            />
+          </RouteNavigationProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const links = [...container.querySelectorAll("a")];
+    expect(links.map((a) => a.getAttribute("href"))).toEqual([
+      doc,
+      "file:///workspace/project/a.md",
+    ]);
+    expect(container.textContent).not.toContain("codex-file-citation");
   });
 
   it("does not activate directives on user messages even with registry context", () => {

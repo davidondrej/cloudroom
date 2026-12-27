@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BottomAnchorContext } from "@/components/ui/bottom-anchored-scroll-body.js";
 import { ThreadTimelineSurface } from "./ThreadTimelineSurface";
 
+vi.mock("./WaitingWakes.js", () => ({ WaitingWakes: () => "Waiting wakes" }));
+vi.mock("./LoopOffer.js", () => ({ LoopOffer: () => null }));
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({ data: undefined }),
 }));
@@ -51,7 +53,7 @@ describe("ThreadTimelineSurface load-older control", () => {
       .fn<() => Promise<void>>()
       .mockRejectedValueOnce(new Error("Server error"))
       .mockReturnValue(new Promise(() => {}));
-    const surface = (contextBoundarySeq: number | null) => (
+    const surface = (contextBoundarySeq: number | null, status: "idle" | "error" | "active" = "idle") => (
       <BottomAnchorContext.Provider value={anchor}>
         <ThreadTimelineSurface
           activeThinking={null}
@@ -61,7 +63,7 @@ describe("ThreadTimelineSurface load-older control", () => {
           onLoadOlderRows={onLoadOlderRows}
           showOngoingIndicator={false}
           threadId="thread-1"
-          threadRuntimeDisplayStatus="idle"
+          threadRuntimeDisplayStatus={status}
           timelineError={false}
           timelineRows={[]}
           workspaceRootPath={undefined}
@@ -82,5 +84,11 @@ describe("ThreadTimelineSurface load-older control", () => {
 
     emitLatestSentinelIntersection();
     expect(onLoadOlderRows).toHaveBeenCalledTimes(2);
+
+    // A thread's waiting wake events show while it rests, also after a failed turn, such as at a plan limit.
+    view.rerender(surface(10, "error"));
+    expect(screen.queryByText(/Waiting wakes/)).not.toBeNull();
+    view.rerender(surface(10, "active"));
+    expect(screen.queryByText(/Waiting wakes/)).toBeNull();
   });
 });

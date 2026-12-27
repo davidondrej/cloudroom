@@ -3,7 +3,7 @@ import type { RoomDesktopBrowserState } from "@cloudroom/desktop-contract";
 import {
   getBrowserHistoryStorageKey,
   type BrowserHistoryEntry,
-} from "@/lib/browser-history";
+} from "@/lib/links/visited-pages";
 import type { BrowserFixedPanelTab } from "@/components/right-panel/store/tab-model";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { WithDesktopBrowser } from "../../../.ladle/story-desktop";

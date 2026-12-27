@@ -1,21 +1,38 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
 
-const ORDER = ["credits", "star", "install"] as const;
+const ORDER = ["credits", "half_off", "room_cli", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number };
+export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
+/** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
+export type Strike = { at: number; label: string; detail: string; step?: string };
+export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; answer: string | null }[] };
+/** The card after an update: this account's own fixes, then what is new. Three rows in all. */
+export type ReleaseNotes = { version: string; fixed: string[]; lines: string[] };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
+const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
+const STRIKE_PATH = "/api/v1/cloudroom/strike";
+const HANDOFF_PATH = "/api/v1/cloudroom/local-handoff";
+const NOTES_PATH = "/api/v1/cloudroom/release-notes";
+// The website saves a strike a few seconds after the message that caused it.
+const STRIKE_CHECK_MS = 8_000;
 const KEY = ["cloudroom-popups"];
 const DAY = 86_400_000;
 const UNSAVED_KEY = "cloudroom.popups.unsaved";
 const LEGACY_KEYS: Partial<Record<Popup, string>> = { credits: "cloudroom.creditsExplainerSeen", install: "cloudroom.installApp.dismissed" };
 const statusAtom = atom<Partial<Record<Popup, boolean | null>>>({});
-const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | null>(null);
+const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike" | "malware" | null>(null);
+export const onboardingOpenAtom = atom(false);
+/** True while setup is open, so a pop-up waits for it to close. */
+export const useOnboardingOpen = () => useAtomValue(onboardingOpenAtom);
+/** Opens the room-cli pop-up at any time, from Get started. */
+export const openRoomCliAtom = atom(null, (_get, set) => set(openAtom, "room_cli"));
 
 const send = async (body: { popup: Popup | "star_card" | "cloud_card"; event: "shown" | "closed"; detail?: Detail }) => {
   const response = await fetchWithAppSurface(PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -48,7 +65,7 @@ async function saveClosed(item: Unsaved) {
 
 export const closeStarCard = (detail?: "starred" | "opened") => void saveClosed({ popup: "star_card", ...(detail ? { detail } : {}) });
 
-function usePopupState() {
+export function usePopupState() {
   return useQuery<State | null>({
     queryKey: KEY, retry: false,
     queryFn: async ({ signal }) => {
@@ -66,24 +83,30 @@ function usePopupState() {
 // The cards above the chat input, most important first. Only the first one that wants to show does (ADR 20261111-222457).
 // The update card is a notice. The Cloud and star cards spend the account's weekly budget when they show. The skill
 // card shows only while that budget has a card left, and keeps its own limit of one a week (docs/scopes/skill-suggestions.md).
+// So does the Sites & files card, shown once per account (components/thread/SitesCard.tsx).
 // So does the "build next" note: it spends none of the budget, and is asked once per round (docs/scopes/build-next.md).
-const CARDS = ["update", "cloud", "skill", "build", "star"] as const;
+// The review buttons beside the diff count give way to all of them and have their own limits (docs/scopes/review-offers.md).
+// They don't wait for a card that still loads, or they would blink each time the agent stops.
+// `page` is the bubble in the chat at the first page the agent makes. It takes its turn with them, so two offers never
+// show at once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star", "review"] as const;
 type Card = (typeof CARDS)[number];
-const cardWantsAtom = atom<Record<Card, number>>({ update: 0, cloud: 0, skill: 0, build: 0, star: 0 });
+/** Every card that asks for the space. Not `sure`: it still loads what it needs to decide. */
+const cardAsksAtom = atom<readonly { card: Card; sure: boolean }[]>([]);
 const REFUSED_WAIT_MS = 10 * 60_000;
 const cardRefusedAtom = atom(false);
 
 /** True when this card may show: nothing more important wants the space above the chat input.
  *  Pass null while this card is still loading what it needs to decide, so a less important card waits for it. */
 export function useCard(card: Card, wants: boolean | null): boolean {
-  const [all, setAll] = useAtom(cardWantsAtom);
-  const holds = wants !== false;
+  const [asks, setAsks] = useAtom(cardAsksAtom);
   useEffect(() => {
-    if (!holds) return;
-    setAll((current) => ({ ...current, [card]: current[card] + 1 }));
-    return () => setAll((current) => ({ ...current, [card]: current[card] - 1 }));
-  }, [card, holds, setAll]);
-  return wants === true && CARDS.find((other) => all[other] > 0) === card;
+    if (wants === false) return;
+    const ask = { card, sure: wants === true };
+    setAsks((all) => [...all, ask]);
+    return () => setAsks((all) => all.filter((other) => other !== ask));
+  }, [card, wants, setAsks]);
+  return wants === true && CARDS.find((other) => asks.some((ask) => ask.card === other && (ask.sure || card !== "review"))) === card;
 }
 
 /** The account's weekly budget for those cards. `left` is null while loading. `claim` spends one card:
@@ -104,6 +127,14 @@ export function useCardBudget() {
   return { left: isPending ? null : !refused && (data?.cardsLeft ?? 0) > 0, claim };
 }
 
+/** Claims a showing in the account's card record, or saves the answer. `ok` false: it may not show. Null: it could not be reached. */
+export async function sendCorner(card: "build" | "sites" | "friend" | "page", key: string, event: "shown" | "opened" | "closed", variant?: string): Promise<boolean | null> {
+  const response = await fetchWithAppSurface("/api/v1/cloudroom/corner", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card, key, event, ...(variant ? { variant } : {}) }),
+  }).catch(() => null);
+  return response?.ok ? (await response.json().catch(() => null) as { ok?: boolean } | null)?.ok === true : null;
+}
+
 export const useCreditsCohort = () => {
   const { data } = usePopupState();
   return data === undefined ? undefined : data?.credits === true;
@@ -116,6 +147,83 @@ export function useChecklistHides() {
   return [hides, save] as const;
 }
 
+/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), riding on the shared pop-up query. It counts toward
+ *  one pop-up a day, except right after someone buys a plan: then it shows at once. */
+export function usePlanLoopsPopup() {
+  const state = usePopupState().data;
+  const waits = state?.planLoops?.mode !== "new-paid" && Date.now() - (state?.shownAt ?? 0) < DAY;
+  const offer = waits ? null : state?.planLoops ?? null;
+  const client = useQueryClient();
+  const save = useCallback(async (event: "enabled" | "skipped") => {
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, planLoops: null, shownAt: Date.now() });
+    try {
+      const response = await fetchWithAppSurface(PLAN_LOOPS_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event }),
+      });
+      if (!response.ok) console.warn(`[plan-loops] failed to save ${event}: ${response.status}`);
+    } catch {
+      // Keep modal dismissed; server re-evaluates on next pop-up sync.
+    }
+  }, [client]);
+  const refresh = useCallback(() => void client.invalidateQueries({ queryKey: KEY }), [client]);
+  return { offer, save, refresh };
+}
+
+/** The first-strike / soft-strike warning banner, riding on the shared pop-up query. `confirm` closes it at once and saves "I understand". */
+export function useStrikeWarning() {
+  const data = usePopupState().data;
+  const strike = data?.strike ?? null;
+  const softStrike = data?.softStrike ?? null;
+  const client = useQueryClient();
+  const confirm = useCallback(() => {
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: null, softStrike: null });
+    void fetchWithAppSurface(STRIKE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
+  }, [client]);
+  return { strike, softStrike, confirm };
+}
+
+/** Calm Cloud-to-Local handoff band (docs/scopes/uncensored.md), riding on the shared pop-up query. */
+export function useLocalHandoff() {
+  const handoff = usePopupState().data?.localHandoff ?? null;
+  const client = useQueryClient();
+  // A refresh already in flight can return the same notice before the dismissal is saved.
+  const [dismissed, setDismissed] = useState<LocalHandoff | null>(null);
+  const dismiss = useCallback(() => {
+    setDismissed(handoff);
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, localHandoff: null });
+    void fetchWithAppSurface(HANDOFF_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
+  }, [client, handoff]);
+  const seen = dismissed && dismissed.threadId === handoff?.threadId && dismissed.at === handoff.at;
+  return { handoff: seen ? null : handoff, dismiss };
+}
+
+/** "New in v222" after an update (docs/scopes/release-notes.md), riding on the shared pop-up query. `dismiss` is for good. */
+export function useReleaseNotes() {
+  const notes = usePopupState().data?.releaseNotes ?? null;
+  const client = useQueryClient();
+  const dismiss = useCallback(() => {
+    if (!client.getQueryData<State | null>(KEY)?.releaseNotes) return;
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, releaseNotes: null });
+    void fetchWithAppSurface(NOTES_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
+  }, [client]);
+  return { notes, dismiss };
+}
+
+let strikeCheck: ReturnType<typeof setTimeout> | null = null;
+/** Asks the website for a new strike or Cloud-to-Local handoff once, shortly after a turn ends or pauses. No polling. */
+export function checkStrikeSoon(client: QueryClient) {
+  if (strikeCheck) return;
+  strikeCheck = setTimeout(() => {
+    strikeCheck = null;
+    void fetchWithAppSurface(`${PATH}?fresh=1`).then(async (response) => {
+      const fresh = response.ok ? await response.json() as State | null : null;
+      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null, softStrike: fresh.softStrike ?? null, localHandoff: fresh.localHandoff ?? null });
+    }).catch(() => undefined);
+  }, STRIKE_CHECK_MS);
+}
+
 export function usePopup(id: Popup, eligible: boolean | null) {
   const state = usePopupState().data;
   const client = useQueryClient();
@@ -124,7 +232,8 @@ export function usePopup(id: Popup, eligible: boolean | null) {
   const [open, setOpen] = useAtom(openAtom);
   useEffect(() => { setStatus((current) => ({ ...current, [id]: eligible })); }, [eligible, id, setStatus]);
   useEffect(() => () => setStatus((current) => ({ ...current, [id]: false })), [id, setStatus]);
-  const first = state ? ORDER.find((popup) => !state.closed.includes(popup) && statuses[popup] !== false) : undefined;
+  // Phones don't load every pop-up. One that isn't loaded never holds up the others.
+  const first = state ? ORDER.find((popup) => popup in statuses && !state.closed.includes(popup) && statuses[popup] !== false) : undefined;
   const ready = first === id && statuses[id] === true;
   useEffect(() => {
     if (!ready || open !== null || !state || (state.shownAt !== null && Date.now() - state.shownAt < DAY)) return;
@@ -137,14 +246,14 @@ export function usePopup(id: Popup, eligible: boolean | null) {
   const close = (detail?: Detail) => {
     setOpen(null);
     client.setQueryData<State | null>(KEY, (current) => current && { ...current, closed: [...new Set([...current.closed, id])] });
-    void saveClosed({ popup: id, ...(detail ? { detail } : {}) });
+    if (!state?.closed.includes(id)) void saveClosed({ popup: id, ...(detail ? { detail } : {}) });
   };
   return { open: open === id, close };
 }
 
 /** A pop-up with its own rules (the one after buying a plan) takes the one pop-up slot while it wants to show, so
  *  no other pop-up opens over it. False while another one is open: it waits its turn. */
-export function usePopupSlot(id: "plan" | "computer-access", wants: boolean): boolean {
+export function usePopupSlot(id: "plan" | "computer-access" | "strike" | "malware", wants: boolean): boolean {
   const [open, setOpen] = useAtom(openAtom);
   useEffect(() => {
     if (wants && open === null) setOpen(id);

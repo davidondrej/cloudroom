@@ -1,8 +1,10 @@
+import { existsSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path, { delimiter } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createOldGitNotice,
   createUserShellEnvResolver,
   prepareRuntimeShellEnv,
   resolvePowerShellExecutionPolicyDefault,
@@ -117,10 +119,10 @@ function createShellEnvSpawnResult(
 function createMarkedShellEnvOutput(pathValue: string): string {
   return [
     "shell startup noise",
-    "__BB_SHELL_ENV_START__",
+    "__ROOM_SHELL_ENV_START__",
     "USER=test-user",
     `PATH=${pathValue}`,
-    "__BB_SHELL_ENV_END__",
+    "__ROOM_SHELL_ENV_END__",
     "shell shutdown noise",
   ].join("\n");
 }
@@ -282,7 +284,7 @@ describe("createUserShellEnvResolver", () => {
         command: "/usr/bin/bash",
         args: [
           "-ilc",
-          "printf '%s\\n' __BB_SHELL_ENV_START__; env; printf '%s\\n' __BB_SHELL_ENV_END__",
+          "printf '%s\\n' __ROOM_SHELL_ENV_START__; env; printf '%s\\n' __ROOM_SHELL_ENV_END__",
         ],
         env: { SHELL: "/usr/bin/bash", PATH: "/usr/bin" },
         timeoutMs: 1234,
@@ -476,7 +478,7 @@ describe("createUserShellEnvResolver", () => {
 
 describe("prepareRuntimeShellEnv", () => {
   it("uses the daemon proxy URL without exporting its machine credential", () => {
-    vi.stubEnv("BB_CONNECT_MACHINE_CREDENTIAL", "bbcm_durable_secret");
+    vi.stubEnv("ROOM_CONNECT_MACHINE_CREDENTIAL", "bbcm_durable_secret");
 
     const env = prepareRuntimeShellEnv({
       bbExecutableDirectory: "/tmp/bb-bin",
@@ -485,7 +487,7 @@ describe("prepareRuntimeShellEnv", () => {
     });
 
     expect(env.ROOM_SERVER_URL).toBe("http://127.0.0.1:43123");
-    expect(env).not.toHaveProperty("BB_CONNECT_MACHINE_CREDENTIAL");
+    expect(env).not.toHaveProperty("ROOM_CONNECT_MACHINE_CREDENTIAL");
   });
 
   it("prepends the configured bb executable directory to PATH and sets ROOM_CLI", () => {
@@ -704,4 +706,84 @@ describe("resolvePowerShellExecutionPolicyDefault", () => {
     ).resolves.toBeNull();
     expect(neverSpawn.calls).toEqual([]);
   });
+});
+
+describe("createOldGitNotice", () => {
+  const hookEnv = {
+    GIT_CONFIG_KEY_0: "hook.cloudroom-strip-ai-co-authors.command",
+  };
+  const gitVersion = (version: string) =>
+    createShellEnvSpawnResult({ stdout: `git version ${version}\n` });
+  async function gitDir(): Promise<string> {
+    const dir = await makeTempDir("bb-old-git-");
+    const name = process.platform === "win32" ? "git.exe" : "git";
+    await fs.writeFile(path.join(dir, name), "", { mode: 0o755 });
+    return dir;
+  }
+
+  it("warns one non-Claude Code session with the hook on when Git is older than 2.54", async () => {
+    const fake = createFakeShellEnvSpawn({
+      results: [gitVersion("2.39.5 (Apple Git-154)")],
+    });
+    const notice = createOldGitNotice({ spawnUserShellEnv: fake.spawn });
+    const dir = await gitDir();
+    await notice.check(dir);
+    await notice.check(dir);
+    expect(fake.calls.map((call) => call.args)).toEqual([["--version"]]);
+    expect(notice.sessionWarning({ providerId: "codex", env: {} })).toBeNull();
+    expect(
+      notice.sessionWarning({ providerId: "claude-code", env: hookEnv }),
+    ).toBeNull();
+    expect(
+      notice.sessionWarning({ providerId: "codex", env: hookEnv }),
+    ).toContain("this computer's Git is 2.39.5");
+    expect(
+      notice.sessionWarning({ providerId: "acp-cursor", env: hookEnv }),
+    ).toBeNull();
+  });
+
+  it("retries a failed check and ignores one for an older PATH", async () => {
+    const [oldDir, newDir] = [await gitDir(), await gitDir()];
+    let finishOld!: (result: UserShellEnvSpawnResult) => void;
+    const results = [
+      createShellEnvSpawnResult({ error: new Error("spawn EACCES") }),
+      new Promise<UserShellEnvSpawnResult>((resolve) => {
+        finishOld = resolve;
+      }),
+      gitVersion("2.56.1"),
+    ];
+    const notice = createOldGitNotice({
+      spawnUserShellEnv: async () => results.shift()!,
+    });
+    await notice.check(oldDir);
+    const stale = notice.check(oldDir);
+    await notice.check(newDir);
+    finishOld(gitVersion("2.39.5"));
+    await stale;
+    expect(
+      notice.sessionWarning({ providerId: "codex", env: hookEnv }),
+    ).toBeNull();
+    expect(results).toEqual([]);
+  });
+
+  it.skipIf(
+    !existsSync("/usr/bin/git") ||
+      realpathSync("/usr/bin/git") !== "/usr/bin/git",
+  )(
+    "never runs macOS's /usr/bin/git stub without the developer tools",
+    async () => {
+      const fake = createFakeShellEnvSpawn({
+        results: [createShellEnvSpawnResult({ status: 2 })],
+      });
+      const notice = createOldGitNotice({
+        platform: "darwin",
+        spawnUserShellEnv: fake.spawn,
+      });
+      await notice.check("/usr/bin");
+      expect(fake.calls.map((call) => call.command)).toEqual(["xcode-select"]);
+      expect(
+        notice.sessionWarning({ providerId: "codex", env: hookEnv }),
+      ).toBeNull();
+    },
+  );
 });

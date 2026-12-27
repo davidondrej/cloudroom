@@ -9,81 +9,56 @@ import {
   type TerminalQueryScope,
 } from "../queries/query-keys";
 
-interface TerminalSessionCacheArgs {
-  queryClient: QueryClient;
-  session: TerminalSession;
-}
-
-interface CloseTerminalSessionCacheArgs extends TerminalSessionCacheArgs {
-  terminalId: string;
-}
-
-function upsertTerminalSession(
-  current: TerminalListResponse | undefined,
-  session: TerminalSession,
-): TerminalListResponse {
-  if (!current) {
-    return { sessions: [session] };
-  }
-
-  const existingIndex = current.sessions.findIndex(
-    (existingSession) => existingSession.id === session.id,
-  );
-  if (existingIndex === -1) {
-    return { sessions: [...current.sessions, session] };
-  }
-
-  return {
-    sessions: current.sessions.map((existingSession) =>
-      existingSession.id === session.id ? session : existingSession,
-    ),
-  };
-}
-
-function removeTerminalSession(
-  current: TerminalListResponse | undefined,
-  terminalId: string,
-): TerminalListResponse | undefined {
-  if (!current) {
-    return current;
-  }
-
-  const sessions = current.sessions.filter((session) => {
-    return session.id !== terminalId;
-  });
-  if (sessions.length === current.sessions.length) {
-    return current;
-  }
-
-  return { sessions };
-}
-
-function terminalScopesForSession(
-  session: TerminalSession,
-): TerminalQueryScope[] {
+function resolveScopes(session: TerminalSession): TerminalQueryScope[] {
   if (session.threadId !== null) {
     return [{ kind: "thread", threadId: session.threadId }];
   }
   if (session.environmentId !== null) {
-    return [{ kind: "environment", environmentId: session.environmentId }];
+    return [{ environmentId: session.environmentId, kind: "environment" }];
   }
   return [
-    { kind: "host_path", hostId: session.hostId },
-    { kind: "host_path", hostId: session.hostId, cwd: session.initialCwd },
+    { hostId: session.hostId, kind: "host_path" },
+    { cwd: session.initialCwd, hostId: session.hostId, kind: "host_path" },
   ];
+}
+
+function upsertSession(
+  existing: TerminalListResponse | undefined,
+  session: TerminalSession,
+): TerminalListResponse {
+  if (!existing) return { sessions: [session] };
+  const idx = existing.sessions.findIndex((item) => item.id === session.id);
+  if (idx === -1) return { sessions: [...existing.sessions, session] };
+  const next = existing.sessions.slice();
+  next[idx] = session;
+  return { sessions: next };
+}
+
+function dropSession(
+  existing: TerminalListResponse | undefined,
+  terminalId: string,
+): TerminalListResponse | undefined {
+  if (!existing) return existing;
+  const filtered = existing.sessions.filter((item) => item.id !== terminalId);
+  return filtered.length === existing.sessions.length
+    ? existing
+    : { sessions: filtered };
 }
 
 export function applyTerminalSessionUpsert({
   queryClient,
   session,
-}: TerminalSessionCacheArgs): void {
-  for (const scope of terminalScopesForSession(session)) {
+}: {
+  queryClient: QueryClient;
+  session: TerminalSession;
+}): void {
+  for (const scope of resolveScopes(session)) {
     queryClient.setQueryData<TerminalListResponse>(
       terminalsQueryKey(scope),
-      (current) => upsertTerminalSession(current, session),
+      (current) => upsertSession(current, session),
     );
   }
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: allTerminalsQueryKeyPrefix(),
   });
 }
@@ -92,17 +67,21 @@ export function applyTerminalSessionClose({
   queryClient,
   session,
   terminalId,
-}: CloseTerminalSessionCacheArgs): void {
-  for (const scope of terminalScopesForSession(session)) {
+}: {
+  queryClient: QueryClient;
+  session: TerminalSession;
+  terminalId: string;
+}): void {
+  for (const scope of resolveScopes(session)) {
     queryClient.setQueryData<TerminalListResponse>(
       terminalsQueryKey(scope),
       (current) =>
         session.status === "exited"
-          ? removeTerminalSession(current, terminalId)
-          : upsertTerminalSession(current, session),
+          ? dropSession(current, terminalId)
+          : upsertSession(current, session),
     );
   }
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: allTerminalsQueryKeyPrefix(),
   });
 }

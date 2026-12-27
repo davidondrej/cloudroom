@@ -6,8 +6,8 @@ import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { threadQueryKey, threadsQueryKey } from "@/hooks/queries/query-keys";
 import { appToast } from "@/components/ui/app-toast";
 import SplitWorkspaceRoute from "@/views/SplitWorkspaceRoute";
-import type { SplitLayout } from "@/lib/split-layout";
-import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
+import type { SplitLayout } from "@/lib/split/layout";
+import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split/state";
 import { memo, type ReactNode } from "react";
 import {
   act,
@@ -72,7 +72,7 @@ vi.mock("@/hooks/mutations/thread-state-mutations", () => {
   };
 });
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { threads: { get: () => new Promise(() => {}), childSummary: vi.fn() } },
 }));
 

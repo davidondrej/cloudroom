@@ -1,25 +1,24 @@
 import type { GitSourceInspection } from "@cloudroom/domain";
 
-interface ResolveDefaultWorktreeBaseBranchArgs {
+interface WorktreeBaseBranchInput {
   defaultBranch: GitSourceInspection["defaultBranch"];
   defaultBranchRelation: GitSourceInspection["defaultBranchRelation"];
   originDefaultBranch: GitSourceInspection["originDefaultBranch"];
 }
 
+const ORIGIN_PREFERRED_RELATIONS = new Set<
+  GitSourceInspection["defaultBranchRelation"]
+>(["equal", "local-behind"]);
+
 export function resolveDefaultWorktreeBaseBranch(
-  args: ResolveDefaultWorktreeBaseBranchArgs,
+  args: WorktreeBaseBranchInput,
 ): string | null {
-  if (!args.originDefaultBranch) {
-    return args.defaultBranch;
+  const { defaultBranch, defaultBranchRelation, originDefaultBranch } = args;
+  if (!originDefaultBranch) {
+    return defaultBranch;
   }
-  if (!args.defaultBranch) {
-    return args.originDefaultBranch;
+  if (!defaultBranch || ORIGIN_PREFERRED_RELATIONS.has(defaultBranchRelation)) {
+    return originDefaultBranch;
   }
-  if (
-    args.defaultBranchRelation === "equal" ||
-    args.defaultBranchRelation === "local-behind"
-  ) {
-    return args.originDefaultBranch;
-  }
-  return args.defaultBranch;
+  return defaultBranch;
 }

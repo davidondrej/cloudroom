@@ -17,13 +17,14 @@ import type {
 } from "@cloudroom/server-contract";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { MachinesSettingsSection } from "./MachinesSettingsSection";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", async () => ({
+  RoomHttpError: (await import("@cloudroom/sdk/browser")).RoomHttpError,
   sdk: {
     hosts: {
       delete: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock("@/lib/sdk", () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 
@@ -504,7 +505,7 @@ describe("MachinesSettingsSection", () => {
 
     const input = await screen.findByLabelText("Machine name");
     fireEvent.change(input, { target: { value: "build box" } });
-    fireEvent.click(screen.getByRole("button", { name: "Rename machine" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
       expect(vi.mocked(sdk.hosts.update)).toHaveBeenCalledWith({
@@ -514,10 +515,13 @@ describe("MachinesSettingsSection", () => {
     });
   });
 
-  it("removes a machine after confirmation", async () => {
+  it("removes a confirmed machine even if the host list refresh fails", async () => {
     vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
     vi.mocked(sdk.hosts.list).mockResolvedValue([primaryHost, offlineHost]);
-    vi.mocked(sdk.hosts.delete).mockResolvedValue({ ok: true });
+    vi.mocked(sdk.hosts.delete).mockImplementationOnce(async () => {
+      vi.mocked(sdk.hosts.list).mockRejectedValue(new Error("Host list unavailable"));
+      return { ok: true, removal: "removed" };
+    });
     stubSidebarBootstrapFetch();
 
     renderSection();
@@ -528,6 +532,7 @@ describe("MachinesSettingsSection", () => {
       await screen.findByRole("menuitem", { name: /Remove machine/ }),
     );
 
+    await waitFor(() => expect(document.activeElement?.closest('[role="dialog"]')).toBeTruthy());
     fireEvent.click(
       await screen.findByRole("button", { name: "Remove machine" }),
     );
@@ -537,6 +542,9 @@ describe("MachinesSettingsSection", () => {
         hostId: "host_remote",
       });
     });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText("dev-vm")).toBeNull();
+    expect(sdk.hosts.get).not.toHaveBeenCalled();
   });
 
   it("disables removal of the primary machine", async () => {

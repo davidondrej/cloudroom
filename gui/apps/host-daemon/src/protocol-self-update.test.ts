@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostDaemonLogger } from "./logger.js";
 import {
   createProtocolSelfUpdater,
+  runningHostPackage,
   SELF_UPDATE_INITIAL_RETRY_DELAY_MS,
   SELF_UPDATE_MAX_RETRY_DELAY_MS,
 } from "./protocol-self-update.js";
@@ -25,6 +27,7 @@ function logger() {
 async function createFixture(
   args: {
     enabled?: boolean;
+    hostPackage?: "bb-app" | "room-runtime";
     protocolVersion?: number;
     installFailure?: Error;
     now?: () => number;
@@ -32,7 +35,7 @@ async function createFixture(
     useDefaultInstaller?: boolean;
   } = {},
 ) {
-  const dataDir = await mkdtemp(join(tmpdir(), "bb-self-update-test-"));
+  const dataDir = await mkdtemp(join(tmpdir(), "room-self-update-test-"));
   roots.push(dataDir);
   const installTarball = vi.fn(async () => {
     if (args.installFailure) throw args.installFailure;
@@ -47,7 +50,7 @@ async function createFixture(
           args.protocolVersion ?? HOST_DAEMON_PROTOCOL_VERSION + 1,
       });
     }
-    if (url.endsWith("/install/bb-app.tgz")) {
+    if (url.endsWith(`/install/${args.hostPackage ?? "room-runtime"}.tgz`)) {
       return new Response("tarball");
     }
     throw new Error(`Unexpected URL: ${url}`);
@@ -57,6 +60,7 @@ async function createFixture(
     dataDir,
     enabled: args.enabled ?? true,
     fetchFn,
+    hostPackage: args.hostPackage,
     ...(args.useDefaultInstaller ? { runProcess } : { installTarball }),
     logger: testLogger,
     now: args.now,
@@ -89,6 +93,22 @@ describe("protocol self-update", () => {
     expect(test.installTarball).toHaveBeenCalledOnce();
   });
 
+  it("keeps a machine joined before the rename on its bb-app package (#3421)", async () => {
+    const installedAt = (name: string) =>
+      pathToFileURL(
+        join(tmpdir(), "npm/lib/node_modules", name, "host-daemon/dist/x.mjs"),
+      ).href;
+    expect(runningHostPackage(installedAt("bb-app"))).toBe("bb-app");
+    expect(runningHostPackage(installedAt("room-runtime"))).toBe(
+      "room-runtime",
+    );
+    const test = await createFixture({ hostPackage: "bb-app" });
+    await expect(test.updater.handleProtocolMismatch()).resolves.toBe(
+      "updated",
+    );
+    expect(test.installTarball).toHaveBeenCalledOnce();
+  });
+
   it("verifies and persists the server artifact digest", async () => {
     const test = await createFixture();
     const bytes = new TextEncoder().encode("verified-tarball");
@@ -101,7 +121,7 @@ describe("protocol self-update", () => {
         });
       }
       return new Response(bytes, {
-        headers: { "x-bb-artifact-sha256": digest },
+        headers: { "x-room-artifact-sha256": digest },
       });
     });
 
@@ -124,7 +144,7 @@ describe("protocol self-update", () => {
         });
       }
       return new Response("tampered", {
-        headers: { "x-bb-artifact-sha256": "a".repeat(64) },
+        headers: { "x-room-artifact-sha256": "a".repeat(64) },
       });
     });
 
@@ -152,7 +172,7 @@ describe("protocol self-update", () => {
           "if-none-match": `"sha256-${digest}"`,
         });
         return new Response(null, {
-          headers: { "x-bb-artifact-sha256": digest },
+          headers: { "x-room-artifact-sha256": digest },
           status: 304,
         });
       },
@@ -176,25 +196,51 @@ describe("protocol self-update", () => {
       "updated",
     );
 
-    expect(test.runProcess).toHaveBeenCalledOnce();
-    expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+    const env = {
+      env: expect.objectContaining({
+        PATH: `${dirname(process.execPath)}${delimiter}/usr/bin:/bin`,
+      }),
+    };
+    expect(test.runProcess.mock.calls).toEqual([
       [
-        "install",
-        "-g",
-        "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
-        expect.stringContaining("bb-app-update-"),
+        "tar",
+        [
+          "-xzf",
+          expect.stringContaining("room-runtime-update-"),
+          "-C",
+          expect.stringContaining("room-runtime-unpacked-"),
+        ],
+        env,
       ],
-      {
-        env: expect.objectContaining({
-          PATH: `${dirname(process.execPath)}${delimiter}/usr/bin:/bin`,
-        }),
-      },
+      [
+        process.execPath,
+        [
+          expect.stringContaining("install-locked.mjs"),
+          "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
+        ],
+        env,
+      ],
+    ]);
+    expect(await readdir(test.dataDir)).not.toContainEqual(
+      expect.stringContaining("room-runtime-unpacked-"),
     );
   });
 
-  it("updates an installer-managed bb-app inside its machine-specific prefix", async () => {
-    vi.stubEnv("BB_APP_NPM_PREFIX", "/machine-data/npm");
+  it("removes the unpacked package when its install fails", async () => {
+    const test = await createFixture({ useDefaultInstaller: true });
+    // tar unpacks it, then the installer refuses a dependency.
+    test.runProcess
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("hash mismatch"));
+
+    await expect(test.updater.handleProtocolMismatch()).resolves.toBe("failed");
+    expect(await readdir(test.dataDir)).not.toContainEqual(
+      expect.stringContaining("room-runtime-unpacked-"),
+    );
+  });
+
+  it("updates an installer-managed room-runtime inside its machine-specific prefix", async () => {
+    vi.stubEnv("ROOM_APP_NPM_PREFIX", "/machine-data/npm");
     const test = await createFixture({ useDefaultInstaller: true });
 
     await expect(test.updater.handleProtocolMismatch()).resolves.toBe(
@@ -202,21 +248,19 @@ describe("protocol self-update", () => {
     );
 
     expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+      process.execPath,
       [
-        "install",
-        "-g",
+        expect.stringContaining("install-locked.mjs"),
         "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
         "--prefix",
         "/machine-data/npm",
-        expect.stringContaining("bb-app-update-"),
       ],
       expect.any(Object),
     );
   });
 
   it("keeps legacy global updates when the installer prefix is blank", async () => {
-    vi.stubEnv("BB_APP_NPM_PREFIX", " ");
+    vi.stubEnv("ROOM_APP_NPM_PREFIX", " ");
     const test = await createFixture({ useDefaultInstaller: true });
 
     await expect(test.updater.handleProtocolMismatch()).resolves.toBe(
@@ -224,12 +268,10 @@ describe("protocol self-update", () => {
     );
 
     expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+      process.execPath,
       [
-        "install",
-        "-g",
+        expect.stringContaining("install-locked.mjs"),
         "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
-        expect.stringContaining("bb-app-update-"),
       ],
       expect.any(Object),
     );

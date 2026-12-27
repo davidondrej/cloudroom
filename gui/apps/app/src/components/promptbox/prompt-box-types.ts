@@ -13,15 +13,19 @@ import {
 } from "@cloudroom/domain";
 import type { IconName } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
+import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { FeatureUsageExecution } from "@/lib/feature-usage";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
+import type { LiveText } from "@/lib/live-voice";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import type { ExecutionControlsProps } from "./ExecutionControls";
-import type { LocationCommandSuggestion } from "./mentions/MentionMenu";
+import type { LocationCommandSuggestion } from "./mentions/typeahead-types";
 import type { PromptBoxAction } from "./PromptBoxActionsMenu";
+import type { TooBigFilesConfig } from "./TooBigFiles";
 
 export type { PromptBoxAction };
 
@@ -57,19 +61,46 @@ export interface TypeaheadMentionConfig {
 
 export interface TypeaheadCommandConfig {
   trigger: PromptMentionCommandTrigger | null;
+  /** Optional unfiltered catalog for single-pass indexing; falls back to `suggestions`. */
+  catalog?: readonly ProviderCommandSuggestion[];
   suggestions: readonly ProviderCommandSuggestion[];
   isLoading: boolean;
   isError: boolean;
-  hasMore: boolean;
-  isLoadingMore: boolean;
-  loadMore: () => void;
   onQueryChange: (query: string | null) => void;
   onEditorFocus?: () => void;
 }
 
-export interface TypeaheadConfig {
+export interface ControlledTypeaheadConfig {
+  kind?: "controlled";
   mention: TypeaheadMentionConfig;
   command: TypeaheadCommandConfig;
+}
+
+/**
+ * Self-contained live typeahead descriptor. `ComposerTypeaheadIsland` owns the
+ * query state and data hooks, so typing `/` or `@` never re-renders the parent composer.
+ */
+export interface LiveTypeaheadConfig {
+  kind: "live";
+  projectId: string | undefined;
+  mentionsProjectId: string | undefined;
+  providerId: string | undefined;
+  commandScope: "new-thread" | "thread" | "director";
+  environmentId: string | null;
+  hostId?: string | null;
+  currentThreadId?: string;
+  threadStorageThreadId?: string;
+  skillsTrigger: PromptMentionCommandTrigger | null;
+  promptActions?: readonly PromptBoxAction[];
+  resolveLink?: PromptMentionLinkResolver;
+}
+
+export type TypeaheadConfig = ControlledTypeaheadConfig | LiveTypeaheadConfig;
+
+export function resolveTypeaheadMentionLink(
+  config: TypeaheadConfig,
+): PromptMentionLinkResolver | undefined {
+  return config.kind === "live" ? config.resolveLink : config.mention.resolveLink;
 }
 
 /** A command config for composers that have no `/` menu. */
@@ -78,15 +109,14 @@ export const INERT_TYPEAHEAD_COMMAND_CONFIG: TypeaheadCommandConfig = {
   suggestions: [],
   isLoading: false,
   isError: false,
-  hasMore: false,
-  isLoadingMore: false,
-  loadMore: () => {},
   onQueryChange: () => {},
 };
 
 export interface AttachmentFailure {
   name: string;
   reason: string;
+  /** What can be done about it. */
+  action?: { label: string; run: () => void };
 }
 
 export interface AttachmentsConfig {
@@ -98,6 +128,8 @@ export interface AttachmentsConfig {
   onAttachFiles?: (files: File[]) => void | Promise<void>;
   onRemove?: (path: string) => void;
   projectId?: string;
+  /** Files too big to attach, for chat boxes that offer to store them. */
+  tooBig?: TooBigFilesConfig;
 }
 
 export interface HistoryConfig {
@@ -108,10 +140,13 @@ export interface HistoryConfig {
 }
 
 export interface PromptVoiceConfig {
-  state: "idle" | "recording" | "transcribing" | "error";
+  state: "idle" | "starting" | "recording" | "transcribing" | "error";
   isSupported: boolean;
   unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;
+  liveText?: LiveText | null;
+  /** The chat its recordings belong to, so a new thread's box can show the ones that failed. */
+  draftScope?: PromptDraftScope;
   start: () => void | Promise<void>;
   stop: () => void;
   stopAndSend?: () => void;
@@ -124,7 +159,8 @@ export interface PromptBoxHandle {
   focus: () => void;
   focusEnd: () => void;
   captureHeightForLayoutChange: () => void;
-  insertTextAtCursor: (text: string) => void;
+  /** `atEnd` moves the caret to the end first, so a selection is never replaced. */
+  insertTextAtCursor: (text: string, options?: { atEnd?: boolean }) => void;
   submit: () => void;
   getTextBeforeCursor: () => string | undefined;
   playVoiceCompletionTransition: () => Promise<void>;
@@ -161,6 +197,8 @@ export interface PromptBoxProps {
   onEscape?: () => void;
   /** Runs on the Enter key only, before it submits. Return true to skip the submit. */
   onEnterKey?: () => boolean;
+  /** Runs on Tab when no menu or grey suggestion takes it. */
+  onTabKey?: () => void;
   blurOnPointerSubmit?: boolean;
   placeholder?: string;
   placeholderHint?: string;
@@ -186,13 +224,15 @@ export interface PromptBoxProps {
   suppressPluginComposerCustomizations?: boolean;
   editorLayout?: ComposerEditorLayout;
   onCollapse?: () => void;
-  compact?: { isCompact: boolean; placeholder?: string };
+  /** `withPlus`: the compact row keeps the + menu at its start (the phone home's slim composer). */
+  compact?: { isCompact: boolean; placeholder?: string; withPlus?: boolean };
   containerCompactPlaceholder?: string;
   heightAnimationKey?: string | number;
   history?: HistoryConfig;
   voice?: PromptVoiceConfig;
   promptBoxRef?: Ref<PromptBoxHandle>;
   focusEndKey?: string | number;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 /** The `/fast` and `/ultrafast` commands, for providers that have those tiers. */
@@ -245,15 +285,21 @@ export function promptModelShortcuts(
       name,
       description: `Switch to ${known ?? `the newest ${name.charAt(0).toUpperCase()}${name.slice(1)}`} in ${harnessName}`,
       icon: harness?.icon,
-      onSelect: async () => {
-        const model = "models" in source ? known : newestModel(await source.loadModels(providerId), name);
-        // Rejecting drops a held Enter, so the prompt never goes to the old model.
-        if (!model) {
-          appToast.error(`${harnessName} lists no ${name} model.`);
-          throw new Error(`${harnessName} lists no ${name} model`);
-        }
-        await selectModel({ providerId, model });
-      },
+      onSelect:
+        "models" in source
+          ? () => {
+              // Existing threads already know the model and wait for the switch inside useSendThreadMessage.
+              void Promise.resolve(selectModel({ providerId, model: known! })).catch(() => {});
+            }
+          : async () => {
+              const model = newestModel(await source.loadModels(providerId), name);
+              // Rejecting drops a held Enter, so the prompt never goes to the old model.
+              if (!model) {
+                appToast.error(`${harnessName} lists no ${name} model.`);
+                throw new Error(`${harnessName} lists no ${name} model`);
+              }
+              await selectModel({ providerId, model });
+            },
     });
   }
   return shortcuts.length > 0 ? shortcuts : undefined;

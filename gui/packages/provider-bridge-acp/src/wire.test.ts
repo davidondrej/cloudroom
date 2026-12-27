@@ -1,11 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
+  acpConfigStateResultSchema,
   acpInitializeResultSchema,
   acpRequestPermissionParamsSchema,
   acpSessionForkResultSchema,
   acpSessionNewResultSchema,
   acpToolCallUpdateEventSchema,
 } from "./wire.js";
+
+const groupedModelOptions = [
+  {
+    group: "anthropic",
+    name: "Anthropic",
+    options: [{ value: "claude-opus", name: "Claude Opus" }],
+  },
+  {
+    group: "openai",
+    name: "OpenAI",
+    options: [{ value: "gpt-5", name: "GPT-5" }],
+  },
+];
 
 describe("acpToolCallUpdateEventSchema", () => {
   it("parses an unknown kind as `other` and keeps the agent's word on rawKind", () => {
@@ -150,6 +164,58 @@ describe("acpSessionNewResultSchema", () => {
     );
     expect(parsed.data.configOptions?.[1].category).toBeUndefined();
     expect(parsed.data.configOptions?.[1].options?.[0].name).toBeUndefined();
+  });
+
+  it("flattens grouped select options for model and other options", () => {
+    const parsed = acpSessionNewResultSchema.parse({
+      sessionId: "session-1",
+      configOptions: [
+        {
+          type: "select",
+          id: "model",
+          category: "model",
+          currentValue: "gpt-5",
+          options: groupedModelOptions,
+        },
+        {
+          type: "select",
+          id: "effort",
+          category: "thought_level",
+          options: [
+            { group: "g", name: "G", options: [{ value: "low" }, { x: 1 }] },
+            { value: "high" },
+          ],
+        },
+      ],
+    });
+
+    expect(parsed.configOptions?.[0].options?.map((o) => o.value)).toEqual([
+      "claude-opus",
+      "gpt-5",
+    ]);
+    expect(parsed.configOptions?.[1].options?.map((o) => o.value)).toEqual([
+      "high",
+    ]);
+  });
+});
+
+describe("acpConfigStateResultSchema", () => {
+  it("flattens grouped model options and still rejects unknown shapes", () => {
+    const model = { type: "select", id: "model", category: "model" };
+    const parsed = acpConfigStateResultSchema.parse({
+      configOptions: [{ ...model, options: groupedModelOptions }],
+    });
+    const bad = acpConfigStateResultSchema.safeParse({
+      configOptions: [
+        { ...model, options: [{ group: "g", options: [{ id: "x" }] }] },
+      ],
+    });
+
+    expect(parsed.configOptions?.[0].options).toEqual([
+      { value: "claude-opus", name: "Claude Opus" },
+      { value: "gpt-5", name: "GPT-5" },
+    ]);
+    expect(bad.success).toBe(false);
   });
 });
 

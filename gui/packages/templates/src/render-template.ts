@@ -4,37 +4,39 @@ import {
   type TemplateVariables,
 } from "./generated/templates.generated.js";
 
-const templateBodyById = Object.fromEntries(
-  templateDefinitions.map((definition) => [definition.id, definition.body]),
-) as Record<TemplateId, string>;
+const bodies = new Map<TemplateId, string>(
+  templateDefinitions.map((d) => [d.id, d.body]),
+);
 
-/** An innermost block: nothing inside it opens another. */
-const IF_BLOCK =
+const INNER_IF =
   /^[ \t]*\{\{#if (\w+)\}\}[ \t]*\r?\n((?:(?!\{\{#if )[\s\S])*?)^[ \t]*\{\{\/if\}\}[ \t]*(?:\r?\n|$)/gmu;
-const VARIABLE = /\{\{(\w+)\}\}/gu;
-const UNSUPPORTED = /\\\{\{|\{\{(?!\w+\}\})|\{\{else\}\}/u;
+const PLACEHOLDER = /\{\{(\w+)\}\}/gu;
+const BAD_SYNTAX = /\\\{\{|\{\{(?!\w+\}\})|\{\{else\}\}/u;
 
-/** Keeps or drops every `{{#if name}}` block, innermost first, so blocks can nest. */
-function resolveBlocks(body: string, keep: (name: string) => boolean): string {
-  for (;;) {
-    const next = body.replace(IF_BLOCK, (_, name: string, block: string) =>
-      keep(name) ? block : "",
+function evalConditionals(
+  text: string,
+  truthy: (key: string) => boolean,
+): string {
+  let out = text;
+  while (true) {
+    const next = out.replace(INNER_IF, (_, key: string, inner: string) =>
+      truthy(key) ? inner : "",
     );
-    if (next === body) return next;
-    body = next;
+    if (next === out) return out;
+    out = next;
   }
 }
 
-export function renderTemplate<TTemplateId extends TemplateId>(
-  templateId: TTemplateId,
-  variables: TemplateVariables[TTemplateId],
+export function renderTemplate<Id extends TemplateId>(
+  templateId: Id,
+  variables: TemplateVariables[Id],
 ): string {
-  const body = templateBodyById[templateId];
-  if (UNSUPPORTED.test(resolveBlocks(body, () => true))) {
+  const raw = bodies.get(templateId)!;
+  if (BAD_SYNTAX.test(evalConditionals(raw, () => true))) {
     throw new Error(`Template "${templateId}" uses unsupported syntax`);
   }
-  const values: Record<string, string | undefined> = variables;
-  return resolveBlocks(body, (name) => Boolean(values[name]))
-    .replace(VARIABLE, (_, name: string) => values[name] ?? "")
+  const map = variables as Record<string, string | undefined>;
+  return evalConditionals(raw, (key) => Boolean(map[key]))
+    .replace(PLACEHOLDER, (_, key: string) => map[key] ?? "")
     .trim();
 }

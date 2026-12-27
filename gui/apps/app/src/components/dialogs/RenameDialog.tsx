@@ -1,13 +1,11 @@
-import { capitalize } from "@cloudroom/thread-view";
 import {
   useCallback,
-  useId,
   useRef,
   useState,
   type FormEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
+import { isMacKeyboardPlatform, matchesAppShortcut } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -16,21 +14,33 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useNameValidation } from "./useNameValidation.js";
-import { useRenameDialogAutoFocus } from "./useRenameDialogAutoFocus.js";
+import { browserPlatform, presentAppShortcut } from "@/lib/settings/shortcuts";
+import { EmojiPicker } from "../ui/emoji-picker";
 
-// Dark mode: a lighter neutral card with a black drop shadow instead of the
-// lime-tinted theme border, so the dialog's edge reads without an outline.
-const RENAME_DIALOG_DARK_SHELL_CLASS =
-  "dark:border-transparent dark:bg-[color-mix(in_oklab,var(--ink)_10.5%,var(--canvas))] dark:shadow-[0_24px_60px_-12px_rgb(0_0_0/0.7)]";
+const EMOJI_SHORTCUT = {
+  key: "e",
+  mod: true,
+  meta: false,
+  control: false,
+  alt: false,
+  shift: false,
+};
+
+// One emoji at the start of a name: a flag, a keycap, or a pictograph. No `v` flag: Safari 16 rejects it.
+const LEADING_EMOJI =
+  /^(?:\p{Regional_Indicator}{2}|[\d#*]\uFE0F?\u20E3|\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*)*)/u;
+
+function capitalize(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
 
 interface RenameDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   shellClassName?: string;
-  children: (inputRef: RefObject<HTMLInputElement | null>) => ReactNode;
+  children: ReactNode;
 }
 
 export function RenameDialog({
@@ -39,10 +49,11 @@ export function RenameDialog({
   shellClassName,
   children,
 }: RenameDialogProps) {
-  const { inputRef, handleOpenAutoFocus: focusInputOnOpen } =
-    useRenameDialogAutoFocus();
+  const isPointerCoarse = usePointerCoarse();
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const capturedOpenFocusRef = useRef(false);
+
   const handleOpenAutoFocus = useCallback(
     (event: Event) => {
       if (!capturedOpenFocusRef.current) {
@@ -54,10 +65,20 @@ export function RenameDialog({
             : null;
         capturedOpenFocusRef.current = true;
       }
-      focusInputOnOpen(event);
+
+      event.preventDefault();
+      if (isPointerCoarse) return;
+
+      const input =
+        contentRef.current?.querySelector<HTMLInputElement>("input");
+      if (input) {
+        input.focus();
+        input.select();
+      }
     },
-    [focusInputOnOpen],
+    [isPointerCoarse],
   );
+
   const handleAfterCloseAutoFocus = useCallback(() => {
     const returnFocus = returnFocusRef.current;
     returnFocusRef.current = null;
@@ -69,15 +90,17 @@ export function RenameDialog({
       returnFocus.focus({ preventScroll: true });
     }
   }, []);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className={cn(RENAME_DIALOG_DARK_SHELL_CLASS, shellClassName)}
+        ref={contentRef}
+        className={shellClassName}
         hideCloseButton
         onOpenAutoFocus={handleOpenAutoFocus}
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
       >
-        {children(inputRef)}
+        {children}
       </DialogContent>
     </Dialog>
   );
@@ -87,48 +110,65 @@ interface RenameDialogContentProps {
   entityLabel: string;
   initialName: string;
   pending: boolean;
-  errorMessage?: string | null;
-  placeholder?: string;
-  inputDetails?: ReactNode;
-  maxLength?: { limit: number; message: string };
   autoCapitalize: "words" | "sentences";
   compact?: boolean;
-  clearAction?: { label: string; onClear: () => void };
+  maxLength?: number;
+  /** Why the last save failed. Typing hides it. */
+  errorMessage?: string | null;
   onRename: (name: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }
 
 export function RenameDialogContent({
   entityLabel,
   initialName,
   pending,
-  errorMessage,
-  placeholder,
-  inputDetails,
-  maxLength,
   autoCapitalize,
   compact = false,
-  clearAction,
+  maxLength,
+  errorMessage = null,
   onRename,
-  inputRef,
 }: RenameDialogContentProps) {
-  const inputId = useId();
-  const [nextName, setNextName] = useState(initialName);
-  const { validationMessage, validate, clearMessage } = useNameValidation({
-    emptyMessage: `${capitalize(entityLabel)} name cannot be empty.`,
-    maxLength,
-  });
+  const [emoji, setEmoji] = useState(
+    () => initialName.match(LEADING_EMOJI)?.[0] ?? "",
+  );
+  const [nextName, setNextName] = useState(() =>
+    initialName.slice(emoji.length).trimStart(),
+  );
+  const [validationMessage, setValidationMessage] = useState<string | null>(
+    null,
+  );
+  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const shownMessage =
+    validationMessage ?? (errorMessage === hiddenError ? null : errorMessage);
+  const capitalizedLabel = capitalize(entityLabel);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const emojiSearchRef = useRef<HTMLInputElement | null>(null);
+  const [emojiOpenedBy, setEmojiOpenedBy] = useState<
+    "shortcut" | "button" | null
+  >(null);
+  const platform = browserPlatform();
+  const isMac = isMacKeyboardPlatform(platform);
+
+  const pickEmoji = (next: string) => {
+    setEmoji(next);
+    setValidationMessage(null);
+    setHiddenError(errorMessage);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (pending) return;
 
-    const trimmedName = validate(nextName);
-    if (trimmedName === null) return;
+    const trimmedName = `${emoji} ${nextName}`.trim();
+    if (!trimmedName) {
+      setValidationMessage(`${capitalizedLabel} name cannot be empty.`);
+      return;
+    }
 
+    setHiddenError(null);
     onRename(trimmedName);
   };
-  const displayedErrorMessage = validationMessage ?? errorMessage;
 
   return (
     <>
@@ -141,63 +181,98 @@ export function RenameDialogContent({
       <form
         className={compact ? "space-y-3" : "space-y-4"}
         onSubmit={handleSubmit}
+        onKeyDown={(event) => {
+          if (pending || event.nativeEvent.isComposing) return;
+          if (
+            event.key === "Tab" &&
+            !event.shiftKey &&
+            event.target === inputRef.current &&
+            emojiOpenedBy &&
+            emojiSearchRef.current
+          ) {
+            event.preventDefault();
+            emojiSearchRef.current.focus();
+            return;
+          }
+          if (!matchesAppShortcut(event, EMOJI_SHORTCUT, isMac)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (emojiOpenedBy) emojiSearchRef.current?.focus();
+          else setEmojiOpenedBy("shortcut");
+        }}
       >
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
-          <Input
-            ref={inputRef}
-            id={inputId}
-            aria-label={`${capitalize(entityLabel)} name`}
-            className="h-auto rounded-none border-0 border-b-2 px-0 pb-2 text-lg font-medium tracking-tight [border-image:linear-gradient(90deg,var(--primary)_60%,transparent)_1] focus-visible:ring-0"
-            value={nextName}
-            placeholder={placeholder}
-            maxLength={maxLength?.limit}
-            autoCapitalize={autoCapitalize}
-            autoCorrect="off"
-            spellCheck={false}
-            disabled={pending}
-            onChange={(event) => {
-              setNextName(event.target.value);
-              clearMessage();
-            }}
-          />
-          {inputDetails}
-          {displayedErrorMessage ? (
-            <p className="text-sm text-destructive">{displayedErrorMessage}</p>
+          <div className="flex items-center gap-1.5 border-b-2 pb-2 [border-image:linear-gradient(90deg,color-mix(in_oklab,var(--ink)_55%,transparent)_60%,transparent)_1]">
+            <EmojiPicker
+              open={emojiOpenedBy !== null}
+              autoFocusSearch={emojiOpenedBy === "shortcut"}
+              onOpenChange={(open) => {
+                setEmojiOpenedBy(open ? "button" : null);
+                if (
+                  !open &&
+                  document.activeElement === emojiSearchRef.current
+                ) {
+                  inputRef.current?.focus({ preventScroll: true });
+                }
+              }}
+              searchRef={emojiSearchRef}
+              shortcut={presentAppShortcut(EMOJI_SHORTCUT, platform)}
+              value={emoji}
+              onPick={pickEmoji}
+              disabled={pending}
+            />
+            <Input
+              ref={inputRef}
+              aria-label={`${capitalizedLabel} name`}
+              className="h-auto min-w-0 flex-1 rounded-none border-0 px-0 py-0 text-lg font-medium tracking-tight selection:bg-foreground/15 focus-visible:ring-0"
+              value={nextName}
+              autoCapitalize={autoCapitalize}
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={pending}
+              maxLength={
+                maxLength && emoji ? maxLength - emoji.length - 1 : maxLength
+              }
+              onKeyDown={(event) => {
+                // At the start of the name, Backspace removes the emoji too.
+                const { selectionStart, selectionEnd } = event.currentTarget;
+                if (event.key !== "Backspace" || selectionStart || selectionEnd)
+                  return;
+                setEmoji("");
+              }}
+              onChange={(event) => {
+                setNextName(event.target.value);
+                setValidationMessage(null);
+                setHiddenError(errorMessage);
+              }}
+            />
+          </div>
+          {shownMessage ? (
+            <p className="text-sm text-destructive">{shownMessage}</p>
           ) : null}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-end gap-2">
           <span className="mr-auto hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
-            <kbd className="rounded border border-border px-1.5 py-0.5 font-sans">
+            <kbd className="rounded border border-foreground/25 px-1.5 py-0.5 font-sans">
               ↵
             </kbd>
             to save
           </span>
-          {clearAction ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="rounded-full px-4 text-[13px]"
-              disabled={pending}
-              onClick={clearAction.onClear}
-            >
-              {clearAction.label}
-            </Button>
-          ) : null}
           <DialogClose asChild>
             <Button
               type="button"
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              className="rounded-full px-4 text-[13px]"
+              className="rounded-full px-4 text-[13px] text-muted-foreground"
             >
               Cancel
             </Button>
           </DialogClose>
+          {/* Gray until you reach for it, then lime (David, 2026-12-24). */}
           <Button
             type="submit"
             size="sm"
-            className="rounded-full border-0 px-4 text-[13px] font-semibold"
+            className="rounded-full border-0 bg-foreground/20 px-4 text-[13px] font-semibold text-foreground hover:bg-primary hover:text-primary-foreground active:bg-primary active:text-primary-foreground"
             disabled={pending}
           >
             Save

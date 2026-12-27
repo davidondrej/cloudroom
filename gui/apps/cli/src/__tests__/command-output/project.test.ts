@@ -34,6 +34,13 @@ describe("room-cli project command output", () => {
     );
   });
 
+  it("documents that hiding a project keeps its threads running (#3449)", async () => {
+    const help = await getHelpOutput(["project", "hide"], register);
+
+    expect(help).toContain("Its threads and loops keep running");
+    expect(help).not.toMatch(/archive its threads/u);
+  });
+
   it("documents project creation machine selectors", async () => {
     const help = await getHelpOutput(["project", "create"], register);
 
@@ -214,6 +221,19 @@ describe("room-cli project command output", () => {
     expect(get).toHaveBeenCalledWith({ query: {} });
   });
 
+  it("room-cli project update sends --git-remote-url (#4657)", async () => {
+    const updated = { id: "proj-1", gitRemoteUrl: "https://github.com/acme/widgets" };
+    const patch = vi.fn(async () => updated);
+    stubServerApi({ "v1.projects.:id.$patch": patch });
+
+    await runCommand(["project", "update", "proj-1", "--git-remote-url", "https://github.com/acme/widgets", "--json"], register);
+
+    expect(patch).toHaveBeenCalledWith({
+      param: { id: "proj-1" },
+      json: { gitRemoteUrl: "https://github.com/acme/widgets" },
+    });
+  });
+
   it("room-cli project list can include the personal project", async () => {
     const projects = [{ id: "proj_personal", name: "Personal" }];
     const get = vi.fn(async () => projects);
@@ -235,10 +255,16 @@ describe("room-cli project command output", () => {
   it("room-cli project branches waits for remote refs implicitly", async () => {
     const branches = { branches: ["main"], remoteBranches: ["origin/main"] };
     const get = vi.fn(async () => branches);
-    stubServerApi({ "v1.projects.:id.branches.$get": get });
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { id: "host-1", name: "wsl", status: "connected", lastSeenAt: 1 },
+      ]),
+      "v1.projects.:id.branches.$get": get,
+    });
 
+    // A machine name resolves to its host ID, like the other project commands (#3897).
     await runCommand(
-      ["project", "branches", "proj-1", "--host", "host-1", "--json"],
+      ["project", "branches", "proj-1", "--host", "wsl", "--json"],
       register,
     );
 
@@ -249,6 +275,16 @@ describe("room-cli project command output", () => {
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual(branches);
+  });
+
+  it("room-cli project branches requires a machine selector", async () => {
+    await expect(
+      runCommand(["project", "branches", "proj-1"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Provide --machine or --host.",
+    );
   });
 
   it("room-cli project list renders the shared borderless table", async () => {

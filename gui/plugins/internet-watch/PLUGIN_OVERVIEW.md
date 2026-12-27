@@ -5,6 +5,7 @@ Resume Local threads that died because your internet dropped. When the internet 
 - A "Waiting for internet" card on each thread that lost its connection.
 - Threads resume within about 10 seconds of the internet coming back, even after an app restart.
 - Flaky Wi-Fi cannot burn your retries: each retry needs the internet to stay up longer (5 s, then 30 s, 2 min, 5 min).
+- Up to 4 retries in a row of its own. Plan-limit and overload retries do not use them up. A turn stops at 9 attempts in all.
 - After 6 hours offline it stops waiting and says so. A Mac waking from sleep checks the internet before it gives up. Send now still retries.
 - Cloud threads are left alone: they keep running when your Mac goes offline.
 - With a proxy set (`HTTPS_PROXY`) that Node does not use, it cannot check the agents' route, so it retries right away instead of waiting.
@@ -15,4 +16,4 @@ The plugin reacts to turns that failed on a network error: Claude Code's "Can't 
 
 ## CLI
 
-- `bb internet-watch status [--json]`: show the internet state and the threads waiting for it.
+- `room-cli internet-watch status [--json]`: show the internet state and the threads waiting for it.

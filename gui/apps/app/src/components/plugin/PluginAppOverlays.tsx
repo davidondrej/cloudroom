@@ -2,37 +2,40 @@ import { memo } from "react";
 import {
   usePluginSlots,
   type ExperimentalAppOverlaySlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
+import { createPluginRemountKey } from "./plugin-runtime-helpers";
+import { PluginThreadActionInputs } from "./plugin-thread-actions";
 
-const PluginAppOverlay = memo(function PluginAppOverlay({
-  slot,
+const MountedOverlaySlot = memo(function MountedOverlaySlot({
+  overlay,
 }: {
-  slot: ExperimentalAppOverlaySlot;
+  overlay: ExperimentalAppOverlaySlot;
 }) {
-  const Component = slot.component;
+  const OverlayBody = overlay.component;
   return (
     <PluginSlotMount
-      pluginId={slot.pluginId}
+      pluginId={overlay.pluginId}
       slotKind="appOverlay"
-      slotId={slot.id}
+      slotId={overlay.id}
       crashFallback={null}
     >
-      <Component />
+      <OverlayBody />
     </PluginSlotMount>
   );
 });
 
 export function PluginAppOverlays() {
-  const { appOverlays } = usePluginSlots();
-  if (appOverlays.length === 0) return null;
+  const { appOverlays, threadActions } = usePluginSlots();
+  if (appOverlays.length + threadActions.length === 0) return null;
 
   return (
     <div data-room-plugin-app-overlays="" className="contents">
-      {appOverlays.map((slot) => (
-        <PluginAppOverlay
-          key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
-          slot={slot}
+      {threadActions.length > 0 && <PluginThreadActionInputs />}
+      {appOverlays.map((overlay) => (
+        <MountedOverlaySlot
+          key={createPluginRemountKey(overlay)}
+          overlay={overlay}
         />
       ))}
     </div>

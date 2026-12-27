@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { init, Terminal } from "ghostty-web";
+import { init, type ILink, Terminal, UrlRegexProvider } from "ghostty-web";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   captureTerminalContextMenuState,
   forwardTerminalData,
   writeTerminalOutput,
 } from "./ThreadTerminalView";
+import {
+  replaceTerminalLinkProviders,
+  routeTerminalLinks,
+  type TerminalLinkTarget,
+  wrappedUrlLinks,
+} from "./terminal-links";
 
 const canvasContext = new Proxy(
   {},
@@ -31,6 +37,16 @@ function openTerminal(host: HTMLElement): Terminal {
   const terminal = new Terminal({ cols: 80, rows: 24 });
   terminal.open(host);
   return terminal;
+}
+
+function linkDetector(terminal: Terminal) {
+  return (
+    terminal as unknown as {
+      linkDetector: {
+        getLinkAt(x: number, y: number): Promise<ILink | undefined>;
+      };
+    }
+  ).linkDetector;
 }
 
 function nextFrame(): Promise<void> {
@@ -124,6 +140,126 @@ describe("ghostty terminal", () => {
     fireEvent.contextMenu(canvas, { button: 2, clientX: 18, clientY: 27 });
 
     expect(capturedSelection).toBe("alpha");
+    terminal.dispose();
+  });
+
+  it("opens a link that wraps onto the next rows whole", async () => {
+    render(<div data-testid="terminal-host" />);
+    const terminal = openTerminal(screen.getByTestId("terminal-host"));
+    const url = `https://accounts.google.com/o/oauth2/auth?${"scope=x&".repeat(30)}state=fake`;
+    await new Promise<void>((resolve) =>
+      terminal.write(
+        `Open this link:\r\n  ${url}\r\nThen paste the code`,
+        resolve,
+      ),
+    );
+    const links = (y: number) =>
+      new Promise<string[] | undefined>((resolve) =>
+        wrappedUrlLinks(terminal, UrlRegexProvider).provideLinks(y, (found) =>
+          resolve(found?.map((link) => link.text)),
+        ),
+      );
+
+    expect(await links(1)).toEqual([url]);
+    expect(await links(4)).toEqual([url]);
+    expect(await links(5)).toBeUndefined();
+    terminal.dispose();
+  });
+
+  it("maps a wrapped link to its cells after emoji on an earlier row", async () => {
+    render(<div data-testid="terminal-host" />);
+    const terminal = openTerminal(screen.getByTestId("terminal-host"));
+    const url = `https://example.com/?${"a".repeat(150)}`;
+    await new Promise<void>((resolve) =>
+      terminal.write(
+        `\u001b[2J\u001b[H\u{1F642}\u{1F642}\u{1F642} ${url} done`,
+        resolve,
+      ),
+    );
+    const range = await new Promise<unknown>((resolve) =>
+      wrappedUrlLinks(terminal, UrlRegexProvider).provideLinks(1, (found) =>
+        resolve(found?.[0]?.range),
+      ),
+    );
+
+    // Three two-cell emoji and a space: the link starts at cell 7 and ends 7 cells past its length.
+    expect(range).toEqual({
+      start: { x: 7, y: 0 },
+      end: { x: (7 + url.length - 1) % 80, y: 2 },
+    });
+    terminal.dispose();
+  });
+
+  it("forgets a wrapped link's rows when a resize reflows it", async () => {
+    render(<div data-testid="terminal-host" />);
+    const terminal = openTerminal(screen.getByTestId("terminal-host"));
+    replaceTerminalLinkProviders(terminal, [
+      wrappedUrlLinks(terminal, UrlRegexProvider),
+    ]);
+    const url = `https://example.com/?${"a".repeat(150)}`;
+    await new Promise<void>((resolve) =>
+      terminal.write(`\u001b[2J\u001b[H${url}\r\nnext line`, resolve),
+    );
+    const detector = linkDetector(terminal);
+
+    expect((await detector.getLinkAt(2, 1))?.text).toBe(url);
+    terminal.resize(200, 24);
+    expect((await detector.getLinkAt(2, 1))?.text).toBeUndefined();
+    terminal.dispose();
+  });
+
+  it("forgets the hovered link when the text under it changes", async () => {
+    render(<div data-testid="terminal-host" />);
+    const terminal = openTerminal(screen.getByTestId("terminal-host"));
+    let hovered: TerminalLinkTarget | null = null;
+    replaceTerminalLinkProviders(terminal, [
+      routeTerminalLinks(
+        wrappedUrlLinks(terminal, UrlRegexProvider),
+        "detected-url",
+        {
+          onActivate: () => {},
+          onHover: (target) => {
+            hovered = target;
+          },
+        },
+      ),
+    ]);
+    const url = `https://example.com/?${"a".repeat(150)}`;
+    await new Promise<void>((resolve) =>
+      terminal.write(`\u001b[2J\u001b[H${url}`, resolve),
+    );
+    const link = await linkDetector(terminal).getLinkAt(2, 1);
+    link?.hover?.(true);
+    expect(hovered).toEqual({ source: "detected-url", uri: url });
+
+    await new Promise<void>((resolve) =>
+      terminal.write("\u001b[2J\u001b[Hplain text", resolve),
+    );
+    expect(hovered).toBeNull();
+    terminal.dispose();
+  });
+
+  it("drops a link scan that a write overtook", async () => {
+    render(<div data-testid="terminal-host" />);
+    const terminal = openTerminal(screen.getByTestId("terminal-host"));
+    let finish = () => {};
+    replaceTerminalLinkProviders(terminal, [
+      {
+        provideLinks: (y, callback) => {
+          const link: ILink = {
+            text: "https://old.example",
+            range: { start: { x: 0, y }, end: { x: 18, y } },
+            activate: () => {},
+          };
+          finish = () => callback([link]);
+        },
+      },
+    ]);
+    const pending = linkDetector(terminal).getLinkAt(2, 0);
+    await new Promise<void>((resolve) => terminal.write("plain text", resolve));
+    finish();
+
+    expect(await pending).toBeUndefined();
     terminal.dispose();
   });
 });

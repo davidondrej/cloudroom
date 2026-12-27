@@ -1,74 +1,136 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  stripGitUrlCredentials,
+  stripTextGitUrlCredentials,
+} from "@cloudroom/domain";
+import {
   runGit,
   WorkspaceError,
   type GitProcessOptions,
 } from "@cloudroom/host-workspace";
-import {
-  stripGitUrlCredentials,
-  stripTextGitUrlCredentials,
-} from "@cloudroom/domain";
 import { ExpectedCommandDispatchError } from "../command-dispatch-support.js";
+import { isFsErrorWithCode } from "../fs-errors.js";
 
-const PROJECT_CLONE_TIMEOUT_MS = 20 * 60 * 1000;
+const GIT_CLONE_LIMIT_MS = 20 * 60_000;
+const SLUG_CHAR_CAP = 80;
 
-function normalizeProjectSlug(value: string): string {
-  const slug = value
+class RedactingProgressEmitter {
+  private tail = "";
+
+  constructor(private readonly emit: (line: string) => void) {}
+
+  push(chunk: string): void {
+    this.tail += chunk;
+    const segments = this.tail.split(/\r\n|\r|\n/u);
+    this.tail = segments.pop() ?? "";
+    for (const line of segments) {
+      this.emit(stripTextGitUrlCredentials(line));
+    }
+  }
+
+  flush(): void {
+    if (this.tail.length === 0) return;
+    this.emit(stripTextGitUrlCredentials(this.tail));
+    this.tail = "";
+  }
+}
+
+function slugifyProjectName(input: string): string {
+  const cleaned = input
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-+|-+$/gu, "")
-    .slice(0, 80)
+    .slice(0, SLUG_CHAR_CAP)
     .replace(/-+$/u, "");
-  return slug || "project";
+  return cleaned || "project";
 }
 
 export function resolveProjectCloneDefaultPath(
   dataDir: string,
   projectSlug: string,
 ): string {
-  return path.resolve(dataDir, "checkouts", normalizeProjectSlug(projectSlug));
+  return path.resolve(dataDir, "checkouts", slugifyProjectName(projectSlug));
 }
 
-async function requireEmptyOrMissingTarget(targetPath: string): Promise<void> {
+export function cloneCreatedFolders(
+  targetPath: string,
+  firstCreatedParent: string | undefined,
+  pathApi: path.PlatformPath = path,
+): string[] {
+  const stopKey = pathApi.toNamespacedPath(firstCreatedParent ?? targetPath);
+  const chain: string[] = [targetPath];
+  for (
+    let current = targetPath;
+    pathApi.toNamespacedPath(current) !== stopKey;
+  ) {
+    const parent = pathApi.dirname(current);
+    if (parent === current) return [];
+    chain.push(parent);
+    current = parent;
+  }
+  return chain;
+}
+
+async function checkCloneDestination(destination: string): Promise<{
+  createdFromScratch: boolean;
+}> {
+  let stats: Awaited<ReturnType<typeof fs.stat>>;
   try {
-    const stat = await fs.stat(targetPath);
-    if (!stat.isDirectory() || (await fs.readdir(targetPath)).length > 0) {
-      throw new ExpectedCommandDispatchError(
-        "target_not_empty",
-        `Clone target is not empty: ${targetPath}`,
-      );
-    }
-  } catch (error) {
-    if (error instanceof ExpectedCommandDispatchError) {
-      throw error;
-    }
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return;
-    }
-    throw error;
+    stats = await fs.stat(destination);
+  } catch (err) {
+    if (!isFsErrorWithCode(err, "ENOENT")) throw err;
+    // Dangling symlinks still occupy the path and must not be removed on clone failure.
+    const hasLink = await fs
+      .lstat(destination)
+      .then(() => true)
+      .catch(() => false);
+    return { createdFromScratch: !hasLink };
+  }
+
+  if (!stats.isDirectory()) {
+    throw new ExpectedCommandDispatchError(
+      "target_not_empty",
+      `Clone target is not empty: ${destination}`,
+    );
+  }
+  const existingEntries = await fs.readdir(destination);
+  if (existingEntries.length > 0) {
+    throw new ExpectedCommandDispatchError(
+      "target_not_empty",
+      `Clone target is not empty: ${destination}`,
+    );
+  }
+  return { createdFromScratch: false };
+}
+
+async function rollbackEmptyFolders(folders: readonly string[]): Promise<void> {
+  // A failed clone removes the folders it created, while they are empty (#3919).
+  for (const folder of folders) {
+    const stopped = await fs
+      .rmdir(folder)
+      .then(() => false)
+      .catch((err) => !isFsErrorWithCode(err, "ENOENT"));
+    if (stopped) return;
   }
 }
 
 export async function inspectProjectPath(
   projectPath: string,
   options: GitProcessOptions = {},
-): Promise<{
-  path: string;
-  gitRemoteUrl: string | null;
-}> {
-  const resolvedPath = path.resolve(projectPath);
-  const result = await runGit(["remote", "get-url", "origin"], {
-    cwd: resolvedPath,
+): Promise<{ path: string; gitRemoteUrl: string | null }> {
+  const absolutePath = path.resolve(projectPath);
+  const output = await runGit(["remote", "get-url", "origin"], {
+    cwd: absolutePath,
     ...options,
     allowFailure: true,
   });
-  const gitRemoteUrl = result.exitCode === 0 ? result.stdout.trim() : "";
+  const originUrl = output.exitCode === 0 ? output.stdout.trim() : "";
+  // A token in the remote stays in the repo's own config, never leaves this machine (#2190).
   return {
-    path: resolvedPath,
-    // A token in the remote stays in the repo's own config, never leaves this machine (#2190).
-    gitRemoteUrl: stripGitUrlCredentials(gitRemoteUrl) || null,
+    path: absolutePath,
+    gitRemoteUrl: stripGitUrlCredentials(originUrl) || null,
   };
 }
 
@@ -81,59 +143,51 @@ export async function cloneProject(args: {
   shellPath?: string;
   onProgress?: (line: string) => void;
 }): Promise<{ path: string; gitRemoteUrl: string | null }> {
-  const targetPath = path.resolve(
+  const targetDir = path.resolve(
     args.targetPath ??
       resolveProjectCloneDefaultPath(args.dataDir, args.projectSlug),
   );
-  await requireEmptyOrMissingTarget(targetPath);
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  let pendingProgress = "";
-  const onStderr =
-    args.onProgress === undefined
-      ? undefined
-      : (chunk: string): void => {
-          pendingProgress += chunk;
-          for (;;) {
-            const match = /\r\n|\r|\n/u.exec(pendingProgress);
-            if (match === null) return;
-            args.onProgress?.(
-              stripTextGitUrlCredentials(pendingProgress.slice(0, match.index)),
-            );
-            pendingProgress = pendingProgress.slice(
-              match.index + match[0].length,
-            );
-          }
-        };
+  const { createdFromScratch } = await checkCloneDestination(targetDir);
+  const firstCreatedParent = await fs.mkdir(path.dirname(targetDir), {
+    recursive: true,
+  });
+
+  const progress = args.onProgress
+    ? new RedactingProgressEmitter(args.onProgress)
+    : null;
+
   try {
-    await runGit(["clone", "--progress", args.remoteUrl, targetPath], {
-      cwd: path.dirname(targetPath),
+    await runGit(["clone", "--progress", args.remoteUrl, targetDir], {
+      cwd: path.dirname(targetDir),
       env: args.env,
-      ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
-      timeoutMs: PROJECT_CLONE_TIMEOUT_MS,
-      // A new clone has no config of its own: the user's global and template
-      // hooks run, as in their own `git clone`.
       hooks: true,
-      ...(onStderr === undefined ? {} : { onStderr }),
+      timeoutMs: GIT_CLONE_LIMIT_MS,
+      ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
+      ...(progress
+        ? { onStderr: (chunk: string) => progress.push(chunk) }
+        : {}),
     });
-  } catch (error) {
-    // The message repeats git's argv, so the remote's token too. Redact that exact
-    // URL first: free-text parsing stops at whitespace, but userinfo can contain spaces.
-    const rawMessage = error instanceof Error ? error.message : String(error);
-    const message = stripTextGitUrlCredentials(
-      rawMessage.replaceAll(args.remoteUrl, () =>
-        stripGitUrlCredentials(args.remoteUrl),
-      ),
-    );
-    if (error instanceof WorkspaceError) {
-      throw new ExpectedCommandDispatchError(error.code, message);
+  } catch (caught) {
+    if (createdFromScratch) {
+      await rollbackEmptyFolders(
+        cloneCreatedFolders(targetDir, firstCreatedParent),
+      );
     }
-    throw new Error(message);
+    const strippedRemote = stripGitUrlCredentials(args.remoteUrl);
+    const rawText = caught instanceof Error ? caught.message : String(caught);
+    const redacted = stripTextGitUrlCredentials(
+      rawText.replaceAll(args.remoteUrl, () => strippedRemote),
+    );
+    if (caught instanceof WorkspaceError) {
+      throw new ExpectedCommandDispatchError(caught.code, redacted);
+    }
+    throw new Error(redacted);
   } finally {
-    if (pendingProgress.length > 0)
-      args.onProgress?.(stripTextGitUrlCredentials(pendingProgress));
+    progress?.flush();
   }
+
   return inspectProjectPath(
-    targetPath,
+    targetDir,
     args.shellPath === undefined ? {} : { shellPath: args.shellPath },
   );
 }

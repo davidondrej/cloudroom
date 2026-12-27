@@ -6,14 +6,20 @@ export async function hostArtifactFileResponse(args: {
   path: string;
   byteLength: number;
   digest: string;
+  bytes?: Uint8Array<ArrayBuffer> | undefined;
 }): Promise<Response | null> {
-  const stats = await stat(args.path).catch(() => null);
-  if (stats === null || !stats.isFile() || stats.size !== args.byteLength) {
-    return null;
+  let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>;
+  if (args.bytes !== undefined) {
+    body = args.bytes;
+  } else {
+    const stats = await stat(args.path).catch(() => null);
+    if (stats === null || !stats.isFile() || stats.size !== args.byteLength) {
+      return null;
+    }
+    body = Readable.toWeb(
+      createReadStream(args.path),
+    ) as ReadableStream<Uint8Array>;
   }
-  const body = Readable.toWeb(
-    createReadStream(args.path),
-  ) as ReadableStream<Uint8Array>;
   return new Response(body, {
     status: 200,
     headers: {

@@ -1,6 +1,6 @@
 import { defineWorkspaceTestConfig } from "../../vitest.shared.js";
 
-const parsedTimeoutScale = Number(process.env.BB_TEST_TIMEOUT_SCALE ?? 1);
+const parsedTimeoutScale = Number(process.env.ROOM_TEST_TIMEOUT_SCALE ?? 1);
 const timeoutScale =
   Number.isFinite(parsedTimeoutScale) && parsedTimeoutScale > 0
     ? parsedTimeoutScale

@@ -1,7 +1,7 @@
 import { COMPUTER } from "@cloudroom/domain";
 
 const CLI_PATH =
-  "/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli";
+  "/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/room-runtime/host-daemon/dist/room-cli";
 const RELEASES_URL = "https://github.com/davidondrej/cloudroom/releases/latest";
 
 const said = (text?: string | null) =>

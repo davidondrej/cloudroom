@@ -22,13 +22,19 @@ interface ResolveRoomCliLaunchArgs {
   target: string;
 }
 
+// Dev builds set ROOM_CLI to apps/cli/bin/room-cli, a POSIX sh wrapper Node can't parse,
+// so Windows runs the JS entry it execs (#4585).
+const DEV_SH_WRAPPER = /([\\/])cli[\\/]bin[\\/]room-cli$/i;
+
 export function resolveRoomCliLaunch(args: ResolveRoomCliLaunchArgs): {
   command: string;
   args: string[];
 } {
-  return args.platform === "win32" && win32.extname(args.target) === ""
-    ? { command: args.nodePath, args: [args.target, ...args.argv] }
-    : { command: args.target, args: args.argv };
+  if (args.platform !== "win32" || win32.extname(args.target) !== "") {
+    return { command: args.target, args: args.argv };
+  }
+  const entry = args.target.replace(DEV_SH_WRAPPER, "$1cli$1dist$1index.js");
+  return { command: args.nodePath, args: [entry, ...args.argv] };
 }
 
 function tryRealpath(path: string): string | null {

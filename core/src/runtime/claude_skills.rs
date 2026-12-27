@@ -26,12 +26,12 @@ fn byte_offset(text: &str, units: u64) -> io::Result<usize> {
     }
 }
 
-fn roots(handle: &Handle, origin: &str) -> io::Result<Vec<PathBuf>> {
+fn roots(home: &Path, repository: &Path, origin: &str) -> io::Result<Vec<PathBuf>> {
     match origin {
-        "user" => Ok(vec![handle.profile.home.join("skills")]),
+        "user" => Ok(vec![home.join("skills")]),
         "project" => {
             let mut roots = Vec::new();
-            for directory in handle.repository.ancestors() {
+            for directory in repository.ancestors() {
                 roots.push(directory.join(".claude/skills"));
                 if directory.join(".git").exists() {
                     return Ok(roots);
@@ -124,7 +124,44 @@ fn body(content: &str, name: &str) -> io::Result<Option<String>> {
     Ok(Some(body.into()))
 }
 
-fn load(handle: &Handle, name: &str, origin: &str) -> io::Result<(PathBuf, Option<String>)> {
+/// The skill's folders here. A tag picked in another project or environment can name an origin with no copy
+/// here; with `fallback`, the same-named copy here counts, project before user, as this folder's menu lists it (#3113).
+fn find(
+    home: &Path,
+    repository: &Path,
+    name: &str,
+    origin: &str,
+    fallback: bool,
+) -> io::Result<HashSet<PathBuf>> {
+    let mut candidates = HashSet::new();
+    let origins = [origin, "project", "user"];
+    for origin in origins.into_iter().take(if fallback { 3 } else { 1 }) {
+        for root in roots(home, repository, origin)? {
+            match root.join(name).canonicalize() {
+                Ok(directory) => match fs::symlink_metadata(directory.join("SKILL.md")) {
+                    Ok(_) => {
+                        candidates.insert(directory);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    Ok(candidates)
+}
+
+fn load(
+    handle: &Handle,
+    name: &str,
+    origin: &str,
+    fallback: bool,
+) -> io::Result<(PathBuf, Option<String>)> {
     if name.is_empty()
         || !name
             .bytes()
@@ -134,20 +171,13 @@ fn load(handle: &Handle, name: &str, origin: &str) -> io::Result<(PathBuf, Optio
             "Only installed user/project skill names are supported; use native invocation for namespaced skills",
         ));
     }
-    let mut candidates = HashSet::new();
-    for root in roots(handle, origin)? {
-        match root.join(name).canonicalize() {
-            Ok(directory) => match fs::symlink_metadata(directory.join("SKILL.md")) {
-                Ok(_) => {
-                    candidates.insert(directory);
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
+    let candidates = find(
+        &handle.profile.home,
+        &handle.repository,
+        name,
+        origin,
+        fallback,
+    )?;
     if candidates.len() != 1 {
         return Err(invalid(format!(
             "Skill /{name} is {} on this machine. Check its installation and select it again.",
@@ -174,8 +204,14 @@ fn load(handle: &Handle, name: &str, origin: &str) -> io::Result<(PathBuf, Optio
 
 /// Returns the prompt text and a warning for each selected skill that could not load.
 /// A missing skill never fails the turn: the agent gets a short note instead.
-pub(super) fn expand(handle: &Handle, input: &Value) -> io::Result<(String, Vec<Value>)> {
-    expand_with(input, |name, origin| load(handle, name, origin))
+/// `fallback` loads another origin's copy when the tagged one is missing; off on the first try, so a project copy
+/// still landing is waited for instead of losing to a same-named user copy.
+pub(super) fn expand(
+    handle: &Handle,
+    input: &Value,
+    fallback: bool,
+) -> io::Result<(String, Vec<Value>)> {
+    expand_with(input, |name, origin| load(handle, name, origin, fallback))
 }
 
 fn expand_with(
@@ -321,6 +357,42 @@ mod tests {
         let resource = json!({"kind":"command","source":"skill","name":name,"origin":"user"});
         let mention = json!({"start":start,"end":start + name.len() + 1,"resource":resource});
         json!({"text":text,"content":[{"type":"text","text":text,"mentions":[mention]}]})
+    }
+
+    #[test]
+    fn a_project_tag_without_a_copy_here_loads_the_user_copy() {
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("cloudroom-skills-{nanos}"));
+        // Fails on an existing folder, so the cleanup below removes only what this test made.
+        fs::create_dir(&dir).unwrap();
+        let (home, repository) = (dir.join("home"), dir.join("repo"));
+        let skill = |root: &Path| {
+            fs::create_dir_all(root.join("plain")).unwrap();
+            fs::write(root.join("plain/SKILL.md"), "Do it.").unwrap();
+            HashSet::from([root.join("plain").canonicalize().unwrap()])
+        };
+        let user = skill(&home.join("skills"));
+        fs::create_dir_all(&repository).unwrap();
+        // The first try waits for a project copy that may still be landing; only the retry falls back.
+        assert!(
+            find(&home, &repository, "plain", "project", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            find(&home, &repository, "plain", "project", true).unwrap(),
+            user
+        );
+        let project = skill(&repository.join(".claude/skills"));
+        assert_eq!(
+            find(&home, &repository, "plain", "project", false).unwrap(),
+            project
+        );
+        assert_eq!(
+            find(&home, &repository, "plain", "user", true).unwrap(),
+            user
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

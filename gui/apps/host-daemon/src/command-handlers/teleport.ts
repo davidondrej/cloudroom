@@ -1,12 +1,11 @@
 import { constants } from "node:fs";
 import {
-  chmod,
-  copyFile,
   lstat,
   mkdir,
   open,
   readFile,
   readdir,
+  readlink,
   realpath,
   rename,
   rm,
@@ -27,7 +26,12 @@ import {
 } from "node:path";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract";
 import { runGit } from "@cloudroom/host-workspace";
-import { execPortableFile, findCliExecutable } from "@cloudroom/process-utils";
+import {
+  ensureDataTempDir,
+  execPortableFile,
+  findCliExecutable,
+  resolveContainedPath,
+} from "@cloudroom/process-utils";
 import { userExecutableProcessOptions } from "../user-executable-env.js";
 import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
 import type {
@@ -61,6 +65,15 @@ type Source = {
   symlink?: boolean;
 };
 type Capture = { nativeId: string; files: Source[]; omitted: string[] };
+// A mentioned file is read on a handle that no link anywhere in its path led to
+// (macOS: O_NOFOLLOW_ANY, which Node has no name for; Linux: the kernel's own
+// path for the handle), and O_NONBLOCK keeps a FIFO from hanging the open, as
+// in site-files.ts. macOS rejects O_NOFOLLOW together with O_NOFOLLOW_ANY
+// (EINVAL), and O_NOFOLLOW_ANY already covers the last part.
+const TRANSFER_READ_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NONBLOCK ?? 0) |
+  (process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0));
 const signature = (s: Awaited<ReturnType<typeof stat>>) =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
@@ -84,21 +97,29 @@ async function nativePath(
 ): Promise<string | null> {
   let found: string[] = [];
   if (harness === "pi") {
-    const root = resolve(
-      process.env.BB_PI_BRIDGE_SESSION_DIR ||
-        join(homedir(), ".bb", "pi-bridge-sessions"),
-    );
-    for (const id of [nativeId, threadId]) {
-      const path = join(root, `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
-      if (
-        await stat(path).then(
-          (s) => s.isFile(),
-          () => false,
-        )
-      ) {
-        found = [path];
-        break;
+    const configured =
+      process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
+      process.env.BB_PI_BRIDGE_SESSION_DIR?.trim();
+    const roots = configured
+      ? [resolve(configured)]
+      : [
+          join(homedir(), ".gui-cloudroom", "pi-bridge-sessions"),
+          join(homedir(), ".bb", "pi-bridge-sessions"),
+        ];
+    for (const root of roots) {
+      for (const id of [nativeId, threadId]) {
+        const path = join(root, `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+        if (
+          await stat(path).then(
+            (s) => s.isFile(),
+            () => false,
+          )
+        ) {
+          found = [path];
+          break;
+        }
       }
+      if (found.length) break;
     }
   } else if (harness === "claude-code") {
     const root = join(
@@ -216,6 +237,10 @@ async function firstLine(path: string): Promise<string> {
   }
 }
 
+/** `<data folder>/.cloudroom-tmp/teleport/<thread>[/<transfer>]`: owner-only and on the deny-read list. */
+export const teleportStagingPath = (dataDir: string, threadId: string, transferId = "") =>
+  join(ensureDataTempDir(dataDir), "teleport", threadId, transferId);
+
 const captures = new Map<string, Promise<unknown>>();
 export function captureTeleport(
   command: CommandOf<"thread.teleport">,
@@ -240,10 +265,12 @@ async function runCapture(
   if (!/^[a-zA-Z0-9_-]+$/.test(command.threadId))
     throw new Error("Invalid thread identity");
   if (command.action === "size") return { files: await nativeSizes(command) };
-  const root = join(
-    options.threadStorageRootPath,
+  // Staged outside every sandbox's reach: a sandboxed agent can write its
+  // thread storage, so it could edit capture.json there and have the daemon
+  // copy any file (docs/scopes/security.md, chat image copies).
+  const root = teleportStagingPath(
+    options.dataDir,
     command.threadId,
-    "teleport",
     command.transferId,
   );
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -286,19 +313,45 @@ async function runCapture(
         },
       );
       if (!existing) {
-        const before = await lstat(file.source);
-        if (!before.isFile() || before.size > 4 * 1024 ** 3)
-          throw new Error(`Unsupported transfer file: ${file.path}`);
+        // Read through a handle that follows no link, and only while the real
+        // path capture saw still leads to it: a folder swapped for a link since
+        // then could lead out of the workspace.
+        const unsupported = new Error(`Unsupported transfer file: ${file.path}`);
+        const source = await open(file.source, TRANSFER_READ_FLAGS).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (["ELOOP", "EMLINK", "ENOTDIR"].includes(error.code ?? ""))
+              throw unsupported;
+            throw error;
+          },
+        );
         const temporary = `${frozen}.${randomUUID()}`;
         try {
-          await copyFile(file.source, temporary, constants.COPYFILE_EXCL);
-          if (process.platform === "win32") await chmod(temporary, 0o600);
-          if (signature(await lstat(file.source)) !== signature(before))
+          const before = await source.stat();
+          const named = await lstat(file.source);
+          if (
+            !before.isFile() ||
+            before.size > 4 * 1024 ** 3 ||
+            // A second name could be a file the agent may not read.
+            (file.kind === "project" && before.nlink !== 1) ||
+            (process.platform === "linux" &&
+              (await readlink(`/proc/self/fd/${source.fd}`)) !== file.source) ||
+            (await realpath(file.source)) !== file.source ||
+            named.dev !== before.dev ||
+            named.ino !== before.ino
+          )
+            throw unsupported;
+          await writeFile(
+            temporary,
+            source.createReadStream({ start: 0, autoClose: false }),
+            { flag: "wx", mode: 0o600 },
+          );
+          if (signature(await source.stat()) !== signature(before))
             return { pending: true };
           await syncPath(temporary);
           await rename(temporary, frozen);
           await syncPath(root);
         } finally {
+          await source.close();
           await rm(temporary, { force: true });
         }
       }
@@ -331,24 +384,31 @@ async function runCapture(
       await handle.close();
     }
   }
-  const existing = await readFile(capturePath, "utf8").catch(
+  // A capture.json an older host cut short counts as missing.
+  const cached = await readFile(capturePath, "utf8").then(
+    (text) => {
+      try {
+        return JSON.parse(text) as Capture;
+      } catch {
+        return null;
+      }
+    },
     (error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return null;
     },
   );
-  if (existing) {
-    const cached = JSON.parse(existing) as Capture;
-    // Older hosts saved Antigravity captures without the GUI history, which the
-    // server rejects before reading any file; recapture them on retry.
-    if (
-      command.extraText === undefined ||
-      cached.files.some((file) => file.path === "gui-history.json")
-    )
-      return publicCapture(cached);
-    await rm(root, { recursive: true, force: true });
-    await mkdir(root, { recursive: true, mode: 0o700 });
-  }
+  // Older hosts saved Antigravity captures without the GUI history, which the
+  // server rejects before reading any file; recapture them on retry.
+  if (
+    cached &&
+    (command.extraText === undefined ||
+      cached.files.some((file) => file.path === "gui-history.json"))
+  )
+    return publicCapture(cached);
+  // No saved capture: files a stopped capture staged (maybe by an older host) may differ, so restage them all.
+  await rm(root, { recursive: true, force: true });
+  await mkdir(root, { recursive: true, mode: 0o700 });
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     targetThreadId: command.threadId,
@@ -356,12 +416,6 @@ async function runCapture(
     runtimeManager: options.runtimeManager,
   });
   const workspace = await realpath(entry.workspace.path);
-  const git = await lstat(join(workspace, ".git")).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    },
-  );
   const capture: Capture = { nativeId: "", files: [], omitted: [] };
   const add = async (
     source: string,
@@ -489,7 +543,11 @@ async function runCapture(
         base = JSON.parse(data.subarray(0, data.indexOf(10)).toString("utf8"))
           .payload?.history_base;
       }
-    const { separateImages, images } = imageSeparator(root, session.threadId);
+    const { separateImages, images } = imageSeparator(
+      root,
+      session.threadId,
+      command.transferId,
+    );
     const frozen = join(root, `${session.threadId}.jsonl`);
     for (const message of exported?.messages ?? []) {
       collectText(message.text, texts);
@@ -563,7 +621,11 @@ async function runCapture(
     throw new Error("Parent conversation was not captured");
   // Every harness needs the GUI history: the server won't finish the move without it.
   if (command.extraText !== undefined) {
-    const { separateImages, images } = imageSeparator(root, "gui-history");
+    const { separateImages, images } = imageSeparator(
+      root,
+      "gui-history",
+      command.transferId,
+    );
     const history = join(root, "gui-history.json");
     const separated = separateImages(JSON.parse(command.extraText)) as {
       queued?: unknown;
@@ -636,6 +698,14 @@ async function runCapture(
     cwd: workspace,
     ...userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
   };
+  // Any folder in a repo, not just its top: a monorepo package's ignored files
+  // (`.env`) must stay here too, and its Git state goes along (#626).
+  const git =
+    (
+      await runGit(["rev-parse", "--is-inside-work-tree"], gitOptions).catch(
+        () => null,
+      )
+    )?.stdout.trim() === "true";
   const untracked = git
     ? new Set(
         (
@@ -649,7 +719,13 @@ async function runCapture(
   if (git) {
     const gitState = join(root, "git-state.txt");
     const status = await runGit(
-      ["status", "--short", "--branch", "--untracked-files=no"],
+      [
+        "status",
+        "--short",
+        "--branch",
+        "--untracked-files=no",
+        "--ignore-submodules=dirty",
+      ],
       gitOptions,
     );
     const head = await runGit(["log", "-1", "--format=HEAD %H %s"], {
@@ -671,8 +747,17 @@ async function runCapture(
       continue;
     const source = join(workspace, path);
     const info = await lstat(source).catch(() => null);
-    if (info?.isFile() && info.size <= 4 * 1024 ** 3)
-      await add(source, path, "project");
+    // A linked folder on the way, or a hard link (a second name), can lead to
+    // files the local sandbox hides, like Cloudroom's logins.
+    const real =
+      info?.isFile() && info.size <= 4 * 1024 ** 3 && info.nlink === 1
+        ? await realpath(source).catch(() => null)
+        : null;
+    if (
+      real &&
+      resolveContainedPath({ rootPath: workspace, candidatePath: real })
+    )
+      await add(real, path, "project");
   }
   for (const source of command.attachments ?? []) {
     const path = await realpath(source).catch(
@@ -692,7 +777,11 @@ async function runCapture(
         "attachment",
       );
   }
-  await writeSnapshot(capturePath, JSON.stringify(capture));
+  // Saved last and atomically: a whole capture.json means every staged file is complete.
+  const temporary = `${capturePath}.${randomUUID()}`;
+  await writeSnapshot(temporary, JSON.stringify(capture));
+  await rename(temporary, capturePath);
+  await syncPath(root);
   return publicCapture(capture);
 }
 
@@ -890,7 +979,7 @@ async function writeSnapshot(path: string, value: string | Buffer) {
 }
 
 // Moves embedded images out of a transcript into separate attachment files.
-function imageSeparator(root: string, prefix: string) {
+function imageSeparator(root: string, prefix: string, transferId: string) {
   const images: { file: string; name: string; data: Buffer }[] = [];
   let imageIndex = 0;
   function separateImages(value: unknown): unknown {
@@ -931,7 +1020,8 @@ function imageSeparator(root: string, prefix: string) {
       images.push({ file, name, data: Buffer.from(embedded.data, "base64") });
       return {
         type: item.type === "input_image" ? "input_text" : "text",
-        text: `[Teleport attachment pending: ${name}. It is uploading separately; do not assume it has arrived.]`,
+        // Where Core installs it in the cloud workspace (transfer_destination), so the agent can check for it.
+        text: `[Teleport attachment pending: .cloudroom/teleport/${transferId}/attachment/${name}. It is uploading separately; do not assume it has arrived.]`,
       };
     }
     return Object.fromEntries(

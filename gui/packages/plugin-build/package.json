@@ -19,8 +19,8 @@
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@cloudroom/process-utils": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
     "npm": "11.21.2",
     "saxes": "^6.0.0"
   },
@@ -35,6 +35,6 @@
     "vitest": "^4.1.1"
   },
   "bin": {
-    "bb-plugin-build": "./bin/bb-plugin-build.mjs"
+    "room-plugin-build": "./bin/room-plugin-build.mjs"
   }
 }

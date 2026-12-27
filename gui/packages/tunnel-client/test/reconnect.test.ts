@@ -63,4 +63,27 @@ describe("humanizeTransportError", () => {
       "can't reach host.example — boom",
     );
   });
+
+  it("prefers timeout wording over ECONNRESET and ignores prototype property codes", () => {
+    const resetTimeout = Object.assign(new Error("socket timed out"), {
+      code: "ECONNRESET",
+    });
+    expect(humanizeTransportError(resetTimeout, "host.example")).toBe(
+      "can't reach host.example — timed out",
+    );
+
+    const plainReset = Object.assign(new Error("read ECONNRESET"), {
+      code: "ECONNRESET",
+    });
+    expect(humanizeTransportError(plainReset, "host.example")).toBe(
+      "can't reach host.example — connection reset",
+    );
+
+    const protoCode = Object.assign(new Error("weird error"), {
+      code: "constructor",
+    });
+    expect(humanizeTransportError(protoCode, "host.example")).toBe(
+      "can't reach host.example — weird error",
+    );
+  });
 });

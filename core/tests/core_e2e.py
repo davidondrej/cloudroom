@@ -44,6 +44,8 @@ def fixture_root():
                 shutil.copy2(log, diagnostics / log.name)
             for record in sorted((root / "state").glob("*.record"))[-40:]:
                 shutil.copy2(record, diagnostics / record.name)
+            for wal in sorted((root / "state").glob("*.wal"))[-4:]:
+                shutil.copy2(wal, diagnostics / wal.name)
             raise
 
 
@@ -101,6 +103,8 @@ def reap_test_descendants(owned):
 
 class Service:
     def __init__(self, env, log):
+        if "CLOUDROOM_JOURNAL_WAL" in os.environ and "CLOUDROOM_JOURNAL_WAL" not in env:
+            env = {**env, "CLOUDROOM_JOURNAL_WAL": os.environ["CLOUDROOM_JOURNAL_WAL"]}
         self.env, self.log_path = env, log
         self.process = None
 
@@ -169,10 +173,10 @@ class Service:
             records.extend(page)
             cursor = page[-1]["sequence"]
 
-    def stream(self, sid, after=0):
+    def stream(self, sid, after=0, headers={}):
         connection = http.client.HTTPConnection(self.address, timeout=10)
         connection.request("GET", f"/v1/sessions/{sid}/stream", headers={
-            "Authorization": "Bearer " + self.env["CLOUDROOM_TOKEN"], "Last-Event-ID": str(after)})
+            "Authorization": "Bearer " + self.env["CLOUDROOM_TOKEN"], "Last-Event-ID": str(after), **headers})
         response = connection.getresponse()
         assert response.status == 200
         assert response.getheader("Content-Type").startswith("text/event-stream")
@@ -344,7 +348,7 @@ def main():
             api.down = False
             until(lambda: any(f'{r["run_id"]}-{r["sequence"]}' == denied_id for r in diagnostics()), "diagnostic upload after the API recovers", 30)
             def resource_sample():
-                return next((r for r in diagnostics() if r["kind"] == "resources" and r["cpu_used_percent"] is not None), None)
+                return next((r for r in local_diagnostics() if r["kind"] == "resources" and r["cpu_used_percent"] is not None), None)
             resource = until(resource_sample, "real Linux resource measurements", 30)
             assert 0 <= resource["cpu_used_percent"] <= 100
             assert 0 <= resource["memory_used_bytes"] <= resource["memory_total_bytes"]

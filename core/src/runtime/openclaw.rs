@@ -63,7 +63,12 @@ fn invalid(message: String) -> io::Error {
 }
 
 fn environment(config: &Config) -> String {
-    std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default()
+    let mut env = std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default();
+    if let Some(token) = super::cloudroom_inference::read_token(config) {
+        env.push('\n');
+        env.push_str(&token);
+    }
+    env
 }
 
 /// A stopped Gateway's main thread can exit while its workers still run; it is then a zombie no one reaps.
@@ -180,6 +185,7 @@ async fn ensure(
     connect(&mut command, port, &token);
     // One Gateway serves every session, so it has no single repository to scope the hook to.
     super::strip_ai_co_authors_env(&mut command, None);
+    super::cloudroom_inference::apply_env(&mut command, config);
     // The Mac's chat apps stay on the Mac: a second Gateway would answer them twice.
     command
         .env("OPENCLAW_SKIP_CHANNELS", "1")
@@ -278,6 +284,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
         running().ok_or_else(|| io::Error::other("OpenClaw's Gateway is not running"))?;
     let mut command = child_command(&profile.binary, config);
     connect(&mut command, port, &token);
+    super::cloudroom_inference::apply_env(&mut command, config);
     command.args(["acp", "--no-prefix-cwd"]);
     Ok(command)
 }

@@ -2,9 +2,9 @@ import { Command } from "commander";
 import { threadStatusSchema, threadStatusValues } from "@cloudroom/domain";
 import {
   DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
-  type ThreadWaitTarget,
   ThreadWaitTimeoutError,
   ThreadWaitUnreachableError,
+  type ThreadWaitTarget,
 } from "@cloudroom/sdk";
 import { action, CliExitError } from "../../action.js";
 import { createCliRoomSdk } from "../../client.js";
@@ -21,16 +21,58 @@ import {
 import {
   DEFAULT_CHILDREN_WAIT_POLL_INTERVAL_MS,
   DEFAULT_CHILDREN_WAIT_TIMEOUT_SECONDS,
+  shortWarning,
   waitForChildren,
 } from "./wait-children.js";
 
-interface ThreadWaitCommandOptions {
+interface WaitFlags {
   children?: boolean;
-  status?: string;
   event?: string;
-  timeout?: string;
-  pollInterval?: string;
   json?: boolean;
+  pollInterval?: string;
+  status?: string;
+  timeout?: string;
+}
+
+function resolveParentForChildren(
+  id: string | undefined,
+  opts: WaitFlags,
+): string {
+  if (opts.status || opts.event) {
+    throw new CliExitError(
+      "--children cannot be combined with --status or --event.",
+      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
+    );
+  }
+  const parentId = id ? requireThreadId(id) : resolveContextThreadId();
+  if (!parentId) {
+    throw new CliExitError(
+      "Pass the parent thread ID: this shell has no ROOM_THREAD_ID.",
+      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
+    );
+  }
+  return parentId;
+}
+
+function parseWaitTarget(opts: WaitFlags): ThreadWaitTarget {
+  if (opts.status && opts.event) {
+    throw new CliExitError(
+      "Provide only one of --status or --event.",
+      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
+    );
+  }
+  if (opts.event) {
+    return { kind: "event", eventType: opts.event };
+  }
+  const desired = opts.status ?? "idle";
+  const parsed = threadStatusSchema.safeParse(desired);
+  if (!parsed.success) {
+    throw new CliExitError(
+      `Invalid thread status '${desired}'. Expected one of ${threadStatusValues.join(", ")}.`,
+      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
+    );
+  }
+  return { kind: "status", status: parsed.data };
 }
 
 export function registerWaitCommand(
@@ -61,119 +103,73 @@ export function registerWaitCommand(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string | undefined, opts: ThreadWaitCommandOptions) => {
+      action(async (id: string | undefined, opts: WaitFlags) => {
         const sdk = createCliRoomSdk(getUrl());
         if (opts.children) {
+          const timeoutSec =
+            opts.timeout !== undefined
+              ? parseThreadWaitTimeoutSeconds(opts.timeout)
+              : DEFAULT_CHILDREN_WAIT_TIMEOUT_SECONDS;
+          const pollMs =
+            opts.pollInterval !== undefined
+              ? parseThreadWaitPollIntervalMs(opts.pollInterval)
+              : DEFAULT_CHILDREN_WAIT_POLL_INTERVAL_MS;
           await waitForChildren({
             sdk,
-            parentThreadId: resolveChildrenParentId(id, opts),
-            timeoutMs:
-              (opts.timeout === undefined
-                ? DEFAULT_CHILDREN_WAIT_TIMEOUT_SECONDS
-                : parseThreadWaitTimeoutSeconds(opts.timeout)) * 1000,
-            pollIntervalMs:
-              opts.pollInterval === undefined
-                ? DEFAULT_CHILDREN_WAIT_POLL_INTERVAL_MS
-                : parseThreadWaitPollIntervalMs(opts.pollInterval),
+            parentThreadId: resolveParentForChildren(id, opts),
+            timeoutMs: timeoutSec * 1000,
+            pollIntervalMs: pollMs,
             json: opts.json,
           });
           return;
         }
+
         const threadId = requireThreadId(id);
-        const target = parseThreadWaitTarget(opts);
-        const timeoutSeconds = parseThreadWaitTimeoutSeconds(opts.timeout);
+        const target = parseWaitTarget(opts);
+        const timeoutMs = parseThreadWaitTimeoutSeconds(opts.timeout) * 1000;
         const pollIntervalMs = parseThreadWaitPollIntervalMs(opts.pollInterval);
-        const waitArgs = {
-          threadId,
-          timeoutMs: timeoutSeconds * 1000,
-          pollIntervalMs,
-          ...(target.kind === "status"
-            ? { status: target.status }
-            : { event: target.eventType }),
-        };
-        let result: Awaited<ReturnType<typeof sdk.threads.wait>>;
+
+        let waited: Awaited<ReturnType<typeof sdk.threads.wait>>;
         try {
-          result = await sdk.threads.wait(waitArgs);
-        } catch (error) {
-          if (error instanceof ThreadWaitTimeoutError) {
-            // A thread that went silent says so (#977).
-            const warning = await sdk.threads.output({ threadId }).then(
-              (output) => output.error,
-              () => null,
-            );
+          waited = await sdk.threads.wait({
+            threadId,
+            timeoutMs,
+            pollIntervalMs,
+            ...(target.kind === "status"
+              ? { status: target.status }
+              : { event: target.eventType }),
+          });
+        } catch (err) {
+          if (err instanceof ThreadWaitTimeoutError) {
+            // Append any stall warning on timeout, stripping HTML from upstream error pages (#977, #2601).
+            const note = await sdk.threads
+              .output({ threadId })
+              .then((o) => (o.error ? shortWarning(o.error) : null))
+              .catch(() => null);
             throw new CliExitError(
-              warning ? `${error.message}\n${warning}` : error.message,
+              note ? `${err.message}\n${note}` : err.message,
               THREAD_WAIT_EXIT_CODE_TIMEOUT,
             );
           }
-          if (error instanceof ThreadWaitUnreachableError) {
+          if (err instanceof ThreadWaitUnreachableError) {
             throw new CliExitError(
-              error.message,
+              err.message,
               THREAD_WAIT_EXIT_CODE_UNREACHABLE,
             );
           }
-          throw error;
+          throw err;
         }
 
         if (outputJson(opts, { threadId, matched: true, target })) return;
-        if (!("event" in result)) {
+        if ("event" in waited) {
           console.log(
-            `Thread ${threadId} reached status ${result.target.status}.`,
+            `Thread ${threadId} observed event ${waited.target.eventType} at seq ${waited.event.seq}.`,
           );
           return;
         }
         console.log(
-          `Thread ${threadId} observed event ${result.target.eventType} at seq ${result.event.seq}.`,
+          `Thread ${threadId} reached status ${waited.target.status}.`,
         );
       }),
     );
-}
-
-/** The parent whose children to wait for: the given thread, else the one running the command. */
-function resolveChildrenParentId(
-  id: string | undefined,
-  opts: ThreadWaitCommandOptions,
-): string {
-  if (opts.status || opts.event) {
-    throw new CliExitError(
-      "--children cannot be combined with --status or --event.",
-      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
-    );
-  }
-  const parentThreadId = id ? requireThreadId(id) : resolveContextThreadId();
-  if (parentThreadId) return parentThreadId;
-  throw new CliExitError(
-    "Pass the parent thread ID: this shell has no ROOM_THREAD_ID.",
-    THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
-  );
-}
-
-function parseThreadWaitTarget(
-  opts: ThreadWaitCommandOptions,
-): ThreadWaitTarget {
-  const hasStatus = Boolean(opts.status);
-  const hasEvent = Boolean(opts.event);
-  if (hasStatus && hasEvent) {
-    throw new CliExitError(
-      "Provide only one of --status or --event.",
-      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
-    );
-  }
-
-  if (!hasEvent) {
-    const status = opts.status ?? "idle";
-    const parsed = threadStatusSchema.safeParse(status);
-    if (parsed.success) {
-      return { kind: "status", status: parsed.data };
-    }
-    throw new CliExitError(
-      `Invalid thread status '${status}'. Expected one of ${threadStatusValues.join(", ")}.`,
-      THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
-    );
-  }
-
-  return {
-    kind: "event",
-    eventType: opts.event ?? "",
-  };
 }

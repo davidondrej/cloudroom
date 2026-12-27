@@ -1,4 +1,5 @@
 import type { HostProviderCommand } from "@cloudroom/host-daemon-contract";
+import { CLOUDROOM_COMMANDS } from "@cloudroom/server-contract";
 import { describe, expect, it } from "vitest";
 import { buildCommandListResponse } from "../../../src/services/threads/provider-command-typeahead.js";
 
@@ -108,6 +109,31 @@ describe("buildCommandListResponse", () => {
     ]);
   });
 
+  it("lets a Cloud sandbox skill replace the Mac's same-named catalog and host skills", () => {
+    const response = buildCommandListResponse({
+      commands: [skill("deploy", { origin: "project", description: "Mac" })],
+      includeBuiltinCompact: false,
+      skillCatalog: [
+        {
+          provenance: { kind: "project" },
+          runtimeSource: {
+            kind: "tree",
+            sourceType: "data-dir",
+            name: "deploy",
+            description: "Mac catalog",
+            treeHash: "abc123",
+            entryPath: "SKILL.md",
+          },
+        },
+      ],
+      sandboxCommands: [skill("deploy", { description: "Sandbox" })],
+    });
+
+    expect(
+      response.commands.filter((command) => command.name === "deploy"),
+    ).toEqual([skill("deploy", { description: "Sandbox" })]);
+  });
+
   it("omits the built-in compact row for unsupported providers", () => {
     const response = buildCommandListResponse({
       commands: [],
@@ -124,5 +150,26 @@ describe("buildCommandListResponse", () => {
         argumentHint: null,
       },
     ]);
+  });
+
+  it("lists Cloudroom's /swarm on every harness, in place of Antigravity's own, unless a skill has the name", () => {
+    const list = (providerId: string, commands: HostProviderCommand[] = []) =>
+      buildCommandListResponse({
+        commands,
+        includeBuiltinCompact: false,
+        skillCatalog: [],
+        providerId,
+        cloudroomCommands: CLOUDROOM_COMMANDS,
+      }).commands.filter((command) => command.name === "swarm");
+
+    expect(list("codex")).toEqual([CLOUDROOM_COMMANDS[0]]);
+    expect(list("acp-antigravity")).toEqual([CLOUDROOM_COMMANDS[0]]);
+    expect(list("codex", [skill("swarm")])).toEqual([skill("swarm")]);
+    // Plugin off: Antigravity keeps its own command, and no other harness has one.
+    const off = (providerId: string) =>
+      buildCommandListResponse({ commands: [], includeBuiltinCompact: false, skillCatalog: [], providerId })
+        .commands.filter((command) => command.name === "swarm");
+    expect(off("acp-antigravity")).toMatchObject([{ harness: "acp-antigravity" }]);
+    expect(off("codex")).toEqual([]);
   });
 });

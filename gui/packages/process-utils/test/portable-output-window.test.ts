@@ -14,7 +14,7 @@ it("starts captured-output commands without a console window", async () => {
   const { spawnPortableOutputProcess } = await import("../src/index.js");
   spawnPortableOutputProcess({ command: "git", args: ["--version"] });
   expect(crossSpawn).toHaveBeenCalledWith(
-    "git",
+    expect.stringMatching(/git(\.exe)?$/iu),
     ["--version"],
     expect.objectContaining({ windowsHide: true }),
   );

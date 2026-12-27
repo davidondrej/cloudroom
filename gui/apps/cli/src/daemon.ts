@@ -1,13 +1,9 @@
-import { fetchLocalHostId as fetchSdkLocalHostId } from "@cloudroom/sdk/node";
+import { fetchLocalHostId } from "@cloudroom/sdk/node";
 
-let cachedHostId: string | null | undefined;
+let localHostIdMemo: string | null | undefined;
 
 export async function resolveLocalHostId(): Promise<string> {
-  if (cachedHostId === undefined) {
-    cachedHostId = await fetchSdkLocalHostId();
-  }
-  if (!cachedHostId) {
-    throw new Error("Cannot reach local host daemon. Is it running?");
-  }
-  return cachedHostId;
+  localHostIdMemo ??= await fetchLocalHostId();
+  if (!localHostIdMemo) throw new Error("Cannot reach local host daemon. Is it running?");
+  return localHostIdMemo;
 }

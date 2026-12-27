@@ -1,4 +1,4 @@
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import plugin from "./server.js";
 

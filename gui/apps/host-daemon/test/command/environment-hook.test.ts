@@ -49,7 +49,7 @@ it("streams hook output and cancels the process before the run RPC settles", asy
     ),
   ).rejects.toThrow("cancelled");
   expect(output).toContain("running-hook");
-  expect(output).toContain(".bb-env-setup.sh cancelled");
+  expect(output).toContain(".room-env-setup.sh cancelled");
 });
 
 it("reconciles running and completed hook IDs without executing a second shell", async () => {
@@ -348,7 +348,7 @@ it("skips a teardown, with a note, for an environment set up before hooks were s
   );
   expect(output).toEqual([
     expect.stringContaining(
-      "Skipped .bb-env-teardown.sh: this environment was set up before Cloudroom saved its hooks from Git",
+      "Skipped .room-env-teardown.sh: this environment was set up before Cloudroom saved its hooks from Git",
     ),
   ]);
   await expect(readFile(join(path, "teardown-ran"))).rejects.toThrow();

@@ -1,6 +1,6 @@
 {
   "_comment": "Provider-literal ratchet (G1). Per-file occurrence count of provider-ID references in core. May only go DOWN. Regenerate: node scripts/check-provider-literal-ratchet.mjs --write. Every counted file must have an `allowlist` entry (count, reason, owner, diesAt); the entries are authored by hand and survive --write. Delete this file and the guard when empty.",
-  "total": 86,
+  "total": 82,
   "files": {
     "apps/app/src/components/CodexConnectionPanel.tsx": 2,
     "apps/app/src/components/promptbox/NewThreadComposer.tsx": 1,
@@ -15,9 +15,7 @@
     "apps/server/src/services/cloudroom/teleport.ts": 13,
     "packages/host-daemon-contract/src/commands.ts": 2,
     "apps/server/src/services/threads/thread-edit-message.ts": 1,
-    "packages/config/src/app-managed-config.ts": 4,
-    "packages/scripts/src/commands/archive-codex-tmp-sessions.ts": 1,
-    "packages/scripts/src/lib/seed-perf-fixture.ts": 3
+    "packages/config/src/app-managed-config.ts": 4
   },
   "allowlist": {
     "apps/app/src/components/CodexConnectionPanel.tsx": {
@@ -103,18 +101,6 @@
       "reason": "BUNDLED_PROVIDER_IDS: the legacy `customAcpAgents` reader refuses an agent id that shadows a bundled provider, AND `customModelProviderIdSchema` (live `customModels` config) accepts only a bundled id or an `acp-*` id, so a third-party provider cannot carry custom models today (documented DEBT in the file).",
       "owner": "provider-acp (legacy reader); core config (customModels enum)",
       "diesAt": "the reader with LEGACY_CUSTOM_AGENTS_REMOVED_IN (0.41); the enum when customModels accepts any registered provider id"
-    },
-    "packages/scripts/src/commands/archive-codex-tmp-sessions.ts": {
-      "count": 1,
-      "reason": "ops script for codex temp sessions: names the `codex` executable, not a provider branch.",
-      "owner": "owner-accepted (ops script)",
-      "diesAt": "never (ops script)"
-    },
-    "packages/scripts/src/lib/seed-perf-fixture.ts": {
-      "count": 3,
-      "reason": "perf fixture generator: seeds threads for two providers so the timeline benchmark covers both shapes.",
-      "owner": "owner-accepted (fixture)",
-      "diesAt": "never (fixture)"
     }
   }
 }

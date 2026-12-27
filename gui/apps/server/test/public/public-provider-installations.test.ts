@@ -1,15 +1,21 @@
-import { getHost, updateHost } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getHost,
+  heartbeatSession,
+  setAppSettings,
+  updateHost,
+} from "@cloudroom/db";
 import { setPluginMachineProviderBridge } from "../../src/services/plugins/plugin-machine-provider-registry.js";
 import type {
   HostDaemonOnlineRpcRequestMessage,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
 import { systemProviderInfoSchema } from "@cloudroom/server-contract";
-import { DEFAULT_BB_REQUEST_TIMEOUT_MS } from "@cloudroom/sdk";
+import { DEFAULT_ROOM_REQUEST_TIMEOUT_MS } from "@cloudroom/sdk";
 import {
   validatePluginProviderDeclaration,
   validatePluginMachineProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import { describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
@@ -17,9 +23,19 @@ import {
   aggregateProviderInstallations,
   PROVIDER_INSTALLATION_STATUS_TIMEOUT_MS,
 } from "../../src/services/system/provider-installations.js";
-import { registerHostRpcResponder } from "../helpers/host-rpc.js";
+import {
+  PROVIDER_AUTO_UPDATE_INTERVAL_MS,
+  PROVIDER_AUTO_UPDATE_RECHECK_MS,
+  runProviderAutoUpdates,
+} from "../../src/services/system/provider-auto-update.js";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
+import { PROVIDER_CLI_INSTALL_KEEPALIVE_MS } from "../../src/routes/hosts.js";
+import {
+  type HostRpcHandlerResult,
+  registerHostRpcResponder,
+} from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
-import { seedHostSession } from "../helpers/seed.js";
+import { seedHostSession, seedPrimaryHost } from "../helpers/seed.js";
 import { type TestAppHarness, withTestHarness } from "../helpers/test-app.js";
 
 const API = "/api/v1";
@@ -170,15 +186,19 @@ describe("public provider installation routes", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
+        "acp-dsh",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Claude Code",
         "Codex",
         "Antigravity",
-        "Cursor",
         "Pi",
+        "Hermes Agent",
+        "Cursor",
+        "DeepSeek Harness",
       ]);
       expect(
         responder.requests
@@ -193,7 +213,6 @@ describe("public provider installation routes", () => {
         "acp-omp",
         "acp-grok",
         "acp-fx",
-        "acp-hermes-agent",
         "acp-openclaw",
         "acp-droid",
         "acp-kilo",
@@ -216,8 +235,10 @@ describe("public provider installation routes", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
+        "acp-dsh",
       ]);
     });
   });
@@ -229,11 +250,13 @@ describe("public provider installation routes", () => {
       const { host, session } = seedHostSession(harness.deps, {
         id: "provider-installation-partial-status-host",
       });
+      let claudeFails = true;
       registerHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
         handle: (request) => {
           if (
+            claudeFails &&
             request.command.type === "provider.installation.status" &&
             request.command.providerId === "claude-code"
           ) {
@@ -256,14 +279,18 @@ describe("public provider installation routes", () => {
       expect(Object.keys(body)).toEqual([
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
+        "acp-dsh",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Codex",
         "Antigravity",
-        "Cursor",
         "Pi",
+        "Hermes Agent",
+        "Cursor",
+        "DeepSeek Harness",
       ]);
       expect(warn).toHaveBeenCalledWith(
         {
@@ -273,6 +300,29 @@ describe("public provider installation routes", () => {
         },
         "Failed to load provider installation status; omitting provider",
       );
+
+      // After one good answer, a later failure reports it instead (#2670).
+      claudeFails = false;
+      await harness.app.request(`${API}/hosts/${host.id}/provider-clis/status`);
+      claudeFails = true;
+      const again = (await readJson(
+        await harness.app.request(
+          `${API}/hosts/${host.id}/provider-clis/status`,
+        ),
+      )) as ProviderCliStatusResponse;
+      expect(again["claude-code"]?.installed).toBe(true);
+
+      // An answer older than 5 minutes is not reported.
+      const realNow = Date.now;
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + 6 * 60_000);
+      heartbeatSession(harness.db, session.id, Date.now() + 60_000);
+      const stale = (await readJson(
+        await harness.app.request(
+          `${API}/hosts/${host.id}/provider-clis/status`,
+        ),
+      )) as ProviderCliStatusResponse;
+      vi.restoreAllMocks();
+      expect(stale["claude-code"]).toBeUndefined();
     });
   });
 
@@ -413,7 +463,7 @@ describe("public provider installation routes", () => {
 
     await expect(responsePromise).resolves.toEqual({});
     expect(now).toBe(PROVIDER_INSTALLATION_STATUS_TIMEOUT_MS);
-    expect(now).toBeLessThan(DEFAULT_BB_REQUEST_TIMEOUT_MS);
+    expect(now).toBeLessThan(DEFAULT_ROOM_REQUEST_TIMEOUT_MS);
     expect(statusTimeouts).toHaveLength(expectedStatusRequestCount);
     expect(statusTimeouts.some((timeout) => timeout < COMMAND_TIMEOUT_MS)).toBe(
       true,
@@ -476,6 +526,114 @@ describe("public provider installation routes", () => {
     });
   });
 
+  // undici drops a request with no headers, or no body bytes, for 300s (#4444).
+  it("answers a slow install at once, keeps it alive, and ends with its HTTP error", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-installation-slow-host",
+      });
+      const held = createDeferredPromise<HostRpcHandlerResult>();
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: () => held.promise,
+      });
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      try {
+        const response = await harness.app.request(
+          `${API}/hosts/${host.id}/provider-clis/install`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              provider: "claude-code",
+              actionKind: "install",
+            }),
+          },
+        );
+        expect(response.status).toBe(200);
+        const reader = response
+          .body!.pipeThrough(new TextDecoderStream())
+          .getReader();
+        vi.advanceTimersByTime(PROVIDER_CLI_INSTALL_KEEPALIVE_MS);
+        expect(await reader.read()).toEqual({ done: false, value: "\n" });
+        held.resolve({
+          ok: false,
+          errorCode: "host_offline",
+          errorMessage: "The machine went away",
+        });
+        expect(JSON.parse((await reader.read()).value!)).toEqual({
+          error: {
+            status: 502,
+            body: expect.objectContaining({ code: "host_offline" }),
+          },
+        });
+        expect((await reader.read()).done).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("stops the keepalive, not the install, when the client leaves", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-installation-left-host",
+      });
+      const held = createDeferredPromise<HostRpcHandlerResult>();
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: () => held.promise,
+      });
+      const notified = new Promise<void>((resolve) => {
+        const stop = harness.hub.onChangedMessage((message) => {
+          if (
+            message.entity === "host" &&
+            message.changes.includes("provider-cli-status-changed")
+          ) {
+            stop();
+            resolve();
+          }
+        });
+      });
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      try {
+        const response = await harness.app.request(
+          `${API}/hosts/${host.id}/provider-clis/install`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              provider: "claude-code",
+              actionKind: "install",
+            }),
+          },
+        );
+        await response.body!.cancel();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      held.resolve({
+        ok: true,
+        result: {
+          events: [
+            {
+              type: "completed",
+              provider: "claude-code",
+              exitCode: 0,
+              signal: null,
+              success: true,
+            },
+          ],
+        },
+      });
+      await notified;
+    });
+  });
+
   it("refreshes an installed-only provider after a successful install", async () => {
     await withTestHarness(async (harness) => {
       registerInstallationProviders(
@@ -529,6 +687,196 @@ describe("public provider installation routes", () => {
       expect(await installResponse.text()).toContain('"success":true');
       expect(await listProviderIds()).toContain("installable-agent");
       expect(providerHealthRequests()).toHaveLength(2);
+    });
+  });
+
+  // Each status read can make the host run npm and `claude doctor` (#3070).
+  const upToDate = {
+    ...installationStatus("claude-code"),
+    latestVersion: "1.0.0",
+    installAction: null,
+    needsUpdate: false,
+  };
+  async function withAutoUpdateSweep(
+    status: Omit<ProviderCliStatusResponse[string], "displayName">,
+    run: (
+      sweepAt: (minutes: number) => Promise<string[]>,
+      setAutoUpdate: (providers: string[]) => Promise<() => string[]>,
+    ) => Promise<void>,
+  ) {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-auto-update-host",
+      });
+      setAppSettings(harness.db, {
+        ...getAppSettings(harness.db),
+        providerAutoUpdate: ["claude-code"],
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) =>
+          request.command.type === "provider.installation.status"
+            ? { ok: true, result: status }
+            : {
+                ok: true,
+                result: {
+                  events: [
+                    {
+                      type: "completed",
+                      provider: "claude-code",
+                      exitCode: 1,
+                      signal: null,
+                      success: false,
+                    },
+                  ],
+                },
+              },
+      });
+      // An update notifies once when it starts and once when it ends.
+      let notices = 0;
+      const stop = harness.hub.onChangedMessage((message) => {
+        if (
+          message.entity === "host" &&
+          message.changes.includes("provider-cli-status-changed")
+        )
+          notices++;
+      });
+      const sentSince = (seen: number) => () =>
+        responder.requests.slice(seen).map((request) => request.command.type);
+      const start = Date.now();
+      let clock = start;
+      vi.spyOn(Date, "now").mockImplementation(() => clock);
+      try {
+        await run(
+          async (minutes) => {
+            clock = start + minutes * 60_000;
+            heartbeatSession(harness.db, session.id, clock + 60_000);
+            const [seen, noticed] = [responder.requests.length, notices];
+            await runProviderAutoUpdates(harness.deps);
+            await vi.waitFor(() => expect(notices - noticed).not.toBe(1));
+            return sentSince(seen)();
+          },
+          async (providers) => {
+            const sent = sentSince(responder.requests.length);
+            const put = await harness.app.request(`${API}/settings/general`, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                ...getAppSettings(harness.db),
+                providerAutoUpdate: providers,
+              }),
+            });
+            expect(put.status).toBe(200);
+            return sent;
+          },
+        );
+      } finally {
+        stop();
+        vi.restoreAllMocks();
+      }
+    });
+  }
+
+  it("re-reads an up-to-date provider at most every 30 minutes in the background", async () => {
+    await withAutoUpdateSweep(upToDate, async (sweepAt) => {
+      expect(await sweepAt(0)).toEqual(["provider.installation.status"]);
+      expect(await sweepAt(2)).toEqual([]);
+      const recheck = PROVIDER_AUTO_UPDATE_RECHECK_MS / 60_000;
+      expect(await sweepAt(recheck - 1)).toEqual([]);
+      expect(await sweepAt(recheck)).toEqual(["provider.installation.status"]);
+    });
+  });
+
+  it("still retries a failed background update after two minutes", async () => {
+    await withAutoUpdateSweep(
+      installationStatus("claude-code"),
+      async (sweepAt) => {
+        expect(await sweepAt(0)).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]);
+        expect(
+          await sweepAt(PROVIDER_AUTO_UPDATE_INTERVAL_MS / 60_000 + 1),
+        ).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]);
+      },
+    );
+  });
+
+  it("checks a provider at once when its auto-update is turned back on", async () => {
+    const status = { ...upToDate };
+    await withAutoUpdateSweep(status, async (sweepAt, setAutoUpdate) => {
+      expect(await sweepAt(0)).toEqual(["provider.installation.status"]);
+      await setAutoUpdate([]);
+      Object.assign(status, installationStatus("claude-code"));
+      const sent = await setAutoUpdate(["claude-code"]);
+      await vi.waitFor(() =>
+        expect(sent()).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]),
+      );
+    });
+  });
+
+  it("leaves missing Hermes alone until the user requests installation", async () => {
+    await withTestHarness(async (harness) => {
+      const provider = "acp-hermes-agent";
+      const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
+      const missing = {
+        ...upToDate,
+        executableName: "hermes",
+        executablePath: null,
+        installed: false,
+        installSource: "notInstalled",
+        currentVersion: null,
+        latestVersion: null,
+        installAction: { kind: "install", label: "Install", command: "install.sh" },
+      } as const;
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) =>
+          request.command.type === "provider.installation.status"
+            ? { ok: true, result: missing }
+            : handleProviderInstallationRpc(request),
+      });
+
+      // The old first-launch installer skipped test environments.
+      vi.stubEnv("VITEST", "");
+      vi.stubEnv("NODE_ENV", "production");
+      try {
+        await runProviderAutoUpdates(harness.deps);
+        expect(responder.requests).toHaveLength(0);
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          providerAutoUpdate: [provider],
+        });
+        await runProviderAutoUpdates(harness.deps, host.id);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      const commands = () => responder.requests.map(({ command }) => command);
+      const status = { type: "provider.installation.status", providerId: provider };
+      expect(commands()).toMatchObject([status]);
+
+      const response = await harness.app.request(
+        `${API}/hosts/${host.id}/provider-clis/install`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider, actionKind: "install" }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(commands()).toMatchObject([
+        status,
+        { type: "provider.installation.run", providerId: provider, action: "install" },
+      ]);
     });
   });
 });

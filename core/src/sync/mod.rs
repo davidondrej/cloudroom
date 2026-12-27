@@ -331,7 +331,7 @@ async fn run(
     command
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .args(["-c", WORKER])
+        .args(["-I", "-c", WORKER])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -1,9 +1,8 @@
-import type { MachineEnrollmentService } from "../machines/machine-services.js";
-import type { AiServiceRegistry } from "../ai/ai-service-registry.js";
 import type { DbConnection } from "@cloudroom/db";
 import type {
   DynamicTool,
   PendingInteraction,
+  ProviderRateLimitState,
   Thread,
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -12,12 +11,24 @@ import type {
   HostDaemonContributedEnvEntry,
 } from "@cloudroom/host-daemon-contract";
 import type {
+  PluginAiServices,
+  PluginClaudeSetupTokenRun,
+  PluginInstructionContext,
+  PluginRpcContract,
+} from "@cloudroom/plugin-sdk";
+import type {
   PluginApplyUpdateResult,
   PluginRuntimeStatus,
+  TerminalSession,
 } from "@cloudroom/server-contract";
 import type { ServerLogger } from "../../types.js";
-import type { TelemetryService } from "../system/telemetry.js";
+import type { HostSharedPortCoordinator } from "../../ws/host-shared-ports.js";
 import type { NotificationHub } from "../../ws/hub.js";
+import type { AiServiceRegistry } from "../ai/ai-service-registry.js";
+import type { PendingInteractionLifecycle } from "../interactions/pending-interactions.js";
+import type { MachineEnrollmentService } from "../machines/machine-services.js";
+import type { ProviderRegistryService } from "../providers/provider-registry.js";
+import type { TelemetryService } from "../system/telemetry.js";
 import type { BundledPluginRegistration } from "./builtin-registry.js";
 import type { PluginManifest } from "./manifest.js";
 import type {
@@ -25,8 +36,6 @@ import type {
   PluginBackgroundServiceRecord,
   PluginMentionTrigger,
 } from "./plugin-api.js";
-import type { HostSharedPortCoordinator } from "../../ws/host-shared-ports.js";
-import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import type { PluginHostArtifactRegistry } from "./plugin-host-artifact-registry.js";
 
 type PluginServiceState = "running" | "backoff" | "stopped";
@@ -53,9 +62,12 @@ export interface PluginHostArtifactSnapshot {
   byteLength: number;
   digest: string;
   generation: string;
+  /** Packaged builtins keep loaded bytes in memory so app updates cannot swap them mid-run. */
+  bytes?: Uint8Array<ArrayBuffer>;
 }
 
 export interface PluginServiceDeps {
+  platform?: NodeJS.Platform;
   machineEnrollments?: MachineEnrollmentService;
   db: DbConnection;
   sharedPorts?: Pick<
@@ -72,21 +84,8 @@ export interface PluginServiceDeps {
   pluginHostArtifacts?: PluginHostArtifactRegistry;
   aiServices: AiServiceRegistry;
   onSettingsChanged?: (pluginId: string) => void;
-  /**
-   * Fired after a plugin stops being a registered owner — disabled or
-   * uninstalled, but *not* reloaded. Core state keyed by `plugin:<id>` (queue
-   * rows waiting on it) is cleared here instead of waiting for a sweep.
-   */
   onPluginUnregistered?: (pluginId: string) => void;
-  /**
-   * Backs `bb.experimental_hooks.recheck()`: schedules a re-attempt of
-   * every plugin-queued row. Omitted only by isolated plugin tests, which have
-   * no thread queue — the call is then a no-op, exactly as it was when core
-   * drove this signal itself and no app had registered a listener.
-   */
   requestQueueDrain?: () => void;
-  /** Thread DTO assembly for lifecycle events + plugin-signal broadcast +
-   * the `plugins-changed` system broadcast on lifecycle completion. */
   hub: Pick<
     NotificationHub,
     "getDaemonSessionIdForHost" | "notifyPluginSignal" | "notifySystem"
@@ -94,7 +93,7 @@ export interface PluginServiceDeps {
   logger: ServerLogger;
   telemetry: TelemetryService;
   pendingInteractions?: Pick<
-    import("../interactions/pending-interactions.js").PendingInteractionLifecycle,
+    PendingInteractionLifecycle,
     | "requestPluginInteraction"
     | "interruptPluginInteractions"
     | "setPluginDirectory"
@@ -105,7 +104,6 @@ export interface PluginServiceDeps {
   bundledPlugins?: readonly BundledPluginRegistration[];
   watchBuiltinPluginSources?: boolean;
   loadTimeoutMs?: number;
-  /** How long an install waits for `bb.onInstall` handlers. Defaults to 30s. */
   installHandlerTimeoutMs?: number;
   serviceStopTimeoutMs?: number;
   serviceRestartBaseMs?: number;
@@ -133,10 +131,11 @@ export interface PluginServiceDeps {
     path: string;
   }) => Promise<void>;
   onArtifactMaterialize?: (args: { path: string }) => void;
-  claudeSetupToken?: () => import("@get-bb/plugin-sdk").PluginClaudeSetupTokenRun;
+  claudeSetupToken?: () => PluginClaudeSetupTokenRun;
+  completeInference?: PluginAiServices["complete"];
   callPluginHost?: (args: {
     pluginId: string;
-    contract: import("@get-bb/plugin-sdk").PluginRpcContract;
+    contract: PluginRpcContract;
     method: string;
     input: unknown;
     hostId: string;
@@ -158,7 +157,7 @@ export interface PluginAgentToolContribution {
 
 export interface PluginInstructionContribution {
   pluginId: string;
-  provider: (ctx: import("@get-bb/plugin-sdk").PluginInstructionContext) => string | null;
+  provider: (ctx: PluginInstructionContext) => string | null;
 }
 
 export interface PluginResolvedAgentConfiguration {
@@ -210,8 +209,11 @@ export type PluginMentionResolveResult =
 
 export interface PluginThreadEventEmitter {
   emitThreadEvents(threadId: string): void;
-  emitTerminalInput(
-    terminal: import("@cloudroom/server-contract").TerminalSession,
+  emitTerminalInput(terminal: TerminalSession): void;
+  emitProviderRateLimits(
+    threadId: string,
+    rateLimits: ProviderRateLimitState,
+    observedAtMs: number,
   ): void;
   emitThreadCreated(thread: Thread): void;
   emitThreadActive(thread: Thread): void;
@@ -219,23 +221,16 @@ export interface PluginThreadEventEmitter {
   emitThreadFailed(thread: Thread): void;
   emitThreadArchived(thread: Thread): void;
   emitThreadUnarchived(thread: Thread): void;
+  emitThreadParentChanged(
+    thread: Thread,
+    previousParentThreadId: string | null,
+  ): void;
   emitThreadDeleted(thread: Thread): void;
   emitInteractionPending(thread: Thread, interaction: PendingInteraction): void;
-  /**
-   * Queue lifecycle. The row is already in its new state when these fire; the
-   * DTO is built once and shared by every listener, exactly like the thread
-   * events above.
-   */
   emitMessageQueued(entry: ThreadQueuedMessage): void;
   emitMessageDispatched(entry: ThreadQueuedMessage): void;
   emitMessageCancelled(entry: ThreadQueuedMessage): void;
-  /**
-   * A turn on this thread failed and the thread has already landed in `error`.
-   * Takes the id alone: the payload is read from the failed turn's own records,
-   * and only when a plugin is listening.
-   */
   emitTurnFailed(threadId: string): void;
-  /** While plugins start, settles once the failed turns held meanwhile have reached their handlers; null otherwise. */
   turnFailuresSettled(): Promise<void> | null;
 }
 

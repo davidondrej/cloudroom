@@ -320,12 +320,35 @@ retryable }`. The runtime acts on the kind and never matches error text.
 is one shape for every provider: `path` is an absolute skills directory, one
 subdirectory per listed skill (`<path>/<name>/SKILL.md`). The bridge maps it
 to its provider's own layout. The runtime sends it **only to a bridge whose
-handshake declares `skills: { configure: true }`**, once per process, before
+handshake declares `skills: { configure: true }`**, once per process before
 the first thread command; a bridge that declares nothing never receives it
 and runs without injected skills, so a bridge that answers unknown methods
 with `METHOD_NOT_FOUND` still starts threads. The runtime never probes.
 Conformance rule `skills/configure-declared` pins both directions: declared →
 the request must succeed; undeclared → the request must be refused.
+
+**Re-send (#4264).** The catalog can differ by provider (Codex adds its own
+provider skill). When a thread's catalog differs from what its provider's
+bridges have while the runtime is busy, the host daemon keeps the runtime and
+the runtime sends that provider's new roots to that provider's bridges only:
+running ones now, one re-send at a time, and later ones at start. Other
+providers' bridges keep theirs, and an unchanged catalog sends nothing. An idle
+runtime is still replaced instead. The host daemon keeps every catalog it sent
+on disk while the runtime runs, since older chats still use them. A failed
+re-send is not recorded as sent: the host daemon logs it once per catalog and
+sends it again on the next turn. What each bridge does with a re-send:
+
+- **Claude Code:** new threads load the new roots as plugins. Running threads
+  keep the plugins they started with, and a selected skill found only in the
+  new roots is loaded from there. A re-send whose plugin wrappers cannot all
+  be built fails, and new threads keep the previous roots.
+- **Codex:** saves the new roots for new threads first, then sets them on each
+  running thread in turn (`skills/extraRoots/set`). If one fails, the re-send
+  fails there: new threads and the running threads before it have the new
+  roots, and that thread and the ones after it keep their old roots.
+- **ACP and Pi:** store the new roots for new threads and never fail a
+  re-send; running threads keep theirs. ACP keeps every skill folder it was
+  given readable in accept-edits.
 
 ### Recovery hints
 
@@ -453,10 +476,13 @@ it:
    hung thread. After a much longer bound the runtime stops the thread, then
    fails the run (`provider_turn_start_failed`). A bridge `error`
    notification fails a pending start at once. `thread retry` resends it.
-   A started turn with no event for 10 minutes, and no running command, tool
-   call, pending request, or background work, gets one `provider_turn_silent`
-   warning per silence; the turn stays open (#977). `willRetry` errors count
-   as silence, and the warning names how many came and the last (#1853).
+   A started turn with no event for 10 minutes, and no open tool item
+   (command, tool call, file change or read, search, web, or image),
+   pending request, or background work, gets one
+   `provider_turn_silent` warning per silence; the turn stays open (#977).
+   `willRetry` errors count as silence, and the warning names how many came
+   and the last (#1853). A `thread/delta` with no deltas is a heartbeat: a
+   tool still runs, so it counts as activity and adds nothing (#3600).
 5. `thread/stop` semantics follow its `intent`: `interrupt` settles the
    active turn as interrupted (the bridge emits the settling deltas —
    `turn.boundary { interrupted }` plus explicit closes for provider-owned
@@ -594,7 +620,7 @@ must not leak their own inherited env downward (#1366, #1545).
 
 ## Record mode
 
-Set `BB_PROVIDER_BRIDGE_RECORD_DIR` to a directory and every bridge process
+Set `ROOM_PROVIDER_BRIDGE_RECORD_DIR` to a directory and every bridge process
 tees the lines that cross its two boundaries into NDJSON files. The bootstrap
 (`bridge-worker-entry.ts`) records the runtime wire for every bridge, first-
 or third-party. A bridge that spawns its provider child records the provider
@@ -623,43 +649,19 @@ appends the provider id, so a daemon started with it writes
 `BB_*` allowlist both strip the variable from provider children, so a
 recorded provider never records itself.
 
-Recordings are the input of the parity harness
-(`packages/provider-bridge-protocol/src/testing/parity.ts`): the provider
-lanes replay into a fake child (`replay-provider-child.mjs`, for which the
-recording is the script), the runtime lanes replay into a bridge, and two
-checkouts are diffed on the assembled events and projected rows with
-`pnpm parity --old <checkout> --new .` (`@cloudroom/provider-parity`). Each leg
-assembles and projects with its own checkout's code. Differences a migration
-PR intends go in `recordings/parity-allowlist.json` with the PR and reason;
-an entry that masks nothing is reported stale and fails the run.
-
 Redacted recordings live under `packages/provider-bridge-protocol/recordings`,
 one `<provider>/<cell>` directory per live-QA matrix cell with a
 `manifest.json` (provider, cell, CLI version, date, what the session did);
 `scripts/provider-recordings/redact.mjs` and `package-cells.mjs` produce
 them. `recordings/row-counts.json` pins each cell's event, row,
-`provider/unhandled`, and grammar-drop counts; `parity.self.test.ts` checks
-the pins and replays every cell through the current bridge on each commit,
-and `UPDATE_PARITY_ROW_COUNTS=1` rewrites the pins deliberately. Raw
-recordings stay out of git.
-
-A recording is never rewritten. When a bridge change alters what the bridge
-emits for a recording, `pnpm --filter @cloudroom/provider-parity rerecord
-[--plan-with <recording-time checkout>]` writes the bridge's current output
-to `bridge→runtime.current.ndjson` beside the recorded lane; the self-suite
-pins and compares against that file when it exists, while `pnpm parity`
-still paces a pre-migration leg from the recorded lane (and the current leg
-from the current one). `pnpm parity --dump-dir <dir>` writes both legs'
-normalized event and row lists per cell, for allowlist entries that must
-name a list index. Re-recorded lanes pass through `redact.mjs` before they
-are written. The committed current lanes are the v3 bridges' output for the
-v2 recordings: the stack's assembler reads only v3, so every replayable cell
-carries one, and they assemble to the same pinned counts as the recordings.
+`provider/unhandled`, and grammar-drop counts;
+`apps/server/test/recorded-row-counts.test.ts` checks the pins against the
+committed recordings, and `UPDATE_PARITY_ROW_COUNTS=1` rewrites the pins
+deliberately. Raw recordings stay out of git.
 
 The conformance kit runs the same recordings as its recorded-traffic
 scenario set: `checkRecordedCellReplay` replays a bridge's cells and
-`checkRecordedCellReplay` reports `recorded/<cell>/{replays,
-events-schema-valid, grammar, turn-lifecycle, not-empty}` per cell. Each
-first-party bridge has a `bridge.recorded-conformance.test.ts` beside its
-scripted suite, so conformance reflects the real dialect as well as the
-protocol.
+reports `recorded/<cell>/{replays, events-schema-valid, grammar,
+turn-lifecycle, not-empty}` per cell. Each first-party bridge has a
+`bridge.recorded-conformance.test.ts` beside its scripted suite, so
+conformance reflects the real dialect as well as the protocol.

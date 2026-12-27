@@ -12,33 +12,38 @@ const MENU_NAV_KEYS = new Set([
 export const MENU_ITEM_LAST_HOVERED_CLASS =
   "data-[last-hovered]:bg-state-hover data-[last-hovered]:text-foreground";
 
-interface MenuHoverContextValue {
-  lastHoveredId: string | null;
-  setLastHovered: (id: string) => void;
-  clearLastHovered: () => void;
+interface HoverStore {
+  get: () => string | null;
+  set: (id: string | null) => void;
+  subscribe: (listener: () => void) => () => void;
 }
 
-const MenuHoverContext = React.createContext<MenuHoverContextValue>({
-  lastHoveredId: null,
-  setLastHovered: () => {},
-  clearLastHovered: () => {},
-});
+function createHoverStore(): HoverStore {
+  let current: string | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set(next) {
+      if (current === next) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const MenuHoverContext = React.createContext<HoverStore | null>(null);
+const noopSubscribe = () => () => {};
+const getServerSnapshot = () => false;
 
 export function MenuHoverProvider({ children }: { children: React.ReactNode }) {
-  const [lastHoveredId, setLastHoveredId] = React.useState<string | null>(null);
-  const value = React.useMemo<MenuHoverContextValue>(
-    () => ({
-      lastHoveredId,
-      setLastHovered: setLastHoveredId,
-      clearLastHovered: () => setLastHoveredId(null),
-    }),
-    [lastHoveredId],
-  );
-  return (
-    <MenuHoverContext.Provider value={value}>
-      {children}
-    </MenuHoverContext.Provider>
-  );
+  const [store] = React.useState(createHoverStore);
+  return <MenuHoverContext value={store}>{children}</MenuHoverContext>;
 }
 
 export interface MenuItemHoverProps {
@@ -57,29 +62,32 @@ export function useMenuItemHover(handlers?: MenuItemHoverHandlers): {
   hoverProps: MenuItemHoverProps;
 } {
   const id = React.useId();
-  const { lastHoveredId, setLastHovered, clearLastHovered } =
-    React.useContext(MenuHoverContext);
-  const isLastHovered = lastHoveredId === id;
-
-  const handlersRef = React.useRef(handlers);
-  handlersRef.current = handlers;
-
-  const onPointerEnter = React.useCallback(
-    (event: React.PointerEvent) => {
-      handlersRef.current?.onPointerEnter?.(event);
-      setLastHovered(id);
-    },
-    [id, setLastHovered],
+  const store = React.useContext(MenuHoverContext);
+  const isLastHovered = React.useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    () => (store ? store.get() === id : false),
+    getServerSnapshot,
   );
 
-  const onKeyDown = React.useCallback(
-    (event: React.KeyboardEvent) => {
-      handlersRef.current?.onKeyDown?.(event);
-      if (MENU_NAV_KEYS.has(event.key)) {
-        clearLastHovered();
-      }
+  const handlersRef = React.useRef(handlers);
+  React.useInsertionEffect(() => {
+    handlersRef.current = handlers;
+  }, [handlers]);
+
+  const onPointerEnter = React.useCallback<React.PointerEventHandler>(
+    (event) => {
+      handlersRef.current?.onPointerEnter?.(event);
+      store?.set(id);
     },
-    [clearLastHovered],
+    [id, store],
+  );
+
+  const onKeyDown = React.useCallback<React.KeyboardEventHandler>(
+    (event) => {
+      handlersRef.current?.onKeyDown?.(event);
+      if (MENU_NAV_KEYS.has(event.key)) store?.set(null);
+    },
+    [store],
   );
 
   return {

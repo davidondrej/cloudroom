@@ -1,68 +1,70 @@
 import {
   createContext,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ReactNode,
-  useContext,
 } from "react";
-import type { BbNavigate } from "@get-bb/plugin-sdk";
+import type { RoomNavigate } from "@cloudroom/plugin-sdk";
 
 export type PluginThreadPanelOpenHandler = (
-  options: Parameters<BbNavigate["openThreadPanel"]>[0] & {
+  options: Parameters<RoomNavigate["openThreadPanel"]>[0] & {
     pluginId: string;
   },
 ) => boolean;
 
-const PluginThreadPanelNavigationContext =
+const ThreadPanelOpenHandlerContext =
   createContext<PluginThreadPanelOpenHandler | null>(null);
+
+const activeOpenerStack = new Map<symbol, PluginThreadPanelOpenHandler>();
 
 export function PluginThreadPanelNavigationProvider({
   children,
   openThreadPanel,
 }: {
   children: ReactNode;
-  openThreadPanel: PluginThreadPanelOpenHandler;
+  openThreadPanel: PluginThreadPanelOpenHandler | null;
 }) {
   return (
-    <PluginThreadPanelNavigationContext.Provider value={openThreadPanel}>
+    <ThreadPanelOpenHandlerContext.Provider value={openThreadPanel}>
       {children}
-    </PluginThreadPanelNavigationContext.Provider>
+    </ThreadPanelOpenHandlerContext.Provider>
   );
 }
 
 export function usePluginThreadPanelOpenHandler(): PluginThreadPanelOpenHandler | null {
-  return useContext(PluginThreadPanelNavigationContext);
+  return useContext(ThreadPanelOpenHandlerContext);
 }
-
-const focusedOpeners = new Map<symbol, PluginThreadPanelOpenHandler>();
 
 export function usePublishThreadPanelOpener(
   openThreadPanel: PluginThreadPanelOpenHandler,
   isActive: boolean,
 ): void {
-  const handlerRef = useRef(openThreadPanel);
+  const latestHandlerRef = useRef(openThreadPanel);
   useLayoutEffect(() => {
-    handlerRef.current = openThreadPanel;
+    latestHandlerRef.current = openThreadPanel;
   }, [openThreadPanel]);
-  const tokenRef = useRef<symbol | null>(null);
-  tokenRef.current ??= Symbol("thread-panel-opener");
+
+  const [registrationToken] = useState(() => Symbol("thread-panel-opener"));
+
   useEffect(() => {
-    const token = tokenRef.current;
-    if (token === null || !isActive) return;
-    focusedOpeners.set(token, (options) => handlerRef.current(options));
+    if (!isActive) return;
+    activeOpenerStack.set(registrationToken, (options) =>
+      latestHandlerRef.current(options),
+    );
     return () => {
-      focusedOpeners.delete(token);
+      activeOpenerStack.delete(registrationToken);
     };
-  }, [isActive]);
+  }, [isActive, registrationToken]);
 }
 
 export function getActiveThreadPanelOpener(): PluginThreadPanelOpenHandler | null {
-  let active: PluginThreadPanelOpenHandler | null = null;
-  for (const opener of focusedOpeners.values()) active = opener;
-  return active;
+  const registered = Array.from(activeOpenerStack.values());
+  return registered.length > 0 ? registered[registered.length - 1] : null;
 }
 
 export function resetActiveThreadPanelOpenerForTest(): void {
-  focusedOpeners.clear();
+  activeOpenerStack.clear();
 }

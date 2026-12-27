@@ -52,6 +52,7 @@ function seedThreadWithEarlyHeadState(
   thread: Thread,
   turns: number,
   itemsPerTurn: number,
+  hiddenTurn?: number,
 ): void {
   const events: Parameters<typeof insertEvents>[2] = [];
   let sequence = 0;
@@ -73,7 +74,17 @@ function seedThreadWithEarlyHeadState(
         request: { method: "turn/start", params: {} },
         requestId: clientRequestId,
         senderThreadId: null,
-        input: [{ type: "text", text: `Message ${turn}`, mentions: [] }],
+        input:
+          turn === hiddenTurn
+            ? [
+                { type: "text", text: "Continue", visibility: "agent-only" },
+                {
+                  type: "localFile",
+                  path: "/tmp/h.md",
+                  visibility: "agent-only",
+                },
+              ]
+            : [{ type: "text", text: `Message ${turn}`, mentions: [] }],
         target: turn === 1 ? { kind: "thread-start" } : { kind: "new-turn" },
         execution,
       }),
@@ -231,6 +242,25 @@ describe("timeline head state under a budgeted window", () => {
 
     expect(unbudgeted.activeWorkflows).toHaveLength(1);
     expect(budgeted.activeWorkflows).toHaveLength(1);
+  });
+
+  it("keeps the latest page and its cursor when a hidden turn outgrows the budget", () => {
+    const { db, thread } = setup();
+    seedThreadWithEarlyHeadState(db, thread, 3, 60, 3);
+
+    const budgeted = buildThreadTimelineWithProfile(db, thread, {
+      completedTurnDisplay: "collapse",
+      ...baseOptions,
+      eventBudget: 50,
+    }).response;
+
+    // Early head state can't swallow the hidden turn, and the page stays on it (#3624).
+    expect(budgeted.rows.length).toBeGreaterThan(0);
+    expect(new Set(budgeted.rows.map((row) => row.turnId))).toEqual(
+      new Set(["turn-3"]),
+    );
+    expect(budgeted.timelinePage.hasOlderRows).toBe(true);
+    expect(budgeted.timelinePage.olderCursor).not.toBeNull();
   });
 
   it("still reports no head state when the thread never set any", () => {

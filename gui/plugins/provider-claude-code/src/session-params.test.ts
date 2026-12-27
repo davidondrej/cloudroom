@@ -15,7 +15,7 @@ const EXECUTION_CONTEXT = {
   memoryEnabled: false,
   providerSubagentsEnabled: false,
   instructions: "Session instructions",
-  envVars: { BB_TEST: "1" },
+  envVars: { ROOM_TEST: "1" },
   permissionMode: "accept-edits",
   permissionScope: "workspace",
   approvalReviewer: "user",
@@ -88,7 +88,7 @@ describe("buildClaudeSessionParams", () => {
       model: "claude-sonnet-5",
       reasoningLevel: "high",
       disallowedTools: ["WebSearch"],
-      config: { envVars: { BB_TEST: "1" } },
+      config: { envVars: { ROOM_TEST: "1" } },
     });
     expect(params.baseInstructions).toContain("Session instructions");
   });
@@ -188,6 +188,27 @@ describe("claude session workspace-write roots", () => {
     expect(params).toMatchObject({
       additionalWorkspaceWriteRoots: EXTRA_WORKSPACE_WRITE_ROOTS,
     });
+  });
+
+  it("marks the daemon's repo skill root as a project plugin (#4258)", () => {
+    const params = buildClaudeSessionParams({
+      threadId: "bb-thread-1",
+      cwd: "/tmp/worktree",
+      instructionMode: "append",
+      options: toWireOptionsWithRoots({
+        policy: WORKSPACE_ACCEPT_EDITS_POLICY,
+        additionalWorkspaceWriteRoots: [],
+      }),
+      skillRoots: [
+        { id: "global-skills:abc", localPluginPath: "/tmp/global" },
+        { id: "project-skills:abc", localPluginPath: "/tmp/repo" },
+      ],
+    });
+
+    expect(params.plugins).toEqual([
+      { type: "local", path: "/tmp/global" },
+      { type: "local", path: "/tmp/repo", project: true },
+    ]);
   });
 
   it("omits empty workspace-write roots", () => {

@@ -8,7 +8,7 @@ export default defineWorkspaceTestConfig({
     silent: "passed-only",
     projects: sharedWorkerProjects({
       pkgDir: __dirname,
-      name: "bb-plugin-provider-claude-code",
+      name: "room-plugin-provider-claude-code",
       include: ["src/**/*.test.ts"],
     }),
   },

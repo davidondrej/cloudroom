@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { Provider, SwitchWhere } from "./contract.js";
 
 /**
@@ -12,7 +12,9 @@ export type AddStep = "login" | "token" | "device" | "key";
 
 const SNAPSHOT_DAY = "telemetry-snapshot-day:v1";
 const CODES: [RegExp, string][] = [
-  [/same Claude account|different Claude account|^Approve with/i, "different_account"],
+  // First: its text says "terminal", which would read as login_not_started.
+  [/Couldn't read this computer's Claude login/i, "mac_login_unreadable"],
+  [/same Claude account|different Claude account|Signed in as .+, expected /i, "different_account"],
   [/expired/i, "expired"],
   [/up to \d+ accounts/i, "max_accounts"],
   [/API key/i, "bad_key"],
@@ -27,11 +29,19 @@ const CODES: [RegExp, string][] = [
 
 /** A fixed code for an error: the message itself may hold an email. */
 export function errorCode(error: unknown): string {
+  const coded =
+    error &&
+    typeof error === "object" &&
+    "telemetryCode" in error &&
+    typeof error.telemetryCode === "string"
+      ? error.telemetryCode
+      : null;
+  if (coded) return coded;
   const message = error instanceof Error ? error.message : String(error ?? "");
   return CODES.find(([pattern]) => pattern.test(message))?.[1] ?? "other";
 }
 
-export function accountTelemetry(room: BbPluginApi) {
+export function accountTelemetry(room: RoomPluginApi) {
   const capture = (name: string, properties: Record<string, Value>) => {
     try {
       room.experimental_telemetry.capture(name, properties);

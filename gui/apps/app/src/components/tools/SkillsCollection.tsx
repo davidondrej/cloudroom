@@ -20,10 +20,7 @@ import {
   ResourceDetailIncludesSection,
 } from "@cloudroom/shared-ui/resource-list";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
 import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
 import { ProvenancePill } from "@/components/tools/ProvenancePill";
 import { SkillDetailView } from "@/components/tools/SkillDetailView";
@@ -35,17 +32,17 @@ import {
 } from "@/components/tools/skill-taxonomy";
 import type { ProviderInfo } from "@cloudroom/domain";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
 
-type ResourceProviderFilter = "bb" | SkillProvider;
+type ResourceProviderFilter = "room" | SkillProvider;
 export type ProviderRoster = ReadonlyMap<string, ProviderInfo>;
-type ResourceSkillSourceFilter = "included" | "bb-official" | "user";
+type ResourceSkillSourceFilter = "included" | "room-official" | "user";
 type ResourceSortDirection = "asc" | "desc";
 
 const RESOURCE_SKILL_SOURCE_FILTERS: readonly ResourceSkillSourceFilter[] = [
   "included",
-  "bb-official",
+  "room-official",
   "user",
 ];
 
@@ -63,27 +60,27 @@ function providerLabel(
 }
 
 function skillProviderFilterId(skill: SkillSummary): ResourceProviderFilter {
-  return skill.provider ?? "bb";
+  return skill.provider ?? "room";
 }
 
 function providerFilterLabel(
   provider: ResourceProviderFilter,
   providerRoster: ProviderRoster,
 ): string {
-  return provider === "bb"
+  return provider === "room"
     ? "Cloudroom"
     : providerLabel(provider, providerRoster);
 }
 
 function skillSourceFilterId(skill: SkillSummary): ResourceSkillSourceFilter {
-  if (skill.scope === "bb-builtin") return "bb-official";
+  if (skill.scope === "room-builtin") return "room-official";
   if (skill.scope === "plugin") return "included";
   return "user";
 }
 
 function skillSourceFilterLabel(source: ResourceSkillSourceFilter): string {
   switch (source) {
-    case "bb-official":
+    case "room-official":
       return "Cloudroom Official";
     case "included":
       return "Included in plugin";
@@ -95,7 +92,7 @@ function skillSourceFilterLabel(source: ResourceSkillSourceFilter): string {
 function isResourceSkillSourceFilter(
   value: string,
 ): value is ResourceSkillSourceFilter {
-  return value === "included" || value === "bb-official" || value === "user";
+  return value === "included" || value === "room-official" || value === "user";
 }
 
 function isResourceProviderFilter(
@@ -145,7 +142,7 @@ export function SkillProvenanceTooltip({
     <span className="inline-flex items-center gap-1.5">
       <span>{prefix}</span>
       <span
-        data-provider-icon={providerId ?? "bb"}
+        data-provider-icon={providerId ?? "room"}
         aria-hidden="true"
         className="flex size-3.5 shrink-0 items-center justify-center"
       >
@@ -274,7 +271,7 @@ function skillMutationDisabledReason(
   skill: SkillSummary,
   providerRoster: ProviderRoster,
 ): string {
-  if (skill.scope === "bb-builtin") return "Built-in skill";
+  if (skill.scope === "room-builtin") return "Built-in skill";
   if (skill.scope === "plugin") return "Bundled with plugin";
   return `Bundled with ${providerLabel(skill.provider, providerRoster)}`;
 }
@@ -323,7 +320,7 @@ function SkillRow({
         }
         title={skill.name}
         titleMeta={
-          skill.scope === "bb-builtin" ? (
+          skill.scope === "room-builtin" ? (
             <ProvenancePill label="Cloudroom Official" />
           ) : skill.scope === "plugin" ? (
             <ProvenancePill
@@ -418,13 +415,13 @@ export function SkillsOverview({
   }, [groups]);
   const providerOptions = useMemo(() => {
     const present = new Set<ResourceProviderFilter>([
-      "bb",
+      "room",
       ...providerCounts.keys(),
       ...providerFilters,
     ]);
     const ordered = [...present].sort((left, right) =>
-      left === "bb" || right === "bb"
-        ? Number(left !== "bb") - Number(right !== "bb")
+      left === "room" || right === "room"
+        ? Number(left !== "room") - Number(right !== "room")
         : providerFilterLabel(left, providerRoster).localeCompare(
             providerFilterLabel(right, providerRoster),
           ),
@@ -433,7 +430,7 @@ export function SkillsOverview({
       id: provider,
       label: providerFilterLabel(provider, providerRoster),
       leading:
-        provider === "bb" ? (
+        provider === "room" ? (
           <RoomLogo className="size-4" />
         ) : (
           <ProviderLogo
@@ -472,10 +469,10 @@ export function SkillsOverview({
       if (skill !== undefined) rows.push({ group, skill });
     }
     return rows.sort((left, right) => {
-      if (providerFilters.length === 1 && providerFilters[0] === "bb") {
+      if (providerFilters.length === 1 && providerFilters[0] === "room") {
         const officialResult =
-          Number(left.skill.scope !== "bb-builtin") -
-          Number(right.skill.scope !== "bb-builtin");
+          Number(left.skill.scope !== "room-builtin") -
+          Number(right.skill.scope !== "room-builtin");
         if (officialResult !== 0) return officialResult;
       }
       const base = left.group.name.localeCompare(right.group.name);
@@ -559,7 +556,6 @@ export function SkillsOverview({
               leading={toolbarLeading}
               action={
                 <CreateWithTemplatesButton
-                  kind="skill"
                   label="New skill"
                   onCreate={onCreateSkill}
                 />
@@ -751,7 +747,7 @@ export function SkillDetailDialogView({
       title={skill.name}
       path={skill.filePath}
       titleBadge={
-        skill.scope === "bb-builtin"
+        skill.scope === "room-builtin"
           ? {
               label: "Cloudroom Official",
               tooltip: "Ships with Cloudroom",
@@ -816,21 +812,30 @@ export function SkillDetailDialogView({
       }
       overflowMenu={headerActions}
       footer={
-        <ConfirmDeleteDialog
+        <PrintDialog
           open={confirmingDelete}
           onOpenChange={(open) => {
             if (!isDeleting) setConfirmingDelete(open);
           }}
+          testId="delete-skill-print"
         >
-          <ConfirmDeleteDialogContent
-            title="Delete skill?"
-            description={`Delete "${skill.name}" from its current location? This cannot be undone.`}
-            confirmLabel="Delete skill"
-            pending={isDeleting}
-            onConfirm={onDelete}
-            onCancel={() => setConfirmingDelete(false)}
-          />
-        </ConfirmDeleteDialog>
+          {confirmingDelete ? (
+            <Print
+              source="this can't be undone"
+              action={isDeleting ? "Deleting skill" : "Delete skill"}
+              name={skill.name}
+              what="Deletes its folder. Agents lose this copy."
+              icon="Zap"
+              removes
+              pending={isDeleting ? "Deleting…" : null}
+              approve={{ label: "Delete", onClick: onDelete }}
+              decline={{
+                label: "Cancel",
+                onClick: () => setConfirmingDelete(false),
+              }}
+            />
+          ) : null}
+        </PrintDialog>
       }
     />
   );

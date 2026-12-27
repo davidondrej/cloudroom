@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  applyTimelineDelta,
-  computeTimelineRowDelta,
-  type TimelineRow,
-} from "../src/thread-timeline.js";
+import { applyTimelineDelta, computeTimelineRowDelta, type TimelineRow } from "../src/timeline.js";
 
 function row(id: string, sourceSeqStart: number, title = "t"): TimelineRow {
   return {

@@ -205,6 +205,66 @@ describe("createServerClient", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it("refetches a dropped attachment only while its session lasts (#2858)", async () => {
+    let sessionId = "session-1";
+    const fetchFn = vi.fn<FetchFn>(async (input) => {
+      if (fetchFn.mock.calls.length === 1) throw new TypeError("fetch failed");
+      expect(new URL(String(input)).searchParams.get("sessionId")).toBe(
+        "session-1",
+      );
+      return new Response("attachment-body", { status: 200 });
+    });
+    const client = createServerClient({
+      fetchFn,
+      getSessionId: () => sessionId,
+      hostKey: "host-key",
+      logger: createLogger(),
+      serverUrl: "https://bb.example.test",
+    });
+    const args = {
+      expectedSizeBytes: 15,
+      maxBytes: 25,
+      projectId: "project-1",
+      threadId: "thread-1",
+      path: "network-tab.har",
+    };
+
+    const attachment = await client.fetchProjectAttachment(args);
+    expect(Buffer.from(attachment.bytes).toString("utf8")).toBe(
+      "attachment-body",
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+
+    // The host reconnects during the wait: the old session's command must fail.
+    fetchFn.mockClear();
+    fetchFn.mockImplementationOnce(async () => {
+      sessionId = "session-2";
+      throw new TypeError("fetch failed");
+    });
+    await expect(client.fetchProjectAttachment(args)).rejects.toThrow(
+      "Server session closed",
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    // A command whose session already closed sends no GET at all.
+    fetchFn.mockClear();
+    const signal = AbortSignal.abort(new Error("Server session closed"));
+    await expect(
+      client.fetchProjectAttachment({ ...args, signal }),
+    ).rejects.toThrow("Server session closed");
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    // A close during a pending caller proof rejects without waiting for it.
+    fetchFn.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const pending = new AbortController();
+    const proofWait = client.fetchProjectAttachment({
+      ...args,
+      signal: pending.signal,
+    });
+    pending.abort(new Error("Server session closed"));
+    await expect(proofWait).rejects.toThrow("Server session closed");
+  });
+
   it("fetches and parses a skill tree over authenticated LAN HTTP", async () => {
     const treeHash = "a".repeat(64);
     const fetchFn = vi.fn<FetchFn>(async (input, init) => {

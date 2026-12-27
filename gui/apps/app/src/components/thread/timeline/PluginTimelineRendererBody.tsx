@@ -3,7 +3,7 @@ import type { JsonValue } from "@cloudroom/domain";
 import type {
   PluginTimelineRendererProps,
   PluginTimelineRendererRow,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { TimelineViewWorkRow } from "@cloudroom/thread-view";
 import { PluginSlotMount } from "../../plugin/PluginSlotMount.js";
 import {
@@ -11,8 +11,8 @@ import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginTimelineRendererSlot,
-} from "@/lib/plugin-slots";
-import { resolveTimelineRenderer } from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/slots";
+import { resolveTimelineRenderer } from "@/lib/plugins/resolvers";
 import { useThreadProvider } from "../thread-provider-context.js";
 
 export type PluginRenderableWorkRow = Extract<

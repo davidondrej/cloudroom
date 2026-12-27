@@ -12,12 +12,18 @@
   thread in `error`; `--turn <requestId>` asserts which turn you mean and fails
   when the thread has moved on. It errors when the thread has not failed or
   `--turn` names a different turn (409 `no_failed_turn`), and when that turn
-  already has a retry queued (`retry_already_queued`). Add `--send-at <when>` to
+  already has a retry queued (`retry_already_queued`). It refuses a turn whose
+  agent rejected its model as unknown (409 `model_rejected`, naming the agent
+  and model): send the message again with a model that agent has. Add `--send-at <when>` to
   queue the retry on the clock (same `<when>` grammar as `room-cli thread tell
 --send-at`); without it the retry is attempted now and may still queue behind
   a busy thread or a plugin's dispatch hook. `--reason <text>` labels the queued
-  row. The SDK equivalent is `sdk.threads.retry({ threadId, turnRequestId?,
-sendAt?, reason? })`.
+  row. `--fresh-session` recovers a Local Codex thread whose latest failure is
+  a lost session (`no rollout found for thread id`), like the app's "Start
+  fresh with the history": the new session keeps the transcript but not earlier
+  tool output. It runs now, so it can't be combined with `--send-at`. The SDK
+  equivalent is `sdk.threads.retry({ threadId, turnRequestId?, sendAt?,
+reason?, freshSession? })`.
 - Cloud threads have no `thread retry`: retry a rejected start with `room-cli cloud retry-start <id>`; otherwise check `thread show` and `thread output` first, and send a follow-up only if work is really unfinished.
 - A follow-up carries a thread's first prompt only if setup failed before the
   workspace was ready and the thread wasn't stopped. `room-cli thread retry`
@@ -31,7 +37,7 @@ sendAt?, reason? })`.
   cancels pending automatic retries. On an idle Local thread it then also ends
   what the agent left running, as archive does; stopping a running turn never
   does. The command is idempotent and preserves thread history.
-- Use `room-cli thread compact <id>` (or `--self`) to compact a thread's context. A busy thread compacts once its turn ends. Its next message is a follow-up saying whether compaction worked (by default, keep going; `--then TEXT` or `--no-then`). After `--self`, end your turn. Completion or failure appears in the timeline. Codex, Claude Code and Pi support it everywhere; OpenCode and omp on Local only.
+- Use `room-cli thread compact <id>` (or `--self`) to compact a thread's context. A busy thread compacts once its turn ends. Its next message is a follow-up saying whether compaction worked (by default, keep going; `--then TEXT` or `--no-then`). After `--self`, end your turn. Completion or failure appears in the timeline. Codex, Claude Code, Pi and A0 Lite support it everywhere; OpenCode and omp on Local only.
 - Use `room-cli thread clear <id>` on an idle or failed thread to reset its active
   timeline and model context in place while keeping the same Cloudroom thread,
   workspace, durable event history, and sticky execution settings.

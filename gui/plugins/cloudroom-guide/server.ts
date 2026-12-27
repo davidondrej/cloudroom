@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 /** One switch per bundled skill: setting → [skill, label, description]. */
 const SKILLS = {
@@ -14,7 +14,7 @@ const SKILLS = {
 const toggle = (label: string, description: string) =>
   ({ type: "boolean", label, description, default: true }) as const;
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const settings = room.settings.define({
     skills: toggle(
       "Enable bundled skills",

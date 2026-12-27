@@ -86,7 +86,12 @@ export async function startMcpSignIn(name: string, server: RemoteMcpServer, redi
   const endpoint = (key: string, fallback: string) => metadata ? text(metadata[key]) : new URL(fallback, issuer).href;
   const authorizeUrl = endpoint("authorization_endpoint", "/authorize"), tokenUrl = endpoint("token_endpoint", "/token"), registerUrl = endpoint("registration_endpoint", "/register");
   if (!authorizeUrl || !tokenUrl) throw new CloudroomError(`${name} has no sign-in Cloudroom can use. Give it an API key instead.`, 400);
-  if (!registerUrl) throw new CloudroomError(`${name} doesn't let new apps sign in by themselves. Give it an API key instead.`, 400);
+  // No dynamic client registration (Slack, #2867): only apps registered with the server can sign in.
+  if (!registerUrl)
+    throw new CloudroomError(
+      `${name} only lets apps registered with it sign in, so Cloudroom can't sign in to it from the cloud yet. If it takes an API key, give it one instead.`,
+      400,
+    );
   const client = await getJson(registerUrl, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_name: "Cloudroom", redirect_uris: [redirect], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }),

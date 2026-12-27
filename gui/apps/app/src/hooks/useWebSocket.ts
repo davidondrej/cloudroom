@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { createRealtimeCacheEffects } from "./realtime-cache-effects";
 import { useDeletedResourceRouteOwner } from "./cache-owners/resource-route-owner";
-import { wsManager } from "../lib/ws";
+import { wsManager } from "@/lib/net/socket";
 
 export function useWebSocket(): void {
   const queryClient = useQueryClient();

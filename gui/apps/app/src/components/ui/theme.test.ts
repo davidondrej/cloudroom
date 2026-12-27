@@ -215,10 +215,10 @@ describe("theme.css neutral ramp", () => {
   }
 
   it("defines the same ramp tokens in light and dark", () => {
-    // Light makes the chat input pure white; only dark lifts it with ink.
+    // Light makes the chat input pure white and menus near-white; only dark lifts them with ink.
     const light = [...rampSteps(modeBlock("light")).keys()].sort();
     const dark = [...rampSteps(modeBlock("dark")).keys()]
-      .filter((token) => token !== "composer")
+      .filter((token) => token !== "composer" && token !== "menu-surface")
       .sort();
     expect(light).toEqual(dark);
   });
@@ -324,19 +324,16 @@ describe("theme.css shimmer and scroll-anchor paint scope", () => {
     return source.slice(at, source.indexOf("}", at));
   }
 
-  it("promotes shimmering elements to their own layer only while active", () => {
-    expect(ruleBody("  .animate-shine")).toMatch(/will-change:\s*transform;/);
-    expect(ruleBody("  .animate-shine-icon")).toMatch(
-      /will-change:\s*transform;/,
-    );
+  it("runs the shimmer on the GPU, moving layers instead of repainting", () => {
+    expect(ruleBody("@keyframes shine")).toMatch(/\n\s*transform:/);
+    expect(ruleBody("@keyframes shine")).not.toMatch(/-position:/);
   });
 
   it("pauses the sweep and releases the layer under inert or aria-hidden hosts", () => {
-    const at = css.indexOf("[inert] .animate-shine,");
+    const at = css.indexOf("[inert] .shine,");
     const rule = css.slice(at, css.indexOf("}", at));
     for (const target of [
-      ".animate-shine,",
-      ".animate-shine-icon,",
+      ".shine,",
       ".working-grid i::after,",
       ".subagent-grid i::after",
     ]) {

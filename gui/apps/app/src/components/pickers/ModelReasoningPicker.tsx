@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -7,22 +8,22 @@ import {
   useState,
   type ComponentType,
   type KeyboardEventHandler,
+  type ReactElement,
   type ReactNode,
 } from "react";
-import type {
-  SystemExecutionOptionsModelLoadError,
-  SystemExecutionOptionsQuery,
-} from "@cloudroom/server-contract";
-import type { ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import type { SystemExecutionOptionsModelLoadError } from "@cloudroom/server-contract";
+import { DSH, type ModelInfo, type ReasoningLevel, type ServiceTier } from "@cloudroom/domain";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { formatModelId } from "@/cloud/cloud-api";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   stripModelBrandPrefix,
   type ProviderPickerOption,
 } from "./model-brand-prefix";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import { MAX_MOVED_UP, modelPicksAtom, mostUsedModels } from "@/lib/model-usage";
+import { fastServiceTierLabel } from "@/lib/composer/labels";
 import { showUltraEffortsAtom, withoutHiddenUltraEfforts } from "@/lib/ultra-efforts";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -58,12 +59,14 @@ import {
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   prefetchSystemExecutionOptions,
-  useSystemExecutionOptions,
+  usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "@/hooks/queries/system-queries";
 import {
   resolveModelCatalogSelection,
   resolveModelReasoningLevel,
 } from "@/hooks/thread-creation-options/model-catalog-selection";
+import { isLiteWindow } from "@/hooks/useLiteMode";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import {
@@ -72,17 +75,32 @@ import {
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { type PickerOption } from "./OptionPicker";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
+import {
+  UncensoredGateDialog,
+  checkUncensoredGate,
+  type UncensoredGateState,
+} from "./UncensoredGateDialog";
+import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
+  availableModelCount,
   MissingModelsNote,
   ModelUnavailable,
-  restartProviderModels,
+  refreshLoginModels,
   useRoutedHostId,
 } from "./ModelUnavailable";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
+import {
+  AntigravityCloudDialog,
+  type AntigravityCloudDialogMode,
+} from "@/components/AntigravityCloudLogin";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
-import type { ModelPickerOption } from "./model-picker-option";
+import { appToast } from "@/components/ui/app-toast";
+import { sdk } from "@/lib/net/sdk";
+import { isLocalModel, type ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 import { formatModelLoadErrorText } from "./model-load-error-message";
@@ -99,7 +117,7 @@ import {
 import {
   isEditableKeyboardTarget,
   type AppShortcutPresentation,
-} from "@/lib/app-keybindings";
+} from "@/lib/settings/shortcuts";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import {
   ownsModelPickerCycleChord,
@@ -127,7 +145,10 @@ interface ResolvedProviderPreview {
 export interface ModelReasoningPickerSelection {
   providerId: string;
   model: string;
-  reasoningLevel?: ReasoningLevel;
+  /** Preview-calculated effort for optimistic UI; kept separate from an explicit user choice. */
+  previewReasoningLevel?: ReasoningLevel;
+  /** Explicit user effort choice (or explicit null reset); omitted when the user only picked a model. */
+  reasoningLevel?: ReasoningLevel | null;
 }
 
 const FAILED_TO_LOAD_MODELS_LABEL = "Failed to load models";
@@ -159,49 +180,96 @@ const COMPACT_SELECTED_ROW_CLASS_NAME = "bg-composer font-medium shadow-message"
 
 function splitModelLabelTag(label: string): ModelLabelParts {
   const match = label.match(/^(.*\S)\s*\(([^()]+)\)$/u);
-  if (!match) {
-    return { base: label, tag: null };
+  if (match) {
+    return { base: match[1], tag: match[2] };
   }
-  return { base: match[1], tag: match[2] };
+  const suffixMatch = label.match(/^(.*\S)\s+(Abliterated|Uncensored)$/u);
+  if (suffixMatch) {
+    return { base: suffixMatch[1], tag: suffixMatch[2] };
+  }
+  return { base: label, tag: null };
 }
 
 type ModelNavRow =
   | { kind: "model"; option: ModelPickerOption }
   | { kind: "more-toggle" };
 
+const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
+const GLM_5_4 = "uncensored/glm-5-4-uncensored";
+const CLOUDROOM_AUTO = "cloudroom/cloudroom-agent";
+const GLM_5_4_NEW_UNTIL = Date.parse("2027-01-02T21:00:00Z");
+
+function modelNewUntil(option: ModelPickerOption): number | null {
+  const parsed = option.modelInfo?.newUntil ? Date.parse(option.modelInfo.newUntil) : Number.NaN;
+  if (Number.isFinite(parsed)) return parsed;
+  return option.value === GLM_5_4 ? GLM_5_4_NEW_UNTIL : null;
+}
+
 export function buildModelNavRows({
   modelOptions,
   moreModelOptions,
   isSearching,
   showMoreModels,
+  mostUsed = [],
 }: {
   modelOptions: readonly ModelPickerOption[];
   moreModelOptions: readonly ModelPickerOption[];
   isSearching: boolean;
   showMoreModels: boolean;
+  /** Model ids the user picks most, in order: the first few it offers are listed first, even from More models. */
+  mostUsed?: readonly string[];
 }): ModelNavRow[] {
-  const rows: ModelNavRow[] = modelOptions.map((option): ModelNavRow => ({
+  const toRow = (option: ModelPickerOption): ModelNavRow => ({
     kind: "model",
     option,
-  }));
-  if (moreModelOptions.length === 0) return rows;
-
-  if (isSearching) {
-    for (const option of moreModelOptions) rows.push({ kind: "model", option });
-    return rows;
-  }
+  });
+  // A row without a model id, like "All models", is the caller's own: it stays first.
+  const isOwn = (option: ModelPickerOption) => option.value === "";
+  // Search keeps its own ranking.
+  const top = isSearching
+    ? []
+    : mostUsed
+        .flatMap(
+          (id) =>
+            [...modelOptions, ...moreModelOptions].find((o) => o.value === id) ??
+            [],
+        )
+        .slice(0, MAX_MOVED_UP);
+  // Local models come next: among hundreds of models they are otherwise hard to find.
+  const isLocal = (option: ModelPickerOption) =>
+    isLocalModel(option) && !top.includes(option);
+  const isRest = (option: ModelPickerOption) =>
+    !isLocalModel(option) && !isOwn(option) && !top.includes(option);
+  const rows = [
+    ...modelOptions.filter(isOwn),
+    ...top,
+    ...modelOptions.filter(isLocal),
+    ...moreModelOptions.filter(isLocal),
+    ...modelOptions.filter(isRest),
+  ].map(toRow);
+  const more = moreModelOptions.filter(isRest);
+  if (isSearching) return [...rows, ...more.map(toRow)];
+  if (more.length === 0) return rows;
 
   rows.push({ kind: "more-toggle" });
-  if (showMoreModels) {
-    for (const option of moreModelOptions) {
-      rows.push({ kind: "model", option });
-    }
-  }
+  if (showMoreModels) rows.push(...more.map(toRow));
   return rows;
 }
 
+// Observe the picker's own query. Saved models can be browsed offline but don't prove readiness.
+function usePiStatus(routing: ExecutionOptionsRouting | undefined, hideLocalOnly: boolean) {
+  const { data, isVerified } = usePickerExecutionOptions({ ...routing, providerId: "pi", enabled: false });
+  if (!isVerified || !data) return null;
+  const error = data.modelLoadError;
+  if (error?.updateHint) return { label: "Update required", count: 0 };
+  if (error?.code === "missing_executable") return { label: "Not installed", count: 0 };
+  if (error && (error.hostUnavailable || error.code !== "auth_required")) return null;
+  const count = error ? 0 : availableModelCount(data, hideLocalOnly);
+  return { label: count ? "Ready" : "Sign in required", count };
+}
+
 interface ModelReasoningPickerProps {
-  providerRouting?: SystemExecutionOptionsQuery;
+  providerRouting?: ExecutionOptionsRouting;
   providerOptions: readonly ProviderPickerOption[];
   selectedProviderId: string;
   onSelectedProviderChange?: (value: string) => void;
@@ -238,6 +306,12 @@ interface ModelReasoningPickerProps {
   modal?: boolean;
   align?: "start" | "center" | "end";
   disabled?: boolean;
+  /** True while the thread is switching to another harness or starting a new Cloud session. */
+  switching?: boolean;
+  /** When set, switching to another harness is disabled with this reason (e.g. thread busy). */
+  providerSwitchDisabledReason?: string | undefined;
+  /** When set, picking a different model on the current harness is disabled with this reason. */
+  modelSwitchDisabledReason?: string | undefined;
   lockModelSelection?: boolean;
   /**
    * An existing thread's picker: every model pick, on any provider tab, reports the provider too.
@@ -246,6 +320,12 @@ interface ModelReasoningPickerProps {
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
   /** A caller's own choice after the harnesses (Loops: Jev, which runs no agent). Picking it closes the picker. */
   extraChoice?: ExtraChoice;
+  /** Hide local-only models and local downloads (used on Cloud threads). */
+  hideLocalOnly?: boolean;
+  /** Drops the effort's hover arrows and the room they and the longest level keep. */
+  hideEffortSteps?: boolean;
+  /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
+  customTrigger?: ReactElement;
 }
 
 interface ExtraChoice {
@@ -286,9 +366,15 @@ export function ModelReasoningPicker({
   modal = true,
   align = "start",
   disabled,
+  switching = false,
+  providerSwitchDisabledReason,
+  modelSwitchDisabledReason,
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
+  hideLocalOnly = false,
+  hideEffortSteps = false,
+  customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
   const reasoningOptions = useMemo(
@@ -331,6 +417,7 @@ export function ModelReasoningPicker({
     null,
   );
   const [showMoreModels, setShowMoreModels] = useState(false);
+  const [showLocalInstaller, setShowLocalInstaller] = useState(false);
   const [trackedSelectedProviderId, setTrackedSelectedProviderId] =
     useState(selectedProviderId);
 
@@ -338,6 +425,7 @@ export function ModelReasoningPicker({
     setTrackedSelectedProviderId(selectedProviderId);
     setPreviewProviderId(null);
     setShowMoreModels(false);
+    setShowLocalInstaller(false);
     setSearchQuery("");
     setActiveIndex(-1);
   }
@@ -348,10 +436,20 @@ export function ModelReasoningPicker({
     (p) => p.value === selectedProviderId,
   );
   const ProviderIcon = selectedProvider?.icon;
+  const visibleModelOptions = useMemo(
+    () => (hideLocalOnly ? modelOptions.filter((option) => !option.localOnly) : modelOptions),
+    [hideLocalOnly, modelOptions],
+  );
+  const visibleMoreModelOptions = useMemo(
+    () => (hideLocalOnly ? moreModelOptions.filter((option) => !option.localOnly) : moreModelOptions),
+    [hideLocalOnly, moreModelOptions],
+  );
   const selectedOptions =
-    extendModelOptions?.(selectedProviderId, modelOptions, moreModelOptions) ?? modelOptions;
-  const selectedModelOption = selectedOptions.find((m) => m.value === modelValue);
-  const selectedModelLabel = selectedModelOption?.label ?? modelValue ?? "";
+    extendModelOptions?.(selectedProviderId, visibleModelOptions, visibleMoreModelOptions) ?? visibleModelOptions;
+  const selectedModelOption =
+    selectedOptions.find((m) => m.value === modelValue) ??
+    modelOptions.find((m) => m.value === modelValue);
+  const selectedModelLabel = selectedModelOption?.label ?? (modelValue ? formatModelId(modelValue) : "");
   const hasSelectedModel = selectedModelLabel.trim().length > 0;
   const selectedProviderLabel = selectedProvider?.label ?? selectedProviderId;
   const selectedModelLoadErrorMatches =
@@ -363,29 +461,71 @@ export function ModelReasoningPicker({
     (onSelectedProviderChange !== undefined || onSelectModel !== undefined) &&
     providerOptions.length > 1;
   const queryClient = useQueryClient();
+  const piStatus = usePiStatus(providerRouting, hideLocalOnly);
   // Signs in on the machine that checks models (in a Cloud thread, this Mac),
   // then reloads them. It lives here because the popover closes for its drawer.
   const loginProviderId = useRef<string | null>(null);
+  const loginHostId = useRoutedHostId(providerRouting, open);
   const providerLogin = useProviderLogin(
-    useRoutedHostId(providerRouting, open),
-    () => {
+    loginHostId,
+    (silent) => {
       if (loginProviderId.current === null) return;
-      void restartProviderModels(
+      if (loginProviderId.current === "pi" && !silent) {
+        setPreviewProviderId("pi");
+        setOpen(true);
+      }
+      return refreshLoginModels(
         queryClient,
         loginProviderId.current,
         providerRouting,
-      ).catch(() => undefined);
+        hideLocalOnly,
+      );
     },
   );
+  // Each machine reports its own login command, as in Settings: Pi's runs the
+  // bundled Pi when `pi` isn't on PATH. The static one is only a fallback.
+  // Only the latest lookup may start a login, and none after unmount.
+  const signInLookup = useRef<AbortController | null>(null);
+  const startLogin = useRef(providerLogin.start);
+  useEffect(() => {
+    startLogin.current = providerLogin.start;
+  });
+  useEffect(() => () => signInLookup.current?.abort(), []);
+  const signIn = useCallback((providerId: string, fallback: string, label: string) => {
+    setOpen(false);
+    loginProviderId.current = providerId;
+    signInLookup.current?.abort();
+    signInLookup.current = null;
+    const hostId = loginHostId;
+    if (hostId === null) return startLogin.current(providerId, fallback, label);
+    const lookup = new AbortController();
+    signInLookup.current = lookup;
+    void sdk.system
+      .providerStates({ hostId, providerId, signal: lookup.signal })
+      .then(
+        ({ providers }) => providers.find((p) => p.providerId === providerId),
+        () => undefined,
+      )
+      .then((state) => {
+        if (lookup.signal.aborted || signInLookup.current !== lookup) return;
+        signInLookup.current = null;
+        if (state?.status === "not_installed") {
+          appToast.error(`Install ${label} first, then sign in.`);
+        } else {
+          startLogin.current(providerId, state?.loginCommand ?? fallback, label, hostId, state?.loginOptions);
+        }
+      });
+  }, [loginHostId, setOpen]);
   const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
   const prefetchRoutingHostId = providerRouting?.hostId;
   const prefetchRoutingProjectId = providerRouting?.projectId;
+  const prefetchRoutingCloud = providerRouting?.cloud;
   const siblingIdsKey = providerOptions
     .map((option) => option.value)
     .filter((id) => id !== selectedProviderId)
     .join("\0");
   useEffect(() => {
-    if (!open || !canSwitchProviders || siblingIdsKey.length === 0) {
+    if (!open || !canSwitchProviders || siblingIdsKey.length === 0 || isLiteWindow()) {
       return;
     }
     prefetchSystemExecutionOptions(queryClient, {
@@ -393,12 +533,14 @@ export function ModelReasoningPicker({
         environmentId: prefetchRoutingEnvironmentId,
         hostId: prefetchRoutingHostId,
         projectId: prefetchRoutingProjectId,
+        cloud: prefetchRoutingCloud,
       },
       providerIds: siblingIdsKey.split("\0"),
     });
   }, [
     canSwitchProviders,
     open,
+    prefetchRoutingCloud,
     prefetchRoutingEnvironmentId,
     prefetchRoutingHostId,
     prefetchRoutingProjectId,
@@ -426,7 +568,7 @@ export function ModelReasoningPicker({
         : selectedOptions.length === 0
           ? canSwitchProviders
             ? "Select model"
-            : selectedProvider?.signInCommand
+            : selectedProvider?.signInCommand || selectedProvider?.cloudSignIn
               ? `Sign in to ${selectedProviderLabel}`
               : "No models available"
           : "Select model";
@@ -435,29 +577,50 @@ export function ModelReasoningPicker({
   const { base: triggerModelBase, tag: triggerModelTag } =
     splitModelLabelTag(triggerModelLabel);
 
+  const effectiveDisabled = Boolean(disabled || switching);
   const selectedReasoningOption = reasoningOptions.find(
     (r) => r.value === reasoningValue,
   );
   const reasoningLabel = selectedReasoningOption?.label ?? "Effort";
   const showEffortControl =
-    hasSelectedModel && !modelIsLoading && reasoningOptions.length > 0;
-  if (effortOpen && (!showEffortControl || disabled)) {
+    !switching &&
+    hasSelectedModel &&
+    !modelIsLoading &&
+    reasoningOptions.length > 1;
+  if (open && effectiveDisabled) {
+    setOpen(false);
+  }
+  if (effortOpen && (!showEffortControl || effectiveDisabled)) {
     setEffortOpen(false);
+  }
+  if (previewProviderId !== null && providerSwitchDisabledReason) {
+    setPreviewProviderId(null);
+    setShowMoreModels(false);
+    setShowLocalInstaller(false);
+    setSearchQuery("");
+    setActiveIndex(-1);
+  }
+  if (showLocalInstaller && modelSwitchDisabledReason) {
+    setShowLocalInstaller(false);
   }
 
   const isPreviewing =
     previewProviderId !== null && previewProviderId !== selectedProviderId;
-  const previewQuery = useSystemExecutionOptions({
+  const previewQuery = usePickerExecutionOptions({
     enabled: isPreviewing,
     ...providerRouting,
     providerId: isPreviewing ? previewProviderId : undefined,
   });
+  const activeProvider = providerOptions.find((p) => p.value === activeProviderId);
+  const previewError = previewQuery.data?.modelLoadError;
+  const cloudModels = !isPreviewing || activeProviderId === DSH.providerId ||
+    (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
+    ? activeProvider?.cloudFallbackModels
+    : undefined;
   const previewCatalogIsVerified =
     isPreviewing &&
-    previewQuery.data !== undefined &&
-    !previewQuery.isPlaceholderData &&
-    !previewQuery.isError &&
-    previewQuery.data.modelLoadError === null;
+    previewQuery.isVerified &&
+    (previewError === null || cloudModels !== undefined);
   const previewSelectionBlocked =
     requireVerifiedProviderPreview && isPreviewing && !previewCatalogIsVerified;
 
@@ -474,19 +637,23 @@ export function ModelReasoningPicker({
     () =>
       isPreviewing
         ? resolveModelCatalogSelection({
-            models: previewQuery.data?.models ?? [],
-            selectedOnlyModels: previewQuery.data?.selectedOnlyModels ?? [],
+            models: cloudModels ?? (hideLocalOnly
+              ? (previewQuery.data?.models ?? []).filter((model) => !model.localOnly)
+              : previewQuery.data?.models ?? []),
+            selectedOnlyModels: hideLocalOnly
+              ? (previewQuery.data?.selectedOnlyModels ?? []).filter((model) => !model.localOnly)
+              : (previewQuery.data?.selectedOnlyModels ?? []),
             selectedModel: "",
             preferredReasoningLevel: reasoningValue,
             provider: previewProvider,
-            catalogIsVerified: previewCatalogIsVerified,
             formatModelLabel: formatModelLabel ?? preserveModelLabel,
           })
         : null,
     [
       formatModelLabel,
+      cloudModels,
+      hideLocalOnly,
       isPreviewing,
-      previewCatalogIsVerified,
       previewProvider,
       previewQuery.data?.models,
       previewQuery.data?.selectedOnlyModels,
@@ -494,7 +661,7 @@ export function ModelReasoningPicker({
     ],
   );
   const previewMoreModelOptions =
-    previewSelection?.moreModelOptions ?? moreModelOptions;
+    previewSelection?.moreModelOptions ?? visibleMoreModelOptions;
   useEffect(() => {
     if (
       !previewCatalogIsVerified ||
@@ -519,12 +686,7 @@ export function ModelReasoningPicker({
     previewQuery.data?.providers,
     previewSelection,
   ]);
-  const activeModelLoadError = isPreviewing
-    ? (previewQuery.data?.modelLoadError ?? null)
-    : (modelLoadError ?? null);
-  const activeProvider = providerOptions.find(
-    (p) => p.value === activeProviderId,
-  );
+  const activeModelLoadError = cloudModels ? null : (isPreviewing ? previewError : modelLoadError) ?? null;
   const activeProviderLabel = activeProvider?.label ?? activeProviderId;
   const activeModelLoadErrorMatches =
     activeModelLoadError?.providerId === activeProviderId;
@@ -535,26 +697,32 @@ export function ModelReasoningPicker({
     activeModelLoadErrorMatches && activeModelLoadError?.canRestart === true;
   const baseOptions = canRestartModelDiscovery
     ? EMPTY_MODEL_OPTIONS
-    : previewSelection?.modelOptions ?? modelOptions;
+    : previewSelection?.modelOptions ?? visibleModelOptions;
   const activeModelOptions = isPreviewing || canRestartModelDiscovery
     ? extendModelOptions?.(activeProviderId, baseOptions, previewMoreModelOptions) ?? baseOptions
     : selectedOptions;
   const activeModelIsLoading =
-    (isPreviewing ? previewQuery.isLoading : modelIsLoading) &&
+    (isPreviewing ? !cloudModels && previewQuery.isLoading : modelIsLoading) &&
     !(extendModelOptions && activeModelOptions.length > 0);
   const activeMoreModelOptions =
     previewSelectionBlocked || canRestartModelDiscovery
       ? EMPTY_MODEL_OPTIONS
       : previewMoreModelOptions;
-  const hasActiveModelOptions = activeModelOptions.length > 0;
-  const activeModelErrorIsProviderSpecific =
-    activeModelLoadErrorMatches && activeModelLoadError !== null;
+  const hasActiveModelOptions = activeModelOptions.length > 0 ||
+    (activeProviderId === "pi" && activeMoreModelOptions.length > 0);
+  const checkingPi = activeProviderId === "pi" && providerLogin.checkingPi;
+  const allowLocalDownloads = !hideLocalOnly && !cloudModels && isLocalCapableProvider(activeProviderId);
+  const hermesDefaultOnly =
+    activeProviderId === "acp-hermes-agent" &&
+    activeModelOptions.length === 1 &&
+    activeMoreModelOptions.length === 0 &&
+    activeModelOptions[0]?.value === "acp-default" &&
+    activeModelOptions[0]?.label === "Agent default";
   const isShowingModelError =
     !activeModelIsLoading && !hasActiveModelOptions && activeModelLoadFailed;
   const showProviderTabs =
     // A caller's extra choice lives in the strip, so it shows even with one harness.
-    (canSwitchProviders || extraChoice !== undefined) &&
-    (!isShowingModelError || activeModelErrorIsProviderSpecific);
+    canSwitchProviders || extraChoice !== undefined;
 
   const activeBrandPrefix = activeProvider?.brandPrefix;
   const filteredModelOptions = useMemo(() => {
@@ -567,9 +735,9 @@ export function ModelReasoningPicker({
       getLabel: (option) =>
         stripModelBrandPrefix(option.label, activeBrandPrefix),
       getAliases: (option) =>
-        option.routeProviderId
-          ? [option.routeProviderId, option.value]
-          : [option.value],
+        [option.routeProviderId, option.modelInfo?.creator, option.value].filter(
+          (part): part is string => Boolean(part),
+        ),
     });
   }, [
     activeBrandPrefix,
@@ -582,21 +750,54 @@ export function ModelReasoningPicker({
     ? EMPTY_MODEL_OPTIONS
     : activeMoreModelOptions;
 
-  const navRows = useMemo(
-    () =>
-      buildModelNavRows({
-        modelOptions: filteredModelOptions,
-        moreModelOptions: filteredMoreModelOptions,
-        isSearching,
-        showMoreModels,
-      }),
-    [
-      filteredModelOptions,
-      filteredMoreModelOptions,
+  const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
+  const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
+  const uncensored = activeProviderId === "uncensored";
+  const cloudroom = activeProviderId === "cloudroom-agent";
+  const [badgeNow, setBadgeNow] = useState(Date.now);
+  const nextBadgeExpiry = useMemo(() => {
+    if (!open) return null;
+    let earliest: number | null = null;
+    for (const option of [...filteredModelOptions, ...filteredMoreModelOptions]) {
+      const until = modelNewUntil(option);
+      if (until !== null && until > badgeNow && (earliest === null || until < earliest)) {
+        earliest = until;
+      }
+    }
+    return earliest;
+  }, [open, filteredModelOptions, filteredMoreModelOptions, badgeNow]);
+  useEffect(() => {
+    if (nextBadgeExpiry === null) return;
+    const delay = Math.min(Math.max(0, nextBadgeExpiry - Date.now()), 2_147_483_647);
+    const timer = setTimeout(() => setBadgeNow(Date.now()), delay);
+    return () => clearTimeout(timer);
+  }, [nextBadgeExpiry]);
+  const pinnedModelId = uncensored ? FLASH_1214 : cloudroom ? CLOUDROOM_AUTO : null;
+  const navRows = useMemo(() => {
+    const rows = buildModelNavRows({
+      modelOptions: filteredModelOptions,
+      moreModelOptions: filteredMoreModelOptions,
       isSearching,
       showMoreModels,
-    ],
-  );
+      mostUsed,
+    });
+    if (!pinnedModelId || isSearching) return rows;
+    // Pin the harness's default model first (DeepSeek 1214 for Uncensored, Auto for Cloudroom).
+    const rank = (row: ModelNavRow) => {
+      if (row.kind === "more-toggle") return 0;
+      if (!row.option.value) return -2;
+      if (row.option.value === pinnedModelId) return -1;
+      return 0;
+    };
+    return rows.sort((a, b) => rank(a) - rank(b));
+  }, [
+    mostUsed,
+    filteredModelOptions,
+    filteredMoreModelOptions,
+    isSearching,
+    showMoreModels,
+    pinnedModelId,
+  ]);
 
   const highlightedIndex =
     activeIndex >= 0 && activeIndex < navRows.length ? activeIndex : -1;
@@ -631,6 +832,7 @@ export function ModelReasoningPicker({
   const resetBrowseState = useCallback(() => {
     setPreviewProviderId(null);
     setShowMoreModels(false);
+    setShowLocalInstaller(false);
     setSearchQuery("");
     setActiveIndex(-1);
   }, []);
@@ -643,56 +845,166 @@ export function ModelReasoningPicker({
     [resetBrowseState],
   );
 
-  const handleModelSelect = useCallback(
-    (model: string, close = true) => {
-      if (previewSelectionBlocked || lockModelSelection) return;
-      if (close) setOpen(false);
+  const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
+  const [agyCloudMode, setAgyCloudMode] = useState<AntigravityCloudDialogMode | null>(null);
+  const uncensoredReqRef = useRef(0);
+  const uncensoredReadyRef = useRef(false);
+  const pendingUncensoredModelRef = useRef<
+    (ModelReasoningPickerSelection & { close: boolean }) | null
+  >(null);
+  useEffect(
+    () => () => {
+      uncensoredReqRef.current += 1;
+      pendingUncensoredModelRef.current = null;
+    },
+    [],
+  );
+
+  const commitModelSelect = useCallback(
+    (selection: ModelReasoningPickerSelection & { close: boolean }) => {
+      if (selection.close) setOpen(false);
       if (onSelectModel) {
         // Same provider: send no level, so an unpicked one stays unset (#656).
+        // Another provider: keep preview effort separate from explicit choices so Local switches reconcile on the server.
         onSelectModel({
-          providerId: activeProviderId,
-          model,
-          ...(isPreviewing
-            ? {
-                reasoningLevel: resolveModelReasoningLevel(
-                  [
-                    ...(previewQuery.data?.models ?? []),
-                    ...(previewQuery.data?.selectedOnlyModels ?? []),
-                  ].find((candidate) => candidate.model === model) ??
-                    previewSelection?.activeModel,
-                  reasoningValue,
-                ),
-              }
+          providerId: selection.providerId,
+          model: selection.model,
+          ...(selection.previewReasoningLevel !== undefined
+            ? { previewReasoningLevel: selection.previewReasoningLevel }
+            : {}),
+          ...(selection.reasoningLevel !== undefined
+            ? { reasoningLevel: selection.reasoningLevel }
             : {}),
         });
       } else {
-        onModelChange(model);
+        onModelChange(selection.model);
       }
       setPreviewProviderId(null);
     },
+    [onModelChange, onSelectModel],
+  );
+
+  const activeModelSwitchDisabledReason = isPreviewing
+    ? providerSwitchDisabledReason
+    : modelSwitchDisabledReason;
+
+  const handleModelSelect = useCallback(
+    (model: string, close = true) => {
+      if (
+        previewSelectionBlocked ||
+        lockModelSelection ||
+        (activeModelSwitchDisabledReason &&
+          (isPreviewing || model !== modelValue))
+      ) {
+        return;
+      }
+      if (activeProvider?.signInCommand &&
+          activeModelOptions.some((option) => option.value === model && option.modelInfo?.requiresSignIn)) {
+        signIn(activeProviderId, activeProvider.signInCommand, activeProviderLabel);
+        return;
+      }
+      const selection: ModelReasoningPickerSelection & { close: boolean } = {
+        providerId: activeProviderId,
+        model,
+        close,
+        ...(isPreviewing
+          ? {
+              previewReasoningLevel: resolveModelReasoningLevel(
+                [
+                  ...(previewQuery.data?.models ?? []),
+                  ...(previewQuery.data?.selectedOnlyModels ?? []),
+                ].find((candidate) => candidate.model === model) ??
+                  previewSelection?.activeModel,
+                reasoningValue,
+              ),
+            }
+          : {}),
+      };
+      if (
+        activeProviderId !== "uncensored" ||
+        uncensoredReadyRef.current
+      ) {
+        commitModelSelect(selection);
+        return;
+      }
+      const reqId = ++uncensoredReqRef.current;
+      void checkUncensoredGate().then((result) => {
+        if (uncensoredReqRef.current !== reqId) return;
+        if (result === "ready") {
+          uncensoredReadyRef.current = true;
+          commitModelSelect(selection);
+        } else {
+          pendingUncensoredModelRef.current = selection;
+          setOpen(false);
+          setUncensoredGate(result);
+        }
+      });
+    },
     [
+      activeModelSwitchDisabledReason,
+      activeModelOptions,
+      activeProvider?.signInCommand,
       activeProviderId,
+      activeProviderLabel,
+      signIn,
+      commitModelSelect,
       isPreviewing,
-      onModelChange,
-      onSelectModel,
+      lockModelSelection,
+      modelValue,
       previewQuery.data,
       previewSelection,
-      lockModelSelection,
       previewSelectionBlocked,
       reasoningValue,
     ],
   );
 
-  const handleProviderSelect = useCallback(
-    (providerId: string) => {
+  const applyProviderSelect = useCallback(
+    (providerId: string, forcePreview = false) => {
       onSelectedProviderChange?.(providerId);
       const nextPreviewProviderId =
-        open && providerId !== selectedProviderId ? providerId : null;
+        (open || forcePreview) && providerId !== selectedProviderId ? providerId : null;
       setPreviewProviderId(nextPreviewProviderId);
+      setShowLocalInstaller(false);
       setSearchQuery("");
       setActiveIndex(-1);
     },
     [onSelectedProviderChange, open, selectedProviderId],
+  );
+  const handleProviderSelect = useCallback(
+    (providerId: string) => {
+      if (providerSwitchDisabledReason && providerId !== selectedProviderId) {
+        return;
+      }
+      const alreadyActive = providerId === activeProviderId;
+      if (
+        alreadyActive &&
+        (providerId !== "uncensored" || uncensoredReadyRef.current)
+      ) {
+        return;
+      }
+      const reqId = ++uncensoredReqRef.current;
+      pendingUncensoredModelRef.current = null;
+      if (providerId !== "uncensored") {
+        applyProviderSelect(providerId);
+        return;
+      }
+      void checkUncensoredGate().then((result) => {
+        if (uncensoredReqRef.current !== reqId) return;
+        if (result === "ready") {
+          uncensoredReadyRef.current = true;
+          if (!alreadyActive) applyProviderSelect(providerId);
+        } else {
+          setOpen(false);
+          setUncensoredGate(result);
+        }
+      });
+    },
+    [
+      activeProviderId,
+      applyProviderSelect,
+      providerSwitchDisabledReason,
+      selectedProviderId,
+    ],
   );
 
   const handleReasoningSelect = useCallback(
@@ -718,7 +1030,7 @@ export function ModelReasoningPicker({
         triggerRef.current?.closest("[data-split-pane-id]") ?? null;
       const caretPane = caretComposer?.closest("[data-split-pane-id]") ?? null;
       return {
-        disabled: disabled ?? false,
+        disabled: effectiveDisabled,
         isFocusedPane,
         isSplitPane,
         isPrimaryComposer:
@@ -735,12 +1047,12 @@ export function ModelReasoningPicker({
           caretComposer === null && isEditableKeyboardTarget(target),
       };
     },
-    [disabled, isFocusedPane, isSplitPane],
+    [effectiveDisabled, isFocusedPane, isSplitPane],
   );
   const anyMenuOpen = open || effortOpen;
   useAppCommandContext(
     "modelPickerOpen",
-    commandShortcutsEnabled && anyMenuOpen && !disabled,
+    commandShortcutsEnabled && anyMenuOpen && !effectiveDisabled,
   );
   const ownsCycleChord = (target: EventTarget | null): boolean =>
     commandShortcutsEnabled &&
@@ -766,7 +1078,8 @@ export function ModelReasoningPicker({
   useIndexedAppCommandHandlers(
     MODEL_CYCLE_COMMANDS,
     (index, { target }) => {
-      if (lockModelSelection || !ownsCycleChord(target)) return false;
+      if (!ownsCycleChord(target)) return false;
+      if (lockModelSelection || modelSwitchDisabledReason) return true;
       const next =
         index === 0
           ? nextCycleValue(modelOptions, modelValue ?? "")
@@ -783,12 +1096,17 @@ export function ModelReasoningPicker({
   useIndexedAppCommandHandlers(
     PROVIDER_CYCLE_COMMANDS,
     (index, { target }) => {
-      if (lockModelSelection || !ownsCycleChord(target)) return false;
+      if (!ownsCycleChord(target)) return false;
+      if (lockModelSelection || providerSwitchDisabledReason) return true;
       if (canSwitchProviders && onSelectedProviderChange !== undefined) {
+        const cycleOptions =
+          uncensoredReadyRef.current || selectedProviderId === "uncensored"
+            ? providerOptions
+            : providerOptions.filter((option) => option.value !== "uncensored");
         const next =
           index === 0
-            ? nextCycleValue(providerOptions, selectedProviderId)
-            : previousCycleValue(providerOptions, selectedProviderId);
+            ? nextCycleValue(cycleOptions, selectedProviderId)
+            : previousCycleValue(cycleOptions, selectedProviderId);
         if (next !== null) {
           handleProviderSelect(next);
         }
@@ -834,7 +1152,7 @@ export function ModelReasoningPicker({
       event.ctrlKey ||
       event.metaKey ||
       event.shiftKey ||
-      disabled ||
+      effectiveDisabled ||
       !showEffortControl ||
       isPreviewing ||
       (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
@@ -912,10 +1230,12 @@ export function ModelReasoningPicker({
     : selectedModelLoadFailed
       ? selectedModelLoadErrorText
       : triggerModelLabel;
-  const triggerTitle = [
-    `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
-    selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
-  ].join("");
+  const triggerTitle = switching
+    ? `Switching to ${selectedProviderLabel}: ${triggerTitleModelLabel}…`
+    : [
+        `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
+        selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
+      ].join("");
   const halfClassName = cn(
     OPTION_BASE_CLASS_NAME,
     OPTION_INTERACTIVE_CLASS_NAME,
@@ -923,19 +1243,22 @@ export function ModelReasoningPicker({
     "h-full rounded-none px-2 first:rounded-l-lg last:rounded-r-lg",
     muted && OPTION_MUTED_CLASS_NAME,
     muted && "font-normal",
-    disabled && "cursor-default disabled:opacity-100",
+    effectiveDisabled && "cursor-default disabled:opacity-100",
   );
   const chevronColorClassName = muted
     ? "text-subtle-foreground/75"
     : "text-muted-foreground";
-  const chevron = disabled ? null : (
+  const chevron = effectiveDisabled ? null : (
     <Icon
       name="ChevronDown"
       className={cn("size-3.5 shrink-0", chevronColorClassName)}
     />
   );
   const showReasoningStepper =
-    !disabled && !isPreviewing && reasoningOptions.length > 1;
+    !hideEffortSteps &&
+    !effectiveDisabled &&
+    !isPreviewing &&
+    reasoningOptions.length > 1;
   // Every level shares one grid cell so the label keeps the widest level's
   // width and the step buttons stay put between clicks.
   const reasoningLabels = showReasoningStepper
@@ -948,17 +1271,38 @@ export function ModelReasoningPicker({
       variant="ghost"
       size="sm"
       aria-label={
-        toggleShortcut
-          ? `Provider and model (${toggleShortcut.label})`
-          : "Provider and model"
+        switching
+          ? hasSelectedModel
+            ? `Switching to ${triggerModelBase}`
+            : "Switching agent"
+          : toggleShortcut
+            ? `Provider and model (${toggleShortcut.label})`
+            : "Provider and model"
       }
+      aria-busy={switching || undefined}
+      data-switching={switching ? "true" : undefined}
       aria-keyshortcuts={toggleShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink")}
     >
       <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME} title={triggerTitle}>
-        {modelIsLoading ? (
+        {switching ? (
+          <>
+            <Icon
+              name="Spinner"
+              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+              aria-hidden
+            />
+            <span className="min-w-0 truncate">
+              <Shine active>
+                {hasSelectedModel
+                  ? `Switching to ${triggerModelBase}…`
+                  : "Switching agent…"}
+              </Shine>
+            </span>
+          </>
+        ) : modelIsLoading ? (
           <>
             {TriggerIcon ? (
               <TriggerIcon className="size-4 shrink-0" />
@@ -989,7 +1333,7 @@ export function ModelReasoningPicker({
         ) : TriggerIcon ? (
           <TriggerIcon className="size-4 shrink-0" />
         ) : null}
-        {modelIsLoading ? null : (
+        {switching || modelIsLoading ? null : (
           <>
             <span
               className={cn(
@@ -999,7 +1343,8 @@ export function ModelReasoningPicker({
             >
               {triggerModelBase}
             </span>
-            {triggerModelTag ? (
+            {/* A phone has no room for both, and the model's name matters more. */}
+            {triggerModelTag && !isCompactViewport ? (
               <span className="shrink-0 text-subtle-foreground">
                 {triggerModelTag}
               </span>
@@ -1009,7 +1354,7 @@ export function ModelReasoningPicker({
       </span>
       {showEffortControl ? null : chevron}
       <AppCommandShortcutHint
-        shortcut={disabled ? null : toggleShortcut}
+        shortcut={effectiveDisabled ? null : toggleShortcut}
         className="ml-1"
       />
     </Button>
@@ -1022,12 +1367,17 @@ export function ModelReasoningPicker({
       size="sm"
       aria-label={`Reasoning effort: ${reasoningLabel}`}
       aria-keyshortcuts={reasoningShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink-[0.001] rounded-r-lg")}
     >
       <span
-        className="grid min-w-0 text-left text-subtle-foreground"
+        className={cn(
+          "grid min-w-0 text-left",
+          reasoningValue === "persistent"
+            ? PERSISTENT_EFFORT_CLASS_NAME
+            : "text-subtle-foreground",
+        )}
         title={`Reasoning effort: ${reasoningLabel}`}
       >
         {reasoningLabels.map((label) => (
@@ -1046,6 +1396,46 @@ export function ModelReasoningPicker({
     </Button>
   );
 
+  const handleOpenChange = useCallback((nextOpen: boolean) => {
+    if (!nextOpen) uncensoredReqRef.current += 1;
+    setOpen(nextOpen);
+  }, []);
+
+  const uncensoredDialog = (
+    <UncensoredGateDialog
+      gate={uncensoredGate}
+      inRouter={inRouter}
+      onClose={() => {
+        pendingUncensoredModelRef.current = null;
+        setUncensoredGate(null);
+      }}
+      onGateChange={setUncensoredGate}
+      onConfirmed={() => {
+        uncensoredReadyRef.current = true;
+        setUncensoredGate(null);
+        const pending = pendingUncensoredModelRef.current;
+        pendingUncensoredModelRef.current = null;
+        if (pending) {
+          commitModelSelect(pending);
+          return;
+        }
+        setOpen(true);
+        if (selectedProviderId !== "uncensored") {
+          applyProviderSelect("uncensored", true);
+        }
+      }}
+    />
+  );
+
+  const antigravityCloudDialog =
+    agyCloudMode === null ? null : (
+      <AntigravityCloudDialog
+        mode={agyCloudMode}
+        onClose={() => setAgyCloudMode(null)}
+        onConnected={() => setOpen(true)}
+      />
+    );
+
   const renderSplit = (modelPart: ReactNode) => (
     <div
       className={cn(
@@ -1055,10 +1445,12 @@ export function ModelReasoningPicker({
     >
       {modelPart}
       {providerLogin.drawer}
+      {uncensoredDialog}
+      {antigravityCloudDialog}
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
-          {disabled ? (
+          {effectiveDisabled ? (
             effortTrigger
           ) : (
             <ReasoningEffortMenu
@@ -1089,7 +1481,7 @@ export function ModelReasoningPicker({
     </div>
   );
 
-  if (disabled) {
+  if (effectiveDisabled) {
     return renderSplit(trigger);
   }
 
@@ -1101,9 +1493,9 @@ export function ModelReasoningPicker({
     activeModelOptions.length + activeMoreModelOptions.length >
       MODEL_SEARCH_MIN_OPTIONS;
 
-  return renderSplit(
-    <Popover open={open} onOpenChange={setOpen} modal={modal}>
-      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+  const popover = (
+    <Popover open={open} onOpenChange={handleOpenChange} modal={modal}>
+      <PopoverTrigger asChild>{customTrigger ?? trigger}</PopoverTrigger>
       <PopoverContent
         align={align}
         sideOffset={isCompactViewport ? undefined : 6}
@@ -1123,6 +1515,7 @@ export function ModelReasoningPicker({
               )
             : cn(
                 "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] w-80 max-w-[calc(100vw-1rem)] overflow-hidden p-0 [--model-row-height:1.75rem]",
+                uncensored && "w-96",
                 QUIET_SURFACE_CLASS_NAME,
                 // Opening upward, a fixed height keeps the harness row still.
                 !lockModelSelection && "data-[side=top]:h-[16.5rem]",
@@ -1134,9 +1527,11 @@ export function ModelReasoningPicker({
           {showProviderTabs ? (
             <ModelPickerHarnessStrip
               options={providerOptions}
+              indicatorFor={(id) => id === "pi" ? piStatus : null}
               activeId={activeProviderId}
               activeButtonRef={activeHarnessRef}
               onSelect={handleProviderSelect}
+              disabledOtherReason={providerSwitchDisabledReason}
             >
               {extraChoice ? (
                 <ExtraChoiceButton choice={extraChoice} onClose={() => setOpen(false)} />
@@ -1146,6 +1541,15 @@ export function ModelReasoningPicker({
           ) : null}
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {activeProviderId === "pi" && hasActiveModelOptions && !checkingPi && !activeModelIsLoading &&
+              !activeModelLoadFailed && !lockModelSelection && !showLocalInstaller && piStatus && piStatus.count > 0 && (
+              <div role="status" className="mx-3 mb-1 flex shrink-0 items-center justify-between border-b border-border pt-1.5 pb-2.5 text-xs">
+                <span className="flex items-center gap-1.5 font-medium text-primary">
+                  <Icon name="Check" className="size-3" /> Pi is ready
+                </span>
+                <span className="text-muted-foreground">{piStatus.count} {piStatus.count === 1 ? "model" : "models"}</span>
+              </div>
+            )}
             {showSearchInput ? (
               <ModelSearchInput
                 inputRef={searchInputRef}
@@ -1161,6 +1565,15 @@ export function ModelReasoningPicker({
               />
             ) : null}
 
+            {!lockModelSelection && activeModelSwitchDisabledReason ? (
+              <div
+                role="status"
+                className="shrink-0 px-3 py-1.5 text-[11px] text-subtle-foreground"
+              >
+                {activeModelSwitchDisabledReason}
+              </div>
+            ) : null}
+
             <MenuHoverProvider>
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 {lockModelSelection ? (
@@ -1171,7 +1584,7 @@ export function ModelReasoningPicker({
                     <span className="min-w-0 truncate font-medium">
                       {triggerModelBase}
                       {triggerModelTag ? (
-                        <span className="ml-1.5 font-normal text-subtle-foreground">
+                        <span className="ml-1.5 inline-block font-normal text-subtle-foreground">
                           {triggerModelTag}
                         </span>
                       ) : null}
@@ -1212,10 +1625,37 @@ export function ModelReasoningPicker({
                           ),
                     )}
                   >
-                    {activeModelIsLoading ? (
+                    {checkingPi ? (
+                      <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-3 text-sm font-medium">
+                        <Icon name="Spinner" className="size-5 animate-spin text-primary" />
+                        Checking Pi models…
+                      </div>
+                    ) : activeModelIsLoading ? (
                       <PickerLoadingRows
                         label="Loading models"
                         rowDataAttribute="data-model-loading-row"
+                      />
+                    ) : allowLocalDownloads && (showLocalInstaller || (hermesDefaultOnly && !isSearching)) ? (
+                      <LocalModelInstaller
+                        providerId={activeProviderId}
+                        providerLabel={activeProviderLabel}
+                        {...(providerRouting ? { routing: providerRouting } : {})}
+                        onDownloaded={(modelId) => {
+                          setShowLocalInstaller(false);
+                          handleModelSelect(modelId);
+                        }}
+                        {...(showLocalInstaller
+                          ? { onBack: () => setShowLocalInstaller(false) }
+                          : activeProvider?.signInCommand
+                            ? {
+                                onSignIn: () =>
+                                  signIn(
+                                    activeProviderId,
+                                    activeProvider.signInCommand!,
+                                    activeProviderLabel,
+                                  ),
+                              }
+                            : {})}
                       />
                     ) : hasActiveModelOptions ? (
                       <>
@@ -1236,23 +1676,53 @@ export function ModelReasoningPicker({
                             );
                           }
                           const option = row.option;
+                          const next = navRows[index + 1];
+                          const local = isLocalModel(option);
+                          const endsLocalModels =
+                            local &&
+                            !mostUsed.includes(option.value) &&
+                            next !== undefined &&
+                            !(next.kind === "model" && isLocalModel(next.option));
+                          const isSelected =
+                            !isPreviewing && option.value === modelValue;
+                          const modelRowDisabled =
+                            previewSelectionBlocked ||
+                            (Boolean(activeModelSwitchDisabledReason) &&
+                              !isSelected);
+                          const newUntil = modelNewUntil(option);
                           return (
-                            <MenuRowButton
-                              key={option.value}
-                              id={domId}
-                              role={showSearchInput ? "option" : undefined}
-                              isActive={active}
-                              label={stripModelBrandPrefix(
-                                option.label,
-                                activeBrandPrefix,
-                              )}
-                              qualifier={option.routeProviderId}
-                              selected={
-                                !isPreviewing && option.value === modelValue
-                              }
-                              disabled={previewSelectionBlocked}
-                              onClick={() => handleModelSelect(option.value)}
-                            />
+                            <Fragment key={option.value}>
+                              <MenuRowButton
+                                id={domId}
+                                role={showSearchInput ? "option" : undefined}
+                                isActive={active}
+                                label={stripModelBrandPrefix(
+                                  option.label,
+                                  activeBrandPrefix,
+                                )}
+                                lab={cloudroom ? option.modelInfo?.creator : undefined}
+                                emphasizeLabel={cloudroom}
+                                qualifier={option.routeProviderId}
+                                parameterCount={uncensored ? undefined : option.parameterCount}
+                                isNew={newUntil !== null && badgeNow < newUntil}
+                                modelInfo={cloudroom ? undefined : option.modelInfo}
+                                local={local}
+                                selected={isSelected}
+                                disabled={modelRowDisabled}
+                                disabledTitle={
+                                  modelRowDisabled
+                                    ? activeModelSwitchDisabledReason
+                                    : undefined
+                                }
+                                onClick={() => handleModelSelect(option.value)}
+                              />
+                              {endsLocalModels ? (
+                                <div
+                                  aria-hidden
+                                  className="mx-2 my-1 h-px shrink-0 bg-foreground/[0.08]"
+                                />
+                              ) : null}
+                            </Fragment>
                           );
                         })}
                         {isSearching && navRows.length === 0 ? (
@@ -1290,22 +1760,50 @@ export function ModelReasoningPicker({
                           ? {}
                           : {
                               signInCommand: activeProvider.signInCommand,
-                              onSignIn: () => {
-                                setOpen(false);
-                                loginProviderId.current = activeProviderId;
-                                providerLogin.start(
+                              onSignIn: () =>
+                                signIn(
+                                  activeProviderId,
                                   activeProvider.signInCommand!,
                                   activeProviderLabel,
-                                );
-                              },
+                                ),
                             })}
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        {...(activeProvider?.cloudSignIn
+                          ? {
+                              onAntigravityCloudSignIn: (mode) => {
+                                setOpen(false);
+                                setAgyCloudMode(mode);
+                              },
+                            }
+                          : {})}
+                        hideLocalOnly={hideLocalOnly}
+                        {...(allowLocalDownloads && !activeModelSwitchDisabledReason
+                          ? { onShowLocalModels: () => setShowLocalInstaller(true) }
+                          : {})}
+                        onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
                     )}
                   </div>
                 )}
+
+                {allowLocalDownloads &&
+                !lockModelSelection &&
+                !activeModelSwitchDisabledReason &&
+                !activeModelIsLoading &&
+                hasActiveModelOptions &&
+                !showLocalInstaller &&
+                !hermesDefaultOnly ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowLocalInstaller(true)}
+                    className="flex shrink-0 items-center gap-1.5 border-t border-foreground/[0.07] px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+                  >
+                    <Icon name="Download" className="size-3.5 shrink-0" aria-hidden />
+                    <span>Download local model…</span>
+                  </button>
+                ) : null}
 
                 {lockModelSelection || activeModelIsLoading ? null : (
                   <MissingModelsNote
@@ -1354,7 +1852,17 @@ export function ModelReasoningPicker({
           </div>
         </div>
       </PopoverContent>
-    </Popover>,
+    </Popover>
+  );
+  return customTrigger ? (
+    <>
+      {popover}
+      {providerLogin.drawer}
+      {uncensoredDialog}
+      {antigravityCloudDialog}
+    </>
+  ) : (
+    renderSplit(popover)
   );
 }
 
@@ -1424,18 +1932,34 @@ function ResetBrowseStateOnContentUnmount({
 
 function MenuRowButton({
   label,
+  lab,
+  emphasizeLabel = false,
+  isNew = false,
   qualifier,
+  parameterCount,
+  modelInfo,
   selected,
   disabled = false,
+  disabledTitle,
   onClick,
   isActive,
   id,
   role,
+  local = false,
 }: {
   label: string;
+  /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
+  lab?: string;
+  emphasizeLabel?: boolean;
+  isNew?: boolean;
   qualifier?: string;
+  parameterCount?: string;
+  modelInfo?: ModelInfo;
+  /** A model on this computer: marked green so it stands out. */
+  local?: boolean;
   selected: boolean;
   disabled?: boolean;
+  disabledTitle?: string | undefined;
   onClick: () => void;
   isActive?: boolean;
   id?: string;
@@ -1444,49 +1968,110 @@ function MenuRowButton({
   const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
+  const checkIcon = (
+    <Icon
+      name="Check"
+      className={cn(
+        COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+        isCompactViewport ? "text-muted-foreground" : "text-foreground",
+        selected ? "opacity-100" : "opacity-0",
+      )}
+    />
+  );
   return (
     <button
       type="button"
       id={id}
       role={role}
       disabled={disabled}
+      title={disabled ? disabledTitle : undefined}
       aria-selected={role === "option" ? Boolean(isActive) : undefined}
       onClick={onClick}
       className={cn(
-        "relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+        "group/row relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isActive && "bg-state-active text-foreground",
         disabled && "cursor-not-allowed opacity-60",
         isCompactViewport
-          ? cn(COMPACT_ROW_CLASS_NAME, selected && "bg-foreground/5 font-medium")
-          : cn("rounded-lg", selected ? "text-foreground" : "text-muted-foreground"),
+          ? cn(
+              COMPACT_ROW_CLASS_NAME,
+              emphasizeLabel && "font-medium text-foreground",
+              selected && "bg-foreground/5 font-medium",
+            )
+          : cn(
+              "rounded-lg",
+              emphasizeLabel
+                ? "font-medium text-foreground"
+                : selected
+                  ? "text-foreground"
+                  : "text-muted-foreground",
+            ),
       )}
       {...hoverProps}
     >
       <span
-        className="truncate"
-        title={qualifier ? `${label} · ${qualifier}` : label}
+        className="flex min-w-0 items-center gap-1.5"
+        title={
+          (disabled ? disabledTitle : undefined) ??
+          [label, lab, qualifier, parameterCount].filter(Boolean).join(" · ")
+        }
       >
-        {base}
-        {tag ? (
-          <span className="ml-1.5 text-subtle-foreground">{tag}</span>
-        ) : null}
-        {qualifier ? (
-          <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
+        <span className="truncate">
+          {local ? (
+            <span
+              aria-hidden
+              className="mr-2 inline-block size-1.5 rounded-full bg-success align-middle"
+            />
+          ) : null}
+          {base}
+          {lab ? (
+            <span className="ml-1.5 inline-block font-normal text-subtle-foreground/65">
+              {lab}
+            </span>
+          ) : null}
+          {tag && !(isNew && isCompactViewport) ? (
+            // A box of its own, so Streamer mode doesn't read the name and the tag as one word.
+            <span className="ml-1.5 inline-block text-subtle-foreground">{tag}</span>
+          ) : null}
+          {local ? (
+            <span className="ml-1.5 inline-block text-diff-added">Local</span>
+          ) : qualifier && !label.toLowerCase().startsWith(`${qualifier.toLowerCase()} `) ? (
+            <span className="ml-1.5 inline-block text-subtle-foreground">{qualifier}</span>
+          ) : null}
+        </span>
+        {isNew ? (
+          <span className="shrink-0 rounded bg-success/15 px-1.5 text-[9px] font-bold leading-[15px] tracking-wide text-success">
+            NEW
+          </span>
         ) : null}
       </span>
-      <Icon
-        name="Check"
-        className={cn(
-          COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
-          isCompactViewport ? "text-muted-foreground" : "text-foreground",
-          selected ? "opacity-100" : "opacity-0",
-        )}
-      />
+      {parameterCount || modelInfo ? (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {parameterCount ? (
+            <span className="tabular-nums text-[11px] text-subtle-foreground/80">
+              {parameterCount}
+            </span>
+          ) : null}
+          {modelInfo ? (
+            <ModelInfoHoverTrigger
+              title={base}
+              info={modelInfo}
+              compact={isCompactViewport}
+            />
+          ) : null}
+          {checkIcon}
+        </span>
+      ) : (
+        checkIcon
+      )}
     </button>
   );
 }
+
+// Persistent is a separate mode that can run for hours, so it stands out while selected.
+const PERSISTENT_EFFORT_CLASS_NAME =
+  "font-medium text-[light-dark(oklch(0.52_0.22_300),oklch(0.79_0.14_304))]";
 
 function ReasoningEffortMenu({
   open,
@@ -1530,6 +2115,10 @@ function ReasoningEffortMenu({
         </DropdownMenuLabel>
         {options.map((option) => {
           const selected = option.value === value;
+          const persistentClassName =
+            selected &&
+            option.value === "persistent" &&
+            PERSISTENT_EFFORT_CLASS_NAME;
           return (
             <DropdownMenuItem
               key={option.value}
@@ -1548,12 +2137,13 @@ function ReasoningEffortMenu({
                     ),
               )}
             >
-              {option.label}
+              <span className={cn(persistentClassName)}>{option.label}</span>
               {isCompactViewport ? null : (
                 <Icon
                   name="Check"
                   className={cn(
-                    "size-3.5 shrink-0 text-foreground",
+                    "size-3.5 shrink-0",
+                    persistentClassName || "text-foreground",
                     selected ? "opacity-100" : "opacity-0",
                   )}
                 />

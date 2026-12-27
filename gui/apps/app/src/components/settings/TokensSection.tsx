@@ -4,7 +4,7 @@ import type { SystemUsageAnalyticsResponse } from "@cloudroom/server-contract";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { COLORS, REST, RangeToggle, UsageSection, dayText, dayTicks, short, sum } from "@/components/settings/UsageSection";
 import { useUsageAnalytics } from "@/hooks/queries/system-queries";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 
 // Settings → Analytics → Tokens: dots (David 2026-11-11). Each column is a day, each dot a batch of tokens.
 const RANGES = ["7", "30", "90"] as const;

@@ -107,3 +107,53 @@ it.skipIf(process.getuid === undefined)(
     expect(runs).toHaveLength(6);
   },
 );
+
+it.skipIf(process.getuid === undefined)(
+  "a VM or container relay's socket on macOS is not this user (#3909)",
+  async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const listings: string[] = [];
+    const flags: unknown[] = [];
+    vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {
+      const child = new EventEmitter();
+      flags.push((args[1] as string[]).at(-1));
+      setImmediate(() => {
+        (args.at(-1) as Done)(null, listings.shift() ?? "");
+        child.emit("close");
+      });
+      return child;
+    }) as never);
+    const check = (remotePort: number, ...processes: string[]) => {
+      listings.push(processes.join(""));
+      return checkOpenWithoutCallerProof("GET", "/api/v1/threads", {
+        localAddress: "127.0.0.1",
+        localPort: 39887,
+        remoteAddress: "127.0.0.1",
+        remotePort,
+      });
+    };
+    const process_ = (pid: number, command: string, remotePort?: number) =>
+      `p${pid}\nc${command}\n${remotePort === undefined ? "" : `n127.0.0.1:${remotePort}->127.0.0.1:39887\n`}`;
+
+    // Docker Desktop's relay, also with its name cut short by the OS.
+    await expect(
+      check(50101, process_(1, "com.docker.backend", 50101)),
+    ).resolves.toBe("refused");
+    await expect(
+      check(50102, process_(1, "com.docker.backe", 50102)),
+    ).resolves.toBe("refused");
+    // A socket a relay shares with another process is still the relay's.
+    await expect(
+      check(
+        50103,
+        process_(1, "node", 50103),
+        process_(2, "OrbStack Helper", 50103),
+      ),
+    ).resolves.toBe("refused");
+    // A relay listed before the caller's own process doesn't count against it.
+    await expect(
+      check(50104, process_(1, "gvproxy"), process_(2, "node", 50104)),
+    ).resolves.toBe("open");
+    expect(flags).toEqual(["-Fcn", "-Fcn", "-Fcn", "-Fcn"]);
+  },
+);

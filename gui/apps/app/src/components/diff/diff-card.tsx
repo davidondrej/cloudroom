@@ -14,7 +14,7 @@ import type {
   GitDiffFileChangeKind,
   DiffFileEntry,
 } from "@cloudroom/server-contract";
-import type { ExperimentalDiffFullFileContents } from "@get-bb/plugin-sdk";
+import type { ExperimentalDiffFullFileContents } from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
@@ -34,7 +34,7 @@ import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { useIntersectionObserver } from "@/hooks/useElementObservers";
 import type { DiffPatchState } from "@/hooks/queries/use-environment-diff-patches";
-import { resolveAbsoluteFilePath } from "@/lib/absolute-file-path";
+import { resolveAbsoluteFilePath } from "@/lib/links/paths";
 import type {
   DiffFileContentsResult,
   RequestDiffFileContents,

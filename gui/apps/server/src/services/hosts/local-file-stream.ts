@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import mimeTypes from "mime-types";
+import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { getHost } from "@cloudroom/db";
 import { isWindowsNetworkOrDevicePath } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
@@ -84,7 +84,7 @@ function assertValidLocalPath(filePath: string, label: string): void {
   }
 }
 
-function isColocatedPrimaryHost(
+export function isColocatedPrimaryHost(
   deps: Pick<LoggedWorkSessionDeps, "config" | "db" | "hub">,
   hostId: string,
 ): boolean {
@@ -265,7 +265,7 @@ export async function tryServeColocatedLocalFile(
       throw new ApiError(400, "invalid_path", "Path is not a regular file", false);
     }
 
-    const mimeType = mimeTypes.lookup(target.path) || OCTET_STREAM_MIME_TYPE;
+    const mimeType = lookupMimeType(target.path) || OCTET_STREAM_MIME_TYPE;
     if (
       !isKnownBinaryMediaMimeType(mimeType) &&
       fileStat.size > NON_MEDIA_FILE_SIZE_LIMIT_BYTES
@@ -295,10 +295,9 @@ export async function tryServeColocatedLocalFile(
       fileStat.size > 0 &&
       fileStat.size <= UTF8_PROBE_MAX_BYTES;
     if (options.includeContentEncodingHeader === true && !needsUtf8Probe) {
-      headers.set(
-        "x-bb-content-encoding",
-        fileStat.size === 0 ? "utf8" : "base64",
-      );
+      const encoding = fileStat.size === 0 ? "utf8" : "base64";
+      headers.set("x-room-content-encoding", encoding);
+      headers.set("x-bb-content-encoding", encoding);
     }
 
     if (helpers.requestMatchesEntityTag(target.ifNoneMatch, entityTag)) {
@@ -307,7 +306,9 @@ export async function tryServeColocatedLocalFile(
 
     if (needsUtf8Probe) {
       const buffer = await handle.readFile();
-      headers.set("x-bb-content-encoding", isUtf8(buffer) ? "utf8" : "base64");
+      const encoding = isUtf8(buffer) ? "utf8" : "base64";
+      headers.set("x-room-content-encoding", encoding);
+      headers.set("x-bb-content-encoding", encoding);
       headers.set("content-length", String(buffer.byteLength));
       return new Response(buffer as unknown as BodyInit, {
         status: 200,

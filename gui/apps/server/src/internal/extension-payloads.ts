@@ -6,7 +6,7 @@ import type {
   StandardSchemaV1,
   StandardSchemaV1Issue,
   StandardSchemaV1Result,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { AppDeps } from "../types.js";
 
 export const EXTENSION_PAYLOAD_MAX_BYTES = 64 * 1024;

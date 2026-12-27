@@ -6,6 +6,9 @@
    Without this, utility classes used only by moved components — row-height,
    overlay, icon sizing — get purged from the app's CSS. */
 @source "../../../../../packages/shared-ui/src";
+@source not "../../../../../packages/shared-ui/src/lib/clsx.ts";
+@source not "../../../../../packages/shared-ui/src/lib/tailwind-merge.ts";
+@source not "../../../../../packages/shared-ui/src/lib/tooltip-primitive.tsx";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -17,6 +20,7 @@
  * group element itself instead.
  */
 @custom-variant tab-pill-close-focus-visible (:where(.group\/tab-pill):has([data-tab-pill-close]:focus-visible) &);
+@custom-variant pr-close-focus-visible (:where(.group\/pr):has(button:focus-visible) &);
 
 @theme inline {
   --color-background: var(--background);
@@ -25,6 +29,8 @@
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-menu-surface: var(--menu-surface);
+  --color-menu-border: var(--menu-border);
   --color-composer: var(--composer);
   --color-primary: var(--primary);
   --color-primary-text: var(--primary-text);
@@ -102,6 +108,15 @@
   --shadow-2xl: var(--shadow-2xl);
   --shadow-lift: var(--shadow-lift);
   --shadow-message: var(--shadow-message);
+  --shadow-menu: var(--shadow-menu);
+
+  /* 1.2s a turn. Ten turns per lap, because every finished lap wakes the main thread. */
+  --animate-spin: spin-10 12s steps(480) infinite;
+  @keyframes spin-10 {
+    to {
+      transform: rotate(3600deg);
+    }
+  }
 }
 
 /*
@@ -126,7 +141,6 @@
    * never paired with a tier below --subtle-foreground or it fails AA at 10px. */
   --text-2xs: 0.625rem;
   --text-2xs--line-height: 0.875rem;
-  --animate-spin: spin 1.5s steps(30) infinite;
 }
 
 @media (max-width: 767px) and (pointer: coarse) {
@@ -164,7 +178,12 @@
     --room-sidebar-sticky-row-height: var(--room-sidebar-row-height);
     --room-sidebar-sticky-row-gap: 0.25rem;
     --room-sidebar-sticky-child-row-gap: 0.125rem;
-    --room-sidebar-sticky-label-top: var(--room-sidebar-sticky-stack-padding-top);
+    /* A plugin row (the Director) can pin above the labels; ProjectListShell
+       measures it into --room-sidebar-sticky-top-slot-height. */
+    --room-sidebar-sticky-label-top: calc(
+      var(--room-sidebar-sticky-stack-padding-top) +
+        var(--room-sidebar-sticky-top-slot-height, 0px)
+    );
     --room-sidebar-sticky-project-top: calc(
       var(--room-sidebar-sticky-label-top) +
         var(--room-sidebar-sticky-label-height) +
@@ -267,11 +286,58 @@
     );
   }
 
+  /* Cmd+K search result: a short blue left bar and sweep on the sidebar row it
+     opened, then gone (2026-12-06, design C). Visual only; see
+     flashSidebarSearchResult. */
+  [data-sidebar-search-flash] {
+    --search-flash-color: oklch(0.66 0.17 252);
+    background-image:
+      linear-gradient(
+        100deg,
+        transparent calc(var(--search-flash-x) - 22%),
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 32%), transparent) var(--search-flash-x),
+        transparent calc(var(--search-flash-x) + 22%)
+      ),
+      linear-gradient(
+        90deg,
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 20%), transparent),
+        transparent 85%
+      ) !important;
+    box-shadow: inset 3px 0 0
+      color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 100%), transparent) !important;
+    animation: sidebar-search-flash 2s ease-out;
+  }
+
+  /* A project's sticky label is opaque; let the sweep show through it. */
+  [data-sidebar-search-flash] [data-sidebar="group-label"] {
+    background-color: transparent !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-sidebar-search-flash] {
+      animation-name: sidebar-search-flash-still;
+    }
+  }
+
+  @keyframes sidebar-search-flash {
+    0% { --search-flash-alpha: 0; --search-flash-x: -30%; }
+    8% { --search-flash-alpha: 1; }
+    50% { --search-flash-x: 130%; }
+    60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; --search-flash-x: 130%; }
+  }
+
+  @keyframes sidebar-search-flash-still {
+    0%, 60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; }
+  }
+
   /* Ambient sky-blue glow for a thread actively using computer use (David, 2026-11-19, design 1C). */
   .bb-sidebar-computer-use-row {
     --room-computer-use-accent: #0284c7;
     --room-computer-use-stop-1: 15%;
     --room-computer-use-stop-2: 6%;
+    --room-computer-use-selected: 24%;
     background-image: linear-gradient(
       90deg,
       color-mix(
@@ -294,6 +360,7 @@
     --room-computer-use-accent: #38bdf8;
     --room-computer-use-stop-1: 18%;
     --room-computer-use-stop-2: 7%;
+    --room-computer-use-selected: 32%;
   }
 
   .bb-sidebar-computer-use-row:is(:hover, :has([data-state="open"])) {
@@ -312,6 +379,22 @@
         )
         52%,
       var(--sidebar-accent) 100%
+    );
+  }
+
+  /* The open thread: its whole highlight is one even blue (David, 2026-12-24, design 2 of 4). Opaque, so a pinned
+     row never shows rows scrolling under it. */
+  .bb-sidebar-computer-use-row.bb-sidebar-selected-row,
+  [data-sidebar-sticky-stack]
+    [data-sidebar-sticky-tier].bb-sidebar-computer-use-row.bb-sidebar-selected-row {
+    --room-computer-use-fill: color-mix(
+      in oklab,
+      var(--room-computer-use-accent) var(--room-computer-use-selected),
+      var(--sidebar)
+    );
+    background-image: linear-gradient(
+      var(--room-computer-use-fill),
+      var(--room-computer-use-fill)
     );
   }
 
@@ -340,16 +423,94 @@
     opacity: 0.7;
   }
 
-  .bb-sidebar-hover-actions {
+  /* Blue Spine computer-use chapters in the thread timeline (David, 2026-11-29, Option B). */
+  .bb-timeline-cu-spine {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, #0284c7 95%, transparent) 0%,
+      color-mix(in oklab, #0284c7 45%, transparent) 65%,
+      color-mix(in oklab, #0284c7 10%, transparent) 100%
+    );
+    box-shadow: 0 0 8px color-mix(in oklab, #0284c7 30%, transparent);
+  }
+
+  .dark .bb-timeline-cu-spine {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, #38bdf8 95%, transparent) 0%,
+      color-mix(in oklab, #38bdf8 45%, transparent) 65%,
+      color-mix(in oklab, #38bdf8 10%, transparent) 100%
+    );
+    box-shadow: 0 0 10px color-mix(in oklab, #38bdf8 35%, transparent);
+  }
+
+  .bb-timeline-cu-rail-done {
+    border-left: 1px solid color-mix(in oklab, #0284c7 26%, transparent);
+  }
+
+  .dark .bb-timeline-cu-rail-done {
+    border-left: 1px solid color-mix(in oklab, #38bdf8 28%, transparent);
+  }
+
+  .bb-timeline-cu-laptop-done {
+    color: color-mix(in oklab, #0284c7 65%, var(--muted-foreground));
+  }
+
+  .dark .bb-timeline-cu-laptop-done {
+    color: color-mix(in oklab, #38bdf8 68%, var(--muted-foreground));
+  }
+
+  .bb-timeline-cu-meta {
+    color: color-mix(in oklab, #0284c7 75%, var(--muted-foreground));
+  }
+
+  .dark .bb-timeline-cu-meta {
+    color: color-mix(in oklab, #38bdf8 78%, var(--muted-foreground));
+  }
+
+  .room-sidebar-children {
+    --branch-color: color-mix(in srgb, var(--ink) 32%, var(--sidebar));
+  }
+
+  /* The curve follows the row. The vertical line spans its whole subtree
+     only when another sibling follows. */
+  .room-sidebar-children > [data-sidebar-windowed-item] {
+    position: relative;
+  }
+
+  .room-sidebar-children [data-sidebar-thread-id]::before,
+  .room-sidebar-children > [data-sidebar-windowed-item]:not(:last-child)::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    left: calc(var(--branch-x) - 0.5px);
+    top: 0;
+    border-left: 1px solid var(--branch-color);
+  }
+
+  .room-sidebar-children [data-sidebar-thread-id]::before {
+    bottom: calc(50% - 0.5px);
+    width: 12px;
+    border-bottom: 1px solid var(--branch-color);
+    border-bottom-left-radius: 5px;
+  }
+
+  .room-sidebar-children > [data-sidebar-windowed-item]:not(:last-child)::after {
+    bottom: -1px;
+    /* Paint over this child's sticky background but below its parent. */
+    z-index: max(1, var(--room-sidebar-sticky-parent-base-z, 40) - var(--branch-depth));
+  }
+
+  .room-sidebar-hover-actions {
     pointer-events: none;
     opacity: 0;
     transition-property: opacity;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions,
-  .bb-sidebar-hover-actions[data-sidebar-hover-actions-open="true"] {
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions,
+  .room-sidebar-hover-actions[data-sidebar-hover-actions-open="true"] {
     pointer-events: auto;
     opacity: 1;
   }
@@ -358,57 +519,80 @@
    * (the thread row's archive button sits left of the menu trigger). Reserve
    * one action width under the same row states that reveal the overlay, so the
    * title truncates instead of running under the button. */
-  .bb-sidebar-hover-actions-inset {
+  .room-sidebar-hover-actions-inset {
     transition-property: padding;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions-inset,
-  .bb-sidebar-hover-actions-row:has(
-      .bb-sidebar-hover-actions[data-sidebar-hover-actions-open="true"]
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions-inset,
+  .room-sidebar-hover-actions-row:has(
+      .room-sidebar-hover-actions[data-sidebar-hover-actions-open="true"]
     )
-    .bb-sidebar-hover-actions-inset {
+    .room-sidebar-hover-actions-inset {
     padding-right: calc(var(--spacing) * 7.5);
   }
 
-  .bb-sidebar-hover-actions-fade {
+  .room-sidebar-hover-actions-fade {
     opacity: 1;
     transition-property: opacity;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions-fade,
-  .bb-sidebar-hover-actions-fade[data-sidebar-hover-actions-open="true"] {
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions-fade,
+  .room-sidebar-hover-actions-fade[data-sidebar-hover-actions-open="true"] {
     opacity: 0;
   }
 
   @media (max-width: 767px) and (pointer: coarse) {
     /* Coarse phones always show the thread menu beside the status slot. */
-    .bb-sidebar-hover-actions-row .bb-sidebar-hover-actions-inset {
+    .room-sidebar-hover-actions-row .room-sidebar-hover-actions-inset {
       padding-right: calc(var(--spacing) * 9);
     }
 
-    .bb-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
-      .bb-sidebar-hover-actions:not(
+    .room-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
+      .room-sidebar-hover-actions:not(
         [data-sidebar-hover-actions-open="true"]
       ):not([data-sidebar-hover-actions-mobile="always"]) {
       pointer-events: none;
       opacity: 0;
     }
 
-    .bb-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
-      .bb-sidebar-hover-actions-fade:not(
+    .room-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
+      .room-sidebar-hover-actions-fade:not(
         [data-sidebar-hover-actions-open="true"]
       ) {
       opacity: 1;
     }
 
-    .bb-sidebar-hover-actions[data-sidebar-hover-actions-mobile="always"] {
+    .room-sidebar-hover-actions[data-sidebar-hover-actions-mobile="always"] {
       pointer-events: auto;
       opacity: 1;
     }
+  }
+
+  /* The plugin row above the first section pins above every tier. flow-root
+     keeps its row's bottom margin inside the measured height. Only the row is
+     opaque: the label's buttons poke 2px up into that margin, and the label's
+     own shield fills it while the list scrolls. */
+  [data-sidebar-sticky-stack] [data-sidebar-sticky-tier="top-slot"] {
+    --room-sidebar-sticky-tier-top: var(--room-sidebar-sticky-stack-padding-top);
+    --room-sidebar-sticky-tier-height: auto;
+    --room-sidebar-sticky-tier-z-index: 70;
+    --room-sidebar-sticky-tier-shield-top-height: var(
+      --room-sidebar-sticky-stack-padding-top
+    );
+
+    display: flow-root;
+  }
+
+  [data-sidebar-sticky-stack] [data-sidebar-sticky-tier="top-slot"] > * {
+    background-color: var(--sidebar);
+  }
+
+  [data-sidebar-sticky-stack] [data-sidebar-sticky-tier="top-slot"]:empty {
+    display: none;
   }
 
   [data-sidebar-sticky-stack] [data-sidebar-sticky-tier="label"] {
@@ -457,13 +641,6 @@
     );
   }
 
-  [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-project-item]
-    > :not([hidden])
-    ~ :not([hidden]) {
-    margin-top: var(--room-sidebar-sticky-row-gap);
-  }
-
   /* Section-variant trees (Pinned, projectless Threads) have no project tier:
      the hierarchy is label -> parents. Drop the parent base up one level so the
      first parent pins directly under the section label instead of reserving an
@@ -497,6 +674,14 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Dropdown and right-click menus are the exception: a lifted sheet, one step
+   * lighter than what they float over, with a neutral (never lime) hairline. */
+  --menu-surface: color-mix(in oklab, white 55%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 10%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.7),
+    0px 14px 34px -10px hsl(0 0% 20% / 0.25),
+    0px 3px 8px -2px hsl(0 0% 20% / 0.12);
   /* The chat input is the one surface lifted off the light-gray page. */
   --composer: oklch(1 0 0);
   --primary: #bfff00;
@@ -587,6 +772,8 @@
    * so it composites over card and page alike. */
   --surface-attention: color-mix(in oklab, var(--attention) 14%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 16%, transparent);
+  /* Chat input text selection: system blue, not lime (lime muddies to olive). */
+  --text-selection: rgb(0 122 255 / 0.22);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,
@@ -605,6 +792,7 @@
   --pill-shadow: none;
   /* Skill mentions: electric lime is unreadable on white, so light uses olive-lime. */
   --skill-mention-foreground: #4d7c0f;
+  --harness-command-foreground: #0f766e;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 11.8%, var(--canvas)),
@@ -751,6 +939,13 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Menus lift above the sidebar they open over (see the light block). */
+  --menu-surface: color-mix(in oklab, var(--ink) 8.5%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 7%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.06),
+    0px 14px 34px -10px hsl(0 0% 0% / 0.7),
+    0px 3px 8px -2px hsl(0 0% 0% / 0.45);
   /* The chat input lifts to a lighter gray than the page. */
   --composer: color-mix(in oklch, var(--ink) 12%, var(--canvas));
   --primary: #bfff00;
@@ -823,6 +1018,7 @@
   );
   --surface-attention: color-mix(in oklab, var(--attention) 12%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 12%, transparent);
+  --text-selection: rgb(10 132 255 / 0.42);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,
@@ -839,6 +1035,7 @@
   --pill-icon: var(--ink);
   --pill-shadow: inset 0 1px 0 color-mix(in oklab, white 5%, transparent);
   --skill-mention-foreground: #ccff00;
+  --harness-command-foreground: #2dd4bf;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 20.7%, var(--canvas)),
@@ -971,6 +1168,18 @@
   }
 }
 
+@property --search-flash-alpha {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --search-flash-x {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: -30%;
+}
+
 /*
  * Non-inherited on purpose. The sidebar resize drag rewrites this length on
  * every animation frame; an inherited custom property change makes the
@@ -1000,76 +1209,72 @@
   -webkit-app-region: no-drag;
 }
 
+/* React <Activity mode="hidden"> only hides DOM inside the pane subtree, not
+ * portals in document.body. Hide any portaled overlay whose owning pane is hidden. */
+[data-room-pane-hidden],
+[data-radix-popper-content-wrapper]:has(> [data-room-pane-hidden]) {
+  display: none !important;
+  pointer-events: none !important;
+}
+
 @layer utilities {
-  .bb-thread-title {
+  .room-thread-title {
     @apply flex min-w-0 items-baseline;
   }
 
-  .bb-thread-title .prompt-mention-pill {
-    @apply min-w-10;
-    flex: 1 1 0%;
-    max-width: max-content;
-  }
-
   /*
-   * The sweep animates `background-position` / `mask-position`, which the
-   * compositor cannot run: every frame is a main-thread repaint. `will-change:
-   * transform` gives the shimmering element its own layer while the class is
-   * present (only while a row is active), so that repaint covers the small
-   * label or glyph instead of the tile of the scroller layer it sits in — on
-   * WebKit that tile otherwise re-rasterizes surrounding timeline text every
-   * frame of a streaming turn.
+   * A bright band sweeps across text or an icon (`Shine`). The outer span is
+   * the band, a mask that slides. The middle one slides back, so the content in
+   * the inner one stands still. Both only move, so the GPU runs the sweep.
+   * Animating `background-position` or `mask-position` instead repaints the
+   * window from the main thread every frame. The band repeats every two content
+   * widths. It is five wide and moves four per lap, so it always covers the
+   * content. Never size it with padding: Safari widens it at every layout.
    */
-  .animate-shine {
+  .shine {
     display: inline-block;
-    background: linear-gradient(
-      90deg,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 0%,
-      var(--foreground) 50%,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 100%
-    );
-    background-size: 200% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: shine 2s steps(40) infinite;
-    will-change: transform;
+    max-width: 100%;
+    overflow-x: clip;
+    vertical-align: top;
+    color: var(--foreground);
+  }
+
+  /* A slower sweep keeps a small status cue from pulling focus. */
+  .shine:has(svg, canvas) {
+    --shine-time: 2.6s;
+    --shine-steps: 52;
+    color: inherit;
+  }
+
+  .shine > span,
+  .shine > span > span {
+    display: block;
+    height: 100%;
+    animation: shine var(--shine-time, 2s) steps(var(--shine-steps, 40)) infinite;
+  }
+
+  .shine > span {
+    --shine-from: -80%;
+    width: 500%;
+    mask: linear-gradient(90deg, rgb(0 0 0 / 0.5), #000, rgb(0 0 0 / 0.5)) 0 0 / 40% 100%;
+  }
+
+  .shine > span > span {
+    --shine-from: 80%;
+  }
+
+  .shine > span > span > span {
+    display: block;
+    width: 20%;
+    height: 100%;
+    overflow-x: clip;
+    text-overflow: ellipsis;
   }
 
   /*
-   * Icon counterpart to `.animate-shine`: `background-clip: text` only shimmers
-   * glyphs, so for an SVG icon we sweep the same bright band as a mask instead
-   * (the icon retains 45% opacity at the edges with a full-opacity band moving
-   * across). The longer cycle keeps this small status cue from pulling focus.
-   */
-  .animate-shine-icon {
-    --shine-icon-edge-opacity: 0.45;
-    -webkit-mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    -webkit-mask-size: 200% 100%;
-    mask-size: 200% 100%;
-    animation: shine-mask 2.6s steps(52) infinite;
-    will-change: transform;
-  }
-
-  /*
-   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…". A
-   * wave crosses it from a new direction each pass (diagonal, sideways, up,
-   * down), then ripples out of the center and back in. Every pass is the same
-   * pulse keyframe: a cell runs it six times, each with its own delay, and
-   * `animation-composition: add` sums them onto the resting pixel. Additive
-   * animations run on the main thread, so the grid gets its own layer for the
-   * same reason `.animate-shine` does.
+   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…".
+   * Runs one non-additive opacity+transform wave per cell so Chromium keeps it
+   * on the GPU compositor instead of ticking style recalc on the main thread.
    */
   .working-grid {
     display: inline-grid;
@@ -1101,44 +1306,92 @@
     opacity: 0.32;
   }
 
-  /* --r and --c are the cell's row and column; --k is its ring (0 center, 1 edge, 1.7 corner). */
+  /* --r and --c are the cell's row and column. */
   .working-grid i::after {
     background: var(--primary);
     opacity: 0;
-    animation: working-grid-pulse 8s ease-in-out infinite;
-    animation-name:
-      working-grid-pulse, working-grid-pulse, working-grid-pulse,
-      working-grid-pulse, working-grid-pulse, working-grid-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc((var(--r) + var(--c)) * 150ms), calc(1350ms + var(--c) * 230ms),
-      calc(2650ms + (2 - var(--r) + var(--c)) * 150ms),
-      calc(4000ms + var(--r) * 230ms), calc(5300ms + var(--k) * 230ms),
-      calc(6500ms + (1.7 - var(--k)) * 230ms);
+    animation: working-grid-pulse 1.6s ease-in-out infinite;
+    animation-delay: calc((var(--r) + var(--c)) * 150ms);
   }
 
-  /* Per-harness "Working..." icon: a strip of 28px frames, shown at 14px and stepped frame by frame. */
-  .harness-spinner {
+  /*
+   * Per-harness "Working..." icon and Cloudroom's grid, taking turns in one
+   * box. A strip of 28px frames, shown at 14px, slides through once (40% of the
+   * cycle). Then nine pieces of its first frame shrink onto the nine cubes, the
+   * lime wave crosses twice, and the pieces grow back into the icon. All of it
+   * moves on the GPU. Still (reduced motion), it is the icon's first frame.
+   */
+  .harness-fusion {
+    position: relative;
+    display: inline-block;
     flex: none;
-    width: var(--spinner-width);
+    width: 14px;
     height: 14px;
-    --spinner-size: calc(var(--spinner-width) * var(--spinner-frames)) 14px;
-    animation: harness-spinner var(--spinner-duration) steps(var(--spinner-frames)) infinite;
-    will-change: transform;
+    --fusion-duration: calc(var(--spinner-duration) * 2.5);
   }
 
-  .harness-spinner[data-mode="mask"] {
-    /* Light brand colors fade on the light canvas; darken them there. */
-    background-color: color-mix(in oklab, var(--spinner-color), black 30%);
-    mask: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
+  .harness-fusion .working-grid {
+    position: absolute;
+    opacity: 0;
+    animation: harness-fusion-grid var(--fusion-duration) ease-in-out infinite;
   }
 
-  .dark .harness-spinner[data-mode="mask"] {
-    background-color: var(--spinner-color);
+  /* Two GPU-composited pulses baked into one keyframe cycle (no additive main-thread ticks). */
+  .harness-fusion .working-grid i::after {
+    animation: harness-fusion-pulse var(--fusion-duration) ease-in-out infinite;
+    animation-delay: calc(
+      var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)
+    );
   }
 
-  .harness-spinner[data-mode="color"] {
-    background: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
+  /* Holds the timing, so pausing it pauses the strip (b) and the pieces (i). */
+  .harness-spinner {
+    position: absolute;
+    inset: 0;
+    overflow: clip;
+    animation-duration: var(--fusion-duration);
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite;
+  }
+
+  .harness-spinner > * {
+    position: absolute;
+    top: var(--y, 0);
+    left: var(--x, 0);
+    animation: inherit;
+    --strip: var(--spinner-url) calc(var(--x, 0px) * -1) calc(var(--y, 0px) * -1) /
+      calc(14px * var(--spinner-frames)) 14px no-repeat;
+  }
+
+  /* Light brand colors fade on the light canvas; darken them there. */
+  .harness-spinner[data-mode="mask"] > * {
+    background: color-mix(in oklab, var(--spinner-color), black 30%);
+    mask: var(--strip);
+  }
+
+  .dark .harness-spinner[data-mode="mask"] > * {
+    background: var(--spinner-color);
+  }
+
+  .harness-spinner[data-mode="color"] > * {
+    background: var(--strip);
+  }
+
+  .harness-spinner > b {
+    width: calc(14px * var(--spinner-frames));
+    height: 14px;
+    animation-name: harness-strip;
+    animation-timing-function: steps(calc(var(--spinner-frames) * 2.5));
+  }
+
+  /* 5, 4 and 5 whole pixels, so no seam shows between the pieces. */
+  .harness-spinner > i {
+    --x: round(var(--c) * 14px / 3, 1px);
+    --y: round(var(--r) * 14px / 3, 1px);
+    width: calc(5px - mod(var(--c), 2) * 1px);
+    height: calc(5px - mod(var(--r), 2) * 1px);
+    opacity: 0;
+    animation-name: harness-piece;
   }
 
   /*
@@ -1197,6 +1450,20 @@
     background: var(--muted-foreground);
   }
 
+  /* A sidebar row that burns credits fast: whichever loader it shows is red. */
+  .room-credit-burn {
+    --room-working: var(--destructive);
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting {
+    opacity: 1;
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting i::before,
+  .room-credit-burn .subagent-grid.is-waiting i::after {
+    background: var(--destructive);
+  }
+
   /*
    * Hidden hosts keep shimmering rows mounted: the closed sidebar drawer's
    * inert panel, a collapsed `aria-hidden` banner body, a retained overlay.
@@ -1204,16 +1471,18 @@
    * every frame. The rightmost compound is a class, so toggling `inert` or
    * `aria-hidden` on the host invalidates only these elements.
    */
-  [inert] .animate-shine,
-  [inert] .animate-shine-icon,
+  [inert] .shine,
   [inert] .working-grid i::after,
   [inert] .subagent-grid i::after,
   [inert] .harness-spinner,
-  [aria-hidden="true"] .animate-shine,
-  [aria-hidden="true"] .animate-shine-icon,
+  [inert] .harness-fusion .working-grid,
+  [inert] .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
+  [aria-hidden="true"] .shine,
   [aria-hidden="true"] .working-grid i::after,
   [aria-hidden="true"] .subagent-grid i::after,
-  [aria-hidden="true"] .harness-spinner {
+  [aria-hidden="true"] .harness-spinner,
+  [aria-hidden="true"] .harness-fusion .working-grid {
+    --shine-time: 0s;
     animation-play-state: paused;
     will-change: auto;
   }
@@ -1270,6 +1539,94 @@
     }
   }
 
+  /* Cloud Reconnecting pill segmented Retry cap: hover sheen + icon tilt, click spin + pulse wave to the status dot. */
+  .cloud-retry-cap {
+    background-color: color-mix(in oklab, var(--foreground) 6.5%, var(--background));
+    color: color-mix(in oklab, var(--foreground) 90%, transparent);
+    transition:
+      background-color 200ms ease-out,
+      color 200ms ease-out;
+  }
+
+  .cloud-retry-cap:hover {
+    background-color: color-mix(in oklab, var(--foreground) 15%, var(--background));
+    color: var(--foreground);
+  }
+
+  .cloud-retry-cap:active {
+    background-color: color-mix(in oklab, var(--foreground) 23%, var(--background));
+    color: var(--foreground);
+    transition-duration: 60ms;
+  }
+
+  .cloud-retry-cap[data-retrying="true"] {
+    background-color: color-mix(in oklab, var(--foreground) 17%, var(--background));
+    color: var(--foreground);
+  }
+
+  .dark .cloud-retry-cap:hover,
+  .dark .cloud-retry-cap:active,
+  .dark .cloud-retry-cap[data-retrying="true"] {
+    color: color-mix(in oklab, var(--foreground) 30%, white);
+  }
+
+  .cloud-retry-cap-inner {
+    transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .cloud-retry-cap:active .cloud-retry-cap-inner {
+    transform: scale(0.91);
+    transition-duration: 60ms;
+  }
+
+  .cloud-retry-sheen {
+    background: linear-gradient(
+      90deg,
+      transparent,
+      color-mix(in oklab, var(--foreground) 14%, transparent),
+      transparent
+    );
+  }
+
+  .dark .cloud-retry-sheen {
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2), transparent);
+  }
+
+  .cloud-retry-cap:hover .cloud-retry-sheen {
+    animation: cloud-retry-sheen 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .cloud-retry-icon {
+    transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .cloud-retry-cap:hover .cloud-retry-icon {
+    transform: rotate(48deg) scale(1.08);
+  }
+
+  .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon {
+    animation: cloud-retry-spin 580ms cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+  }
+
+  .cloud-retry-wave {
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklab, var(--primary) 42%, transparent) 44%,
+      color-mix(in oklab, var(--warning) 36%, transparent) 64%,
+      transparent 100%
+    );
+    animation: cloud-retry-wave 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .cloud-retry-dot-ping {
+    animation: cloud-retry-dot-ping 560ms cubic-bezier(0.22, 1, 0.36, 1) 190ms forwards;
+  }
+
+  .cloud-retry-dot-flash {
+    animation: cloud-retry-dot-flash 500ms cubic-bezier(0.22, 1, 0.36, 1) 190ms forwards;
+  }
+
   /* Reduced motion: drop the shimmer sweep and render the active cue as plain
      full-strength foreground text/glyph instead of a frozen gradient/mask. */
   @media (prefers-reduced-motion: reduce) {
@@ -1279,18 +1636,10 @@
       width: 50%;
     }
 
-    .animate-shine {
+    .shine > span,
+    .shine > span > span {
       animation: none;
-      background: none;
-      -webkit-text-fill-color: currentColor;
-      will-change: auto;
-    }
-
-    .animate-shine-icon {
-      animation: none;
-      -webkit-mask-image: none;
-      mask-image: none;
-      will-change: auto;
+      mask: none;
     }
 
     /* The still gray grid plus the label still reads as "busy". */
@@ -1299,17 +1648,84 @@
       animation: none;
     }
 
-    .harness-spinner {
+    /* The icon stays whole and the grid stays hidden. */
+    .harness-spinner > *,
+    .harness-fusion .working-grid {
       animation: none;
-      will-change: auto;
+    }
+
+    .cloud-retry-cap:hover .cloud-retry-icon,
+    .cloud-retry-cap:active .cloud-retry-cap-inner {
+      transform: none;
+    }
+
+    .cloud-retry-cap:hover .cloud-retry-sheen,
+    .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
+    .cloud-retry-wave,
+    .cloud-retry-dot-ping,
+    .cloud-retry-dot-flash {
+      animation: none;
     }
   }
 }
 
-@keyframes harness-spinner {
+/* Past -100%, the strip is out of sight until the next cycle. */
+@keyframes harness-strip {
   to {
-    mask-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-    background-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
+    transform: translateX(-250%);
+  }
+}
+
+@keyframes harness-piece {
+  0%,
+  39.99% {
+    opacity: 0;
+    transform: none;
+  }
+  40%,
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+  46.67%,
+  93.33% {
+    opacity: 0;
+    transform: translate(
+        calc((var(--c) - 1) * 0.5px),
+        calc((var(--r) - 1) * 0.5px)
+      )
+      scale(0.5);
+  }
+}
+
+@keyframes harness-fusion-grid {
+  0%,
+  40%,
+  100% {
+    opacity: 0;
+  }
+  46.67%,
+  93.33% {
+    opacity: 1;
+  }
+}
+
+/* Two pulses baked into one 6s cycle, non-additive so Chromium composites on GPU. */
+@keyframes harness-fusion-pulse {
+  0%,
+  13%,
+  22.5%,
+  35.5%,
+  100% {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  3%,
+  3.667%,
+  25.5%,
+  26.167% {
+    opacity: 1;
+    transform: scale(1.18);
   }
 }
 
@@ -1327,27 +1743,24 @@
   }
 }
 
-/* Added on top of the resting scale(0.8): 180ms in, 40ms hold, 560ms out, then idle. */
+/* Non-additive 1.6s pulse (180ms in, 40ms hold, 560ms out) so Chromium composites on GPU. */
 @keyframes working-grid-pulse {
   0%,
-  9.75%,
+  49%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
-  2.25%,
-  2.75% {
+  11.25%,
+  13.75% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 
 @keyframes shine {
-  0% {
-    background-position: 200% 0%;
-  }
-  100% {
-    background-position: -200% 0%;
+  from {
+    transform: translateX(var(--shine-from));
   }
 }
 
@@ -1370,14 +1783,72 @@
   }
 }
 
-@keyframes shine-mask {
+@keyframes cloud-retry-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cloud-retry-sheen {
   0% {
-    -webkit-mask-position: 200% 0%;
-    mask-position: 200% 0%;
+    transform: translateX(-140%) skewX(-20deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
   }
   100% {
-    -webkit-mask-position: -200% 0%;
-    mask-position: -200% 0%;
+    transform: translateX(210%) skewX(-20deg);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-wave {
+  0% {
+    transform: translateX(72%);
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  74% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-118%);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-dot-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(4.2);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-dot-flash {
+  0% {
+    filter: brightness(1);
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  32% {
+    filter: brightness(1.55);
+    transform: scale(1.42);
+    box-shadow: 0 0 9px 2px color-mix(in oklab, var(--warning) 75%, transparent);
+  }
+  100% {
+    filter: brightness(1);
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
   }
 }
 

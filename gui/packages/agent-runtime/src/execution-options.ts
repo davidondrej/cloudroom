@@ -1,58 +1,47 @@
 import type { BridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
-import type { AgentRuntimeExecutionOptions } from "./types.js";
 import type { ProviderExecutionContext } from "./provider-adapter.js";
-import type { RuntimePermissionPolicy } from "@cloudroom/domain";
+import type { AgentRuntimeExecutionOptions } from "./types.js";
 
-interface AssertProviderSupportsExecutionOptionsArgs {
+export function assertProviderSupportsExecutionOptions({
+  adapter,
+  options,
+  providerId,
+}: {
   adapter: BridgeProtocolAdapter;
   options: AgentRuntimeExecutionOptions;
   providerId: string;
+}): void {
+  const violations: ReadonlyArray<readonly [boolean, string]> = [
+    [
+      Boolean(options.serviceTier && options.serviceTier !== "default") &&
+        !adapter.capabilities.supportsServiceTier,
+      `Provider "${providerId}" does not support service tiers.`,
+    ],
+    [
+      !adapter.capabilities.permissionModes.includes(options.permissionMode),
+      `Provider "${providerId}" does not support permission mode "${options.permissionMode}".`,
+    ],
+  ];
+  const failure = violations.find(([failed]) => failed);
+  if (failure) {
+    throw new Error(failure[1]);
+  }
 }
 
-interface ToProviderExecutionContextArgs {
+export function toProviderExecutionContext({
+  envVars,
+  execOpts,
+  instructions,
+}: {
   envVars: Record<string, string>;
   execOpts: AgentRuntimeExecutionOptions;
   instructions: string | undefined;
-}
-
-export function assertProviderSupportsExecutionOptions(
-  args: AssertProviderSupportsExecutionOptionsArgs,
-): void {
-  if (
-    args.options.serviceTier !== undefined &&
-    args.options.serviceTier !== "default" &&
-    !args.adapter.capabilities.supportsServiceTier
-  ) {
-    throw new Error(
-      `Provider "${args.providerId}" does not support service tiers.`,
-    );
-  }
-
-  if (
-    !args.adapter.capabilities.permissionModes.includes(
-      args.options.permissionMode,
-    )
-  ) {
-    throw new Error(
-      `Provider "${args.providerId}" does not support permission mode "${args.options.permissionMode}".`,
-    );
-  }
-}
-
-export function toProviderExecutionContext(
-  args: ToProviderExecutionContextArgs,
-): ProviderExecutionContext {
-  const permissionPolicy: RuntimePermissionPolicy = args.execOpts;
+}): ProviderExecutionContext {
+  const { promptMode, ...baseOptions } = execOpts;
   return {
-    model: args.execOpts.model,
-    serviceTier: args.execOpts.serviceTier,
-    reasoningLevel: args.execOpts.reasoningLevel,
-    ...(args.execOpts.promptMode !== undefined
-      ? { promptMode: args.execOpts.promptMode }
-      : {}),
-    providerOptions: args.execOpts.providerOptions,
-    ...permissionPolicy,
-    instructions: args.instructions,
-    envVars: args.envVars,
+    ...baseOptions,
+    envVars,
+    instructions,
+    ...(promptMode === undefined ? {} : { promptMode }),
   };
 }

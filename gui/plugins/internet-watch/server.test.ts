@@ -6,7 +6,7 @@ import {
   makeThreadResponse,
   makeTurnFailedEvent,
   type CreateFakePluginHostOptions,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import plugin, {
   GAVE_UP_MESSAGE,
   MAX_WAIT_MS,
@@ -214,6 +214,24 @@ describe("internet watch plugin", () => {
       expect(host.retries).toHaveLength(online ? 0 : 1);
       await host.harness.dispose();
     }
+  });
+
+  it("counts only its own retries: after a plan-limit retry it still gets 4, then stops (#2366)", async () => {
+    const host = createHost("local");
+    plugin(host.bb, { probe: async () => true });
+    const failAt = (attemptNumber: number) =>
+      host.harness.behavior.emitThreadEvent("turn.failed", {
+        ...failure("connection-failed", "server_error"),
+        attemptNumber,
+      });
+    // Provider retry took the turn to attempt 2; its own 4 stop it at 6 of 9.
+    for (const attempt of [2, 3, 4, 5, 6]) await failAt(attempt);
+    expect(host.retries).toHaveLength(4);
+    // A newer turn starts over, and the turn's total still caps it.
+    await failAt(1);
+    await failAt(9);
+    expect(host.retries).toHaveLength(5);
+    await host.harness.dispose();
   });
 
   it("checks again at startup when retries were held before a restart", async () => {

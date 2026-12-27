@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -15,18 +14,17 @@ import {
   Panel,
   PanelGroup,
   type ImperativePanelGroupHandle,
-} from "react-resizable-panels";
+} from "@cloudroom/shared-ui/lib/resizable-panels";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useResponsiveDrawerRealization } from "@cloudroom/shared-ui/responsive-overlay";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import { PluginDetailPanelContext } from "@/components/plugin/plugin-detail-navigation";
 import { secondaryPanelWidthPercentAtom } from "@/components/right-panel/store/panel-prefs";
 import {
   isCompactSidebarDrawerShowing,
   subscribeCompactSidebarDrawerShowing,
 } from "@/components/ui/sidebar-mobile-drawer-visibility";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
 import {
   useOptionalPaneContext,
   usePaneSecondaryPanelRegistration,
@@ -62,10 +60,10 @@ export function SecondaryPanelLayout({
   mainHeader,
   main,
   collapse,
-  renderPanel: renderInner,
+  renderPanel,
   renderHostedPanel,
   composerHost,
-  compactPresentation: baseCompactPresentation,
+  compactPresentation,
 }: {
   open: boolean;
   onToggle: () => void;
@@ -85,23 +83,8 @@ export function SecondaryPanelLayout({
   compactPresentation: "shelf" | "full";
 }) {
   const paneCtx = useOptionalPaneContext();
-  const pluginDetails = useContext(PluginDetailPanelContext);
   const host = paneCtx?.secondaryPanelHost ?? null;
   const isDrawer = useIsCompactViewport();
-
-  const compactPresentation =
-    pluginDetails && pluginDetails.activePluginId !== null
-      ? "full"
-      : baseCompactPresentation;
-
-  const renderPanel = useCallback(
-    (args: SecondaryPanelRenderArgs) => (
-      <PluginDetailPanelContext.Provider value={pluginDetails}>
-        {renderInner(args)}
-      </PluginDetailPanelContext.Provider>
-    ),
-    [pluginDetails, renderInner],
-  );
 
   const sidebarOpen = useSyncExternalStore(
     subscribeCompactSidebarDrawerShowing,

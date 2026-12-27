@@ -22,8 +22,8 @@ out
 # production
 /build
 /apps/app/build/
-/packages/bb-app/host-daemon/
-/packages/bb-app/host-package/
+/packages/room-runtime/host-daemon/
+/packages/room-runtime/host-package/
 /apps/desktop/release/
 /apps/desktop/release.noindex/
 /apps/desktop/.electron-builder.generated.json
@@ -91,7 +91,7 @@ apps/app/bundle-stats.json
 # the redacted copies under packages/provider-bridge-protocol/recordings ship.
 provider-recordings/raw/
 
-# Private provider corpus (tests read it through BB_PROVIDER_CORPUS_DIR).
+# Private provider corpus (tests read it through ROOM_PROVIDER_CORPUS_DIR).
 # Only the in-repo harness and scripts directories of that name are tracked.
 **/provider-corpus/**
 !apps/server/test/provider-corpus/**

@@ -4,7 +4,7 @@ import {
   isPluginOwnedIconPath,
   reasoningLevelSchema,
 } from "@cloudroom/domain";
-import type { NormalizedPluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import type { NormalizedPluginProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type {
   AvailableModel,
   ProviderComposerAction,
@@ -16,8 +16,8 @@ import type {
   PluginProviderDeclaration,
   PluginProviderOptionDescriptor,
   PluginProviderOptionsContext,
-} from "@get-bb/plugin-sdk";
-import { deriveValidatedProviderOptions } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk";
+import { deriveValidatedProviderOptions } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type {
   ProviderRegistration,
   ProviderServerCapabilities,
@@ -32,6 +32,7 @@ const REASONING_LEVEL_LABELS: Readonly<Record<string, string>> = {
   ultracode: "Ultracode",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 const DEFAULT_SERVICE_TIERS: readonly ProviderOptionDescriptor[] = [
@@ -111,6 +112,8 @@ export function projectFallbackModels(
       reasoningLevelSchema.safeParse(model.defaultReasoningEffort).data ??
       "medium",
     isDefault: model.isDefault,
+    ...(model.parameterCount ? { parameterCount: model.parameterCount } : {}),
+    ...(model.modelInfo ? { modelInfo: model.modelInfo } : {}),
   }));
 }
 

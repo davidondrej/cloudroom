@@ -39,14 +39,12 @@ export function resolveTimelineSnapshot(
   thread: Thread,
   page: ThreadTimelinePageRequest,
   surface: string,
-  requestedMaxSeq?: number,
 ): TimelineSnapshot {
   if (page.kind === "latest") {
-    const maxSeq = getLatestThreadSequence(db, { threadId: thread.id });
     return {
       version: 1,
       threadId: thread.id,
-      maxSeq: Math.min(requestedMaxSeq ?? maxSeq, maxSeq),
+      maxSeq: getLatestThreadSequence(db, { threadId: thread.id }),
       status: thread.status,
       surface,
     };

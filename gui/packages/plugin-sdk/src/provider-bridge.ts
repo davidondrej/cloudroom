@@ -1,5 +1,5 @@
 /**
- * `@get-bb/plugin-sdk/provider-bridge` — the published authoring surface for a provider
+ * `@cloudroom/plugin-sdk/provider-bridge` — the published authoring surface for a provider
  * bridge.
  *
  * A provider bridge ships inside its plugin's `bb.host` artifact, and a host
@@ -7,7 +7,7 @@
  * plugin cannot resolve them. Everything a bridge needs therefore has to be
  * reachable through this package, which is why this module exists — it is the
  * bridge half of the same facade the root export already is for
- * `BbPluginApi`/`@cloudroom/domain` types.
+ * `RoomPluginApi`/`@cloudroom/domain` types.
  *
  * Curated by hand, never `export *`. The list below is the surface bb promises
  * bridge authors; a name that is not here is bb-internal and may move. It is
@@ -32,7 +32,7 @@
  * them, exactly as the root export already does for `PromptInput` and
  * friends.
  *
- * Runtime, not stubs: unlike `@get-bb/plugin-sdk` and `@get-bb/plugin-sdk/host`
+ * Runtime, not stubs: unlike `@cloudroom/plugin-sdk` and `@cloudroom/plugin-sdk/host`
  * — whose host-artifact members are build-time stubs because their real
  * implementations belong to the server — everything here is pure schema and
  * pure helper code with no daemon-pinned behavior, so a bridge artifact simply
@@ -283,6 +283,17 @@ export {
 export { privateDataPaths as experimental_privateDataPaths } from "@cloudroom/process-utils";
 
 /**
+ * Linux cgroup v2 counters of the process limit (pids.max) and OOM kills.
+ * Read them when a provider process starts; when it dies by a signal,
+ * `experimental_describeProcessLimitHits` says which limit stopped processes
+ * since, or null. Empty, so null, off Linux or where they can't be read.
+ */
+export {
+  describeProcessLimitHits as experimental_describeProcessLimitHits,
+  readProcessLimitCounters as experimental_readProcessLimitCounters,
+} from "@cloudroom/process-utils";
+
+/**
  * Spawns a provider CLI by name the way the daemon does: on Windows it resolves
  * PATH and PATHEXT and opens no console window. An npm or pnpm `.cmd` shim runs
  * its target directly (`node <script>`, or the bin's `.exe`), because Node
@@ -438,7 +449,7 @@ export type {
  * The ACP launch spec and its normalizer, once a host-daemon wire shape. The
  * schema now lives with the ACP bridge kit — a plugin that declares an ACP
  * agent reads `experimental_acpLaunchSpecSchema` / `AcpLaunchSpec` from
- * `@get-bb/plugin-sdk/provider-bridge/acp` instead.
+ * `@cloudroom/plugin-sdk/provider-bridge/acp` instead.
  */
 export {
   acpLaunchSpecSchema as hostDaemonAcpLaunchSpecSchema,
@@ -458,7 +469,21 @@ export {
 export type { ClaudeTaskToolOutput } from "./claude-task-tools.js";
 
 export {
+  createPiLocalModelChecker as experimental_createPiLocalModelChecker,
+  detectLocalInference as experimental_detectLocalInference,
+  isLocalProviderId as experimental_isLocalProviderId,
+  managedLlamaWindowCap as experimental_managedLlamaWindowCap,
+  syncHermesLocalProvidersConfig as experimental_syncHermesLocalProvidersConfig,
+} from "@cloudroom/process-utils/local-models";
+export type {
+  DetectedLocalModel as ExperimentalDetectedLocalModel,
+  LocalEngineId as ExperimentalLocalEngineId,
+  LocalInferenceState as ExperimentalLocalInferenceState,
+} from "@cloudroom/process-utils/local-models";
+
+export {
   contextSnapshotSchema,
+  normalizeClaudeRateLimitInfo as experimental_normalizeClaudeRateLimitInfo,
   type ContextSnapshot,
   type ContextCategory,
   type ContextEntry,

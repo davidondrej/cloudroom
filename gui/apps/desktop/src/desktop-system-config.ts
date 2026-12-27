@@ -12,10 +12,14 @@ const desktopKeybindingSchema = appKeybindingSchema.extend({
 
 const desktopSystemConfigSchema = z.object({
   keybindings: z.array(desktopKeybindingSchema).max(256),
+  generalSettings: z
+    .object({ liteMode: z.boolean().default(false) })
+    .default({ liteMode: false }),
 });
 
 interface DesktopSystemConfig {
   keybindings: AppKeybindings;
+  liteMode: boolean;
 }
 
 export function parseDesktopSystemConfig(
@@ -30,5 +34,5 @@ export function parseDesktopSystemConfig(
     }
     keybindings.push({ ...binding, command: command.data });
   }
-  return { keybindings };
+  return { keybindings, liteMode: parsed.generalSettings.liteMode };
 }

@@ -30,6 +30,9 @@ export interface BundleStats {
 
 const MEASURED_ROUTE_CLOSURES: Record<string, string> = {
   SplitWorkspaceRoute: "/src/views/SplitWorkspaceRoute.tsx",
+  RootComposeView: "/src/views/RootComposeView.tsx",
+  ThreadDetailView: "/src/views/thread-detail/ThreadDetailView.tsx",
+  SplitThreadArea: "/src/views/thread-detail/SplitThreadArea.tsx",
 };
 
 export interface BundleStatsChunkInput {

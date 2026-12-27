@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_PANES, countPanes, listPanes } from "@/lib/split-layout";
+import { MAX_PANES, countPanes, listPanes } from "@/lib/split/layout";
 import {
   FIXED_PANEL_TABS_IDLE_EXPIRY_MS,
   createGitDiffFixedPanelTab,

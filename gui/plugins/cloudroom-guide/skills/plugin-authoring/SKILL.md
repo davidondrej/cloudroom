@@ -11,7 +11,8 @@ capabilities, host-rendered UI, or a frontend bundle.
 
 Use the current SDK types and repository source as the contract. This skill
 routes to detailed references, but the installed Cloudroom version decides the exact
-API.
+API. To check that a name exists, search the types in
+`node_modules/@cloudroom-dev/plugin-sdk/bundled-types/`.
 
 ## Implement and verify
 
@@ -20,11 +21,10 @@ frontend, or both. Build the plugin and verify the affected contracts and user
 workflow. Install or reload when a live check is needed for the requested work.
 
 Use room-cli plugin new <name> for a new plugin. The scaffold includes frontend files.
-Remove `bb.app` and those files when the plugin is headless.
+Remove `room.app` and those files when the plugin is headless.
 
 Every new public Plugin SDK surface starts with an experimental\_ prefix and an
-entry in docs/api_to_audit.md. Add its Plugin Guide card and API inventory in
-the same change.
+entry in docs/api_to_audit.md. Document it in this skill in the same change.
 
 ## Read only the relevant reference
 
@@ -41,8 +41,6 @@ the same change.
   storage, server information, and host access.
 - Read references/backend-sdk.md for projects, environments, threads,
   interactions, provider models, browser sessions, and event history.
-- Read references/backend-api-index.md to check every public backend, host,
-  AI-service, and test export.
 - Read references/backend-events.md for lifecycle events, environment providers,
   HTTP, RPC, realtime, background services, and schedules.
 - Read references/backend-machines.md for machine providers, core project source
@@ -50,8 +48,6 @@ the same change.
 - Read references/backend-cli-agents.md for CLI commands, input forms, agent
   tools, agent configuration, and helper AI services.
 - Read references/providers.md only when the plugin registers an agent provider.
-- Read references/provider-bridge-api-index.md to check every public provider
-  bridge, bridge-test, and ACP export.
 - Read references/backend-ui-lifecycle.md for host-rendered UI, status, cleanup,
   and reload behavior.
 
@@ -59,8 +55,6 @@ the same change.
 
 - Read references/frontend-registration.md for definePluginApp, thread header,
   sidebar replacement, providers, and top-level registration.
-- Read references/frontend-api-index.md to check every public frontend
-  runtime value and type export.
 - Read references/frontend-core-slots.md for trusted content scripts, homepage,
   settings, navigation, thread panels, interactions, sidebar actions, and file
   openers.
@@ -73,8 +67,6 @@ the same change.
 
 ### Testing
 
-- Read references/frontend-testing-api-index.md to check every frontend test
-  runtime value and type export.
 - Read references/testing.md before you add tests or run a live plugin loop.
 
 ## Contract rules

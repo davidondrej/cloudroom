@@ -26,6 +26,7 @@ function createPage(
   tabId: string,
   webContents: WebContents,
   isCurrent: () => boolean,
+  isVisible: () => boolean,
 ): DesktopBrowserCdpPage {
   let ownsAttachment = false;
   let generation = 0;
@@ -116,6 +117,8 @@ function createPage(
         if (commandGeneration !== generation)
           throw new Error("Native browser debugger attachment changed");
       }
+      // On macOS this gives a hidden tab the user's keyboard (#3466). Hidden tabs take input anyway.
+      if (method === "Page.bringToFront" && !isVisible()) return {};
       if (
         method === "Input.dispatchMouseEvent" ||
         method === "Input.dispatchTouchEvent"
@@ -211,13 +214,23 @@ export function createDesktopBrowserCdpAdapter(
           let page = pages.get(webContents);
           if (page === undefined) {
             const owningScope = { ...scope };
-            page = createPage(tabId, webContents, () =>
-              args.manager
-                .getAutomationTabs(owningScope)
-                .some(
-                  (tab) =>
-                    tab.tabId === tabId && tab.webContents === webContents,
-                ),
+            page = createPage(
+              tabId,
+              webContents,
+              () =>
+                args.manager
+                  .getAutomationTabs(owningScope)
+                  .some(
+                    (tab) =>
+                      tab.tabId === tabId && tab.webContents === webContents,
+                  ),
+              () =>
+                args.manager
+                  .listTabs(owningScope)
+                  .some(
+                    (tab) =>
+                      tab.tabId === tabId && tab.presentation === "reveal",
+                  ),
             );
             pages.set(webContents, page);
           }

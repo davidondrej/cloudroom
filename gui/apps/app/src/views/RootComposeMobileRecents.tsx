@@ -1,10 +1,15 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { ProviderInfo, ThreadListEntry } from "@cloudroom/domain";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { ThreadStatusGlyph } from "@/components/sidebar/ThreadRow";
 import { SidebarChildToggleChevron } from "@/components/sidebar/SidebarChildToggleChevron";
-import { getSidebarThreadRowPaddingLeft } from "@/components/sidebar/sidebarRowClasses";
-import { SIDEBAR_WORKING_STATUS_COLOR_CLASS } from "@/components/sidebar/sidebarRowClasses";
+import {
+  getSidebarThreadRowPaddingLeft,
+  SIDEBAR_NEEDS_YOU_CHIP_CLASS,
+  SIDEBAR_WORKING_STATUS_COLOR_CLASS,
+} from "@/components/sidebar/sidebarRowClasses";
 import { CHROME_SECTION_LABEL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {
   COARSE_POINTER_ICON_SIZE_CLASS,
@@ -14,31 +19,34 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { LIST_PRESS_FEEDBACK } from "@cloudroom/shared-ui/motion";
 import { OverflowFade } from "@/components/ui/overflow-fade";
-import { getThreadRoutePath, isProjectlessProjectId } from "@/lib/route-paths";
 import {
   getThreadListIndicatorLabel,
+  hasThreadListWorkingActivity,
   resolveThreadListIndicator,
   threadListIndicatorStateForThread,
   buildChronologicalThreadList,
   type CollapsedChildActivity,
   type ProjectThreadItem,
   type ThreadListIndicatorState,
+  getThreadRoutePath,
+  isProjectlessProjectId,
 } from "@cloudroom/client-core";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
+import { formatRelativeTime } from "@/lib/threads/time";
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentDisplayIconName,
-} from "@/lib/environment-workspace-display";
+} from "@/lib/display/workspaces";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import {
   resolveEnvironmentDisplayName,
   type EnvironmentDisplayProviderLookup,
 } from "@cloudroom/core-ui";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";
+import { useHasFailedVoice } from "@/hooks/useUnsentVoice";
 import { useThreadCollapse } from "@/components/sidebar/useThreadCollapse";
 
 export const MOBILE_RECENT_ROW_HEIGHT_PX = 60;
@@ -110,6 +118,9 @@ function getMobileRecentThreadMetadata({
 
 interface RootComposeMobileRecentsProps {
   highlightedThreadId: string | null;
+  /** The phone's search sheet is open (the header's search button, in RootComposeView). */
+  isSearchOpen?: boolean;
+  onCloseSearch?: () => void;
   projectNamesById: ReadonlyMap<string, string>;
   providersById: ReadonlyMap<string, ProviderInfo>;
   showCreatingRow: boolean;
@@ -237,14 +248,22 @@ function MobileRecentThreadRow({
     hasChildren,
     isCollapsed,
   } = row;
-  const touchStartedBeyondLink = useRef(false);
   const { providers: environmentProviders } = useSystemEnvironmentProviders();
   const threadTitle = getThreadDisplayTitle(thread);
-  const indicatorState: ThreadListIndicatorState =
-    threadListIndicatorStateForThread(thread, hasUnsubmittedDraft);
+  const hasFailedVoice = useHasFailedVoice(thread.id);
+  const indicatorState: ThreadListIndicatorState = {
+    ...threadListIndicatorStateForThread(thread, hasUnsubmittedDraft),
+    ...(hasFailedVoice ? { queuedWork: "failed" } : {}),
+  };
   const hasHiddenChildren = hasChildren && isCollapsed;
+  // Idle itself, with a subagent at work: expanded or folded, the row shows the cube, like on desktop.
+  const isWaitingOnSubagents =
+    hasChildren &&
+    childActivity.working &&
+    !hasThreadListWorkingActivity(indicatorState);
   const trailingIndicatorState: ThreadListIndicatorState = hasHiddenChildren
     ? {
+        isWaitingOnSubagents,
         hasPendingInteraction:
           indicatorState.hasPendingInteraction || childActivity.pending,
         hasUnsubmittedDraft:
@@ -270,8 +289,12 @@ function MobileRecentThreadRow({
         isWorkflowActive:
           indicatorState.isWorkflowActive || childActivity.workflow,
       }
-    : indicatorState;
-  const indicatorKind = resolveThreadListIndicator(trailingIndicatorState);
+    : { ...indicatorState, isWaitingOnSubagents };
+  // A waiting row says "Needs you" on soft yellow, whatever else it does, like on desktop.
+  const needsYou = trailingIndicatorState.hasPendingInteraction;
+  const indicatorKind = needsYou
+    ? "waiting-for-input"
+    : resolveThreadListIndicator(trailingIndicatorState);
   const indicatorLabel = getThreadListIndicatorLabel(indicatorKind);
   const environmentProviderLookup = findEnvironmentDisplayProvider(
     environmentProviders,
@@ -293,44 +316,35 @@ function MobileRecentThreadRow({
   const ProviderMark = providerIcon?.icon;
   return (
     <li
-      onTouchStart={(event) => {
-        const touch = event.touches[0];
-        const link = event.currentTarget.querySelector("a");
-        touchStartedBeyondLink.current =
-          hasChildren &&
-          touch !== undefined &&
-          link !== null &&
-          touch.clientX >= link.getBoundingClientRect().right;
-      }}
       className={cn(
-        "flex items-center gap-1 rounded-md pr-2",
-        MOBILE_RECENT_ROW_HEIGHT_CLASS,
-        highlighted && "bg-surface-selected",
+        "relative rounded-md",
+        needsYou ? "bg-attention/10" : highlighted && "bg-surface-selected",
       )}
     >
+      {/* The link lies under the whole row, like the desktop row's, so the arrow can sit beside the title. */}
       <RouteAnchor
         href={getThreadRoutePath({
           projectId: thread.projectId,
           threadId: thread.id,
         })}
         aria-label={`Open ${threadTitle}${indicatorLabel ? ` — ${indicatorLabel}` : ""}`}
-        onClick={(event) => {
-          const ignoreTouchClick = touchStartedBeyondLink.current;
-          touchStartedBeyondLink.current = false;
-          if (event.detail > 0 && ignoreTouchClick) {
-            event.preventDefault();
-          }
-        }}
+        className={cn(
+          "absolute inset-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          LIST_PRESS_FEEDBACK,
+        )}
+      />
+      <div
         style={{ paddingLeft: getSidebarThreadRowPaddingLeft(depth) }}
         className={cn(
-          "flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          LIST_PRESS_FEEDBACK,
+          "pointer-events-none relative flex items-center gap-2.5 pr-2 text-foreground",
           MOBILE_RECENT_ROW_HEIGHT_CLASS,
+          macIsOff() && thread.executionTarget !== "cloud" && "opacity-50",
         )}
       >
         <span
+          data-launch-icon=""
           className={cn(
-            "flex size-7 shrink-0 items-center justify-center rounded-md border border-border-seam bg-surface-raised",
+            "flex size-7 shrink-0 items-center justify-center rounded-md border border-foreground/10 bg-surface-raised",
             depth > 0 && "opacity-60",
           )}
         >
@@ -345,7 +359,7 @@ function MobileRecentThreadRow({
           )}
         </span>
         <span className="min-w-0 flex-1 space-y-0.5">
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 items-center">
             <span
               className={cn(
                 "min-w-0 truncate font-medium",
@@ -354,13 +368,22 @@ function MobileRecentThreadRow({
             >
               {threadTitle}
             </span>
+            {hasChildren ? (
+              // 44px, so a near miss doesn't open the thread; the negative margin keeps the title's line height.
+              <SidebarChildToggleChevron
+                className="-my-3 size-11 [&_[data-icon-root]]:size-4"
+                isCollapsed={isCollapsed}
+                expandLabel={`Show threads under ${threadTitle}`}
+                collapseLabel={`Hide threads under ${threadTitle}`}
+                onToggle={() => onToggleCollapsed(thread.id)}
+              />
+            ) : null}
           </span>
           <span
             className={cn(
               "flex min-w-0 items-center gap-1.5 leading-4 text-muted-foreground",
               COARSE_POINTER_TEXT_SM_CLASS,
             )}
-            title={metadataText}
           >
             {workspaceIconName ? (
               <Icon
@@ -372,27 +395,123 @@ function MobileRecentThreadRow({
             <span className="min-w-0 truncate">{metadataText}</span>
           </span>
         </span>
-        {indicatorKind !== "none" ? (
+        {needsYou ? (
+          <span
+            role="img"
+            aria-label={indicatorLabel ?? undefined}
+            className={cn("shrink-0", SIDEBAR_NEEDS_YOU_CHIP_CLASS)}
+          >
+            Needs you
+          </span>
+        ) : indicatorKind !== "none" ? (
           <span className="flex size-6 shrink-0 items-center justify-center">
             <ThreadStatusGlyph {...trailingIndicatorState} />
           </span>
         ) : null}
-      </RouteAnchor>
-      {hasChildren ? (
-        <SidebarChildToggleChevron
-          className="size-11 [&_[data-icon-root]]:size-5"
-          isCollapsed={isCollapsed}
-          expandLabel={`Show threads under ${threadTitle}`}
-          collapseLabel={`Hide threads under ${threadTitle}`}
-          onToggle={() => onToggleCollapsed(thread.id)}
-        />
-      ) : null}
+      </div>
     </li>
+  );
+}
+
+const RECENT_IN_SEARCH = 12;
+
+/** Search as a full-screen sheet: the field focused, recent threads under it, live results as you type. The phone
+ *  home's composer hides while it's open (RootComposeCompactHome reads `data-phone-search`). */
+function SearchSheet({
+  allRows,
+  onClose,
+  projectNamesById,
+  renderRow,
+  rows,
+}: {
+  /** Every thread, sub-threads too: what a query searches. */
+  allRows: readonly MobileRecentThreadRow[];
+  onClose: () => void;
+  projectNamesById: ReadonlyMap<string, string>;
+  renderRow: (row: MobileRecentThreadRow) => ReactNode;
+  /** Top-level threads: the Recent list before a query. */
+  rows: readonly MobileRecentThreadRow[];
+}) {
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    // The app behind it is inert, so Tab stays in the sheet. Closing gives focus back to the header's search button.
+    const app = document.getElementById("root");
+    document.body.dataset.phoneSearch = "";
+    if (app) app.inert = true;
+    return () => {
+      delete document.body.dataset.phoneSearch;
+      if (app) app.inert = false;
+      document
+        .querySelector<HTMLElement>('button[aria-label="Search threads"]')
+        ?.focus({ preventScroll: true });
+    };
+  }, []);
+  const words = query.trim().toLowerCase();
+  const results = words
+    ? allRows.filter((row) =>
+        `${getThreadDisplayTitle(row.thread)} ${projectNamesById.get(row.thread.projectId) ?? ""}`
+          .toLowerCase()
+          .includes(words),
+      )
+    : rows.slice(0, RECENT_IN_SEARCH);
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Search threads"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") onClose();
+      }}
+      // The shell's height, which shrinks to the visible area while the keyboard is up (useMobileVisualViewportHeight).
+      className="fixed inset-x-0 top-0 z-[60] flex h-(--room-shell-height) flex-col bg-background pt-[env(safe-area-inset-top)] duration-150 animate-in fade-in slide-in-from-top-4 motion-reduce:animate-none md:hidden"
+    >
+      <div className="flex items-center gap-3 px-4 pb-2 pt-2">
+        <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full bg-surface-raised px-3">
+          <Icon
+            name="Search"
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden
+          />
+          <input
+            autoFocus
+            type="search"
+            enterKeyHint="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search threads"
+            aria-label="Search threads"
+            className="min-w-0 flex-1 bg-transparent text-base text-foreground outline-none placeholder:text-muted-foreground"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="shrink-0 text-base font-medium text-primary-text"
+        >
+          Cancel
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[var(--room-safe-area-bottom,env(safe-area-inset-bottom))]">
+        <h2 className={cn(CHROME_SECTION_LABEL_CLASS, "px-2 pb-1 pt-3")}>
+          {words ? "Results" : "Recent"}
+        </h2>
+        {results.length > 0 ? (
+          <ul className="space-y-px">{results.map(renderRow)}</ul>
+        ) : (
+          <p className="px-2 py-6 text-sm text-muted-foreground">
+            No threads match.
+          </p>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }
 
 export function RootComposeMobileRecents({
   highlightedThreadId,
+  isSearchOpen = false,
+  onCloseSearch,
   projectNamesById,
   providersById,
   showCreatingRow,
@@ -416,69 +535,105 @@ export function RootComposeMobileRecents({
       }),
     [collapsedThreadIds, draftThreadIds, threads],
   );
-
-  if (!showCreatingRow && recentThreads.length === 0) {
-    return null;
-  }
+  // Search's Recent list is top-level threads (every thread with sub-threads counts as folded); a query looks at all.
+  const searchRows = useMemo(
+    () =>
+      isSearchOpen
+        ? {
+            top: getMobileRecentThreads({
+              collapsedThreadIds: new Set(threads.map((thread) => thread.id)),
+              draftThreadIds,
+              threads,
+            }),
+            all: getMobileRecentThreads({
+              collapsedThreadIds: new Set(),
+              draftThreadIds,
+              threads,
+            }),
+          }
+        : { top: [], all: [] },
+    [draftThreadIds, isSearchOpen, threads],
+  );
+  const renderRow = (
+    row: MobileRecentThreadRow,
+    onToggleCollapsed = toggleThreadCollapsed,
+  ) => (
+    <MobileRecentThreadRow
+      key={row.thread.id}
+      highlighted={row.thread.id === highlightedThreadId}
+      onToggleCollapsed={onToggleCollapsed}
+      provider={providersById.get(row.thread.providerId) ?? null}
+      projectName={
+        isProjectlessProjectId(row.thread.projectId)
+          ? null
+          : (projectNamesById.get(row.thread.projectId) ?? null)
+      }
+      row={row}
+    />
+  );
+  const searchSheet =
+    isSearchOpen && onCloseSearch ? (
+      <SearchSheet
+        rows={searchRows.top}
+        allRows={searchRows.all}
+        projectNamesById={projectNamesById}
+        renderRow={(row) =>
+          renderRow({ ...row, depth: 0, hasChildren: false }, () => undefined)
+        }
+        onClose={onCloseSearch}
+      />
+    ) : null;
 
   return (
-    <section
-      data-root-compose-mobile-recents=""
-      aria-labelledby="root-compose-mobile-recents"
-      className="md:hidden"
-    >
-      <div
-        data-wallpaper-clear=""
-        className="sticky top-0 z-10 mb-1 bg-background px-2"
-      >
-        <h2
-          id="root-compose-mobile-recents"
-          className={CHROME_SECTION_LABEL_CLASS}
+    <>
+      {showCreatingRow || recentThreads.length > 0 ? (
+        <section
+          data-root-compose-mobile-recents=""
+          aria-labelledby="root-compose-mobile-recents"
+          className="md:hidden"
         >
-          Recent
-        </h2>
-        <OverflowFade placement="below" tone="background" size="sm" />
-      </div>
-      {showCreatingRow ? (
-        <div
-          role="status"
-          className={cn(
-            "flex items-center gap-2.5 rounded-md px-2 text-sm text-muted-foreground",
-            MOBILE_RECENT_ROW_HEIGHT_CLASS,
-          )}
-        >
-          <span className="min-w-0 flex-1 truncate">Creating thread</span>
-          <span className="flex size-6 shrink-0 items-center justify-center">
-            <Icon
-              name="Loading"
+          <div
+            data-wallpaper-clear=""
+            className="sticky top-0 z-10 mb-1 bg-background px-2"
+          >
+            <h2
+              id="root-compose-mobile-recents"
+              className={CHROME_SECTION_LABEL_CLASS}
+            >
+              Recent
+            </h2>
+            <OverflowFade placement="below" tone="background" size="sm" />
+          </div>
+          {showCreatingRow ? (
+            <div
+              role="status"
               className={cn(
-                "shrink-0 animate-spin",
-                SIDEBAR_WORKING_STATUS_COLOR_CLASS,
-                COARSE_POINTER_ICON_SIZE_CLASS,
+                "flex items-center gap-2.5 rounded-md px-2 text-sm text-muted-foreground",
+                MOBILE_RECENT_ROW_HEIGHT_CLASS,
               )}
-              aria-hidden="true"
-            />
-          </span>
-        </div>
+            >
+              <span className="min-w-0 flex-1 truncate">Creating thread</span>
+              <span className="flex size-6 shrink-0 items-center justify-center">
+                <Icon
+                  name="Loading"
+                  className={cn(
+                    "shrink-0 animate-spin",
+                    SIDEBAR_WORKING_STATUS_COLOR_CLASS,
+                    COARSE_POINTER_ICON_SIZE_CLASS,
+                  )}
+                  aria-hidden="true"
+                />
+              </span>
+            </div>
+          ) : null}
+          {recentThreads.length > 0 ? (
+            <ul className="space-y-px">
+              {recentThreads.map((row) => renderRow(row))}
+            </ul>
+          ) : null}
+        </section>
       ) : null}
-      {recentThreads.length > 0 ? (
-        <ul className="space-y-px">
-          {recentThreads.map((row) => (
-            <MobileRecentThreadRow
-              key={row.thread.id}
-              highlighted={row.thread.id === highlightedThreadId}
-              onToggleCollapsed={toggleThreadCollapsed}
-              provider={providersById.get(row.thread.providerId) ?? null}
-              projectName={
-                isProjectlessProjectId(row.thread.projectId)
-                  ? null
-                  : (projectNamesById.get(row.thread.projectId) ?? null)
-              }
-              row={row}
-            />
-          ))}
-        </ul>
-      ) : null}
-    </section>
+      {searchSheet}
+    </>
   );
 }

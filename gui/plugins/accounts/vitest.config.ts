@@ -4,7 +4,7 @@ export default defineWorkspaceTestConfig({
   test: {
     silent: "passed-only",
     environment: "node",
-    name: "bb-plugin-accounts",
+    name: "room-plugin-accounts",
     include: ["**/*.test.{ts,tsx}"],
     exclude: ["node_modules/**"],
   },

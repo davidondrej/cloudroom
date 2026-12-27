@@ -76,8 +76,8 @@ describe("builtin host artifacts", () => {
       throw new Error("Keep Awake did not build a valid host entry");
     }
 
-    const result = await entry.handlers.setEnabled?.(
-      { enabled: false },
+    const result = await entry.handlers.setState?.(
+      { state: "off" },
       {
         signal: new AbortController().signal,
         lifecycle: { signal: new AbortController().signal },
@@ -88,7 +88,7 @@ describe("builtin host artifacts", () => {
     );
 
     expect(result).toEqual({
-      enabled: false,
+      state: "off",
       // Linux is supported where systemd-inhibit exists.
       supported:
         process.platform === "darwin" ||

@@ -1,30 +1,33 @@
-interface ErrorSummary {
-  errorMessage: string;
-  errorName: string;
+export interface SummarizedError {
+  readonly errorName: string;
+  readonly errorMessage: string;
 }
 
-export function normalizeCaughtError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+export function normalizeCaughtError(thrown: unknown): Error {
+  if (thrown instanceof Error) {
+    return thrown;
+  }
+  return new Error(String(thrown));
 }
 
-export function summarizeError(error: unknown): ErrorSummary {
-  if (error instanceof Error) {
+export function summarizeError(thrown: unknown): SummarizedError {
+  if (thrown instanceof Error) {
     return {
-      errorMessage: error.message,
-      errorName: error.name,
+      errorName: thrown.name,
+      errorMessage: thrown.message,
     };
   }
-
   return {
-    errorMessage: String(error),
     errorName: "NonError",
+    errorMessage: String(thrown),
   };
 }
 
 export function runtimeErrorLogFields(
-  error: unknown,
-): { err: unknown } | ErrorSummary {
-  return process.env.NODE_ENV === "production"
-    ? summarizeError(error)
-    : { err: error };
+  thrown: unknown,
+): { err: unknown } | SummarizedError {
+  if (process.env.NODE_ENV === "production") {
+    return summarizeError(thrown);
+  }
+  return { err: thrown };
 }

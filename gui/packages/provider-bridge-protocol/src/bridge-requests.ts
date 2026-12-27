@@ -6,38 +6,45 @@ export const BRIDGE_INBOUND_REQUEST_METHODS = {
   interactionRequest: "interaction/request",
 } as const;
 
+const nonEmptyId = () => z.string().min(1);
+
+const inboundThreadHeaderFields = {
+  providerThreadId: nonEmptyId(),
+  threadId: nonEmptyId().optional(),
+  turnId: z.union([nonEmptyId(), z.null()]),
+};
+
 export const toolCallRequestParamsSchema = z
   .object({
-    providerThreadId: z.string().min(1),
-    threadId: z.string().min(1).optional(),
-    turnId: z.union([z.string().min(1), z.null()]),
-    callId: z.string().min(1),
-    tool: z.string().min(1),
+    ...inboundThreadHeaderFields,
+    callId: nonEmptyId(),
+    tool: nonEmptyId(),
     arguments: z.unknown(),
     providerNativeIds: z.boolean().optional(),
   })
   .passthrough();
 
+const toolCallContentItemSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("inputText"),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("inputImage"),
+    imageUrl: nonEmptyId(),
+  }),
+]);
+
 export const toolCallResultSchema = z
   .object({
     success: z.boolean(),
-    contentItems: z.array(
-      z.discriminatedUnion("type", [
-        z.object({ type: z.literal("inputText"), text: z.string() }),
-        z.object({
-          type: z.literal("inputImage"),
-          imageUrl: z.string().min(1),
-        }),
-      ]),
-    ),
+    contentItems: z.array(toolCallContentItemSchema),
   })
   .passthrough();
 
 export const interactionRequestParamsSchema = z
   .object({
-    providerThreadId: z.string().min(1),
-    threadId: z.string().min(1).optional(),
-    turnId: z.union([z.string().min(1), z.null()]),
+    ...inboundThreadHeaderFields,
     payload: pendingInteractionPayloadSchema,
     providerNativeIds: z.boolean().optional(),
   })

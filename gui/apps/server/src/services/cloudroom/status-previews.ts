@@ -2,27 +2,33 @@ import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperRunning, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
+import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews, syncRelayLine } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
-import { sandboxThread, type SandboxTrigger } from "./sandboxes.js";
+import { type SandboxTrigger } from "./sandboxes.js";
 import { reportMacHelperDown, reportMacHelperProblem } from "./setup-telemetry.js";
-import { bindings } from "./store.js";
+import { endedByWebsite } from "./signed-out.js";
+import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
+
+export const HELPER_NOT_STARTED = `${COMPUTER_TITLE} access couldn't start on this computer. Open Cloudroom Settings → ${COMPUTER_TITLE} access to see why.`;
 
 export interface StatusPreviewHooks {
   syncLogins: () => Promise<void>;
   uploadMacConfig: () => Promise<void>;
+  devProdSyncBlocked: () => Promise<boolean>;
 }
 
 /** Manages Cloud status snapshots, sandbox warming, onboarding milestones, Mac access reporting, and previews. */
 export class CloudStatusPreviews {
   syncIssue: string | null = null;
   private previewIssue: string | null = null;
+  private previewFailedAt = 0;
   private previewSetupEpoch = -1;
   private previewRetryAt = 0;
   private previewFailures = 0;
@@ -49,12 +55,7 @@ export class CloudStatusPreviews {
 
   /** The project of the newest cloud thread from the last 7 days, if any. */
   private recentCloudProject(): string | undefined {
-    const recent = bindings(this.rt.host.db)
-      .filter((saved) => sandboxThread(saved.coreUrl))
-      .map((saved) => this.rt.host.getThread(saved.threadId))
-      .filter((thread) => thread && !thread.archivedAt && !thread.deletedAt)
-      .sort((a, b) => b!.createdAt - a!.createdAt)[0];
-    return recent && Date.now() - recent.createdAt < 7 * 86_400_000 ? recent.projectId : undefined;
+    return recentSandboxProject(this.rt.host.db, Date.now() - 7 * 86_400_000);
   }
 
   async warmRecentProject(): Promise<void> {
@@ -163,7 +164,10 @@ export class CloudStatusPreviews {
         });
       });
     } catch {
-    } finally { this.reportingOnboarding = false; }
+    } finally {
+      this.reportingOnboarding = false;
+      if (!this.rt.stopped && this.onboardingDue === 0) void this.reportOnboarding();
+    }
   }
 
   private async previews() {
@@ -175,16 +179,25 @@ export class CloudStatusPreviews {
   async reportMacAccess(): Promise<void> {
     if (Date.now() < this.macReportDue) return;
     this.macReportDue = Date.now() + 15_000;
-    const sandboxes = this.rt.sandboxes.awakeSandboxes().filter(({ thread }) => this.rt.host.getThread(thread));
+    await syncRelayLine(this.rt.host.deps);
+    // Only sandboxes this Mac's helper pairs with: Dev's skips threads it didn't wake, so "access on" there would keep
+    // agents waiting for a Mac that never connects (#2927).
+    const served = await helperThreads(this.rt.host.deps);
+    const sandboxes = this.rt.sandboxes.awakeSandboxes().filter(({ thread }) => this.rt.host.getThread(thread) && (!served || served.has(thread)));
     if (!sandboxes.length) return this.macReports.clear();
     const status = await previewStatus(this.rt.host.deps, 60_000);
-    const problem = status.state === "offline" && status.detail ? status.message : null;
-    const report = { access: await macAccess(this.rt.host.deps) ?? "off", problem };
+    const access = await macAccess(this.rt.host.deps) ?? "off";
+    // A helper that failed to start, with no status written since, else Core says "reconnecting" (#3281). A fixed text:
+    // Settings' own reason can name local paths and the user.
+    const failed = access !== "off" && this.previewIssue && !await helperRunning(this.rt.host.deps, this.previewFailedAt);
+    const problem = failed ? HELPER_NOT_STARTED : status.state === "offline" && status.detail ? status.message : null;
+    const report = { access, problem, device: await helperDevice(this.rt.host.deps) ?? undefined };
     const key = JSON.stringify(report), sent = this.macReports;
     this.macReports = new Map();
     for (const { url, token } of sandboxes) {
       const id = `${url} ${token}`, last = sent.get(id);
-      if (last && (last.at === Infinity || (last.report === key && Date.now() - last.at < 60_000))) { this.macReports.set(id, last); continue; }
+      // A refused report (an older Core's 404, an invalid one's 409) waits for a different report, never forever.
+      if (last && last.report === key && (last.at === Infinity || Date.now() - last.at < 60_000)) { this.macReports.set(id, last); continue; }
       this.macReports.set(id, { report: key, at: Date.now() });
       void new CloudroomClient({ url, token, timeoutMs: 5000 }).reportMac(report).then((check) => {
         // An agent there couldn't reach this Mac: check now, as `room-cli cloud check` does, at most once a minute (#608).
@@ -203,9 +216,9 @@ export class CloudStatusPreviews {
     const epoch = this.rt.epoch;
     void this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch || !await previewsSetUp(this.rt.host.deps)) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
-    }).catch((error: unknown) => { if (epoch === this.rt.epoch) this.previewIssue = publicError(error); });
+    }).catch((error: unknown) => { if (epoch === this.rt.epoch) { this.previewIssue = publicError(error); this.previewFailedAt = Date.now(); } });
   }
 
   ensurePreviews(capabilities: Capabilities): Promise<void> | undefined {
@@ -215,16 +228,17 @@ export class CloudStatusPreviews {
     this.previewRetryAt = Date.now() + 30_000;
     return this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch(async (error: unknown) => {
       if (epoch !== this.rt.epoch) return;
       // Retry after 1, 2, 4, then every 5 minutes: a helper that can't start never restarts in a tight loop (#109).
       this.previewRetryAt = Date.now() + Math.min(30_000 * 2 ** ++this.previewFailures, 300_000);
       this.previewIssue = publicError(error);
+      this.previewFailedAt = Date.now();
       // Twice in a row, so a slow start at login never counts.
       const level = await macAccess(this.rt.host.deps).catch(() => null);
-      if (this.previewFailures >= 2 && level && level !== "off" && !await helperRunning(this.rt.host.deps)) reportMacHelperDown(this.previewIssue);
+      if (this.previewFailures >= 2 && level && level !== "off" && !await helperRunning(this.rt.host.deps)) reportMacHelperDown();
     }).finally(() => { if (this.previewSetupEpoch === epoch) this.previewSetupEpoch = -1; });
   }
 
@@ -254,6 +268,9 @@ export class CloudStatusPreviews {
         const capabilities = await this.rt.savedCapabilities();
         // The preview helper reaches every awake sandbox through the website (docs/scopes/sandboxes.md).
         if (capabilities) void this.ensurePreviews(capabilities);
+        const owner = this.rt.sandboxes.configOwner;
+        const me = owner ? await this.rt.sandboxes.computerIdentity() : null;
+        const skillsOwnedBy = owner && me && owner.id !== me.id && !(await this.hooks.devProdSyncBlocked()) ? owner : null;
         return {
           ready: true, account: saved.account, projectId, storage: null, harnesses: capabilities?.harnesses ?? null, sync: null,
           previews: capabilities?.previews ? await this.previews() : null,
@@ -261,8 +278,8 @@ export class CloudStatusPreviews {
           model: capabilities?.harnesses.find((h) => h.id === "codex")?.model ?? null,
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
-          queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(),
+          queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudQueueAt: this.rt.sandboxes.cloudQueueAt(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
+          plan: this.rt.sandboxes.currentPlan(), failedRenewal: this.rt.sandboxes.failedRenewal(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();
@@ -283,7 +300,7 @@ export class CloudStatusPreviews {
         queue_reorder: capabilities.queue_reorder, error: null, usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
       };
     } catch (error) {
-      return { ready: false, account, signedOut, selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
+      return { ready: false, account, signedOut, signedOutByWebsite: signedOut && endedByWebsite(this.rt), selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
     }
   }
 }

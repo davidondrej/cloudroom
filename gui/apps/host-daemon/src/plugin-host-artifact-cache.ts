@@ -1,36 +1,41 @@
 import { join } from "node:path";
-import { ensureCachedNodeArtifact } from "./node-artifact-cache.js";
 import { safePluginSegment } from "@cloudroom/process-utils";
 import type { HostDaemonLogger } from "./logger.js";
+import { ensureCachedNodeArtifact } from "./node-artifact-cache.js";
 
-const PLUGIN_HOST_ARTIFACT_CACHE_SEGMENT = "plugin-host-artifacts";
-const ARTIFACT_FILE_NAME = "host.mjs";
-const LEGACY_ARTIFACT_FILE_NAMES = ["host.js"] as const;
+const CACHE_SUBDIR = "plugin-host-artifacts";
+const CURRENT_BUNDLE_FILE = "host.mjs";
+const OBSOLETE_BUNDLE_FILES = ["host.js"] as const;
 
-export type FetchPluginHostArtifact = (args: {
+export type FetchPluginHostArtifact = (request: {
   pluginId: string;
   digest: string;
   expectedByteLength: number;
 }) => Promise<Uint8Array>;
 
-export async function ensureCachedPluginHostArtifact(args: {
-  dataDir: string;
-  pluginId: string;
-  digest: string;
-  byteLength: number;
-  fetchArtifact: FetchPluginHostArtifact;
-  logger: Pick<HostDaemonLogger, "debug" | "warn">;
-}): Promise<string> {
+export interface EnsureCachedPluginHostArtifactArgs {
+  readonly dataDir: string;
+  readonly pluginId: string;
+  readonly digest: string;
+  readonly byteLength: number;
+  readonly fetchArtifact: FetchPluginHostArtifact;
+  readonly logger: Pick<HostDaemonLogger, "debug" | "warn">;
+}
+
+export async function ensureCachedPluginHostArtifact(
+  args: EnsureCachedPluginHostArtifactArgs,
+): Promise<string> {
+  const cacheDir = join(
+    args.dataDir,
+    CACHE_SUBDIR,
+    safePluginSegment(args.pluginId),
+  );
   return ensureCachedNodeArtifact({
-    cacheDir: join(
-      args.dataDir,
-      PLUGIN_HOST_ARTIFACT_CACHE_SEGMENT,
-      safePluginSegment(args.pluginId),
-    ),
+    cacheDir,
     digest: args.digest,
     byteLength: args.byteLength,
-    fileName: ARTIFACT_FILE_NAME,
-    legacyFileNames: LEGACY_ARTIFACT_FILE_NAMES,
+    fileName: CURRENT_BUNDLE_FILE,
+    legacyFileNames: OBSOLETE_BUNDLE_FILES,
     fetchArtifact: ({ digest, byteLength }) =>
       args.fetchArtifact({
         pluginId: args.pluginId,

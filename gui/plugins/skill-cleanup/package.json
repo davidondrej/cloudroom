@@ -1,0 +1,49 @@
+{
+  "name": "room-plugin-skill-cleanup",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Find and archive unused global skills, clean duplicate copies, and tighten bloated SKILL.md files.",
+  "files": [
+    "dist",
+    "server.ts",
+    "app.tsx",
+    "src"
+  ],
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Skill Cleanup",
+    "description": "Find and archive unused global skills, clean duplicate copies, and tighten bloated SKILL.md files.",
+    "branding": {
+      "icon": "ArchiveRestore"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "cloudroom-plugin",
+    "skills"
+  ],
+  "scripts": {
+    "build": "node --conditions=source --import tsx ../../scripts/build-official-plugins.mjs skill-cleanup",
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^4.1.1"
+  }
+}

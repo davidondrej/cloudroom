@@ -16,7 +16,7 @@ import {
   ACP_WARNING_METHOD,
 } from "./bridge-protocol.js";
 
-const NORMALIZED_ACP_METHODS = new Set<string>([
+const METHOD_COVERAGE = new Set<string>([
   "thread/identity",
   "error",
   ACP_TURN_STARTED_METHOD,
@@ -25,88 +25,58 @@ const NORMALIZED_ACP_METHODS = new Set<string>([
   ACP_WARNING_METHOD,
 ]);
 
-const NORMALIZED_ACP_UPDATE_KINDS = new Set<string>([
-  "agent_message_chunk",
-  "agent_thought_chunk",
-  "tool_call",
-  "tool_call_update",
-  "plan",
-  "usage_update",
-]);
+const UPDATE_KIND_COVERAGE: ReadonlyMap<string, "normalized" | "noise"> =
+  new Map([
+    ["agent_message_chunk", "normalized"],
+    ["agent_thought_chunk", "normalized"],
+    ["tool_call", "normalized"],
+    ["tool_call_update", "normalized"],
+    ["plan", "normalized"],
+    ["usage_update", "normalized"],
+    ["user_message_chunk", "noise"],
+    ["available_commands_update", "noise"],
+    ["current_mode_update", "noise"],
+    ["config_option_update", "noise"],
+    ["session_info_update", "noise"],
+  ]);
 
-const NOISE_ACP_UPDATE_KINDS = new Set<string>([
-  "user_message_chunk",
-  "available_commands_update",
-  "current_mode_update",
-  "config_option_update",
-  "session_info_update",
-]);
+type ParsedRawAcpEvent =
+  | { kind: "rpc"; method: string }
+  | { kind: "session_update"; subtype: string }
+  | { kind: "malformed_update" };
 
-interface AcpMethodRawEvent {
-  kind: "method";
-  method: string;
-}
-
-interface AcpUpdateRawEvent {
-  kind: "update";
-  updateKind: string;
-}
-
-interface AcpUnknownUpdateRawEvent {
-  kind: "update/unknown";
-}
-
-type AcpRawEvent =
-  | AcpMethodRawEvent
-  | AcpUpdateRawEvent
-  | AcpUnknownUpdateRawEvent;
-
-function parseAcpRawEvent(event: JsonRpcMessage): AcpRawEvent {
-  if (event.method !== ACP_UPDATE_METHOD) {
-    return { kind: "method", method: event.method };
+function parseEvent(message: JsonRpcMessage): ParsedRawAcpEvent {
+  if (message.method !== ACP_UPDATE_METHOD) {
+    return { kind: "rpc", method: message.method };
   }
-  if (!isRecord(event.params)) {
-    return { kind: "update/unknown" };
-  }
-  const update = event.params["update"];
-  const updateKind = isRecord(update)
-    ? getStringProperty(update, "sessionUpdate")
+  const params = message.params;
+  const rawUpdate = isRecord(params) ? params["update"] : undefined;
+  const subtype = isRecord(rawUpdate)
+    ? getStringProperty(rawUpdate, "sessionUpdate")
     : undefined;
-  if (!updateKind) {
-    return { kind: "update/unknown" };
-  }
-  return { kind: "update", updateKind };
+  return subtype
+    ? { kind: "session_update", subtype }
+    : { kind: "malformed_update" };
 }
 
-function describeParsedAcpRawEvent(
-  event: AcpRawEvent,
-): ProviderRawEventDescription {
-  switch (event.kind) {
-    case "method":
-      return {
-        kind: event.method,
-        coverage: NORMALIZED_ACP_METHODS.has(event.method)
-          ? "normalized"
-          : "unknown",
-      };
-    case "update":
-      if (NORMALIZED_ACP_UPDATE_KINDS.has(event.updateKind)) {
-        return {
-          kind: `acp/update:${event.updateKind}`,
-          coverage: "normalized",
-        };
-      }
-      if (NOISE_ACP_UPDATE_KINDS.has(event.updateKind)) {
-        return { kind: `acp/update:${event.updateKind}`, coverage: "noise" };
-      }
-      return { kind: `acp/update:${event.updateKind}`, coverage: "unknown" };
-    case "update/unknown":
-      return { kind: "acp/update", coverage: "unknown" };
+function describeEvent(parsed: ParsedRawAcpEvent): ProviderRawEventDescription {
+  if (parsed.kind === "rpc") {
+    return {
+      kind: parsed.method,
+      coverage: METHOD_COVERAGE.has(parsed.method) ? "normalized" : "unknown",
+    };
   }
+  if (parsed.kind === "malformed_update") {
+    return { kind: ACP_UPDATE_METHOD, coverage: "unknown" };
+  }
+  return {
+    kind: `${ACP_UPDATE_METHOD}:${parsed.subtype}`,
+    coverage: UPDATE_KIND_COVERAGE.get(parsed.subtype) ?? "unknown",
+  };
 }
 
-export const acpVisibilityMetadata: ProviderVisibilityMetadata<AcpRawEvent> =
+export const acpVisibilityMetadata: ProviderVisibilityMetadata<ParsedRawAcpEvent> =
   createProviderVisibilityMetadata({
-    parseRawEvent: parseAcpRawEvent,
-    describeParsedRawEvent: describeParsedAcpRawEvent,
+    parseRawEvent: parseEvent,
+    describeParsedRawEvent: describeEvent,
   });

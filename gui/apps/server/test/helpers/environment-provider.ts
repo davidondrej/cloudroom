@@ -4,16 +4,16 @@ import {
   type TestProviderDecision,
 } from "./provider-decisions.js";
 import { gitBranchSelectionSchema } from "@cloudroom/domain";
-import type { PluginEnvironmentValidateDecision } from "@get-bb/plugin-sdk";
+import type { PluginEnvironmentValidateDecision } from "@cloudroom/plugin-sdk";
 import type {
   PluginEnvironmentProviderAvailability,
   PluginEnvironmentProviderValidateContext,
-} from "@get-bb/plugin-sdk/environment-provider";
+} from "@cloudroom/plugin-sdk/environment-provider";
 import { expect, onTestFinished, vi } from "vitest";
 import {
   validatePluginEnvironmentProviderDeclaration,
   type NormalizedPluginEnvironmentProvider,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import { z } from "zod";
 import {
   setPluginEnvironmentProviderBridge,
@@ -43,6 +43,7 @@ export interface InstallFakeEnvironmentProviderArgs {
 
 export const worktreeProviderInputsSchema = z.object({
   branch: gitBranchSelectionSchema,
+  threadCheckout: z.string().min(1).optional(),
 });
 
 export const checkoutProviderInputsSchema = z.object({

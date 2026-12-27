@@ -204,11 +204,16 @@
   ; open them (#2459). The force-stop below still ends the helper.
   System::Call 'shell32::IsUserAnAdmin()i .r0'
   ${If} $0 == 0
-  ${AndIf} ${FileExists} "$INSTDIR\resources\app.asar.unpacked\node_modules\bb-app\server\dist\assets\python\python.exe"
   ${AndIf} ${FileExists} "$PROFILE\.gui-cloudroom\cloudroom-preview\client.py"
-    nsExec::Exec `"$INSTDIR\resources\app.asar.unpacked\node_modules\bb-app\server\dist\assets\python\python.exe" -B -E -s "$PROFILE\.gui-cloudroom\cloudroom-preview\client.py" pause "$PROFILE\.gui-cloudroom\cloudroom-preview"`
-    Pop $0
-    DetailPrint "Preview helper pause exit code: $0"
+    ${If} ${FileExists} "$INSTDIR\resources\app.asar.unpacked\node_modules\room-runtime\server\dist\assets\python\python.exe"
+      nsExec::Exec `"$INSTDIR\resources\app.asar.unpacked\node_modules\room-runtime\server\dist\assets\python\python.exe" -B -E -s "$PROFILE\.gui-cloudroom\cloudroom-preview\client.py" pause "$PROFILE\.gui-cloudroom\cloudroom-preview"`
+      Pop $0
+      DetailPrint "Preview helper pause exit code: $0"
+    ${ElseIf} ${FileExists} "$INSTDIR\resources\app.asar.unpacked\node_modules\bb-app\server\dist\assets\python\python.exe"
+      nsExec::Exec `"$INSTDIR\resources\app.asar.unpacked\node_modules\bb-app\server\dist\assets\python\python.exe" -B -E -s "$PROFILE\.gui-cloudroom\cloudroom-preview\client.py" pause "$PROFILE\.gui-cloudroom\cloudroom-preview"`
+      Pop $0
+      DetailPrint "Preview helper pause exit code: $0"
+    ${EndIf}
   ${EndIf}
   ; Then force-stop any python*.exe still running from here (another data dir, or a helper that didn't exit),
   ; and wait until none is left. PowerShell reads the folder from the environment, so no character in the
@@ -343,5 +348,7 @@
   ${ifNot} ${isUpdated}
     !insertmacro cloudroomRemoveOwned "$INSTDIR.next"
     !insertmacro cloudroomRemoveOwned "$INSTDIR.old"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "electron.app.${PRODUCT_NAME}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCT_NAME}"
   ${endIf}
 !macroend

@@ -1,18 +1,30 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { PersistentResponsiveDrawerShell, POPUP_SURFACE_CLASS } from "@cloudroom/shared-ui/responsive-overlay";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import {
   agyLoginQueryKey,
   antigravityLogin,
   useAntigravityCloud,
 } from "@/lib/antigravity-cloud";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 
 export type AntigravityCloudDialogMode = "google" | "key";
+
+/** Where an Antigravity login runs. Cloud and this computer sign in apart, so each sign-in shows it plainly. */
+export function AntigravityLoginPlace({ cloud }: { cloud: boolean }) {
+  return (
+    <span className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-full bg-foreground/[0.08] px-2.5 py-1 text-xs font-medium text-foreground">
+      <Icon name={cloud ? "Cloud" : "Laptop"} className="size-3.5" aria-hidden />
+      {cloud ? "Cloud threads" : `This ${COMPUTER} · Local threads`}
+    </span>
+  );
+}
 
 async function applyAntigravityResult(
   query: QueryClient,
@@ -251,8 +263,8 @@ function ComposerLogin({ account, state }: { account: string; state: "checking" 
         <AgyCheckFailed inline onRetry={() => void retryAgyChecks(query, status)} />
       ) : !mode ? (
         <>
-          <Icon name="AlertTriangle" className="size-3.5 shrink-0 text-warning-text" aria-hidden />
-          Antigravity isn't connected.
+          <AntigravityLoginPlace cloud />
+          Cloud can't use your {COMPUTER}'s Antigravity login.
           <button
             type="button"
             className="font-medium text-primary-text hover:underline disabled:opacity-50"
@@ -315,9 +327,12 @@ function ComposerLogin({ account, state }: { account: string; state: "checking" 
 export function AntigravityCloudDialog({
   mode,
   onClose,
+  onConnected,
 }: {
   mode: AntigravityCloudDialogMode | null;
   onClose: () => void;
+  /** Cloud is on the new login. */
+  onConnected?: () => void;
 }) {
   const account = useCloudroomAccount().data?.account?.id;
   if (!account || mode === null) return null;
@@ -327,6 +342,7 @@ export function AntigravityCloudDialog({
       account={account}
       initialMode={mode}
       onClose={onClose}
+      onConnected={onConnected}
     />
   );
 }
@@ -335,10 +351,12 @@ function AntigravityCloudDialogBody({
   account,
   initialMode,
   onClose,
+  onConnected,
 }: {
   account: string;
   initialMode: AntigravityCloudDialogMode;
   onClose: () => void;
+  onConnected?: (() => void) | undefined;
 }) {
   const titleId = useId();
   const descriptionId = useId();
@@ -358,7 +376,10 @@ function AntigravityCloudDialogBody({
   } = useAntigravityCloudFlow(account, {
     initialMode: initialMode === "key" ? "key" : null,
     keepKeyOnError: true,
-    onConnected: onClose,
+    onConnected: () => {
+      onConnected?.();
+      onClose();
+    },
   });
 
   useEffect(() => {
@@ -397,15 +418,22 @@ function AntigravityCloudDialogBody({
       labelledBy={titleId}
       describedBy={descriptionId}
       backdropClassName="bg-black/25 backdrop-blur-xs"
-      contentClassName="inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl p-8 shadow-2xl data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden"
+      contentClassName={cn(POPUP_SURFACE_CLASS, "inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl p-8 data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden")}
     >
-      <div className="space-y-5">
+      <div className="space-y-5 [&_button]:rounded-full">
         <div className="space-y-2">
-          <h2 id={titleId} className="text-xl font-semibold">
+          <AntigravityLoginPlace cloud />
+          <h2 id={titleId} className="text-xl leading-tight font-semibold tracking-[-0.025em]">
             {title}
           </h2>
           <p id={descriptionId} className="text-sm text-muted-foreground">
-            {description}
+            {description}{" "}
+            {showingKey ? null : (
+              <>
+                This login is for <strong className="font-semibold text-foreground">Cloud threads only</strong>. Your{" "}
+                {COMPUTER}'s Antigravity sign-in stays on your {COMPUTER}.
+              </>
+            )}
           </p>
         </div>
 
@@ -505,5 +533,18 @@ function AntigravityCloudDialogBody({
         )}
       </div>
     </PersistentResponsiveDrawerShell>
+  );
+}
+
+/** Cloud keeps its own Google login for Antigravity, so a Cloud thread's cards switch it here, not in the account menu. */
+export function SwitchAntigravityCloudButton() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button type="button" size="sm" variant="outline" onClick={() => setOpen(true)}>
+        Switch Cloud account
+      </Button>
+      <AntigravityCloudDialog mode={open ? "google" : null} onClose={() => setOpen(false)} />
+    </>
   );
 }

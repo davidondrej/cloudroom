@@ -1,6 +1,6 @@
 import {
-  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   type MouseEventHandler,
@@ -30,22 +30,15 @@ import {
   type ConsumeDragClickSuppression,
 } from "@/components/ui/use-drag-click-suppression";
 
-export const reorderCollisionDetection: CollisionDetection = (args) => {
-  const pointerCollisions = pointerWithin(args);
-  return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args);
-};
-
-const restrictDragToVerticalAxis: Modifier = ({ transform }) => ({
-  ...transform,
-  x: 0,
-});
-
-const REORDER_MODIFIERS: Modifier[] = [restrictDragToVerticalAxis];
-// dnd-kit's pointer sensors take a release on the document or the row before
-// it reaches the window, then call onDragEnd or onDragCancel. They call neither
-// when the release lands before React commits the drag start (a quick flick or
-// a busy main thread), so a release that leaves the drag on was lost (#2329).
+const VERTICAL_MODIFIERS: Modifier[] = [
+  ({ transform }) => ({ ...transform, x: 0 }),
+];
 const POINTER_RELEASE_EVENTS = ["mouseup", "touchend", "touchcancel"] as const;
+
+export const reorderCollisionDetection: CollisionDetection = (args) => {
+  const hits = pointerWithin(args);
+  return hits.length > 0 ? hits : closestCenter(args);
+};
 
 export interface UseReorderDndArgs {
   onDragEnd: (event: DragEndEvent) => void;
@@ -78,6 +71,48 @@ export interface UseReorderDndResult {
   onClickCapture: MouseEventHandler<HTMLElement>;
 }
 
+function matchesDragPointerRelease(
+  activator: Event | null | undefined,
+  release: Event,
+): boolean {
+  if (!activator) return false;
+  if (release.type === "mouseup") return activator.type === "mousedown";
+  if (activator.type !== "touchstart") return false;
+  const activeTouch = (activator as TouchEvent).touches[0];
+  if (!activeTouch) return false;
+  // Another finger lifting must not cancel the live drag finger.
+  const remaining = (release as TouchEvent).touches;
+  for (let i = 0; i < remaining.length; i += 1) {
+    if (remaining[i]?.identifier === activeTouch.identifier) return false;
+  }
+  return true;
+}
+
+// dnd-kit pointer sensors miss a release arriving before React commits drag
+// start (quick flick or busy main thread); listening on window catches those
+// orphaned releases after sensor handlers run (#2329).
+function subscribeDragRecovery(
+  activator: Event | null | undefined,
+  onCancel: () => void,
+): () => void {
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.code === "Escape") onCancel();
+  };
+  const onRelease = (event: Event) => {
+    if (matchesDragPointerRelease(activator, event)) onCancel();
+  };
+  document.addEventListener("keydown", onKeyDown);
+  for (const type of POINTER_RELEASE_EVENTS) {
+    window.addEventListener(type, onRelease);
+  }
+  return () => {
+    document.removeEventListener("keydown", onKeyDown);
+    for (const type of POINTER_RELEASE_EVENTS) {
+      window.removeEventListener(type, onRelease);
+    }
+  };
+}
+
 export function useReorderDnd({
   onDragEnd,
   onDragStart,
@@ -89,13 +124,14 @@ export function useReorderDnd({
   axis = "vertical",
   measuring,
 }: UseReorderDndArgs): UseReorderDndResult {
-  const {
-    beginDragClickSuppression,
-    clearDragClickSuppressionSoon,
-    consumeDragClickSuppression,
-  } = useDragClickSuppression();
-  const isDraggingRef = useRef(false);
-  const dragActivatorRef = useRef<Event | null>(null);
+  const clickSuppression = useDragClickSuppression();
+
+  const callbacksRef = useRef({ onDragStart, onDragCancel, onDragEnd });
+  useLayoutEffect(() => {
+    callbacksRef.current = { onDragStart, onDragCancel, onDragEnd };
+  }, [onDragStart, onDragCancel, onDragEnd]);
+
+  const detachRecoveryRef = useRef<(() => void) | null>(null);
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 4 } }),
     useSensor(touchSensor, {
@@ -105,99 +141,64 @@ export function useReorderDnd({
       coordinateGetter: sortableKeyboardCoordinates,
     }),
   );
-  const handleDragStart = useCallback(
-    (event: DragStartEvent) => {
-      isDraggingRef.current = true;
-      dragActivatorRef.current = event.activatorEvent;
-      beginDragClickSuppression();
-      onDragStart?.(event);
-    },
-    [beginDragClickSuppression, onDragStart],
-  );
-  const handleDragCancel = useCallback(() => {
-    if (!isDraggingRef.current) {
-      return;
-    }
-    isDraggingRef.current = false;
-    dragActivatorRef.current = null;
-    clearDragClickSuppressionSoon();
-    onDragCancel?.();
-  }, [clearDragClickSuppressionSoon, onDragCancel]);
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      isDraggingRef.current = false;
-      dragActivatorRef.current = null;
-      clearDragClickSuppressionSoon();
-      onDragEnd(event);
-    },
-    [clearDragClickSuppressionSoon, onDragEnd],
-  );
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.code === "Escape") {
-        handleDragCancel();
-      }
+  const handlers = useMemo(() => {
+    const detachRecovery = (): boolean => {
+      const detach = detachRecoveryRef.current;
+      if (detach === null) return false;
+      detachRecoveryRef.current = null;
+      detach();
+      return true;
     };
-    const handlePointerRelease = (event: Event): void => {
-      const activator = dragActivatorRef.current;
-      if (event.type === "mouseup") {
-        if (activator?.type !== "mousedown") return;
-      } else {
-        if (activator?.type !== "touchstart") return;
-        const activeTouch = (activator as TouchEvent).touches[0];
-        // Another finger's release must not cancel the live sensor's drag.
-        if (
-          !activeTouch ||
-          Array.from((event as TouchEvent).touches).some(
-            (touch) => touch.identifier === activeTouch.identifier,
-          )
-        )
-          return;
-      }
-      handleDragCancel();
+    const onCancel = () => {
+      if (!detachRecovery()) return;
+      clickSuppression.clearDragClickSuppressionSoon();
+      callbacksRef.current.onDragCancel?.();
     };
-    document.addEventListener("keydown", handleKeyDown);
-    for (const type of POINTER_RELEASE_EVENTS) {
-      window.addEventListener(type, handlePointerRelease);
-    }
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      for (const type of POINTER_RELEASE_EVENTS) {
-        window.removeEventListener(type, handlePointerRelease);
-      }
-      isDraggingRef.current = false;
-      dragActivatorRef.current = null;
-    };
-  }, [handleDragCancel]);
-  const onClickCapture = useCallback<MouseEventHandler<HTMLElement>>(
-    (event) => {
-      if (!consumeDragClickSuppression()) {
-        return;
-      }
+    const onClickCapture: MouseEventHandler<HTMLElement> = (event) => {
+      if (!clickSuppression.consumeDragClickSuppression()) return;
       event.preventDefault();
       event.stopPropagation();
-    },
-    [consumeDragClickSuppression],
-  );
+    };
+    return {
+      detachRecovery,
+      onClickCapture,
+      onDragStart(event: DragStartEvent) {
+        detachRecovery();
+        detachRecoveryRef.current = subscribeDragRecovery(
+          event.activatorEvent,
+          onCancel,
+        );
+        clickSuppression.beginDragClickSuppression();
+        callbacksRef.current.onDragStart?.(event);
+      },
+      onDragCancel: onCancel,
+      onDragEnd(event: DragEndEvent) {
+        detachRecovery();
+        clickSuppression.clearDragClickSuppressionSoon();
+        callbacksRef.current.onDragEnd(event);
+      },
+    };
+  }, [clickSuppression]);
+
+  useEffect(() => () => void handlers.detachRecovery(), [handlers]);
+
   const dndContextProps = useMemo<ReorderDndContextProps>(
     () => ({
       sensors,
       collisionDetection,
       measuring,
-      modifiers: axis === "vertical" ? REORDER_MODIFIERS : [],
-      onDragStart: handleDragStart,
+      modifiers: axis === "vertical" ? VERTICAL_MODIFIERS : [],
+      onDragStart: handlers.onDragStart,
       onDragMove,
       onDragOver,
-      onDragCancel: handleDragCancel,
-      onDragEnd: handleDragEnd,
+      onDragCancel: handlers.onDragCancel,
+      onDragEnd: handlers.onDragEnd,
     }),
     [
       axis,
       collisionDetection,
-      handleDragCancel,
-      handleDragEnd,
-      handleDragStart,
+      handlers,
       measuring,
       onDragMove,
       onDragOver,
@@ -207,7 +208,7 @@ export function useReorderDnd({
 
   return {
     dndContextProps,
-    consumeClickSuppression: consumeDragClickSuppression,
-    onClickCapture,
+    consumeClickSuppression: clickSuppression.consumeDragClickSuppression,
+    onClickCapture: handlers.onClickCapture,
   };
 }

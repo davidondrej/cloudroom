@@ -19,9 +19,10 @@ export function setCachedThreadTabs(
   queryClient.setQueryData(threadTabsQueryKey(threadId), response);
 }
 
-export function invalidateCachedThreadTabs(
+/** Resets cached tabs after a rejected save so stale cache cannot close newly opened tabs. */
+export function reloadCachedThreadTabs(
   queryClient: QueryClient,
   threadId: string,
 ): void {
-  queryClient.invalidateQueries({ queryKey: threadTabsQueryKey(threadId) });
+  void queryClient.resetQueries({ queryKey: threadTabsQueryKey(threadId) });
 }

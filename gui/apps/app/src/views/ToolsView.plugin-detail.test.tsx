@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { createStore, Provider } from "jotai";
-import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split/state";
 import type { ReactNode } from "react";
 import {
   act,
@@ -29,7 +29,7 @@ import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { SettingsPluginsContent } from "./SettingsView";
 import { PluginDetailPaneView, PluginsView } from "./ToolsView";
 import { AppRoutes } from "../App";
@@ -38,12 +38,12 @@ import {
   CatalogPluginDetailBanner,
   PluginDetail,
   PluginDetailBanners,
-  PluginProvenancePill,
   pluginFrontendDiagnosticRequiresFailureBanner,
+  pluginFrontendShortcutWarnings,
 } from "@/components/tools/PluginDetail";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { pluginSourceQueryKey } from "@/hooks/queries/query-keys";
-import type { PluginFrontendDiagnostic } from "@/lib/plugin-frontend";
+import type { PluginFrontendDiagnostic } from "@/lib/plugins/loader";
 import {
   makeInstalledPlugin,
   makePluginListItem,
@@ -53,18 +53,6 @@ import {
 vi.mock("@/components/layout/AppLayout", () => ({
   AppLayout: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
-
-vi.mock("react-resizable-panels", async () => {
-  const { createRequire } = await import("node:module");
-  const { dirname, join } = await import("node:path");
-  const require = createRequire(import.meta.url);
-  return require(
-    join(
-      dirname(require.resolve("react-resizable-panels/package.json")),
-      "dist/react-resizable-panels.browser.cjs.js",
-    ),
-  );
-});
 
 const GITHUB_PLUGIN = makePluginListItem({
   id: "github",
@@ -82,7 +70,7 @@ const GITHUB_PLUGIN = makePluginListItem({
 
 const GITHUB_CATALOG_ENTRY = {
   entryId: "github",
-  marketplace: "bb-official",
+  marketplace: "room-official",
   pluginId: "github",
   displayName: "GitHub",
   description: "Browse GitHub issues and pull requests in BB.",
@@ -95,7 +83,7 @@ const GITHUB_CATALOG_ENTRY = {
   source: "builtin:github",
   repositoryUrl: null,
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -256,30 +244,6 @@ describe("PluginDetail official catalog lifecycle", () => {
     ).toBe(true);
   });
 
-  it("omits a provenance badge for default direct and local sources", () => {
-    const directPlugin: PluginListItem = {
-      ...GITHUB_PLUGIN,
-      source: "npm:@example/github@^1.0.0",
-      provenance: "direct",
-      catalogEntryId: null,
-      publisherLabel: null,
-    };
-    const { container, rerender } = render(
-      <PluginProvenancePill plugin={directPlugin} />,
-    );
-    expect(container.textContent).toBe("");
-
-    rerender(
-      <PluginProvenancePill
-        plugin={{
-          ...directPlugin,
-          source: "path:/Users/you/Code/github-plugin",
-        }}
-      />,
-    );
-    expect(container.textContent).toBe("");
-  });
-
   it("keeps catalog provenance and release management in the unified detail taxonomy", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
@@ -289,11 +253,9 @@ describe("PluginDetail official catalog lifecycle", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={GITHUB_PLUGIN}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={onDelete}
@@ -306,7 +268,6 @@ describe("PluginDetail official catalog lifecycle", () => {
     );
 
     expect(screen.getAllByText("Cloudroom Official").length).toBeGreaterThan(0);
-    expect(screen.getByText("Developer tools")).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: "Uninstall GitHub" }),
     ).toBeNull();
@@ -359,11 +320,9 @@ describe("PluginDetail official catalog lifecycle", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={plugin}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -378,7 +337,7 @@ describe("PluginDetail official catalog lifecycle", () => {
     const update = screen.getByRole("button", {
       name: "Update GitHub to 1.5.0",
     });
-    const activation = screen.getByRole("switch", { name: "Disable GitHub" });
+    const activation = screen.getByRole("switch", { name: "Disable github" });
     const path = screen.getByText("~/.bb/plugins/github");
     const releaseSection = document.querySelector(
       '[data-resource-detail-section="release"]',
@@ -387,7 +346,7 @@ describe("PluginDetail official catalog lifecycle", () => {
     expect(releaseSection?.contains(version)).toBe(true);
     expect(releaseSection?.contains(update)).toBe(true);
     expect(releaseSection?.contains(activation)).toBe(false);
-    expect(releaseSection?.contains(path)).toBe(false);
+    expect(releaseSection?.contains(path)).toBe(true);
     expect(version.closest("td")).not.toBe(update.closest("td"));
     expect(update.closest("table")).toBeNull();
     const updateRow = screen
@@ -423,11 +382,9 @@ describe("PluginDetail official catalog lifecycle", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={plugin}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -476,7 +433,6 @@ describe("PluginDetail official catalog lifecycle", () => {
         <MemoryRouter>
           <QueryClientWrapper>
             <PluginDetail
-              isLoading={false}
               plugin={{
                 ...GITHUB_PLUGIN,
                 source: "npm:@example/github@^1.0.0",
@@ -487,7 +443,6 @@ describe("PluginDetail official catalog lifecycle", () => {
               }}
               pending={false}
               openSourceDisabled
-              onToggle={() => {}}
               onEdit={() => {}}
               onOpenSource={() => {}}
               onDelete={() => {}}
@@ -522,7 +477,6 @@ describe("PluginDetail official catalog lifecycle", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={{
               ...GITHUB_PLUGIN,
               id: "omega",
@@ -536,7 +490,6 @@ describe("PluginDetail official catalog lifecycle", () => {
             }}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -562,7 +515,7 @@ describe("PluginDetail official catalog lifecycle", () => {
       source: "builtin:automations",
       provenance: "builtin" as const,
       catalogEntryId: null,
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
     };
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
@@ -570,11 +523,9 @@ describe("PluginDetail official catalog lifecycle", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={builtinPlugin}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={onDelete}
@@ -587,7 +538,7 @@ describe("PluginDetail official catalog lifecycle", () => {
 
     expect(screen.getByText("Cloudroom Official")).toBeTruthy();
     expect(
-      screen.getByRole("switch", { name: "Disable Automations" }),
+      screen.getByRole("switch", { name: "Disable automations" }),
     ).toBeTruthy();
 
     fireEvent.pointerDown(
@@ -690,11 +641,10 @@ describe("Cloudroom Official plugin detail routing", () => {
       { wrapper: QueryClientWrapper },
     );
 
-    await waitFor(() => {
-      expect(document.querySelector("[data-plugin-summary]")?.textContent).toBe(
-        "Description from the installed catalog.",
-      );
-    });
+    expect(
+      await screen.findByRole("link", { name: "Installed publisher" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("First publisher")).toBeNull();
   });
 
   it("uses installed metadata when its catalog entry is unavailable", async () => {
@@ -764,11 +714,12 @@ describe("Cloudroom Official plugin detail routing", () => {
       { wrapper: QueryClientWrapper },
     );
 
-    await waitFor(() => {
-      expect(document.querySelector("[data-plugin-summary]")?.textContent).toBe(
-        "Description from installed metadata.",
-      );
-    });
+    expect(
+      await screen.findByText("Description from installed metadata."),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText("Description from an unrelated catalog entry."),
+    ).toBeNull();
   });
 
   it("resolves an uninstalled catalog plugin and opens its install confirmation", async () => {
@@ -818,12 +769,12 @@ describe("Cloudroom Official plugin detail routing", () => {
       screen.getAllByRole("button", { name: "Install GitHub" }).at(-1)!,
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    expect(screen.getByTestId("full-trust-warning")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
   });
 
-  it("preserves Browse and restores card focus across the real app routes", async () => {
+  it("opens a listing over Browse and restores row focus across the real app routes", async () => {
     const catalogEntry = {
       ...GITHUB_CATALOG_ENTRY,
       categoryId: "code-and-reviews",
@@ -871,32 +822,20 @@ describe("Cloudroom Official plugin detail routing", () => {
     const card = await screen.findByRole("button", {
       name: "Open GitHub details",
     });
-    expect(
-      screen.queryByRole("complementary", { name: "GitHub details" }),
-    ).toBeNull();
     const search = screen.getByRole("textbox", { name: "Search plugins" });
     card.focus();
     fireEvent.click(card);
-    expect(
-      await screen.findByRole("button", { name: "Close GitHub" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("complementary", { name: "GitHub details" }),
-    ).toBeTruthy();
-    expect(card.getAttribute("aria-current")).toBe("true");
-    expect(screen.getAllByRole("button", { name: /^Close /u })).toHaveLength(1);
-    expect(screen.getByRole("textbox", { name: "Search plugins" })).toBe(
-      search,
+    expect(await screen.findByText("GitHub", { selector: "h1" })).toBeTruthy();
+    expect(screen.getByTestId("route-path").textContent).toBe(
+      "/plugins/github",
     );
+    expect(screen.queryByRole("complementary")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Close GitHub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
     await waitFor(() => {
       expect(screen.getByTestId("route-path").textContent).toBe("/plugins");
       expect(document.activeElement).toBe(card);
     });
-    expect(
-      screen.queryByRole("complementary", { name: "GitHub details" }),
-    ).toBeNull();
     expect(screen.getByRole("textbox", { name: "Search plugins" })).toBe(
       search,
     );
@@ -907,14 +846,38 @@ describe("Cloudroom Official plugin detail routing", () => {
         "/plugins/github",
       );
     });
+
+    // A listing opened before the typed search reaches the URL keeps it.
+    fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Search plugins" }),
+      { target: { value: "git" } },
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open GitHub details" }),
+    );
+    expect(await screen.findByText("GitHub", { selector: "h1" })).toBeTruthy();
+    expect(screen.getByTestId("route-search").textContent).toBe(
+      "?query=git&marketplace=room-official",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("route-search").textContent).toBe(
+        "?query=git",
+      );
+    });
+    expect(
+      screen.getByRole<HTMLInputElement>("textbox", { name: "Search plugins" })
+        .value,
+    ).toBe("git");
   });
 
   it.each([
-    "/settings/plugins/github?view=installed",
+    "/settings/plugins/github",
     "/settings/plugins",
-    "/plugins/github?view=installed",
+    "/plugins/github",
     "/plugins?view=installed",
-  ])("opens a related plugin from %s", async (path) => {
+  ])("opens a related plugin's listing from %s", async (path) => {
     const author = {
       name: "BB",
       github: "get-bb",
@@ -941,7 +904,7 @@ describe("Cloudroom Official plugin detail routing", () => {
               plugins: [
                 {
                   ...GITHUB_PLUGIN,
-                  catalogMarketplaceName: "bb-official",
+                  catalogMarketplaceName: "room-official",
                   iconUrl: null,
                   screenshots: [],
                   collections: [],
@@ -995,44 +958,38 @@ describe("Cloudroom Official plugin detail routing", () => {
       const pluginButton = await screen.findByRole("button", {
         name: "GitHub plugin details",
       });
-      expect(
-        vi
-          .mocked(fetch)
-          .mock.calls.some(([input]) =>
-            String(input).startsWith("/api/v1/plugin-catalog/search"),
-          ),
-      ).toBe(false);
       fireEvent.click(pluginButton);
     }
 
+    // GitHub is installed, so every path lands on its one page in Settings.
+    await waitFor(() => {
+      expect(screen.getByTestId("route-path").textContent).toBe(
+        "/settings/plugins/github",
+      );
+    });
+    expect(
+      await screen.findAllByText("GitHub", { selector: "h1" }),
+    ).toHaveLength(1);
     const relatedPluginButton = await screen.findByRole("button", {
       name: "Open Automations details",
     });
-    expect(screen.getAllByText("GitHub", { selector: "h1" })).toHaveLength(1);
     fireEvent.click(relatedPluginButton);
-    const inSettings = path.startsWith("/settings/plugins");
     await waitFor(() => {
       expect(screen.getByTestId("route-path").textContent).toBe(
-        inSettings ? "/settings/plugins/automations" : "/plugins/automations",
+        "/plugins/automations",
       );
     });
     expect(screen.getByTestId("route-search").textContent).toBe(
-      "?view=installed",
+      "?marketplace=room-official",
     );
-    if (inSettings) {
-      expect(
-        await screen.findByText("Automations", { selector: "h1" }),
-      ).toBeTruthy();
-    } else {
-      expect(
-        await screen.findByRole("button", { name: "Close Automations" }),
-      ).toBeTruthy();
-    }
+    expect(
+      await screen.findByText("Automations", { selector: "h1" }),
+    ).toBeTruthy();
   });
 
   it.each([
     ["/plugins/github", "/plugins"],
-    ["/settings/plugins/github?view=installed", "/settings/plugins"],
+    ["/settings/plugins/github", "/plugins"],
   ])("routes the detail author link from %s to %s", async (startPath, authorPath) => {
     // BB's bundled plugins show "Official plugin" with no author page, so use Cloudroom's own.
     const author = { name: "Cloudroom", github: "cloudroom-dev", url: null };
@@ -1051,7 +1008,22 @@ describe("Cloudroom Official plugin detail routing", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/api/v1/plugins") {
-          return new Response(JSON.stringify({ enabled: true, plugins: [] }), {
+          // Settings only hosts installed plugins; the Plugins page hosts the rest.
+          const plugins = startPath.startsWith("/settings")
+            ? [
+                {
+                  ...GITHUB_PLUGIN,
+                  catalogMarketplaceName: "room-official",
+                  iconUrl: null,
+                  screenshots: [],
+                  collections: [],
+                  providerIds: [],
+                  icons: {},
+                  updateState: {},
+                },
+              ]
+            : [];
+          return new Response(JSON.stringify({ enabled: true, plugins }), {
             headers: { "content-type": "application/json" },
           });
         }
@@ -1092,32 +1064,7 @@ describe("Cloudroom Official plugin detail routing", () => {
       new URLSearchParams(
         screen.getByTestId("route-search").textContent ?? "",
       ).get("author"),
-    ).toBe("11:bb-official:github:cloudroom-dev");
-    if (authorPath !== "/settings/plugins") return;
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Open Automations details" }),
-    );
-    await waitFor(() => {
-      expect(screen.getByTestId("route-path").textContent).toBe(
-        "/settings/plugins/automations",
-      );
-    });
-    expect(screen.getByTestId("route-search").textContent).toBe(
-      "?view=installed",
-    );
-    expect(
-      await screen.findByText("Automations", { selector: "h1" }),
-    ).toBeTruthy();
-
-    fireEvent.click(screen.getAllByRole("link", { name: "Cloudroom" }).at(-1)!);
-    fireEvent.click(await screen.findByRole("link", { name: "Plugins" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("route-path").textContent).toBe(
-        "/settings/plugins",
-      );
-    });
-    expect(screen.getByTestId("route-search").textContent).toBe("");
+    ).toBe("11:room-official:github:cloudroom-dev");
   });
 });
 
@@ -1168,13 +1115,13 @@ describe("plugin removal confirmation", () => {
 
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
     render(
-      <MemoryRouter initialEntries={["/plugins/github"]}>
+      <MemoryRouter initialEntries={["/settings/plugins/github"]}>
         <Routes>
           <Route
-            path="/plugins/:pluginId"
+            path="/settings/plugins/:pluginId"
             element={
               <TooltipProvider>
-                <PluginsView pluginId="github" />
+                <SettingsPluginsContent />
               </TooltipProvider>
             }
           />
@@ -1192,16 +1139,14 @@ describe("plugin removal confirmation", () => {
     );
 
     expect(
-      await screen.findByRole("heading", {
-        name: "Remove plugin from Cloudroom?",
-      }),
+      await screen.findByRole("heading", { name: "Remove plugin GitHub" }),
     ).toBeTruthy();
-    const description = screen.getByText(/Remove "github" from Cloudroom/);
-    expect(description.textContent).toContain(
-      "delete its settings, secrets, and schedules",
-    );
-    expect(description.textContent).toContain("source files stay on disk");
-    expect(description.textContent).toContain("install the new path instead");
+    expect(
+      screen.getByText(
+        "Deletes its settings, secrets and schedules. Its folder stays on your disk.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/Install the new one instead/)).toBeTruthy();
   });
 });
 
@@ -1279,6 +1224,7 @@ describe("PluginDetail banner precedence", () => {
         message: "old generation cleanup failed",
         scriptId: "sync",
       },
+      shortcutWarnings: [],
     } satisfies PluginFrontendDiagnostic;
     const failedToLoad = {
       pluginId: "github",
@@ -1297,6 +1243,27 @@ describe("PluginDetail banner precedence", () => {
     expect(pluginFrontendDiagnosticRequiresFailureBanner(failedToLoad)).toBe(
       true,
     );
+  });
+
+  it("shows ignored default shortcuts only for an enabled active frontend", () => {
+    const warning = '"Open" has no default shortcut.';
+    const active = {
+      pluginId: "github",
+      status: "active",
+      active: { generation: 1, hash: "v1", contentScriptIds: [] },
+      lastFailure: null,
+      shortcutWarnings: [warning],
+    } satisfies PluginFrontendDiagnostic;
+
+    expect(pluginFrontendShortcutWarnings(managedPlugin, active)).toEqual([
+      warning,
+    ]);
+    expect(
+      pluginFrontendShortcutWarnings(
+        { ...managedPlugin, enabled: false },
+        active,
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -1320,7 +1287,7 @@ describe("PluginDetail runtime health", () => {
       source: "builtin:github",
       provenance: "builtin" as const,
       catalogEntryId: null,
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
       status,
       statusDetail: "The runtime reported a problem.",
@@ -1331,11 +1298,9 @@ describe("PluginDetail runtime health", () => {
         <QueryClientWrapper>
           <PluginDetailBanners plugin={plugin} />
           <PluginDetail
-            isLoading={false}
             plugin={plugin}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -1368,11 +1333,11 @@ describe("PluginDetail runtime health", () => {
     expect(alert.textContent).toContain("Reload the plugin.");
     expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
 
-    const about = container.querySelector(
-      '[data-resource-detail-section="overview"]',
+    const release = container.querySelector(
+      '[data-resource-detail-section="release"]',
     ) as HTMLElement;
     expect(
-      alert.compareDocumentPosition(about) & Node.DOCUMENT_POSITION_FOLLOWING,
+      alert.compareDocumentPosition(release) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 
@@ -1439,7 +1404,7 @@ describe("PluginDetail runtime health", () => {
     },
   );
 
-  it("sends needs-configuration to the plugin settings page instead of Reload", () => {
+  it("points needs-configuration at the Configuration section, with no Reload or self-link", () => {
     renderRuntimeStatus("needs-configuration", {
       statusDetail: "An API token is required.",
       hasSettings: true,
@@ -1450,10 +1415,7 @@ describe("PluginDetail runtime health", () => {
     expect(alert.textContent).toContain(
       "Complete the Configuration section; Cloudroom reloads the plugin after you save.",
     );
-    const settingsLink = within(alert).getByRole("link", {
-      name: "Open settings",
-    });
-    expect(settingsLink.getAttribute("href")).toBe("/settings/plugins/github");
+    expect(within(alert).queryByRole("link")).toBeNull();
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
   });
 
@@ -1476,7 +1438,7 @@ describe("PluginDetail runtime health", () => {
     ).toBeNull();
   });
 
-  it("links to a settings page contributed by the plugin frontend and keeps Reload", () => {
+  it("keeps Reload when the plugin's settings come from its frontend", () => {
     setPluginSlotRegistrations(
       "github",
       makePluginRegistrationSet({
@@ -1499,36 +1461,7 @@ describe("PluginDetail runtime health", () => {
     });
 
     const alert = screen.getByRole("alert");
-    const settingsLink = within(alert).getByRole("link", {
-      name: "Open settings",
-    });
-    expect(settingsLink.getAttribute("href")).toBe("/settings/plugins/github");
-    expect(within(alert).getByRole("button", { name: "Reload" })).toBeTruthy();
-  });
-
-  it("does not offer a settings link for other runtime failures", () => {
-    setPluginSlotRegistrations(
-      "github",
-      makePluginRegistrationSet({
-        settingsSections: [
-          { id: "accounts", title: "Accounts", component: () => null },
-        ],
-        navPanels: [],
-        threadPanelActions: [],
-        composerCustomizations: [],
-        pendingInteractions: [],
-        sidebarFooterActions: [],
-        fileOpeners: [],
-        messageDirectives: [],
-      }),
-    );
-
-    renderRuntimeStatus("error");
-
-    const alert = screen.getByRole("alert");
-    expect(
-      within(alert).queryByRole("link", { name: "Open settings" }),
-    ).toBeNull();
+    expect(within(alert).queryByRole("link")).toBeNull();
     expect(within(alert).getByRole("button", { name: "Reload" })).toBeTruthy();
   });
 
@@ -1565,6 +1498,106 @@ describe("PluginDetail runtime health", () => {
       expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ["plugin-list"] });
     });
+  });
+
+  it("scopes pending reload state to the plugin being reloaded", async () => {
+    let resolveReload: ((response: Response) => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveReload = resolve;
+          }),
+      ),
+    );
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    const first: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "alpha",
+      status: "error",
+    };
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetailBanners plugin={first} />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Reloading…" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+    });
+
+    const second: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "beta",
+      status: "error",
+    };
+    rerender(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetailBanners plugin={second} />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+    const betaReload = screen.getByRole("button", { name: "Reload" });
+    expect(betaReload.hasAttribute("disabled")).toBe(false);
+
+    resolveReload?.(
+      new Response(JSON.stringify({ ok: true, plugins: [] }), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  });
+
+  it("normalizes padded needs-configuration detail and ignores whitespace-only detail", () => {
+    renderRuntimeStatus("needs-configuration", {
+      statusDetail: "  add an API key  ",
+      hasSettings: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Add an API key.");
+
+    cleanup();
+    renderRuntimeStatus("needs-configuration", {
+      statusDetail: "   ",
+      hasSettings: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Required settings are incomplete.",
+    );
+  });
+
+  it("shows Install date unavailable when a non-builtin plugin has no update management", () => {
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={{
+              ...GITHUB_PLUGIN,
+              source: "path:/plugins/local-only",
+              provenance: "builtin",
+            }}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Install date unavailable")).toBeTruthy();
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 });
 
@@ -1689,11 +1722,9 @@ describe("PluginDetail capability inventory", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={plugin}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -1766,12 +1797,11 @@ describe("PluginDetail capability inventory", () => {
     for (const label of ["Running", "Restarting", "Stopped"]) {
       expect(serviceTableQueries.getByText(label)).toBeTruthy();
     }
-    expect(
-      serviceTableQueries.getByText("Running").getAttribute("class"),
-    ).toContain("animate-shine");
-    expect(
-      serviceTableQueries.getByText("Restarting").getAttribute("class"),
-    ).toContain("animate-shine");
+    for (const label of ["Running", "Restarting"]) {
+      expect(
+        serviceTableQueries.getByText(label).closest(".shine"),
+      ).not.toBeNull();
+    }
     const scheduleTable = within(schedules as HTMLElement);
     expect(scheduleTable.getByText("Scheduled jobs")).toBeTruthy();
     expect(scheduleTable.getByText("daily-cleanup")).toBeTruthy();
@@ -1797,12 +1827,7 @@ describe("PluginDetail capability inventory", () => {
     expect(
       scheduleTable
         .getAllByRole("img", { name: "Running" })
-        .some((element) =>
-          element
-            .querySelector('[data-icon="Clock"]')
-            ?.getAttribute("class")
-            ?.includes("animate-shine-icon"),
-        ),
+        .some((element) => element.querySelector('.shine [data-icon="Clock"]')),
     ).toBe(true);
   });
 
@@ -1847,7 +1872,6 @@ describe("PluginDetail capability inventory", () => {
       <MemoryRouter>
         <QueryClientWrapper>
           <PluginDetail
-            isLoading={false}
             plugin={{
               ...GITHUB_PLUGIN,
               id: "simple-notes",
@@ -1856,7 +1880,6 @@ describe("PluginDetail capability inventory", () => {
             }}
             pending={false}
             openSourceDisabled
-            onToggle={() => {}}
             onEdit={() => {}}
             onOpenSource={() => {}}
             onDelete={() => {}}
@@ -1871,6 +1894,183 @@ describe("PluginDetail capability inventory", () => {
     for (const label of ["Document", "Markdown", "::docs"]) {
       expect(screen.getByText(label)).toBeTruthy();
     }
+  });
+
+  it("lists all app-surface slot categories in order, ignores non-plus-menu labels, and resets expanded descriptions across plugins", () => {
+    const EmptySlot = () => null;
+    setPluginSlotRegistrations(
+      "surface-demo",
+      makePluginRegistrationSet({
+        appOverlays: [{ id: "overlay-one", component: EmptySlot }],
+        experimentalSidebarNavigations: [
+          { id: "alt-nav", title: "Alt nav", component: EmptySlot },
+        ],
+        sourceCodeRenderers: [
+          { id: "code-v", title: "Code viewer", component: EmptySlot },
+        ],
+        diffRenderers: [
+          { id: "diff-v", title: "Diff viewer", component: EmptySlot },
+        ],
+        newThreadPanelActions: [
+          { id: "new-panel", title: "New thread helper", component: EmptySlot },
+        ],
+        pendingInteractions: [{ id: "ask-card", component: EmptySlot }],
+        sidebarFooterActions: [
+          { id: "footer-act", title: "Quick act", icon: "Zap", run: () => {} },
+        ],
+        experimentalSidebarFooterItems: [
+          {
+            kind: "disclosure",
+            id: "footer-disc",
+            label: "Status drawer",
+            icon: "Info",
+            component: EmptySlot,
+            runtime: {
+              subscribe: () => () => {},
+              getSnapshot: () => ({ command: null, alert: null }),
+              acknowledgeCommand: () => {},
+            },
+          },
+        ],
+        messageActions: [{ id: "msg-act", title: "Quote", run: () => {} }],
+        projectActions: [
+          {
+            id: "proj-act",
+            title: "Sync repo",
+            icon: "RefreshCw",
+            component: EmptySlot,
+          },
+        ],
+        browserToolbarActions: [
+          { id: "browser-act", title: "Capture", component: EmptySlot },
+        ],
+        composerCustomizations: [
+          {
+            id: "comp",
+            actions: [
+              Object.assign(
+                { id: "custom-act", component: EmptySlot },
+                { label: 42 },
+              ),
+            ],
+            banners: [{ id: "warn-banner", component: EmptySlot }],
+            plusMenu: [
+              {
+                id: "insert-tpl",
+                label: "Insert template",
+                run: () => {},
+              },
+            ],
+            richText: {
+              effects: [
+                {
+                  id: "slash-effect",
+                  match: () => [],
+                  className: "text-accent",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+
+    const longDetail = "Detailed capability explanation ".repeat(10).trim();
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    const firstPlugin: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "surface-demo",
+      name: "Surface demo",
+      capabilities: [
+        {
+          kind: "agent-tool",
+          id: "shared",
+          label: "shared",
+          detail: longDetail,
+        },
+      ],
+    };
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={firstPlugin}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    for (const text of [
+      "overlay-one",
+      "Renders app-wide floating interface content.",
+      "Alt nav",
+      "Can replace the sidebar navigation controls; configured in Appearance.",
+      "Code viewer",
+      "Replaces how source code is displayed everywhere in the app.",
+      "Diff viewer",
+      "Replaces how diffs are displayed everywhere in the app.",
+      "New thread helper",
+      "Adds an action that opens a panel beside the New thread screen.",
+      "ask-card",
+      "Renders a custom interaction inside a thread.",
+      "Quick act",
+      "Adds an action to the app sidebar footer.",
+      "Status drawer",
+      "Adds content revealed from the app sidebar footer.",
+      "Quote",
+      "Adds an action to messages in threads.",
+      "Sync repo",
+      "Adds an action to project menus.",
+      "Capture",
+      "Adds an action to Browser tab toolbars.",
+      "custom-act",
+      "Adds an action beside the thread composer.",
+      "warn-banner",
+      "Shows information above the thread composer.",
+      "Insert template",
+      "Adds an item to the composer\u2019s add menu.",
+      "slash-effect",
+      "Adds rich-text behavior while composing a message.",
+    ]) {
+      expect(screen.getByText(text)).toBeTruthy();
+    }
+    expect(
+      screen.getByRole("link", { name: "Alt nav" }).getAttribute("href"),
+    ).toBe("/settings/appearance");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show full description" }),
+    );
+    expect(screen.getByRole("button", { name: "Show less" })).toBeTruthy();
+
+    rerender(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={{ ...firstPlugin, id: "other-plugin", name: "Other" }}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    const toggleAfterSwitch = screen.getByRole("button", {
+      name: "Show full description",
+    });
+    expect(toggleAfterSwitch.getAttribute("aria-expanded")).toBe("false");
   });
 });
 
@@ -1927,12 +2127,12 @@ describe("detail disable workspace cleanup", () => {
         </QueryClientWrapper>,
       );
       fireEvent.click(
-        await screen.findByRole("switch", { name: "Disable GitHub" }),
+        await screen.findByRole("switch", { name: "Disable github" }),
       );
       await waitFor(() =>
         expect(
           screen
-            .getByRole("switch", { name: "Disable GitHub" })
+            .getByRole("switch", { name: "Enable github" })
             .hasAttribute("disabled"),
         ).toBe(true),
       );

@@ -11,8 +11,8 @@
     "skipLibCheck": true,
     "types": ["node", "vitest/globals"],
     "paths": {
-      "@get-bb/plugin-sdk": [
-        "../../packages/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts"
+      "@cloudroom/plugin-sdk": [
+        "../../packages/plugin-sdk/bundled-types/room-plugin-sdk.d.ts"
       ]
     }
   },

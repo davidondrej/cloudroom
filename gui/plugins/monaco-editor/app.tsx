@@ -4,498 +4,361 @@ import {
   experimental_useCodeTheme,
   useRpc,
   type PluginFileOpenerProps,
-} from "@get-bb/plugin-sdk/app";
-import type * as MonacoNs from "monaco-editor";
+} from "@cloudroom/plugin-sdk/app";
+import type * as Monaco from "monaco-editor";
 import type { rpcContract } from "./server.js";
-import { CLAIMED_EXTENSIONS, languageForPath } from "./lib/languages.js";
+import { FileTreeDrawer, type PathEntry } from "./src/file-tree.js";
 import {
-  loadMonaco,
-  overflowWidgetsNode,
-  setOverflowWidgetsTheme,
-} from "./lib/monaco-loader.js";
-import { applyCodeTheme, editorBackground } from "./lib/monaco-theme.js";
-import { readStoredWordWrap, storeWordWrap } from "./lib/word-wrap.js";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { FileToolbar, type SaveIndicator } from "./components/FileToolbar.js";
-import { FileTreePanel } from "./components/FileTreePanel.js";
-import type { FlatEntry } from "./lib/file-tree.js";
-import {
-  EDITOR_COMMANDS,
-  forgetEditor,
-  isCommandAvailable,
-  markEditorActive,
-  runEditorCommand,
-} from "./lib/editor-commands.js";
+  applyEditorTheme,
+  canRunCommand,
+  CLAIMED_EXTENSIONS,
+  clearActiveEditor,
+  detectLanguage,
+  executeCommand,
+  getOverflowContainer,
+  loadMonacoRuntime,
+  loadWordWrap,
+  PALETTE_COMMANDS,
+  resolveEditorBg,
+  saveWordWrap,
+  setActiveEditor,
+  syncOverflowTheme,
+} from "./src/monaco.js";
+import { EditorToolbar, StatusBanner, type SaveIndicator } from "./src/toolbar.js";
 
-type SaveState =
-  | { kind: "clean" }
-  | { kind: "dirty" }
-  | { kind: "saving" }
-  | { kind: "error"; message: string }
-  | { kind: "conflict" };
+type SaveStatus =
+  | { state: "clean" | "dirty" | "saving" | "conflict" }
+  | { state: "error"; detail: string };
 
-function revealLineRange(
-  editor: MonacoNs.editor.IStandaloneCodeEditor,
-  lineRange: PluginFileOpenerProps["experimental_lineRange"],
+type LoadStatus =
+  | { state: "loading" | "ready" }
+  | { state: "fallback"; reason: string }
+  | { state: "error"; detail: string };
+
+/** Unsaved text of files that left the screen, by machine and path. Opening the file again picks it up. */
+const parked = new Map<
+  string,
+  {
+    model: Monaco.editor.ITextModel;
+    viewState: Monaco.editor.ICodeEditorViewState | null;
+    sha256: string | null;
+  }
+>();
+
+function scrollToLines(
+  ed: Monaco.editor.IStandaloneCodeEditor,
+  range: PluginFileOpenerProps["experimental_lineRange"],
 ) {
-  const model = editor.getModel();
-  if (lineRange == null || model === null) return;
-  const startLineNumber = Math.min(
-    lineRange.startLineNumber,
-    model.getLineCount(),
-  );
-  const endLineNumber = Math.min(lineRange.endLineNumber, model.getLineCount());
-  const selection = {
-    startLineNumber,
-    startColumn: 1,
-    endLineNumber,
-    endColumn: model.getLineMaxColumn(endLineNumber),
-  };
-  editor.setSelection(selection);
-  editor.revealRangeInCenter(selection);
+  const model = ed.getModel();
+  if (!range || !model) return;
+  const max = model.getLineCount();
+  const start = Math.min(range.startLineNumber, max);
+  const end = Math.min(range.endLineNumber, max);
+  const sel = { startLineNumber: start, startColumn: 1, endLineNumber: end, endColumn: model.getLineMaxColumn(end) };
+  ed.setSelection(sel);
+  ed.revealRangeInCenter(sel);
 }
 
-function MonacoFileOpener({
-  path,
-  source,
-  Original,
-  experimental_lineRange,
-}: PluginFileOpenerProps) {
+function FileEditorView({ path, source, Original, experimental_lineRange }: PluginFileOpenerProps) {
   const rpc = useRpc<typeof rpcContract>();
   const codeTheme = experimental_useCodeTheme();
-  const codeThemeRef = useRef(codeTheme);
-  codeThemeRef.current = codeTheme;
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const monacoRef = useRef<typeof MonacoNs | null>(null);
-  const editorRef = useRef<MonacoNs.editor.IStandaloneCodeEditor | null>(null);
+  const themeRef = useRef(codeTheme);
+  themeRef.current = codeTheme;
 
-  const navigationRef = useRef({ path, lineRange: experimental_lineRange });
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const monacoApiRef = useRef<typeof Monaco | null>(null);
+  const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const navRef = useRef({ path, lineRange: experimental_lineRange });
+  const digestRef = useRef<string | null>(null);
 
-  const [activePath, setActivePath] = useState(path);
-  useEffect(() => setActivePath(path), [path]);
+  const [currentPath, setCurrentPath] = useState(path);
+  useEffect(() => setCurrentPath(path), [path]);
 
-  const sha256Ref = useRef<string | null>(null);
-  const saveStateRef = useRef<SaveState>({ kind: "clean" });
-
-  const [saveState, setSaveStateValue] = useState<SaveState>({ kind: "clean" });
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [pendingDiscard, setPendingDiscard] = useState(false);
-  const [isFilesOpen, setIsFilesOpen] = useState(false);
-  const [isWrapped, setIsWrapped] = useState(readStoredWordWrap);
-  const isWrappedRef = useRef(isWrapped);
-  isWrappedRef.current = isWrapped;
-  const [pendingOpen, setPendingOpen] = useState<string | null>(null);
-  const [tree, setTree] = useState<{
-    entries: readonly FlatEntry[];
-    root: string;
-    truncated: boolean;
-    isLoading: boolean;
-    error: string | null;
-  }>({
-    entries: [],
-    root: "",
-    truncated: false,
-    isLoading: false,
-    error: null,
-  });
-  const [status, setStatus] = useState<
-    | { kind: "loading" }
-    | { kind: "ready" }
-    | { kind: "delegate"; reason: string }
-    | { kind: "error"; message: string }
-  >({ kind: "loading" });
-
-  const setSaveState = useCallback((next: SaveState) => {
-    saveStateRef.current = next;
-    setSaveStateValue(next);
+  const [loadStatus, setLoadStatus] = useState<LoadStatus>({ state: "loading" });
+  const [saveStatus, setSaveStatusRaw] = useState<SaveStatus>({ state: "clean" });
+  const saveStatusRef = useRef(saveStatus);
+  const setSaveStatus = useCallback((next: SaveStatus) => {
+    saveStatusRef.current = next;
+    setSaveStatusRaw(next);
   }, []);
 
-  const writeEditorContent = useCallback(
+  const [refreshing, setRefreshing] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmSwitchTo, setConfirmSwitchTo] = useState<string | null>(null);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [wrapped, setWrapped] = useState(loadWordWrap);
+  const wrappedRef = useRef(wrapped);
+  wrappedRef.current = wrapped;
+
+  const [treeState, setTreeState] = useState<{
+    entries: readonly PathEntry[];
+    root: string;
+    truncated: boolean;
+    loading: boolean;
+    error: string | null;
+  }>({ entries: [], root: "", truncated: false, loading: false, error: null });
+  const treeLoadedRef = useRef(false);
+
+  const persist = useCallback(
     async (expectedSha256: string | null) => {
-      const editor = editorRef.current;
-      if (!editor) return;
-      setSaveState({ kind: "saving" });
+      const model = editorRef.current?.getModel();
+      if (!model) return;
+      // By the time the answer arrives, another file can be on screen.
+      const left = () => editorRef.current?.getModel() !== model;
+      setSaveStatus({ state: "saving" });
       try {
-        const result = await rpc.call("write", {
-          path: activePath,
-          source,
-          content: editor.getValue(),
-          expectedSha256,
-        });
-        if (result.outcome === "conflict") {
-          setSaveState({ kind: "conflict" });
+        const content = model.getValue();
+        const res = await rpc.call("write", { path: currentPath, source, content, expectedSha256 });
+        if (left()) return;
+        if (res.outcome === "conflict") {
+          setSaveStatus({ state: "conflict" });
           return;
         }
-        sha256Ref.current = result.sha256;
-        setSaveState({ kind: "clean" });
-      } catch (error) {
-        setSaveState({
-          kind: "error",
-          message: error instanceof Error ? error.message : "Save failed",
-        });
+        digestRef.current = res.sha256;
+        setSaveStatus({ state: model.getValue() === content ? "clean" : "dirty" });
+      } catch (err) {
+        if (left()) return;
+        setSaveStatus({ state: "error", detail: err instanceof Error ? err.message : "Save failed" });
       }
     },
-    [activePath, rpc, setSaveState, source],
+    [currentPath, rpc, setSaveStatus, source],
   );
 
-  const save = useCallback(async () => {
-    if (saveStateRef.current.kind === "saving") return;
-    await writeEditorContent(sha256Ref.current);
-  }, [writeEditorContent]);
+  const saveCurrent = useCallback(async () => {
+    if (saveStatusRef.current.state === "saving") return;
+    await persist(digestRef.current);
+  }, [persist]);
+  const saveCurrentRef = useRef(saveCurrent);
+  saveCurrentRef.current = saveCurrent;
 
-  const saveRef = useRef(save);
-  saveRef.current = save;
-
-  const reloadFromDisk = useCallback(async () => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    setIsRefreshing(true);
+  const reloadDisk = useCallback(async () => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    setRefreshing(true);
     try {
-      const file = await rpc.call("read", { path: activePath, source });
-      if (file.kind !== "text") return;
-      sha256Ref.current = file.sha256;
-      editor.setValue(file.content);
-      setSaveState({ kind: "clean" });
-    } catch (error) {
-      setSaveState({
-        kind: "error",
-        message: error instanceof Error ? error.message : "Reload failed",
-      });
+      const file = await rpc.call("read", { path: currentPath, source });
+      if (file.kind !== "text" || editorRef.current !== ed) return;
+      digestRef.current = file.sha256;
+      ed.setValue(file.content);
+      setSaveStatus({ state: "clean" });
+    } catch (err) {
+      if (editorRef.current !== ed) return;
+      setSaveStatus({ state: "error", detail: err instanceof Error ? err.message : "Reload failed" });
     } finally {
-      setIsRefreshing(false);
+      setRefreshing(false);
     }
-  }, [activePath, rpc, setSaveState, source]);
+  }, [currentPath, rpc, setSaveStatus, source]);
 
-  const treeRequestedRef = useRef(false);
   useEffect(() => {
-    if (!isFilesOpen || treeRequestedRef.current) return;
-    treeRequestedRef.current = true;
-    let cancelled = false;
-    setTree((current) => ({ ...current, isLoading: true, error: null }));
+    if (!filesOpen || treeLoadedRef.current) return;
+    treeLoadedRef.current = true;
+    let aborted = false;
+    setTreeState((prev) => ({ ...prev, loading: true, error: null }));
     void rpc
       .call("tree", { source })
-      .then((result) => {
-        if (cancelled) return;
-        setTree({
-          entries: result.entries,
-          root: result.root,
-          truncated: result.truncated,
-          isLoading: false,
-          error: null,
-        });
+      .then((res) => {
+        if (!aborted) setTreeState({ entries: res.entries, root: res.root, truncated: res.truncated, loading: false, error: null });
       })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        treeRequestedRef.current = false;
-        setTree({
-          entries: [],
-          root: "",
-          truncated: false,
-          isLoading: false,
-          error:
-            error instanceof Error ? error.message : "Could not list files",
-        });
+      .catch((err: unknown) => {
+        if (aborted) return;
+        treeLoadedRef.current = false;
+        setTreeState({ entries: [], root: "", truncated: false, loading: false, error: err instanceof Error ? err.message : "Could not list files" });
       });
     return () => {
-      cancelled = true;
+      aborted = true;
     };
-  }, [isFilesOpen, rpc, source]);
-
-  const openFromTree = useCallback(
-    (next: string) => {
-      if (next === activePath) return;
-      if (saveStateRef.current.kind === "dirty") {
-        setPendingOpen(next);
-        return;
-      }
-      setActivePath(next);
-    },
-    [activePath],
-  );
-
-  const requestRefresh = useCallback(() => {
-    if (saveStateRef.current.kind === "dirty") {
-      setPendingDiscard(true);
-      return;
-    }
-    void reloadFromDisk();
-  }, [reloadFromDisk]);
-
-  const overwrite = useCallback(async () => {
-    sha256Ref.current = null;
-    await writeEditorContent(null);
-  }, [writeEditorContent]);
+  }, [filesOpen, rpc, source]);
 
   useEffect(() => {
     let disposed = false;
-    setStatus({ kind: "loading" });
+    let close = () => {};
+    setLoadStatus({ state: "loading" });
+    setSaveStatus({ state: "clean" });
+    setConfirmDiscard(false);
+    setConfirmSwitchTo(null);
 
     void (async () => {
       try {
         const [{ baseUrl }, file] = await Promise.all([
           rpc.call("assets"),
-          rpc.call("read", { path: activePath, source }),
+          rpc.call("read", { path: currentPath, source }),
         ]);
         if (disposed) return;
         if (file.kind === "unsupported") {
-          setStatus({ kind: "delegate", reason: file.reason });
+          setLoadStatus({ state: "fallback", reason: file.reason });
           return;
         }
+        const monaco = await loadMonacoRuntime(baseUrl);
+        if (disposed || !hostRef.current) return;
+        monacoApiRef.current = monaco;
 
-        const monaco = await loadMonaco(baseUrl);
-        if (disposed) return;
-        const container = containerRef.current;
-        if (!container) return;
-        monacoRef.current = monaco;
+        const key = `${file.hostId}:${file.absolutePath}`;
+        const kept = parked.get(key);
+        const model = kept?.model ?? monaco.editor.createModel(file.content, detectLanguage(currentPath));
+        const unsaved = kept && model.getValue() !== file.content;
+        digestRef.current = unsaved ? kept.sha256 : file.sha256;
+        if (unsaved) setSaveStatus({ state: kept.sha256 === file.sha256 ? "dirty" : "conflict" });
 
-        sha256Ref.current = file.sha256;
-        const applied = applyCodeTheme(monaco, codeThemeRef.current);
-        setOverflowWidgetsTheme(applied.base);
-        const editor = monaco.editor.create(container, {
-          value: file.content,
-          language: languageForPath(activePath),
+        const applied = applyEditorTheme(monaco, themeRef.current);
+        syncOverflowTheme(applied.base);
+        const ed = monaco.editor.create(hostRef.current, {
+          model,
           automaticLayout: true,
           lineNumbers: "on",
           theme: applied.name,
           minimap: { enabled: false },
-          wordWrap: isWrappedRef.current ? "on" : "off",
+          wordWrap: wrappedRef.current ? "on" : "off",
           scrollBeyondLastLine: false,
           fontSize: 12,
           lineHeight: 20,
-          fontFamily:
-            getComputedStyle(document.documentElement).getPropertyValue(
-              "--font-mono",
-            ) || undefined,
+          fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--font-mono") || undefined,
           fixedOverflowWidgets: true,
-          overflowWidgetsDomNode: overflowWidgetsNode(),
+          overflowWidgetsDomNode: getOverflowContainer(),
         });
-        editorRef.current = editor;
-        if (activePath === navigationRef.current.path) {
-          revealLineRange(editor, navigationRef.current.lineRange);
-        }
-        const active = {
-          editor,
-          absolutePath: file.absolutePath,
-          relativePath: file.relativePath,
+        editorRef.current = ed;
+        parked.delete(key);
+        close = () => {
+          const viewState = ed.saveViewState();
+          clearActiveEditor(ed);
+          editorRef.current = null;
+          ed.dispose();
+          if (saveStatusRef.current.state === "clean") model.dispose();
+          else parked.set(key, { model, viewState, sha256: digestRef.current });
         };
-        markEditorActive(active);
-        editor.onDidFocusEditorWidget(() => markEditorActive(active));
-        setStatus({ kind: "ready" });
+        if (kept) ed.restoreViewState(kept.viewState);
+        if (currentPath === navRef.current.path) scrollToLines(ed, navRef.current.lineRange);
 
-        editor.onDidChangeModelContent(() => {
-          if (saveStateRef.current.kind === "clean") {
-            setSaveState({ kind: "dirty" });
-          }
+        const focused = { instance: ed, absolutePath: file.absolutePath, relativePath: file.relativePath };
+        setActiveEditor(focused);
+        ed.onDidFocusEditorWidget(() => setActiveEditor(focused));
+        ed.onDidChangeModelContent(() => {
+          if (saveStatusRef.current.state === "clean") setSaveStatus({ state: "dirty" });
         });
-        editor.addCommand(
-          monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS,
-          () => void saveRef.current(),
-        );
-      } catch (error) {
-        if (disposed) return;
-        setStatus({
-          kind: "error",
-          message:
-            error instanceof Error ? error.message : "Could not open this file",
-        });
+        ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void saveCurrentRef.current());
+        setLoadStatus({ state: "ready" });
+      } catch (err) {
+        if (!disposed) {
+          setLoadStatus({ state: "error", detail: err instanceof Error ? err.message : "Could not open this file" });
+        }
       }
     })();
 
     return () => {
       disposed = true;
-      if (editorRef.current) forgetEditor(editorRef.current);
-      editorRef.current?.getModel()?.dispose();
-      editorRef.current?.dispose();
-      editorRef.current = null;
+      close();
     };
-  }, [activePath, rpc, setSaveState, source]);
+  }, [currentPath, rpc, setSaveStatus, source]);
 
   useEffect(() => {
-    navigationRef.current = { path, lineRange: experimental_lineRange };
-    const editor = editorRef.current;
-    if (editor !== null && activePath === path) {
-      revealLineRange(editor, experimental_lineRange);
-    }
-  }, [activePath, path, experimental_lineRange]);
+    navRef.current = { path, lineRange: experimental_lineRange };
+    if (editorRef.current && currentPath === path) scrollToLines(editorRef.current, experimental_lineRange);
+  }, [currentPath, path, experimental_lineRange]);
 
   useEffect(() => {
-    const monaco = monacoRef.current;
-    if (monaco === null) return;
-    const applied = applyCodeTheme(monaco, codeTheme);
+    const monaco = monacoApiRef.current;
+    if (!monaco) return;
+    const applied = applyEditorTheme(monaco, codeTheme);
     editorRef.current?.updateOptions({ theme: applied.name });
-    setOverflowWidgetsTheme(applied.base);
-  }, [codeTheme, status]);
+    syncOverflowTheme(applied.base);
+  }, [codeTheme, loadStatus]);
 
   useEffect(() => {
-    editorRef.current?.updateOptions({ wordWrap: isWrapped ? "on" : "off" });
-    storeWordWrap(isWrapped);
-  }, [isWrapped]);
+    editorRef.current?.updateOptions({ wordWrap: wrapped ? "on" : "off" });
+    saveWordWrap(wrapped);
+  }, [wrapped]);
 
-  if (status.kind === "delegate") return <Original />;
+  if (loadStatus.state === "fallback") return <Original />;
+
+  const indicator: SaveIndicator =
+    loadStatus.state === "error" || saveStatus.state === "error" || saveStatus.state === "conflict"
+      ? "error"
+      : saveStatus.state === "saving"
+        ? "saving"
+        : saveStatus.state === "dirty"
+          ? "dirty"
+          : "clean";
+
+  const banner =
+    loadStatus.state === "error" ? (
+      <StatusBanner tone="error" message={loadStatus.detail} />
+    ) : saveStatus.state === "conflict" ? (
+      <StatusBanner
+        tone="error"
+        message="This file changed on disk since you opened it."
+        actions={[
+          { label: "Reload", onClick: () => void reloadDisk() },
+          { label: "Overwrite", onClick: () => void persist(null) },
+        ]}
+      />
+    ) : confirmSwitchTo ? (
+      <StatusBanner
+        tone="warning"
+        message={`Open ${confirmSwitchTo.split("/").at(-1)} and discard your unsaved changes?`}
+        actions={[
+          {
+            label: "Discard and open",
+            onClick: () => {
+              setSaveStatus({ state: "clean" });
+              setCurrentPath(confirmSwitchTo);
+            },
+          },
+          { label: "Cancel", onClick: () => setConfirmSwitchTo(null) },
+        ]}
+      />
+    ) : confirmDiscard ? (
+      <StatusBanner
+        tone="warning"
+        message="Reload from disk and discard your unsaved changes?"
+        actions={[
+          {
+            label: "Discard",
+            onClick: () => {
+              setConfirmDiscard(false);
+              void reloadDisk();
+            },
+          },
+          { label: "Cancel", onClick: () => setConfirmDiscard(false) },
+        ]}
+      />
+    ) : saveStatus.state === "error" ? (
+      <StatusBanner tone="error" message={saveStatus.detail} />
+    ) : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {isFilesOpen ? (
-        <FileTreePanel
-          activePath={activePath}
-          background={editorBackground(codeTheme.theme)}
-          entries={tree.entries}
-          error={tree.error}
-          isLoading={tree.isLoading}
-          root={tree.root}
-          onClose={() => setIsFilesOpen(false)}
-          onOpenFile={openFromTree}
-          truncated={tree.truncated}
+      {filesOpen ? (
+        <FileTreeDrawer
+          entries={treeState.entries}
+          root={treeState.root}
+          loading={treeState.loading}
+          error={treeState.error}
+          truncated={treeState.truncated}
+          activePath={currentPath}
+          background={resolveEditorBg(codeTheme.theme)}
+          onClose={() => setFilesOpen(false)}
+          onSelectFile={(next) => {
+            if (next === currentPath) return;
+            if (saveStatusRef.current.state === "dirty") setConfirmSwitchTo(next);
+            else setCurrentPath(next);
+          }}
         />
       ) : null}
-      <FileToolbar
-        path={activePath}
-        indicator={indicatorFor(saveState, status)}
-        isRefreshing={isRefreshing}
-        onRefresh={requestRefresh}
-        isWrapped={isWrapped}
-        onToggleWrap={() => setIsWrapped((wrapped) => !wrapped)}
-        isFilesOpen={isFilesOpen}
-        onToggleFiles={() => setIsFilesOpen((open) => !open)}
-      />
-      <Notice
-        onDiscardCancel={() => setPendingDiscard(false)}
-        onDiscardConfirm={() => {
-          setPendingDiscard(false);
-          void reloadFromDisk();
+      <EditorToolbar
+        path={currentPath}
+        indicator={indicator}
+        refreshing={refreshing}
+        wrapped={wrapped}
+        filesOpen={filesOpen}
+        onRefresh={() => {
+          if (["dirty", "error"].includes(saveStatusRef.current.state)) setConfirmDiscard(true);
+          else void reloadDisk();
         }}
-        onOpenCancel={() => setPendingOpen(null)}
-        onOpenConfirm={() => {
-          const next = pendingOpen;
-          setPendingOpen(null);
-          if (next !== null) setActivePath(next);
-        }}
-        onOverwrite={() => void overwrite()}
-        onReload={() => void reloadFromDisk()}
-        pendingDiscard={pendingDiscard}
-        pendingOpen={pendingOpen}
-        saveState={saveState}
-        status={status}
+        onToggleWrap={() => setWrapped((w) => !w)}
+        onToggleFiles={() => setFilesOpen((o) => !o)}
       />
-      <div ref={containerRef} className="min-h-0 flex-1" />
+      {banner}
+      <div ref={hostRef} className="min-h-0 flex-1" />
     </div>
-  );
-}
-
-function indicatorFor(
-  saveState: SaveState,
-  status: { kind: string },
-): SaveIndicator {
-  if (status.kind === "error") return "error";
-  switch (saveState.kind) {
-    case "saving":
-      return "saving";
-    case "dirty":
-      return "dirty";
-    case "error":
-    case "conflict":
-      return "error";
-    default:
-      return "clean";
-  }
-}
-
-function Notice({
-  onDiscardCancel,
-  onDiscardConfirm,
-  onOpenCancel,
-  onOpenConfirm,
-  onOverwrite,
-  onReload,
-  pendingDiscard,
-  pendingOpen,
-  saveState,
-  status,
-}: {
-  onDiscardCancel: () => void;
-  onDiscardConfirm: () => void;
-  onOpenCancel: () => void;
-  onOpenConfirm: () => void;
-  onOverwrite: () => void;
-  onReload: () => void;
-  pendingDiscard: boolean;
-  pendingOpen: string | null;
-  saveState: SaveState;
-  status: { kind: string; message?: string };
-}) {
-  if (status.kind === "error") {
-    return <NoticeRow tone="error">{status.message}</NoticeRow>;
-  }
-  if (saveState.kind === "conflict") {
-    return (
-      <NoticeRow tone="error">
-        This file changed on disk since you opened it.
-        <NoticeAction onClick={onReload}>Reload</NoticeAction>
-        <NoticeAction onClick={onOverwrite}>Overwrite</NoticeAction>
-      </NoticeRow>
-    );
-  }
-  if (pendingOpen !== null) {
-    return (
-      <NoticeRow tone="warning">
-        Open {pendingOpen.split("/").at(-1)} and discard your unsaved changes?
-        <NoticeAction onClick={onOpenConfirm}>Discard and open</NoticeAction>
-        <NoticeAction onClick={onOpenCancel}>Cancel</NoticeAction>
-      </NoticeRow>
-    );
-  }
-  if (pendingDiscard) {
-    return (
-      <NoticeRow tone="warning">
-        Reload from disk and discard your unsaved changes?
-        <NoticeAction onClick={onDiscardConfirm}>Discard</NoticeAction>
-        <NoticeAction onClick={onDiscardCancel}>Cancel</NoticeAction>
-      </NoticeRow>
-    );
-  }
-  if (saveState.kind === "error") {
-    return <NoticeRow tone="error">{saveState.message}</NoticeRow>;
-  }
-  return null;
-}
-
-function NoticeRow({
-  children,
-  tone,
-}: {
-  children: React.ReactNode;
-  tone: "error" | "warning";
-}) {
-  return (
-    <div
-      role="status"
-      className={cn(
-        "flex shrink-0 items-center gap-2 px-4 py-1.5 text-xs",
-        tone === "error"
-          ? "bg-destructive/10 text-destructive"
-          : "bg-surface-recessed text-foreground",
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-function NoticeAction({
-  children,
-  onClick,
-}: {
-  children: React.ReactNode;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="cursor-pointer rounded-sm font-medium underline underline-offset-2 hover:opacity-80 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-    >
-      {children}
-    </button>
   );
 }
 
@@ -504,15 +367,15 @@ export default definePluginApp((app) => {
     id: "monaco",
     title: "File Editor",
     extensions: CLAIMED_EXTENSIONS,
-    component: MonacoFileOpener,
+    component: FileEditorView,
   });
 
-  for (const command of EDITOR_COMMANDS) {
+  for (const cmd of PALETTE_COMMANDS) {
     app.commands.register({
-      id: command.id,
-      title: command.title,
-      isAvailable: () => isCommandAvailable(command),
-      run: () => runEditorCommand(command),
+      id: cmd.id,
+      title: cmd.title,
+      isAvailable: () => canRunCommand(cmd),
+      run: () => executeCommand(cmd),
     });
   }
 });

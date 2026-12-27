@@ -1,110 +1,29 @@
-import {
-  acpNativeReasoningSchema as acpBridgeNativeReasoningSchema,
-  acpPermissionCliSchema as acpBridgePermissionCliSchema,
-  acpPermissionEnvSchema as acpBridgePermissionEnvSchema,
-  acpReasoningCliSchema as acpBridgeReasoningCliSchema,
+import type {
+  acpNativeReasoningSchema,
+  acpPermissionCliSchema,
+  acpPermissionEnvSchema,
+  acpReasoningCliSchema,
 } from "@cloudroom/domain";
 import {
   initializeParamsSchema,
+  modelListParamsSchema,
   providerInstallationRunParamsSchema,
   providerInstallationStatusParamsSchema,
   providerMaintenanceParamsSchema,
-  modelListParamsSchema as canonicalModelListParamsSchema,
   skillsConfigureParamsSchema,
-  threadDiscardParamsSchema as canonicalThreadDiscardParamsSchema,
-  threadForkParamsSchema as canonicalThreadForkParamsSchema,
-  threadResumeParamsSchema as canonicalThreadResumeParamsSchema,
-  threadStartParamsSchema as canonicalThreadStartParamsSchema,
-  threadStopParamsSchema as canonicalThreadStopParamsSchema,
-  turnStartParamsSchema as canonicalTurnStartParamsSchema,
-  turnSteerParamsSchema as canonicalTurnSteerParamsSchema,
+  threadDiscardParamsSchema,
+  threadForkParamsSchema,
+  threadResumeParamsSchema,
+  threadStartParamsSchema,
+  threadStopParamsSchema,
+  turnStartParamsSchema,
+  turnSteerParamsSchema,
 } from "@cloudroom/provider-bridge-protocol";
 import { z } from "zod";
 import { acpSessionUpdateSchema, acpStopReasonSchema } from "./wire.js";
 
 export const ACP_DEFAULT_MODEL_ID = "acp-default";
-
-export type AcpBridgeReasoningCli = z.infer<typeof acpBridgeReasoningCliSchema>;
-
-export type AcpBridgeNativeReasoning = z.infer<
-  typeof acpBridgeNativeReasoningSchema
->;
-
-export type AcpBridgePermissionCli = z.infer<
-  typeof acpBridgePermissionCliSchema
->;
-
-export type AcpBridgePermissionEnv = z.infer<
-  typeof acpBridgePermissionEnvSchema
->;
-
-const acpModelListParamsSchema = canonicalModelListParamsSchema.extend({
-  providerOptions: z.record(z.string(), z.unknown()).optional(),
-});
-
-export const acpBridgeCommandSchema = z.discriminatedUnion("method", [
-  z.object({
-    method: z.literal("initialize"),
-    params: initializeParamsSchema,
-  }),
-  z.object({
-    method: z.literal("model/list"),
-    params: acpModelListParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/health"),
-    params: providerMaintenanceParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/usage"),
-    params: providerMaintenanceParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/installation/status"),
-    params: providerInstallationStatusParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/installation/run"),
-    params: providerInstallationRunParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/start"),
-    params: canonicalThreadStartParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/resume"),
-    params: canonicalThreadResumeParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/fork"),
-    params: canonicalThreadForkParamsSchema,
-  }),
-  z.object({
-    method: z.literal("turn/start"),
-    params: canonicalTurnStartParamsSchema,
-  }),
-  z.object({
-    method: z.literal("turn/steer"),
-    params: canonicalTurnSteerParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/stop"),
-    params: canonicalThreadStopParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/discard"),
-    params: canonicalThreadDiscardParamsSchema,
-  }),
-  z.object({
-    method: z.literal("skills/configure"),
-    params: skillsConfigureParamsSchema,
-  }),
-]);
-
-export const acpBridgeCommandMethodValues = acpBridgeCommandSchema.options.map(
-  (option) => option.shape.method.value,
-);
-export type AcpBridgeCommand = z.infer<typeof acpBridgeCommandSchema>;
+export const ACP_BRIDGE_NO_ACTIVE_TURN_ERROR_CODE = -32001;
 
 export const ACP_TURN_STARTED_METHOD = "acp/turn/started";
 export const ACP_TURN_COMPLETED_METHOD = "acp/turn/completed";
@@ -114,72 +33,86 @@ export const ACP_UPDATE_METHOD = "acp/update";
 export const ACP_FS_WRITE_METHOD = "acp/fs/write";
 export const ACP_WARNING_METHOD = "acp/warning";
 
-export const ACP_BRIDGE_NO_ACTIVE_TURN_ERROR_CODE = -32001;
+export type AcpBridgeReasoningCli = z.infer<typeof acpReasoningCliSchema>;
+export type AcpBridgeNativeReasoning = z.infer<typeof acpNativeReasoningSchema>;
+export type AcpBridgePermissionCli = z.infer<typeof acpPermissionCliSchema>;
+export type AcpBridgePermissionEnv = z.infer<typeof acpPermissionEnvSchema>;
 
-export const acpTurnStartedNotificationParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-  })
-  .passthrough();
+function rpcCommand<M extends string, P extends z.ZodTypeAny>(
+  method: M,
+  params: P,
+) {
+  return z.object({ method: z.literal(method), params });
+}
 
-export const acpTurnCompletedNotificationParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    stopReason: acpStopReasonSchema,
-  })
-  .passthrough();
+const modelListWithOptionsSchema = modelListParamsSchema.extend({
+  providerOptions: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const acpBridgeCommandSchema = z.discriminatedUnion("method", [
+  rpcCommand("initialize", initializeParamsSchema),
+  rpcCommand("model/list", modelListWithOptionsSchema),
+  rpcCommand("provider/health", providerMaintenanceParamsSchema),
+  rpcCommand("provider/usage", providerMaintenanceParamsSchema),
+  rpcCommand(
+    "provider/installation/status",
+    providerInstallationStatusParamsSchema,
+  ),
+  rpcCommand("provider/installation/run", providerInstallationRunParamsSchema),
+  rpcCommand("thread/start", threadStartParamsSchema),
+  rpcCommand("thread/resume", threadResumeParamsSchema),
+  rpcCommand("thread/fork", threadForkParamsSchema),
+  rpcCommand("turn/start", turnStartParamsSchema),
+  rpcCommand("turn/steer", turnSteerParamsSchema),
+  rpcCommand("thread/stop", threadStopParamsSchema),
+  rpcCommand("thread/discard", threadDiscardParamsSchema),
+  rpcCommand("skills/configure", skillsConfigureParamsSchema),
+]);
+
+export type AcpBridgeCommand = z.infer<typeof acpBridgeCommandSchema>;
+
+export const acpBridgeCommandMethodValues = acpBridgeCommandSchema.options.map(
+  (variant) => variant.shape.method.value,
+);
+
+const threadIdField = z.string().min(1);
+
+function threadEventParams<Shape extends z.ZodRawShape>(extra: Shape) {
+  return z.object({ threadId: threadIdField, ...extra }).passthrough();
+}
+
+export const acpTurnStartedNotificationParamsSchema = threadEventParams({});
+
+export const acpTurnCompletedNotificationParamsSchema = threadEventParams({
+  stopReason: acpStopReasonSchema,
+});
 
 export const acpCompactionCompletedNotificationParamsSchema =
   z.discriminatedUnion("status", [
-    z
-      .object({
-        threadId: z.string().min(1),
-        status: z.literal("completed"),
-      })
-      .passthrough(),
-    z
-      .object({
-        threadId: z.string().min(1),
-        status: z.literal("interrupted"),
-      })
-      .passthrough(),
-    z
-      .object({
-        threadId: z.string().min(1),
-        status: z.literal("skipped"),
-        detail: z.string().min(1),
-      })
-      .passthrough(),
-    z
-      .object({
-        threadId: z.string().min(1),
-        status: z.literal("failed"),
-        error: z.string().min(1),
-      })
-      .passthrough(),
+    threadEventParams({ status: z.literal("completed") }),
+    threadEventParams({ status: z.literal("interrupted") }),
+    threadEventParams({
+      status: z.literal("skipped"),
+      detail: z.string().min(1),
+    }),
+    threadEventParams({
+      status: z.literal("failed"),
+      error: z.string().min(1),
+    }),
   ]);
 
-export const acpUpdateNotificationParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    update: acpSessionUpdateSchema,
-  })
-  .passthrough();
+export const acpUpdateNotificationParamsSchema = threadEventParams({
+  update: acpSessionUpdateSchema,
+});
 
-export const acpFsWriteNotificationParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    path: z.string().min(1),
-    kind: z.enum(["add", "update"]),
-    oldText: z.string().optional(),
-    content: z.string(),
-  })
-  .passthrough();
+export const acpFsWriteNotificationParamsSchema = threadEventParams({
+  path: z.string().min(1),
+  kind: z.enum(["add", "update"]),
+  oldText: z.string().optional(),
+  content: z.string(),
+});
 
-export const acpWarningNotificationParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    summary: z.string().min(1),
-    details: z.string().optional(),
-  })
-  .passthrough();
+export const acpWarningNotificationParamsSchema = threadEventParams({
+  summary: z.string().min(1),
+  details: z.string().optional(),
+});

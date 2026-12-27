@@ -1,3 +1,6 @@
+const SQL_LIKE_SPECIAL_CHARS = /[\\_%]/gu;
+
 export function likePrefixPattern(prefix: string): string {
-  return `${prefix.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
+  const escaped = prefix.replace(SQL_LIKE_SPECIAL_CHARS, "\\$&");
+  return `${escaped}%`;
 }

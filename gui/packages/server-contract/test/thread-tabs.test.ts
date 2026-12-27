@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { threadTabsSchema, type ThreadTab } from "../src/api/thread-tabs.js";
-import type { TerminalCreateTarget } from "../src/api/terminals.js";
+import { threadTabsSchema, type ThreadTab } from "../src/tabs.js";
+import type { TerminalCreateTarget } from "../src/terminals.js";
 
 const OPENER_TAB_BASE = {
   actionId: "file-opener:markdown",

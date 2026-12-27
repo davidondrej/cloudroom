@@ -12,22 +12,14 @@ import {
   type ResolvedId,
 } from "../helpers.js";
 
-interface ThreadPaneCommandOptions {
-  json?: boolean;
-}
-
-function resolveThreadPaneTarget(id: string | undefined): ResolvedId {
+function resolvePaneTarget(id?: string): ResolvedId {
   const explicit = resolveExplicitIdFlag({
     flagName: "<threadId> argument",
     value: id,
   });
-  if (explicit !== undefined) {
-    return { id: explicit, source: "arg" };
-  }
-  const context = resolveContextThreadId();
-  if (context !== undefined) {
-    return { id: context, source: "env" };
-  }
+  if (explicit !== undefined) return { id: explicit, source: "arg" };
+  const fromEnv = resolveContextThreadId();
+  if (fromEnv !== undefined) return { id: fromEnv, source: "env" };
   throw new Error(
     "Missing thread ID. Pass <threadId> or run inside a Cloudroom thread.",
   );
@@ -50,29 +42,26 @@ export function registerPaneCommand(
     .action(
       action(
         async (
-          actionInput: string,
+          rawAction: string,
           id: string | undefined,
-          opts: ThreadPaneCommandOptions,
+          opts: { json?: boolean },
         ) => {
-          const paneAction = threadPaneActionSchema.parse(actionInput);
-          const target = resolveThreadPaneTarget(id);
-          const result = await createCliRoomSdk(getUrl()).threads.paneAction({
+          const paneAction = threadPaneActionSchema.parse(rawAction);
+          const target = resolvePaneTarget(id);
+          const res = await createCliRoomSdk(getUrl()).threads.paneAction({
             action: paneAction,
             threadId: target.id,
           });
-          if (
-            outputJson(opts, {
-              threadId: target.id,
-              action: paneAction,
-              delivered: result.delivered,
-            })
-          ) {
-            return;
-          }
+          const payload = {
+            threadId: target.id,
+            action: paneAction,
+            delivered: res.delivered,
+          };
+          if (outputJson(opts, payload)) return;
           printThreadContextLabel(target);
           console.log(`Thread: ${target.id}`);
           console.log(`Pane action: ${paneAction}`);
-          console.log(`Delivered: ${result.delivered}`);
+          console.log(`Delivered: ${res.delivered}`);
         },
       ),
     );

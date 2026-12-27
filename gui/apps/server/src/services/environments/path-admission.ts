@@ -1,12 +1,12 @@
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   findEnvironmentPathClaim,
   getPreparingEnvironment,
   type EnvironmentRow,
 } from "@cloudroom/db";
 import { canonicalizeHostPath, isAbsoluteHostPath } from "@cloudroom/domain";
-import type { WorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import type { WorkSessionDeps } from "../../types.js";
 import {
   getHostPathFlavorForHost,
   invalidHostPathMessage,
@@ -14,21 +14,25 @@ import {
 
 export const CHECKOUT_BUSY_MESSAGE =
   "Cannot checkout branch while another thread is using this workspace";
-const SIBLING_STARTING_MESSAGE =
-  "Another thread is starting in this folder. Try again in a few seconds.";
-const PATH_CLAIM_WAIT_MS = 15_000;
 
-interface EnvironmentPathAdmissionArgs {
+const PATH_WAIT_TIMEOUT_MS = 15_000;
+const PATH_WAIT_POLL_MS = 250;
+const PATH_WAIT_EXPIRED_MESSAGE =
+  "Another thread is starting in this folder. Try again in a few seconds.";
+
+interface PathCheckInput {
   hostId: string;
   path: string | null;
   threadId: string | null;
 }
 
-function environmentPathClaim(
+function findBlockingPathClaim(
   deps: WorkSessionDeps,
-  args: EnvironmentPathAdmissionArgs,
+  args: PathCheckInput,
 ): EnvironmentRow | null {
-  if (args.path === null) return null;
+  if (args.path === null) {
+    return null;
+  }
   const flavor = getHostPathFlavorForHost(deps, args.hostId);
   if (flavor === "windows" && !isAbsoluteHostPath(args.path, flavor)) {
     throw new ApiError(400, "invalid_request", invalidHostPathMessage(flavor));
@@ -36,38 +40,48 @@ function environmentPathClaim(
   if (findEnvironmentPathClaim(deps.db, args.hostId, null, null) === null) {
     return null;
   }
-  const path = canonicalizeHostPath(args.path, flavor);
-  const provisioning =
-    args.threadId === null
-      ? null
-      : getPreparingEnvironment(deps.db, args.threadId);
-  return findEnvironmentPathClaim(deps.db, args.hostId, path, provisioning);
+  const normalizedPath = canonicalizeHostPath(args.path, flavor);
+  const ownedPrep =
+    args.threadId !== null
+      ? getPreparingEnvironment(deps.db, args.threadId)
+      : null;
+  return findEnvironmentPathClaim(
+    deps.db,
+    args.hostId,
+    normalizedPath,
+    ownedPrep,
+  );
 }
 
 export function assertEnvironmentPathAvailable(
   deps: WorkSessionDeps,
-  args: EnvironmentPathAdmissionArgs,
+  args: PathCheckInput,
 ): void {
-  if (environmentPathClaim(deps, args) !== null)
+  if (findBlockingPathClaim(deps, args) !== null) {
     throw new ApiError(409, "workspace_busy", CHECKOUT_BUSY_MESSAGE);
+  }
 }
 
 export async function waitForEnvironmentPathAvailable(
   deps: WorkSessionDeps,
-  args: EnvironmentPathAdmissionArgs,
+  args: PathCheckInput,
 ): Promise<void> {
-  const deadline = Date.now() + PATH_CLAIM_WAIT_MS;
-  let claim = environmentPathClaim(deps, args);
-  while (claim !== null) {
-    if (claim.status === "error" && claim.ownerThreadId !== null)
+  const expiresAt = Date.now() + PATH_WAIT_TIMEOUT_MS;
+  while (true) {
+    const blocker = findBlockingPathClaim(deps, args);
+    if (blocker === null) {
+      return;
+    }
+    if (blocker.status === "error" && blocker.ownerThreadId !== null) {
       throw new ApiError(
         409,
         "workspace_busy",
-        `Thread ${claim.ownerThreadId} failed to set up in this folder and still holds it. Archive or retry it.`,
+        `Thread ${blocker.ownerThreadId} failed to set up in this folder and still holds it. Archive or retry it.`,
       );
-    if (Date.now() >= deadline)
-      throw new ApiError(409, "workspace_busy", SIBLING_STARTING_MESSAGE);
-    await delay(250);
-    claim = environmentPathClaim(deps, args);
+    }
+    if (Date.now() >= expiresAt) {
+      throw new ApiError(409, "workspace_busy", PATH_WAIT_EXPIRED_MESSAGE);
+    }
+    await sleep(PATH_WAIT_POLL_MS);
   }
 }

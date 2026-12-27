@@ -10,6 +10,7 @@ import { readFile, stat } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
+import { getAppSettings, setAppSettings } from "@cloudroom/db";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
 import { compress } from "hono/compress";
 import { cors } from "hono/cors";
@@ -34,9 +35,16 @@ import {
   createPluginService,
   type PluginService,
 } from "./services/plugins/plugin-service.js";
+import { STREAMER_MODE_PLUGIN } from "./services/plugins/builtin-registry.js";
 import { roomCompatAppVersion } from "./services/plugins/sdk-compat.js";
 import { setPluginAgentContributions } from "./services/plugins/plugin-agent-contributions.js";
-import { setPluginThreadEventEmitter } from "./services/plugins/plugin-thread-events.js";
+import {
+  setPluginThreadEventEmitter,
+  setThreadIdleListener,
+  setTurnFailedListener,
+} from "./services/plugins/plugin-thread-events.js";
+import { handleNeverStopTurnFailed } from "./services/threads/never-stop.js";
+import { scheduleAutoUpdateShare } from "./services/cloudroom/shares.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
 import {
   setEnvironmentProviderRecheckHandler,
@@ -57,6 +65,9 @@ import { registerInternalInteractiveRequestRoutes } from "./internal/interactive
 import { registerInternalThreadMemoryLimitRoutes } from "./internal/thread-memory-limit.js";
 import { registerInternalPluginHostArtifactRoutes } from "./internal/plugin-host-artifacts.js";
 import { registerInternalVoiceAudioRoutes } from "./services/ai/voice-audio-store.js";
+import { inferenceComplete } from "./services/ai/inference.js";
+import type { TSchema } from "@earendil-works/pi-ai";
+import type { JsonObject } from "@cloudroom/domain";
 import { registerInternalSessionRoutes } from "./internal/session.js";
 import { registerInternalSkillRoutes } from "./internal/skills.js";
 import { registerInternalToolCallRoutes } from "./internal/tool-calls.js";
@@ -69,8 +80,10 @@ import {
   getGateAuthKind,
   resolveRequestAppSurface,
 } from "./request-context.js";
+import { enforceMachineAccessGuard } from "./machine-access-guard.js";
 import { notePhoneUse } from "./services/cloudroom/activation.js";
 import { startWindowsSetupToken } from "./services/cloudroom/claude-token.js";
+import { syncRelayLine } from "./services/cloudroom/previews.js";
 import { runEventLoopWork } from "./services/system/event-loop-work.js";
 import { runWithTelemetryAppSurface } from "./services/system/telemetry.js";
 import {
@@ -112,11 +125,14 @@ import {
   type CallerTrustReader,
   callerProofRequiredResponse,
   captureCallerTrust,
+  captureLoopGrant,
   checkOpenWithoutCallerProof,
+  isReadTrustedCaller,
   isTrustedCaller,
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
   registerCallerProofRoutes,
+  signServerProof,
 } from "./caller-access.js";
 import {
   callPluginHostRpc,
@@ -154,6 +170,25 @@ function unauthorizedResponse(): Response {
   );
 }
 
+/** Whether the Loops plugin opens this thread's loop grant for the route (captureLoopGrant). No plugin or answer: no. */
+async function loopGrantAllows(
+  plugins: PluginService,
+  threadId: string,
+  route: "report" | "archive",
+): Promise<boolean> {
+  const handler = plugins.getRpcHandler("automations", "loop_grant");
+  if (handler.outcome !== "found") return false;
+  const result = await plugins.invokeRpcHandler(
+    "automations",
+    "loop_grant",
+    handler.value,
+    { threadId, route },
+    { kind: "client" },
+    { recordUse: false },
+  );
+  return result.ok && result.result === true;
+}
+
 const VOICE_AUDIO_INTERNAL_PATH = /^\/internal\/voice-audio\/[a-f0-9]{64}$/u;
 
 function normalizeInternalAuthPath(path: string): string {
@@ -164,7 +199,7 @@ function normalizeInternalAuthPath(path: string): string {
 }
 
 interface CreateAppOptions {
-  bbAppArtifactService?: RoomAppArtifactService;
+  roomAppArtifactService?: RoomAppArtifactService;
   slowApiRequestLogThresholdMs?: number;
   staticDir?: string;
 }
@@ -446,15 +481,18 @@ export function createApp(
   const slowApiRequestLogThresholdMs =
     options?.slowApiRequestLogThresholdMs ?? SLOW_API_REQUEST_LOG_THRESHOLD_MS;
   const roomAppArtifactService =
-    options?.bbAppArtifactService ??
+    options?.roomAppArtifactService ??
     createRoomAppArtifactService({
       dataDir: deps.config.dataDir,
       serverEntryUrl: import.meta.url,
     });
 
+  // First, so every reply is signed, errors included.
+  app.use("*", signServerProof(deps.callerProofs));
   app.use("*", async (context, next) => {
     captureTrustedRemoteAddress(context);
     captureCallerTrust(context, deps.callerProofs);
+    enforceMachineAccessGuard(deps, context);
     if (getGateAuthKind(context) === "session") void notePhoneUse(deps).catch(() => {});
     return runWithTelemetryAppSurface(resolveRequestAppSurface(context), next);
   });
@@ -500,7 +538,9 @@ export function createApp(
   );
   app.get("/install.sh", async (context) => {
     const script = await readFile(INSTALL_MACHINE_SCRIPT_PATH, "utf8");
-    const credential = context.req.header("X-BB-Enrollment");
+    const credential =
+      context.req.header("X-Room-Enrollment") ??
+      context.req.header("X-BB-Enrollment");
     const bootstrap =
       credential === undefined
         ? null
@@ -509,7 +549,7 @@ export function createApp(
           );
     if (credential !== undefined && bootstrap === null) {
       return new Response(
-        "Enrollment is expired or unavailable. Generate a new command in bb.\n",
+        "Enrollment is expired or unavailable. Generate a new command in Cloudroom.\n",
         {
           status: 403,
           headers: {
@@ -535,32 +575,38 @@ export function createApp(
       protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
     });
   });
-  app.get("/install/bb-app.tgz", async (context) => {
-    const artifact = await roomAppArtifactService
-      .getArtifact()
-      .catch((error: unknown) => {
-        deps.logger.error({ err: error }, "Couldn't build the host package");
-        throw new ApiError(
-          503,
-          "host_package_unavailable",
-          "This Cloudroom server couldn't build its host package. Check the server log for the cause.",
-        );
+  const serveHostRuntimeTarball =
+    (variant: "room-runtime" | "bb-app") =>
+    async (context: { req: { header(name: string): string | undefined } }) => {
+      const artifact = await roomAppArtifactService
+        .getArtifact(variant)
+        .catch((error: unknown) => {
+          deps.logger.error({ err: error }, "Couldn't build the host package");
+          throw new ApiError(
+            503,
+            "host_package_unavailable",
+            "This Cloudroom server couldn't build its host package. Check the server log for the cause.",
+          );
+        });
+      const etag = `"sha256-${artifact.digest}"`;
+      const headers = {
+        "cache-control": "public, max-age=300",
+        "content-type": "application/gzip",
+        etag,
+        "x-room-artifact-sha256": artifact.digest,
+        "x-bb-artifact-sha256": artifact.digest,
+      };
+      if (context.req.header("if-none-match") === etag) {
+        return new Response(null, { headers, status: 304 });
+      }
+      const tarball = await readFile(artifact.path);
+      return new Response(tarball, {
+        headers: { ...headers, "content-length": String(artifact.size) },
       });
-    const etag = `"sha256-${artifact.digest}"`;
-    const headers = {
-      "cache-control": "public, max-age=300",
-      "content-type": "application/gzip",
-      etag,
-      "x-bb-artifact-sha256": artifact.digest,
     };
-    if (context.req.header("if-none-match") === etag) {
-      return new Response(null, { headers, status: 304 });
-    }
-    const tarball = await readFile(artifact.path);
-    return new Response(tarball, {
-      headers: { ...headers, "content-length": String(artifact.size) },
-    });
-  });
+  app.get("/install/room-runtime.tgz", serveHostRuntimeTarball("room-runtime"));
+  // Machines joined before the rename keep updating npm's bb-app package (#3421).
+  app.get("/install/bb-app.tgz", serveHostRuntimeTarball("bb-app"));
   app.use("/api/v1/*", async (context, next) => {
     const startedAt = performance.now();
     await next();
@@ -593,10 +639,18 @@ export function createApp(
       throw new ApiError(problem.status, "forbidden_origin", problem.error);
     }
     if (isTrustedCaller(context)) return next();
+    if (
+      await captureLoopGrant(context, deps.config.dataDir, (threadId, route) =>
+        loopGrantAllows(pluginService, threadId, route),
+      )
+    ) {
+      return next();
+    }
     const access = await checkOpenWithoutCallerProof(
       context.req.method,
       context.req.path,
       loopbackPeer(context),
+      isReadTrustedCaller(context),
     );
     if (access === "open") return next();
     return callerProofRequiredResponse(context, access === "unanswered");
@@ -670,16 +724,27 @@ export function createApp(
     ...(process.platform === "win32" && {
       claudeSetupToken: () => startWindowsSetupToken(deps),
     }),
+    // Text-only plugin jobs run here, not in a hidden thread with tools and a saved transcript (#2803).
+    completeInference: async ({ outputSchema, ...args }) => {
+      const value = await inferenceComplete(deps, { ...args, schema: outputSchema as TSchema });
+      if (value === null) throw new Error("The model returned no result.");
+      return value as JsonObject;
+    },
     disposePluginHost: (args) => disposePluginHostWorkers(deps, args),
     onSettingsChanged: (pluginId) => {
       deps.providerNativeRoots.invalidate(pluginId);
       deps.providerRegistry.forgetAllInstalled();
+      if (pluginId === "connect") void syncRelayLine(deps);
     },
     onPluginUnregistered: (pluginId) => {
       requestQueuedMessageDispatch(deps, {
         kind: "plugin-unregistered",
         pluginId,
       });
+      if (pluginId === STREAMER_MODE_PLUGIN) {
+        setAppSettings(deps.db, { ...getAppSettings(deps.db), streamerMode: false });
+        deps.hub.notifySystem(["config-changed"]);
+      }
     },
     // `bb.experimental_hooks.recheck()`: a plugin whose wait condition
     // may have changed asks core to re-attempt the plugin-queued rows. Core
@@ -689,7 +754,7 @@ export function createApp(
       requestQueuedMessageDispatch(deps, { kind: "plugin-recheck" });
     },
     watchBuiltinPluginSources:
-      process.env.BB_MANAGED_DEV_BUILTIN_PLUGIN_HOT_RELOAD === "1",
+      process.env.ROOM_MANAGED_DEV_BUILTIN_PLUGIN_HOT_RELOAD === "1",
   });
   // Messages queued while a thread awaited user interaction stop waiting once
   // that interaction settles (#1650); the idle drain then delivers them.
@@ -700,6 +765,8 @@ export function createApp(
     });
   });
   setPluginThreadEventEmitter(pluginService.events);
+  setThreadIdleListener((threadId) => scheduleAutoUpdateShare(deps, threadId));
+  setTurnFailedListener((threadId) => handleNeverStopTurnFailed(deps, threadId));
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);
@@ -763,7 +830,7 @@ export function createApp(
   registerPluginCatalogRoutes(publicApi, pluginCatalogService);
   registerPluginRoutes(publicApi, deps, pluginService, upgradeWebSocket);
   registerSkillsRegistryRoutes(publicApi, deps);
-  installCloudroomRoutes(app, deps, pluginService);
+  installCloudroomRoutes(app, deps, pluginService, pluginCatalogService);
   registerUiPerfRoutes(app, deps);
   app.route("/api/v1", publicApi);
   app.use("/api/v1/*", () => {
@@ -875,7 +942,8 @@ export function createApp(
             },
             pluginService,
           ),
-        onClose: () => onDaemonSocketClose(deps, websocketContext.sessionId),
+        onClose: (event) =>
+          onDaemonSocketClose(deps, websocketContext.sessionId, event.code),
       };
     }),
   );

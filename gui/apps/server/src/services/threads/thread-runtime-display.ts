@@ -2,6 +2,7 @@ import {
   getEnvironment,
   getLatestSessionForHost,
   getSessionById,
+  getThread,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
   listLatestSessionsForHosts,
@@ -90,13 +91,18 @@ interface ToThreadListEntryResponseFromLatestSessionArgs {
   thread: ThreadWithPendingInteractionState;
 }
 
+type ThreadWithOptionalLastSender = Thread & {
+  lastSenderThreadId?: string | null;
+};
+
 interface BuildThreadStatusChangeMetadataByThreadIdArgs {
   environmentHostId: string;
-  threads: readonly Thread[];
+  threads: readonly ThreadWithOptionalLastSender[];
 }
 
 interface ToThreadStatusChangeMetadataArgs {
   activity: ThreadActivityState;
+  lastSenderThreadId: string | null;
   runtime: ThreadRuntimeState;
   thread: Thread;
 }
@@ -265,7 +271,7 @@ function resolveThreadEnvironmentHostId(
 
 export function buildThreadStatusChangeMetadata(
   deps: ThreadPromptBannerDeps,
-  thread: Thread,
+  thread: ThreadWithOptionalLastSender,
 ): ThreadChangeMetadata {
   return toThreadStatusChangeMetadata({
     activity:
@@ -275,6 +281,10 @@ export function buildThreadStatusChangeMetadata(
       environmentHostId: resolveThreadEnvironmentHostId(deps, thread),
       status: thread.status,
     }),
+    lastSenderThreadId:
+      thread.lastSenderThreadId !== undefined
+        ? thread.lastSenderThreadId
+        : (getThread(deps.db, thread.id)?.lastSenderThreadId ?? null),
     thread,
   });
 }
@@ -302,6 +312,7 @@ export function buildThreadStatusChangeMetadataByThreadId(
       thread.id,
       toThreadStatusChangeMetadata({
         activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
+        lastSenderThreadId: thread.lastSenderThreadId ?? null,
         runtime: resolveThreadRuntimeStateFromLatestSession({
           environmentHostId: args.environmentHostId,
           hostConnected,
@@ -325,6 +336,7 @@ function toThreadStatusChangeMetadata(
       activity: args.activity,
       latestAttentionAt: args.thread.latestAttentionAt,
       updatedAt: args.thread.updatedAt,
+      lastSenderThreadId: args.lastSenderThreadId,
     },
   };
 }
@@ -346,6 +358,7 @@ function toThreadResponseWithHost(
 
 import { listThreadTransferProgress, localTeleports, projectCopyProgress, queuedPrompts as cloudQueuedPrompts, teleportProgress } from "../cloudroom/store.js";
 import { asleepSince } from "../cloudroom/cloud-sync.js";
+import { getActiveNeverStopBridge, NEVER_STOP_PROVIDER_ID } from "./never-stop.js";
 
 export function toThreadResponseFromThread(
   deps: ThreadRuntimeDisplayDeps,
@@ -364,6 +377,10 @@ export function toThreadResponseFromThread(
     ...(localTeleports.has(args.thread.id) ? { teleportLocalStep: localTeleports.get(args.thread.id)! } : {}),
     ...(projectCopyProgress(deps.db, args.thread.id) ? { projectCopy: projectCopyProgress(deps.db, args.thread.id)! } : {}),
     ...(asleepSince.has(args.thread.id) ? { asleepSince: asleepSince.get(args.thread.id)! } : {}),
+    neverStopBridge:
+      args.thread.providerId === NEVER_STOP_PROVIDER_ID
+        ? getActiveNeverStopBridge(deps.db, args.thread)
+        : null,
     activeBackgroundAgentCount: background?.activeBackgroundAgentCount ?? 0,
     activeBackgroundCommandCount: background?.activeBackgroundCommandCount ?? 0,
     activeWorkflowCount: background?.activeWorkflowCount ?? 0,
@@ -600,7 +617,8 @@ export function toThreadListEntryResponses(
       now: args.now,
       thread,
     });
-    return { ...response, ...transferProgressByThreadId.get(thread.id) };
+    const lastSenderThreadId = thread.lastSenderThreadId;
+    return { ...response, ...transferProgressByThreadId.get(thread.id), ...(lastSenderThreadId ? { lastSenderThreadId } : {}) };
   });
 }
 

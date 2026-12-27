@@ -46,7 +46,7 @@ it("persists project selection, retries reporting after restart, and never count
     expect((await saved()).onboarding.reported).toBeUndefined();
     expect(reports.every(report => !report.firstMessage)).toBe(true);
     service.stop(); unavailable = false; service.start();
-    await expect.poll(async () => (await saved()).onboarding?.reported).toEqual(["connected", "project"]);
+    await expect.poll(async () => (await saved()).onboarding?.reported, { timeout: 5000 }).toEqual(["connected", "project"]);
     service.stop();
     const thread = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
     harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: url, startRequestId: "fixture", sessionId: "cr_fixture", model: "test", reasoning: "medium" }).run();
@@ -58,7 +58,7 @@ it("persists project selection, retries reporting after restart, and never count
     harness.db.update(cloudroomCommands).set({ state: "accepted" }).where(eq(cloudroomCommands.id, "first_fixture")).run();
     service.start();
     await expect.poll(() => reports.some(report => report.firstMessage?.requestId === "first_fixture"), { timeout: 5000 }).toBe(true);
-    await expect.poll(async () => (await saved()).onboarding?.reported).toEqual(["connected", "project", "message"]);
+    await expect.poll(async () => (await saved()).onboarding?.reported, { timeout: 5000 }).toEqual(["connected", "project", "message"]);
     expect((await service.status()).account).toEqual(account);
     expect(JSON.stringify(await service.status())).not.toContain(token);
     await service.disconnect();

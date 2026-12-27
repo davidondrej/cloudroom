@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { defaultAppSettings, defaultExperiments } from "@cloudroom/domain";
 import {
@@ -8,6 +11,7 @@ import {
 } from "../helpers/command-output-harness.js";
 import type { CommandRegistrar } from "../helpers/command-output-harness.js";
 import { registerSettingsCommands } from "../../commands/settings.js";
+import { registerVoiceCommands } from "../../commands/voice.js";
 
 describe("room-cli settings commands", () => {
   setupCommandOutputTestEnvironment();
@@ -51,25 +55,17 @@ describe("room-cli settings commands", () => {
     expect(put).toHaveBeenLastCalledWith({ json: [other] });
   });
 
-  const completedTurnProviders = [
-    {
-      id: "claude-code",
-      displayName: "Claude Code",
-      completedTurnDisplay: "flat",
-    },
-    { id: "codex", displayName: "Codex", completedTurnDisplay: "collapse" },
-  ];
-
-  it("lists each provider's finished turn display and where it comes from", async () => {
+  it("shows and updates the global finished turn display", async () => {
+    const put = vi.fn(async ({ json }) => json);
     stubServerApi({
       "v1.system.config.$get": vi.fn(async () => ({
         generalSettings: {
           ...defaultAppSettings,
-          providerCompletedTurnDisplay: { codex: "flat" },
+          collapseFinishedTurns: false,
         },
         experiments: defaultExperiments,
       })),
-      "v1.system.providers.$get": vi.fn(async () => completedTurnProviders),
+      "v1.settings.general.$put": put,
     });
 
     await runCommand(["settings", "completed-turns", "--json"], register);
@@ -79,113 +75,36 @@ describe("room-cli settings commands", () => {
         JSON.parse(payload),
       ),
     ).toEqual([
-      [
-        {
-          providerId: "claude-code",
-          displayName: "Claude Code",
-          completedTurnDisplay: "flat",
-          providerDefault: "flat",
-          source: "provider-default",
-        },
-        {
-          providerId: "codex",
-          displayName: "Codex",
-          completedTurnDisplay: "flat",
-          providerDefault: "collapse",
-          source: "setting",
-        },
-      ],
+      {
+        collapseFinishedTurns: false,
+        completedTurnDisplay: "flat",
+      },
     ]);
+
+    await runCommand(["settings", "completed-turns", "collapse"], register);
+    expect(put).toHaveBeenLastCalledWith({
+      json: { ...defaultAppSettings, collapseFinishedTurns: true },
+    });
+    expect(console.log).toHaveBeenCalledWith("Finished turns: collapse");
+
+    await runCommand(["settings", "completed-turns", "default"], register);
+    expect(put).toHaveBeenLastCalledWith({
+      json: { ...defaultAppSettings, collapseFinishedTurns: true },
+    });
   });
 
-  it("stores a per-provider override and keeps the other overrides", async () => {
-    const put = vi.fn(async ({ json }) => json);
-    stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: {
-          ...defaultAppSettings,
-          providerCompletedTurnDisplay: { codex: "flat" },
-        },
-        experiments: defaultExperiments,
-      })),
-      "v1.system.providers.$get": vi.fn(async () => completedTurnProviders),
-      "v1.settings.general.$put": put,
-    });
-
-    await runCommand(
-      ["settings", "completed-turns", "claude-code", "collapse"],
-      register,
-    );
-
-    expect(put).toHaveBeenCalledWith({
-      json: {
-        ...defaultAppSettings,
-        providerCompletedTurnDisplay: {
-          codex: "flat",
-          "claude-code": "collapse",
-        },
-      },
-    });
-    expect(console.log).toHaveBeenCalledWith(
-      "claude-code finished turns: collapse (setting)",
-    );
-  });
-
-  it("removes the override when set back to default", async () => {
-    const put = vi.fn(async ({ json }) => json);
-    stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: {
-          ...defaultAppSettings,
-          providerCompletedTurnDisplay: {
-            codex: "flat",
-            "claude-code": "collapse",
-          },
-        },
-        experiments: defaultExperiments,
-      })),
-      "v1.system.providers.$get": vi.fn(async () => completedTurnProviders),
-      "v1.settings.general.$put": put,
-    });
-
-    await runCommand(
-      ["settings", "completed-turns", "claude-code", "default"],
-      register,
-    );
-
-    expect(put).toHaveBeenCalledWith({
-      json: {
-        ...defaultAppSettings,
-        providerCompletedTurnDisplay: { codex: "flat" },
-      },
-    });
-    expect(console.log).toHaveBeenCalledWith(
-      "claude-code finished turns: flat (provider default)",
-    );
-  });
-
-  it("rejects an unknown provider or display without writing settings", async () => {
+  it("rejects an invalid finished turn display without writing settings", async () => {
     const put = vi.fn(async ({ json }) => json);
     stubServerApi({
       "v1.system.config.$get": vi.fn(async () => ({
         generalSettings: defaultAppSettings,
         experiments: defaultExperiments,
       })),
-      "v1.system.providers.$get": vi.fn(async () => completedTurnProviders),
       "v1.settings.general.$put": put,
     });
 
     await expect(
-      runCommand(["settings", "completed-turns", "cursor", "flat"], register),
-    ).rejects.toThrow("process.exit:1");
-    expect(console.error).toHaveBeenCalledWith(
-      expect.stringContaining(
-        "Unknown provider 'cursor'. Known providers: claude-code, codex.",
-      ),
-    );
-
-    await expect(
-      runCommand(["settings", "completed-turns", "codex", "open"], register),
+      runCommand(["settings", "completed-turns", "open"], register),
     ).rejects.toThrow("process.exit:1");
     expect(console.error).toHaveBeenCalledWith(
       expect.stringContaining(
@@ -293,10 +212,6 @@ describe("room-cli settings commands", () => {
   it("enables the changelog preview experiment", async () => {
     const put = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": put,
     });
 
@@ -306,37 +221,29 @@ describe("room-cli settings commands", () => {
     );
 
     expect(put).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, changelogPreview: true },
+      json: { changelogPreview: true },
     });
   });
 
-  it("updates timeline windowing while preserving every experiment", async () => {
+  it("sends only the toggled experiment, keeping an explicit false", async () => {
     const updateExperiments = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": updateExperiments,
     });
 
     await runCommand(
-      ["settings", "experiment", "timelineWindowing", "true"],
+      ["settings", "experiment", "timelineWindowing", "false"],
       register,
     );
 
     expect(updateExperiments).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, timelineWindowing: true },
+      json: { timelineWindowing: false },
     });
   });
 
   it("enables the multi-machine picker experiment", async () => {
     const updateExperiments = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": updateExperiments,
     });
 
@@ -346,7 +253,7 @@ describe("room-cli settings commands", () => {
     );
 
     expect(updateExperiments).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, multiMachinePicker: true },
+      json: { multiMachinePicker: true },
     });
   });
 
@@ -379,5 +286,49 @@ describe("room-cli settings commands", () => {
     expect(getUsage).toHaveBeenCalledWith({
       query: { hostId: "host-remote" },
     });
+  });
+});
+
+describe("room-cli voice transcribe audio type", () => {
+  setupCommandOutputTestEnvironment();
+
+  const register: CommandRegistrar = (program) =>
+    registerVoiceCommands(program, () => "http://server");
+
+  async function uploadedTypes(args: string[]): Promise<string[]> {
+    const dir = await mkdtemp(join(tmpdir(), "room-voice-cli-"));
+    const fetchMock = vi.mocked(globalThis.fetch).mockClear();
+    fetchMock.mockImplementation(async () => Response.json({ text: "hi" }));
+    try {
+      for (const name of ["sample.mp3", "sample.webm"]) {
+        await writeFile(join(dir, name), "audio");
+      }
+      await runCommand(
+        ["voice", "transcribe", join(dir, args[0]), ...args.slice(1)],
+        register,
+      );
+      return fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/voice-transcription"))
+        .map(([, init]) => ((init?.body as FormData).get("file") as File).type);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("infers the type from the extension and accepts aliases", async () => {
+    expect(await uploadedTypes(["sample.mp3"])).toEqual(["audio/mpeg"]);
+    expect(await uploadedTypes(["sample.mp3", "--type", "audio/mp3"])).toEqual([
+      "audio/mp3",
+    ]);
+  });
+
+  it("rejects a type that conflicts with the extension before uploading", async () => {
+    await expect(
+      uploadedTypes(["sample.webm", "--type", "audio/mpeg"]),
+    ).rejects.toThrow("process.exit:1");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(vi.mocked(console.error)).toHaveBeenCalledWith(
+      expect.stringContaining("--type audio/mpeg does not match sample.webm"),
+    );
   });
 });

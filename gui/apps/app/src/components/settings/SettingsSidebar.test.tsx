@@ -13,6 +13,7 @@ import {
 import { SettingsSidebarContent } from "./SettingsSidebar";
 
 const pluginEntries = [
+  "accounts",
   "cloudroom-guide",
   "connect",
   "custom-instructions",
@@ -85,6 +86,7 @@ describe("SettingsSidebarContent navigation", () => {
       "Account",
       "General",
       "Agents",
+      "Connectors",
       "Prompts",
       "Cloud",
       "Machines",
@@ -92,8 +94,10 @@ describe("SettingsSidebarContent navigation", () => {
       "Appearance",
       "Keyboard",
       "Plugins",
-      "Updates",
     ]);
+    expect(
+      screen.getByRole("link", { name: "Agents" }).getAttribute("href"),
+    ).toBe("/settings/plugins/accounts");
     expect(
       screen.getByRole("link", { name: "Prompts" }).getAttribute("href"),
     ).toBe("/settings/plugins/custom-instructions");
@@ -114,19 +118,11 @@ describe("SettingsSidebarContent navigation", () => {
     renderSidebar({ activeSection: "browser" });
     expect(currentRow()).toEqual(["General"]);
     cleanup();
-    renderSidebar({ activeSection: null, activePluginId: "provider-codex" });
+    renderSidebar({ activeSection: null, activePluginId: "accounts" });
     expect(currentRow()).toEqual(["Agents"]);
     cleanup();
-    renderSidebar({ activeSection: "command-guard" });
+    renderSidebar({ activeSection: "limits" });
     expect(currentRow()).toEqual(["Agents"]);
-    cleanup();
-    renderSidebar({ activeSection: "experiments" });
-    expect(currentRow()).toEqual(["Updates"]);
-  });
-
-  it("files plugins without a group under Plugins", () => {
-    renderSidebar({ activeSection: null, activePluginId: "linear" });
-    expect(currentRow()).toEqual(["Plugins"]);
   });
 
   it("links a row to its first available page", () => {

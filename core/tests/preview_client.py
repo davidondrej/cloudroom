@@ -1,6 +1,7 @@
 """Browser-facing preview regressions. Real HTTP/Unix sockets; no SSH or production access."""
 import concurrent.futures
 import contextlib
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import http.client
 import importlib.util
@@ -163,20 +164,32 @@ class Json(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = json.dumps({'echo': json.loads(self.rfile.read(int(self.headers['Content-Length'])))}).encode()
+        echo = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        body = json.dumps({'echo': echo}).encode()
         self.send_response(200)
-        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Length', str(len(body) + ('cut' in echo)))  # A `cut` answer ends one byte early.
         self.end_headers(); self.wfile.write(body)
 
 
 class ControlTests(unittest.TestCase):
-    def test_control_requests_reach_the_website_and_core(self):
-        # Every website and core call goes through control(); nothing else in the helper may take its name.
+    def control_url(self):
         server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Json)
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
-        url = f'http://127.0.0.1:{server.server_address[1]}/api/desktop/sandboxes'
+        return f'http://127.0.0.1:{server.server_address[1]}'
+
+    def test_control_requests_reach_the_website_and_core(self):
+        # Every website and core call goes through control(); nothing else in the helper may take its name.
+        url = self.control_url() + '/api/desktop/sandboxes'
         self.assertEqual(preview.control(url, {'action': 'awake'}, 'POST', {}), {'echo': {'action': 'awake'}})
+        with self.assertRaises(OSError):  # A cut-off answer is a network failure, retried (#2059).
+            preview.control(url, {'cut': True}, 'POST', {})
+
+    def test_deep_json_is_a_bad_response_not_a_helper_crash(self):
+        # Deeply nested JSON (fuzzed: 993 arrays) raises RecursionError, not ValueError; how deep depends on the stack.
+        fake = mock.Mock(dumps=json.dumps, loads=mock.Mock(side_effect=RecursionError))
+        with mock.patch.object(preview, 'json', fake), self.assertRaisesRegex(ValueError, 'too deeply nested'):
+            preview.control(self.control_url() + '/api/desktop/sandboxes', {'action': 'awake'}, 'POST', {})
 
     def test_malformed_sandbox_entries_do_not_crash_the_helper(self):
         account = str(uuid.uuid4())
@@ -196,6 +209,76 @@ class ControlTests(unittest.TestCase):
                 with self.subTest(entry=entry), mock.patch.object(preview, 'control', return_value={'sandboxes': [entry]}):
                     preview.AWAKE.update(at=0.0, key=None)
                     self.assertEqual(preview.cores(config), [])
+
+
+class PushTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.folder)
+        for patch in (mock.patch.dict(preview.AWAKE, {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'seen': 0.0, 'told': 0.0, 'online': None, 'push': None, 'live': False}),
+                      mock.patch.dict(preview.PROBLEMS, {}, clear=True), mock.patch.object(preview, 'dark_wake', return_value=False)):
+            patch.start(); self.addCleanup(patch.stop)
+        account = str(uuid.uuid4())
+        connection = self.folder / 'connection.json'
+        connection.write_text(json.dumps({'account': {'id': account}, 'sandboxToken': 'desktop-token', 'url': ''})); connection.chmod(0o600)
+        self.config = {'connectionFile': str(connection), 'binding': ['', account], 'device': 'd' * 32}
+        (self.folder / 'cloudroom-preview').mkdir()
+
+    def until(self, done):
+        end = time.monotonic() + 10
+        while not done():
+            self.assertLess(time.monotonic(), end, 'timed out')
+            time.sleep(.01)
+
+    def test_the_relays_line_finds_a_restarted_sandbox_at_once_and_a_dropped_one_restores_the_minute_check(self):
+        relay, folder = socket.create_server(('127.0.0.1', 0)), self.folder / 'cloudroom-preview'
+        self.addCleanup(relay.close); relay.settimeout(10)
+        push = {'url': f'http://127.0.0.1:{relay.getsockname()[1]}/api/helper-events', 'recheck_ms': 600_000}
+        answer = {'sandboxes': [{'origin': 'http://127.0.0.1:9', 'token': 'before', 'thread': 'thr_a'}], 'recheck_ms': 60_000, 'push': push}
+        tokens = lambda: [core.headers['Authorization'] for core in preview.cores(self.config)]
+        with mock.patch.object(preview, 'control', side_effect=lambda *_: answer) as control, mock.patch.object(preview, 'QUIET_SECONDS', .2), \
+                mock.patch.object(preview.random, 'uniform', return_value=.01):
+            self.assertEqual(tokens(), ['Bearer before'])
+            threading.Thread(target=preview.listen, args=(folder,), daemon=True).start()
+            time.sleep(.1)
+            self.assertFalse(preview.AWAKE['live'])  # Remote access is off: no `relay` file, no connection.
+            (folder / 'relay').touch()
+            line, _ = relay.accept()
+            self.assertIn(b'Authorization: Basic ', line.recv(4096))
+            line.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n')
+            self.until(lambda: (folder / 'woke').exists())
+            tokens(); asked = control.call_count
+            preview.AWAKE['at'] -= 120  # Two quiet minutes: the line is up, so no check is due.
+            tokens(); self.assertEqual(control.call_count, asked)
+            self.assertEqual(line.recv(64), preview.HEARTBEAT); line.sendall(b'\x81\x0abbt:hb-ack\x89\0')  # Its answer, and a ping: no news.
+            time.sleep(.1); tokens(); self.assertEqual(control.call_count, asked)
+            answer['sandboxes'][0]['token'] = 'after'  # The sandbox restarted with a new token.
+            line.sendall(b'\x81\x05check')
+            self.until(lambda: tokens() == ['Bearer after'])
+            (folder / 'relay').unlink()
+            self.until(lambda: not preview.AWAKE['live'])  # No answer to the next heartbeat, or Remote access off.
+            asked = control.call_count
+            preview.AWAKE['at'] -= 120
+            tokens(); self.assertEqual(control.call_count, asked + 1)
+
+    def test_the_computer_is_back_after_a_minute_awake_however_rare_checks_are(self):
+        backs, clock = [], [1_000_000.0]
+        def control(url, body, *_):
+            if body['action'] == 'back':
+                backs.append(clock[0])
+                if len(backs) == 1:
+                    raise OSError('The website is down')
+            return {'sandboxes': [], 'recheck_ms': 1_800_000}
+        def passes(seconds):
+            for _ in range(seconds // 10):
+                clock[0] += 10; preview.cores(self.config)
+        with mock.patch.object(preview, 'control', side_effect=control), mock.patch.object(preview.time, 'time', side_effect=lambda: clock[0]):
+            passes(50); self.assertEqual(backs, [])
+            passes(60); self.assertEqual(len(backs), 1)
+            passes(60); self.assertEqual(len(backs), 2)  # Tried again once, not at every pass.
+            clock[0] += 8 * 3600  # Asleep overnight, but for a few seconds.
+            passes(20); clock[0] += 600
+            passes(50); self.assertEqual(len(backs), 2)
+            passes(60); self.assertEqual(len(backs), 3)
 
 
 class UpstreamTimeoutTests(unittest.TestCase):
@@ -351,10 +434,306 @@ class WindowsPathTests(unittest.TestCase):
         self.assertEqual(env['MSYSTEM'], 'MINGW64')
         self.assertEqual(env['CHERE_INVOKING'], '1')
         self.assertEqual(env['CLOUDROOM_COMMAND'], 'echo hi')
+        self.assertEqual(env['ROOM_PYTHON'], sys.executable)
         for stripped in ('NODE_ENV', 'ELECTRON_RUN_AS_NODE', 'ROOM_CLI', 'ROOM_DATA_DIR',
                          'BB_SERVER_PORT', 'BB_SERVER_HEADERS', 'CLOUDROOM_SERVER_URL',
                          'CLOUDROOM_ROOM_CLI', 'CLOUDROOM_PREVIEW_START'):
             self.assertNotIn(stripped, env)
+        # The Scheduled Task's pythonw.exe hands jobs its console python.exe, so browser-harness output reaches them (#4241).
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ('pythonw.exe', 'python.exe'):
+                Path(folder, name).touch()
+            with mock.patch.object(preview.sys, 'executable', str(Path(folder, 'pythonw.exe'))):
+                self.assertEqual(preview.windows_job_env('echo hi', {})['ROOM_PYTHON'], str(Path(folder, 'python.exe')))
+
+    def test_read_only_hides_every_private_data_path(self):
+        """Security fix: Windows Read-only and Ask first label NO_READ_UP each path privateDataPaths() hides from sandboxed
+        agents (macOS hides the whole data folder), so a cloud agent can't read added Claude logins or plugin keys. Tools stay readable."""
+        private = ['auth.json', 'config.json', 'env.json', 'machine-environment-key', 'desktop-browser-broker.json', 'thread-shares.json',
+                   'bb.db', 'search.db-wal', 'cloudroom.db-journal', 'history/t.jsonl', 'cache/cloud/t.json', 'search/index',
+                   'chat-file-copies/a.png', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
+                   'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
+                   'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
+                   'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519',
+                   'desktop/Network/Cookies']  # A Dev build's desktop profile (run-electron-dev.mjs).
+        with tempfile.TemporaryDirectory() as home:
+            data = Path(home).resolve() / 'data'
+            shared = ['bin/room-cli', 'browser-harness/python.exe', 'worktrees/w/a.txt', 'attachments/p/a.png', 'AGENTS.md',
+                      'plugins/accounts/profiles/p1/settings.json']  # On Windows a hard link to the user's own ~/.claude file.
+            for name in (*private, *shared):
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_text('x')
+            labels = {}
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(data)
+            # Hidden now: by its own label, or a folder label that reached all the folder held (propagate).
+            hidden = lambda path: any('NR' in labels.get(p, ('', 0))[0] and (p == path or labels[p][1]) for p in (path, *path.parents))
+            self.assertEqual([name for name in private if not hidden(data / name)], [])
+            self.assertEqual([name for name in shared if hidden(data / name) or any(data / name in (p, *p.parents) for p in labels)], [])
+            # The app saves a token by renaming a temp file over it, and a renamed file keeps its own label: so the folders
+            # that hold private files themselves get a label for what is made in them later, and nothing else.
+            accounts = data / 'plugins/accounts'
+            self.assertEqual({path: label for path, label in labels.items() if 'IO' in label[0]},
+                             {data: (preview.WINDOWS_NEW_FILES_HIDDEN, False), **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
+                                                                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
+            # A folder that holds secrets is made first, so what is made in it while a command runs inherits its label.
+            fresh = Path(home).resolve() / 'fresh'
+            fresh.mkdir()
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(fresh)
+            self.assertEqual([name for name in (*preview.WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles') if (fresh / name) not in labels], [])
+            self.assertIn(fresh / 'plugins/provider-uncensored/bridge-data/pi-home', labels)  # Before Pi's first turn writes its token.
+            # A private path that can't be labeled stops the command; one that is gone, or another Mac's install, does not.
+            (Path(home) / '.cloudroom-machines').mkdir()
+            def fail(error, name='auth.json'):
+                def label(path, sddl, propagate=True):
+                    if Path(path).name == name:
+                        raise error
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label):
+                    preview.windows_protect_data(data)
+            with self.assertRaisesRegex(PermissionError, "couldn't hide auth.json"):
+                fail(PermissionError(5, 'Access is denied'))
+            with self.assertRaisesRegex(PermissionError, "couldn't hide accounts"):
+                fail(PermissionError(5, 'Access is denied'), 'accounts')
+            fail(FileNotFoundError(2, 'gone'))
+            fail(PermissionError(5, 'Access is denied'), '.cloudroom-machines')
+            (Path(home) / '.ssh').mkdir()  # Security fix: the user's own keys are hidden too, and stop the command as well.
+            with self.assertRaisesRegex(PermissionError, "couldn't hide .ssh"):
+                fail(PermissionError(5, 'Access is denied'), '.ssh')
+            # Security fix: the Windows desktop profile (%APPDATA%\Cloudroom) holds plain-text cookies and a copy of the relay
+            # key. It is hidden too, and one that can't be labeled stops the command.
+            appdata = Path(home).resolve() / 'AppData' / 'Roaming'
+            (appdata / 'Cloudroom' / 'Network').mkdir(parents=True)
+            with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(appdata)}):
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                    preview.windows_protect_data(data)
+                self.assertEqual(labels[appdata / 'Cloudroom'], (preview.WINDOWS_HIDDEN, True))
+                with self.assertRaisesRegex(PermissionError, "couldn't hide Cloudroom"):
+                    fail(PermissionError(5, 'Access is denied'), 'Cloudroom')
+            # Security fix: so is the `cloudroom` CLI's config folder with its Compute API key, %APPDATA%\cloudroom, the
+            # stable channel's profile folder. With only another channel's app installed it is missing: it is made first, so
+            # a login while a command runs saves the key with the label.
+            nightly = Path(home).resolve() / 'Nightly' / 'Roaming'
+            nightly.mkdir(parents=True)
+            with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(nightly)}):
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                    preview.windows_protect_data(data)
+                self.assertEqual(labels[nightly / 'cloudroom'], (preview.WINDOWS_HIDDEN, True))
+                with self.assertRaisesRegex(PermissionError, "couldn't hide the cloudroom CLI's folder "):
+                    fail(PermissionError(5, 'Access is denied'), 'cloudroom')
+            # A plugin snapshot restore deletes a plugin's secrets and copies them back while the helper runs: a new folder.
+            secrets, calls = data / 'plugins/github/secrets', []
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: calls.append(Path(path))):
+                preview.windows_protect_data(data)
+                calls.clear()
+                preview.windows_protect_data(data)
+                self.assertNotIn(secrets, calls)  # A folder is labeled once per run.
+                secrets.rename(secrets.with_name('secrets-old'))  # Kept, so the new folder can't reuse its inode.
+                secrets.mkdir()
+                preview.windows_protect_data(data)
+                self.assertIn(secrets, calls)
+
+    def test_read_only_hides_pi_bridge_sessions(self):
+        """Security fix (#4488): Windows Read-only and Ask first hide pi-bridge-sessions (Cloudroom Agent, Uncensored,
+        and Pi transcripts) in each existing data folder, pre-create it before transcripts are written, fail closed if
+        it can't be labeled, and label legacy ~/.bb/pi-bridge-sessions best-effort when it exists."""
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data = home / '.gui-cloudroom-dev'
+            default_data = home / '.gui-cloudroom'
+            legacy_sessions = home / '.bb' / 'pi-bridge-sessions'
+            transcript = default_data / 'pi-bridge-sessions' / 'thr_private_uncensored.jsonl'
+            legacy_transcript = legacy_sessions / 'thr_legacy.jsonl'
+            data.mkdir(parents=True)
+            for file in (transcript, legacy_transcript):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('{"secret":"transcript"}\n')
+            labels = {}
+            with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(data)
+            hidden = lambda path: any('NR' in labels.get(p, ('', 0))[0] and (p == path or labels[p][1]) for p in (path, *path.parents))
+            self.assertTrue((data / 'pi-bridge-sessions').is_dir())
+            self.assertEqual(labels.get(data / 'pi-bridge-sessions'), (preview.WINDOWS_HIDDEN, True))
+            self.assertTrue(hidden(transcript))
+            self.assertTrue(hidden(legacy_transcript))
+            self.assertEqual(labels.get(legacy_sessions), (preview.WINDOWS_HIDDEN, True))
+            # A data folder's pi-bridge-sessions that can't be labeled stops the command; legacy ~/.bb is best-effort.
+            def fail_on(target):
+                def label(path, sddl, propagate=True):
+                    if Path(path) == target:
+                        raise PermissionError(5, 'Access is denied')
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label):
+                    preview.windows_protect_data(data)
+            with self.assertRaisesRegex(PermissionError, "couldn't hide pi-bridge-sessions"):
+                fail_on(default_data / 'pi-bridge-sessions')
+            fail_on(legacy_sessions)
+            # Missing legacy ~/.bb/pi-bridge-sessions is skipped without creating it.
+            shutil.rmtree(home / '.bb')
+            with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity'):
+                preview.windows_protect_data(data)
+            self.assertFalse((home / '.bb').exists())
+
+    def test_read_only_hides_browser_harness_tokens(self):
+        """Security fix: on Windows, browser-harness's daemon takes requests on loopback with the token in its
+        bu-<name>.port file, and with it drives the browser the user allowed. Read-only and Ask first hide its runtime
+        folder, made first so a port file written later inherits the label, and stop when they can't. Daemons from before
+        stop there, and in the folder this computer's env vars gave browser-harness before the launcher pinned it."""
+        with tempfile.TemporaryDirectory() as home:
+            home, labels = Path(home), {}
+            data, harness, old = home / 'data', home / '.config' / 'browser-harness', home / 'xdg' / 'browser-harness' / 'runtime'
+            runtime = harness / 'runtime'
+            for name in ('tmp/bu-default.log', 'agent-workspace/agent_helpers.py'):  # No tokens: they stay readable.
+                (harness / name).parent.mkdir(parents=True)
+                (harness / name).write_text('x')
+            (data / 'browser-harness').mkdir(parents=True)
+            old.mkdir(parents=True)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ('BH_RUNTIME_DIR', 'BH_TMP_DIR', 'BH_HOME', 'BROWSER_HARNESS_HOME')}
+
+            def protect(home, label=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label), \
+                        mock.patch.dict(os.environ, {**env, 'XDG_CONFIG_HOME': str(home / 'xdg')}, clear=True):
+                    preview.windows_protect_data(data)
+
+            protect(home)
+            self.assertTrue(runtime.is_dir())  # Made before any daemon writes in it.
+            self.assertEqual(preview.browser_harness_runtime().relative_to(Path.home()), runtime.relative_to(home))
+            self.assertEqual(labels[runtime], (preview.WINDOWS_HIDDEN, True))  # The folder, and all it holds or gets.
+            self.assertEqual([path for path in labels if harness in path.parents and path != runtime], [])
+            self.assertNotIn(data / 'browser-harness', labels)  # Cloudroom's install stays readable, as its other tools.
+            # Both had their daemons stopped (browser_harness_rotate). The old one is the user's own folder: no label.
+            self.assertEqual([(folder / preview.BROWSER_HARNESS_MARK).exists() for folder in (runtime, old)], [True, True])
+            self.assertNotIn(old, labels)
+            # A folder that can't be labeled or made stops the command: a daemon could make one later, unlabeled.
+            def refuse(path, sddl, propagate=True):
+                if Path(path) == runtime:
+                    raise PermissionError(5, 'Access is denied')
+            with self.assertRaisesRegex(PermissionError, "couldn't hide browser-harness's folder .*runtime"):
+                protect(home, refuse)
+            other = home / 'other'
+            (other / '.config').mkdir(parents=True)
+            (other / '.config' / 'browser-harness').write_text('x')  # Not a folder, so runtime can't be made.
+            with self.assertRaisesRegex(PermissionError, "couldn't hide browser-harness's folder"):
+                protect(other)
+
+    def test_hiding_browser_harness_stops_its_daemons_from_before(self):
+        """Security fix: a daemon started before its runtime folder was hidden wrote a token that a Read-only command
+        may have kept. Each one there is stopped with that token, whatever browser it drives, once, and a remote
+        browser's name stays its own. One that still takes its token, or doesn't answer in time, is asked again later."""
+        def daemon(kind, stops=True, answers=True):
+            """browser-harness's daemon on Windows: one JSON line in, one out, only with its token (daemon.py handler)."""
+            server, asked = socket.create_server(('127.0.0.1', 0)), []
+
+            def serve():
+                with server:
+                    while True:
+                        conn, _ = server.accept()
+                        with conn:
+                            request = json.loads(conn.makefile().readline())
+                            asked.append(request['meta'])
+                            if not answers:
+                                conn.recv(1)  # Until the helper gives up.
+                                continue
+                            reply = ({'error': 'unauthorized'} if request['token'] != 't' else {'ok': True}
+                                     if request['meta'] == 'shutdown' else {'pong': True, 'browser_kind': kind})
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+                        if reply.get('ok') and stops:
+                            return
+            threading.Thread(target=serve, daemon=True).start()
+            return server.getsockname()[1], asked
+
+        with tempfile.TemporaryDirectory() as runtime:
+            runtime = Path(runtime)
+            mark = runtime / preview.BROWSER_HARNESS_MARK
+            with socket.create_server(('127.0.0.1', 0)) as closed:
+                (runtime / 'bu-gone.port').write_text(json.dumps({'port': closed.getsockname()[1], 'token': 't'}))
+            (runtime / 'bu-junk.port').write_text('not JSON')
+            daemons = {kind: daemon(kind) for kind in ('local', 'cdp', 'cloud', 'other')}
+            for kind, (port, _) in daemons.items():  # 'other' has the port now, with another token than the file's.
+                (runtime / f'bu-{kind}.port').write_text(json.dumps({'port': port, 'token': 'old' if kind == 'other' else 't'}))
+            for _ in range(2):  # Once: then the mark says no daemon from before is left.
+                preview.browser_harness_rotate(runtime, timeout=0.5)
+            self.assertEqual({kind: asked for kind, (_, asked) in daemons.items()},
+                             {'local': ['ping', 'shutdown'], 'cdp': ['ping', 'shutdown'], 'cloud': ['ping', 'shutdown'], 'other': ['ping']})
+            self.assertTrue(mark.exists())
+            # As after browser-harness's own restart, a remote browser's name never falls back to the local browser.
+            self.assertEqual({path.name: json.loads(path.read_text())['kind'] for path in runtime.glob('*.remote')},
+                             {'bu-cdp.remote': 'cdp', 'bu-cloud.remote': 'cloud'})
+            mark.unlink()
+            for answers, stops in ((True, 2), (False, 0)):  # One that doesn't answer may not be browser-harness: no stop.
+                port, asked = daemon('local', stops=False, answers=answers)
+                (runtime / 'bu-local.port').write_text(json.dumps({'port': port, 'token': 't'}))
+                for _ in range(2):
+                    preview.browser_harness_rotate(runtime, timeout=0.5)
+                self.assertFalse(mark.exists())
+                self.assertEqual(asked.count('shutdown'), stops)
+
+    def test_windows_self_check_reads_every_profile_and_needs_each_answer(self):
+        """Security fix: the Windows self-check passed nothing to cmd.exe it could read (list2cmdline's \\"), read only the
+        first desktop profile, and took a read that never ran as hidden. Each read must answer BLOCKED, and a profile made
+        later gets its own check. It also reads a file renamed into browser-harness's runtime folder, as its daemon writes
+        the port file with its token."""
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, appdata = home / '.gui-cloudroom', home / 'AppData' / 'Roaming'
+            states = [appdata / name / 'Local State' for name in preview.DESKTOP_APPS] + [data / 'desktop' / 'Local State']
+            for state in states:
+                state.parent.mkdir(parents=True)
+                state.write_text('{}')
+            (data / 'cloudroom-preview').mkdir()
+            runtime = home / '.config' / 'browser-harness' / 'runtime'
+            runtime.mkdir(parents=True)  # windows_protect_data makes it.
+            seen = []
+
+            def run(answer):
+                def start(command, cwd=None, env=None, sandboxed=False):
+                    self.assertTrue(sandboxed)
+                    self.assertIn(' /d /s /c "%CLOUDROOM_CHECK%"', command)  # Short: a new sign-in session takes 1,024 characters.
+                    seen.append(command := env['CLOUDROOM_CHECK'])
+                    Path(command.split('echo ok>"')[1].split('"')[0]).write_text('ok')
+                    # Only the probe, renamed over its final name: never a bu-*.port file browser-harness would list.
+                    self.assertEqual([path.name for path in runtime.iterdir()], [command.split(f'type "{runtime}{os.sep}')[1].split('"')[0]])
+                    self.assertTrue(next(runtime.iterdir()).name.startswith('containment-check-'))
+                    for target in (part.split('"')[0] for part in command.split('echo BLOCKED>"')[1:]):
+                        if answer(Path(target).name) is not None:
+                            Path(target).write_text(answer(Path(target).name))
+                    pipe = lambda: io.BytesIO(b'')
+                    return SimpleNamespace(stdin=pipe(), stdout=pipe(), stderr=pipe(), wait=lambda: 0), None
+                low = Path(tempfile.mkdtemp(dir=home))
+                with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(appdata)}), \
+                        mock.patch.object(preview.Path, 'home', return_value=home), \
+                        mock.patch.object(preview, 'windows_protect_data'), mock.patch.object(preview, 'windows_stop'), \
+                        mock.patch.object(preview, 'windows_private_temp', return_value=low), \
+                        mock.patch.object(preview, 'windows_start', side_effect=start):
+                    return preview.windows_containable(data / 'cloudroom-preview', data)
+
+            self.assertTrue(run(lambda name: 'BLOCKED'))
+            self.assertTrue(all(str(state) in seen[-1] for state in states))  # Every channel's profile and the Dev build's.
+            self.assertFalse(run(lambda name: 'READ' if name == 'profile-1' else 'BLOCKED'))  # A profile a Low command can read.
+            self.assertFalse(run(lambda name: None if name == 'profile-2' else 'BLOCKED'))  # A read that never answered.
+            self.assertFalse(run(lambda name: 'READ' if name == 'browser' else 'BLOCKED'))  # A port file a Low command can read.
+            self.assertEqual(list(runtime.iterdir()), [])  # The probe is gone.
+
+            # The result is kept until the profiles change: a new one is checked first.
+            jobs, profiles = preview.MacJobs(data / 'cloudroom-preview'), [states[:1]]
+            with mock.patch.object(preview, 'WINDOWS', True), \
+                    mock.patch.object(preview, 'windows_profile_states', side_effect=lambda data: tuple(profiles[0])), \
+                    mock.patch.object(preview, 'windows_containable', return_value=True) as check:
+                self.assertTrue(jobs.containable(data) and jobs.containable(data))
+                self.assertEqual(check.call_count, 1)
+                profiles[0] = states[:2]
+                self.assertTrue(jobs.containable(data))
+                self.assertEqual(check.call_count, 2)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows helper lifecycle')
@@ -384,14 +763,29 @@ class SetupTests(unittest.TestCase):
             folder, connection = Path(root) / 'preview', Path(root) / 'cloudroom.json'
             def sign_in(account):
                 connection.write_text(json.dumps({'account': {'id': account}, 'sandboxToken': 'token'})); connection.chmod(0o600)
-                preview.configure(folder, connection, False, None)
-                return preview.private_json(folder / 'config.json')['device'], (folder / 'id_ed25519.pub').read_text()
+                preview.configure(folder, connection, False, None, computer='a' * 64)
+                config = preview.private_json(folder / 'config.json')
+                self.assertEqual(config['computer'], hashlib.sha256((account + ':' + 'a' * 64).encode()).hexdigest())
+                return config['device'], (folder / 'id_ed25519.pub').read_text()
             first, second = str(uuid.uuid4()), str(uuid.uuid4())
             a, b = sign_in(first), sign_in(second)
             self.assertNotEqual(a[0], b[0])
             self.assertNotEqual(a[1], b[1])
             self.assertEqual(sign_in(first), a)
             self.assertEqual(sign_in(second), b)
+
+    def test_a_set_changed_or_cleared_extra_ca_restarts_the_helper(self):
+        # #3118: without --restart, the running service kept the CA it started with, so a new private CA still failed TLS.
+        with tempfile.TemporaryDirectory() as root:
+            folder, connection, restarts = Path(root) / 'preview', Path(root) / 'cloudroom.json', []
+            connection.write_text(json.dumps({'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'token'})); connection.chmod(0o600)
+            with mock.patch.object(preview, 'launch', lambda folder, stop=False: stop or restarts.append(1)), \
+                    mock.patch.object(preview, 'running', lambda folder: True), mock.patch.object(preview, 'identity', lambda folder: None), \
+                    mock.patch.object(preview.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+                for ca in ['', '', '/a.pem', '/a.pem', '/b.pem', '']:
+                    with mock.patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ca}):
+                        preview.configure(folder, connection, True, None)
+            self.assertEqual(len(restarts), 4)  # First setup, set, changed, cleared; never for an unchanged one.
 
 
 class MacJobTests(unittest.TestCase):
@@ -417,21 +811,45 @@ class MacJobTests(unittest.TestCase):
             connection, folder, results = root / 'cloudroom.json', root / 'cloudroom-preview', []
             connection.write_text('{}'); connection.chmod(0o600)
             for profile in ('.profile', '.zprofile'):
-                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2\n')
+                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2 ROOM_THREAD_ID=thr_stale\n')
             with mock.patch.dict(os.environ, {'HOME': str(root), 'ROOM_SERVER_URL': 'http://127.0.0.1:1',
+                                              'ROOM_THREAD_ID': 'thr_env',
                                               'CLOUDROOM_SERVER_URL': 'http://127.0.0.1:41000'}), \
                     mock.patch.object(preview, 'review', lambda *_: None):
                 preview.configure(folder, connection, False, None, 'full')
-                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, thread='thr_cloud1', connection={},
                                        config=preview.private_json(folder / 'config.json'),
                                        fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
                 jobs = preview.MacJobs(folder)
                 jobs.wanted = {'vm'}
-                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf %s "$ROOM_SERVER_URL"', 'write': True})
-            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000')
+                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf "%s|%s" "$ROOM_SERVER_URL" "$ROOM_THREAD_ID"', 'write': True})
+            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000|thr_cloud1')
 
-    def test_sandbox_with_a_key_list_gets_no_mac_jobs(self):
-        # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac.
+    def test_no_route_on_macos_points_to_local_network_access(self):
+        # #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
+        with tempfile.TemporaryDirectory() as folder:
+            folder, results = Path(folder), []
+            preview.save(folder / 'config.json', {'macAccess': 'full'})
+            core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                                   config={'connectionFile': str(folder / 'cloudroom.json')},
+                                   fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
+            jobs = preview.MacJobs(folder)
+            jobs.wanted = {'vm'}
+            def stderr(command, os_name='macos'):
+                with mock.patch.object(preview, 'MAC_OS', os_name), mock.patch.object(preview, 'review', lambda *_: None):
+                    jobs.execute(core, 'mac', {'id': command, 'command': command, 'write': True})
+                return bytes.fromhex(results[-1]['stderr'])
+            for sign in ('ping: sendto: No route to host', 'Error: connect EHOSTUNREACH 192.168.12.5:21'):
+                self.assertTrue(stderr(f"echo '{sign}' >&2; exit 1").endswith(sign.encode() + b'\n' + preview.LOCAL_NETWORK_HINT))
+            self.assertTrue(preview.LOCAL_NETWORK_HINT.startswith(b'\nCloudroom: on macOS 15 or later, '))  # Older macOS has no such setting.
+            # Only a failed command, only this error, only on macOS.
+            for command, os_name in (("echo 'No route to host' >&2", 'macos'), ("echo 'Connection refused' >&2; exit 1", 'macos'),
+                                     ("echo 'No route to host' >&2; exit 1", 'linux')):
+                self.assertNotIn(b'Local Network', stderr(command, os_name))
+
+    def test_sandbox_with_a_key_list_or_a_named_environment_gets_no_mac_jobs(self):
+        # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac, and so could
+        # a thread in a named Cloud environment (ADR 20261201-163000), whose logins and keys stay apart from Default's.
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             preview.save(folder / 'config.json', {'macAccess': 'full'})
@@ -449,20 +867,24 @@ class MacJobTests(unittest.TestCase):
                                        config={'connectionFile': str(folder / 'cloudroom.json')},
                                        connection={'account': {'id': '11111111-1111-4111-8111-111111111111'}, 'sandboxToken': 'a' * 64})
             jobs, downloads = preview.MacJobs(folder), []
-            jobs.wanted = {'run', 'next wake', 'vm'}
+            jobs.wanted = {'run', 'client', 'blip', 'next wake', 'vm'}
             def run(name, on):
                 jobs.execute(on, 'mac', {'id': name, 'command': f'touch {folder}/{name}', 'stdin_bytes': 5})
                 return results[-1]['code'], bytes.fromhex(results[-1]['stderr']).decode()
-            run_sandbox, next_wake, vm = core('run'), core('next wake'), core('vm', sandbox=False)
+            run_sandbox, client, blip, next_wake, vm = core('run'), core('client'), core('blip'), core('next wake'), core('vm', sandbox=False)
             unconfirmed = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
             with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'review', lambda *_: None), \
                     mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''):
-                # Failed, from an older website, without a sandbox row, or garbled: each refuses and asks again next time.
-                answers[:] = [preview.ControlError(503), {'secrets': None}, {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
-                for name in ('failed', 'old', 'missing', 'garbled'):
+                # Failed three times (#2059), from an older website (no `found`, or no `environment`), without a sandbox
+                # row, or garbled: each refuses and asks again next time.
+                answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), {'secrets': None},
+                              {'secrets': None, 'found': True}, {'secrets': None, 'environment': None, 'found': False},
+                              {'secrets': '.env', 'environment': None, 'found': True},
+                              {'secrets': None, 'environment': '', 'found': True}]
+                for name in ('failed', 'old', 'unnamed', 'missing', 'garbled', 'blank'):
                     self.assertEqual(run(name, run_sandbox), (126, unconfirmed))
                 # Parallel first jobs ask once. Any list refuses, also one with .env, at every level and before any popup.
-                answers[:] = [{'secrets': ['.env'], 'found': True}]
+                answers[:] = [{'secrets': ['.env'], 'environment': None, 'found': True}]
                 with concurrent.futures.ThreadPoolExecutor(4) as pool:
                     refusals = set(pool.map(lambda _: jobs.limited(run_sandbox), range(4)))
                 self.assertEqual(len(refusals), 1)
@@ -472,15 +894,27 @@ class MacJobTests(unittest.TestCase):
                     preview.save(folder / 'config.json', {'macAccess': level})
                     self.assertEqual(jobs.refusal(run_sandbox, {'id': level, 'command': 'true', 'write': write}), jobs.limited(run_sandbox))
                 preview.save(folder / 'config.json', {'macAccess': 'full'})
-                # A sandbox the website found without a list, and the paired VM, run as before.
-                answers[:] = [{'secrets': None, 'found': True}]
+                # A thread in a named Cloud environment is refused too, at every level, with its own reason. The website
+                # gives it an empty list, which older helpers refuse too.
+                answers[:] = [{'secrets': [], 'environment': 'cenv_0123456789ab', 'found': True}]
+                self.assertEqual(run('client', client), (126, jobs.limited(client)))
+                self.assertIn('runs in a named Cloud environment', jobs.limited(client))
+                for level, write in (('read-only', False), ('ask', True)):
+                    preview.save(folder / 'config.json', {'macAccess': level})
+                    self.assertEqual(jobs.refusal(client, {'id': level, 'command': 'true', 'write': write}), jobs.limited(client))
+                preview.save(folder / 'config.json', {'macAccess': 'full'})
+                # A sandbox the website found with every key in Default, and the paired VM, run as before.
+                answers[:] = [{'secrets': None, 'environment': None, 'found': True}]
                 self.assertEqual(run('allowed', next_wake)[0], 0)
+                # One network blip is asked again before the job (#2059).
+                answers[:] = [TimeoutError(), {'secrets': None, 'environment': None, 'found': True}]
+                self.assertEqual(run('blip', blip)[0], 0)
                 self.assertEqual(run('vm', vm)[0], 0)
-            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 6)
+            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 13)
             self.assertTrue(all(url == 'https://www.cloudroom.dev/api/desktop/sandboxes' for url, _ in asked))
-            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'vm'])
-            # A sandbox refused for its key list never makes the Mac download a job's input.
-            self.assertEqual(downloads, ['allowed', 'vm'])
+            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
+            # A sandbox refused for its key list or Cloud environment never makes the Mac download a job's input.
+            self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):
         # Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs, input, and
@@ -548,31 +982,111 @@ class MacJobTests(unittest.TestCase):
         # Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
         with tempfile.TemporaryDirectory() as home:
             home = Path(home).resolve()
-            data, machines, disk = home / 'data', home / '.bb-machines', home / 'disk'
+            data, machines, legacy_machines, disk = (
+                home / 'data', home / '.cloudroom-machines', home / '.bb-machines', home / 'disk'
+            )
             (machines / 'pro.cloudroom.run').mkdir(parents=True)
+            (legacy_machines / 'legacy.cloudroom.run').mkdir(parents=True)
             (disk / 'air').mkdir(parents=True)
             (machines / 'air.cloudroom.run').symlink_to(disk / 'air')
             agents = home / 'Library' / 'LaunchAgents'
             agents.mkdir(parents=True)
+            (agents / 'dev.cloudroom.host-daemon.new.plist').write_bytes(
+                plistlib.dumps({'EnvironmentVariables': {'ROOM_DATA_DIR': str(home / 'new-machine')}}))
             (agents / 'app.getbb.host-daemon.old.plist').write_bytes(
                 plistlib.dumps({'EnvironmentVariables': {'BB_DATA_DIR': str(home / 'old-machine')}}))
             (agents / 'app.getbb.host-daemon.broken.plist').write_text('<?xml version="1.0"?><plist><dict>')
+            # Security fix: the desktop app's profile holds the built-in browser's logins as plain-text cookies. One
+            # channel's is a link, hidden where it points; the others are hidden even before they exist.
+            support = home / 'Library' / 'Application Support'
+            (disk / 'profile').mkdir()
+            support.mkdir(parents=True)
+            (support / 'Cloudroom').symlink_to(disk / 'profile')
             with mock.patch.dict(os.environ, {'HOME': str(home)}):
-                args = preview.read_only(data, 'helper.read-only', 'helper.read-only.job')
+                args = preview.read_only(data, home / 'temp', 'helper.read-only', 'helper.read-only.job')
         params = dict(args[n + 1].split('=', 1) for n, arg in enumerate(args) if arg == '-D')
         group = lambda name: {Path(path) for key, path in params.items() if key.startswith(name)}
         self.assertEqual(group('FOLDER_'), {data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev'})
-        self.assertEqual(group('MACHINE_'), {machines, machines / 'pro.cloudroom.run', disk / 'air', home / 'old-machine'})
+        self.assertEqual(group('MACHINE_'), {
+            machines, machines / 'pro.cloudroom.run', legacy_machines, legacy_machines / 'legacy.cloudroom.run',
+            disk / 'air', home / 'new-machine', home / 'old-machine',
+            disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
+            # Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
+            home / '.config' / 'cloudroom',
+            *(home / name for name in preview.USER_KEYS),
+        })
         profile = args[args.index('-p') + 1]
+        # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
+        self.assertEqual(params['TEMP'], str(home / 'temp'))
+        self.assertIn('(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")', profile)
+        # bash 3.2's own here-documents in /tmp, never written into once they exist; Unix listening only in its own folder.
+        self.assertIn('(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))', profile)
+        self.assertIn('(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))', profile)
         self.assertTrue(all(f'(subpath (param "{key}"))' in profile for key in params if key.startswith(('FOLDER_', 'MACHINE_'))))
-        # The tools exception reopens only this app's tools. Machine installs and old key copies come last, so neither the
-        # tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
-        order = [profile.index(rule) for rule in ('(deny file-read* (subpath (param "FOLDER_0"))', preview.READ_ONLY_TOOLS,
-                                                    '(deny file-read* file-write* (subpath (param "MACHINE_0"))')]
+        # The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
+        # so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
+        order = [profile.index(rule) for rule in ('(deny file-read-data (subpath (param "FOLDER_0"))', preview.READ_ONLY_TOOLS,
+                                                    '(deny file-read-data file-write* (subpath (param "MACHINE_0"))')]
         self.assertEqual(order, sorted(order))
         self.assertTrue(profile.endswith(f' {preview.READ_ONLY_OLD_KEYS})'))
         # The marks that let the helper end everything the command starts (end).
         self.assertIn('(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))', profile)
+        # #5384: Keychain files, helpers and Mach services stay closed while trustd stays open for HTTPS.
+        self.assertIn('Library/Keychains', preview.USER_KEYS)
+        for rule in ('(deny mach-priv-task-port (target others))', '(deny file-mount)',
+                     '(regex #"/git-credential-osxkeychain$")', '(regex #"/docker-credential-osxkeychain$")',
+                     '(regex #"/docker-credential-desktop$")', '(global-name "com.apple.SecurityServer")',
+                     '(global-name "com.apple.securityd.xpc")', '(global-name "com.apple.secd")',
+                     '(global-name "com.apple.security.agent")', '(global-name "com.apple.ctkd.token-client")'):
+            self.assertIn(rule, profile)
+        self.assertNotIn('com.apple.trustd', profile)
+
+    @unittest.skipIf(os.name == 'nt', 'Links and FIFOs')
+    def test_review_never_reads_hidden_files_through_links(self):
+        # Security fix (#4098): a Read-only command could link /tmp/cloudroom.x.sh to a hidden key file, and the
+        # unsandboxed review read it and sent it to the website.
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, temp = home / '.gui-cloudroom', home / 'tmp'
+            (data / 'history').mkdir(parents=True)
+            temp.mkdir()
+            (data / 'env.json').write_text('{"KEY": "fake-secret"}')
+            (data / 'history' / 'chat.js').write_text('fake private chat')
+            (temp / 'cloudroom.x.sh').symlink_to(data / 'env.json')
+            (temp / 'cloudroom.d').symlink_to(data)
+            os.link(data / 'env.json', temp / 'cloudroom.h.sh')
+            os.mkfifo(temp / 'cloudroom.f.sh')
+            (temp / 'run.sh').write_text('echo hi')
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                read = lambda name: preview.script_of({'command': f'cat a; true {temp / name}'}, data)
+                for name in ('cloudroom.x.sh', 'cloudroom.d/history/chat.js', 'cloudroom.h.sh', 'cloudroom.f.sh'):
+                    self.assertIsNone(read(name), name)
+                self.assertEqual(read('run.sh'), 'echo hi')
+                # Nor from the desktop app's profile, which holds the built-in browser's logins. Its path has a space,
+                # so the command names the script from inside it.
+                profile = home / 'Library' / 'Application Support' / 'Cloudroom'
+                profile.mkdir(parents=True)
+                (profile / 'run.sh').write_text('echo profile')
+                for cwd, expected in ((profile, None), (temp, 'echo hi')):
+                    self.assertEqual(preview.script_of({'command': 'sh run.sh', 'cwd': str(cwd)}, data), expected)
+                (temp / 'lib.js').mkdir()  # A folder named like a script is skipped, as before.
+                self.assertEqual(read(f'lib.js {temp / "run.sh"}'), 'echo hi')
+                if sys.platform != 'darwin':
+                    self.assertFalse(preview.local_disk(-1, '/Network/share/run.sh'))
+            # A read thread that can't start frees the one-read lock, so later reviews still attach scripts.
+            class Thread(threading.Thread):
+                def start(self):
+                    if self._target.__name__ != 'send':
+                        raise RuntimeError("can't start new thread")
+                    self.run()
+            core = SimpleNamespace(url='http://core', config={'connectionFile': str(home / 'gone' / 'cloudroom.json')}, thread=None,
+                                   connection={'account': {'id': 'a'}, 'sandboxToken': 't', 'websiteUrl': 'http://127.0.0.1:9'})
+            sent = []
+            with (mock.patch.dict(preview.REVIEWS, sent={}), mock.patch.object(preview.threading, 'Thread', Thread),
+                  mock.patch.object(preview, 'control', lambda _, body, *__: sent.append(body))):
+                preview.review(core, {'command': f'true {temp / "run.sh"}'}, 'read-only', True)
+            self.assertEqual([body['script'] for body in sent], [None])
+            self.assertFalse(preview.REVIEWS['read'].locked())
 
     @unittest.skipIf(os.name == 'nt', 'Mac access runs on macOS and Linux')
     def test_read_only_command_leaves_nothing_running(self):
@@ -582,7 +1096,8 @@ class MacJobTests(unittest.TestCase):
         # theirs (dev servers), and other sandboxes and other helpers' commands run on. Linux has no macOS sandbox, so
         # there the marks travel in an environment variable.
         mac, started = sys.platform == 'darwin', []
-        with tempfile.TemporaryDirectory(dir='/tmp') as folder, tempfile.TemporaryDirectory(dir='/tmp') as beats, contextlib.ExitStack() as stack:
+        # Beats live in copy staging, the only shared place read-only commands may write (#1933).
+        with tempfile.TemporaryDirectory(dir='/tmp') as folder, tempfile.TemporaryDirectory(dir='/tmp', prefix='cloudroom.') as beats, contextlib.ExitStack() as stack:
             folder, beats = Path(os.path.realpath(folder)), Path(os.path.realpath(beats))
             if not mac:
                 def covered(pid, names):
@@ -593,7 +1108,7 @@ class MacJobTests(unittest.TestCase):
                     return False
                 listing = lambda: [int(entry) for entry in os.listdir('/proc') if entry.isdigit()]
                 stack.enter_context(mock.patch.object(preview, 'sandbox_checks', lambda: (listing, covered)))
-                stack.enter_context(mock.patch.object(preview, 'read_only', lambda data, *marks: ['/usr/bin/env', 'CLOUDROOM_TEST_MARKS=' + ' '.join(marks)]))
+                stack.enter_context(mock.patch.object(preview, 'read_only', lambda data, temp, *marks: ['/usr/bin/env', 'CLOUDROOM_TEST_MARKS=' + ' '.join(marks)]))
                 stack.enter_context(mock.patch.object(preview.MacJobs, 'refusal', lambda *_: None))
                 stack.enter_context(mock.patch.object(preview.MacJobs, 'containable', lambda *_: True))
             stack.enter_context(mock.patch.object(preview, 'review', lambda *_: None))
@@ -638,7 +1153,7 @@ class MacJobTests(unittest.TestCase):
                 # command (a dev build), and on a Mac another sandbox.
                 other = f"perl -e '{loop}' {beats}/"
                 for marks, name in (((jobs.mark, jobs.mark + '.0', jobs.mark + '.0.job'), 'old'), (('other.read-only', 'other.read-only.job'), 'other')):
-                    started.append(subprocess.Popen([*preview.read_only(folder, *marks), 'sh', '-c', other + name]))
+                    started.append(subprocess.Popen([*preview.read_only(folder, beats, *marks), 'sh', '-c', other + name]))
                 if mac:
                     started.append(subprocess.Popen(['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny mach-lookup)', 'sh', '-c', other + 'denies-all']))
                 # Full keeps what it leaves running; read-only ends it all with the command.
@@ -646,6 +1161,10 @@ class MacJobTests(unittest.TestCase):
                 self.assertEqual(running('full-group', 'full-left'), [True, True])
                 self.assertEqual(run(leaves('read', 'chain')), 0)
                 self.assertEqual(running('read-group', 'read-left', 'read-chain'), [False] * 3)
+                # #1933: each read-only command writes in its own temp folder, removed once it ends.
+                self.assertEqual(run(f'touch "$TMPDIR/x" && echo "$TMPDIR" > {beats}/temp'), 0)
+                temp = (beats / 'temp').read_text().strip()
+                self.assertTrue(temp.startswith(f"{Path('/tmp').resolve()}/cloudroom-tmp.") and not os.path.exists(temp))
                 # A running read-only command survives another one's end and the check that ends what earlier runs left.
                 first = start('first')
                 self.assertEqual(run('true'), 0)
@@ -710,7 +1229,7 @@ class MacJobTests(unittest.TestCase):
         jobs, job = preview.MacJobs(Path('/unused')), {'id': 'job', 'command': 'make', 'write': True,
                                                      'cwd': '~/code/' + './' * 100 + '../' * 30 + str(home).lstrip('/') + '/temp/b'}
         jobs.wanted = {'core'}
-        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.object(preview, 'TEMP_FOLDERS', (str(home / 'temp-link'),)), \
+        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.object(preview, 'PRIVATE_TMP', str(home / 'temp-link')), \
                 mock.patch.object(preview.sys, 'platform', 'darwin'), mock.patch.object(preview.subprocess, 'Popen', popup), \
                 mock.patch.object(jobs, 'closed', return_value=('ask', None)), mock.patch.object(preview, 'mac_level', return_value='ask'):
             self.assertIsNone(jobs.refusal(SimpleNamespace(key='core'), job))
@@ -813,13 +1332,15 @@ class MacJobTests(unittest.TestCase):
                                            'stdin': data.hex(), 'copy': {'name': name, 'to': to, 'staged': staged}})
                 out = bytes.fromhex(results[-1]['stdout']).decode().strip()
                 return results[-1]['code'], out.splitlines()[-1] if out else '', bytes.fromhex(results[-1]['stderr']).decode()
+            sha = lambda data: hashlib.sha256(data).hexdigest().encode()  # A staged push's input.
             with mock.patch.dict(os.environ, {'HOME': str(home)}), mock.patch.object(preview, 'review', lambda *_: None):
                 # Other files, a hard link that carries data, and a file through a link: none of it lands.
-                self.assertIn('held other files', push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2])
+                self.assertEqual(sorted(push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2]
+                                        .split('held other files, so nothing was copied: ')[1].split()), ['.zshrc', 'Library', 'notes.txt'])
                 self.assertNotEqual(push(archive(('notes', None), ('notes/h', b'x', (tarfile.LNKTYPE, '.zshrc'))), 'notes', '~')[0], 0)
                 self.assertNotEqual(push(archive(('link', None, (tarfile.SYMTYPE, str(outside))), ('link/x', b'x')), 'link', '~')[0], 0)
-                # Two items, one of them named like a line of the other's name, are two items.
-                self.assertIn('held other files', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
+                # Two items, one of them named like a line of the other's name, hold no item by that name.
+                self.assertIn('did not hold a\nb', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
                 self.assertEqual(((home / '.zshrc').read_text(), sorted(path.name for path in outside.iterdir())), ('mine', ['victim']))
                 self.assertFalse((folder / 'ran').exists() or (home / 'Library/LaunchAgents/x.plist').exists() or (home / 'notes.txt').exists())
                 # Into the home folder, again (a file replaces), under a new name, and that name again.
@@ -849,11 +1370,47 @@ class MacJobTests(unittest.TestCase):
                 data = archive(('proj', None), ('proj/a', b'new'), ('proj/b', b'b', 0o600))
                 (staged / '00000').write_bytes(data[:50])
                 (staged / '00001').write_bytes(data[50:])
-                self.assertEqual(push(b'', 'proj', '~/', str(staged))[:2], (0, f'{home}/proj'))
+                (staged / '0').write_bytes(archive(('proj', None), ('proj/x', b'x')))  # Not a piece, so never read.
+                self.assertEqual(push(sha(data), 'proj', '~/', str(staged))[:2], (0, f'{home}/proj'))
                 self.assertEqual({path.name: path.read_text() for path in (home / 'proj').iterdir()}, {'a': 'new', 'b': 'b', 'keep': 'keep'})
                 # A replaced file keeps its private modes; a new one gets the Mac's, not the sandbox's; the folder keeps all.
                 self.assertEqual([(home / 'proj' / name).stat().st_mode & 0o7777 for name in ('a', 'b', '')], [0o600, 0o644, 0o1744])
                 self.assertFalse(staged.exists())
+                # Security fix: read-only commands from any sandbox may change a staged copy after its sandbox checked it, so
+                # the Mac reads the pieces itself and unpacks only what still matches. A piece rewritten, swapped for a link
+                # even to the same bytes, a FIFO, hard-linked, or missing, a SHA-256 not in lowercase hex, or over the size
+                # limit places nothing.
+                payload = os.urandom(300_000)  # Over a pipe's buffer, so the helper's feed waits for the unpack.
+                data = archive(('big', None), ('big/a', payload))
+                (folder / 'same').write_bytes(data)
+                for change, sent, limit in ((lambda: (staged / '00000').write_bytes(archive(('big', None), ('big/a', b'b'))), sha(data), None),
+                                            (lambda: ((staged / '00000').unlink(), (staged / '00000').symlink_to(folder / 'same')), sha(data), None),
+                                            (lambda: os.mkfifo(staged / '00001'), sha(data), None),
+                                            (lambda: os.link(staged / '00000', staged / '.link'), sha(data), None),
+                                            (lambda: (staged / '00000').rename(staged / '00001'), sha(data), None),
+                                            (lambda: None, sha(data).upper(), None), (lambda: None, sha(data), len(data) - 1)):
+                    staged.mkdir()
+                    (staged / '00000').write_bytes(data)
+                    change()
+                    with mock.patch.object(preview, 'STAGED_MAX', limit or preview.STAGED_MAX):
+                        self.assertEqual(push(sent, 'big', '~/', str(staged))[::2], (126, preview.STAGED_CHANGED))
+                    shutil.rmtree(staged)  # As the sandbox's room-cli does after a refusal.
+                # The unpack gets the helper's own unnamed copy, which no later change to the staging reaches.
+                staged.mkdir()
+                (staged / '00000').write_bytes(data)
+                with preview.staged_archive(str(staged), sha(data).hex(), str(folder)) as copied:
+                    (staged / '00000').write_bytes(b'changed')
+                    self.assertEqual((copied.read(), list(folder.glob('.staged.*'))), (data, []))
+                # An older room-cli sends no SHA-256: refused at Ask first before its popup, and still placed at Full.
+                preview.save(folder / 'config.json', {'macAccess': 'ask'})
+                with mock.patch.object(preview.sys, 'platform', 'darwin'), mock.patch.object(jobs, 'approve', return_value=False) as approve:
+                    ask = lambda sent: jobs.refusal(core, {'id': 'ask', 'stdin': sent, 'copy': {'name': 'big', 'to': '~/', 'staged': str(staged)}})
+                    self.assertEqual((ask(''), approve.call_count), (preview.STAGED_UNCHECKED, 0))
+                    self.assertEqual((ask(sha(data).hex())[:34], approve.call_count), ('The user did not approve this comm', 1))
+                preview.save(folder / 'config.json', {'macAccess': 'full'})
+                (staged / '00000').write_bytes(data)
+                self.assertEqual(push(b'', 'big', '~/', str(staged))[:2], (0, f'{home}/big'))
+                self.assertEqual(((home / 'big/a').read_bytes() == payload, staged.exists(), list(folder.glob('.staged.*'))), (True, False, []))
                 # Also when one hard-linked file replaces both, so the private one can't turn public through the link.
                 self.assertEqual(push(archive(('proj', None), ('proj/b', b'new'), ('proj/a', b'', (tarfile.LNKTYPE, 'proj/b'))), 'proj', '~')[0], 0)
                 self.assertEqual([(home / 'proj' / name).stat().st_mode & 0o777 for name in ('a', 'b')], [0o600, 0o644])
@@ -889,16 +1446,19 @@ class MacJobTests(unittest.TestCase):
                 mock.patch.object(preview.subprocess, 'Popen', Popup):
             real, jobs, core = os.path.realpath(folder), preview.MacJobs(Path('/unused')), SimpleNamespace(key='core')
             copy = {'id': 'copy', 'command': 'touch ~/.zshrc', 'cwd': '/', 'stdin': '1f8b', 'copy': {'name': 'a\nb', 'to': '~'}}
-            with mock.patch.object(preview, 'TEMP_FOLDERS', ()):  # On macOS this test's folder is a temp folder.
+            with mock.patch.object(preview, 'PRIVATE_TMP', ''):  # On macOS this test's folder can be in /tmp.
                 self.assertIsNone(preview.as_copy(copy))
             self.assertEqual((copy['cwd'], copy['write'], copy['sandbox']), (None, True, False))
             self.assertTrue(copy['command'].startswith(f"b={real}; n='a\nb'; to='{real}/a\nb'; s=; "))
             self.assertTrue(jobs.approve(core, copy))
             self.assertTrue(jobs.approve(core, {'id': 'raw', 'command': 'cat /tmp/x/* | tar -xzf - -C ~', 'write': True, 'stdin': '1f8b00'}))
-            with mock.patch.object(preview, 'TEMP_FOLDERS', (real,)):
+            with mock.patch.object(preview, 'PRIVATE_TMP', real):
                 temp = {'copy': {'name': 'x', 'to': folder + '/'}}
                 self.assertIsNone(preview.as_copy(temp))
                 self.assertTrue(temp['write'] and temp['sandbox'])
+                self.assertIn('mktemp -d "$b/cloudroom.XXXXXX"', temp['command'])  # Where READ_ONLY lets it unpack (#1933).
+                odd = {'copy': {'name': 'x', 'to': folder + '/ſh-thd-1/new/'}}  # By identity, never by name (#1933).
+                self.assertTrue(preview.as_copy(odd) is None and odd['sandbox'])
             self.assertEqual(preview.as_copy({'copy': {'name': 'x', 'to': '~', 'staged': '/tmp/cloudroom.a/..'}}),
                              'This copy has a name or place the Mac cannot use, so nothing was copied.')
         self.assertEqual(shown[0], 'A cloud agent wants to copy a file or folder to your Mac.\n\nCopy to: ~/a\\nb\n\nOnly this one item is copied. '

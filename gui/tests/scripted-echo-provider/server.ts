@@ -1,3 +1,3 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
-export default function scriptedEchoProvider(_Room: BbPluginApi): void {}
+export default function scriptedEchoProvider(_Room: RoomPluginApi): void {}

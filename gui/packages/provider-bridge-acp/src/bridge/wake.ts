@@ -2,7 +2,7 @@ import { extractAcpContentText } from "../wire.js";
 import type { AcpContentBlock } from "../wire.js";
 
 /** An agent-started turn closes after this long without an update: ACP has no "done" signal for one. */
-const QUIET_MS = 30_000;
+const QUIET_MS = 120_000;
 /** A running command or a waiting question holds it open, for at most this long without an update. */
 const HELD_MS = 600_000;
 /** Output this soon after a prompt ended is that prompt's leftover, not new work. */
@@ -42,6 +42,8 @@ export interface AcpWake {
   promptEnded(): void;
   /** The turn ended, or a prompt took it over. */
   end(): void;
+  /** A prompt failed or was stopped, so stray late output must not reopen the thread. */
+  disarm(): void;
 }
 
 /**
@@ -112,6 +114,12 @@ export function createAcpWake(hooks: AcpWakeHooks): AcpWake {
       promptEndedAt = Date.now();
     },
     end() {
+      clearTimeout(timer);
+      timer = undefined;
+      runningCalls.clear();
+    },
+    disarm() {
+      promptEndedAt = undefined;
       clearTimeout(timer);
       timer = undefined;
       runningCalls.clear();

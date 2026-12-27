@@ -1,12 +1,12 @@
 import type { ThreadEvent } from "@cloudroom/domain";
 import {
-  THREAD_DELTA_NOTIFICATION_METHOD,
-  threadDeltaNotificationParamsSchema,
-} from "../thread-delta.js";
-import {
   createDeltaAssembler,
   type DeltaAssembler,
 } from "../assembler/delta-assembler.js";
+import {
+  THREAD_DELTA_NOTIFICATION_METHOD,
+  threadDeltaNotificationParamsSchema,
+} from "../thread-delta.js";
 
 export interface CapturedBridgeNotification {
   method?: string;
@@ -32,12 +32,11 @@ export function createBridgeDeltaEventCollector(
         message.params,
       );
       if (!parsed.success) {
+        const issues = parsed.error.issues
+          .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+          .join("; ");
         throw new Error(
-          `Invalid thread/delta notification: ${parsed.error.issues
-            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-            .join(
-              "; ",
-            )} (params: ${JSON.stringify(message.params)?.slice(0, 400)})`,
+          `Invalid thread/delta notification: ${issues} (params: ${JSON.stringify(message.params)?.slice(0, 400)})`,
         );
       }
       return assembler.assemble({
@@ -53,7 +52,7 @@ export function assembleCapturedThreadEvents(
   providerId = "pi",
 ): ThreadEvent[] {
   const collector = createBridgeDeltaEventCollector(providerId);
-  return messages.flatMap((message) => collector.assembleMessage(message));
+  return messages.flatMap((msg) => collector.assembleMessage(msg));
 }
 
 export function toConformanceMessages(): never {

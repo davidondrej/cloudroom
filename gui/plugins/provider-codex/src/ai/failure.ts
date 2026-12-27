@@ -1,4 +1,4 @@
-import type { ExperimentalAiServiceErrorCode } from "@get-bb/plugin-sdk/ai-services";
+import type { ExperimentalAiServiceErrorCode } from "@cloudroom/plugin-sdk/ai-services";
 
 export class AiServiceFailure extends Error {
   readonly code: ExperimentalAiServiceErrorCode;
@@ -26,8 +26,9 @@ export function toAiServiceFailure(error: unknown): {
     return { ok: false, code: error.code, message: error.message };
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (error instanceof Error && error.name === "AbortError") {
-    return { ok: false, code: "timeout", message };
-  }
-  return { ok: false, code: "request_failed", message };
+  const code: ExperimentalAiServiceErrorCode =
+    error instanceof Error && error.name === "AbortError"
+      ? "timeout"
+      : "request_failed";
+  return { ok: false, code, message };
 }

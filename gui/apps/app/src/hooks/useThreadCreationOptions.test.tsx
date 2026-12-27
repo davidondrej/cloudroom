@@ -6,25 +6,37 @@ import type {
   SystemProviderStatesResponse,
 } from "@cloudroom/server-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import type { ProviderModelCatalogScope } from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
-import { hostsQueryKey, systemProvidersQueryKey } from "./queries/query-keys";
-import { getProjectScopedStorageKey } from "@/lib/project-scoped-storage";
-import { useThreadCreationOptions } from "./useThreadCreationOptions";
+import {
+  hostsQueryKey,
+  systemConfigQueryKey,
+  systemProvidersQueryKey,
+} from "./queries/query-keys";
+import { getProjectScopedStorageKey } from "@/lib/settings/storage";
+import {
+  selectPreferredReadyProvider,
+  useThreadCreationOptions,
+} from "./useThreadCreationOptions";
 import {
   providerListCacheKey,
   writeCachedProviderList,
-} from "@/lib/provider-list-cache";
+} from "@/lib/settings/caches";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 
 const PROJECT_ID = "proj_prompt_defaults";
 const GLOBAL_PROVIDER_ID = "global-provider";
 const PROJECT_PROVIDER_ID = "project-provider";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
+    cloudroom: {
+      status: vi.fn(),
+      claudeAuth: vi.fn(),
+      codexAuth: vi.fn(),
+    },
     system: {
       executionOptions: vi.fn(),
       providerStates: vi.fn(),
@@ -291,11 +303,12 @@ afterEach(() => {
   cleanup();
   window.localStorage.clear();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("useThreadCreationOptions", () => {
   it("keeps the selected remembered provider branded while models load", () => {
-    window.localStorage.setItem("bb.promptbox.provider", "codex");
+    window.localStorage.setItem("room.promptbox.provider", "codex");
     writeCachedProviderList(
       providerListCacheKey({ environmentId: null, hostId: null }),
       rememberedProviders(),
@@ -318,7 +331,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("does not switch away from a provider when its failed plugin response arrives", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", "codex");
+    window.localStorage.setItem("room.promptbox.provider", "codex");
     writeCachedProviderList(
       providerListCacheKey({ environmentId: null, hostId: null }),
       rememberedProviders(),
@@ -499,7 +512,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("applies a fork provider, model, and reasoning seed atomically", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -547,9 +560,9 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("migrates legacy model preferences without leaking them to another provider", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
-    window.localStorage.setItem("bb.promptbox.model", "global-remembered");
-    window.localStorage.setItem("bb.promptbox.reasoning", "medium");
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.model", "global-remembered");
+    window.localStorage.setItem("room.promptbox.reasoning", "medium");
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -568,7 +581,7 @@ describe("useThreadCreationOptions", () => {
       expect(result.current.selectedModel).toBe("project-default");
       expect(result.current.reasoningLevel).toBe("high");
     });
-    expect(window.localStorage.getItem("bb.promptbox.model")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.model")).toBeNull();
 
     act(() => {
       result.current.setSelectedProviderId(GLOBAL_PROVIDER_ID);
@@ -580,7 +593,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("restores each provider's model and reasoning selection", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -716,7 +729,7 @@ describe("useThreadCreationOptions", () => {
       expect(result.current.selectedModel).toBe("global-remembered");
       expect(result.current.reasoningLevel).toBe("medium");
     });
-    expect(window.localStorage.getItem("bb.promptbox.model")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.model")).toBeNull();
   });
 
   it("preserves a model's nested provider route for the picker", async () => {
@@ -752,26 +765,26 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("routes root-composer provider discovery through the selected project host", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
-    window.localStorage.setItem("bb.promptbox.model", "global-model");
-    window.localStorage.setItem("bb.promptbox.service-tier", "default");
-    window.localStorage.setItem("bb.promptbox.reasoning", "high");
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.model", "global-model");
+    window.localStorage.setItem("room.promptbox.service-tier", "default");
+    window.localStorage.setItem("room.promptbox.reasoning", "high");
     window.localStorage.setItem(
-      "bb.promptbox.permission-mode",
+      "room.promptbox.permission-mode",
       "workspace-write",
     );
     window.localStorage.setItem(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "host:global-host:worktree",
     );
 
-    setProjectScopedValue("bb.promptbox.provider", PROJECT_PROVIDER_ID);
-    setProjectScopedValue("bb.promptbox.model", "project-model");
-    setProjectScopedValue("bb.promptbox.service-tier", "fast");
-    setProjectScopedValue("bb.promptbox.reasoning", "low");
-    setProjectScopedValue("bb.promptbox.permission-mode", "readonly");
+    setProjectScopedValue("room.promptbox.provider", PROJECT_PROVIDER_ID);
+    setProjectScopedValue("room.promptbox.model", "project-model");
+    setProjectScopedValue("room.promptbox.service-tier", "fast");
+    setProjectScopedValue("room.promptbox.reasoning", "low");
+    setProjectScopedValue("room.promptbox.permission-mode", "readonly");
     setProjectScopedValue(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "host:project-host:local",
     );
 
@@ -934,10 +947,10 @@ describe("useThreadCreationOptions", () => {
       result.current.setEnvironmentSelectionValue("host:project-host:worktree");
     });
 
-    expect(window.localStorage.getItem("bb.promptbox.environment")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.environment")).toBeNull();
     expect(
       window.localStorage.getItem(
-        getProjectScopedStorageKey("bb.promptbox.environment", PROJECT_ID),
+        getProjectScopedStorageKey("room.promptbox.environment", PROJECT_ID),
       ),
     ).toBe("host:project-host:worktree");
   });
@@ -945,7 +958,7 @@ describe("useThreadCreationOptions", () => {
   it("migrates a stored legacy worktree selection to the worktree provider", () => {
     const { wrapper } = createQueryClientTestHarness();
     window.localStorage.setItem(
-      getProjectScopedStorageKey("bb.promptbox.environment", PROJECT_ID),
+      getProjectScopedStorageKey("room.promptbox.environment", PROJECT_ID),
       "host:project-host:worktree",
     );
 
@@ -1103,7 +1116,7 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("marks a definitive missing component-local model fallback as explicit", async () => {
+  it("keeps the thread model even when the list drops it and effort changes", async () => {
     const { wrapper } = createQueryClientTestHarness();
     const { result } = renderHook(
       () =>
@@ -1119,12 +1132,16 @@ describe("useThreadCreationOptions", () => {
     );
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("global-model");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelCatalogIsVerified).toBe(true);
+      expect(result.current.selectedModel).toBe("claude-mythos-5");
+      expect(result.current.activeModel).toBeUndefined();
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
+    act(() => result.current.setReasoningLevel("medium"));
+    expect(result.current.executionInputSources.model).toBeUndefined();
   });
 
-  it("overrides a stale project model default when creating a new thread", async () => {
+  it("keeps an unlisted project default when creating a new thread", async () => {
     const { wrapper } = createQueryClientTestHarness();
     const { result } = renderHook(
       () =>
@@ -1140,8 +1157,9 @@ describe("useThreadCreationOptions", () => {
     );
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("global-model");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelCatalogIsVerified).toBe(true);
+      expect(result.current.selectedModel).toBe("removed-project-default");
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
   });
 
@@ -1171,7 +1189,7 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("keeps a stored model through a cold-cache probe and recovers only once it lands", async () => {
+  it("keeps an exact context variant through a cold-cache probe", async () => {
     let resolveOptions: (
       value: SystemExecutionOptionsResponse,
     ) => void = () => {};
@@ -1180,14 +1198,21 @@ describe("useThreadCreationOptions", () => {
         resolveOptions = resolve;
       }),
     );
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper, queryClient } = createQueryClientTestHarness();
+    queryClient.setQueryData(["cloudroom-connection"], {
+      harnesses: [{
+        id: "claude-code",
+        models: ["opus", "claude-opus-5-6"].map((model) => ({ model, reasoning_levels: ["high"] })),
+      }],
+    });
     const { result } = renderHook(
       () =>
         useThreadCreationOptions({
           scope: "component-local",
+          cloud: true,
           resetKey: "thr_claude_preload",
           initialProviderId: "claude-code",
-          initialModel: "claude-mythos-5",
+          initialModel: "claude-opus-5-6[1m]",
           initialReasoningLevel: "high",
           initialPermissionMode: "full",
         }),
@@ -1195,7 +1220,7 @@ describe("useThreadCreationOptions", () => {
     );
 
     expect(result.current.modelOptions).toEqual([]);
-    expect(result.current.selectedModel).toBe("claude-mythos-5");
+    expect(result.current.selectedModel).toBe("claude-opus-5-6[1m]");
     expect(result.current.executionInputSources.model).toBeUndefined();
 
     act(() => {
@@ -1203,8 +1228,11 @@ describe("useThreadCreationOptions", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("claude-opus-4-8[1m]");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelOptions.map((m) => m.label)).toEqual([
+        "Opus 5.6 (1M)", "Opus 4.8 (1M)", "Sonnet 5", "Opus 5.6",
+      ]);
+      expect(result.current.selectedModel).toBe("claude-opus-5-6[1m]");
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
   });
 
@@ -1278,7 +1306,7 @@ describe("useThreadCreationOptions", () => {
 
   it("latches the initial ready provider instead of resolving it again after a machine switch", async () => {
     window.localStorage.setItem(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "provider:project-checkout",
     );
     vi.mocked(sdk.system.providerStates).mockImplementation(async (args) =>
@@ -1338,6 +1366,171 @@ describe("useThreadCreationOptions", () => {
     );
   });
 
+  it("offers a self-hosted Core's Hermes models for Cloud, or its default when it lists none", async () => {
+    const levels = ["none", "low", "medium", "high", "xhigh", "max"];
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [makeProviderInfo({ id: "acp-hermes-agent" })],
+      models: [
+        {
+          ...claudeExecutionOptionsResponse().models[0]!,
+          id: "mac/only",
+          model: "mac/only",
+        },
+      ],
+    });
+    const status = (models?: unknown) =>
+      new Response(
+        JSON.stringify({
+          ready: true,
+          selfHosted: true,
+          projectId: null,
+          repository: null,
+          model: null,
+          error: null,
+          harnesses: [{ id: "hermes", reasoning_levels: levels, models }],
+        }),
+      );
+    const fetchMock = vi.fn(async () =>
+      status([{ model: "vps/a", reasoning_levels: levels }]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const args = {
+      cloud: true,
+      scope: "component-local" as const,
+      resetKey: "hermes",
+      initialProviderId: "acp-hermes-agent",
+    };
+    const first = renderHook(() => useThreadCreationOptions(args), {
+      wrapper: createQueryClientTestHarness().wrapper,
+    });
+    await waitFor(() => {
+      expect(
+        first.result.current.modelOptions.map((option) => option.value),
+      ).toEqual(["vps/a"]);
+    });
+    expect(first.result.current.selectedModel).toBe("vps/a");
+    expect(first.result.current.reasoningLevel).toBe("medium");
+    first.unmount();
+    // A Core that predates the Hermes catalog still runs its configured default.
+    fetchMock.mockImplementation(async () => status());
+    const second = renderHook(() => useThreadCreationOptions(args), {
+      wrapper: createQueryClientTestHarness().wrapper,
+    });
+    await waitFor(() => {
+      expect(
+        second.result.current.modelOptions.map((option) => option.value),
+      ).toEqual(["default"]);
+    });
+    expect(second.result.current.selectedModel).toBe("default");
+  });
+
+  it("keeps self-hosted Cloud Hermes selected when the Mac lists Hermes only on request", async () => {
+    vi.mocked(sdk.system.executionOptions).mockImplementation(
+      async (query) => ({
+        ...claudeExecutionOptionsResponse(),
+        providers: [
+          ...claudeExecutionOptionsResponse().providers,
+          ...(query?.providerId === "acp-hermes-agent"
+            ? [makeProviderInfo({ id: "acp-hermes-agent" })]
+            : []),
+        ],
+      }),
+    );
+    const hermes = { model: "vps/a", reasoning_levels: ["medium"] };
+    const status = {
+      ready: true,
+      selfHosted: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      error: null,
+      harnesses: [
+        { id: "hermes", reasoning_levels: ["medium"], models: [hermes] },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(status))),
+    );
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          cloud: true,
+          scope: "component-local",
+          resetKey: "hermes-missing",
+          initialProviderId: "acp-hermes-agent",
+        }),
+      { wrapper: createQueryClientTestHarness().wrapper },
+    );
+    await waitFor(() => {
+      expect(sdk.system.executionOptions).toHaveBeenCalled();
+      expect(result.current.modelOptions.map((option) => option.value)).toEqual(
+        ["vps/a"],
+      );
+    });
+    expect(result.current.selectedProviderId).toBe("acp-hermes-agent");
+  });
+
+  it("offers a self-hosted Core's configured Pi provider and model first for Cloud", async () => {
+    const pc = (model: string) => ({
+      ...claudeExecutionOptionsResponse().models[0]!,
+      id: model,
+      model,
+      isDefault: false,
+    });
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [makeProviderInfo({ id: "pi" })],
+      models: [pc("pc/a"), pc("pc/b")],
+    });
+    const status = {
+      ready: true,
+      selfHosted: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      error: null,
+      harnesses: [
+        { id: "pi", model: "vps-model", provider: "vps", reasoning_levels: ["none", "medium"] },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(status))),
+    );
+    const { wrapper } = createQueryClientTestHarness();
+    const args = { scope: "new-thread" as const, initialProviderId: "pi" };
+    const cloud = renderHook(
+      () => useThreadCreationOptions({ ...args, cloud: true }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(cloud.result.current.modelOptions.map((option) => option.value)).toEqual(
+        ["vps/vps-model", "pc/a", "pc/b"],
+      );
+    });
+    expect(cloud.result.current.selectedModel).toBe("vps/vps-model");
+    // No model-specific levels: the Core's Pi levels show, and an untouched effort starts on the model's own.
+    expect(cloud.result.current.reasoningOptions.map((option) => option.value)).toEqual(["none", "medium"]);
+    expect(cloud.result.current.reasoningLevel).toBe("medium");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(true);
+    act(() => cloud.result.current.setReasoningLevel("none"));
+    expect(cloud.result.current.reasoningLevel).toBe("none");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(false);
+    act(() => cloud.result.current.setSelectedModel("pc/b"));
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(false);
+    act(() => cloud.result.current.setSelectedModel("vps/vps-model"));
+    act(() => cloud.result.current.setSelectedProviderId("pi"));
+    expect(cloud.result.current.selectedModel).toBe("vps/vps-model");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(true);
+    // The Core-only pick doesn't replace the Pi model Local threads remember.
+    const local = renderHook(() => useThreadCreationOptions(args), { wrapper });
+    await waitFor(() => {
+      expect(local.result.current.selectedModel).toBe("pc/b");
+    });
+  });
+
   it("routes reusable root-composer worktrees through their environment", async () => {
     const { wrapper } = createQueryClientTestHarness();
 
@@ -1364,6 +1557,209 @@ describe("useThreadCreationOptions", () => {
       expect(result.current.executionOptionsRouting).toEqual({
         environmentId: "env-remote",
       });
+    });
+  });
+
+  it("falls back to Codex when Claude is not ready, else Cloudroom Agent", async () => {
+    const visible = (id: string | null | undefined) => id ?? "";
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "unauthenticated" },
+          { providerId: "codex", status: "ready" },
+          { providerId: "cloudroom-agent", status: "ready" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBe("codex");
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "not_installed" },
+          { providerId: "codex", status: "unauthenticated" },
+          { providerId: "cloudroom-agent", status: "unauthenticated" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBe("cloudroom-agent");
+
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    vi.mocked(sdk.system.providerStates).mockResolvedValue({
+      providers: [
+        { ...readyProviderStates("claude-code").providers[0]!, status: "unauthenticated" },
+        { ...readyProviderStates("codex").providers[0]!, status: "unauthenticated" },
+        { ...readyProviderStates("cloudroom-agent").providers[0]!, status: "ready" },
+      ],
+    });
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("cloudroom-agent");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
+    });
+  });
+
+  it("preserves generalSettings.defaultProviderId instead of overriding it with the fallback", async () => {
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+      ],
+    });
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    queryClient.setQueryData(systemConfigQueryKey(), {
+      primaryHostId: "host-1",
+      generalSettings: {
+        defaultProviderId: "claude-code",
+        hiddenProviderIds: [],
+      },
+    });
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("claude-code");
+    });
+    expect(sdk.system.providerStates).not.toHaveBeenCalled();
+  });
+
+  it("uses Cloud auth instead of local providerStates when resolving default for Cloud target", async () => {
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    vi.mocked(sdk.cloudroom.status).mockResolvedValue({
+      ready: true,
+      selfHosted: false,
+      signingIn: false,
+      account: { id: "acct_1", email: "user@example.com" },
+    } as Awaited<ReturnType<typeof sdk.cloudroom.status>>);
+    vi.mocked(sdk.cloudroom.claudeAuth).mockResolvedValue({
+      state: "missing",
+      email: null,
+      plan: null,
+      message: null,
+      login_id: null,
+      verification_url: null,
+      user_code: null,
+    });
+    vi.mocked(sdk.cloudroom.codexAuth).mockResolvedValue({
+      state: "connected",
+      email: null,
+      plan: null,
+      message: null,
+      login_id: null,
+      verification_url: null,
+      user_code: null,
+    });
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          cloud: true,
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("codex");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
+    });
+    expect(sdk.system.providerStates).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to or latches Cloudroom Agent while readiness is pending, unknown, or empty (#4)", async () => {
+    const visible = (id: string | null | undefined) => id ?? "";
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "unknown" },
+          { providerId: "cloudroom-agent", status: "ready" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBeUndefined();
+    expect(
+      selectPreferredReadyProvider({
+        providers: [{ providerId: "cloudroom-agent", status: "unauthenticated" }],
+        visibleProvider: visible,
+      }),
+    ).toBeUndefined();
+
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    let resolveStates: (value: SystemProviderStatesResponse) => void = () => {};
+    vi.mocked(sdk.system.providerStates).mockReturnValueOnce(
+      new Promise<SystemProviderStatesResponse>((resolve) => {
+        resolveStates = resolve;
+      }),
+    );
+
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+
+    // While providerStates is still pending, stay on Claude (matching loaded models) instead of jumping to Cloudroom Agent.
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("claude-code");
+    });
+    expect(result.current.executionInputSources.providerId).toBeUndefined();
+
+    // Once providerStates resolves with definite unauthenticated Claude, then fall back to Cloudroom Agent.
+    act(() => {
+      resolveStates({
+        providers: [
+          { ...readyProviderStates("claude-code").providers[0]!, status: "unauthenticated" },
+          { ...readyProviderStates("cloudroom-agent").providers[0]!, status: "ready" },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("cloudroom-agent");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
     });
   });
 });

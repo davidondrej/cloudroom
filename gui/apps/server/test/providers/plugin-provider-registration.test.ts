@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   validatePluginProviderDeclaration,
   type NormalizedPluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
+import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
 import { loadFirstPartyProviderDeclarations } from "../helpers/provider-registry.js";
 
@@ -88,6 +88,7 @@ describe("buildPluginProviderRegistration", () => {
     expect(registration.serverCapabilities).toStrictEqual({
       reasoningLevels: ["low", "medium", "high"],
       fork: "checkpoint",
+      resumesInNewFolder: false,
       supportsManualCompaction:
         normalized.capabilities.supportsManualCompaction,
     });
@@ -183,7 +184,7 @@ describe("buildPluginProviderRegistration", () => {
             },
           ],
         },
-        env: { passthrough: ["BB_MY_AGENT_EXECUTABLE"] },
+        env: { passthrough: ["ROOM_MY_AGENT_EXECUTABLE"] },
         deriveProviderOptions: (context) => ({
           memory: context.settings.memoryEnabled !== false,
           plan: context.promptMode === "plan",
@@ -203,7 +204,7 @@ describe("buildPluginProviderRegistration", () => {
       }),
     ).toStrictEqual({ memory: false, plan: true, thread: "thr_1" });
     expect(registration.envPassthrough).toStrictEqual([
-      "BB_MY_AGENT_EXECUTABLE",
+      "ROOM_MY_AGENT_EXECUTABLE",
     ]);
     expect(registration.fallbackModels).toStrictEqual([
       {
@@ -373,6 +374,11 @@ describe("buildPluginProviderRegistration", () => {
         icon: undefined,
       },
       {
+        id: "acp-dsh",
+        logoUrl: "/api/v1/system/providers/acp-dsh/logo",
+        icon: undefined,
+      },
+      {
         id: "acp-grok",
         logoUrl: "/api/v1/system/providers/acp-grok/logo",
         icon: undefined,
@@ -425,7 +431,7 @@ describe("buildPluginProviderRegistration", () => {
     ]);
   });
 
-  it("keeps Claude Code's finished turns flat and collapses every other first-party provider", async () => {
+  it("collapses finished turns for every first-party provider", async () => {
     const declarations = await loadFirstPartyProviderDeclarations();
     const projected = [...declarations.entries()].flatMap(([pluginId, list]) =>
       list.map((declared) => {
@@ -441,11 +447,12 @@ describe("buildPluginProviderRegistration", () => {
     );
     expect(Object.fromEntries(projected)).toStrictEqual({
       codex: "collapse",
-      "claude-code": "flat",
+      "claude-code": "collapse",
       pi: "collapse",
       "acp-cursor": "collapse",
       "acp-opencode": "collapse",
       "acp-omp": "collapse",
+      "acp-dsh": "collapse",
       "acp-grok": "collapse",
       "acp-fx": "collapse",
       "acp-hermes-agent": "collapse",

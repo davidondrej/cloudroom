@@ -2,7 +2,7 @@ import type {
   PluginProviderCapabilities,
   PluginProviderDeclaration,
   PluginProviderStrings,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { ACP_FAMILY, type AcpAgentDefinition } from "./agents.js";
 
 const ACP_BASE_CAPABILITIES: PluginProviderCapabilities = {
@@ -25,7 +25,7 @@ const DEFAULT_FORK = "none" as const;
 
 // Grok (#1160), Cursor and Antigravity report a signed-out CLI as auth_required:
 // the picker offers its login, then restarts discovery once the user signed in.
-const SIGN_IN_DIALECTS = new Set(["grok", "cursor", "antigravity"]);
+const SIGN_IN_DIALECTS = new Set(["grok", "cursor", "antigravity", "dsh"]);
 function offersSignIn(agent: AcpAgentDefinition): boolean {
   return (
     agent.dialect !== undefined &&
@@ -79,6 +79,10 @@ export function acpProviderDeclaration(
       : { experimental_resolvesNativeRoots: true }),
     experimental_bridgeOptions: {
       ...(agent.dialect === undefined ? {} : { acpDialect: agent.dialect }),
+      acpProviderId: agent.id,
+      // The bridge runs it with the CLI's full path when that folder is off PATH,
+      // like Grok's %USERPROFILE%\.grok\bin on Windows.
+      ...(offersSignIn(agent) ? { acpLoginCommand: agent.signInCommand } : {}),
       ...(agent.parameterizedModelPicker === true
         ? { parameterizedModelPicker: true }
         : {}),
@@ -100,15 +104,34 @@ export function acpProviderDeclaration(
                 ? { npmPackage: agent.installer.npmPackage }
                 : {
                     scriptUrl: agent.installer.scriptUrl,
+                    ...(agent.installer.scriptSha256 === undefined
+                      ? {}
+                      : { scriptSha256: agent.installer.scriptSha256 }),
                     ...(agent.installer.powershellUrl === undefined
                       ? {}
                       : { powershellUrl: agent.installer.powershellUrl }),
+                    ...(agent.installer.powershellSha256 === undefined
+                      ? {}
+                      : { powershellSha256: agent.installer.powershellSha256 }),
                     args: [...(agent.installer.args ?? [])],
+                    ...(agent.installer.powershellArgs === undefined
+                      ? {}
+                      : {
+                          powershellArgs: [...agent.installer.powershellArgs],
+                        }),
+                    ...(agent.installer.windowsNpmPackage === undefined
+                      ? {}
+                      : {
+                          windowsNpmPackage: agent.installer.windowsNpmPackage,
+                        }),
                   },
           }),
       ...(agent.minimumVersion === undefined
         ? {}
         : { acpMinimumVersion: agent.minimumVersion }),
+      ...(agent.pinnedVersion === undefined
+        ? {}
+        : { acpPinnedVersion: agent.pinnedVersion }),
       ...(agent.custom === true ? { customAgent: true } : {}),
       acpLaunchSpec: { ...agent.launch },
     },

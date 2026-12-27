@@ -1,10 +1,12 @@
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 export interface LocalRepo { name: string; path: string; updatedAt: number; remote: string | null }
 
 const MAC_PRIVACY_FOLDERS = new Set(["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"]);
+/** Whether macOS asks the user before an app looks in this folder. */
+export const macAsksFirst = (folder: string) => process.platform === "darwin" && (folder.startsWith("/Volumes/") || MAC_PRIVACY_FOLDERS.has(relative(homedir(), folder).split(sep)[0]!));
 const ROOTS = ["", "code", "Code", "Projects", "projects", "Developer", "dev", "src", "repos", "GitHub", "work"];
 /** Where Visual Studio and GitHub Desktop clone on Windows. A Mac asks before anything reads ~/Documents. */
 const WINDOWS_ROOTS: [string, string][] = process.platform === "win32" ? [["source", "repos"], ["Documents", "GitHub"]] : [];
@@ -54,11 +56,37 @@ export async function repoHome(): Promise<string> {
   return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? join(home, "code");
 }
 
+/** `name` as one folder name (#3919): "/" becomes "-", and "." or ".." becomes "project". Windows also
+ *  forbids \ <>:"|?*, control characters, a trailing dot or space, and device names such as CON. */
+export function cloneFolderName(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const windows = platform === "win32";
+  let safe = name.replace(
+    windows ? /[<>:"/\\|?*\u0000-\u001f]+/gu : /[/\u0000]+/gu,
+    "-",
+  );
+  if (windows) safe = safe.replace(/^\s+|[\s.]+$/gu, "");
+  if (/^\.{0,2}$/u.test(safe)) return "project";
+  return windows && /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/iu.test(safe)
+    ? `project-${safe}`
+    : safe;
+}
+
 /** A free folder for a new clone of `name`: <repo home>/<name>, then <name>-2, <name>-3, and so on. */
-export async function cloneTarget(name: string): Promise<string> {
+export async function cloneTarget(projectName: string): Promise<string> {
   const home = await repoHome();
+  const name = cloneFolderName(projectName);
   for (let n = 1; ; n++) {
     const path = join(home, n === 1 ? name : `${name}-${n}`);
-    if (!(await stat(path).then(() => true, () => false))) return path;
+    // lstat: a dangling link also takes the name.
+    if (
+      !(await lstat(path).then(
+        () => true,
+        () => false,
+      ))
+    )
+      return path;
   }
 }

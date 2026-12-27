@@ -1,4 +1,12 @@
-import { createContext, useContext, type MouseEvent } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  type ForwardedRef,
+  type MouseEvent,
+} from "react";
 import { cn } from "../../lib/utils";
 
 const OVERLAY_TRIGGER_CLASS_NAME = "select-none";
@@ -102,4 +110,50 @@ export function useOverlayCloseFocus(): (event: Event) => void {
     event.preventDefault();
     returnFocus();
   };
+}
+
+/**
+ * True inside a subtree hidden with display: none but kept mounted, such as the
+ * composer while a question waits. An overlay there loses its trigger and jumps
+ * to the window's top-left corner, so popovers and menus close and tooltips
+ * render nothing.
+ */
+export const OverlayTriggerHiddenContext = createContext(false);
+
+/**
+ * React <Activity mode="hidden"> (hidden threads) hides the trigger but not the
+ * portaled content, which then sticks at the window's top-left. Hide Radix's
+ * popper wrapper (callers never style it) in the same commit, and show it again
+ * when the ref re-attaches or the effect re-runs on reveal. Pass the returned
+ * ref to the Radix Content.
+ */
+export function usePopperHiddenWithActivity<T extends HTMLElement>(
+  ref: ForwardedRef<T>,
+) {
+  const wrapperRef = useRef<HTMLElement | null>(null);
+  const setRefs = useCallback(
+    (node: T | null) => {
+      const wrapper = node?.closest<HTMLElement>(
+        "[data-radix-popper-content-wrapper]",
+      );
+      wrapper?.style.removeProperty("display");
+      wrapperRef.current = wrapper ?? null;
+      // Radix's composeRefs, including React 19 ref cleanups.
+      let cleanup: unknown;
+      if (typeof ref === "function") cleanup = ref(node);
+      else if (ref) ref.current = node;
+      return () => {
+        wrapperRef.current = null;
+        if (typeof cleanup === "function") cleanup();
+        else if (typeof ref === "function") ref(null);
+        else if (ref) ref.current = null;
+      };
+    },
+    [ref],
+  );
+  useLayoutEffect(() => {
+    wrapperRef.current?.style.removeProperty("display");
+    return () => wrapperRef.current?.style.setProperty("display", "none");
+  }, []);
+  return setRefs;
 }

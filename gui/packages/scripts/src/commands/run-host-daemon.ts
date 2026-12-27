@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
+import { loadHostDaemonEntrypointConfig } from "@cloudroom/config/host-daemon-entrypoint";
 import {
   ROOM_PROD_HOST_DAEMON_PORT,
   resolvePortFromEnv,
@@ -9,97 +11,60 @@ import {
   type RoomRuntimeMode,
 } from "@cloudroom/config/runtime";
 import { loadServerUrlValue } from "@cloudroom/config/server-url";
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
 import {
   HOST_AUTH_FILE_NAME,
   HOST_ID_FILE_NAME,
   hostDaemonEnrollKeyResponseSchema,
-  type HostDaemonEnrollKeyRequest,
 } from "@cloudroom/host-daemon-contract";
-import { loadHostDaemonEntrypointConfig } from "@cloudroom/config/host-daemon-entrypoint";
-import type { HostDaemonRuntimeEnvironment } from "../lib/host-daemon-runtime.js";
-import { toHostDaemonProcessEnv } from "../lib/host-daemon-runtime.js";
 import { resolveDevHostDaemonPort } from "../lib/dev-restart-utils.js";
+import {
+  toHostDaemonProcessEnv,
+  type HostDaemonRuntimeEnvironment,
+} from "../lib/host-daemon-runtime.js";
 import { pathExists } from "../lib/legacy-dev-data-migration.js";
 import { runScriptProcess } from "../lib/process-helpers.js";
 import { repoRoot, runMainIfEntrypoint } from "../lib/script-entry.js";
 import { waitForServerHealth } from "../lib/wait-for-server-health.js";
 
-interface HostDaemonProcessCommand {
-  args: string[];
-  command: string;
-}
-
-interface CreateAutoJoinRequestArgs {
-  requestedHostId: string | null;
-}
-
-interface ResolveHostDaemonPortArgs {
-  mode: RoomRuntimeMode;
-  requiresExplicitPort: boolean;
-}
-
-function resolveHostDaemonPort(args: ResolveHostDaemonPortArgs): number {
-  if (
-    args.requiresExplicitPort &&
-    process.env.BB_HOST_DAEMON_PORT === undefined
-  ) {
-    throw new Error(
-      "BB_HOST_DAEMON_PORT is required when running a dev extra-host daemon without BB_DATA_DIR. Set it to a port distinct from pnpm dev's host daemon port.",
-    );
-  }
-
-  return resolvePortFromEnv({
-    defaultPort:
-      args.mode === "dev"
-        ? resolveDevHostDaemonPort()
-        : ROOM_PROD_HOST_DAEMON_PORT,
-    env: process.env,
-    name: "BB_HOST_DAEMON_PORT",
-  });
-}
-
-function ensureDevOverridePair(mode: RoomRuntimeMode): void {
-  if (mode !== "dev") {
-    return;
-  }
-
-  const hasDataDirOverride = process.env.BB_DATA_DIR !== undefined;
-  const hasServerUrlOverride = process.env.BB_SERVER_URL !== undefined;
-  if (hasDataDirOverride !== hasServerUrlOverride) {
-    throw new Error(
-      "Dev host-daemon overrides must set both BB_DATA_DIR and BB_SERVER_URL, or neither.",
-    );
-  }
-}
-
 export function resolveHostDaemonRuntimeEnvironment(
   mode: RoomRuntimeMode,
 ): HostDaemonRuntimeEnvironment {
-  ensureDevOverridePair(mode);
-  const usesDefaultDevExtraHost =
-    mode === "dev" && process.env.BB_DATA_DIR === undefined;
-  const devDataDirSuffix = usesDefaultDevExtraHost ? "extra-host" : undefined;
-  const dataDir = resolveRuntimeDataDir({
+  if (mode === "dev") {
+    const hasDir = process.env.ROOM_DATA_DIR !== undefined;
+    const hasUrl = process.env.ROOM_SERVER_URL !== undefined;
+    if (hasDir !== hasUrl) {
+      throw new Error(
+        "Dev host-daemon overrides must set both ROOM_DATA_DIR and ROOM_SERVER_URL, or neither.",
+      );
+    }
+  }
+
+  const isDefaultDevExtra =
+    mode === "dev" && process.env.ROOM_DATA_DIR === undefined;
+  if (isDefaultDevExtra && process.env.ROOM_HOST_DAEMON_PORT === undefined) {
+    throw new Error(
+      "ROOM_HOST_DAEMON_PORT is required when running a dev extra-host daemon without ROOM_DATA_DIR. Set it to a port distinct from pnpm dev's host daemon port.",
+    );
+  }
+
+  const baseDir = resolveRuntimeDataDir({
     env: process.env,
     homeDir: homedir(),
     mode,
     repoRoot: mode === "dev" ? repoRoot : undefined,
   });
-  const hostDaemonEntrypointConfig = loadHostDaemonEntrypointConfig();
+  const port = resolvePortFromEnv({
+    defaultPort:
+      mode === "dev" ? resolveDevHostDaemonPort() : ROOM_PROD_HOST_DAEMON_PORT,
+    env: process.env,
+    name: "ROOM_HOST_DAEMON_PORT",
+  });
+
   return {
-    ...hostDaemonEntrypointConfig,
-    BB_DATA_DIR:
-      devDataDirSuffix === undefined
-        ? dataDir
-        : join(dataDir, devDataDirSuffix),
-    BB_HOST_DAEMON_PORT: String(
-      resolveHostDaemonPort({
-        mode,
-        requiresExplicitPort: usesDefaultDevExtraHost,
-      }),
-    ),
-    BB_SERVER_URL: loadServerUrlValue({
+    ...loadHostDaemonEntrypointConfig(),
+    ROOM_DATA_DIR: isDefaultDevExtra ? join(baseDir, "extra-host") : baseDir,
+    ROOM_HOST_DAEMON_PORT: String(port),
+    ROOM_SERVER_URL: loadServerUrlValue({
       env: process.env,
       homeDir: homedir(),
       mode,
@@ -109,113 +74,89 @@ export function resolveHostDaemonRuntimeEnvironment(
   };
 }
 
-export function resolveHostDaemonProcessCommand(
-  mode: RoomRuntimeMode,
-): HostDaemonProcessCommand {
-  if (mode === "dev") {
-    return {
-      args: [
-        "--conditions=source",
-        "--import",
-        "tsx",
-        "apps/host-daemon/src/index.ts",
-      ],
-      command: process.execPath,
-    };
-  }
-
+export function resolveHostDaemonProcessCommand(mode: RoomRuntimeMode): {
+  command: string;
+  args: string[];
+} {
   return {
-    args: ["apps/host-daemon/dist/index.js"],
     command: process.execPath,
+    args:
+      mode === "dev"
+        ? [
+            "--conditions=source",
+            "--import",
+            "tsx",
+            "apps/host-daemon/src/index.ts",
+          ]
+        : ["apps/host-daemon/dist/index.js"],
   };
 }
 
-async function readPersistedHostId(dataDir: string): Promise<string | null> {
+async function loadSavedHostId(dataDir: string): Promise<string | null> {
   try {
-    const value = (
+    const id = (
       await readFile(join(dataDir, HOST_ID_FILE_NAME), "utf8")
     ).trim();
-    return value.length > 0 ? value : null;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+    return id || null;
+  } catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT")
       return null;
-    }
-    throw error;
+    throw err;
   }
-}
-
-function createAutoJoinRequest(
-  args: CreateAutoJoinRequestArgs,
-): HostDaemonEnrollKeyRequest {
-  const request: HostDaemonEnrollKeyRequest = {};
-  if (args.requestedHostId !== null) {
-    request.hostId = args.requestedHostId;
-  }
-  return request;
 }
 
 export async function maybeAddAutoJoinEnv(
   env: HostDaemonRuntimeEnvironment,
   autoJoin: boolean,
 ): Promise<HostDaemonRuntimeEnvironment> {
-  if (!autoJoin || env.BB_HOST_ENROLL_KEY) {
+  if (!autoJoin || env.ROOM_HOST_ENROLL_KEY) return env;
+  if (await pathExists(join(env.ROOM_DATA_DIR, HOST_AUTH_FILE_NAME)))
     return env;
-  }
 
-  if (await pathExists(join(env.BB_DATA_DIR, HOST_AUTH_FILE_NAME))) {
-    return env;
-  }
+  await waitForServerHealth(env.ROOM_SERVER_URL);
+  const hostId =
+    env.ROOM_HOST_ID?.trim() || (await loadSavedHostId(env.ROOM_DATA_DIR));
 
-  await waitForServerHealth(env.BB_SERVER_URL);
-  const requestedHostId =
-    env.BB_HOST_ID?.trim() || (await readPersistedHostId(env.BB_DATA_DIR));
-
-  // The server only enrolls a caller that proves it runs outside a sandbox.
-  const response = await createCallerProofFetch(fetch)(
-    `${env.BB_SERVER_URL}/internal/hosts/enroll-key`,
+  const res = await createCallerProofFetch(fetch)(
+    `${env.ROOM_SERVER_URL}/internal/hosts/enroll-key`,
     {
-      body: JSON.stringify(createAutoJoinRequest({ requestedHostId })),
-      headers: {
-        "content-type": "application/json",
-      },
       method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(hostId ? { hostId } : {}),
     },
   );
 
-  if (response.status !== 201) {
-    const detail = await response.text();
+  if (res.status !== 201) {
+    const body = await res.text();
     throw new Error(
-      `Failed to request host enroll key: ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ""}`,
+      `Failed to request host enroll key: ${res.status} ${res.statusText}${body ? ` - ${body}` : ""}`,
     );
   }
 
-  const enrollKeyResponse = hostDaemonEnrollKeyResponseSchema.parse(
-    await response.json(),
-  );
-  if (requestedHostId && enrollKeyResponse.hostId !== requestedHostId) {
+  const parsed = hostDaemonEnrollKeyResponseSchema.parse(await res.json());
+  if (hostId && parsed.hostId !== hostId) {
     throw new Error(
-      `Enroll key response host ID ${enrollKeyResponse.hostId} does not match persisted host ID ${requestedHostId}`,
+      `Enroll key response host ID ${parsed.hostId} does not match persisted host ID ${hostId}`,
     );
   }
 
   return {
     ...env,
-    BB_HOST_ENROLL_KEY: enrollKeyResponse.enrollKey,
-    BB_HOST_ID: enrollKeyResponse.hostId,
+    ROOM_HOST_ENROLL_KEY: parsed.enrollKey,
+    ROOM_HOST_ID: parsed.hostId,
   };
 }
 
 async function main(): Promise<void> {
   const mode = resolveRuntimeMode();
-  const autoJoin = process.argv.includes("--auto-join");
   const env = await maybeAddAutoJoinEnv(
     resolveHostDaemonRuntimeEnvironment(mode),
-    autoJoin,
+    process.argv.includes("--auto-join"),
   );
-  const daemonProcessCommand = resolveHostDaemonProcessCommand(mode);
+  const cmd = resolveHostDaemonProcessCommand(mode);
   process.exitCode = await runScriptProcess({
-    args: daemonProcessCommand.args,
-    command: daemonProcessCommand.command,
+    command: cmd.command,
+    args: cmd.args,
     cwd: repoRoot,
     env: toHostDaemonProcessEnv(env),
     stdio: "inherit",

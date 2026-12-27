@@ -6,7 +6,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage: install.sh --join-code <code> --host-id <host-id> --server <url> [--host-daemon-port <port>]
        install.sh --bootstrap-env <NAME>
-       install.sh --start|--stop|--uninstall --host-id <host-id> [--server-url <url>] [--data-dir <path>]
+       install.sh --start|--stop|--uninstall|--repair --host-id <host-id> [--server-url <url>] [--data-dir <path>]
 
 The first three options are required.
 By default, the installer assigns this enrolled daemon its own local API port.
@@ -102,19 +102,27 @@ ready_row() {
 
 run_lifecycle() {
   case "$host_id" in *[!A-Za-z0-9_-]*|'') fail_step "Invalid machine host ID."; exit 2 ;; esac
-  lifecycle_data_dir=${requested_data_dir:-${BB_DATA_DIR:-}}
+  lifecycle_data_dir=${requested_data_dir:-${ROOM_DATA_DIR:-${BB_DATA_DIR:-}}}
   installation=$(node -e '
     const fs = require("node:fs");
     const path = require("node:path");
     const [home, requested, hostId, expectedServer] = process.argv.slice(1);
-    const root = path.join(home, ".bb-machines");
+    const roots = [path.join(home, ".cloudroom-machines"), path.join(home, ".bb-machines")];
+    const canonicalRoots = [];
+    for (const root of roots) {
+      try { canonicalRoots.push(fs.realpathSync(root)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+    if (canonicalRoots.length === 0) process.exit(3);
     let candidates;
     if (requested) candidates = [path.resolve(requested)];
     else {
-      try { candidates = fs.readdirSync(root).map((name) => path.join(root, name)); }
-      catch (error) { if (error.code === "ENOENT") process.exit(3); throw error; }
+      candidates = [];
+      for (const root of roots) {
+        try { candidates.push(...fs.readdirSync(root).map((name) => path.join(root, name))); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
     }
-    const canonicalRoot = fs.realpathSync(root);
     const matches = [];
     for (const candidate of candidates) {
       let auth;
@@ -125,7 +133,7 @@ run_lifecycle() {
         continue;
       }
       const dataDir = fs.realpathSync(candidate);
-      if (path.dirname(dataDir) !== canonicalRoot || fs.lstatSync(candidate).isSymbolicLink()) {
+      if (!canonicalRoots.includes(path.dirname(dataDir)) || fs.lstatSync(candidate).isSymbolicLink()) {
         throw new Error("Refusing a machine data directory outside its installer-owned root.");
       }
       const config = JSON.parse(fs.readFileSync(path.join(dataDir, "config.json"), "utf8"));
@@ -141,7 +149,7 @@ run_lifecycle() {
   ' "$HOME" "$lifecycle_data_dir" "$host_id" "$server_url") || {
     lifecycle_status=$?
     if [ "$lifecycle_status" -eq 3 ]; then
-      if [ "$lifecycle_action" = start ]; then fail_step "Machine installation was not found."; exit 1; fi
+      case "$lifecycle_action" in start|repair) fail_step "Machine installation was not found."; exit 1 ;; esac
       return 0
     fi
     exit "$lifecycle_status"
@@ -158,12 +166,27 @@ run_lifecycle() {
   lifecycle_slug=$(printf '%s-%s' "$lifecycle_server_host" "$host_id" | tr '.' '-')
   systemd_scope=--user
   if [ "$platform" = darwin ]; then
-    service_name="app.getbb.host-daemon.$lifecycle_slug"
+    service_name="dev.cloudroom.host-daemon.$lifecycle_slug"
     service_file="$HOME/Library/LaunchAgents/$service_name.plist"
+    legacy_lifecycle_file="$HOME/Library/LaunchAgents/app.getbb.host-daemon.$lifecycle_slug.plist"
+    if [ ! -e "$service_file" ] && [ -e "$legacy_lifecycle_file" ]; then
+      service_name="app.getbb.host-daemon.$lifecycle_slug"
+      service_file="$legacy_lifecycle_file"
+    fi
   else
-    service_name="bb-host-daemon-$lifecycle_slug.service"
+    service_name="cloudroom-host-daemon-$lifecycle_slug.service"
     service_file="$HOME/.config/systemd/user/$service_name"
     system_service_file="$data_dir/systemd/$service_name"
+    legacy_service_name="bb-host-daemon-$lifecycle_slug.service"
+    legacy_user_file="$HOME/.config/systemd/user/$legacy_service_name"
+    legacy_system_file="$data_dir/systemd/$legacy_service_name"
+    if [ ! -e "$service_file" ] && [ ! -f "$system_service_file" ]; then
+      if [ -f "$legacy_system_file" ] || [ -e "$legacy_user_file" ]; then
+        service_name=$legacy_service_name
+        service_file=$legacy_user_file
+        system_service_file=$legacy_system_file
+      fi
+    fi
     if [ -f "$system_service_file" ]; then
       [ "$(id -u)" -eq 0 ] || { fail_step "Machine system service requires root."; exit 1; }
       [ ! -e "$service_file" ] || { fail_step "Machine has both user and system services."; exit 1; }
@@ -174,13 +197,19 @@ run_lifecycle() {
   fi
   if [ -e "$service_file" ]; then
     [ ! -L "$service_file" ] || { fail_step "Machine service belongs to another installation."; exit 1; }
-    BB_LIFECYCLE_DATA_DIR="$data_dir" node -e '
+    ROOM_LIFECYCLE_DATA_DIR="$data_dir" node -e '
       const fs = require("node:fs");
       const service = fs.readFileSync(process.argv[1], "utf8");
-      const dataDir = process.env.BB_LIFECYCLE_DATA_DIR;
+      const dataDir = process.env.ROOM_LIFECYCLE_DATA_DIR;
       const escaped = dataDir.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;").replaceAll("'"'"'", "&apos;");
       const systemd = dataDir.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("%", "%%");
-      if (!service.includes(`<key>BB_DATA_DIR</key><string>${escaped}</string>`) && !service.includes(`Environment="BB_DATA_DIR=${systemd}"`)) {
+      const matchesPlist =
+        service.includes(`<key>ROOM_DATA_DIR</key><string>${escaped}</string>`) ||
+        service.includes(`<key>BB_DATA_DIR</key><string>${escaped}</string>`);
+      const matchesSystemd =
+        service.includes(`Environment="ROOM_DATA_DIR=${systemd}"`) ||
+        service.includes(`Environment="BB_DATA_DIR=${systemd}"`);
+      if (!matchesPlist && !matchesSystemd) {
         process.stderr.write(`Machine service does not reference ${dataDir}.\n`);
         process.exit(1);
       }
@@ -204,8 +233,22 @@ run_lifecycle() {
     [ -n "$daemon_pid" ] || return 1
     case "$daemon_pid" in *[!0-9]*|'0'|'1') fail_step "Invalid installed daemon PID."; exit 1 ;; esac
     daemon_command=$(ps -p "$daemon_pid" -o command= 2>/dev/null) || return 1
-    launcher="$data_dir/npm/bin/bb-app"
-    case " $daemon_command " in *" $launcher "*" host-daemon "*" --host-daemon-port $host_daemon_port "*" --server-url $server_url "*) return 0 ;; esac
+    launcher="$data_dir/npm/bin/room-runtime"
+    legacy_launcher="$data_dir/npm/bin/bb-app"
+    # Whole argv elements, never substrings of one argument (#1027). Without
+    # /proc (macOS) nothing matches, as before.
+    if [ -r "/proc/$daemon_pid/cmdline" ] && node -e '
+      const [pid, launcher, legacyLauncher, port, serverUrl] = process.argv.slice(1);
+      const argv = require("node:fs").readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      const value = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
+      let at = argv.indexOf(launcher);
+      if (at === -1) at = argv.indexOf(legacyLauncher);
+      // The launch is the exact launcher, or node running it (its shebang).
+      const launched = at === 0 || (at === 1 && /(^|\/)node$/u.test(argv[0]));
+      process.exit(launched && argv[at + 1] === "host-daemon" &&
+        value("--host-daemon-port") === port &&
+        [serverUrl, `${serverUrl}/`].includes(value("--server-url")) ? 0 : 1);
+    ' "$daemon_pid" "$launcher" "$legacy_launcher" "$host_daemon_port" "$server_url"; then return 0; fi
     fail_step "Recorded daemon PID belongs to another process."
     exit 1
   }
@@ -220,7 +263,11 @@ run_lifecycle() {
         systemctl "$systemd_scope" start "$service_name"
       fi
     elif ! owned_pid; then
-      BB_APP_NPM_PREFIX="$data_dir/npm" BB_DATA_DIR="$data_dir" nohup "$data_dir/npm/bin/bb-app" host-daemon --auto-update --host-daemon-port "$host_daemon_port" --server-url "$server_url" >"$data_dir/install-daemon.log" 2>&1 &
+      start_launcher="$data_dir/npm/bin/room-runtime"
+      if [ ! -x "$start_launcher" ] && [ -x "$data_dir/npm/bin/bb-app" ]; then
+        start_launcher="$data_dir/npm/bin/bb-app"
+      fi
+      ROOM_APP_NPM_PREFIX="$data_dir/npm" ROOM_DATA_DIR="$data_dir" nohup "$start_launcher" host-daemon --auto-update --host-daemon-port "$host_daemon_port" --server-url "$server_url" >"$data_dir/install-daemon.log" 2>&1 &
       daemon_pid=$!
       (umask 077 && printf '%s\n' "$daemon_pid" >"$pid_file")
     fi
@@ -251,9 +298,13 @@ run_lifecycle() {
   done
   [ "$lifecycle_attempt" -lt 80 ] || { fail_step "Machine daemon did not stop within 20 seconds."; exit 1; }
   rm -f "$pid_file"
+  [ "$lifecycle_action" != repair ] || return 0
   if [ "$lifecycle_action" = uninstall ]; then
-    if [ -f "$service_file" ]; then rm -f "$service_file"; fi
-    if [ "$platform" = linux ]; then systemctl "$systemd_scope" daemon-reload; fi
+    # A detached install has no service file, and maybe no systemd (#1027).
+    if [ -f "$service_file" ]; then
+      rm -f "$service_file"
+      if [ "$platform" = linux ]; then systemctl "$systemd_scope" daemon-reload; fi
+    fi
     node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true })' "$data_dir"
   fi
 }
@@ -274,7 +325,7 @@ while [ "$#" -gt 0 ]; do
       esac
       shift 2
       ;;
-    --start|--stop|--uninstall)
+    --start|--stop|--uninstall|--repair)
       [ -z "$lifecycle_action" ] || usage
       lifecycle_action=${1#--}
       shift
@@ -286,6 +337,12 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# Before the bootstrap bundle's node -e parsing, which would report usage instead (#3897).
+if ! command -v node >/dev/null 2>&1; then
+  fail_step "room-runtime requires Node.js 22.19 or newer (22.19, 24, and 26 are tested), but node is not on PATH."
+  exit 1
+fi
 
 if [ -n "$lifecycle_action" ]; then
   [ -z "$bootstrap_env$join_code$requested_host_daemon_port" ] || usage
@@ -318,7 +375,7 @@ fi
 [ -n "$host_id" ] || usage
 if [ -z "$lifecycle_action" ]; then [ -n "$server_url" ] || usage; fi
 printf '\n  %s\n\n' "$(bold "Cloudroom machine setup")"
-active_step "Setting up this machine as $host_id for $server_url"
+active_step "Setting up this machine as $host_id${server_url:+ for $server_url}"
 
 case "$(uname -s)" in
   Darwin) platform=darwin ;;
@@ -329,10 +386,6 @@ case "$(uname -s)" in
     ;;
 esac
 
-if ! command -v node >/dev/null 2>&1; then
-  fail_step "bb-app requires Node.js 22.19 or newer (22.19, 24, and 26 are tested), but node is not on PATH."
-  exit 1
-fi
 node_version=$(node -p 'process.versions.node')
 # Open-ended floor rather than an allow-list of tested majors: Pi only requires
 # >=22.19, and a closed list turns every future release line into a hard
@@ -343,7 +396,7 @@ node_supported=$(node -e '
   process.exit(supported ? 0 : 1);
 ' && echo yes || echo no)
 if [ "$node_supported" != yes ]; then
-  fail_step "Node.js $node_version is too old; bb-app requires Node.js 22.19 or newer (22.19, 24, and 26 are tested)."
+  fail_step "Node.js $node_version is too old; room-runtime requires Node.js 22.19 or newer (22.19, 24, and 26 are tested)."
   exit 1
 fi
 node_bin=$(command -v node)
@@ -361,12 +414,18 @@ fi
 
 if [ -n "$lifecycle_action" ]; then
   run_lifecycle
-  exit 0
+  [ "$lifecycle_action" = repair ] || exit 0
+  # A repair stopped the daemon found above. It now reinstalls the server's
+  # package there with that machine's own server URL, then starts it again the
+  # way it ran before: as its service, or detached (#3421).
+  ROOM_DATA_DIR=$data_dir
+  [ -e "$service_file" ] || ROOM_INSTALL_SKIP_SERVICE=1
+  complete_step "Stopped $host_id's daemon for $server_url"
 fi
 
 require_npm() {
   if ! command -v npm >/dev/null 2>&1; then
-    fail_step "bb-app installation requires npm."
+    fail_step "room-runtime installation requires npm."
     exit 1
   fi
 }
@@ -383,8 +442,41 @@ service_slug=$(printf '%s-%s' "$server_host" "$host_slug" | tr '.' '-')
 legacy_service_slug=$(printf '%s' "$server_host" | tr '.' '-')
 
 # Each server gets its own data dir and daemon instance, so one machine can
-# serve several bb servers and a full local bb install keeps ~/.bb to itself.
-data_dir=${BB_DATA_DIR:-"$HOME/.bb-machines/$server_host"}
+# serve several Cloudroom servers and a full local install keeps ~/.gui-cloudroom to itself.
+legacy_default_data_dir="$HOME/.bb-machines/$server_host"
+default_data_dir="$HOME/.cloudroom-machines/$server_host"
+if [ -z "${ROOM_DATA_DIR:-}" ] && [ -z "${BB_DATA_DIR:-}" ] && \
+   [ ! -e "$default_data_dir" ] && [ -f "$legacy_default_data_dir/auth.json" ]; then
+  data_dir="$legacy_default_data_dir"
+else
+  data_dir=${ROOM_DATA_DIR:-${BB_DATA_DIR:-"$default_data_dir"}}
+fi
+# Another host's folder: stop before changing anything in it, so the printed
+# uninstall still finds that host's own port and daemon (#1027).
+if [ -f "$data_dir/auth.json" ] && ! clash_hint=$(node -e '
+  const fs = require("node:fs");
+  const [dataDir, hostId, serverUrl] = process.argv.slice(1);
+  const normalize = (value) => {
+    const url = new URL(value);
+    if (url.hostname === "localhost") url.hostname = "127.0.0.1";
+    return url.href.replace(/\/+$/u, "");
+  };
+  let auth;
+  try { auth = JSON.parse(fs.readFileSync(`${dataDir}/auth.json`, "utf8")); } catch { process.exit(1); }
+  if (auth.hostId === hostId) process.exit(0);
+  try {
+    const config = JSON.parse(fs.readFileSync(`${dataDir}/config.json`, "utf8"));
+    if (typeof auth.hostId === "string" && auth.hostId && typeof auth.hostKey === "string" && auth.hostKey.trim() && normalize(config.serverUrl) === normalize(serverUrl)) {
+      const quote = (value) => "\x27" + value.replaceAll("\x27", "\x27\"\x27\"\x27") + "\x27";
+      process.stdout.write(`Remove ${auth.hostId} in Settings → Machines, then run this here and try again: curl -q -fsSg ${quote(new URL("/install.sh", serverUrl).href)} | sh -s -- --uninstall --host-id ${quote(auth.hostId)}`);
+    }
+  } catch {}
+  process.exit(1);
+' "$data_dir" "$host_id" "$server_url"); then
+  fail_step "$data_dir already holds credentials for a different host, not $host_id."
+  detail "${clash_hint:-If this machine was removed from the server, delete $data_dir and rerun this command.}" >&2
+  exit 1
+fi
 # A join code enrolls at /internal/hosts/enroll. A Cloudroom Connect address
 # answers 404 there unless the caller has a machine relay key, which a join
 # code never carries. Check before installing anything (#1057).
@@ -405,26 +497,26 @@ machine_cli=$HOME/.local/bin/room-cli
 # Line 2 marks the wrapper as this installer's (#2430). Released desktop apps take over
 # any wrapper whose line 2 starts with "# Managed by Cloudroom", so it must not.
 machine_cli_marker="# Cloudroom machine installer wrapper, rewritten on reinstall. Delete this line to keep your own edits."
-shim_file=$(mktemp "$HOME/.local/bin/.bb-machine.XXXXXX")
+shim_file=$(mktemp "$HOME/.local/bin/.room-machine.XXXXXX")
 node_path_quoted=$(printf '%s' "${node_bin%/*}" | sed "s/'/'\\''/g")
 printf '#!/bin/sh\n%s\nPATH=\047%s\047:"$PATH"\nexport PATH\n' "$machine_cli_marker" "$node_path_quoted" > "$shim_file"
 cli_path_quoted=$(printf '%s' "$data_dir/npm/bin/room-cli" | sed "s/'/'\\''/g")
 cli_exec_line=$(printf 'if [ -x \047%s\047 ]; then exec \047%s\047 "$@"; fi' "$cli_path_quoted" "$cli_path_quoted")
-cat >> "$shim_file" <<'BB_MACHINE_EXPLICIT_DATA'
+cat >> "$shim_file" <<'ROOM_MACHINE_EXPLICIT_DATA'
 if [ -n "${ROOM_DATA_DIR:-}" ] && [ -x "$ROOM_DATA_DIR/npm/bin/room-cli" ]; then
   exec "$ROOM_DATA_DIR/npm/bin/room-cli" "$@"
 fi
-BB_MACHINE_EXPLICIT_DATA
+ROOM_MACHINE_EXPLICIT_DATA
 printf '%s\n' "$cli_exec_line" >> "$shim_file"
-cat >> "$shim_file" <<'BB_MACHINE_CLI'
+cat >> "$shim_file" <<'ROOM_MACHINE_CLI'
 unset ROOM_DATA_DIR
-for candidate in "$HOME"/.bb-machines/*/npm/bin/room-cli; do
+for candidate in "$HOME"/.cloudroom-machines/*/npm/bin/room-cli "$HOME"/.bb-machines/*/npm/bin/room-cli; do
   if [ -x "$candidate" ]; then exec "$candidate" "$@"; fi
 done
 if [ "${1:-}" = machine ] && [ "${2:-}" = uninstall ]; then exit 0; fi
 printf '%s\n' 'No installed Cloudroom machine CLI is available.' >&2
 exit 1
-BB_MACHINE_CLI
+ROOM_MACHINE_CLI
 chmod 755 "$shim_file"
 # A rerun refreshes only this enrollment's own wrapper: one with the marker, or an
 # unedited one from before it. Any other file or link is the user's and stays.
@@ -456,13 +548,13 @@ canonical_data_dir=$(node -e '
 # Keep the package private to this enrollment. Besides avoiding system-prefix
 # permissions, this lets one machine follow servers running different builds.
 machine_npm_prefix="$canonical_data_dir/npm"
-# bb-app depends on native add-ons whose binaries are fetched or built by npm
+# room-runtime depends on native add-ons whose binaries are fetched or built by npm
 # lifecycle scripts. npm >= 12 blocks dependency install scripts by default
 # for global installs unless they are named in --allow-scripts (the installed
 # package's own package.json#allowScripts is not consulted for -g / npx).
 # npm 10 ignores the unknown flag; npm 11 accepts it.
-bb_app_native_modules="better-sqlite3,node-pty,@parcel/watcher"
-bb_app_allow_scripts="--allow-scripts=$bb_app_native_modules"
+room_runtime_native_modules="better-sqlite3,node-pty,@parcel/watcher"
+room_runtime_allow_scripts="--allow-scripts=$room_runtime_native_modules"
 
 valid_port() {
   node -e '
@@ -576,16 +668,24 @@ host_daemon_port_temp="$host_daemon_port_file.$$.tmp"
 mv "$host_daemon_port_temp" "$host_daemon_port_file"
 complete_step "Using local host-daemon port $host_daemon_port"
 
-# Always install the server's own build. Never fall back to a bb-app on PATH
+# Always install the server's own build. Never fall back to a room-runtime on PATH
 # or on npm: that could be other people's software (ADR 0147).
-package_url="${server_url%/}/install/bb-app.tgz"
+# A machine joined before the rename keeps npm's bb-app package while it owns
+# the launchers: room-runtime can't replace them (EEXIST, #3421).
+package_name=room-runtime
+for launcher in room-cli room-runtime; do
+  case $(readlink "$machine_npm_prefix/bin/$launcher" 2>/dev/null) in
+    */node_modules/bb-app/*) package_name=bb-app ;;
+  esac
+done
+package_url="${server_url%/}/install/$package_name.tgz"
 # npm runs this package's install scripts outside any sandbox, so it stays in
 # the data folder, never the OS temp folder, which Read-only Mac commands and
 # sandboxed agents can change. A stopped install removes it too.
-package_dir=$(mktemp -d "$canonical_data_dir/bb-app-download.XXXXXX")
+package_dir=$(mktemp -d "$canonical_data_dir/room-runtime-download.XXXXXX")
 trap 'rm -rf "$package_dir"' EXIT
 trap 'exit 1' HUP INT TERM
-package_file="$package_dir/bb-app.tgz"
+package_file="$package_dir/room-runtime.tgz"
 # The server's access headers (a relay key) reach curl through a pipe, never a
 # file: Read-only Mac commands can read temp folders.
 access_headers() {
@@ -594,9 +694,9 @@ access_headers() {
 package_headers="$package_dir/headers"
 host_artifact_digest_file="$data_dir/host-artifact.sha256"
 installed_artifact_digest=
-if [ -x "$machine_npm_prefix/bin/bb-app" ] && \
+if [ -x "$machine_npm_prefix/bin/room-runtime" ] && \
    [ -x "$machine_npm_prefix/bin/room-cli" ] && \
-   [ -f "$machine_npm_prefix/lib/node_modules/bb-app/host-daemon/dist/daemon-bundle.mjs" ]; then
+   [ -f "$machine_npm_prefix/lib/node_modules/$package_name/host-daemon/dist/daemon-bundle.mjs" ]; then
   installed_artifact_digest=$(node -e '
     const fs = require("node:fs");
     try {
@@ -611,7 +711,7 @@ curl_output_mode=--progress-meter
 if [ ! -t 2 ]; then
   curl_output_mode=--silent
 fi
-active_step "Downloading the server's bb-app package (timeout: 5 minutes)"
+active_step "Downloading the server's $package_name package (timeout: 5 minutes)"
 if [ -n "$installed_artifact_digest" ]; then
   package_status=$(access_headers | curl --config - "$curl_output_mode" --show-error --location \
     --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" \
@@ -637,16 +737,16 @@ package_digest=$(node -e '
   const fs = require("node:fs");
   try {
     const headers = fs.readFileSync(process.argv[1], "utf8");
-    const matches = [...headers.matchAll(/^x-bb-artifact-sha256:\s*([a-f0-9]{64})\s*$/gimu)];
+    const matches = [...headers.matchAll(/^x-(?:room|bb)-artifact-sha256:\s*([a-f0-9]{64})\s*$/gimu)];
     const digest = matches.at(-1)?.[1];
     if (digest) process.stdout.write(digest);
   } catch {}
 ' "$package_headers")
 
-bb_app=
-bb_app_npm_prefix=
+room_runtime=
+room_runtime_npm_prefix=
 if [ "$package_status" = 304 ] && [ -n "$installed_artifact_digest" ]; then
-  bb_app_npm_prefix=$machine_npm_prefix
+  room_runtime_npm_prefix=$machine_npm_prefix
   complete_step "The identical server host artifact is already installed"
 elif [ "$package_status" -ge 200 ] && [ "$package_status" -lt 300 ]; then
   if [ -n "$package_digest" ]; then
@@ -663,16 +763,19 @@ elif [ "$package_status" -ge 200 ] && [ "$package_status" -lt 300 ]; then
     fi
   fi
   require_npm
-  complete_step "Downloaded the server's bb-app package"
-  active_step "Installing the server's bb-app build"
+  complete_step "Downloaded the server's $package_name package"
+  active_step "Installing the server's $package_name build"
   rm -f "$host_artifact_digest_file"
-  if ! npm install -g "$bb_app_allow_scripts" --prefix "$machine_npm_prefix" "$package_file"; then
+  # The package installs itself, each dependency checked against Cloudroom's
+  # lock before npm sees it (#5437).
+  if ! tar -xzf "$package_file" -C "$package_dir" ||
+     ! node "$package_dir/package/dist/install-locked.mjs" "$room_runtime_allow_scripts" --prefix "$machine_npm_prefix"; then
     rm -rf "$package_dir"
-    fail_step "Could not install bb-app for this machine. Check the npm error above, then rerun this command."
+    fail_step "Could not install $package_name for this machine. Check the npm error above, then rerun this command."
     exit 1
   fi
-  bb_app_npm_prefix=$machine_npm_prefix
-  complete_step "Installed the server's bb-app build"
+  room_runtime_npm_prefix=$machine_npm_prefix
+  complete_step "Installed the server's $package_name build"
 else
   server_message=$(node -e '
     try {
@@ -681,30 +784,30 @@ else
     } catch {}
   ' "$package_file" 2>/dev/null) || server_message=
   rm -rf "$package_dir"
-  fail_step "Could not download the server's bb-app package from $package_url (HTTP $package_status). Check that the server is running and up to date, then rerun this command."
+  fail_step "Could not download the server's $package_name package from $package_url (HTTP $package_status). Check that the server is running and up to date, then rerun this command."
   [ -z "$server_message" ] || detail "Server: $server_message" >&2
   exit 1
 fi
 rm -rf "$package_dir"
 trap - EXIT HUP INT TERM
 
-if [ -n "$bb_app_npm_prefix" ]; then
-  bb_app="$bb_app_npm_prefix/bin/bb-app"
-  if [ ! -x "$bb_app" ]; then
-    fail_step "npm installed bb-app, but did not create the expected executable at $bb_app."
+if [ -n "$room_runtime_npm_prefix" ]; then
+  room_runtime="$room_runtime_npm_prefix/bin/room-runtime"
+  if [ ! -x "$room_runtime" ]; then
+    fail_step "npm installed $package_name, but did not create the expected executable at $room_runtime."
     exit 1
   fi
   # Fail loudly if npm skipped the native add-on install scripts (npm >= 12
   # allowScripts policy, or ignore-scripts=true in an npmrc). Without this
   # check the join only fails later, in the daemon, with a raw stack trace.
-  bb_app_root="$bb_app_npm_prefix/lib/node_modules/bb-app"
+  room_runtime_root="$room_runtime_npm_prefix/lib/node_modules/$package_name"
   if ! node -e '
     const root = process.argv[1];
     require(root + "/node_modules/node-pty");
     require(root + "/node_modules/@parcel/watcher");
-  ' "$bb_app_root" >/dev/null 2>&1; then
-    fail_step "npm installed bb-app, but its host native add-ons (node-pty, @parcel/watcher) did not load."
-    detail "npm did not run their install scripts. Check the npm warnings above. If they mention allowScripts or ignore-scripts, rerun this command with: npm_config_allow_scripts=$bb_app_native_modules npm_config_ignore_scripts=false" >&2
+  ' "$room_runtime_root" >/dev/null 2>&1; then
+    fail_step "npm installed $package_name, but its host native add-ons (node-pty, @parcel/watcher) did not load."
+    detail "npm did not run their install scripts. Check the npm warnings above. If they mention allowScripts or ignore-scripts, rerun this command with: npm_config_allow_scripts=$room_runtime_native_modules npm_config_ignore_scripts=false" >&2
     exit 1
   fi
   if [ "$package_status" -ge 200 ] && [ "$package_status" -lt 300 ] && [ -n "$package_digest" ]; then
@@ -714,14 +817,14 @@ if [ -n "$bb_app_npm_prefix" ]; then
   fi
 fi
 
-bb_cli="${bb_app%/*}/room-cli"
-if [ ! -x "$bb_cli" ]; then bb_cli=$(command -v room-cli || true); fi
+room_cli="${room_runtime%/*}/room-cli"
+if [ ! -x "$room_cli" ]; then room_cli=$(command -v room-cli || true); fi
 if [ -n "$bootstrap_env" ]; then
-  if [ -z "$bb_cli" ]; then
+  if [ -z "$room_cli" ]; then
     fail_step "The installed build does not provide the machine enrollment CLI."
     exit 1
   fi
-  printf '%s' "$bootstrap_payload" | ROOM_DATA_DIR="$data_dir" "$bb_cli" machine enroll --bootstrap-file /dev/stdin
+  printf '%s' "$bootstrap_payload" | ROOM_DATA_DIR="$data_dir" "$room_cli" machine enroll --bootstrap-file /dev/stdin
   bootstrap_payload=
 fi
 
@@ -754,12 +857,16 @@ if [ -f "$data_dir/auth.json" ]; then
 fi
 
 join_pid=
+if [ "$already_joined" = no ] && [ "$lifecycle_action" = repair ]; then
+  fail_step "$data_dir is not joined to $server_url, so there is nothing to repair."
+  exit 1
+fi
 if [ "$already_joined" = no ]; then
   join_log="$data_dir/install-join.log"
   active_step "Joining $server_url as $host_id"
   detail "Join progress is logged to $join_log"
   # The daemon passes this prefix back to npm during protocol self-updates.
-  BB_APP_NPM_PREFIX="$bb_app_npm_prefix" BB_DATA_DIR="$data_dir" nohup "$bb_app" host-daemon join \
+  ROOM_APP_NPM_PREFIX="$room_runtime_npm_prefix" ROOM_DATA_DIR="$data_dir" nohup "$room_runtime" host-daemon join \
     --auto-update \
     --host-daemon-port "$host_daemon_port" \
     --join-code "$join_code" \
@@ -805,15 +912,15 @@ if [ "$platform" = linux ] && [ "$(id -u)" = 0 ] &&
 fi
 if [ -n "$bootstrap_env" ] && [ "$platform" = linux ] &&
    [ "$systemd_scope" = --user ] && ! systemctl --user show-environment >/dev/null 2>&1; then
-  BB_INSTALL_SKIP_SERVICE=1
+  ROOM_INSTALL_SKIP_SERVICE=1
 fi
 
-if [ "${BB_INSTALL_SKIP_SERVICE:-0}" = 1 ]; then
+if [ "${ROOM_INSTALL_SKIP_SERVICE:-${BB_INSTALL_SKIP_SERVICE:-0}}" = 1 ]; then
   if [ -z "$join_pid" ] && ! daemon_status_matches "$host_daemon_port" no; then
     daemon_log="$data_dir/install-daemon.log"
     active_step "Starting the host daemon"
     detail "Host daemon output is logged to $daemon_log"
-    BB_APP_NPM_PREFIX="$bb_app_npm_prefix" BB_DATA_DIR="$data_dir" nohup "$bb_app" host-daemon \
+    ROOM_APP_NPM_PREFIX="$room_runtime_npm_prefix" ROOM_DATA_DIR="$data_dir" nohup "$room_runtime" host-daemon \
       --auto-update \
       --host-daemon-port "$host_daemon_port" \
       --server-url "$server_url" >"$daemon_log" 2>&1 &
@@ -859,22 +966,29 @@ systemd_escape() {
 
 if [ "$platform" = darwin ]; then
   service_dir="$HOME/Library/LaunchAgents"
-  service_label="app.getbb.host-daemon.$service_slug"
+  service_label="dev.cloudroom.host-daemon.$service_slug"
   service_file="$service_dir/$service_label.plist"
   mkdir -p "$service_dir"
   escaped_node_bin=$(xml_escape "$node_bin")
-  escaped_bb_app=$(xml_escape "$bb_app")
-  escaped_bb_app_npm_prefix=$(xml_escape "$bb_app_npm_prefix")
+  escaped_room_runtime=$(xml_escape "$room_runtime")
+  escaped_room_runtime_npm_prefix=$(xml_escape "$room_runtime_npm_prefix")
   escaped_server=$(xml_escape "$server_url")
   escaped_data_dir=$(xml_escape "$data_dir")
-  legacy_service_file="$service_dir/app.getbb.host-daemon.$legacy_service_slug.plist"
-  if [ -f "$legacy_service_file" ] && \
-     grep -F -- '<string>--host-daemon-port</string>' "$legacy_service_file" >/dev/null 2>&1 && \
-     grep -F -- "<string>$host_daemon_port</string>" "$legacy_service_file" >/dev/null 2>&1 && \
-     grep -F -- "<key>BB_DATA_DIR</key><string>$escaped_data_dir</string>" "$legacy_service_file" >/dev/null 2>&1; then
-    launchctl bootout "gui/$(id -u)" "$legacy_service_file" >/dev/null 2>&1 || true
-    rm -f "$legacy_service_file"
-  fi
+  escaped_legacy_data_dir=$(xml_escape "$legacy_default_data_dir")
+  for legacy_service_file in \
+    "$service_dir/app.getbb.host-daemon.$service_slug.plist" \
+    "$service_dir/app.getbb.host-daemon.$legacy_service_slug.plist" \
+    "$service_dir/dev.cloudroom.host-daemon.$legacy_service_slug.plist"; do
+    if [ "$legacy_service_file" != "$service_file" ] && [ -f "$legacy_service_file" ] && \
+       { { grep -F -- '<string>--host-daemon-port</string>' "$legacy_service_file" >/dev/null 2>&1 && \
+           grep -F -- "<string>$host_daemon_port</string>" "$legacy_service_file" >/dev/null 2>&1 && \
+           { grep -F -- "<key>ROOM_DATA_DIR</key><string>$escaped_data_dir</string>" "$legacy_service_file" >/dev/null 2>&1 || \
+             grep -F -- "<key>BB_DATA_DIR</key><string>$escaped_data_dir</string>" "$legacy_service_file" >/dev/null 2>&1; }; } || \
+         grep -F -- "<key>BB_DATA_DIR</key><string>$escaped_legacy_data_dir</string>" "$legacy_service_file" >/dev/null 2>&1; }; then
+      launchctl bootout "gui/$(id -u)" "$legacy_service_file" >/dev/null 2>&1 || true
+      rm -f "$legacy_service_file"
+    fi
+  done
   cat >"$service_file" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -884,7 +998,7 @@ if [ "$platform" = darwin ]; then
   <key>ProgramArguments</key>
   <array>
     <string>$escaped_node_bin</string>
-    <string>$escaped_bb_app</string>
+    <string>$escaped_room_runtime</string>
     <string>host-daemon</string>
     <string>--auto-update</string>
     <string>--host-daemon-port</string>
@@ -894,8 +1008,8 @@ if [ "$platform" = darwin ]; then
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>BB_APP_NPM_PREFIX</key><string>$escaped_bb_app_npm_prefix</string>
-    <key>BB_DATA_DIR</key><string>$escaped_data_dir</string>
+    <key>ROOM_APP_NPM_PREFIX</key><string>$escaped_room_runtime_npm_prefix</string>
+    <key>ROOM_DATA_DIR</key><string>$escaped_data_dir</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -931,29 +1045,37 @@ else
   if [ "$systemd_scope" = --system ]; then
     service_dir="$canonical_data_dir/systemd"
     service_target=multi-user.target
-    owned_launcher="$canonical_data_dir/npm/bin/bb-app"
-    if [ "$bb_app" != "$owned_launcher" ]; then
+    owned_launcher="$canonical_data_dir/npm/bin/room-runtime"
+    if [ "$room_runtime" != "$owned_launcher" ]; then
       mkdir -p "$data_dir/npm/bin"
-      ln -sf "$bb_app" "$owned_launcher"
-      bb_app="$owned_launcher"
+      ln -sf "$room_runtime" "$owned_launcher"
+      room_runtime="$owned_launcher"
     fi
   fi
-  service_name="bb-host-daemon-$service_slug"
+  service_name="cloudroom-host-daemon-$service_slug"
   service_file="$service_dir/$service_name.service"
   mkdir -p "$service_dir"
   escaped_node_bin=$(systemd_escape "$node_bin")
-  escaped_bb_app=$(systemd_escape "$bb_app")
-  escaped_bb_app_npm_prefix=$(systemd_escape "$bb_app_npm_prefix")
+  escaped_room_runtime=$(systemd_escape "$room_runtime")
+  escaped_room_runtime_npm_prefix=$(systemd_escape "$room_runtime_npm_prefix")
   escaped_server=$(systemd_escape "$server_url")
   escaped_data_dir=$(systemd_escape "$data_dir")
-  legacy_service_name="bb-host-daemon-$legacy_service_slug"
-  legacy_service_file="$service_dir/$legacy_service_name.service"
-  if [ -f "$legacy_service_file" ] && \
-     grep -F -- "--host-daemon-port \"$host_daemon_port\"" "$legacy_service_file" >/dev/null 2>&1 && \
-     grep -F -- "Environment=\"BB_DATA_DIR=$escaped_data_dir\"" "$legacy_service_file" >/dev/null 2>&1; then
-    systemctl "$systemd_scope" disable --now "$legacy_service_name.service" >/dev/null 2>&1 || true
-    rm -f "$legacy_service_file"
-  fi
+  escaped_home=$(systemd_escape "$HOME")
+  escaped_legacy_data_dir=$(systemd_escape "$legacy_default_data_dir")
+  for legacy_service_name in \
+    "bb-host-daemon-$service_slug" \
+    "bb-host-daemon-$legacy_service_slug" \
+    "cloudroom-host-daemon-$legacy_service_slug"; do
+    legacy_service_file="$service_dir/$legacy_service_name.service"
+    if [ "$legacy_service_file" != "$service_file" ] && [ -f "$legacy_service_file" ] && \
+       { { grep -F -- "--host-daemon-port \"$host_daemon_port\"" "$legacy_service_file" >/dev/null 2>&1 && \
+           { grep -F -- "Environment=\"ROOM_DATA_DIR=$escaped_data_dir\"" "$legacy_service_file" >/dev/null 2>&1 || \
+             grep -F -- "Environment=\"BB_DATA_DIR=$escaped_data_dir\"" "$legacy_service_file" >/dev/null 2>&1; }; } || \
+         grep -F -- "Environment=\"BB_DATA_DIR=$escaped_legacy_data_dir\"" "$legacy_service_file" >/dev/null 2>&1; }; then
+      systemctl "$systemd_scope" disable --now "$legacy_service_name.service" >/dev/null 2>&1 || true
+      rm -f "$legacy_service_file"
+    fi
+  done
   cat >"$service_file" <<EOF
 [Unit]
 Description=Cloudroom host daemon for $server_host
@@ -961,9 +1083,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart="$escaped_node_bin" "$escaped_bb_app" host-daemon --auto-update --host-daemon-port "$host_daemon_port" --server-url "$escaped_server"
-Environment="BB_APP_NPM_PREFIX=$escaped_bb_app_npm_prefix"
-Environment="BB_DATA_DIR=$escaped_data_dir"
+ExecStart="$escaped_node_bin" "$escaped_room_runtime" host-daemon --auto-update --host-daemon-port "$host_daemon_port" --server-url "$escaped_server"
+Environment="ROOM_APP_NPM_PREFIX=$escaped_room_runtime_npm_prefix"
+Environment="ROOM_DATA_DIR=$escaped_data_dir"
+Environment="HOME=$escaped_home"
 Restart=always
 RestartSec=2
 

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { app, BrowserWindow, nativeImage } from "electron";
 import { WebSocket, WebSocketServer } from "ws";
@@ -446,6 +448,120 @@ async function main() {
     await waitForDisconnect();
     passed(
       "two thread scopes exclude each other and trusted renderer; forbidden close rejected",
+    );
+    // #2191: the bridge runs outside agent sandboxes, so its CDP must never read a local file.
+    // This runs before the client checks, so a client flake cannot skip it.
+    const localFile = join(config.artifacts, "hidden-secret.json");
+    const localMarker = `LOCAL_FILE_SENTINEL_${randomBytes(8).toString("hex")}`;
+    writeFileSync(localFile, JSON.stringify({ token: localMarker }));
+    const fileUrl = pathToFileURL(localFile).href;
+    const privateContents = manager.getAutomationTabs(scopeB)[0]?.webContents;
+    assert(privateContents);
+    if (privateContents.isLoading())
+      await once(privateContents, "did-stop-loading");
+    const fileClient = await connectRaw(privateGrant.endpoint);
+    const { sessionId: fileSession } = z
+      .object({ sessionId: z.string() })
+      .parse(
+        await fileClient.command("Target.attachToTarget", {
+          targetId: privateTarget,
+          flatten: true,
+        }),
+      );
+    const frameTreeSchema = z.object({
+      frameTree: z.object({
+        childFrames: z.array(z.object({ frame: z.object({ id: z.string() }) })),
+      }),
+    });
+    const childFrame = frameTreeSchema.parse(
+      await fileClient.command("Page.getFrameTree", {}, fileSession),
+    ).frameTree.childFrames[0]?.frame.id;
+    assert(childFrame);
+    const refusedCommands: Array<[string, CdpObject]> = [
+      ["Page.navigate", { url: fileUrl }],
+      ["Page.navigate", { url: fileUrl, frameId: childFrame }],
+      ["Page.navigate", { url: `view-source:${fileUrl}` }],
+      ["DOM.setFileInputFiles", { files: [localFile], backendNodeId: 1 }],
+      [
+        "Input.dispatchDragEvent",
+        {
+          type: "drop",
+          x: 10,
+          y: 10,
+          data: { items: [], files: [localFile], dragOperationsMask: 1 },
+        },
+      ],
+    ];
+    for (const [method, params] of refusedCommands) {
+      await assert.rejects(fileClient.command(method, params, fileSession));
+    }
+    // Uploads send the file's bytes through the page instead, as browser-harness upload_file
+    // does: one command, up to about 12 MB.
+    const upload = randomBytes(12_000_000);
+    const { objectId: fileInput } = z
+      .object({ result: z.object({ objectId: z.string() }) })
+      .parse(
+        await fileClient.command(
+          "Runtime.evaluate",
+          {
+            expression:
+              "document.body.appendChild(Object.assign(document.createElement('input'), {type: 'file'}))",
+          },
+          fileSession,
+        ),
+      ).result;
+    const uploaded = await fileClient.command(
+      "Runtime.callFunctionOn",
+      {
+        objectId: fileInput,
+        functionDeclaration: `async function (files) {
+          const transfer = new DataTransfer();
+          for (const file of files)
+            transfer.items.add(new File([Uint8Array.from(atob(file.data), (c) => c.charCodeAt(0))], file.name));
+          this.files = transfer.files;
+          const hash = await crypto.subtle.digest("SHA-256", await this.files[0].arrayBuffer());
+          return [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+        }`,
+        arguments: [
+          { value: [{ name: "upload.bin", data: upload.toString("base64") }] },
+        ],
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      fileSession,
+    );
+    assert.equal(
+      z.object({ result: z.object({ value: z.string() }) }).parse(uploaded)
+        .result.value,
+      createHash("sha256").update(upload).digest("hex"),
+    );
+    // The session refuses file: as well, so a navigation sent past the bridge loads nothing.
+    assert(privateContents.debugger.isAttached());
+    for (const params of [
+      { url: fileUrl, frameId: childFrame },
+      { url: fileUrl },
+      { url: `view-source:${fileUrl}` },
+    ]) {
+      const navigation = objectSchema.parse(
+        await privateContents.debugger.sendCommand("Page.navigate", params),
+      );
+      assert.equal(typeof navigation.errorText, "string");
+      for (const frame of privateContents.mainFrame.framesInSubtree) {
+        const html: unknown = await frame
+          .executeJavaScript("document.documentElement.outerHTML")
+          .catch(() => "");
+        assert(!String(html).includes(localMarker));
+      }
+    }
+    // Load the tab's own page again after the failed loads settle: the later checks use it, and
+    // Electron 44 sometimes hangs at quit after these failed frame and view-source loads.
+    await fileClient.close();
+    if (privateContents.isLoading())
+      await once(privateContents, "did-stop-loading");
+    await privateContents.loadURL(`${url}/private`);
+    assert.equal(privateContents.getTitle(), "Other thread sentinel");
+    passed(
+      "CDP reads no local files: file: navigations, file inputs and drops are refused, the session refuses file:, and a 12 MB upload goes through the page",
     );
     const devScript = `
       const pages = await browser.listPages();
@@ -984,12 +1100,12 @@ async function main() {
       2,
     ),
   );
-  console.log("BB_CDP_SMOKE_COMPLETE");
+  console.log("ROOM_CDP_SMOKE_COMPLETE");
   app.quit();
 }
 
 main().catch((error) => {
   console.error(error instanceof Error ? error.stack : String(error));
-  console.log("BB_CDP_SMOKE_FAILED");
+  console.log("ROOM_CDP_SMOKE_FAILED");
   app.exit(1);
 });

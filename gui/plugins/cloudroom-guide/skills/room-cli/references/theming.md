@@ -22,7 +22,7 @@ that handles both modes.
 ## Where themes live
 
 A custom theme is a folder under the app data dir:
-`<bb-data-dir>/theme/<name>/theme.css` (the packaged app uses `~/.bb/theme/…`).
+`<room-data-dir>/theme/<name>/theme.css` (the packaged app uses `~/.gui-cloudroom/theme/…`).
 The folder name is the theme id. Run `room-cli theme dir` to print the exact directory
 rather than guessing it. Always put custom app-theme CSS here — not in a stray
 `.css` file elsewhere in a repo. To edit a theme, change its `theme.css` in place
@@ -252,7 +252,7 @@ and semantics:
 
 ## Applying a theme
 
-1. `room-cli theme dir` — print the custom-theme directory (e.g. `~/.bb/theme`).
+1. `room-cli theme dir` — print the custom-theme directory (e.g. `~/.gui-cloudroom/theme`).
 2. Write your stylesheet to `<that-dir>/<name>/theme.css`. Start the name with
    a letter or digit. Use at most 64 letters, digits, dots, underscores, or
    hyphens.
@@ -268,7 +268,7 @@ does not, diffs use `pierre-dark` / `pierre-light`.
 A custom theme folder may ship Pierre / VS Code theme JSON:
 
 ```text
-<bb-data-dir>/theme/my-theme/
+<room-data-dir>/theme/my-theme/
   theme.css
   pierre-dark.json
   pierre-light.json

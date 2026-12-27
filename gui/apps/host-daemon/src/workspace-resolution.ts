@@ -6,83 +6,71 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { workspaceResolutionFailureCodeSchema } from "@cloudroom/host-daemon-contract";
 import { WorkspaceError } from "@cloudroom/host-workspace";
-import type { RuntimeEntry, RuntimeManager } from "./runtime-manager.js";
 import {
   CommandDispatchError,
   ExpectedCommandDispatchError,
   requireWorkspaceEnvironment,
 } from "./command-dispatch-support.js";
+import type { RuntimeEntry, RuntimeManager } from "./runtime-manager.js";
 
-const WORKSPACE_RESOLUTION_FAILURE_CODES: readonly WorkspaceResolutionFailureCode[] =
-  workspaceResolutionFailureCodeSchema.options;
+const KNOWN_FAILURE_CODES = new Set<string>(
+  workspaceResolutionFailureCodeSchema.options,
+);
 
-interface WorkspaceResolutionFailureFromErrorArgs {
+export interface ResolveWorkspaceForCommandArgs {
+  readonly environmentId: string;
+  readonly workspaceContext: WorkspaceContext;
+  readonly runtimeManager: RuntimeManager;
+  readonly injectedSkillSources?: readonly HostDaemonInjectedSkillSource[];
+  readonly providerId?: string;
+  readonly targetThreadId?: string;
+  readonly requireGit?: boolean;
+}
+
+export type WorkspaceResolutionOutcome =
+  | { readonly ok: true; readonly entry: RuntimeEntry }
+  | { readonly ok: false; readonly failure: WorkspaceResolutionFailure };
+
+function toKnownFailureCode(code: string): WorkspaceResolutionFailureCode {
+  if (KNOWN_FAILURE_CODES.has(code)) {
+    return code as WorkspaceResolutionFailureCode;
+  }
+  return "unknown";
+}
+
+function readErrnoCode(thrown: unknown): string | undefined {
+  if (!(thrown instanceof Error)) {
+    return undefined;
+  }
+  const code = (thrown as NodeJS.ErrnoException).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+export function workspaceResolutionFailureFromError(args: {
   error: unknown;
   workspacePath: string;
-}
-
-interface ResolveWorkspaceForCommandArgs {
-  environmentId: string;
-  injectedSkillSources?: readonly HostDaemonInjectedSkillSource[];
-  requireGit?: boolean;
-  runtimeManager: RuntimeManager;
-  targetThreadId?: string;
-  workspaceContext: WorkspaceContext;
-}
-
-type WorkspaceResolutionResult =
-  | {
-      ok: true;
-      entry: RuntimeEntry;
-    }
-  | {
-      ok: false;
-      failure: WorkspaceResolutionFailure;
-    };
-
-interface PermissionDeniedError extends Error {
-  readonly code: "EACCES" | "EPERM";
-}
-
-function isWorkspaceResolutionFailureCode(
-  code: string,
-): code is WorkspaceResolutionFailureCode {
-  return WORKSPACE_RESOLUTION_FAILURE_CODES.some((value) => value === code);
-}
-
-function isPermissionDeniedError(
-  error: unknown,
-): error is PermissionDeniedError {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const code = Reflect.get(error, "code");
-  return code === "EACCES" || code === "EPERM";
-}
-
-export function workspaceResolutionFailureFromError(
-  args: WorkspaceResolutionFailureFromErrorArgs,
-): WorkspaceResolutionFailure {
+}): WorkspaceResolutionFailure {
   const { error, workspacePath } = args;
   if (
     error instanceof WorkspaceError ||
     error instanceof CommandDispatchError
   ) {
     return {
-      code: isWorkspaceResolutionFailureCode(error.code)
-        ? error.code
-        : "unknown",
+      code: toKnownFailureCode(error.code),
       message: error.message,
       workspacePath,
     };
   }
-  if (isPermissionDeniedError(error)) {
+
+  const errno = readErrnoCode(error);
+  if (errno === "EACCES" || errno === "EPERM") {
     return {
       code: "permission_denied",
-      message: error.message,
+      message: (error as Error).message,
       workspacePath,
     };
   }
+
   if (error instanceof Error && error.message.trim().length > 0) {
     return {
       code: "unknown",
@@ -90,6 +78,7 @@ export function workspaceResolutionFailureFromError(
       workspacePath,
     };
   }
+
   return {
     code: "unknown",
     message: "Unknown workspace resolution failure",
@@ -99,28 +88,33 @@ export function workspaceResolutionFailureFromError(
 
 export async function resolveWorkspaceForCommand(
   args: ResolveWorkspaceForCommandArgs,
-): Promise<WorkspaceResolutionResult> {
+): Promise<WorkspaceResolutionOutcome> {
+  const workspacePath = args.workspaceContext.workspacePath;
   try {
     const entry = await requireWorkspaceEnvironment(
       {
         environmentId: args.environmentId,
+        workspaceContext: args.workspaceContext,
         ...(args.injectedSkillSources !== undefined
           ? { injectedSkillSources: args.injectedSkillSources }
           : {}),
         ...(args.targetThreadId !== undefined
           ? { targetThreadId: args.targetThreadId }
           : {}),
-        workspaceContext: args.workspaceContext,
+        ...(args.providerId !== undefined
+          ? { providerId: args.providerId }
+          : {}),
       },
       args.runtimeManager,
     );
+
     if (args.requireGit === true && !entry.workspace.isGitRepo) {
-      const workspace = await args.runtimeManager.refreshEnvironmentWorkspace({
+      const refreshed = await args.runtimeManager.refreshEnvironmentWorkspace({
         environmentId: args.environmentId,
-        provision: { path: args.workspaceContext.workspacePath },
-        workspacePath: args.workspaceContext.workspacePath,
+        provision: { path: workspacePath },
+        workspacePath,
       });
-      if (!workspace.isGitRepo) {
+      if (!refreshed.isGitRepo) {
         return {
           ok: false,
           failure: {
@@ -131,14 +125,12 @@ export async function resolveWorkspaceForCommand(
         };
       }
     }
+
     return { ok: true, entry };
   } catch (error) {
     return {
       ok: false,
-      failure: workspaceResolutionFailureFromError({
-        error,
-        workspacePath: args.workspaceContext.workspacePath,
-      }),
+      failure: workspaceResolutionFailureFromError({ error, workspacePath }),
     };
   }
 }
@@ -146,12 +138,12 @@ export async function resolveWorkspaceForCommand(
 export async function requireResolvedWorkspaceForCommand(
   args: ResolveWorkspaceForCommandArgs,
 ): Promise<RuntimeEntry> {
-  const resolution = await resolveWorkspaceForCommand(args);
-  if (resolution.ok) {
-    return resolution.entry;
+  const outcome = await resolveWorkspaceForCommand(args);
+  if (outcome.ok) {
+    return outcome.entry;
   }
   throw new ExpectedCommandDispatchError(
-    resolution.failure.code,
-    resolution.failure.message,
+    outcome.failure.code,
+    outcome.failure.message,
   );
 }

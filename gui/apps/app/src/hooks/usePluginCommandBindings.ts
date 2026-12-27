@@ -6,30 +6,37 @@ import {
   type AppKeybindingOverrides,
 } from "@cloudroom/domain";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { browserPlatform } from "@/lib/app-keybindings";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import {
+  browserPlatform,
+  resolvePluginCommandDefaults,
+} from "@/lib/settings/shortcuts";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { resolvePluginCommandDefaults } from "@/lib/plugin-command-keybindings";
 
 const EMPTY_DEFAULTS: AppDefaultKeybindings = [];
 const EMPTY_OVERRIDES: AppKeybindingOverrides = [];
 
 export function usePluginCommandBindings() {
   const { data } = useSystemConfig();
-  const { commandPaletteActions } = usePluginSlots();
+  const { commandPaletteActions, composerCommands } = usePluginSlots();
   const builtInDefaults = data?.defaultKeybindings ?? EMPTY_DEFAULTS;
   const overrides = data?.keybindingOverrides ?? EMPTY_OVERRIDES;
   const isDesktop = getRoomDesktopInfo() !== null;
   const platform = browserPlatform();
   return useMemo(() => {
-    const pluginDefaults: AppDefaultKeybindings = commandPaletteActions.map(
-      (command) => ({
-        command: pluginCommandId(command.pluginId, command.id),
-        desktopOnly: false,
-        shortcut: command.defaultShortcut,
-        when: { all: ["mainSurface"], none: ["modalOpen"] },
-      }),
-    );
+    const commands = [...commandPaletteActions, ...composerCommands];
+    const pluginDefaults: AppDefaultKeybindings = commands.map((command) => ({
+      command: pluginCommandId(command.pluginId, command.id),
+      desktopOnly: false,
+      shortcut: command.defaultShortcut,
+      when: {
+        all: ["mainSurface"],
+        none:
+          command.target === "composer"
+            ? ["modalOpen", "terminalFocus", "browserFocus"]
+            : ["modalOpen"],
+      },
+    }));
     const resolved = resolvePluginCommandDefaults(
       [...builtInDefaults, ...pluginDefaults],
       overrides,
@@ -39,7 +46,7 @@ export function usePluginCommandBindings() {
     const pluginIds = new Set(pluginDefaults.map((binding) => binding.command));
     return {
       ...resolved,
-      commands: commandPaletteActions,
+      commands,
       keybindings: [
         ...(data?.keybindings ?? []),
         ...applyAppKeybindingOverrides(
@@ -51,6 +58,7 @@ export function usePluginCommandBindings() {
   }, [
     builtInDefaults,
     commandPaletteActions,
+    composerCommands,
     data?.keybindings,
     isDesktop,
     overrides,

@@ -1,0 +1,38 @@
+{
+  "name": "room-plugin-sites",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "See, open, share, and delete the sites you publish and the files you store on Cloudroom.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Sites & files",
+    "description": "See, open, share, and delete the sites you publish and the files you store on Cloudroom.",
+    "branding": {
+      "icon": "Globe"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

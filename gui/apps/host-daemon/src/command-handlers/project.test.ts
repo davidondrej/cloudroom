@@ -7,7 +7,11 @@ import { pathToFileURL } from "node:url";
 import { runGit } from "@cloudroom/host-workspace";
 import { afterEach, describe, expect, it } from "vitest";
 import { isExpectedCommandDispatchError } from "../command-dispatch-support.js";
-import { cloneProject, resolveProjectCloneDefaultPath } from "./project.js";
+import {
+  cloneCreatedFolders,
+  cloneProject,
+  resolveProjectCloneDefaultPath,
+} from "./project.js";
 
 const tempDirs: string[] = [];
 
@@ -102,6 +106,49 @@ describe("project.clone", () => {
     expect(error.message).toContain(
       `fatal: repository '${missingRemote}' does not exist`,
     );
+    // The clone created data/checkouts and removes them again; the folder that was already there stays (#3919).
+    await expect(fs.readdir(root)).resolves.toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "tells a Mac without Command Line Tools how to install them (#3899)",
+    async () => {
+      const root = await tempDir();
+      // Apple's /usr/bin/git stub, first on PATH.
+      await fs.writeFile(
+        path.join(root, "git"),
+        '#!/bin/sh\necho "xcode-select: note: No developer tools were found, requesting install." >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+      const error = await cloneProject({
+        dataDir: path.join(root, "data"),
+        projectSlug: "project",
+        remoteUrl: "https://github.com/acme/repo.git",
+        env: {
+          ...process.env,
+          PATH: `${root}${path.delimiter}${process.env.PATH}`,
+        },
+      }).catch((caught) => caught);
+      expect(error).toMatchObject({ code: "git_command_failed" });
+      expect(error.message).toBe(
+        "Git needs Apple's Command Line Tools. Run `xcode-select --install` in Terminal, then try again.",
+      );
+    },
+  );
+
+  it("matches mkdir's namespaced Windows path to the folders a failed clone made (#3919)", () => {
+    const target = String.raw`C:\Users\me\code\repo`;
+    const created = String.raw`\\?\C:\Users\me\code`;
+    expect(cloneCreatedFolders(target, created, path.win32)).toEqual([
+      target,
+      String.raw`C:\Users\me\code`,
+    ]);
+    expect(cloneCreatedFolders(target, undefined, path.win32)).toEqual([
+      target,
+    ]);
+    expect(
+      cloneCreatedFolders(target, String.raw`D:\code`, path.win32),
+    ).toEqual([]);
   });
 
   it.each([

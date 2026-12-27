@@ -1,6 +1,6 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
-export default function draftsPlugin(room: BbPluginApi): void {
+export default function draftsPlugin(room: RoomPluginApi): void {
   room.experimental_hooks.on("message.dispatch", (context) => {
     const isNewDraft =
       context.experimental_submission?.pluginId === room.pluginId &&

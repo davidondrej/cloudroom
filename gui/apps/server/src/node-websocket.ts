@@ -3,6 +3,7 @@
 // An upgrade request runs through the whole Hono app first, so its guards
 // (origin checks, daemon and plugin auth) decide it. Only a request whose route
 // reached upgradeWebSocket gets a socket; any other answer closes it.
+import { SERVER_PROOF_HEADER } from "@cloudroom/config/caller-proof";
 import { STATUS_CODES, type IncomingMessage, type Server } from "node:http";
 import type { Http2SecureServer, Http2Server } from "node:http2";
 import type { Duplex } from "node:stream";
@@ -35,9 +36,15 @@ function binary(data: Buffer | ArrayBuffer): ArrayBufferLike {
     : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 }
 
-function refuse(socket: Duplex, status: number): void {
+// ws writes the handshake itself, so it copies the app's server proof (signServerProof).
+function proofHeaders(response: Response): string[] {
+  const proof = response.headers.get(SERVER_PROOF_HEADER);
+  return proof === null ? [] : [`${SERVER_PROOF_HEADER}: ${proof}`];
+}
+
+function refuse(socket: Duplex, status: number, headers: string[] = []): void {
   socket.end(
-    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ""}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ""}\r\n${headers.map((header) => `${header}\r\n`).join("")}Connection: close\r\nContent-Length: 0\r\n\r\n`,
   );
 }
 
@@ -51,6 +58,10 @@ export function createNodeWebSocket(init: { app: Hono }): {
 } {
   const wss = new WebSocketServer({ noServer: true });
   const waiters = new Map<IncomingMessage, Waiter>();
+  const handshakeHeaders = new WeakMap<IncomingMessage, string[]>();
+  wss.on("headers", (headers: string[], request: IncomingMessage) => {
+    headers.push(...(handshakeHeaders.get(request) ?? []));
+  });
 
   const upgrade = async (
     request: IncomingMessage,
@@ -72,9 +83,10 @@ export function createNodeWebSocket(init: { app: Hono }): {
     const response = await init.app.request(url, { headers }, env);
     const waiter = waiters.get(request);
     if (!waiter || waiter.connection !== env[CONNECTION]) {
-      refuse(socket, response.status);
+      refuse(socket, response.status, proofHeaders(response));
       return;
     }
+    handshakeHeaders.set(request, proofHeaders(response));
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit("connection", ws, request);
       waiter.resolve(ws);

@@ -1,27 +1,28 @@
 export * from "./api-client.js";
-export * from "./api-types.js";
-export * from "./api/thread-tabs.js";
-export * from "./common.js";
+export * from "./desktop-browsers.js";
+export * from "./environments.js";
 export * from "./errors.js";
+export * from "./files.js";
+export * from "./hosts.js";
+export * from "./plugins.js";
+export * from "./projects.js";
 export * from "./public-api.js";
-export * from "./thread-timeline.js";
-
-export { typedRoutes } from "@cloudroom/hono-typed-routes";
-
+export * from "./shared.js";
+export * from "./skills.js";
+export * from "./system.js";
+export * from "./tabs.js";
+export * from "./terminals.js";
+export * from "./threads.js";
+export * from "./timeline.js";
 export {
   changedMessageLenientSchema,
   pingMessageSchema,
   pongMessageLenientSchema,
   realtimeSubscriptionTargetKey,
+  type ChangedMessage,
+  type ClientMessage,
+  type RealtimeSubscriptionTarget,
+  type ThreadChangeKind,
+  type ThreadChangedMessage,
 } from "@cloudroom/domain";
-
-export type {
-  ChangedMessage,
-  ClientMessage,
-  RealtimeSubscriptionTarget,
-  ThreadChangeKind,
-  ThreadChangedMessage,
-} from "@cloudroom/domain";
-
-export * from "./api/machine-environment.js";
-export { commandListResponseSchema } from "./api/projects.js";
+export { typedRoutes } from "@cloudroom/host-daemon-contract/routes";

@@ -1,73 +1,52 @@
-import {
-  CALLER_TOKEN_HEADER,
-  callerTokenFor,
-  renewCallerToken,
-} from "@cloudroom/config/caller-proof";
-import { WebSocket as NodeWsWebSocket, type RawData } from "ws";
-import { createRealtimeSocketAdapter } from "./realtime-client.js";
-import type { RoomRealtimeSocket, RoomRealtimeSocketFactory } from "./transport.js";
+import { CALLER_TOKEN_HEADER, callerTokenFor, renewCallerToken } from "@cloudroom/config/caller-proof";
+import { WebSocket as NodeWs, type RawData } from "ws";
+import type { RoomRealtimeSocket, RoomRealtimeSocketFactory } from "./http.js";
+import { createRealtimeSocketAdapter } from "./ws-realtime.js";
 
-const SOCKET_CONNECTING = 0;
-const SOCKET_CLOSED = 3;
+const WS_CONNECTING = 0;
+const WS_CLOSED = 3;
 
-function decodeWsMessageData(data: RawData): string {
-  if (typeof data === "string") {
-    return data;
-  }
-  if (Array.isArray(data)) {
-    return Buffer.concat(data).toString("utf8");
-  }
-  if (Buffer.isBuffer(data)) {
-    return data.toString("utf8");
-  }
-  return Buffer.from(new Uint8Array(data)).toString("utf8");
+function decodeRaw(data: RawData): string {
+  if (typeof data === "string") return data;
+  if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
+  return (Buffer.isBuffer(data) ? data : Buffer.from(new Uint8Array(data))).toString("utf8");
 }
 
-function callerHeaders(
-  token: string | null | undefined,
-): Record<string, string> {
+function authHeader(token: string | null | undefined): Record<string, string> {
   return token ? { [CALLER_TOKEN_HEADER]: token } : {};
 }
 
-function bindNodeWsEvents(
-  socket: NodeWsWebSocket,
-  adapter: RoomRealtimeSocket,
-): void {
-  socket.on("open", () => adapter.onopen?.());
-  socket.on("message", (data) =>
-    adapter.onmessage?.({ data: decodeWsMessageData(data) }),
-  );
-  socket.on("close", () => adapter.onclose?.());
-  socket.on("error", () => adapter.onerror?.());
+function wireEvents(ws: NodeWs, adapter: RoomRealtimeSocket): void {
+  ws.on("open", () => adapter.onopen?.());
+  ws.on("message", (d) => adapter.onmessage?.({ data: decodeRaw(d) }));
+  ws.on("close", () => adapter.onclose?.());
+  ws.on("error", () => adapter.onerror?.());
 }
 
-export function wrapNodeWsWebsocket(
-  url: string,
-  headers: Record<string, string> = {},
-): RoomRealtimeSocket {
-  const socket = new NodeWsWebSocket(url, { headers });
-  const adapter = createRealtimeSocketAdapter(socket);
-  bindNodeWsEvents(socket, adapter);
+export function wrapNodeWsWebsocket(url: string, headers: Record<string, string> = {}): RoomRealtimeSocket {
+  const ws = new NodeWs(url, { headers });
+  const adapter = createRealtimeSocketAdapter(ws);
+  wireEvents(ws, adapter);
   return adapter;
 }
 
-function httpOrigin(url: string): string {
-  const parsed = new URL(url);
-  parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
-  return parsed.origin;
+function toHttpOrigin(wsUrl: string): string {
+  const u = new URL(wsUrl);
+  u.protocol = u.protocol === "wss:" ? "https:" : "http:";
+  return u.origin;
 }
 
-function wrapProvenNodeWsWebsocket(url: string): RoomRealtimeSocket {
-  let socket: NodeWsWebSocket | null = null;
-  let closedEarly = false;
+function openWithCallerProof(url: string): RoomRealtimeSocket {
+  let ws: NodeWs | null = null;
+  let closedBeforeConnect = false;
   const adapter: RoomRealtimeSocket = {
-    close: () => {
-      if (socket !== null) {
-        socket.close();
+    close() {
+      if (ws) {
+        ws.close();
         return;
       }
-      if (!closedEarly) {
-        closedEarly = true;
+      if (!closedBeforeConnect) {
+        closedBeforeConnect = true;
         adapter.onclose?.();
       }
     },
@@ -76,33 +55,31 @@ function wrapProvenNodeWsWebsocket(url: string): RoomRealtimeSocket {
     onmessage: null,
     onopen: null,
     get readyState() {
-      if (socket !== null) return socket.readyState;
-      return closedEarly ? SOCKET_CLOSED : SOCKET_CONNECTING;
+      return ws ? ws.readyState : closedBeforeConnect ? WS_CLOSED : WS_CONNECTING;
     },
-    send: (data) => {
-      if (socket === null) throw new Error("WebSocket is not open");
-      socket.send(data);
+    send(payload) {
+      if (!ws) throw new Error("WebSocket is not open");
+      ws.send(payload);
     },
   };
-  const origin = httpOrigin(url);
+
+  const origin = toHttpOrigin(url);
   void callerTokenFor(origin).then((token) => {
-    if (closedEarly) return;
-    socket = new NodeWsWebSocket(url, { headers: callerHeaders(token) });
-    socket.on("error", (error) => {
-      if (/Unexpected server response: 401/u.test(error.message)) {
+    if (closedBeforeConnect) return;
+    ws = new NodeWs(url, { headers: authHeader(token) });
+    ws.on("error", (err) => {
+      if (/Unexpected server response: 401/u.test(err.message)) {
         void renewCallerToken(origin, token);
       }
     });
-    bindNodeWsEvents(socket, adapter);
+    wireEvents(ws, adapter);
   });
   return adapter;
 }
 
-export function createNodeWebsocketFactory(
-  options: { callerToken?: string } = {},
-): RoomRealtimeSocketFactory {
+export function createNodeWebsocketFactory(options: { callerToken?: string } = {}): RoomRealtimeSocketFactory {
   return (url) =>
     options.callerToken === undefined
-      ? wrapProvenNodeWsWebsocket(url)
-      : wrapNodeWsWebsocket(url, callerHeaders(options.callerToken));
+      ? openWithCallerProof(url)
+      : wrapNodeWsWebsocket(url, authHeader(options.callerToken));
 }

@@ -1,17 +1,13 @@
 {
-  "name": "bb-plugin-workflows",
-  "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
+  "name": "room-plugin-workflows",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Run durable, provider-independent agent workflows.",
+  "description": "Run durable, provider-independent agent workflows in Cloudroom.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Workflows",
     "description": "Run durable, provider-independent agent workflows.",
     "branding": {
@@ -24,12 +20,13 @@
     ]
   },
   "keywords": [
-    "bb-plugin"
+    "cloudroom-plugin",
+    "workflows"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/shared-ui": "workspace:*",
@@ -42,7 +39,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@testing-library/react": "^16.3.2",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",

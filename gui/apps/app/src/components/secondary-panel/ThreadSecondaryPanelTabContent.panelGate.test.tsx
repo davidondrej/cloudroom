@@ -12,12 +12,12 @@ import {
   environmentFilePreviewQueryKeyPrefix,
   hostFilePreviewQueryKey,
 } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { GitDiffTabContent } from "@/components/right-panel/shell/diff-tab-host";
 import { HostScopedFilePreviewTabContent, WorkspaceFilePreviewTabContent } from "@/components/right-panel/shell/file-preview-tabs";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     environments: { diffFiles: vi.fn(), diffFile: vi.fn() },
     files: { createPreview: vi.fn(), read: vi.fn() },

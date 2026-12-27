@@ -94,9 +94,11 @@ export function ResourceInstallControl({
 
 export function ResourceInstalledControl({
   accessibleLabel,
+  label = "Installed",
   count,
 }: {
   accessibleLabel: string;
+  label?: string;
   count?: { display: string; accessibleLabel: string };
 }) {
   return (
@@ -106,7 +108,7 @@ export function ResourceInstalledControl({
     >
       <span className="inline-flex items-center gap-1">
         <Icon name="Check" className="size-3.5" aria-hidden />
-        Installed
+        {label}
         {count === undefined ? null : (
           <span
             aria-label={count.accessibleLabel}

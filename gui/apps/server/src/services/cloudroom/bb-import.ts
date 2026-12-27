@@ -70,10 +70,10 @@ export function requireThisComputer(deps: AppDeps, hostId: string): void {
 }
 
 export async function waitForStart(deps: AppDeps, threadId: string): Promise<string | undefined> {
-  for (let waited = 0; waited < 120_000; waited += 500) {
+  for (let waited = 0; waited < 120_000; waited += 50) {
     const status = getThread(deps.db, threadId)?.status;
     if (status !== "pending" && status !== "starting") return status;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return getThread(deps.db, threadId)?.status;
 }

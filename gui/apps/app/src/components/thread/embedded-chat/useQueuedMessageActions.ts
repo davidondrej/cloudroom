@@ -8,9 +8,9 @@ import {
   useSendThreadQueuedMessage,
   useUpdateThreadQueuedMessage,
 } from "@/hooks/mutations/thread-runtime-mutations";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
-import { BbHttpError } from "@/lib/sdk";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
+import { RoomHttpError } from "@/lib/net/sdk";
 import type { InlineQueuedMessageEditState } from "./useInlineQueuedMessageEditing";
 
 type QueuedMessageSendGuard = "current-head" | "exists" | "none";
@@ -96,7 +96,7 @@ export function useQueuedMessageActions({
 
       setProcessingQueuedMessage({ id: messageId, action: "send" });
       try {
-        await sendQueuedMessage.mutateAsync({
+        const result = await sendQueuedMessage.mutateAsync({
           id: threadId,
           mode,
           queuedMessageId: messageId,
@@ -104,6 +104,7 @@ export function useQueuedMessageActions({
         onSendSuccess?.();
         if (
           mode === "steer" ||
+          result?.delivery === "queued" ||
           sendProcessingPersistence === "clear-on-settle"
         ) {
           setProcessingQueuedMessage((current) =>
@@ -154,7 +155,7 @@ export function useQueuedMessageActions({
       onSaveSuccess?.();
       dismissInlineQueuedMessageEditor();
     } catch (error) {
-      if (error instanceof BbHttpError && error.status === 404) {
+      if (error instanceof RoomHttpError && error.status === 404) {
         dismissInlineQueuedMessageEditor();
       }
       showMutationErrorToast({

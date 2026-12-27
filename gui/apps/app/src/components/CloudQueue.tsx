@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
+import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
@@ -7,8 +8,9 @@ import { SidebarMenuItem } from "@/components/ui/sidebar";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { InviteTicket, useInviteOffer } from "@/components/InviteTicket";
 import { UpgradeTip } from "@/components/UpgradeTip";
-import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { useCreditsCohort, useHiddenUntil, usePopup } from "@/lib/popups";
 
 // The cloud queue (docs/scopes/public-launch.md): Free accounts wait in line to start Cloud threads. Everything else,
@@ -33,17 +35,17 @@ export function CloudCapacityCard({ capacity, onUseLocal }: { capacity: CloudCap
             : "Cloud servers are near full capacity right now, so remaining VM slots are reserved for paid plans. Your existing Cloud threads keep working, and Local threads work right now."}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("capacity_card")}>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("capacity_card")}>
             <Icon name="Zap" aria-hidden />
             {priority ? "Upgrade to Super" : "Upgrade to Pro"}
-          </Button>
+          </Button>}
           <Button type="button" size="sm" variant="outline" onClick={onUseLocal}>
             <Icon name="Laptop" aria-hidden />
             Run it on Local
           </Button>
-          <span className="text-xs text-muted-foreground">
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">
             {priority ? "Super includes priority Cloud capacity" : "Pro is $50/month"}
-          </span>
+          </span>}
         </div>
       </div>
     </section>
@@ -53,7 +55,7 @@ export function CloudCapacityCard({ capacity, onUseLocal }: { capacity: CloudCap
 /** "Dec 18" from an ISO date, or null. */
 export const limitDay = (iso: string | null | undefined) => {
   const at = iso ? new Date(iso) : null;
-  return at && Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric" }) : null;
+  return at && Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }) : null;
 };
 
 /** Under the new-thread composer when Free's Cloud is used up (David, 2026-11-26): says so before the send, with when it
@@ -66,21 +68,23 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
       <Icon name="Cloud" className="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">
-          {limit.kind === "threads" ? "You used Free's 10 Cloud threads this month" : "You used Free's Cloud Credits this month"}
+          {limit.kind === "threads"
+            ? day ? "You used Free's 10 Cloud threads this month" : "You used Free's 10 Cloud threads"
+            : day ? "You used Free's Cloud Credits this month" : "You used Free's Cloud Credits"}
         </p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          {day ? `Cloud starts again on ${day}.` : "Cloud starts again when your credits refill."} Local threads are free and unlimited, so you can keep going right now.
+          {day ? `Cloud starts again on ${day}.` : !inNativeApp() && "Add credits or upgrade to keep running Cloud threads."} Local threads are free and unlimited, so you can keep going right now.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
             <Icon name="Zap" aria-hidden />
             Upgrade to Pro
-          </Button>
+          </Button>}
           <Button type="button" size="sm" variant="outline" onClick={onUseLocal}>
             <Icon name="Laptop" aria-hidden />
             Run it on Local
           </Button>
-          <span className="text-xs text-muted-foreground">Pro is $50/month</span>
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">Pro is $50/month</span>}
         </div>
       </div>
     </section>
@@ -118,9 +122,9 @@ export function CloudQueueCard({ queue, onUseLocal }: { queue: CloudQueue; onUse
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">We let people into the cloud in small batches so it stays fast. We'll tell you here when it's your turn. Local threads work right now.</p>
         <div className="mt-3 h-1 overflow-hidden rounded-full bg-foreground/10"><div className="h-full rounded-full bg-primary" style={{ width: `${behind}%` }} /></div>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("queue")}><Icon name="Zap" aria-hidden />Skip the queue with Pro</Button>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("queue")}><Icon name="Zap" aria-hidden />Skip the queue with Pro</Button>}
           {local}
-          <span className="text-xs text-muted-foreground">Pro is $50/month</span>
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">Pro is $50/month</span>}
         </div>
       </div>
     </section>
@@ -133,10 +137,17 @@ const share = (used: number, limit: number) => limit > 0 ? Math.min(used / limit
  *  right, so extra reads as used last, as it is (ADR 0317). Without extra credits it is the plan's bar alone. */
 /** When plan credits refill, all at once (ADR 20261108-142517). A paid plan's wait for that payment, charged during
  *  the day, so it's late only once the day is over. Older websites send none. */
-export function refillText(resetsAt: string | null | undefined, now = Date.now()) {
-  if (!resetsAt) return "Your credits refill every month.";
-  if (now >= Date.parse(resetsAt) + 86_400_000) return "Your credits refill once your next payment goes through.";
-  return `Your credits refill on ${new Date(resetsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}.`;
+export function refillText(resetsAt: string | null | undefined, now = Date.now(), plan?: string | null) {
+  const date = refillDate(resetsAt, now);
+  if (date) return `Your credits refill on ${date}.`;
+  if (resetsAt) return "Your credits refill once your next payment goes through.";
+  return plan === "free" ? "One-time starter credits." : "Your credits refill every month.";
+}
+
+/** The refill day, like "Dec 24"; null when unknown or that payment is late. */
+export function refillDate(resetsAt: string | null | undefined, now = Date.now()) {
+  if (!resetsAt || now >= Date.parse(resetsAt) + 86_400_000) return null;
+  return new Date(resetsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 export function CreditsBar({ plan, limit, extra, extraTotal, className, planClassName, edgeClassName }: { plan: number; limit: number; extra: number; extraTotal: number; className: string; planClassName: string; edgeClassName: string }) {
@@ -153,7 +164,9 @@ export function CreditsBar({ plan, limit, extra, extraTotal, className, planClas
  *  20261118-090000): a new user isn't greeted by a meter. Then the chevron shrinks the card to the one-line meter for
  *  72 hours on this Mac, then it opens again. It also opens once credits run low (80% used, no extra credits): a shrink
  *  from before then doesn't count, but one made while low survives a refill. Extra credits (ADR 0328) count like
- *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it. */
+ *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it.
+ *  Happy users also get the friend invite ticket right above it (docs/scopes/invites.md). Free's card is its one-line
+ *  meter meanwhile, so both fit a small window. */
 const SHRUNK_KEY = "cloudroom.planCard.shrunkUntil", SHRUNK_LOW_KEY = "cloudroom.planCard.shrunkLowUntil";
 const SHRINK_MS = 72 * 3_600_000;
 
@@ -164,11 +177,12 @@ export function PlanCard() {
   const free = usage?.plan === "free";
   const hidden = !usage || used === null || Math.max(0, limit - used) + Math.max(0, usage.extraCredits ?? 0) > (free ? 0.2 : 0.25) * limit;
   useUpgradePromptViewed(hidden ? null : "plan_card");
+  const offer = useInviteOffer(!hidden), ticket = offer && <InviteTicket {...offer} />;
   if (!usage || used === null || hidden) return null;
-  if (!free) return <PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} />;
+  if (!free) return <>{ticket}<PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} /></>;
   const extra = Math.max(0, usage.extraCredits ?? 0), extraTotal = usage.extraCreditsTotal ?? 0, planLeft = Math.max(0, limit - used);
   const low = extra === 0 && share(used, limit) >= 0.8, shrunk = low ? lowShrink : calmShrink;
-  if (shrunk.hidden) return <PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={shrunk.show} />;
+  if (ticket || shrunk.hidden) return <>{ticket}<PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={ticket ? undefined : shrunk.show} /></>;
   return (
     <section aria-label="Free plan" className="rounded-lg border border-border bg-surface-raised-solid p-3">
       <p className="flex items-center justify-between text-xs text-muted-foreground">
@@ -186,11 +200,13 @@ export function PlanCard() {
         <p className="mb-1.5 text-sm text-foreground"><span className={cn("font-semibold", low && "text-warning")}>{Math.floor(planLeft + extra).toLocaleString("en-US")}</span> Cloud Credits left</p>
         {extra > 0
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
-          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${share(planLeft, limit) * 100}%` }} /></div>}
+          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} /></div>}
       </div>
-      <div className="mt-3 flex justify-end">
-        <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
-      </div>
+      {/* Two equal halves, never lime (ADR 20261225-210925). In a narrow sidebar they stack. */}
+      {!inNativeApp() && <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(6.5rem,1fr))] gap-2">
+        <Button type="button" size="sm" variant="secondary" className="h-7 px-2.5" onClick={() => openUpgrade("plan_card", 20_000)}>Buy credits</Button>
+        <Button type="button" size="sm" className={cn("h-7 px-2.5", WHITE_BUTTON_CLASS)} onClick={() => openUpgrade("plan_card")}>Upgrade to Pro</Button>
+      </div>}
     </section>
   );
 }
@@ -210,12 +226,12 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
         {onExpand
           ? <button type="button" title="Show the full card" className="flex min-w-0 items-center gap-1 truncate text-muted-foreground hover:text-foreground" onClick={onExpand}>{label}<Icon name="ChevronUp" className="size-3 shrink-0" aria-hidden /></button>
           : <span className="min-w-0 truncate text-muted-foreground">{label}</span>}
-        <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>
+        {!inNativeApp() && <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>}
       </p>
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />
         : <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
-          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${share(planLeft, limit) * 100}%` }} />
+          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} />
         </div>}
     </div>
   );
@@ -272,7 +288,7 @@ export function CreditsExplainer() {
 }
 
 const PRO_REASONS = [
-  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000.",
+  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000 one-time.",
   "Pro runs up to 50 concurrent Cloud agents and 20 active Loops. Free runs 5 and 2.",
   "Pro gets priority ahead of Free accounts when Cloud servers get busy.",
   "Pro keeps your chat history up to 1 year. Free keeps 7 days.",

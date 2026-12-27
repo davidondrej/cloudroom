@@ -1,7 +1,4 @@
-import {
-  defineWorkspaceTestConfig,
-  sharedWorkerProjects,
-} from "../../vitest.shared.js";
+import { defineWorkspaceTestConfig, sharedWorkerProjects } from "../../vitest.shared.js";
 
 export default defineWorkspaceTestConfig({
   test: {
@@ -10,8 +7,8 @@ export default defineWorkspaceTestConfig({
     setupFiles: ["./vitest.setup.ts"],
     projects: sharedWorkerProjects({
       pkgDir: __dirname,
-      name: "bb-plugin-tasks",
-      include: ["**/*.test.{ts,tsx}"],
+      name: "room-plugin-tasks",
+      include: ["src/**/*.test.{ts,tsx}"],
       exclude: ["node_modules/**"],
     }),
   },

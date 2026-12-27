@@ -89,6 +89,9 @@ describe("Claude Code provider maintenance", () => {
     // Claude Code 2.1.329's doctor: `Running:` + its own `Package manager:` line.
     const managed = (manager: string) =>
       `Running: package-manager (2.1.329)\nPackage manager: ${manager}`;
+    // Claude Code 2.1.346's doctor with an update variable set.
+    const off = (variable: string) =>
+      `Running: native (2.1.346)\nAuto-updates: disabled (set by env: ${variable})`;
     const brewRoot = (withBrew: boolean) => {
       const root = mkdtempSync(join(tmpdir(), "claude-brew-"));
       const claude = join(root, "Caskroom", "claude-code", "2.1.329", "claude");
@@ -141,6 +144,24 @@ describe("Claude Code provider maintenance", () => {
       ],
       ["deb", managed("deb"), "/usr/bin/claude", "linux", null, true],
       ["rpm", managed("rpm"), "/usr/bin/claude", "linux", null, true],
+      ["pacman", managed("pacman"), "/usr/bin/claude", "linux", null, true],
+      // Omarchy's /usr/bin/claude wrapper exports DISABLE_UPDATES=1 (#4537).
+      [
+        "DISABLE_UPDATES wrapper",
+        off("DISABLE_UPDATES"),
+        "/usr/bin/claude",
+        "linux",
+        null,
+        true,
+      ],
+      [
+        "DISABLE_AUTOUPDATER still updates",
+        off("DISABLE_AUTOUPDATER"),
+        "/u/.local/bin/claude",
+        "linux",
+        "claude update",
+        true,
+      ],
       [
         "homebrew",
         managed("homebrew"),
@@ -210,7 +231,7 @@ describe("Claude Code provider maintenance", () => {
         ].join(windows ? "\r\n" : "\n"),
         { mode: 0o755 },
       );
-      vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", stub);
+      vi.stubEnv("ROOM_CLAUDE_CODE_EXECUTABLE", stub);
       // No npm and no network: no release tags. Windows still needs cmd.exe.
       vi.stubEnv(
         "PATH",
@@ -243,14 +264,14 @@ describe("Claude Code provider maintenance", () => {
       'echo "Error: claude native binary not installed." >&2\nexit 1\n',
       { mode: 0o755 },
     );
-    vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", stub);
+    vi.stubEnv("ROOM_CLAUDE_CODE_EXECUTABLE", stub);
     try {
       expect(await getClaudeProviderHealth()).toMatchObject({
         health: { status: "not_installed" },
       });
       // An explicit override can't fall back, so the start names the variable.
       expect(() => resolveClaudeCodeExecutable({ env: process.env })).toThrow(
-        "BB_CLAUDE_CODE_EXECUTABLE points to npm's unfinished Claude Code placeholder",
+        "ROOM_CLAUDE_CODE_EXECUTABLE points to npm's unfinished Claude Code placeholder",
       );
     } finally {
       vi.unstubAllEnvs();

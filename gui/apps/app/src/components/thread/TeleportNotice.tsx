@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer } from "react";
-import { COMPUTER_TITLE, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
+import { COMPUTER_TITLE, isMentionableHiddenThread, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -18,8 +18,9 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { plainError, projectFilesFixPrompt } from "@/lib/fix-prompts";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { timeLeft } from "./ProjectCopyNotice";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 
 export const teleportLocalSteps = (here: string): [TeleportLocalStep, string][] => [
   ["stopping", "Stop cloud agent"],
@@ -101,10 +102,10 @@ export function TeleportNotice({
   const dismissKey = `cloudroom.teleport.dismissed.${progress?.id}`;
   // Older versions stored 1 for dismissed, which also works as an expired timestamp.
   const dismissAt =
-    complete || ended ? Number(window.localStorage.getItem(dismissKey)) : 0;
+    complete || ended ? Number(withLocalStorage((s) => s.getItem(dismissKey), null)) : 0;
   const dismissed = dismissAt > 0 && dismissAt <= Date.now();
   const dismiss = useCallback(() => {
-    window.localStorage.setItem(dismissKey, "1");
+    withLocalStorage((s) => s.setItem(dismissKey, "1"), undefined);
     rerender();
   }, [dismissKey]);
   const handedOff = complete && progress.owner === thread.id;
@@ -112,7 +113,7 @@ export function TeleportNotice({
   useEffect(() => {
     if (!settled || dismissed) return;
     const deadline = dismissAt || Date.now() + 10_000;
-    if (!dismissAt) window.localStorage.setItem(dismissKey, String(deadline));
+    if (!dismissAt) withLocalStorage((s) => s.setItem(dismissKey, String(deadline)), undefined);
     const timer = window.setTimeout(dismiss, Math.max(0, deadline - Date.now()));
     return () => window.clearTimeout(timer);
   }, [settled, dismissed, dismissAt, dismissKey, dismiss]);
@@ -224,7 +225,7 @@ export function TeleportNotice({
               Open parent
             </RouteAnchor>
           )}
-          {owner && failed && !ended && (
+          {owner && failed && !ended && !isMentionableHiddenThread(thread) && (
             <PromptBannerActionButton
               disabled={action.isPending}
               onClick={() => action.mutate("start")}

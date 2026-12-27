@@ -1,8 +1,8 @@
 import { assertNever } from "@cloudroom/core-ui";
 import type { WorkspaceStatus } from "@cloudroom/domain";
 import type { WorkspaceResolutionFailure } from "@cloudroom/host-daemon-contract";
-import { BbHttpError } from "@cloudroom/sdk/browser";
-import { describeLifecycleError } from "@/lib/lifecycle-errors";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
+import { describeLifecycleError } from "@/lib/display/errors";
 
 export interface ThreadGitStatusDisplay {
   label:
@@ -24,7 +24,8 @@ interface GetGitStatusDisplayOptions {
   showBranchComparison?: boolean;
   workspaceUnavailable?: WorkspaceResolutionFailure;
   workspaceDeleted?: boolean;
-  workspaceParked?: boolean;
+  // Why a parked worktree's folder is gone, from parkedEnvironmentMessage.
+  workspaceParked?: string | null;
 }
 
 function formatComparisonSummary(
@@ -88,10 +89,7 @@ export function getGitStatusDisplay(
 ): ThreadGitStatusDisplay {
   if (!status) {
     if (options?.workspaceParked)
-      return plainDisplay(
-        "Parked",
-        "Parked to save disk. Returns on your next message.",
-      );
+      return plainDisplay("Parked", options.workspaceParked);
     const lifecycleErrorDescription =
       options?.error === undefined
         ? null
@@ -111,7 +109,7 @@ export function getGitStatusDisplay(
     }
 
     const isPathNotFound =
-      options?.error instanceof BbHttpError &&
+      options?.error instanceof RoomHttpError &&
       options.error.code === "path_not_found";
     if (options?.workspaceDeleted || isPathNotFound) {
       return plainDisplay("Unknown", "Workspace not found.");

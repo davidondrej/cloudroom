@@ -9,13 +9,9 @@ import {
 } from "@testing-library/react";
 import { useContext, useLayoutEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { threadsQueryKey } from "@/hooks/queries/query-keys";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
-import {
-  makeThreadListEntry,
-  makeThreadQueuedMessage,
-} from "@cloudroom/test-helpers/domain-fixtures";
+import { makeThreadQueuedMessage } from "@cloudroom/test-helpers/domain-fixtures";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 import {
   QueuedMessagesList as QueuedMessagesListComponent,
@@ -31,7 +27,7 @@ import {
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 
 const bottomAnchorMocks = vi.hoisted(() => ({
   scrollElement: null as HTMLElement | null,
@@ -105,11 +101,13 @@ function rect({ top, bottom }: { top: number; bottom: number }) {
 function renderQueuedMessages(
   queuedMessages: readonly ThreadQueuedMessage[],
   attachedToComposer = true,
+  sendFirstOnly = false,
 ) {
   return render(
     <QueuedMessagesList
       attachedToComposer={attachedToComposer}
       queuedMessages={queuedMessages}
+      sendFirstOnly={sendFirstOnly}
       sendDisabled={false}
       actionDisabled={false}
       processingMessageId={null}
@@ -152,7 +150,7 @@ afterEach(() => {
 });
 
 describe("QueuedMessagesList", () => {
-  it("labels non-user senders and refreshes their names from the thread cache", async () => {
+  it("labels non-user senders from server-provided sender titles", async () => {
     const queryClient = new QueryClient();
     const messages = [
       makeQueuedMessage("q_user", "User follow-up"),
@@ -160,6 +158,7 @@ describe("QueuedMessagesList", () => {
         id: "q_agent",
         initiator: "agent",
         senderThreadId: "thr_sender",
+        senderThreadTitle: "Code review",
       }),
       makeThreadQueuedMessage({
         id: "q_system",
@@ -188,7 +187,7 @@ describe("QueuedMessagesList", () => {
       ),
     ).toBeNull();
     expect(
-      getByText("thr_sender").closest("[data-queued-message-metadata]"),
+      getByText("Code review").closest("[data-queued-message-metadata]"),
     ).not.toBeNull();
     expect(
       getByText("System")
@@ -196,14 +195,8 @@ describe("QueuedMessagesList", () => {
         ?.querySelector("[data-queued-message-wait]"),
     ).not.toBeNull();
     expect(
-      getByText("thr_sender").closest(".prompt-mention-pill"),
+      getByText("Code review").closest(".prompt-mention-pill"),
     ).not.toBeNull();
-    act(() => {
-      queryClient.setQueryData(threadsQueryKey(), [
-        makeThreadListEntry({ id: "thr_sender", title: "Code review" }),
-      ]);
-    });
-    await waitFor(() => expect(getByText("Code review")).toBeTruthy());
     fireEvent.keyDown(
       getByRole("button", { name: "Drag up to open the queue workspace" }),
       { key: "ArrowUp" },
@@ -1175,7 +1168,7 @@ describe("QueuedMessagesList", () => {
       makeQueuedMessage("q_code_block", "```ts\nconst value = 1;\n```"),
     ]);
 
-    expect(queryByLabelText("Copy code")).toBeNull();
+    expect(container.querySelector("[data-code-copy]")).toBeNull();
     expect(queryByLabelText("Wrap long lines")).toBeNull();
     expect(container.querySelector("pre")).toBeNull();
     expect(container.querySelector("code")?.textContent).toContain(
@@ -1624,6 +1617,21 @@ describe("queued row affordances", () => {
       },
     ]);
     expect(queued.queryByLabelText("Send queued message 1 now")).toBeNull();
+
+    // #1235: an idle Cloud thread sends in order, so only its first message can be sent now.
+    cleanup();
+    const cloud = renderQueuedMessages(
+      [makeQueuedMessage("q_1", "One"), makeQueuedMessage("q_2", "Two")],
+      true,
+      true,
+    );
+    expect(
+      [1, 2].map((n) =>
+        cloud
+          .getByLabelText(`Send queued message ${n} now`)
+          .getAttribute("aria-disabled"),
+      ),
+    ).toEqual([null, "true"]);
   });
 
   it("offers to steer a provisioning row when the thread is ready", () => {

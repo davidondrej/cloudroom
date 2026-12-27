@@ -2,12 +2,12 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginThreadListProps } from "@get-bb/plugin-sdk";
+import type { PluginThreadListProps } from "@cloudroom/plugin-sdk";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
 import { SidebarProvider } from "@/components/ui/sidebar.js";
-import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
-import type { PluginThreadListSlot } from "@/lib/plugin-slots";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
+import type { PluginThreadListSlot } from "@/lib/plugins/slots";
 import { PluginThreadList } from "./PluginThreadList";
 
 function pluginReplacement(

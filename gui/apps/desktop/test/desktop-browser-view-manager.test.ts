@@ -380,6 +380,7 @@ const electronMock = vi.hoisted(() => {
     setBackgroundThrottling(value: boolean): void {
       this.backgroundThrottling = value;
     }
+    isCurrentlyAudible = (): boolean => false;
     public activeHistoryIndex = 0;
     public canGoBackResult = false;
     public canGoForwardResult = false;
@@ -426,6 +427,8 @@ const electronMock = vi.hoisted(() => {
       canGoBack: (): boolean => this.canGoBackResult,
       canGoForward: (): boolean => this.canGoForwardResult,
       getActiveIndex: (): number => this.activeHistoryIndex,
+      getAllEntries: () => this.historyEntries,
+      restore: async (): Promise<void> => undefined,
       getEntryAtIndex: (index: number): { title: string; url: string } | null =>
         this.historyEntries[index] ?? null,
       goBack: (): void => {
@@ -741,6 +744,12 @@ const electronMock = vi.hoisted(() => {
       | null = null;
     public permissionCheckHandler: FakePermissionCheckHandler | null = null;
     public permissionRequestHandler: FakePermissionRequestHandler | null = null;
+    public readonly protocolHandlers = new Map<string, () => Response>();
+    public readonly protocol = {
+      handle: (scheme: string, handler: () => Response) => {
+        this.protocolHandlers.set(scheme, handler);
+      },
+    };
     public clears = 0;
     async clearCache(): Promise<void> {
       this.clears += 1;
@@ -852,6 +861,7 @@ class FakeContentView implements DesktopBrowserHostContentView {
 class FakeHostWindow implements DesktopBrowserHostWindow {
   public contentBounds: DesktopBrowserHostContentBounds;
   public destroyed = false;
+  public focused = true;
   public readonly contentView = new FakeContentView();
   public readonly webContents: FakeHostWebContents;
 
@@ -866,6 +876,10 @@ class FakeHostWindow implements DesktopBrowserHostWindow {
 
   isDestroyed(): boolean {
     return this.destroyed;
+  }
+
+  isFocused(): boolean {
+    return this.focused;
   }
 }
 
@@ -1900,7 +1914,10 @@ describe("DesktopBrowserViewManager", () => {
     expect(electronMock.fakeSessions).toHaveLength(3);
     expect(
       electronMock.fakeSessions.every(
-        (session) => session.permissionCheckHandler !== null,
+        (session) =>
+          session.permissionCheckHandler !== null &&
+          // Every browser profile refuses file: loads, debugger navigations included (#2191).
+          session.protocolHandlers.get("file")?.().type === "error",
       ),
     ).toBe(true);
     attachBrowserTab({
@@ -1976,7 +1993,7 @@ describe("DesktopBrowserViewManager", () => {
     await mkdir(join(root, "Partitions", "bb-browser"));
     createDesktopBrowserViewManager({ sessionDataPath: root });
     await vi.waitFor(async () =>
-      expect(await readdir(join(root, "Partitions"))).toEqual(["bb-browser"]),
+      expect(await readdir(join(root, "Partitions"))).toEqual(["room-browser"]),
     );
     await rm(root, { recursive: true, force: true });
   });
@@ -2933,6 +2950,58 @@ describe("DesktopBrowserViewManager", () => {
     manager.destroyAll();
   });
 
+  it("blocks automation tabs from opening personal/external tabs or native popups", () => {
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(
+      67,
+      "thread-1",
+      "automation",
+    );
+
+    expect(
+      view.webContents.emitWindowOpen("https://attacker.example/escape", {
+        disposition: "foreground-tab",
+        frameName: "_blank",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(openTabPushesOf(hostWindow)).toEqual([]);
+    expect(scopedOpenTabPushesOf(hostWindow)).toEqual([]);
+    expect(
+      view.webContents.emitWindowOpen("https://attacker.example/popup", {
+        disposition: "new-window",
+        features: "width=520,height=700",
+        frameName: "popup",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(electronMock.fakeWindows).toEqual([]);
+
+    // Stays isolated after the renderer attaches to present the automation tab.
+    manager.attach({
+      hostWindow,
+      request: {
+        threadId: "thread-1",
+        tabId: "browser:a",
+        url: "https://example.com/original",
+        bounds: { x: 0, y: 0, width: 500, height: 350 },
+        visible: true,
+      },
+    });
+    expect(
+      view.webContents.emitWindowOpen("http://localhost:38886/csrf", {
+        disposition: "foreground-tab",
+        frameName: "_blank",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(
+      view.webContents.emitWindowOpen("about:blank", {
+        disposition: "new-window",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(openTabPushesOf(hostWindow)).toEqual([]);
+    expect(scopedOpenTabPushesOf(hostWindow)).toEqual([]);
+    expect(electronMock.fakeWindows).toEqual([]);
+    manager.destroyAll();
+  });
+
   it("snapshots then hides visible views on resize, revealing them clamped to the shrunken window", async () => {
     const manager = createDesktopBrowserViewManager({
       partition: "persist:test",
@@ -3261,6 +3330,74 @@ describe("DesktopBrowserViewManager", () => {
     });
   });
 
+  it("keeps the keyboard out of another thread's hidden tab until it is shown (#3466)", async () => {
+    const focusHostWebContents = vi.fn();
+    const manager = createDesktopBrowserViewManager({
+      partition: "persist:test",
+      focusHostWebContents,
+    });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 96,
+    });
+    hostWindow.focused = false;
+    manager.createTab({
+      hostWindow,
+      tabId: "browser:hidden",
+      threadId: "thread-2",
+      url: "https://example.com",
+      profile: { kind: "automation", id: "agent" },
+      viewport: { width: 640, height: 400 },
+    });
+    const view = requireFakeView(0);
+    const page = createDesktopBrowserCdpAdapter({
+      manager,
+      createTab: vi.fn(async () => "browser:hidden"),
+      activateTab: vi.fn(async () => undefined),
+      closeTab: vi.fn(async () => undefined),
+    }).listTabs({ hostWebContentsId: 96, threadId: "thread-2" })[0];
+    if (page === undefined) throw new Error("Expected a native CDP page");
+    page.attach();
+    const sentMethods = () =>
+      view.webContents.debugger.sendCommand.mock.calls.map(
+        ([method]) => method,
+      );
+    const nextTick = () => new Promise((resolve) => setImmediate(resolve));
+
+    await expect(page.send("Page.bringToFront", {})).resolves.toEqual({});
+    expect(sentMethods()).not.toContain("Page.bringToFront");
+    manager.focus({ hostWindow, tabId: "browser:hidden" });
+    expect(view.webContents.focusCalls).toBe(0);
+    // Other paths can still give the hidden view native focus on macOS.
+    view.webContents.emitFocus();
+    await nextTick();
+    expect(focusHostWebContents).not.toHaveBeenCalled();
+    hostWindow.focused = true;
+    view.webContents.emitFocus();
+    expect(focusHostWebContents).not.toHaveBeenCalled();
+    await nextTick();
+    expect(focusHostWebContents).toHaveBeenCalledWith(96);
+    expect(hostWindow.webContents.sentChannels).not.toContain(
+      "room-desktop:browser:focused",
+    );
+
+    manager.setVisible({
+      hostWindow,
+      request: { tabId: "browser:hidden", visible: true },
+    });
+    manager.focus({ hostWindow, tabId: "browser:hidden" });
+    view.webContents.emitFocus();
+    await page.send("Page.bringToFront", {});
+    await nextTick();
+    expect(view.webContents.focusCalls).toBe(2);
+    expect(focusHostWebContents).toHaveBeenCalledTimes(1);
+    expect(hostWindow.webContents.sentPayloads.at(-1)).toEqual({
+      tabId: "browser:hidden",
+    });
+    expect(sentMethods()).toContain("Page.bringToFront");
+    page.detach();
+  });
+
   it("defers hidden memory-eviction recovery until the panel shows the current page", () => {
     vi.useFakeTimers();
     const { hostWindow, manager, view } = createRendererRecoveryFixture(75);
@@ -3289,6 +3426,33 @@ describe("DesktopBrowserViewManager", () => {
     expect(view.webContents.getURL()).toBe("https://example.com/current");
     expect(electronMock.fakeViews).toHaveLength(1);
     expect(view.visible).toBe(true);
+  });
+
+  it("keeps a tab that Lite mode unloads listed, and shows it again at its new size", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager({ isLiteMode: () => true });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 77,
+    });
+    const tabId = "browser:a";
+    const listTabs = () =>
+      manager.listTabs({ hostWebContentsId: 77, threadId: "thread-1" });
+    attachBrowserTab({ manager, hostWindow, tabId, url: "https://a.test/" });
+    requireFakeView(0).webContents.emitDidNavigate("https://a.test/");
+    manager.setVisible({ hostWindow, request: { tabId, visible: false } });
+    const listed = listTabs();
+
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(requireFakeView(0).webContents.isDestroyed()).toBe(true);
+    expect(listTabs()).toEqual(listed);
+
+    const bounds = { x: 0, y: 0, width: 300, height: 200 };
+    manager.setBounds({ hostWindow, request: { tabId, bounds } });
+    expect(electronMock.fakeViews).toHaveLength(1);
+    manager.setVisible({ hostWindow, request: { tabId, visible: true } });
+    expect(requireFakeView(1).boundsCalls.at(-1)).toEqual(bounds);
+    expect(requireFakeView(1).visible).toBe(true);
   });
 
   it("stops automatic recovery after two repeated renderer crashes", () => {

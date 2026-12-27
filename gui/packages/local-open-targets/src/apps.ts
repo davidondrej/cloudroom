@@ -52,7 +52,6 @@ export interface App {
   };
   line?: Command & { column: boolean; args: (at: FileLocation) => string[] };
   open?: Command & { args: (target: string) => string[] };
-  reveal?: { exe: string; args: (target: string) => string[] };
   terminal?: { exe: string; args: (request: LocalTerminalRequest) => string[] };
   ssh?: Command & {
     caps: WorkspaceOpenTargetCapabilities;
@@ -405,7 +404,6 @@ export const APPS: App[] = [
     icon: { kind: "builtin", name: "finder" },
     caps: BASIC,
     mac: { name: "Finder", bundleIds: ["com.apple.finder"], builtIn: true },
-    reveal: { exe: "open", args: (target) => ["-R", target] },
   },
   terminal(
     "terminal",

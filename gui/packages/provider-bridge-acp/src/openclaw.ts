@@ -91,7 +91,9 @@ async function call(
   try {
     return record(JSON.parse(output.stdout));
   } catch {
-    throw new Error(`OpenClaw's ${method} failed: ${output.stderr.trim()}`);
+    // Older CLIs print a refused call on stderr instead of as JSON.
+    const message = output.stderr.trim() || `no answer to ${method}`;
+    return { ok: false, error: { message } };
   }
 }
 
@@ -99,6 +101,22 @@ function failure(result: Record<string, unknown>): string | undefined {
   if (result.ok === true) return undefined;
   const message = record(result.error).message;
   return typeof message === "string" ? message : "unknown error";
+}
+
+// Gateways before 2026.8.1 can't take a session's folder or access level. Without them the thread would run in
+// OpenClaw's own folder with OpenClaw's own access, so there is no retry (#3193).
+function tooOld(error: string): string | undefined {
+  return /unexpected property '(cwd|permissionMode)'/.test(error)
+    ? "OpenClaw's Gateway is too old to open a session in your project. On the computer that runs it, update OpenClaw with `openclaw update`, then run `openclaw gateway restart`."
+    : undefined;
+}
+
+// The Gateway's own refusal of a field: its schema's, or its check of the value. Node's error for a CLI that exits
+// without an answer echoes the call's params, which name every field, so it is never one.
+function refuses(error: string | undefined, field: string): boolean {
+  return new RegExp(
+    `unexpected property '${field}'|invalid ${field}\\b|${field} "[^"]*" is not supported`,
+  ).test(error ?? "");
 }
 
 function thinkingLevel(level: ReasoningLevel): string {
@@ -113,7 +131,11 @@ async function patch(
   const error = failure(
     await call(opening, "sessions.patch", { key, ...fields }),
   );
-  if (error) throw new Error(`OpenClaw could not update the session: ${error}`);
+  if (error) {
+    throw new Error(
+      tooOld(error) ?? `OpenClaw could not update the session: ${error}`,
+    );
+  }
 }
 
 async function openSession(opening: AcpSessionOpening): Promise<string> {
@@ -137,12 +159,20 @@ async function openSession(opening: AcpSessionOpening): Promise<string> {
       : { thinkingLevel: thinkingLevel(opening.reasoningLevel) }),
   };
   let result = await call(opening, "sessions.create", params);
-  if (failure(result)?.includes("thinkingLevel")) {
-    delete params.thinkingLevel;
-    result = await call(opening, "sessions.create", params);
+  // Gateways before 2026.9.1 refuse displayName, only a title; a model without this effort keeps OpenClaw's default.
+  // The schema refuses displayName first, so a later refusal of thinkingLevel still gets its own retry.
+  for (const field of ["displayName", "thinkingLevel"]) {
+    if (refuses(failure(result), field)) {
+      delete params[field];
+      result = await call(opening, "sessions.create", params);
+    }
   }
   const error = failure(result);
-  if (error) throw new Error(`OpenClaw could not start the session: ${error}`);
+  if (error) {
+    throw new Error(
+      tooOld(error) ?? `OpenClaw could not start the session: ${error}`,
+    );
+  }
   const resolved = record(result.resolved);
   if (resolved.modelProvider === "claude-cli") {
     await call(opening, "sessions.delete", { key });

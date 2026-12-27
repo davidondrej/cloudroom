@@ -4,7 +4,6 @@ import path from "node:path";
 import type {
   ProviderNativeRoot,
   ProviderNativeRootSet,
-  ProviderNativeRoots,
   ProviderResolvedNativeRoot,
 } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
@@ -25,369 +24,270 @@ export interface DeclaredScanRootResolution {
   nativeRoots: ProviderNativeRootSet;
 }
 
-type RootOrigin = "project" | "user";
-type RootSide = "skills" | "commands";
+type DiscoveryCategory = "skills" | "commands";
 
-interface ProjectAncestors {
-  directories: string[];
-  projectRootPath: string;
+interface RepoAncestry {
+  readonly orderedDirs: readonly string[];
+  readonly repoRoot: string;
 }
 
-interface Workspace {
-  cwd: string;
-  ancestors: () => Promise<ProjectAncestors>;
-}
+async function walkToGitRoot(startDir: string): Promise<RepoAncestry> {
+  const chain: string[] = [];
+  let dir = startDir;
+  let foundGit = false;
 
-async function hasProjectRootMarker(directoryPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(path.join(directoryPath, ".git"));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function resolveProjectAncestorDirectories(
-  cwd: string,
-): Promise<ProjectAncestors> {
-  const directories: string[] = [];
-  let directoryPath = cwd;
   while (true) {
-    directories.push(directoryPath);
-    if (await hasProjectRootMarker(directoryPath)) {
+    chain.push(dir);
+    try {
+      await fs.lstat(path.join(dir, ".git"));
+      foundGit = true;
       break;
+    } catch {
+      const upper = path.dirname(dir);
+      if (upper === dir) break;
+      dir = upper;
     }
-    const parentPath = path.dirname(directoryPath);
-    if (parentPath === directoryPath) {
-      directories.splice(1);
-      break;
-    }
-    directoryPath = parentPath;
   }
 
-  const projectRootPath = directories.at(-1) ?? cwd;
-  return { directories: directories.reverse(), projectRootPath };
+  const ordered = foundGit ? [...chain].reverse() : [startDir];
+  return { orderedDirs: ordered, repoRoot: ordered[0]! };
 }
 
-function workspaceFor(cwd: string | null): Workspace | null {
-  if (cwd === null) {
-    return null;
-  }
-  let ancestors: Promise<ProjectAncestors> | null = null;
-  return {
-    cwd,
-    ancestors: () => {
-      ancestors ??= resolveProjectAncestorDirectories(cwd);
-      return ancestors;
-    },
-  };
+function toPosixRelativePath(base: string, target: string): string {
+  return path.relative(base, target).split(path.sep).join("/");
 }
 
-function skillIdentitySeed(
-  providerId: string,
-  origin: RootOrigin,
-  identity: string,
-): string {
-  return `${providerId}:provider-${origin}:${identity}`;
-}
+class ScanRootBuilder {
+  private readonly ordered: CommandScanRoot[] = [];
+  private readonly seenKeys = new Set<string>();
+  private ancestryPromise: Promise<RepoAncestry> | null = null;
 
-function rootPathForDeduplication(root: CommandScanRoot): string {
-  return "rootPath" in root ? root.rootPath : root.filePath;
-}
+  constructor(private readonly input: DeclaredScanRootResolution) {}
 
-function appendUniqueRoots(
-  target: CommandScanRoot[],
-  candidates: readonly CommandScanRoot[],
-): void {
-  const seen = new Set(target.map(rootPathForDeduplication));
-  for (const candidate of candidates) {
-    const candidatePath = rootPathForDeduplication(candidate);
-    if (seen.has(candidatePath)) {
-      continue;
+  async build(): Promise<CommandScanRoot[]> {
+    const categories: readonly DiscoveryCategory[] = ["skills", "commands"];
+    for (const category of categories) {
+      const group = this.input.nativeRoots[category];
+      await this.addDeclaredProjectRoots(category, group.project);
+      this.addDeclaredUserRoots(category, group.user);
     }
-    seen.add(candidatePath);
-    target.push(candidate);
+    for (const category of categories) {
+      await this.addResolvedRoots(
+        category,
+        this.input.nativeRoots.resolved[category],
+      );
+    }
+    return this.ordered;
   }
-}
 
-function toPosixRelativePath(fromPath: string, toPath: string): string {
-  return path.relative(fromPath, toPath).split(path.sep).join("/");
-}
+  private getAncestry(): Promise<RepoAncestry> {
+    if (this.ancestryPromise === null) {
+      this.ancestryPromise = walkToGitRoot(this.input.cwd!);
+    }
+    return this.ancestryPromise;
+  }
 
-function directoryScanRoot(args: {
-  boundaryPath: string | null;
-  identity: string;
-  namePrefix: string;
-  origin: RootOrigin;
-  providerId: string;
-  recursive: boolean;
-  rootPath: string;
-  side: RootSide;
-  skipIfManifest: string | undefined;
-}): CommandScanRoot {
-  const boundary =
-    args.boundaryPath === null ? {} : { boundaryPath: args.boundaryPath };
-  const marker =
-    args.skipIfManifest === undefined
-      ? {}
-      : { skipIfManifest: args.skipIfManifest };
-  if (args.side === "commands") {
+  private pushUnique(root: CommandScanRoot): void {
+    const key = "rootPath" in root ? root.rootPath : root.filePath;
+    if (this.seenKeys.has(key)) return;
+    this.seenKeys.add(key);
+    this.ordered.push(root);
+  }
+
+  private createDirRoot(
+    category: DiscoveryCategory,
+    origin: "project" | "user",
+    rootPath: string,
+    identity: string,
+    boundaryPath: string | null,
+    spec: Pick<
+      ProviderNativeRoot,
+      "namePrefix" | "recursive" | "skipIfManifest"
+    >,
+  ): CommandScanRoot {
+    const boundary = boundaryPath === null ? {} : { boundaryPath };
+    if (category === "commands") {
+      return {
+        ...boundary,
+        rootPath,
+        shape: "command",
+        namePrefix: spec.namePrefix,
+        source: "command",
+        origin,
+      };
+    }
+    const seed =
+      spec.namePrefix.length === 0
+        ? {
+            skillIdentitySeed: `${this.input.providerId}:provider-${origin}:${identity}`,
+          }
+        : {};
+    const manifest =
+      spec.skipIfManifest !== undefined
+        ? { skipIfManifest: spec.skipIfManifest }
+        : {};
     return {
       ...boundary,
-      rootPath: args.rootPath,
-      shape: "command",
-      namePrefix: args.namePrefix,
-      source: "command",
-      origin: args.origin,
+      ...manifest,
+      ...seed,
+      rootPath,
+      shape: spec.recursive ? "skill-recursive" : "skill",
+      namePrefix: spec.namePrefix,
+      source: "skill",
+      origin,
     };
   }
-  return {
-    ...boundary,
-    ...marker,
-    rootPath: args.rootPath,
-    shape: args.recursive ? "skill-recursive" : "skill",
-    namePrefix: args.namePrefix,
-    source: "skill",
-    origin: args.origin,
-    ...(args.namePrefix === ""
-      ? {
-          skillIdentitySeed: skillIdentitySeed(
-            args.providerId,
-            args.origin,
-            args.identity,
-          ),
-        }
-      : {}),
-  };
-}
 
-async function ancestorScanRoots(args: {
-  namePrefix: string;
-  providerId: string;
-  recursive: boolean;
-  relativePath: string;
-  side: RootSide;
-  skipIfManifest: string | undefined;
-  workspace: Workspace;
-}): Promise<CommandScanRoot[]> {
-  const { directories, projectRootPath } = await args.workspace.ancestors();
-  return directories.map((directoryPath) =>
-    directoryScanRoot({
-      boundaryPath: projectRootPath,
-      identity: `${args.relativePath}:${toPosixRelativePath(projectRootPath, directoryPath)}`,
-      namePrefix: args.namePrefix,
-      origin: "project",
-      providerId: args.providerId,
-      recursive: args.recursive,
-      rootPath: path.join(directoryPath, args.relativePath),
-      side: args.side,
-      skipIfManifest: args.skipIfManifest,
-    }),
-  );
-}
-
-async function declaredProjectScanRoots(args: {
-  entries: readonly ProviderNativeRoot[];
-  providerId: string;
-  side: RootSide;
-  workspace: Workspace;
-}): Promise<CommandScanRoot[]> {
-  const roots: CommandScanRoot[] = [];
-  for (const entry of args.entries) {
-    if (entry.ancestors) {
-      roots.push(
-        ...(await ancestorScanRoots({
-          namePrefix: entry.namePrefix,
-          providerId: args.providerId,
-          recursive: entry.recursive,
-          skipIfManifest: entry.skipIfManifest,
-          relativePath: entry.path,
-          side: args.side,
-          workspace: args.workspace,
-        })),
+  private async addAncestorExpandedRoots(
+    category: DiscoveryCategory,
+    relativeDir: string,
+    spec: Pick<
+      ProviderNativeRoot,
+      "namePrefix" | "recursive" | "skipIfManifest"
+    >,
+  ): Promise<void> {
+    const { orderedDirs, repoRoot } = await this.getAncestry();
+    for (const dir of orderedDirs) {
+      const identity = `${relativeDir}:${toPosixRelativePath(repoRoot, dir)}`;
+      this.pushUnique(
+        this.createDirRoot(
+          category,
+          "project",
+          path.join(dir, relativeDir),
+          identity,
+          repoRoot,
+          spec,
+        ),
       );
-      continue;
     }
-    roots.push(
-      directoryScanRoot({
-        boundaryPath: args.workspace.cwd,
-        identity: entry.path,
-        namePrefix: entry.namePrefix,
-        origin: "project",
-        providerId: args.providerId,
-        recursive: entry.recursive,
-        skipIfManifest: entry.skipIfManifest,
-        rootPath: path.resolve(args.workspace.cwd, entry.path),
-        side: args.side,
-      }),
-    );
   }
-  return roots;
-}
 
-async function declaredScanRoots(args: {
-  homeDir: string;
-  providerId: string;
-  roots: ProviderNativeRoots;
-  side: RootSide;
-  workspace: Workspace | null;
-}): Promise<CommandScanRoot[]> {
-  return [
-    ...(args.workspace === null
-      ? []
-      : await declaredProjectScanRoots({
-          entries: args.roots.project,
-          providerId: args.providerId,
-          side: args.side,
-          workspace: args.workspace,
-        })),
-    ...args.roots.user.map((entry) =>
-      directoryScanRoot({
-        boundaryPath: null,
-        identity: entry.path,
-        namePrefix: entry.namePrefix,
-        origin: "user",
-        providerId: args.providerId,
-        recursive: entry.recursive,
-        skipIfManifest: entry.skipIfManifest,
-        rootPath: path.resolve(args.homeDir, entry.path),
-        side: args.side,
-      }),
-    ),
-  ];
-}
-
-function resolvedSingleScanRoot(
-  root: ProviderResolvedNativeRoot,
-  providerId: string,
-): CommandScanRoot | null {
-  const seed =
-    root.namePrefix === ""
-      ? {
-          skillIdentitySeed: skillIdentitySeed(
-            providerId,
-            root.origin,
-            root.path,
+  private async addDeclaredProjectRoots(
+    category: DiscoveryCategory,
+    roots: readonly ProviderNativeRoot[],
+  ): Promise<void> {
+    const cwd = this.input.cwd;
+    if (cwd === null) return;
+    for (const spec of roots) {
+      if (spec.ancestors) {
+        await this.addAncestorExpandedRoots(category, spec.path, spec);
+      } else {
+        this.pushUnique(
+          this.createDirRoot(
+            category,
+            "project",
+            path.resolve(cwd, spec.path),
+            spec.path,
+            cwd,
+            spec,
           ),
-        }
-      : {};
-  switch (root.shape) {
-    case "skill":
-      return {
-        rootPath: root.path,
-        shape: "skill-directory",
-        namePrefix: root.namePrefix,
-        source: "skill",
-        origin: root.origin,
-        ...seed,
-      };
-    case "skill-file":
-      return {
-        filePath: root.path,
-        fallbackName:
-          root.fallbackName ?? path.basename(path.dirname(root.path)),
-        shape: "skill-file",
-        namePrefix: root.namePrefix,
-        source: "skill",
-        origin: root.origin,
-        ...seed,
-      };
-    case "command-file":
-      return {
-        filePath: root.path,
-        shape: "command-file",
-        namePrefix: root.namePrefix,
-        source: "command",
-        origin: root.origin,
-      };
-    case "skills":
-    case "commands":
-      return null;
+        );
+      }
+    }
   }
-}
 
-async function resolvedScanRoots(args: {
-  providerId: string;
-  roots: readonly ProviderResolvedNativeRoot[];
-  side: RootSide;
-  workspace: Workspace | null;
-}): Promise<CommandScanRoot[]> {
-  const roots: CommandScanRoot[] = [];
-  for (const root of args.roots) {
-    const single = resolvedSingleScanRoot(root, args.providerId);
-    if (single !== null) {
-      roots.push(single);
-      continue;
-    }
-    const workspace = root.origin === "project" ? args.workspace : null;
-    if (
-      root.ancestors &&
-      workspace !== null &&
-      isPathWithinDirectory(workspace.cwd, root.path)
-    ) {
-      roots.push(
-        ...(await ancestorScanRoots({
-          namePrefix: root.namePrefix,
-          providerId: args.providerId,
-          recursive: root.recursive,
-          skipIfManifest: root.skipIfManifest,
-          relativePath: toPosixRelativePath(workspace.cwd, root.path),
-          side: args.side,
-          workspace,
-        })),
+  private addDeclaredUserRoots(
+    category: DiscoveryCategory,
+    roots: readonly ProviderNativeRoot[],
+  ): void {
+    for (const spec of roots) {
+      this.pushUnique(
+        this.createDirRoot(
+          category,
+          "user",
+          path.resolve(this.input.homeDir, spec.path),
+          spec.path,
+          null,
+          spec,
+        ),
       );
-      continue;
     }
-    roots.push(
-      directoryScanRoot({
-        boundaryPath:
-          workspace === null || root.origin !== "project"
-            ? null
-            : (await workspace.ancestors()).projectRootPath,
-        identity: root.path,
-        namePrefix: root.namePrefix,
-        origin: root.origin,
-        providerId: args.providerId,
-        recursive: root.recursive,
-        skipIfManifest: root.skipIfManifest,
-        rootPath: root.path,
-        side: args.side,
-      }),
-    );
   }
-  return roots;
+
+  private async addResolvedRoots(
+    category: DiscoveryCategory,
+    roots: readonly ProviderResolvedNativeRoot[],
+  ): Promise<void> {
+    for (const item of roots) {
+      if (this.tryAddLeafRoot(item)) continue;
+
+      const isProject = item.origin === "project" && this.input.cwd !== null;
+      if (
+        item.ancestors &&
+        isProject &&
+        isPathWithinDirectory(this.input.cwd!, item.path)
+      ) {
+        await this.addAncestorExpandedRoots(
+          category,
+          toPosixRelativePath(this.input.cwd!, item.path),
+          item,
+        );
+        continue;
+      }
+
+      const boundary = isProject ? (await this.getAncestry()).repoRoot : null;
+      this.pushUnique(
+        this.createDirRoot(
+          category,
+          item.origin,
+          item.path,
+          item.path,
+          boundary,
+          item,
+        ),
+      );
+    }
+  }
+
+  private tryAddLeafRoot(item: ProviderResolvedNativeRoot): boolean {
+    const seed =
+      item.namePrefix.length === 0
+        ? {
+            skillIdentitySeed: `${this.input.providerId}:provider-${item.origin}:${item.path}`,
+          }
+        : {};
+    switch (item.shape) {
+      case "skill":
+        this.pushUnique({
+          rootPath: item.path,
+          shape: "skill-directory",
+          namePrefix: item.namePrefix,
+          source: "skill",
+          origin: item.origin,
+          ...seed,
+        });
+        return true;
+      case "skill-file":
+        this.pushUnique({
+          filePath: item.path,
+          fallbackName:
+            item.fallbackName ?? path.basename(path.dirname(item.path)),
+          shape: "skill-file",
+          namePrefix: item.namePrefix,
+          source: "skill",
+          origin: item.origin,
+          ...seed,
+        });
+        return true;
+      case "command-file":
+        this.pushUnique({
+          filePath: item.path,
+          shape: "command-file",
+          namePrefix: item.namePrefix,
+          source: "command",
+          origin: item.origin,
+        });
+        return true;
+      default:
+        return false;
+    }
+  }
 }
 
 export async function resolveDeclaredScanRoots(
   resolution: DeclaredScanRootResolution,
 ): Promise<CommandScanRoot[]> {
-  const { homeDir, nativeRoots, providerId } = resolution;
-  const workspace = workspaceFor(resolution.cwd);
-  const roots: CommandScanRoot[] = [];
-  for (const side of ["skills", "commands"] as const) {
-    appendUniqueRoots(
-      roots,
-      await declaredScanRoots({
-        homeDir,
-        providerId,
-        roots: nativeRoots[side],
-        side,
-        workspace,
-      }),
-    );
-  }
-  for (const side of ["skills", "commands"] as const) {
-    appendUniqueRoots(
-      roots,
-      await resolvedScanRoots({
-        providerId,
-        roots: nativeRoots.resolved[side],
-        side,
-        workspace,
-      }),
-    );
-  }
-  return roots;
+  return new ScanRootBuilder(resolution).build();
 }
 
 export async function listHostCommands(
@@ -402,6 +302,5 @@ export async function listHostCommands(
     providerId: command.providerId,
     nativeRoots: command.nativeRoots,
   });
-  const commands = await discoverProviderCommands({ roots });
-  return { commands };
+  return { commands: await discoverProviderCommands({ roots }) };
 }

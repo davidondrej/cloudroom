@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -193,6 +196,42 @@ describe("codex app-server connection", () => {
       });
     } finally {
       await stopConnection(connection, exited.promise);
+    }
+  }, 30_000);
+
+  it("records the OS error code when spawning the app-server fails", async () => {
+    const missingDir = mkdtempSync(join(tmpdir(), "cloudroom-missing-codex-"));
+    const exited = deferred<CodexAppServerExitInfo>();
+    const connection = createCodexAppServerConnection({
+      command: join(missingDir, "missing-codex-app-server"),
+      args: [],
+      cwd: process.cwd(),
+      env: process.env,
+      recordThreadId: null,
+      onNotification: () => undefined,
+      onRequest: () => undefined,
+      onExit: exited.resolve,
+    });
+
+    try {
+      await expect(
+        connection.request({
+          method: "initialize",
+          resultSchema: z.unknown(),
+        }),
+      ).rejects.toMatchObject({
+        name: "CodexAppServerExitedError",
+        spawnFailed: true,
+        spawnErrorCode: "ENOENT",
+      });
+      await expect(exited.promise).resolves.toMatchObject({
+        code: null,
+        signal: null,
+        spawnFailed: true,
+      });
+    } finally {
+      await stopConnection(connection, exited.promise);
+      rmSync(missingDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

@@ -18,15 +18,18 @@ import {
   CommandDispatchError,
   ExpectedCommandDispatchError,
   getErrorCode,
+  probeProviderInstallationStatus,
   resolveRuntimeBridgeLaunch,
   type CommandDispatchOptions,
   type CommandOf,
 } from "../command-dispatch-support.js";
 import {
+  ensureContainedRealDirectory,
   requireContainedPath,
   stagePromptAttachmentGroups,
   stagePromptAttachments,
 } from "./prompt-attachments.js";
+import { teleportStagingPath } from "./teleport.js";
 import {
   providerInstallationGateKey,
   untilAborted,
@@ -60,6 +63,7 @@ interface StageThreadCommandInputArgs {
   >;
   fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"];
   projectId: string;
+  sessionSignal: CommandDispatchOptions["sessionSignal"];
   threadStorageRootPath: string;
 }
 
@@ -79,6 +83,11 @@ export async function deleteThreadStorage(
   );
   await fs.rm(storagePath, { recursive: true, force: true });
   await deleteChatFileCopies(options.dataDir, command.threadId);
+  if (/^[a-zA-Z0-9_-]+$/.test(command.threadId))
+    await fs.rm(teleportStagingPath(options.dataDir, command.threadId), {
+      recursive: true,
+      force: true,
+    });
 }
 
 type ThreadStartRuntimeCommand =
@@ -135,26 +144,12 @@ async function requireSupportedProviderCliForThreadStart({
         bridgeLaunch: command.bridgeLaunch,
         requirement,
       }),
-      async () => {
-        const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-          command.bridgeLaunch,
-          options,
-        );
-        const probe = () =>
-          options.providerInstallationStatus({
-            providerId: command.providerId,
-            bridgeLaunch,
-            ...(requirement !== undefined ? { requirement } : {}),
-          });
-        // A busy machine can make one probe miss the bridge's 30 s request
-        // timeout. Ask once more before failing the start (#2251).
-        return probe().catch((error: unknown) => {
-          if ((error as { code?: unknown } | null)?.code !== "rpc_timeout") {
-            throw error;
-          }
-          return probe();
-        });
-      },
+      () =>
+        probeProviderInstallationStatus(options, {
+          providerId: command.providerId,
+          bridgeLaunch: command.bridgeLaunch,
+          requirement,
+        }),
       signal,
       (error) => {
         options.logger.warn(
@@ -200,9 +195,17 @@ async function requireSupportedProviderCliForThreadStart({
 async function stageThreadCommandInput(
   args: StageThreadCommandInputArgs,
 ): Promise<StagedThreadCommandInput> {
+  // Fetch retries stop once the session that sent the command closes (#2858).
+  const { sessionSignal } = args;
+  const fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"] =
+    (attachment) =>
+      args.fetchProjectAttachment({
+        ...attachment,
+        ...(sessionSignal ? { signal: sessionSignal } : {}),
+      });
   if (args.command.inputGroups !== undefined) {
     const stagedGroups = await stagePromptAttachmentGroups({
-      fetchProjectAttachment: args.fetchProjectAttachment,
+      fetchProjectAttachment,
       inputGroups: args.command.inputGroups,
       projectId: args.projectId,
       requestId: args.command.requestId,
@@ -216,7 +219,7 @@ async function stageThreadCommandInput(
   }
 
   return stagePromptAttachments({
-    fetchProjectAttachment: args.fetchProjectAttachment,
+    fetchProjectAttachment,
     input: args.command.input,
     projectId: args.projectId,
     requestId: args.command.requestId,
@@ -236,6 +239,7 @@ async function resolveThreadStartRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: command.injectedSkillSources,
+    providerId: command.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: command.workspaceContext,
@@ -252,7 +256,8 @@ async function resumeThreadRuntimeIfMissing(
   if (entry.runtime.hasThread(command.threadId)) {
     return false;
   }
-  if (!resumeContext.providerThreadId) {
+  const providerThreadId = resumeContext.providerThreadId;
+  if (!providerThreadId) {
     throw new CommandDispatchError(
       "unknown_thread_runtime",
       `No provider thread id available for thread ${command.threadId}`,
@@ -268,7 +273,7 @@ async function resumeThreadRuntimeIfMissing(
       environmentId: command.environmentId,
       threadId: command.threadId,
       projectId: resumeContext.projectId,
-      providerThreadId: resumeContext.providerThreadId,
+      providerThreadId,
       providerId: resumeContext.providerId,
       contributedEnv: resumeContext.contributedEnv,
       options: command.options,
@@ -298,6 +303,15 @@ const RESUME_RETRY_FOR_MS = 3 * 60_000;
 const RESUME_RETRY_DELAY_MS = 5_000;
 const STOP_CHECK_MS = 500;
 
+function assertSessionOpenBeforeSend(options: CommandDispatchOptions): void {
+  if (options.sessionSignal?.aborted === true) {
+    throw new ExpectedCommandDispatchError(
+      "session_closed",
+      "Server session closed before message was sent.",
+    );
+  }
+}
+
 /**
  * Reopens a thread for a message, waiting out an agent's outage. A failed
  * resume ends that agent and the message is sent only after one succeeds, so a
@@ -310,20 +324,35 @@ async function resumeBeforeTurn(
   const { threadId } = command;
   const agent = OFFLINE_RETRY_AGENTS.get(command.resumeContext.providerId);
   const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
-  const stopped = () => options.isThreadStopPending?.(threadId) === true;
+  const stopped = () =>
+    options.isThreadStopPending?.(threadId) === true ||
+    (command.resumeContext.providerId === "pi" &&
+      options.isThreadEnded?.(threadId)) ||
+    options.sessionSignal?.aborted === true;
   const stoppedBeforeSend = (cause?: unknown) =>
-    new CommandDispatchError(
-      "stopped_before_send",
-      `Stopped before ${agent ?? "the agent"} started. Your message was not sent.`,
-      { cause },
-    );
+    options.sessionSignal?.aborted === true
+      ? new ExpectedCommandDispatchError(
+          "session_closed",
+          "Server session closed before message was sent.",
+        )
+      : new CommandDispatchError(
+          "stopped_before_send",
+          `Stopped before ${agent ?? "the agent"} started. Your message was not sent.`,
+          { cause },
+        );
+  if (stopped()) throw stoppedBeforeSend();
   for (;;) {
     try {
       const reopened = await resumeThreadRuntimeIfMissing(args);
       if (reopened && stopped()) throw stoppedBeforeSend();
       return;
     } catch (error) {
-      if (getErrorCode(error) === "stopped_before_send") throw error;
+      if (
+        getErrorCode(error) === "stopped_before_send" ||
+        getErrorCode(error) === "session_closed"
+      ) {
+        throw error;
+      }
       if (stopped()) throw stoppedBeforeSend(error);
       const code = getErrorCode(error);
       if (agent === undefined) {
@@ -393,16 +422,16 @@ export async function startThread(
 ): Promise<HostDaemonCommandResult<"thread.start">> {
   await requireSupportedProviderCliForThreadStart({ command, options });
   if (command.threadStoragePath) {
-    const confined = requireContainedPath(
+    await ensureContainedRealDirectory(
       options.threadStorageRootPath,
       command.threadStoragePath,
       "Thread storage path escapes the storage root",
     );
-    await fs.mkdir(confined, { recursive: true });
   }
   const staged = await stageThreadCommandInput({
     command,
     fetchProjectAttachment: options.fetchProjectAttachment,
+    sessionSignal: options.sessionSignal,
     projectId: command.projectId,
     threadStorageRootPath: options.threadStorageRootPath,
   });
@@ -411,24 +440,79 @@ export async function startThread(
       command,
       options,
     );
-    const result = await entry.runtime.startThread({
-      bridgeLaunch,
-      environmentId: command.environmentId,
+    const start = (input: typeof staged.input | undefined) =>
+      entry.runtime.startThread({
+        bridgeLaunch,
+        environmentId: command.environmentId,
+        threadId: command.threadId,
+        projectId: command.projectId,
+        providerId: command.providerId,
+        contributedEnv: command.contributedEnv,
+        clientRequestId: command.requestId,
+        input,
+        options: command.options,
+        instructions: command.instructions,
+        dynamicTools: command.dynamicTools,
+        disallowedTools: command.disallowedTools,
+        instructionMode: command.instructionMode,
+        ...(command.fork ? { fork: command.fork } : {}),
+        ...(command.replacesProviderThreadId
+          ? { replacesProviderThreadId: command.replacesProviderThreadId }
+          : {}),
+      });
+    const agent = OFFLINE_RETRY_AGENTS.get(command.providerId);
+    if (agent === undefined) return await start(staged.input);
+    // Only a refused session, which sent nothing, is retried: the start also runs
+    // the first turn (#3282). A retry opens the session alone, then sends.
+    const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
+    const notSent = () =>
+      options.isThreadEnded?.(command.threadId) ||
+      options.sessionSignal?.aborted
+        ? new CommandDispatchError(
+            "stopped_before_send",
+            `Stopped before ${agent} started. Your message was not sent.`,
+          )
+        : Date.now() >= retryUntil
+          ? new CommandDispatchError(
+              "agent_unreachable",
+              `${agent} couldn't reach its servers for 3 minutes. Check your internet connection. Your message was not sent; send it again to retry.`,
+            )
+          : null;
+    let retried = false;
+    const result = await (async () => {
+      for (;;) {
+        try {
+          return await start(retried ? undefined : staged.input);
+        } catch (error) {
+          if (getErrorCode(error) !== "agent_unreachable") throw error;
+          options.logger.warn(
+            { err: error, threadId: command.threadId },
+            `${agent} didn't answer; starting the thread again`,
+          );
+          const nextTryAt = Date.now() + RESUME_RETRY_DELAY_MS;
+          while (notSent() === null && Date.now() < nextTryAt)
+            await delay(STOP_CHECK_MS);
+          const reason = notSent();
+          if (reason !== null) throw reason;
+          retried = true;
+        }
+      }
+    })();
+    if (!retried || !staged.input?.length) return result;
+    const reason = notSent();
+    if (reason !== null) {
+      await entry.runtime
+        .stopThread({ threadId: command.threadId })
+        .catch(() => {});
+      throw reason;
+    }
+    await entry.runtime.runTurn({
       threadId: command.threadId,
-      projectId: command.projectId,
-      providerId: command.providerId,
-      contributedEnv: command.contributedEnv,
-      clientRequestId: command.requestId,
       input: staged.input,
+      clientRequestId: command.requestId,
       options: command.options,
+      contributedEnv: command.contributedEnv,
       instructions: command.instructions,
-      dynamicTools: command.dynamicTools,
-      disallowedTools: command.disallowedTools,
-      instructionMode: command.instructionMode,
-      ...(command.fork ? { fork: command.fork } : {}),
-      ...(command.replacesProviderThreadId
-        ? { replacesProviderThreadId: command.replacesProviderThreadId }
-        : {}),
     });
     return result;
   } catch (error) {
@@ -484,6 +568,7 @@ export async function ensureThreadRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: resumeContext.injectedSkillSources,
+    providerId: resumeContext.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: resumeContext.workspaceContext,
@@ -513,15 +598,30 @@ export async function ensureThreadRuntime(
 async function runSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
-  await entry.runtime.runTurn({
-    threadId: command.threadId,
-    input: command.input,
-    clientRequestId: command.requestId,
-    options: command.options,
-    contributedEnv: command.resumeContext.contributedEnv,
-    instructions: command.resumeContext.instructions,
-  });
+  const runTurn = () => {
+    assertSessionOpenBeforeSend(options);
+    return entry.runtime.runTurn({
+      threadId: command.threadId,
+      input: command.input,
+      clientRequestId: command.requestId,
+      options: command.options,
+      contributedEnv: command.resumeContext.contributedEnv,
+      instructions: command.resumeContext.instructions,
+    });
+  };
+  try {
+    await runTurn();
+  } catch (error) {
+    // The runtime still lists a thread its agent already let go of, e.g. after
+    // a Stop whose answer came too late (#3192). Nothing was sent: end it once,
+    // which waits out a stop still closing it, and reopen its saved session.
+    if (getErrorCode(error) !== "no_active_session") throw error;
+    await entry.runtime.stopThread({ threadId: command.threadId });
+    await resumeBeforeTurn({ command, entry, options });
+    await runTurn();
+  }
   return { appliedAs: "new-turn" };
 }
 
@@ -534,9 +634,10 @@ async function runSubmittedTurn(
 async function startOrJoinSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
   try {
-    return await runSubmittedTurn(command, entry);
+    return await runSubmittedTurn(command, entry, options);
   } catch (error) {
     if (
       !(error instanceof AgentRuntimeTurnBusyError) ||
@@ -548,9 +649,11 @@ async function startOrJoinSubmittedTurn(
     // failing the submit, which marked the parent "failed" (feedback #308).
     const activeTurnId =
       entry.runtime.getActiveTurnId(command.threadId) ??
-      (await resolveLiveSubmittedTurnTarget(command, entry));
-    if (activeTurnId === null) return await runSubmittedTurn(command, entry);
-    return await steerSubmittedTurn(command, entry, activeTurnId);
+      (await resolveLiveSubmittedTurnTarget(command, entry, options));
+    if (activeTurnId === null) {
+      return await runSubmittedTurn(command, entry, options);
+    }
+    return await steerSubmittedTurn(command, entry, activeTurnId, options);
   }
 }
 
@@ -558,10 +661,12 @@ async function steerSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
   expectedTurnId: string,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
   let targetTurnId = expectedTurnId;
   let activeTurnId: string | null = null;
   for (let attempt = 0; attempt < TURN_SUBMIT_STEER_ATTEMPTS; attempt += 1) {
+    assertSessionOpenBeforeSend(options);
     const result = await entry.runtime.steerTurn({
       threadId: command.threadId,
       expectedTurnId: targetTurnId,
@@ -570,6 +675,9 @@ async function steerSubmittedTurn(
       options: command.options,
       contributedEnv: command.resumeContext.contributedEnv,
       instructions: command.resumeContext.instructions,
+      ...(command.target.mode !== "start" && command.target.interrupt
+        ? { interrupt: true }
+        : {}),
     });
 
     if (result.status === "steered") {
@@ -579,9 +687,13 @@ async function steerSubmittedTurn(
     if (attempt === TURN_SUBMIT_STEER_ATTEMPTS - 1) {
       break;
     }
-    const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
+    const liveTurnId = await resolveLiveSubmittedTurnTarget(
+      command,
+      entry,
+      options,
+    );
     if (liveTurnId === null) {
-      return runSubmittedTurn(command, entry);
+      return runSubmittedTurn(command, entry, options);
     }
     if (liveTurnId === targetTurnId) {
       break;
@@ -598,6 +710,7 @@ async function steerSubmittedTurn(
 async function resolveLiveSubmittedTurnTarget(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<string | null> {
   const activeTurnId = entry.runtime.getActiveTurnId(command.threadId);
   if (activeTurnId !== null) {
@@ -620,7 +733,32 @@ async function resolveLiveSubmittedTurnTarget(
     return refreshedTurnId;
   }
   if (entry.runtime.getLiveThreadIds().includes(command.threadId)) {
-    throw new Error(
+    const providerThreadId =
+      command.resumeContext.providerThreadId ??
+      entry.runtime.getProviderSession(command.threadId)?.providerThreadId ??
+      null;
+    if (
+      command.target.mode === "steer" &&
+      (providerThreadId !== null ||
+        entry.runtime.stopsUnopenedTurns?.(command.threadId))
+    ) {
+      assertSessionOpenBeforeSend(options);
+      await entry.runtime.stopThread({
+        threadId: command.threadId,
+        keepSession: true,
+      });
+      await resumeBeforeTurn({
+        command: {
+          ...command,
+          resumeContext: { ...command.resumeContext, providerThreadId },
+        },
+        entry,
+        options,
+      });
+      return null;
+    }
+    throw new CommandDispatchError(
+      "turn_busy",
       `Refusing to start a competing turn while ${command.threadId} is still starting`,
     );
   }
@@ -630,6 +768,7 @@ async function resolveLiveSubmittedTurnTarget(
 async function resolveSubmittedTurnTarget(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<string | null> {
   if (command.target.mode === "start") {
     return null;
@@ -641,7 +780,7 @@ async function resolveSubmittedTurnTarget(
     return command.target.expectedTurnId;
   }
   return (
-    (await resolveLiveSubmittedTurnTarget(command, entry)) ??
+    (await resolveLiveSubmittedTurnTarget(command, entry, options)) ??
     command.target.expectedTurnId
   );
 }
@@ -651,9 +790,23 @@ export async function submitTurn(
   entry: RuntimeEntry,
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
+  const assertNotStoppedBeforeSend = () => {
+    assertSessionOpenBeforeSend(options);
+    if (
+      command.target.mode !== "start" &&
+      options.isThreadEnded?.(command.threadId)
+    ) {
+      throw new CommandDispatchError(
+        "stopped_before_send",
+        "Stopped before message was sent.",
+      );
+    }
+  };
+  assertNotStoppedBeforeSend();
   const staged = await stageThreadCommandInput({
     command,
     fetchProjectAttachment: options.fetchProjectAttachment,
+    sessionSignal: options.sessionSignal,
     projectId: command.resumeContext.projectId,
     threadStorageRootPath: options.threadStorageRootPath,
   });
@@ -674,19 +827,31 @@ export async function submitTurn(
     const resolvedTurnId = await resolveSubmittedTurnTarget(
       stagedCommand,
       entry,
+      options,
     );
+    assertNotStoppedBeforeSend();
     switch (command.target.mode) {
       case "start":
-        return await startOrJoinSubmittedTurn(stagedCommand, entry);
+        return await startOrJoinSubmittedTurn(stagedCommand, entry, options);
       case "auto":
         return resolvedTurnId
-          ? await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId)
-          : await runSubmittedTurn(stagedCommand, entry);
+          ? await steerSubmittedTurn(
+              stagedCommand,
+              entry,
+              resolvedTurnId,
+              options,
+            )
+          : await runSubmittedTurn(stagedCommand, entry, options);
       case "steer":
         if (!resolvedTurnId) {
-          return await runSubmittedTurn(stagedCommand, entry);
+          return await runSubmittedTurn(stagedCommand, entry, options);
         }
-        return await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId);
+        return await steerSubmittedTurn(
+          stagedCommand,
+          entry,
+          resolvedTurnId,
+          options,
+        );
     }
   } catch (error) {
     await cleanupAfterPostStagingFailure(staged.cleanup, error);

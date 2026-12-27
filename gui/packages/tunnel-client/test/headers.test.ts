@@ -34,23 +34,45 @@ describe("headersForLoopbackRequest", () => {
         ...rewrite,
         enforceGateAuth: true,
       }),
-    ).toEqual({ Accept: "application/json", "x-bb-gate-auth": "session" });
+    ).toEqual({ Accept: "application/json", "x-room-gate-auth": "session" });
 
     expect(
-      headersForLoopbackRequest(
-        [["X-BB-Gate-Auth", "local"]],
-        { ...rewrite, enforceGateAuth: true },
-      ),
-    ).toEqual({ "x-bb-gate-auth": "session" });
+      headersForLoopbackRequest([["X-BB-Gate-Auth", "local"]], {
+        ...rewrite,
+        enforceGateAuth: true,
+      }),
+    ).toEqual({ "x-room-gate-auth": "session" });
 
     expect(
       headersForLoopbackRequest(
         [
           ["X-BB-Gate-Auth", "machine"],
-          ["x-bb-gate-auth", "session"],
+          ["x-room-gate-auth", "session"],
         ],
         { ...rewrite, enforceGateAuth: true },
       ),
-    ).toEqual({ "x-bb-gate-auth": "machine" });
+    ).toEqual({ "x-room-gate-auth": "machine" });
+
+    expect(
+      headersForLoopbackRequest(
+        [
+          ["Host", "mac.cloudroom.run"],
+          ["Connection", "keep-alive"],
+          ["Content-Length", "42"],
+          ["Origin", "https://mac.cloudroom.run"],
+        ],
+        {
+          ...rewrite,
+          host: "127.0.0.1:39886",
+          headers: { "X-BB-Gate-Auth": "spoof", "x-caller": "local" },
+          enforceGateAuth: true,
+        },
+      ),
+    ).toEqual({
+      Origin: "http://127.0.0.1:39886",
+      Host: "127.0.0.1:39886",
+      "x-caller": "local",
+      "x-room-gate-auth": "session",
+    });
   });
 });

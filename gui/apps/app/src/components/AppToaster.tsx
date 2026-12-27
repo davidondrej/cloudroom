@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { Toaster, type ToasterProps } from "sonner";
+import { Toaster, type ToasterProps } from "@cloudroom/shared-ui/lib/sonner";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePreferredTheme } from "@/hooks/useTheme";
 

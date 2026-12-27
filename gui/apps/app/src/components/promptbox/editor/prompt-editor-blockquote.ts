@@ -1,5 +1,5 @@
 import type { Editor } from "@tiptap/core";
-import type { ResolvedPos } from "@tiptap/pm/model";
+import type { Node as ProseMirrorNode, ResolvedPos } from "@tiptap/pm/model";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
 import { TextSelection } from "@tiptap/pm/state";
 import { dispatchPromptEditorTransaction } from "./prompt-editor-transaction";
@@ -68,6 +68,19 @@ export function createExitTrailingBlockquoteBreakTransaction(
     .scrollIntoView();
 }
 
+function isEmptyBlockquote(blockquote: ProseMirrorNode): boolean {
+  if (blockquote.textContent.length > 0) return false;
+  let hasInlineAtom = false;
+  blockquote.descendants((child) => {
+    if (child.isAtom && child.isInline && child.type.name !== "hardBreak") {
+      hasInlineAtom = true;
+      return false;
+    }
+    return true;
+  });
+  return !hasInlineAtom;
+}
+
 export function createRemoveEmptyBlockquotesTransaction(
   state: EditorState,
 ): Transaction | null {
@@ -76,8 +89,9 @@ export function createRemoveEmptyBlockquotesTransaction(
 
   const ranges: Array<{ from: number; to: number }> = [];
   state.doc.descendants((node, pos) => {
-    if (node.type.name === "blockquote" && node.textContent.length === 0) {
+    if (node.type.name === "blockquote" && isEmptyBlockquote(node)) {
       ranges.push({ from: pos, to: pos + node.nodeSize });
+      return false;
     }
   });
   if (ranges.length === 0) return null;

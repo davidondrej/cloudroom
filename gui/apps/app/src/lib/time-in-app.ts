@@ -1,4 +1,4 @@
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 
 // Counts minutes the user is actively in Cloudroom: the window is focused and they typed, clicked, or scrolled
 // in the last 5 minutes. No mouse-move listener: it can fire hundreds of times a second.

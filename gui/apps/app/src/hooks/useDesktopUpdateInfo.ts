@@ -84,3 +84,24 @@ export function useDesktopUpdateInfo(): DesktopUpdateInfo {
     isDesktop: desktopApi !== null,
   };
 }
+
+export function useOpenAtLoginSetting() {
+  const { desktopApi, desktopInfo } = useDesktopUpdateInfo();
+  const [pending, setPending] = useState<boolean | null>(null);
+  const available =
+    desktopInfo?.openAtLogin !== undefined &&
+    desktopApi?.setOpenAtLogin !== undefined;
+  const enabled = pending ?? desktopInfo?.openAtLogin ?? false;
+
+  const setEnabled = async (next: boolean): Promise<boolean> => {
+    if (!desktopApi?.setOpenAtLogin) return false;
+    setPending(next);
+    try {
+      return await desktopApi.setOpenAtLogin(next);
+    } finally {
+      setPending(null);
+    }
+  };
+
+  return { available, enabled, isPending: pending !== null, setEnabled };
+}

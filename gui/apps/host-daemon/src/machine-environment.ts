@@ -1,41 +1,57 @@
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
 import { operationEnvironment } from "./operation-environment.js";
 
+function applyEnvValue(
+  target: Record<string, string | undefined>,
+  key: string,
+  nextValue: string | undefined,
+): void {
+  if (nextValue === undefined) {
+    delete target[key];
+  } else {
+    target[key] = nextValue;
+  }
+}
+
 export class MachineEnvironment {
-  private readonly original: NodeJS.ProcessEnv;
-  private readonly originalShell: NodeJS.ProcessEnv;
-  private readonly managed = new Set<string>();
-  private values: NodeJS.ProcessEnv = {};
+  private readonly baselineProcessEnv: NodeJS.ProcessEnv;
+  private readonly baselineShellEnv: NodeJS.ProcessEnv;
+  private readonly trackedKeys = new Set<string>();
+  private contributedValues: NodeJS.ProcessEnv = {};
 
   constructor(
-    private readonly target: NodeJS.ProcessEnv,
-    shell: NodeJS.ProcessEnv,
+    private readonly liveProcessEnv: NodeJS.ProcessEnv,
+    initialShellEnv: NodeJS.ProcessEnv,
   ) {
-    this.original = { ...target };
-    this.originalShell = { ...shell };
+    this.baselineProcessEnv = { ...liveProcessEnv };
+    this.baselineShellEnv = { ...initialShellEnv };
   }
 
   replace(entries: readonly HostDaemonContributedEnvEntry[]): void {
-    const resolved = operationEnvironment(entries, this.original);
-    this.values = {};
+    const merged = operationEnvironment(entries, this.baselineProcessEnv);
+    const nextValues: NodeJS.ProcessEnv = {};
     for (const entry of entries) {
-      this.managed.add(entry.name);
-      this.values[entry.name] = resolved[entry.name];
+      this.trackedKeys.add(entry.name);
+      nextValues[entry.name] = merged[entry.name];
     }
-    for (const name of this.managed) {
-      const value = this.values[name] ?? this.original[name];
-      if (value === undefined) delete this.target[name];
-      else this.target[name] = value;
+    this.contributedValues = nextValues;
+
+    for (const key of this.trackedKeys) {
+      const effective =
+        this.contributedValues[key] ?? this.baselineProcessEnv[key];
+      applyEnvValue(this.liveProcessEnv, key, effective);
     }
   }
 
-  shellEnvironment(shell: Record<string, string>): Record<string, string> {
-    const result = { ...shell };
-    for (const name of this.managed) {
-      const value = this.values[name] ?? this.originalShell[name];
-      if (value === undefined) delete result[name];
-      else result[name] = value;
+  shellEnvironment(
+    currentShell: Record<string, string>,
+  ): Record<string, string> {
+    const output: Record<string, string> = { ...currentShell };
+    for (const key of this.trackedKeys) {
+      const effective =
+        this.contributedValues[key] ?? this.baselineShellEnv[key];
+      applyEnvValue(output, key, effective);
     }
-    return result;
+    return output;
   }
 }

@@ -1,91 +1,101 @@
-import { useCallback, useMemo } from "react";
-import { useAtom } from "jotai";
-import {
-  sidebarManualSectionOrderAtom,
-  sidebarMachineSectionOrderAtom,
-  sidebarHarnessSectionOrderAtom,
-  sidebarSectionOrderAtom,
-  type SidebarOrganizationMode,
-  type SidebarSectionId,
-} from "./sidebarCollapsedAtoms";
 import {
   normalizeSidebarSectionOrder,
   type LegacySidebarEntityAnchor,
 } from "@cloudroom/client-core";
+import { useAtom } from "jotai";
+import { useCallback, useMemo } from "react";
+import {
+  sidebarHarnessSectionOrderAtom,
+  sidebarMachineSectionOrderAtom,
+  sidebarManualSectionOrderAtom,
+  sidebarSectionOrderAtom,
+  type SidebarOrganizationMode,
+  type SidebarSectionId,
+} from "./sidebarCollapsedAtoms";
 
-const MODE_SECTION_ORDER_CONFIG: Record<
-  SidebarOrganizationMode,
-  {
-    atom: typeof sidebarSectionOrderAtom;
-    legacyEntityAnchor: LegacySidebarEntityAnchor;
+interface ModeOrderPolicy {
+  preferenceAtom: typeof sidebarSectionOrderAtom;
+  legacyAnchor: LegacySidebarEntityAnchor;
+}
+
+function getModeOrderPolicy(mode: SidebarOrganizationMode): ModeOrderPolicy {
+  switch (mode) {
+    case "project":
+      return {
+        preferenceAtom: sidebarSectionOrderAtom,
+        legacyAnchor: "projects",
+      };
+    case "chronological":
+      return {
+        preferenceAtom: sidebarManualSectionOrderAtom,
+        legacyAnchor: "sections",
+      };
+    case "machine":
+      return {
+        preferenceAtom: sidebarMachineSectionOrderAtom,
+        legacyAnchor: "machines",
+      };
+    case "harness":
+      return {
+        preferenceAtom: sidebarHarnessSectionOrderAtom,
+        legacyAnchor: "harnesses",
+      };
   }
-> = {
-  project: {
-    atom: sidebarSectionOrderAtom,
-    legacyEntityAnchor: "projects",
-  },
-  chronological: {
-    atom: sidebarManualSectionOrderAtom,
-    legacyEntityAnchor: "sections",
-  },
-  machine: {
-    atom: sidebarMachineSectionOrderAtom,
-    legacyEntityAnchor: "machines",
-  },
-  harness: {
-    atom: sidebarHarnessSectionOrderAtom,
-    legacyEntityAnchor: "harnesses",
-  },
-};
+}
 
-interface UseSidebarModeSectionOrderArgs {
+interface SidebarModeSectionOrderInput {
   entitySectionIds: readonly SidebarSectionId[];
   hasThreadsSection?: boolean;
   mode: SidebarOrganizationMode;
   showPinnedSection: boolean;
 }
 
-interface UseSidebarModeSectionOrderResult {
+interface SidebarModeSectionOrderOutput {
   onOrderChange: (order: SidebarSectionId[]) => void;
   order: SidebarSectionId[];
   persistedOrder: SidebarSectionId[];
 }
 
-export function useSidebarModeSectionOrder({
-  entitySectionIds,
-  hasThreadsSection,
-  mode,
-  showPinnedSection,
-}: UseSidebarModeSectionOrderArgs): UseSidebarModeSectionOrderResult {
-  const config = MODE_SECTION_ORDER_CONFIG[mode];
-  const [storedOrder, setStoredOrder] = useAtom(config.atom);
-  const persistedOrder = useMemo(
-    () =>
-      normalizeSidebarSectionOrder({
-        storedOrder,
-        entitySectionIds,
-        legacyEntityAnchor: config.legacyEntityAnchor,
-        hasPinnedSection: true,
-        ...(hasThreadsSection === undefined ? {} : { hasThreadsSection }),
-      }),
-    [
-      config.legacyEntityAnchor,
-      entitySectionIds,
-      hasThreadsSection,
+export function useSidebarModeSectionOrder(
+  input: SidebarModeSectionOrderInput,
+): SidebarModeSectionOrderOutput {
+  const { entitySectionIds, hasThreadsSection, mode, showPinnedSection } =
+    input;
+  const policy = getModeOrderPolicy(mode);
+  const [storedOrder, writeOrder] = useAtom(policy.preferenceAtom);
+
+  const persistedOrder = useMemo(() => {
+    const baseArgs = {
       storedOrder,
-    ],
-  );
-  const order = useMemo(
+      entitySectionIds,
+      legacyEntityAnchor: policy.legacyAnchor,
+      hasPinnedSection: true,
+    };
+    return normalizeSidebarSectionOrder(
+      hasThreadsSection === undefined
+        ? baseArgs
+        : { ...baseArgs, hasThreadsSection },
+    );
+  }, [entitySectionIds, hasThreadsSection, policy.legacyAnchor, storedOrder]);
+
+  const visibleOrder = useMemo(
     () =>
-      persistedOrder.filter(
-        (sectionId) => sectionId !== "pinned" || showPinnedSection,
-      ),
+      showPinnedSection
+        ? persistedOrder
+        : persistedOrder.filter((id) => id !== "pinned"),
     [persistedOrder, showPinnedSection],
   );
+
   const onOrderChange = useCallback(
-    (nextOrder: SidebarSectionId[]) => setStoredOrder(nextOrder),
-    [setStoredOrder],
+    (next: SidebarSectionId[]) => {
+      writeOrder(next);
+    },
+    [writeOrder],
   );
 
-  return { onOrderChange, order, persistedOrder };
+  return {
+    onOrderChange,
+    order: visibleOrder,
+    persistedOrder,
+  };
 }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,14 +11,30 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { AutomationOverviewView } from "bb-plugin-automations/overview-view";
+import { AutomationOverviewView } from "room-plugin-automations/overview-view";
+import { SecretsPicker } from "room-plugin-automations/secrets-picker";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
+import type { CloudAutomation } from "room-plugin-automations/cloud-view";
 import type {
   AutomationResponse,
   AutomationsOverviewResponse,
-} from "bb-plugin-automations/rpc-types";
+} from "room-plugin-automations/rpc-types";
 
-vi.mock("@get-bb/plugin-sdk/app", () => ({
+// Only the Secrets picker's key lookup answers, and only when a test says how.
+const rpc = vi.hoisted(() => {
+  const rpc = {
+    keys: (_id: string): Promise<{ names: string[] }> => new Promise(() => {}),
+    call: (method: string, input: unknown): Promise<unknown> =>
+      method === "cloud_keys"
+        ? rpc.keys((input as { id: string }).id)
+        : new Promise(() => {}),
+  };
+  return rpc;
+});
+
+vi.mock("@cloudroom/plugin-sdk/app", () => ({
+  useRoomNavigate: () => ({}),
+  useRpc: () => rpc,
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
   ),
@@ -110,6 +127,13 @@ describe("AutomationOverviewView", () => {
         runCount: 1,
         lastRunStatus: "succeeded",
       }),
+      entry("Aardvark expired", {
+        enabled: false,
+        trigger: { triggerType: "once", runAt: Date.now() - 1_000 },
+        nextRunAt: null,
+        runCount: 0,
+        lastRunStatus: null,
+      }),
       entry("Zulu inactive", { enabled: false, nextRunAt: null }),
       entry("Aardvark pending", {
         trigger: { triggerType: "once", runAt: Date.now() + 60_000 },
@@ -148,9 +172,9 @@ describe("AutomationOverviewView", () => {
     ]);
     show(/^Off/);
     expect(rowTitles()).toEqual([
+      "Aardvark expired",
       "Alpha inactive",
       "Zulu inactive",
-      "Aardvark completed",
     ]);
 
     fireEvent.pointerDown(
@@ -158,9 +182,9 @@ describe("AutomationOverviewView", () => {
     );
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Loop name" }));
     expect(rowTitles()).toEqual([
+      "Aardvark expired",
       "Alpha inactive",
       "Zulu inactive",
-      "Aardvark completed",
     ]);
     fireEvent.keyDown(document, { key: "Escape" });
     show(/^All/);
@@ -189,6 +213,25 @@ describe("AutomationOverviewView", () => {
     expect(screen.getByRole("tab", { name: "Overview0" })).toBeTruthy();
     expect(screen.getByText("No loops yet.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "New loop" })).toBeTruthy();
+  });
+
+  it("qualifies computer checks while the Cyber scan card loads (#3758)", () => {
+    render(
+      <AutomationOverviewView
+        entries={[]}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="scans"
+        onModeChange={() => {}}
+      />,
+    );
+    expect(
+      screen.getByText(/^Checks your repos.*Computer checks are Mac only/),
+    ).toBeDefined();
   });
 
   it("opens a missing-prompt row in the standard editor", () => {
@@ -317,6 +360,52 @@ describe("AutomationOverviewView", () => {
     fireEvent.click(item(/^Off/));
     expect(screen.getByText("Old cleanup")).toBeTruthy();
     expect(screen.queryByText("Notes sync")).toBeNull();
+  });
+
+  it("stays on All when a picked repo's only loop turns off and on again (#2869)", () => {
+    const base = INSTALLED_AUTOMATIONS[0]!;
+    if ("problem" in base.automation) throw new Error("Expected a loop");
+    const entries = (notesOn: boolean) => [
+      base,
+      {
+        automation: {
+          ...base.automation,
+          id: "auto_notes",
+          projectId: "proj_2",
+          name: "Notes sync",
+          enabled: notesOn,
+        },
+        project: { id: "proj_2", name: "notes" },
+      },
+    ];
+    // null: the list reloads, as after Retry.
+    const view = (notesOn: boolean | null) => (
+      <AutomationOverviewView
+        entries={notesOn === null ? null : entries(notesOn)}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="installed"
+        onModeChange={() => {}}
+      />
+    );
+    const { rerender } = render(view(true));
+    const pressed = (name: RegExp) =>
+      within(screen.getByRole("navigation", { name: "Repos" }))
+        .getByRole("button", { name })
+        .getAttribute("aria-pressed");
+    fireEvent.click(screen.getByRole("button", { name: /^notes/ }));
+    rerender(view(null));
+    rerender(view(true));
+    expect(pressed(/^notes/)).toBe("true");
+    rerender(view(false));
+    rerender(view(true));
+    expect(pressed(/^All/)).toBe("true");
+    expect(screen.getByText("Nightly digest")).toBeTruthy();
+    expect(screen.getByText("Notes sync")).toBeTruthy();
   });
 
   it("uses compact, icon-free sort options and preserves disabled state", () => {
@@ -471,6 +560,33 @@ describe("AutomationOverviewView", () => {
     expect(row("Plain script").textContent).toContain("Script");
     expect(screen.getAllByText("bb")).toHaveLength(1);
     expect(screen.getByText("3 loops running")).toBeTruthy();
+  });
+
+  it("waits for Cloud before showing Local loops, but at most a few seconds", () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <AutomationOverviewView
+          entries={INSTALLED_AUTOMATIONS}
+          error={null}
+          onRetry={() => {}}
+          onOpenDetail={() => {}}
+          onEnabledChange={async () => {}}
+          onPriorityChange={async () => {}}
+          onCreateViaChat={() => {}}
+          activeMode="installed"
+          onModeChange={() => {}}
+          cloud={{ rows: [], status: "loading", actions: {} as never }}
+        />,
+      );
+      expect(screen.queryByText("Nightly digest")).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      expect(screen.getByText("Nightly digest")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows Personal as project membership and keeps it searchable", async () => {
@@ -665,7 +781,7 @@ describe("AutomationOverviewView", () => {
       screen.getByRole("button", { name: "Add Security sweep to repos" }),
     );
     expect(
-      screen.queryByText(/10 free Cloud threads\/month/),
+      screen.queryByText(/10 free Cloud threads/),
     ).toBeNull();
     fireEvent.click(await screen.findByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Add to 1 repo" }));
@@ -682,7 +798,7 @@ describe("AutomationOverviewView", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Cloud" }));
     expect(
-      screen.getByText(/10 free Cloud threads\/month/),
+      screen.getByText(/10 free Cloud threads/),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Add to 1 repo" }));
@@ -759,5 +875,251 @@ describe("AutomationOverviewView", () => {
       row("Broken sync").querySelector('[title="Agent exited with code 1"]'),
     ).toBeTruthy();
     expect(row("Nightly digest").textContent).not.toContain("Failed");
+  });
+
+  // A Cloud loop named like a template, in a project this Mac may or may not show.
+  const cloudLoop = (
+    id: string,
+    projectId: string,
+    name = "Security sweep",
+  ): CloudAutomation => ({
+    id,
+    thread_id: "thr_1",
+    name,
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    run_at: null,
+    enabled: true,
+    next_run_at: null,
+    last_run_at: null,
+    last_error: null,
+    runs: 0,
+    project_id: projectId,
+  });
+  const templatesState = (
+    projects: { id: string; name: string; path: string | null; github: string | null }[] | null,
+  ) => ({
+    projects,
+    hiddenProjects: [
+      { id: "proj_old", name: "Old repo", path: "/old-repo", github: null },
+    ],
+    onAdd: async () => {},
+    onAddProject: () => {},
+  });
+  const VISIBLE = [
+    { id: "proj_1", name: "Repo one", path: "/repo-one", github: null },
+  ];
+  const templatesView = (
+    rows: CloudAutomation[],
+    projects: typeof VISIBLE | null,
+  ) => (
+    <AutomationOverviewView
+      entries={[]}
+      error={null}
+      onRetry={() => {}}
+      onOpenDetail={() => {}}
+      onEnabledChange={async () => {}}
+      onPriorityChange={async () => {}}
+      onCreateViaChat={() => {}}
+      activeMode="templates"
+      onModeChange={() => {}}
+      cloud={{ rows, status: "loaded", actions: {} as never }}
+      templates={templatesState(projects)}
+    />
+  );
+
+  it("keeps a template's Cloud loops in hidden, Personal, and unknown projects on its card, and offers only visible repos", async () => {
+    render(
+      templatesView(
+        [
+          cloudLoop("cloud_1", "proj_old"),
+          cloudLoop("cloud_2", "proj_personal"),
+          cloudLoop("cloud_3", "proj_deleted"),
+        ],
+        VISIBLE,
+      ),
+    );
+    const add = screen.getByRole("button", {
+      name: "Add Security sweep to repos",
+    });
+    expect(add.textContent).toContain("On");
+    const card = add.closest<HTMLElement>(".rounded-xl")!;
+    expect(within(card).getByText("Old repo").parentElement!.textContent).toContain("hidden");
+    expect(within(card).getByText("Personal")).toBeTruthy();
+    expect(within(card).getByText("Other")).toBeTruthy();
+
+    fireEvent.click(add);
+    const picker = await screen.findByRole("dialog");
+    expect(within(picker).getAllByRole("checkbox")).toHaveLength(1);
+    expect(within(picker).getByText("Repo one")).toBeTruthy();
+    expect(within(picker).queryByText("Old repo")).toBeNull();
+  });
+
+  it("keeps template cards loading until the projects load", () => {
+    const rows = [cloudLoop("cloud_1", "proj_1")];
+    const { rerender } = render(templatesView(rows, null));
+    expect(
+      screen.queryByRole("button", { name: "Add Security sweep to repos" }),
+    ).toBeNull();
+
+    rerender(templatesView(rows, VISIBLE));
+    const add = screen.getByRole("button", {
+      name: "Add Security sweep to repos",
+    });
+    expect(add.textContent).toContain("On");
+    expect(
+      within(add.closest<HTMLElement>(".rounded-xl")!).getByText("Repo one"),
+    ).toBeTruthy();
+  });
+
+  it("names a Cloud loop's hidden project in the Repos menu, not Other", () => {
+    render(
+      <AutomationOverviewView
+        entries={INSTALLED_AUTOMATIONS}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="installed"
+        onModeChange={() => {}}
+        cloud={{
+          rows: [cloudLoop("cloud_1", "proj_old", "Old sync")],
+          status: "loaded",
+          actions: {} as never,
+        }}
+        templates={templatesState(VISIBLE)}
+      />,
+    );
+    const menu = screen.getByRole("navigation", { name: "Repos" });
+    expect(
+      within(menu).getByRole("button", { name: /^Old repo \(hidden\)1$/ }),
+    ).toBeTruthy();
+    expect(within(menu).queryByRole("button", { name: /^Other/ })).toBeNull();
+    expect(
+      screen.getByText("Old sync").closest<HTMLElement>("[data-loop-card]")!
+        .textContent,
+    ).toContain("Old repo (hidden)");
+  });
+});
+
+describe("SecretsPicker", () => {
+  const summary = () =>
+    screen.getByRole("button", { name: "Secrets" }).textContent;
+  const toggleEnv = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: ".env files" }));
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+  };
+
+  it("lists the keys of the loop's own environment and gives a picked DeepAPI key it lacks a row (#5425)", async () => {
+    rpc.keys = async (id) => ({
+      names: id === "loop_named" ? ["A_KEY", "B_KEY"] : [],
+    });
+    const onChange = vi.fn();
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={["A_KEY", "DEEPAPI_API_KEY"]}
+        onChange={onChange}
+        className=""
+      />,
+    );
+    await waitFor(() => expect(summary()).toBe("2 of 4"));
+    toggleEnv();
+    expect(onChange).toHaveBeenLastCalledWith([
+      "A_KEY",
+      "DEEPAPI_API_KEY",
+      ".env",
+    ]);
+    // Unticked, its row stays until the list closes, so it can be ticked again.
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    const deepapi = () =>
+      screen.getByRole("checkbox", { name: "DEEPAPI_API_KEY" });
+    fireEvent.click(deepapi());
+    expect(deepapi().getAttribute("aria-checked")).toBe("false");
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    expect(onChange).toHaveBeenLastCalledWith(["A_KEY"]);
+  });
+
+  it("keeps web search when All keys loses .env, and offers DeepAPI only when listed or picked (#5425)", async () => {
+    rpc.keys = async () => ({ names: ["DEEPAPI_API_KEY", "SENTRY_TOKEN"] });
+    const onChange = vi.fn();
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={null}
+        onChange={onChange}
+        className=""
+      />,
+    );
+    await act(async () => {});
+    toggleEnv();
+    expect(onChange).toHaveBeenCalledWith(["DEEPAPI_API_KEY", "SENTRY_TOKEN"]);
+    cleanup();
+    rpc.keys = async () => ({ names: ["SENTRY_TOKEN"] });
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={[]}
+        onChange={() => {}}
+        className=""
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    expect(
+      await screen.findByRole("checkbox", { name: "SENTRY_TOKEN" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("checkbox", { name: "DEEPAPI_API_KEY" }),
+    ).toBeNull();
+  });
+
+  it("changes nothing and never claims there are no keys when the lookup fails (#5425)", async () => {
+    rpc.keys = async () => {
+      throw new Error("offline");
+    };
+    for (const picked of [["A_KEY", "B_KEY"], null]) {
+      const onChange = vi.fn();
+      render(
+        <SecretsPicker
+          loop="loop_named"
+          picked={picked}
+          onChange={onChange}
+          className=""
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+      expect(
+        await screen.findByText("Couldn't load this loop's API keys."),
+      ).toBeTruthy();
+      expect(screen.queryByText("No API keys saved yet.")).toBeNull();
+      fireEvent.keyDown(document.activeElement ?? document.body, {
+        key: "Escape",
+      });
+      toggleEnv();
+      expect([summary(), onChange.mock.calls]).toEqual([
+        picked ? "2 picked" : "All keys",
+        [],
+      ]);
+      cleanup();
+    }
+  });
+
+  it("never shows one loop's keys for another while its own load (#5425)", async () => {
+    rpc.keys = async (id) =>
+      id === "loop_a" ? { names: ["A_KEY"] } : new Promise(() => {});
+    const props = { picked: [] as string[], onChange: () => {}, className: "" };
+    const { rerender } = render(<SecretsPicker loop="loop_a" {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    expect(await screen.findByRole("checkbox", { name: "A_KEY" })).toBeTruthy();
+    rerender(<SecretsPicker loop="loop_b" {...props} />);
+    expect(screen.queryByRole("checkbox", { name: "A_KEY" })).toBeNull();
+    expect(screen.getByText("Loading API keys…")).toBeTruthy();
   });
 });

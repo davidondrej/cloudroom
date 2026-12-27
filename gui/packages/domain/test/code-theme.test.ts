@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  builtInPaletteCodeThemes,
-  DEFAULT_CODE_THEME_DARK,
-  DEFAULT_CODE_THEME_LIGHT,
-  formatRegisteredCodeThemeName,
-  isCodeThemeFilePath,
-  parseVscodeThemeJson,
-  resolveCodeTheme,
-} from "../src/code-theme.js";
+import { builtInPaletteCodeThemes, DEFAULT_CODE_THEME_DARK, DEFAULT_CODE_THEME_LIGHT, formatRegisteredCodeThemeName, isCodeThemeFilePath, parseVscodeThemeJson, resolveCodeTheme } from "../src/code-colors.js";
 
 describe("code theme resolution", () => {
   it("falls back to Pierre defaults when nothing is declared", () => {

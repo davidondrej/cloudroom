@@ -107,6 +107,7 @@ export function ensureWorkspaceReadyEventInTransaction(
 }
 
 interface FailThreadProvisioningArgs {
+  cause?: string;
   detail: string;
   environmentId: string | null;
   thread: Thread;
@@ -146,6 +147,7 @@ export function failThreadProvisioning(
     threadId: args.thread.id,
     environmentId: args.environmentId,
     code: "thread_provisioning_failed",
+    ...(args.cause === undefined ? {} : { cause: args.cause }),
     message: "Provisioning thread failed",
     detail: args.detail,
     scope: threadScope(),

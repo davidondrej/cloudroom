@@ -1,5 +1,4 @@
 import {
-  COMPUTER,
   formatToolCallCommand,
   isBackgroundAgentTaskType,
   isBackgroundCommandTaskType,
@@ -21,6 +20,7 @@ import type {
   TimelineToolWorkRow,
 } from "@cloudroom/server-contract";
 import {
+  formatTimelineActivityIntentDetail,
   formatTimelineActivityIntentParts,
   getTimelineActivityIntentDetailDedupeKey,
   hasTimelineExplorationIntent,
@@ -37,7 +37,14 @@ import {
   formatTimelinePath,
   getFileChangeAction,
   OWNERSHIP_CHANGE_VERBS,
+  plural,
 } from "./utils.js";
+import {
+  analyzeComputerUseChapter,
+  extractToolSummary,
+  isMacRemoteCommandRow,
+  parseComputerUseRow,
+} from "./computer-use.js";
 import {
   buildTimelineWorkSummaryLabelParts,
   type ThreadTimelineViewRow,
@@ -92,6 +99,7 @@ export type TimelineTitleDecoration =
 
 export type TimelineTitleAction =
   | { kind: "open-file-diff"; path: string }
+  | { kind: "open-file"; path: string; cwd: string | null }
   | { kind: "open-plugin-side-chat"; threadId: string };
 
 export interface TimelineTitle {
@@ -359,6 +367,28 @@ function presentedTitle(args: {
   ]);
 }
 
+/** A title like "Read orb.js". A read opens its file, which a shell command can name relative to `cwd`. */
+function activityIntentTitle(
+  row: TimelineExplorationWorkRow,
+  intent: TimelineActivityIntent,
+  decorations: TimelineTitleDecoration[],
+): TimelineTitle {
+  const pending = row.status === "pending";
+  const { prefix, content } = formatTimelineActivityIntentParts(intent, "compact", pending);
+  const plainText = formatTimelineActivityIntentParts(intent, "full", pending).content;
+  return makeTitle(
+    [
+      ...(prefix ? [seg(prefix, { shimmer: pending })] : []),
+      seg(content, { truncate: true, plainText }),
+    ],
+    decorations,
+    "default",
+    intent.type === "read" && intent.path
+      ? { kind: "open-file", path: intent.path, cwd: row.workKind === "command" ? row.cwd : null }
+      : null,
+  );
+}
+
 function mapSingleExplorationTitle(
   row: TimelineExplorationWorkRow,
 ): TimelineTitle | null {
@@ -373,19 +403,14 @@ function mapSingleExplorationTitle(
     row.workKind === "command" ? row.approvalStatus : null,
     row.status,
   );
-  const pending = status === "pending";
-  const detail = formatTimelineActivityIntentParts(intent, "compact", pending);
-  const plain = formatTimelineActivityIntentParts(intent, "full", pending);
   const badges = badgeDecos(row);
 
   if (status === "denied" || status === "waiting") {
-    const content = detail.prefix
-      ? `${detail.prefix} ${detail.content}`
-      : detail.content;
-    const plainText = plain.prefix
-      ? `${plain.prefix} ${plain.content}`
-      : plain.content;
-    const target = seg(content, { em: true, truncate: true, plainText });
+    const target = seg(formatTimelineActivityIntentDetail(intent, "compact", false), {
+      em: true,
+      truncate: true,
+      plainText: formatTimelineActivityIntentDetail(intent, "full", false),
+    });
     return makeTitle(
       status === "denied"
         ? [seg("Permission denied:"), target]
@@ -394,18 +419,12 @@ function mapSingleExplorationTitle(
     );
   }
 
-  const segments: TimelineTitleSegment[] = [];
-  if (detail.prefix) segments.push(seg(detail.prefix, { shimmer: pending }));
-  segments.push(
-    seg(detail.content, { truncate: true, plainText: plain.content }),
-  );
-  const decorations = [
+  return activityIntentTitle(row, intent, [
     ...badges,
     ...(status === "error" || status === "interrupted"
       ? [statusDeco(status, null)]
       : []),
-  ];
-  return makeTitle(segments, decorations);
+  ]);
 }
 
 function mapExecutionTitle(
@@ -449,20 +468,57 @@ function mapExecutionTitle(
     );
   }
 
-  const onMac =
-    isCommand && /\b(room-cli|cloudroom) mac (run|pull|push)\b/.test(content);
+  const onMac = isMacRemoteCommandRow(row);
+  const cuAction = parseComputerUseRow(row);
+  if (cuAction) {
+    const label =
+      status === "pending" ? cuAction.pendingLabel : cuAction.completedLabel;
+    const segments: TimelineTitleSegment[] = [
+      seg(label, { shimmer: status === "pending" }),
+      seg(cuAction.target, { em: true, truncate: true }),
+    ];
+    if (cuAction.onMac) {
+      segments.push(seg(`on your computer`, { accent: "muted" }));
+    }
+    return makeTitle(
+      segments,
+      [...badges, ...statusOrDurationDecos(status, row.startedAt, row.completedAt)],
+    );
+  }
+
+  const toolSummary = extractToolSummary(row);
+  if (toolSummary) {
+    const label =
+      status === "pending"
+        ? onMac
+          ? `Running on your computer:`
+          : "Running"
+        : onMac
+          ? `Ran on your computer:`
+          : "Ran";
+    return makeTitle(
+      [
+        seg(label, { shimmer: status === "pending" }),
+        seg(toolSummary, { em: true, truncate: true }),
+      ],
+      [...badges, ...statusOrDurationDecos(status, row.startedAt, row.completedAt)],
+    );
+  }
+
   const label =
     status === "pending"
       ? onMac
-        ? `Running on your ${COMPUTER}:`
+        ? `Running on your computer:`
         : isCommand
           ? "Running"
           : "Running tool:"
       : isCommand
         ? onMac
-          ? `Ran on your ${COMPUTER}:`
+          ? `Ran on your computer:`
           : "Ran"
-        : "Ran tool";
+        : onMac
+          ? `Ran on your computer:`
+          : "Ran tool";
 
   return makeTitle(
     [seg(label, { shimmer: status === "pending" }), contentSeg],
@@ -705,7 +761,7 @@ function mapQuestionTitle(row: TimelineQuestionViewWorkRow): TimelineTitle {
 
 function mapFileReadTitle(row: TimelineFileReadWorkRow): TimelineTitle {
   if (row.presentation) {
-    return presentedTitle({
+    const title = presentedTitle({
       presentation: row.presentation,
       status: row.status,
       startedAt: row.startedAt,
@@ -713,6 +769,7 @@ function mapFileReadTitle(row: TimelineFileReadWorkRow): TimelineTitle {
       content: formatTimelinePath(row.path, "compact"),
       plainContent: row.path,
     });
+    return { ...title, action: { kind: "open-file", path: row.path, cwd: null } };
   }
   return (
     mapSingleExplorationTitle(row) ??
@@ -898,9 +955,6 @@ function mapWorkSummaryTitle(
 ): TimelineTitle {
   const isActive =
     row.kind === "bundle-summary" && options.isActiveLatestBundle === true;
-  const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
-    active: isActive,
-  });
 
   let errorCount = 0;
   let interruptedCount = 0;
@@ -912,6 +966,32 @@ function mapWorkSummaryTitle(
     errorCount > 0 || interruptedCount > 0
       ? [{ kind: "summary-status", errorCount, interruptedCount }]
       : [];
+
+  const cuChapter = analyzeComputerUseChapter(row, { active: isActive });
+  if (cuChapter) {
+    const countLabel = plural(cuChapter.actionCount, "action");
+    if (options.summaryStyle === "background") {
+      return makeTitle(
+        [seg(`${cuChapter.headline} · ${countLabel}`, { truncate: true })],
+        decorations,
+        "summary",
+      );
+    }
+    const accent: TimelineTitleSegmentAccent | undefined = isActive
+      ? undefined
+      : "subtle";
+    return makeTitle(
+      [
+        seg(cuChapter.headline, { shimmer: isActive, accent, truncate: true }),
+        seg(countLabel, { accent: "muted" }),
+      ],
+      decorations,
+    );
+  }
+
+  const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
+    active: isActive,
+  });
 
   if (options.summaryStyle === "background") {
     return makeTitle(
@@ -1046,24 +1126,14 @@ export function buildTimelineActivityIntentTitles(
     const key = getTimelineActivityIntentDetailDedupeKey(intent);
     if (key !== null && key === lastKey) return;
 
-    const pending = row.status === "pending";
-    const detail = formatTimelineActivityIntentParts(intent, "compact", pending);
-    const plain = formatTimelineActivityIntentParts(intent, "full", pending);
-    const segments: TimelineTitleSegment[] = [];
-    if (detail.prefix) segments.push(seg(detail.prefix, { shimmer: pending }));
-    segments.push(
-      seg(detail.content, { truncate: true, plainText: plain.content }),
-    );
-    const decorations = [
-      ...(titles.length === 0 ? badges : []),
-      ...(failure ? [statusDeco(failure, null)] : []),
-    ];
-
     titles.push({
       id: `${row.id}:activity-intent:${index}`,
       intent,
       intentType: intent.type,
-      title: makeTitle(segments, decorations),
+      title: activityIntentTitle(row, intent, [
+        ...(titles.length === 0 ? badges : []),
+        ...(failure ? [statusDeco(failure, null)] : []),
+      ]),
     });
     lastKey = key;
   });

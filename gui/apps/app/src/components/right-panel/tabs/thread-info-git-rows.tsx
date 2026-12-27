@@ -1,10 +1,11 @@
 import { useMemo } from "react";
-import type {
-  Environment,
-  GitBranchRefClassification,
-  Thread,
-  ThreadPullRequest,
-  WorkspaceStatus,
+import {
+  parkedEnvironmentMessage,
+  type Environment,
+  type GitBranchRefClassification,
+  type Thread,
+  type ThreadPullRequest,
+  type WorkspaceStatus,
 } from "@cloudroom/domain";
 import type { WorkspaceResolutionFailure } from "@cloudroom/host-daemon-contract";
 import {
@@ -41,7 +42,7 @@ import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provi
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironment";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   CLOUDROOM_CLOUD_PRIMARY,
   cloudroomEnvironmentPresentation,
@@ -49,7 +50,8 @@ import {
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentWorkspaceInfoDisplay,
-} from "@/lib/environment-workspace-display";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import {
   PULL_REQUEST_STATE_DISPLAY,
   getPullRequestAttentionDisplay,
@@ -57,9 +59,8 @@ import {
   getPullRequestGithubCheckStatus,
   getPullRequestMergeabilityDisplay,
   getPullRequestReviewDisplay,
-} from "@/lib/pull-request-display";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
+} from "@/lib/display/pull-requests";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
 
 export function pickMergeBaseBranch(
   selected: string | undefined,
@@ -229,9 +230,14 @@ export function EnvironmentRow({
 
   const identity = environmentDisplayHost.identity;
   const reusable = environment.status === "ready" && environment.path !== null;
+  const { keepReason } = environment.lifecycle;
 
   return (
-    <DetailRow label={labelNode} valueClassName="min-w-0">
+    <DetailRow
+      label={labelNode}
+      valueClassName="min-w-0"
+      align={keepReason === undefined ? "center" : "start"}
+    >
       <span className="flex min-w-0 items-center gap-1">
         <span className="min-w-0 truncate" title={workspaceInfo.label}>
           {workspaceInfo.label}
@@ -262,6 +268,11 @@ export function EnvironmentRow({
           </Tooltip>
         ) : null}
       </span>
+      {keepReason !== undefined ? (
+        <span className="block text-muted-foreground">
+          Kept on disk: {keepReason}. Checked again every hour.
+        </span>
+      ) : null}
     </DetailRow>
   );
 }
@@ -411,7 +422,7 @@ export function GitStatusRow(props: {
     error: props.workspaceStatusError,
     workspaceUnavailable: props.workspaceUnavailable,
     workspaceDeleted: props.environment?.status === "destroyed",
-    workspaceParked: props.environment?.lifecycle.phase === "parked",
+    workspaceParked: parkedEnvironmentMessage(props.environment),
   });
 
   return (

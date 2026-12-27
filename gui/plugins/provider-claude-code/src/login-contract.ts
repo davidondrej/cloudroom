@@ -1,5 +1,5 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
+import { experimental_nativeRootsHostContract } from "@cloudroom/plugin-sdk/host";
 import { z } from "zod";
 
 export const claudeLoginInput = z

@@ -1,160 +1,182 @@
+import { rmSync } from "node:fs";
 import {
   cp,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { isPluginOwnedIconPath, pluginPackageJsonSchema } from "@cloudroom/domain";
+import {
+  isPluginOwnedIconPath,
+  pluginPackageJsonSchema,
+} from "@cloudroom/domain";
 import { buildPluginApp } from "./build-plugin-app.js";
-import { buildPluginServer } from "./build-plugin-server.js";
 import { buildPluginHost } from "./build-plugin-host.js";
+import { buildPluginServer } from "./build-plugin-server.js";
 import { pathExists } from "./plugin-sdk-install.js";
 import type { PluginBuildToolchain } from "./toolchain.js";
 
-const RUNTIME_DIRS = ["dist", "skills"] as const;
+const STAGE_PREFIX = ".bundled-stage-";
+const STALE_STAGE_MS = 3_600_000;
+const STAGE_EXCLUDES = new Set([
+  "dist",
+  "node_modules",
+  ".turbo",
+  ".bundled-runtime",
+]);
 
-async function copyIfExists(from: string, to: string): Promise<void> {
-  if (await pathExists(from)) {
-    await cp(from, to, { recursive: true });
+const activeStages = new Set<string>();
+
+export function cleanupActiveBundledStagesSync(): void {
+  for (const dir of [...activeStages]) {
+    activeStages.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
-async function writeRuntimePackageJson(args: {
-  sourceRoot: string;
-  targetDir: string;
-}): Promise<void> {
-  const raw = await readFile(
-    path.join(args.sourceRoot, "package.json"),
-    "utf8",
+export async function pruneStaleBundledStages(
+  parentDir: string,
+  maxAgeMs = STALE_STAGE_MS,
+): Promise<void> {
+  const cutoff = Date.now() - maxAgeMs;
+  const entries = await readdir(parentDir, { withFileTypes: true }).catch(
+    () => [],
   );
-  const packageJson = pluginPackageJsonSchema.parse(JSON.parse(raw));
-  await writeFile(
-    path.join(args.targetDir, "package.json"),
-    `${JSON.stringify(
-      {
-        ...packageJson,
-        bb: {
-          ...packageJson.bb,
-          server: "./dist/server.js",
-          ...(packageJson.bb.app === undefined ? {} : { app: "./dist/app.js" }),
-          ...(packageJson.bb.host === undefined
-            ? {}
-            : { host: "./dist/host.js" }),
-        },
-      },
-      null,
-      2,
-    )}\n`,
+  await Promise.all(
+    entries
+      .filter((e) => e.isDirectory() && e.name.startsWith(STAGE_PREFIX))
+      .map(async (e) => {
+        const p = path.join(parentDir, e.name);
+        const info = await stat(p).catch(() => null);
+        if (info && info.mtimeMs <= cutoff) {
+          await rm(p, { recursive: true, force: true }).catch(() => {});
+        }
+      }),
   );
 }
 
-async function runStageAssets(sourceRoot: string): Promise<void> {
-  const scriptPath = path.join(sourceRoot, "scripts", "stage-assets.mjs");
-  if (!(await pathExists(scriptPath))) return;
-  await import(pathToFileURL(scriptPath).href);
+const insideDir = (base: string, target: string) =>
+  target === base || target.startsWith(base + path.sep);
+
+async function parseManifest(dir: string) {
+  return pluginPackageJsonSchema.parse(
+    JSON.parse(await readFile(path.join(dir, "package.json"), "utf8")),
+  );
 }
 
 export async function copyPluginRuntime(args: {
   sourceRoot: string;
   targetDir: string;
 }): Promise<void> {
-  const targetDir = args.targetDir;
+  const { sourceRoot, targetDir } = args;
   await rm(targetDir, { recursive: true, force: true });
   await mkdir(targetDir, { recursive: true });
 
-  await writeRuntimePackageJson({
-    sourceRoot: args.sourceRoot,
-    targetDir,
-  });
-  for (const dirName of RUNTIME_DIRS) {
-    await copyIfExists(
-      path.join(args.sourceRoot, dirName),
-      path.join(targetDir, dirName),
-    );
+  const {
+    manifestKey: _manifestKey,
+    bb: _legacyBb,
+    ...rest
+  } = await parseManifest(sourceRoot);
+  const rewritten = {
+    ...rest,
+    room: {
+      ...rest.room,
+      server: "./dist/server.js",
+      ...(rest.room.app === undefined ? {} : { app: "./dist/app.js" }),
+      ...(rest.room.host === undefined ? {} : { host: "./dist/host.js" }),
+    },
+  };
+  await writeFile(
+    path.join(targetDir, "package.json"),
+    `${JSON.stringify(rewritten, null, 2)}\n`,
+  );
+
+  for (const folder of ["dist", "skills"] as const) {
+    const src = path.join(sourceRoot, folder);
+    if (await pathExists(src))
+      await cp(src, path.join(targetDir, folder), { recursive: true });
   }
-  const packageJson = pluginPackageJsonSchema.parse(
-    JSON.parse(
-      await readFile(path.join(args.sourceRoot, "package.json"), "utf8"),
-    ),
-  );
-  const logo = packageJson.bb.branding.logo;
-  const compactIcon = isPluginOwnedIconPath(packageJson.bb.branding.icon ?? "")
-    ? packageJson.bb.branding.icon
-    : undefined;
-  const declaredIcons = Object.values(
-    packageJson.bb.branding.experimental_icons ?? {},
-  );
-  for (const asset of [
-    compactIcon,
-    logo?.light,
-    logo?.dark,
-    ...declaredIcons,
-  ]) {
-    if (asset === undefined) continue;
-    const sourcePath = path.resolve(args.sourceRoot, asset);
-    const targetPath = path.resolve(targetDir, asset);
-    if (
-      (sourcePath !== args.sourceRoot &&
-        !sourcePath.startsWith(args.sourceRoot + path.sep)) ||
-      (targetPath !== targetDir && !targetPath.startsWith(targetDir + path.sep))
-    ) {
+
+  const { branding } = rest.room;
+  const assets = [
+    branding.icon && isPluginOwnedIconPath(branding.icon)
+      ? branding.icon
+      : undefined,
+    branding.logo?.light,
+    branding.logo?.dark,
+    ...Object.values(branding.experimental_icons ?? {}),
+  ];
+
+  for (const rel of assets) {
+    if (!rel) continue;
+    const src = path.resolve(sourceRoot, rel);
+    const dst = path.resolve(targetDir, rel);
+    if (!insideDir(sourceRoot, src) || !insideDir(targetDir, dst)) {
       throw new Error(
-        `manifest branding asset escapes plugin directory: ${asset}`,
+        `manifest branding asset escapes plugin directory: ${rel}`,
       );
     }
-    await mkdir(path.dirname(targetPath), { recursive: true });
-    await cp(sourcePath, targetPath);
+    await mkdir(path.dirname(dst), { recursive: true });
+    await cp(src, dst);
   }
 }
 
 export async function preparePluginRuntime(args: {
   sourceRoot: string;
   targetDir: string;
-  bbVersion: string;
+  roomVersion: string;
   toolchain: PluginBuildToolchain;
   shareZodWith?: string;
 }): Promise<void> {
-  const buildRoot = await mkdtemp(
-    path.join(path.dirname(args.sourceRoot), ".bundled-stage-"),
-  );
+  const parentDir = path.dirname(args.sourceRoot);
+  await pruneStaleBundledStages(parentDir);
+  const stage = await mkdtemp(path.join(parentDir, STAGE_PREFIX));
+  activeStages.add(stage);
   try {
-    await cp(args.sourceRoot, buildRoot, {
+    await cp(args.sourceRoot, stage, {
       recursive: true,
-      filter: (entry) =>
-        !["dist", "node_modules", ".turbo", ".bundled-runtime"].includes(
-          path.relative(args.sourceRoot, entry).split(path.sep)[0],
+      filter: (p) =>
+        !STAGE_EXCLUDES.has(
+          path.relative(args.sourceRoot, p).split(path.sep)[0] ?? "",
         ),
     });
-    const modules = path.join(args.sourceRoot, "node_modules");
-    if (await pathExists(modules)) {
+
+    const nodeModules = path.join(args.sourceRoot, "node_modules");
+    if (await pathExists(nodeModules)) {
       await symlink(
-        await realpath(modules),
-        path.join(buildRoot, "node_modules"),
+        await realpath(nodeModules),
+        path.join(stage, "node_modules"),
         "junction",
       );
     }
-    const manifest = pluginPackageJsonSchema.parse(
-      JSON.parse(await readFile(path.join(buildRoot, "package.json"), "utf8")),
-    );
-    await buildPluginServer(buildRoot, args.bbVersion, args.toolchain, {
+
+    const manifest = await parseManifest(stage);
+    await buildPluginServer(stage, args.roomVersion, args.toolchain, {
       shareZodWith: args.shareZodWith,
     });
-    if (manifest.bb.app !== undefined)
-      await buildPluginApp(buildRoot, args.bbVersion, args.toolchain);
-    if (manifest.bb.host !== undefined)
-      await buildPluginHost(buildRoot, args.bbVersion, args.toolchain);
-    await runStageAssets(buildRoot);
-    await copyPluginRuntime({
-      sourceRoot: buildRoot,
-      targetDir: args.targetDir,
-    });
+    if (manifest.room.app !== undefined) {
+      await buildPluginApp(stage, args.roomVersion, args.toolchain);
+    }
+    if (manifest.room.host !== undefined) {
+      await buildPluginHost(stage, args.roomVersion, args.toolchain);
+    }
+
+    const stageHook = path.join(stage, "scripts", "stage-assets.mjs");
+    if (await pathExists(stageHook))
+      await import(pathToFileURL(stageHook).href);
+
+    await copyPluginRuntime({ sourceRoot: stage, targetDir: args.targetDir });
   } finally {
-    await rm(buildRoot, { recursive: true, force: true });
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+    activeStages.delete(stage);
   }
 }

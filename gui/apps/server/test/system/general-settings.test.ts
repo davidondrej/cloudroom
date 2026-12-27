@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getAppSettings } from "@cloudroom/db";
-import { appSettingsSchema, defaultAppSettings } from "@cloudroom/domain";
+import {
+  appSettingsSchema,
+  completedTurnDisplaySchema,
+  defaultAppSettings,
+} from "@cloudroom/domain";
 import { systemConfigResponseSchema } from "@cloudroom/server-contract";
 import { z } from "zod";
 import { readJson } from "../helpers/json.js";
@@ -15,6 +19,7 @@ describe("general settings", () => {
       expect(body.generalSettings).toEqual({
         ...defaultAppSettings,
         showUnhandledProviderEvents: false,
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
       expect(body.generalSettings.steerActiveThreadOnEnter).toBe(false);
@@ -31,7 +36,8 @@ describe("general settings", () => {
           ...defaultAppSettings,
           showKeyboardHints: false,
           steerActiveThreadOnEnter: true,
-          // Older apps still send the retired manual order; it is ignored.
+          // Older apps still send retired settings; they are ignored.
+          providerCompletedTurnDisplay: { codex: "flat" },
           providerOrder: ["pi", "codex"],
           defaultProviderId: "pi",
         }),
@@ -42,6 +48,10 @@ describe("general settings", () => {
           .extend({
             showUnhandledProviderEvents:
               appSettingsSchema.shape.showDiagnosticEvents,
+            providerCompletedTurnDisplay: z.record(
+              z.string().min(1),
+              completedTurnDisplaySchema,
+            ),
             providerOrder: z.array(z.string()),
           })
           .parse(await readJson(put)),
@@ -51,6 +61,7 @@ describe("general settings", () => {
         steerActiveThreadOnEnter: true,
         defaultProviderId: "pi",
         showUnhandledProviderEvents: false,
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
       expect(getAppSettings(harness.db)).toEqual({
@@ -70,6 +81,7 @@ describe("general settings", () => {
         showKeyboardHints: false,
         steerActiveThreadOnEnter: true,
         defaultProviderId: "pi",
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
     });
@@ -116,6 +128,10 @@ it("accepts old SDK payloads and round-trips edits through either setting name",
         .extend({
           showUnhandledProviderEvents:
             appSettingsSchema.shape.showDiagnosticEvents,
+          providerCompletedTurnDisplay: z.record(
+            z.string().min(1),
+            completedTurnDisplaySchema,
+          ),
           providerOrder: z.array(z.string()),
         })
         .parse(await readJson(response));
@@ -161,5 +177,44 @@ it("preserves telemetry opt-out when older clients update other settings", async
     );
     expect(config.generalSettings.telemetryEnabled).toBe(false);
     expect(config.generalSettings.showKeyboardHints).toBe(false);
+  });
+});
+
+it("keeps Command Guard and Mac command review on when a relayed phone tries to turn them off", async () => {
+  await withTestHarness(async (harness) => {
+    const put = (settings: object) =>
+      harness.app.request("/api/v1/settings/general", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-room-gate-auth": "session" },
+        body: JSON.stringify({ ...defaultAppSettings, ...settings }),
+      });
+    expect((await put({ commandGuardEnabled: false })).status).toBe(403);
+    expect((await put({ macCommandReviewEnabled: false })).status).toBe(403);
+    expect((await put({ showKeyboardHints: false })).status).toBe(200);
+    expect(getAppSettings(harness.db)).toMatchObject({
+      commandGuardEnabled: true,
+      macCommandReviewEnabled: true,
+      showKeyboardHints: false,
+    });
+  });
+});
+
+it("never lets a relayed save undo a desktop save that turned Command Guard on meanwhile", async () => {
+  await withTestHarness(async (harness) => {
+    const put = (settings: object, headers: Record<string, string> = {}) =>
+      harness.app.request("/api/v1/settings/general", {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ ...defaultAppSettings, ...settings }),
+      });
+    const off = { commandGuardEnabled: false, macCommandReviewEnabled: false };
+    expect((await put(off)).status).toBe(200);
+    // The phone's review write awaits a file; the desktop's guard save lands during it.
+    const [phone, desktop] = await Promise.all([
+      put({ ...off, macCommandReviewEnabled: true }, { "x-room-gate-auth": "session" }),
+      put({ ...off, commandGuardEnabled: true }),
+    ]);
+    expect([phone.status, desktop.status]).toEqual([200, 200]);
+    expect(getAppSettings(harness.db)).toMatchObject({ commandGuardEnabled: true, macCommandReviewEnabled: true });
   });
 });

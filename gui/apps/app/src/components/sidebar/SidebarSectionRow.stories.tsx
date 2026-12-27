@@ -7,7 +7,7 @@ import {
 } from "@cloudroom/client-core";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { DropPreviewRow } from "./ProjectRow";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom } from "@/lib/split/state";
 import { TopLevelSidebarSection } from "./TopLevelSidebarSection";
 
 export default {

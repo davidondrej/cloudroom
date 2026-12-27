@@ -21,10 +21,10 @@ import { validatePortNumber } from "./runtime.js";
 import { loadServerUrlValue } from "./server-url.js";
 
 interface HostDaemonConnectionConfig {
-  BB_APP_URL: string;
-  BB_DEV_APP_PORT?: number;
-  BB_HOST_DAEMON_PORT: number;
-  BB_SERVER_URL: string;
+  ROOM_APP_URL: string;
+  ROOM_DEV_APP_PORT?: number;
+  ROOM_HOST_DAEMON_PORT: number;
+  ROOM_SERVER_URL: string;
 }
 
 interface HostDaemonConfig extends CommonConfig, HostDaemonConnectionConfig {}
@@ -52,7 +52,7 @@ function resolveHostDaemonPort(
 ): number {
   if (args.hostDaemonPort !== undefined) {
     return validatePortNumber({
-      name: "BB_HOST_DAEMON_PORT",
+      name: "ROOM_HOST_DAEMON_PORT",
       value: args.hostDaemonPort,
     });
   }
@@ -65,8 +65,8 @@ export function loadHostDaemonConnectionConfig(
 ): HostDaemonConnectionConfig {
   const loader = resolveEnvLoader(args);
   const config: HostDaemonConnectionConfig = {
-    BB_APP_URL: validateOptionalUrl(
-      "BB_APP_URL",
+    ROOM_APP_URL: validateOptionalUrl(
+      "ROOM_APP_URL",
       readEnvVarWithDefault({
         context: loader.context,
         defaultValue: DEFAULT_ROOM_APP_URL,
@@ -74,13 +74,13 @@ export function loadHostDaemonConnectionConfig(
         env: loader.env,
       }),
     ),
-    BB_HOST_DAEMON_PORT: resolveHostDaemonPort({
+    ROOM_HOST_DAEMON_PORT: resolveHostDaemonPort({
       ...args,
       env: loader.env,
       homeDir: loader.context.homeDir,
       mode: loader.mode,
     }),
-    BB_SERVER_URL: loadServerUrlValue({
+    ROOM_SERVER_URL: loadServerUrlValue({
       ...args,
       env: loader.env,
       homeDir: loader.context.homeDir,
@@ -94,7 +94,7 @@ export function loadHostDaemonConnectionConfig(
   });
 
   assignIfDefined({
-    key: "BB_DEV_APP_PORT",
+    key: "ROOM_DEV_APP_PORT",
     target: config,
     value: devAppPort,
   });
@@ -118,7 +118,7 @@ export function loadHostDaemonStartConfig(
     const config = loadHostDaemonConfig(args);
     return {
       connectionConfig: config,
-      dataDir: config.BB_DATA_DIR,
+      dataDir: config.ROOM_DATA_DIR,
     };
   }
 

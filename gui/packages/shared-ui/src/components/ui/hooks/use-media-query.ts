@@ -1,68 +1,101 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 export const DARK_COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)";
 export const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
-type MediaQueryRef = {
+interface QuerySubscription {
   mql: MediaQueryList;
-  subscribe: (notify: () => void) => () => void;
-};
+  listeners: Map<() => void, number>;
+  onChange: () => void;
+}
 
-const mediaQueryCache = new Map<string, MediaQueryRef>();
+type MatchMediaFn = typeof window.matchMedia;
 
-function createMediaQueryRef(query: string): MediaQueryRef | null {
-  if (typeof window === "undefined" || !window.matchMedia) return null;
+const subscriptions = new WeakMap<
+  MatchMediaFn,
+  Map<string, QuerySubscription>
+>();
+const noop = () => {};
+const getServerSnapshot = () => false;
 
-  let ref = mediaQueryCache.get(query);
-  if (ref) return ref;
-
-  const mql = window.matchMedia(query);
-  const listeners = new Set<() => void>();
-  const onChange = () => {
-    for (const listener of listeners) listener();
-  };
-
-  ref = {
-    mql,
-    subscribe(notify) {
-      const wasEmpty = listeners.size === 0;
-      listeners.add(notify);
-      if (wasEmpty) {
-        mql.addEventListener("change", onChange);
-      }
-      return () => {
-        listeners.delete(notify);
-        if (listeners.size === 0) {
-          mql.removeEventListener("change", onChange);
-          mediaQueryCache.delete(query);
-        }
-      };
-    },
-  };
-  mediaQueryCache.set(query, ref);
-  return ref;
+function getMatchMedia(): MatchMediaFn | null {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return null;
+  }
+  return window.matchMedia;
 }
 
 export function subscribeMediaQuery(
   query: string,
   notify: () => void,
 ): () => void {
-  return createMediaQueryRef(query)?.subscribe(notify) ?? (() => {});
+  const matchMedia = getMatchMedia();
+  if (!matchMedia) return noop;
+
+  let byQuery = subscriptions.get(matchMedia);
+  let entry = byQuery?.get(query);
+  if (!entry) {
+    const mql = matchMedia.call(window, query);
+    if (!mql) return noop;
+    const listeners = new Map<() => void, number>();
+    const onChange = () => {
+      for (const listener of listeners.keys()) listener();
+    };
+    mql.addEventListener("change", onChange);
+    entry = { mql, listeners, onChange };
+    if (!byQuery) {
+      byQuery = new Map();
+      subscriptions.set(matchMedia, byQuery);
+    }
+    byQuery.set(query, entry);
+  }
+
+  entry.listeners.set(notify, (entry.listeners.get(notify) ?? 0) + 1);
+  const ownerMap = byQuery!;
+  const current = entry;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = (current.listeners.get(notify) ?? 0) - 1;
+    if (remaining > 0) {
+      current.listeners.set(notify, remaining);
+      return;
+    }
+    current.listeners.delete(notify);
+    if (current.listeners.size === 0) {
+      current.mql.removeEventListener("change", current.onChange);
+      if (ownerMap.get(query) === current) ownerMap.delete(query);
+      if (ownerMap.size === 0 && subscriptions.get(matchMedia) === ownerMap) {
+        subscriptions.delete(matchMedia);
+      }
+    }
+  };
 }
 
 export function getMediaQuerySnapshot(query: string): boolean {
-  if (typeof window === "undefined" || !window.matchMedia) return false;
-  return (
-    mediaQueryCache.get(query)?.mql.matches ?? window.matchMedia(query).matches
-  );
+  const matchMedia = getMatchMedia();
+  if (!matchMedia) return false;
+  const active = subscriptions.get(matchMedia)?.get(query);
+  if (active) return active.mql.matches;
+  return matchMedia.call(window, query)?.matches ?? false;
 }
 
 export function useMediaQuery(query: string): boolean {
-  return useSyncExternalStore(
-    (notify) => subscribeMediaQuery(query, notify),
-    () => getMediaQuerySnapshot(query),
-    () => false,
+  const matchMedia = getMatchMedia();
+  const subscribe = useCallback(
+    (notify: () => void) =>
+      matchMedia ? subscribeMediaQuery(query, notify) : noop,
+    [query, matchMedia],
   );
+  const getSnapshot = useCallback(
+    () => (matchMedia ? getMediaQuerySnapshot(query) : false),
+    [query, matchMedia],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 
 export function usePrefersReducedMotion(): boolean {

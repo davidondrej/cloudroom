@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-scripted-echo-provider",
+  "name": "room-plugin-scripted-echo-provider",
   "version": "0.0.1",
   "private": true,
   "type": "module",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.3"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Scripted echo provider (test harness)",
     "description": "The echo bridge plus the scripted directives bb's runtime and integration suites drive. Not a product plugin.",
     "branding": {
@@ -21,7 +21,7 @@
     "typecheck": "bun check"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "zod": "^4.3.6"
   },
   "devDependencies": {

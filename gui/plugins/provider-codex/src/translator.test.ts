@@ -10,8 +10,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { turnScope, type ThreadEvent } from "@cloudroom/domain";
 import type { RuntimePermissionPolicy } from "@cloudroom/domain";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { DeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { experimental_createDeltaAssembler as createDeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { DeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
 import {
@@ -298,6 +298,7 @@ function rawShellOutput(args: {
 }
 
 function completedCommand(args: {
+  status?: "inProgress" | "completed";
   aggregatedOutput: string;
   callId: string;
   providerThreadId: string;
@@ -316,7 +317,7 @@ function completedCommand(args: {
       pluginId: null,
       scriptPath: null,
       source: "agent",
-      status: "completed",
+      status: args.status ?? "completed",
       commandActions: [],
       aggregatedOutput: args.aggregatedOutput,
       exitCode: 0,
@@ -579,6 +580,22 @@ describe("codex command output capture across reordering", () => {
     providerThreadId: "t1",
     turnId: "turn-1",
   };
+
+  it("tells the watchdog when only the command output is missing (#3718)", () => {
+    const ended: string[][] = [];
+    const translator = createCodexEventTranslator({
+      additionalWorkspaceWriteRoots: [],
+      onDeferredCommandClose: (...ids) => ended.push(ids),
+    });
+    translator.translateEvent(rawShellCall(shellCall));
+    const command = { ...shellCall, aggregatedOutput: "" };
+    translator.translateEvent(
+      completedCommand({ ...command, status: "inProgress" }),
+    );
+    expect(ended).toEqual([]);
+    expect(translator.translateEvent(completedCommand(command))).toEqual([]);
+    expect(ended).toEqual([[shellCall.turnId, shellCall.callId]]);
+  });
 
   it("defers a completed command until the later raw shell result arrives", () => {
     const harness = createHarness();

@@ -1,39 +1,32 @@
 import type { Query, QueryClient } from "@tanstack/react-query";
 
-interface BrowserLifecycleFetchController {
-  suspend: () => void;
-  resume: () => void;
-}
-
 export function createBrowserLifecycleFetchController(
   queryClient: QueryClient,
-): BrowserLifecycleFetchController {
-  let cancelledOnSuspend = new Set<Query>();
+): { resume: () => void; suspend: () => void } {
+  const pausedQueries = new Set<Query>();
+
   return {
-    suspend: () => {
-      for (const query of queryClient
-        .getQueryCache()
-        .findAll({ fetchStatus: "fetching", type: "active" })) {
-        cancelledOnSuspend.add(query);
-      }
-      void queryClient.cancelQueries({
-        fetchStatus: "fetching",
-        type: "active",
-      });
-    },
-    resume: () => {
-      if (cancelledOnSuspend.size === 0) {
-        return;
-      }
-      const cancelled = cancelledOnSuspend;
-      cancelledOnSuspend = new Set<Query>();
+    resume() {
+      if (pausedQueries.size === 0) return;
+      const toResume = new Set(pausedQueries);
+      pausedQueries.clear();
       void queryClient.refetchQueries(
         {
-          predicate: (query) => cancelled.has(query),
+          predicate: (entry) => toResume.has(entry),
           type: "active",
         },
         { cancelRefetch: false },
       );
+    },
+    suspend() {
+      const filter = {
+        fetchStatus: "fetching" as const,
+        type: "active" as const,
+      };
+      for (const entry of queryClient.getQueryCache().findAll(filter)) {
+        pausedQueries.add(entry);
+      }
+      void queryClient.cancelQueries(filter);
     },
   };
 }

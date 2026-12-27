@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-machine-ssh",
+  "name": "room-plugin-machine-ssh",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Add machines you can reach with SSH. Cloudroom installs itself using your SSH keys.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "SSH Machines",
     "description": "Add machines you can reach with SSH. Cloudroom installs itself using your SSH keys.",
     "branding": {
@@ -16,18 +16,18 @@
     "server": "./server.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   }

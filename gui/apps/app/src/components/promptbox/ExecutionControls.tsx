@@ -67,7 +67,13 @@ export interface ExecutionControlsProps {
   // Switches provider and model in one step; used by /opus and /astra.
   selectModel?: (selection: { providerId: string; model: string }) => void | Promise<void>;
   disabled?: boolean;
+  switching?: boolean;
+  providerSwitchDisabledReason?: string | undefined;
+  modelSwitchDisabledReason?: string | undefined;
   lockModelSelection?: boolean;
+  hideLocalOnly?: boolean;
+  /** Something sits right next to the effort: drops its hover arrows, and the room they and the longest level keep. */
+  hideEffortSteps?: boolean;
 }
 
 export const ExecutionControls = memo(function ExecutionControls({
@@ -78,7 +84,12 @@ export const ExecutionControls = memo(function ExecutionControls({
   reasoning,
   onSelectModel,
   disabled,
+  switching,
+  providerSwitchDisabledReason,
+  modelSwitchDisabledReason,
   lockModelSelection,
+  hideLocalOnly,
+  hideEffortSteps,
 }: ExecutionControlsProps) {
   const handleServiceTierChange = serviceTier?.onChange ?? (() => {});
   const selectedProviderId = provider.selectedId ?? "";
@@ -125,7 +136,12 @@ export const ExecutionControls = memo(function ExecutionControls({
           fastModeLabel={serviceTier?.fastLabel}
           muted
           disabled={disabled}
+          switching={switching}
+          providerSwitchDisabledReason={providerSwitchDisabledReason}
+          modelSwitchDisabledReason={modelSwitchDisabledReason}
           lockModelSelection={lockModelSelection}
+          hideLocalOnly={hideLocalOnly}
+          hideEffortSteps={hideEffortSteps}
           onSelectModel={onSelectModel}
         />
       ) : null}

@@ -1,116 +1,78 @@
-const ORDER_KEY_ALPHABET =
+const BASE62_CHARS =
   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const FIRST_DIGIT = 0;
-const LAST_DIGIT = ORDER_KEY_ALPHABET.length - 1;
-const MINIMUM_GAP = 1;
+const MIN_RANK = 0;
+const MAX_RANK = BASE62_CHARS.length - 1;
 
-interface CreateOrderKeyAfterArgs {
-  previousKey: string;
+const CHAR_TO_RANK = new Map<string, number>();
+for (let i = 0; i < BASE62_CHARS.length; i += 1) {
+  CHAR_TO_RANK.set(BASE62_CHARS[i]!, i);
 }
 
-interface CreateOrderKeyBetweenArgs {
-  nextKey: string | null;
-  previousKey: string | null;
-}
-
-interface AssertCandidateOrderKeyArgs extends CreateOrderKeyBetweenArgs {
-  candidateKey: string;
-}
-
-const ORDER_KEY_DIGITS = new Map(
-  [...ORDER_KEY_ALPHABET].map((digit, index) => [digit, index]),
-);
-
-function requireOrderKeyDigit(index: number): string {
-  const digit = ORDER_KEY_ALPHABET[index];
-  if (digit === undefined) {
-    throw new Error(`Invalid order key digit index: ${index}`);
+function rankToChar(rank: number): string {
+  const ch = BASE62_CHARS[rank];
+  if (ch === undefined) {
+    throw new Error(`Invalid order key digit index: ${rank}`);
   }
-  return digit;
+  return ch;
 }
 
-function getOrderKeyDigit(key: string, index: number, fallback: number): number {
-  if (index >= key.length) {
-    return fallback;
-  }
-
-  const digit = ORDER_KEY_DIGITS.get(key[index] ?? "");
-  if (digit === undefined) {
-    throw new Error(`Invalid order key digit: ${key[index]}`);
-  }
-  return digit;
-}
-
-function assertValidOrderKey(key: string): void {
+function validateOrderKey(key: string): void {
   if (key.length === 0) {
     throw new Error("Order key cannot be empty");
   }
-
-  for (const digit of key) {
-    if (!ORDER_KEY_DIGITS.has(digit)) {
-      throw new Error(`Invalid order key digit: ${digit}`);
+  for (let i = 0; i < key.length; i += 1) {
+    const ch = key[i]!;
+    if (!CHAR_TO_RANK.has(ch)) {
+      throw new Error(`Invalid order key digit: ${ch}`);
     }
   }
 }
 
-function assertCandidateOrderKey({
-  candidateKey,
-  nextKey,
-  previousKey,
-}: AssertCandidateOrderKeyArgs): void {
-  if (previousKey !== null && candidateKey <= previousKey) {
-    throw new Error("Generated order key must sort after previous order key");
+function rankAt(key: string | null, pos: number, defaultRank: number): number {
+  if (key === null || pos >= key.length) {
+    return defaultRank;
   }
-  if (nextKey !== null && candidateKey >= nextKey) {
-    throw new Error("Generated order key must sort before next order key");
+  const ch = key[pos]!;
+  const rank = CHAR_TO_RANK.get(ch);
+  if (rank === undefined) {
+    throw new Error(`Invalid order key digit: ${ch}`);
   }
+  return rank;
 }
 
-export function createOrderKeyBetween({
-  nextKey,
-  previousKey,
-}: CreateOrderKeyBetweenArgs): string {
-  if (previousKey !== null) {
-    assertValidOrderKey(previousKey);
-  }
-  if (nextKey !== null) {
-    assertValidOrderKey(nextKey);
-  }
+export function createOrderKeyBetween(args: {
+  nextKey: string | null;
+  previousKey: string | null;
+}): string {
+  const { previousKey, nextKey } = args;
+  if (previousKey !== null) validateOrderKey(previousKey);
+  if (nextKey !== null) validateOrderKey(nextKey);
   if (previousKey !== null && nextKey !== null && previousKey >= nextKey) {
     throw new Error("Previous order key must sort before next order key");
   }
 
-  let prefix = "";
-  let index = 0;
-
-  while (true) {
-    const previousDigit =
-      previousKey === null
-        ? FIRST_DIGIT
-        : getOrderKeyDigit(previousKey, index, FIRST_DIGIT);
-    const nextDigit =
-      nextKey === null
-        ? LAST_DIGIT
-        : getOrderKeyDigit(nextKey, index, LAST_DIGIT);
-
-    if (nextDigit - previousDigit > MINIMUM_GAP) {
-      const midpoint = Math.floor((previousDigit + nextDigit) / 2);
-      const candidateKey = `${prefix}${requireOrderKeyDigit(midpoint)}`;
-
-      assertCandidateOrderKey({ candidateKey, previousKey, nextKey });
-      return candidateKey;
+  let acc = "";
+  for (let pos = 0; ; pos += 1) {
+    const low = rankAt(previousKey, pos, MIN_RANK);
+    const high = rankAt(nextKey, pos, MAX_RANK);
+    if (high - low > 1) {
+      const mid = (low + high) >> 1;
+      const generated = acc + rankToChar(mid);
+      if (previousKey !== null && generated <= previousKey) {
+        throw new Error("Generated order key must sort after previous order key");
+      }
+      if (nextKey !== null && generated >= nextKey) {
+        throw new Error("Generated order key must sort before next order key");
+      }
+      return generated;
     }
-
-    prefix = `${prefix}${requireOrderKeyDigit(previousDigit)}`;
-    index += 1;
+    acc += rankToChar(low);
   }
 }
 
-export function createOrderKeyAfter({
-  previousKey,
-}: CreateOrderKeyAfterArgs): string {
+export function createOrderKeyAfter(args: { previousKey: string }): string {
   return createOrderKeyBetween({
-    previousKey,
+    previousKey: args.previousKey,
     nextKey: null,
   });
 }

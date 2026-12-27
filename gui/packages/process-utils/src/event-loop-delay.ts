@@ -20,7 +20,8 @@ interface EventLoopDelaySampler {
 
 const EVENT_LOOP_STALL_THRESHOLD_MS = 500;
 const EVENT_LOOP_DELAY_SAMPLE_INTERVAL_MS = 5_000;
-const EVENT_LOOP_DELAY_RESOLUTION_MS = 20;
+// Every probe wakes the CPU, all day, in two processes. Slower than this, short pauses count as stalls.
+const EVENT_LOOP_DELAY_RESOLUTION_MS = 100;
 const LIKELY_SYSTEM_SUSPENSION_MIN_DELAY_MS = 60_000;
 const NANOSECONDS_PER_MILLISECOND = 1_000_000;
 

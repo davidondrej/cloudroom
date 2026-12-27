@@ -1,4 +1,4 @@
-import { StringDecoder } from "node:string_decoder";
+import { createLineSplitter } from "./line-splitter.js";
 
 export const MAX_JSON_RPC_LINE_BYTES = 64 * 1024 * 1024;
 
@@ -11,52 +11,18 @@ export interface BoundedLineReaderArgs {
 }
 
 export function readBoundedLines(args: BoundedLineReaderArgs): void {
-  const maxLineBytes = args.maxLineBytes ?? MAX_JSON_RPC_LINE_BYTES;
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  let discarding = false;
-  let discardedBytes = 0;
+  const splitter = createLineSplitter({
+    maxLineBytes: args.maxLineBytes ?? MAX_JSON_RPC_LINE_BYTES,
+    onLine: args.onLine,
+    onOverflow: args.onOverflow,
+  });
 
   args.input.on("data", (chunk: Buffer | string) => {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
-    let start = 0;
-    for (;;) {
-      const newlineIndex = text.indexOf("\n", start);
-      if (newlineIndex === -1) {
-        break;
-      }
-      if (discarding) {
-        discarding = false;
-        args.onOverflow(discardedBytes);
-        discardedBytes = 0;
-      } else {
-        emit(pending + text.slice(start, newlineIndex));
-      }
-      pending = "";
-      start = newlineIndex + 1;
-    }
-    const tail = text.slice(start);
-    if (discarding) {
-      discardedBytes += Buffer.byteLength(tail);
-      return;
-    }
-    pending += tail;
-    if (Buffer.byteLength(pending) > maxLineBytes) {
-      discarding = true;
-      discardedBytes = Buffer.byteLength(pending);
-      pending = "";
-    }
+    splitter.push(chunk);
   });
 
   args.input.on("end", () => {
-    if (!discarding && pending.length > 0) {
-      emit(pending);
-    }
-    pending = "";
+    splitter.end();
     args.onClose?.();
   });
-
-  function emit(line: string): void {
-    args.onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-  }
 }

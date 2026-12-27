@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-shared-projects",
+  "name": "room-plugin-shared-projects",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Share a project with a friend: read each other's Cloud threads in it, and take them over.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Shared projects",
     "description": "Share a project with a friend: read each other's Cloud threads in it, and take them over.",
     "branding": {
@@ -17,11 +17,12 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "test": "vitest run --config vitest.config.ts",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/shared-ui": "workspace:*",
@@ -29,12 +30,13 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2"
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^4.1.1"
   }
 }

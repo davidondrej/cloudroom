@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import {
   createServerAccessRecheck,
   registerServerAccess,
@@ -71,7 +71,10 @@ describe("Connect remote host access", () => {
     expect(grant).toEqual({
       id: request.hostId,
       serverUrl: SERVER_URL,
-      headers: { "x-bb-connect-machine": "secret-1" },
+      headers: {
+        "x-room-connect-machine": "secret-1",
+        "x-bb-connect-machine": "secret-1",
+      },
     });
     const restarted = await original.harness.lifecycle.reload((room) => registerServerAccess(room, relay));
     hosts.push(restarted);

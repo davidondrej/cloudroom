@@ -3,17 +3,21 @@ import { loadServerConfig } from "@cloudroom/config/server";
 import {
   installSafeProcessDiagnostics,
   installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
+  installWindowsProgramSearchGuard,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
 
+installWindowsProgramSearchGuard();
 const serverConfig = loadServerConfig();
-const diagnosticsLogsDir = join(serverConfig.BB_DATA_DIR, "logs");
+const diagnosticsLogsDir = join(serverConfig.ROOM_DATA_DIR, "logs");
 
 installSafeProcessDiagnostics({
   logsDir: diagnosticsLogsDir,
   processName: "server",
 });
 installSocketTypeOfServiceGuard();
+raiseAutoSelectFamilyAttemptTimeout();
 
 function reportStartupFailure(error: unknown): void {
   try {

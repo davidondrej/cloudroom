@@ -1,4 +1,7 @@
+import { and, desc, eq, exists, gt, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
 import {
+  events,
   getLastStoredTurnRequestEvent,
   getLatestStoredRateLimitsEventForProvider,
   getLatestStoredThreadEventOfTypes,
@@ -7,6 +10,7 @@ import {
   listStoredTurnInputAcceptedRowsByClientRequestIds,
   listStoredTurnRejectedRowsByClientRequestIds,
   type DbConnection,
+  type DbQueryConnection,
   type StoredThreadEventDataRow,
 } from "@cloudroom/db";
 import {
@@ -16,13 +20,16 @@ import {
   systemThreadInterruptedEventDataSchema,
   type ClientTurnRequestId,
   type ProviderErrorInfo,
+  type PromptInput,
   type ProviderRateLimitState,
+  type SystemThreadInterruptedEventData,
   type Thread,
   type TurnRequestEventData,
 } from "@cloudroom/domain";
 import os from "node:os";
-import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
+import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
+import { CORE_PLAN_LIMIT } from "../system/plan-limit-telemetry.js";
 import { parseStoredTurnRequestEvent } from "./thread-events.js";
 
 /** The message shapes the fallback query can return, by event type. */
@@ -65,7 +72,7 @@ export interface FailedTurnRecord {
  * where there is nothing to announce and nothing for a retry to re-submit.
  */
 export function loadFailedTurn(
-  db: DbConnection,
+  db: DbQueryConnection,
   threadId: string,
 ): FailedTurnRecord | null {
   const row = getLastStoredTurnRequestEvent(db, threadId);
@@ -98,6 +105,149 @@ export function retryChain(request: TurnRequestEventData): {
   };
 }
 
+// What a block says, whoever may see it: a retry row holds its request's input marked agent-only.
+function blockContent(block: PromptInput): string {
+  const content =
+    block.type === "text"
+      ? block.text
+      : block.type === "image"
+        ? block.url
+        : block.path;
+  return `${block.type}:${content}`;
+}
+
+/**
+ * What a queued retry of this original request does when it reaches dispatch (#2636). It runs as a retry while the
+ * thread is in `error` on that request's turn, and always unless the host lost that turn. Once a lost turn recovered
+ * or moved on, Cloudroom's own nudge drops, and so do the request's unedited words the agent took after all (accepted
+ * late, after the retry queued). Other words, like a user's edit, go as an ordinary message, unless a newer request
+ * ran since.
+ */
+export function queuedRetryAction(
+  db: DbQueryConnection,
+  args: {
+    thread: Thread;
+    originalRequestId: ClientTurnRequestId;
+    input: readonly PromptInput[];
+  },
+): "retry" | "drop" | "send" {
+  const nudge = isRetryNudge(args.input);
+  const loaded =
+    args.thread.status === "error" || !nudge
+      ? loadFailedTurn(db, args.thread.id)
+      : null;
+  const failed =
+    loaded !== null &&
+    retryChain(loaded.request).originalRequestId === args.originalRequestId
+      ? loaded
+      : null;
+  const sameInput = () => args.input.map(blockContent).join("\n") === failed?.request.input.map(blockContent).join("\n");
+  if (args.thread.status === "error" && failed !== null) {
+    if (nudge || args.thread.providerId !== "pi" || args.thread.executionTarget === "cloud") return "retry";
+    const turn = { threadId: args.thread.id, failed };
+    return sameInput() && (wasFailedTurnInputAccepted(db, turn) || piDeliveryUncertain(db, turn))
+      ? "drop"
+      : "retry";
+  }
+  // Other retries, like a refused start's requeue (#1584) or a rate-limit retry, run as they always did.
+  if (
+    !wasRetriedTurnLostByHost(db, {
+      threadId: args.thread.id,
+      originalRequestId: args.originalRequestId,
+    })
+  ) {
+    return "retry";
+  }
+  // A newer request ran since, so this one's words may already have gone: drop, as a retry asked for now is refused.
+  if (nudge || failed === null) return "drop";
+  return sameInput() && wasFailedTurnInputAccepted(db, { threadId: args.thread.id, failed })
+    ? "drop"
+    : "send";
+}
+
+/**
+ * Whether a host loss ended the turn a queued retry re-runs: the agent took the chain's last attempt (its acceptance
+ * may land after the loss), and a loss came after that attempt, before any newer request. An attempt the agent never
+ * took, like a refused start's requeue (#1584), had no turn to lose: a loss then ended another turn.
+ */
+function wasRetriedTurnLostByHost(
+  db: DbQueryConnection,
+  args: { threadId: string; originalRequestId: ClientTurnRequestId },
+): boolean {
+  const attempt = alias(events, "retried_attempt");
+  const lastAttempt = (value: SQL | typeof attempt.sequence) =>
+    db
+      .select({ value })
+      .from(attempt)
+      .where(
+        and(
+          eq(attempt.threadId, args.threadId),
+          eq(attempt.type, "client/turn/requested"),
+          sql`coalesce(json_extract(${attempt.data}, '$.retryOfRequestId'), json_extract(${attempt.data}, '$.requestId')) = ${args.originalRequestId}`,
+        ),
+      )
+      .orderBy(desc(attempt.sequence))
+      .limit(1);
+  const attemptSequence = lastAttempt(attempt.sequence);
+  const accepted = alias(events, "retried_attempt_accepted");
+  const newer = alias(events, "newer_request");
+  return (
+    db
+      .select({ sequence: events.sequence })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, args.threadId),
+          eq(events.type, "system/thread/interrupted"),
+          sql`json_extract(${events.data}, '$.reason') = 'host-daemon-restarted'`,
+          sql`${events.sequence} > (${attemptSequence})`,
+          exists(
+            db
+              .select({ sequence: accepted.sequence })
+              .from(accepted)
+              .where(
+                and(
+                  eq(accepted.threadId, args.threadId),
+                  eq(accepted.type, "turn/input/accepted"),
+                  sql`${accepted.sequence} > (${attemptSequence})`,
+                  sql`json_extract(${accepted.data}, '$.clientRequestId') = (${lastAttempt(sql<string>`json_extract(${attempt.data}, '$.requestId')`)})`,
+                ),
+              ),
+          ),
+          notExists(
+            db
+              .select({ sequence: newer.sequence })
+              .from(newer)
+              .where(
+                and(
+                  eq(newer.threadId, args.threadId),
+                  eq(newer.type, "client/turn/requested"),
+                  sql`${newer.sequence} > (${attemptSequence})`,
+                  sql`${newer.sequence} < ${events.sequence}`,
+                ),
+              ),
+          ),
+        ),
+      )
+      .limit(1)
+      .get() !== undefined
+  );
+}
+
+// How Cloudroom's own nudge to continue an accepted turn starts (`retryInput`).
+export const RETRY_NUDGE_PREFIX = "[Cloudroom] Automatic retry:";
+
+/** Cloudroom's own continuation nudge, which carries no words of the user's (#2636). */
+export function isRetryNudge(input: readonly PromptInput[]): boolean {
+  const [block] = input;
+  return (
+    input.length === 1 &&
+    block?.type === "text" &&
+    block.visibility === "agent-only" &&
+    block.text.startsWith(RETRY_NUDGE_PREFIX)
+  );
+}
+
 /**
  * Whether the provider accepted the failed turn's input before the failure.
  *
@@ -109,7 +259,7 @@ export function retryChain(request: TurnRequestEventData): {
  * request died at the door and the provider has no record of it.
  */
 export function wasFailedTurnInputAccepted(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): boolean {
   return (
@@ -119,6 +269,29 @@ export function wasFailedTurnInputAccepted(
       afterSequence: args.failed.requestSequence,
     }).length > 0
   );
+}
+
+/** Losing Pi before its acknowledgement does not prove that the input was rejected. */
+export function piDeliveryUncertain(
+  db: DbQueryConnection,
+  args: { threadId: string; failed: FailedTurnRecord },
+): boolean {
+  if (loadFailedTurnInterruption(db, args)?.reason === "host-daemon-restarted") return true;
+  const uncertain = [
+    "rpc_timeout", "command_timeout", "host_unavailable",
+    "provider_turn_start_failed", "provider_process_exited",
+  ];
+  if (uncertain.includes(rejectionCode(db, args) ?? "")) return true;
+  // A later generic command failure must not hide an earlier loss of the provider.
+  return db.select({ id: events.id }).from(events).where(and(
+    eq(events.threadId, args.threadId),
+    eq(events.type, "system/error"),
+    gt(events.sequence, args.failed.requestSequence),
+    or(
+      inArray(sql`json_extract(${events.data}, '$.code')`, uncertain),
+      inArray(sql`json_extract(${events.data}, '$.cause')`, uncertain),
+    ),
+  )).limit(1).get() !== undefined;
 }
 
 /**
@@ -161,6 +334,27 @@ function doorRejectionErrorInfo(
   }
 }
 
+function cloudPlanLimitErrorInfo(
+  db: DbConnection,
+  args: { threadId: string; afterSequence: number },
+): ProviderErrorInfo | null {
+  const row = getLatestStoredThreadEventOfTypes(db, {
+    threadId: args.threadId,
+    types: ["system/error"],
+    afterSequence: args.afterSequence,
+  });
+  if (row === null) return null;
+  const parsed = systemErrorEventDataSchema.safeParse(parseRowData(row));
+  if (!parsed.success || !parsed.data.message.includes(CORE_PLAN_LIMIT)) {
+    return null;
+  }
+  return {
+    category: "rate-limit",
+    providerCode: "cloud_plan_limit",
+    httpStatusCode: null,
+  };
+}
+
 /**
  * The `turn.failed` payload: ids and failure facts, assembled from the failed
  * turn's own records so a listener never replays the event log itself.
@@ -182,19 +376,32 @@ export function buildTurnFailedEvent(
     return null;
   }
   const failed = loadFailedTurn(db, threadId);
-  if (failed === null) return null;
-  const providerError = loadProviderError(db, { threadId, failed });
+  const cloudError =
+    thread.executionTarget === "cloud"
+      ? cloudPlanLimitErrorInfo(db, {
+          threadId,
+          afterSequence: failed?.requestSequence ?? 0,
+        })
+      : null;
+  if (failed === null && cloudError === null) return null;
+  const providerError = failed ? loadProviderError(db, { threadId, failed }) : null;
   return {
     threadId,
-    requestId: failed.request.requestId,
+    requestId: failed?.request.requestId ?? "cloud-plan-limit",
     turnId: providerError?.turnId ?? null,
     errorInfo:
       providerError?.errorInfo ??
-      doorRejectionErrorInfo(db, { threadId, failed }),
-    inputAccepted: wasFailedTurnInputAccepted(db, { threadId, failed }),
-    rateLimits: latestRateLimits(db, thread, failed.requestSequence, providerError?.turnId),
-    attemptNumber: retryChain(failed.request).attemptNumber,
-    interruptionReason: interruptionReason(db, { threadId, failed }),
+      (failed ? doorRejectionErrorInfo(db, { threadId, failed }) : null) ??
+      cloudError,
+    inputAccepted: failed ? wasFailedTurnInputAccepted(db, { threadId, failed }) : false,
+    rateLimits: latestRateLimits(
+      db,
+      thread,
+      failed?.requestSequence ?? 0,
+      providerError?.turnId ?? null,
+    ),
+    attemptNumber: failed ? retryChain(failed.request).attemptNumber : 1,
+    interruptionReason: failed ? interruptionReason(db, { threadId, failed }) : null,
     turnStartedBeforeBoot: turnStartedBeforeBoot(thread, failed),
   };
 }
@@ -215,7 +422,7 @@ export function turnStartedBeforeBoot(
  * The provider's own account of the failure, when the failure happened inside
  * a provider turn at all: its turn id and its classification.
  */
-function loadProviderError(
+export function loadProviderError(
   db: DbConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): { turnId: string | null; errorInfo: ProviderErrorInfo | null } | null {
@@ -250,8 +457,8 @@ export type TurnStarter = "person" | "script" | "agent" | "system";
 export function turnFailureFacts(
   db: DbConnection,
   threadId: string,
+  failed = loadFailedTurn(db, threadId),
 ): { code: string | null; startedBy: TurnStarter | null } {
-  const failed = loadFailedTurn(db, threadId);
   if (failed === null) return { code: null, startedBy: null };
   const args = { threadId, failed };
   const code =
@@ -277,19 +484,29 @@ function turnStarter(request: TurnRequestEventData): TurnStarter | null {
   return request.appSurface === "api" ? "script" : "person";
 }
 
-function interruptionCode(
-  db: DbConnection,
+/** The stop Cloudroom recorded for the failed turn, if it recorded one. */
+export function loadFailedTurnInterruption(
+  db: DbQueryConnection,
   args: { threadId: string; failed: FailedTurnRecord },
-): string | null {
+): SystemThreadInterruptedEventData | null {
   const row = getLatestStoredThreadEventOfTypes(db, {
     threadId: args.threadId,
     types: ["system/thread/interrupted"],
     afterSequence: args.failed.requestSequence,
   });
-  const data = row
-    ? systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data
-    : undefined;
-  if (data === undefined) return null;
+  if (row === null) return null;
+  return (
+    systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data ??
+    null
+  );
+}
+
+function interruptionCode(
+  db: DbConnection,
+  args: { threadId: string; failed: FailedTurnRecord },
+): string | null {
+  const data = loadFailedTurnInterruption(db, args);
+  if (data === null) return null;
   switch (data.reason) {
     case "host-daemon-restarted":
       return data.cause ?? "host-disconnected";
@@ -318,7 +535,7 @@ function systemErrorCode(
 }
 
 function rejectionCode(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): string | null {
   const row = listStoredTurnRejectedRowsByClientRequestIds(db, {
@@ -412,16 +629,7 @@ function interruptionReason(
   db: DbConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): PluginTurnFailedEvent["interruptionReason"] {
-  const row = getLatestStoredThreadEventOfTypes(db, {
-    threadId: args.threadId,
-    types: ["system/thread/interrupted"],
-    afterSequence: args.failed.requestSequence,
-  });
-  if (row === null) return null;
-  return (
-    systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data
-      ?.reason ?? null
-  );
+  return loadFailedTurnInterruption(db, args)?.reason ?? null;
 }
 
 function latestRateLimits(

@@ -7,7 +7,7 @@ import type {
   EnvironmentDiffPatchResponse,
 } from "@cloudroom/server-contract";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { removeEnvironmentDiffPatchQueries } from "../cache-owners/query-cache";
@@ -19,7 +19,7 @@ import { environmentDiffPatchQueryKey } from "./query-keys";
 import { HEAVY_PAYLOAD_GC_TIME_MS } from "./query-policies";
 import { useEnvironmentDiffPatches } from "./use-environment-diff-patches";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { environments: { diffPatch: vi.fn() } },
 }));
 

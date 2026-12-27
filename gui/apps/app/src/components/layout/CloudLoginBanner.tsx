@@ -7,7 +7,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { BANNER_CLASS, publishBannerHeight } from "./DesktopUpdateBanner";
 import { useCloudLogins, useCloudroomAccount, useCloudroomThread } from "@/hooks/queries/cloudroom-queries";
 import { DeviceCode } from "@/components/thread/timeline/CloudLoginRow";
-import { CLOUD_LOGIN_FIXED_EVENT, RECONNECT_EVENT, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { cancelCloudReconnect, CLOUD_LOGIN_FIXED_EVENT, RECONNECT_EVENT, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 
 // The X hides it until the app restarts (David, 2026-11-09).
 let dismissed = false;
@@ -60,12 +61,22 @@ function IssueLine({ issue, onDismiss }: { issue: { provider: CloudLoginProvider
         <span className={state.error ? "text-destructive-text" : "text-muted-foreground"}>{state.error ?? (waiting ? `${waiting}.` : "")}</span>
       </span>
       {state.waiting && state.code ? <DeviceCode code={state.code} /> : null}
+      {state.waiting && state.url && !state.code ? (
+        <Button type="button" size="sm" variant="ghost" onClick={() => void copyToClipboardWithToast(state.url!, { successMessage: "Sign-in link copied", errorMessage: "Copy failed." })}>
+          Copy link
+        </Button>
+      ) : null}
+      {state.waiting ? (
+        <Button type="button" size="sm" variant="ghost" onClick={() => cancelCloudReconnect(issue.provider)}>
+          Cancel
+        </Button>
+      ) : null}
       <Button
         type="button"
         size="sm"
         variant="outline"
         disabled={state.waiting}
-        className="border-primary/35 text-primary hover:border-primary/70 hover:bg-primary/15"
+        className="text-primary hover:border-foreground/40 hover:bg-primary/15"
         onClick={() => window.dispatchEvent(new CustomEvent(RECONNECT_EVENT, { detail: issue.provider }))}
       >
         {state.waiting ? <><Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />Waiting for sign-in</> : "Reconnect"}

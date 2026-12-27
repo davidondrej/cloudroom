@@ -1,6 +1,6 @@
 import { useEffect, type CSSProperties, type RefObject } from "react";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
-import { supportsScrollAnchoring } from "@/lib/scroll-anchoring-support";
+import { supportsScrollAnchoring } from "@/lib/shell/dom";
 
 export const TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME =
   "max-md:[contain-intrinsic-block-size:auto_1.25rem]";

@@ -14,6 +14,8 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud codex status`
 - `room-cli cloud codex login`
 - `room-cli cloud codex cancel`
+- `room-cli cloud uncensored`
+- `room-cli cloud uncensored status`
 - `room-cli cloud github`
 - `room-cli cloud github status`
 - `room-cli cloud github login`
@@ -25,7 +27,14 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud cursor key`
 - `room-cli cloud pi`
 - `room-cli cloud pi key`
-- `room-cli cloud teleport THREAD [--check|--wait [--timeout SECONDS]|--status|--cancel|--to-local]`
+- `room-cli cloud antigravity`
+- `room-cli cloud antigravity status`
+- `room-cli cloud antigravity login`
+- `room-cli cloud antigravity complete`
+- `room-cli cloud antigravity cancel`
+- `room-cli cloud antigravity key`
+- `room-cli cloud antigravity disconnect`
+- `room-cli cloud teleport [THREAD] [--self] [--to local|cloud|--to-local] [--check|--wait [--timeout SECONDS]|--status|--cancel]`
 - `room-cli cloud retry-start`
 - `room-cli cloud clear-disk THREAD`
 - `room-cli cloud thread-workspace`
@@ -33,11 +42,18 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud env list|set NAME|unset NAME`
 - `room-cli cloud repo add|remove OWNER/NAME`
 - `room-cli cloud setup set`
+- `room-cli cloud commit-email [email|private]`
+- `room-cli cloud commit-signing [on|off|rotate]`
 - `room-cli cloud auto-delete [30|90|180|365|never]`
+- `room-cli cloud thread-access [off|read|full]`
+- `room-cli cloud vps status [--wait] [--timeout SECONDS]`
+- `room-cli cloud vps code`
+- `room-cli cloud vps settings [--default on|off] [--fallback on|off]`
+- `room-cli cloud vps disconnect`
 
 `sign-in --project ID` prints the browser link for connecting the account's existing VM. `--website-url http://127.0.0.1:PORT` is for local website development. All commands accept `--json`. Logout removes this app's VM credentials, not remote jobs or local history. Existing cloud bindings block switching to another account/core. `retry-start` retries a rejected launch with its saved prompt and original request ID; it never reruns an existing cloud session.
 
-`cloud env`, `repo`, and `setup` change Settings → Cloud environment for every new cloud sandbox. `env set NAME` and `setup set` read the value from stdin, never an argument; `env list` shows key names and the last 4 characters of long values, never the values. `auto-delete` shows or sets Settings → Auto-delete; `never` keeps unused cloud threads forever. Before installing a tool with `setup set`, read https://www.cloudroom.dev/docs/cloud-environment.md: tools must land on the agents' PATH, and `setup set` replaces the whole script, so keep its old lines.
+`cloud env`, `repo`, and `setup` change Settings → Cloud environment for every new cloud sandbox. `env set NAME` and `setup set` read the value from stdin, never an argument; `env list` shows key names and the last 4 characters of long values, never the values. `auto-delete` shows or sets Settings → Auto-delete; `never` keeps unused cloud threads forever. `thread-access` shows or sets Settings → Thread access: whether Cloud agents may read (`read`) or also message (`full`) the user's other threads. Before installing a tool with `setup set`, read https://www.cloudroom.dev/docs/cloud-environment.md: tools must land on the agents' PATH, and `setup set` replaces the whole script, so keep its old lines.
 
 `thread-workspace` reads the thread's live cloud directory, branch, and commit. An unavailable core never falls back to the local checkout.
 
@@ -54,17 +70,20 @@ This index lists every command path that the core CLI registers. Read the task-s
 
 - `room-cli import`
 - `room-cli import bb`
-- `room-cli import claude-code [--days N] [--config-dir FOLDER] [--dry-run] [--json]`
-- `room-cli import codex [--days N] [--dry-run] [--json]`
-- `room-cli import pi [--days N] [--dry-run] [--json]`
-- `room-cli import hermes [--days N] [--dry-run] [--json]`
-- `room-cli import t3code [--days N] [--dry-run] [--json]`
-- `room-cli import conductor [--days N] [--path EXPORT] [--dry-run] [--json]`
+- `room-cli import claude-code [--days N] [--id ID]... [--config-dir FOLDER] [--dry-run] [--json]`
+- `room-cli import codex [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import pi [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import antigravity [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import opencode [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import cursor [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import hermes [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import t3code [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import conductor [--days N] [--id ID]... [--path EXPORT] [--dry-run] [--json]`
 - `room-cli import share LINK [--json]`
 
 `import bb` copies every open BB thread into an idle Local thread with its full history, title, harness, and model. It forks each native session, so it sends no prompts and never changes BB. Re-running skips threads already imported.
 
-`import claude-code`, `import codex`, `import pi`, `import hermes`, `import t3code`, and `import conductor` copy this Mac's chats from the last N days (default 30) into idle Local threads. Each forks the native session on its first new message, so the agent keeps its memory; Hermes chats come over as text instead, as hidden context for a fresh session. T3 Code chats keep T3's titles; its Claude Code and Codex chats fork, and chats from other agents come over as text. `import conductor` reads Conductor's Mac database the same way; `--path` instead imports every chat in a Conductor Cloud export (its unzipped folder or the .zip). Claude Code chats keep their memory even without a transcript on this Mac, because Cloudroom rebuilds the session from Conductor's copy. The timeline shows user and agent messages. Cloudroom's own sessions, subagents, and already-imported chats are skipped. `--dry-run` lists them without importing. `import claude-code --config-dir FOLDER` reads another Claude Code config folder (a `CLAUDE_CONFIG_DIR`) instead of the default; each imported chat is copied into the default folder so it keeps its memory, and the original stays. Run it on the Mac that runs the Cloudroom app: the chats are read there, and another Mac's `room-cli` is refused. The same picker is in Settings → Import chats.
+`import claude-code`, `import codex`, `import pi`, `import antigravity`, `import opencode`, `import cursor`, `import hermes`, `import t3code`, and `import conductor` copy this Mac's chats from the last N days (default 30) into idle Local threads. Claude Code, Codex, Pi, and OpenCode (`opencode.db`) fork their native session on the first new message, so the agent keeps its memory; Antigravity CLI, Cursor (IDE + CLI), and Hermes come over as text instead, as hidden context for a fresh session (falling back to Claude Code or Codex when the CLI isn't installed). T3 Code chats keep T3's titles; its Claude Code and Codex chats fork, and chats from other agents come over as text. `import conductor` reads Conductor's Mac database the same way; `--path` instead imports every chat in a Conductor Cloud export (its unzipped folder or the .zip). Claude Code chats keep their memory even without a transcript on this Mac, because Cloudroom rebuilds the session from Conductor's copy. The timeline shows user and agent messages. Cloudroom's own sessions, script runs, subagents, and already-imported chats are skipped. `--dry-run` lists the chats with their IDs without importing. Both name what they leave out: a chat with no typed message by title, the rest as a count per reason. `--id ID` (repeatable) imports only those chats, whatever their age; if any ID is unknown, already imported, or would be skipped, nothing is imported. `--id` can't be combined with `conductor --path`. `import claude-code --config-dir FOLDER` reads another Claude Code config folder (a `CLAUDE_CONFIG_DIR`) instead of the default; each imported chat is copied into the default folder so it keeps its memory, and the original stays. Run it on the Mac that runs the Cloudroom app: the chats are read there, and another Mac's `room-cli` is refused. The same picker is in Settings → Import chats.
 
 `cloud share` makes a read-only `cloudroom.dev/s/...` link to a thread's messages (no tool output or files, secrets removed), or updates its copy; `--stop` deletes it. `import share` copies a shared thread into a new Local thread whose agent starts by reading it.
 
@@ -78,6 +97,12 @@ This index lists every command path that the core CLI registers. Read the task-s
 ## status
 
 - `room-cli status`
+
+## usage
+
+- `room-cli usage [THREAD_ID] [--days|--threads] [--json]`
+
+Shows the account's Cloud Credits and last-7-day history (`--days`, `--threads`, or one thread's hours). `Idle burn` (per thread in `usage --threads --json`) is estimated sandbox CPU credits spent while no agent turn was working, already included in sandbox totals; `No command running` (in `thread show --credits`) is credits from CPU minutes outside any recorded shell command span.
 
 ## settings
 
@@ -159,6 +184,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli machine resume`
 - `room-cli machine reconcile`
 - `room-cli machine retry-cleanup`
+- `room-cli machine forget`
 - `room-cli machine retry-update`
 - `room-cli machine provider-cli`
 - `room-cli machine provider-cli status`
@@ -203,7 +229,6 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread show`
 - `room-cli thread log`
 - `room-cli thread output`
-- `room-cli thread open`
 - `room-cli thread pane`
 - `room-cli thread section`
 - `room-cli thread section list`
@@ -218,7 +243,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread count`
 - `room-cli thread queue`
 - `room-cli thread queue list`
-- `room-cli thread queue create`
+- `room-cli thread queue create` accepts `--hard` to wait for child threads on Local and Cloud.
 - `room-cli thread queue update`
 - `room-cli thread queue send`
 - `room-cli thread queue delete`
@@ -228,6 +253,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread tabs set`
 - `room-cli thread update`
 - `room-cli thread move`
+- `room-cli thread teleport [THREAD] [--self] [--to local|cloud]`
 - `room-cli thread archive`
 - `room-cli thread unarchive`
 - `room-cli thread pin`
@@ -351,6 +377,15 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli skill install`
 - `room-cli skill cli-skills-status`
 - `room-cli skill install-cli-skills`
+
+## setup
+
+- `room-cli setup`
+- `room-cli setup share [--status|--rotate|--stop] [--json]`
+- `room-cli setup export [-o FILE] [--json]`
+- `room-cli setup apply <url-or-file> [--dry-run] [--json]`
+
+`setup share` uploads a secret-free snapshot of settings, theme, instructions, snippets, plugins, skills, and Cloud environment (no logins or API key values; an MCP server whose URL or arguments hold a key is shared by name only, and apply lists it to add with your own key) and returns a 30-day `cloudroom.dev/setup/<code>` link. `setup apply` fetches that link or a local file, asks for one approval click in the Cloudroom app, applies the setup, and prints a checklist of personal logins and API keys to finish.
 
 ## guide
 

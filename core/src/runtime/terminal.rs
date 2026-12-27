@@ -1,7 +1,9 @@
 //! Interactive terminals for the app: a shell on a PTY in a session's workspace that keeps running while the
 //! app reconnects. After `101 Switching Protocols` both sides send frames: a kind byte, a big-endian u32
-//! length, then the data. To the app: OUTPUT bytes, EXIT `{"code"}`, HELLO `{"offset","cwd","shell"}` (first,
-//! and again after skipped output), PING. From the app: INPUT bytes, RESIZE (cols, rows as u16), PING.
+//! length, then the data. With `Sec-WebSocket-Key`, those frames ride inside RFC 6455 binary WebSocket frames;
+//! without it (older apps), they ride raw on the upgraded stream. To the app: OUTPUT bytes, EXIT `{"code"}`,
+//! HELLO `{"offset","cwd","shell"}` (first, and again after skipped output), PING. From the app: INPUT bytes,
+//! RESIZE (cols, rows as u16), PING.
 //!
 //! `cloudroom terminal` runs one program on a new terminal for the app's Local terminals and installs, with the same
 //! frames on stdin and stdout (see `local_cli`).
@@ -42,6 +44,10 @@ use tokio::{
 /// Output kept for a reconnecting app. The app keeps the long scrollback; this covers dropped connections.
 const REPLAY: usize = 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
+/// Keeps each WebSocket message well under Cloudflare Workers' 1 MiB limit during 1 MiB reconnect replays.
+const OUTPUT_CHUNK: usize = 64 * 1024;
+const MAX_WS_PAYLOAD: usize = MAX_FRAME + 64 * 1024;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Keeps sandbox proxies from closing a quiet connection, and finds dead ones.
 const PING: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -323,29 +329,65 @@ impl Terminal {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        self.serve_wire(stream, since, false).await;
+    }
+
+    /// Same terminal protocol over RFC 6455 binary WebSocket frames (used when the client sends
+    /// `Sec-WebSocket-Key`, required by Cloudflare Workers for BYO VPS relays).
+    pub async fn serve_websocket<S>(self: Arc<Self>, stream: S, since: u64)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        self.serve_wire(stream, since, true).await;
+    }
+
+    async fn serve_wire<S>(self: Arc<Self>, stream: S, since: u64, ws: bool)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let me = self.viewer.fetch_add(1, Ordering::SeqCst) + 1;
         self.changed();
-        let (mut from_app, mut to_app) = tokio::io::split(stream);
+        let (from_app, to_app) = tokio::io::split(stream);
+        let to_app = Sender {
+            out: Arc::new(tokio::sync::Mutex::new(to_app)),
+            ws,
+        };
+        let mut from_app = Reader {
+            input: from_app,
+            pong: ws.then(|| to_app.clone()),
+            buf: Vec::new(),
+            in_message: false,
+        };
         let terminal = self.clone();
         let mut input = tokio::spawn(async move { terminal.input(&mut from_app).await });
         tokio::select! {
             _ = &mut input => {}
-            _ = self.output(&mut to_app, me, since) => {}
+            _ = self.output(&to_app, me, since) => {}
         }
         input.abort();
-        let _ = to_app.shutdown().await;
+        if to_app.ws {
+            let _ = to_app.write_ws(0x8, &1000u16.to_be_bytes()).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            to_app.out.lock().await.shutdown().await
+        })
+        .await;
     }
 
-    async fn input<R: AsyncRead + Unpin>(&self, from_app: &mut R) -> io::Result<()> {
+    async fn input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        from_app: &mut Reader<R, W>,
+    ) -> io::Result<()> {
         loop {
-            let kind = from_app.read_u8().await?;
-            let length = from_app.read_u32().await? as usize;
+            let mut header = [0u8; 5];
+            from_app.read_exact(&mut header).await?;
+            let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
             if length > MAX_FRAME {
                 return Err(io::Error::other("terminal frame is too large"));
             }
             let mut data = vec![0; length];
             from_app.read_exact(&mut data).await?;
-            match (kind, data.as_slice()) {
+            match (header[0], data.as_slice()) {
                 (INPUT, bytes) => self.write(bytes).await?,
                 (RESIZE, [c1, c2, r1, r2]) => set_size(
                     self.pty.get_ref(),
@@ -360,7 +402,7 @@ impl Terminal {
 
     async fn output<W: AsyncWrite + Unpin>(
         &self,
-        to_app: &mut W,
+        to_app: &Sender<W>,
         me: u64,
         since: u64,
     ) -> io::Result<()> {
@@ -383,33 +425,143 @@ impl Terminal {
             };
             if let Some(offset) = skipped {
                 let hello = json!({"offset":offset,"cwd":self.cwd,"shell":self.shell});
-                frame(to_app, HELLO, &serde_json::to_vec(&hello)?).await?;
+                to_app.frame(HELLO, &serde_json::to_vec(&hello)?).await?;
             }
-            for chunk in bytes.chunks(MAX_FRAME) {
-                frame(to_app, OUTPUT, chunk).await?;
+            for chunk in bytes.chunks(OUTPUT_CHUNK) {
+                to_app.frame(OUTPUT, chunk).await?;
             }
             if let Some(code) = exit {
-                return frame(to_app, EXIT, &serde_json::to_vec(&json!({"code":code}))?).await;
+                return to_app
+                    .frame(EXIT, &serde_json::to_vec(&json!({"code":code}))?)
+                    .await;
             }
             tokio::select! {
                 result = changed.changed() => if result.is_err() { return Ok(()) },
-                _ = ping.tick() => frame(to_app, PING_FRAME, &[]).await?,
+                _ = ping.tick() => to_app.frame(PING_FRAME, &[]).await?,
             }
         }
     }
 }
 
-async fn frame<W: AsyncWrite + Unpin>(to_app: &mut W, kind: u8, data: &[u8]) -> io::Result<()> {
-    let mut bytes = Vec::with_capacity(5 + data.len());
-    bytes.push(kind);
-    bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(data);
-    tokio::time::timeout(WRITE_TIMEOUT, async {
-        to_app.write_all(&bytes).await?;
-        to_app.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::other("the app stopped reading the terminal"))?
+struct Sender<W> {
+    out: Arc<tokio::sync::Mutex<W>>,
+    ws: bool,
+}
+
+impl<W> Clone for Sender<W> {
+    fn clone(&self) -> Self {
+        Self {
+            out: Arc::clone(&self.out),
+            ws: self.ws,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Sender<W> {
+    async fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            let mut out = self.out.lock().await;
+            out.write_all(bytes).await?;
+            out.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::other("the app stopped reading the terminal"))?
+    }
+
+    async fn write_ws(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(10 + payload.len());
+        frame.push(0x80 | opcode);
+        match payload.len() {
+            n @ 0..=125 => frame.push(n as u8),
+            n @ 126..=65535 => {
+                frame.push(126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                frame.push(127);
+                frame.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(payload);
+        self.write_bytes(&frame).await
+    }
+
+    async fn frame(&self, kind: u8, data: &[u8]) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(5 + data.len());
+        bytes.push(kind);
+        bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(data);
+        if self.ws {
+            self.write_ws(0x2, &bytes).await
+        } else {
+            self.write_bytes(&bytes).await
+        }
+    }
+}
+
+struct Reader<R, W> {
+    input: R,
+    pong: Option<Sender<W>>,
+    buf: Vec<u8>,
+    in_message: bool,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
+    async fn read_exact(&mut self, dest: &mut [u8]) -> io::Result<()> {
+        let Some(pong) = &self.pong else {
+            self.input.read_exact(dest).await?;
+            return Ok(());
+        };
+        while self.buf.len() < dest.len() {
+            let mut head = [0u8; 2];
+            self.input.read_exact(&mut head).await?;
+            let (fin, opcode) = ((head[0] & 0x80) != 0, head[0] & 0x0f);
+            if (head[0] & 0x70) != 0 || (head[1] & 0x80) == 0 {
+                return Err(io::Error::other("invalid client websocket frame"));
+            }
+            let len = match head[1] & 0x7f {
+                n @ 0..=125 => usize::from(n),
+                126 => usize::from(self.input.read_u16().await?),
+                _ => usize::try_from(self.input.read_u64().await?.min(MAX_WS_PAYLOAD as u64 + 1))
+                    .unwrap_or(MAX_WS_PAYLOAD + 1),
+            };
+            if len > MAX_WS_PAYLOAD || (opcode >= 0x8 && (!fin || len > 125)) {
+                return Err(io::Error::other("invalid websocket frame length"));
+            }
+            let mut mask = [0u8; 4];
+            self.input.read_exact(&mut mask).await?;
+            let mut payload = vec![0u8; len];
+            self.input.read_exact(&mut payload).await?;
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[i & 3];
+            }
+            match opcode {
+                0x2 if !self.in_message => {
+                    self.in_message = !fin;
+                    self.buf.extend_from_slice(&payload);
+                }
+                0x0 if self.in_message => {
+                    self.in_message = !fin;
+                    self.buf.extend_from_slice(&payload);
+                }
+                0x8 => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                0x9 => pong.write_ws(0xA, &payload).await?,
+                0xA => {}
+                _ => return Err(io::Error::other("unsupported websocket frame")),
+            }
+        }
+        dest.copy_from_slice(&self.buf[..dest.len()]);
+        self.buf.drain(..dest.len());
+        Ok(())
+    }
+}
+
+fn ws_accept(key: &str) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{key}{WS_GUID}").as_bytes(),
+    );
+    crate::fs::base64(digest.as_ref())
 }
 
 /// Every terminal in this sandbox, by the app's terminal ID.
@@ -527,20 +679,41 @@ async fn attach(
     {
         return refuse(StatusCode::BAD_REQUEST, "The command must be 1-32768 bytes");
     }
-    // Some sandbox proxies relay bytes only after a WebSocket handshake; no WebSocket frames follow.
     let protocol = match request
         .headers()
         .get(header::UPGRADE)
         .and_then(|v| v.to_str().ok())
     {
-        Some("cloudroom-tunnel") => "cloudroom-tunnel",
-        Some("websocket") => "websocket",
+        Some(v) if v.eq_ignore_ascii_case("cloudroom-tunnel") => "cloudroom-tunnel",
+        Some(v) if v.eq_ignore_ascii_case("websocket") => "websocket",
         _ => {
             return refuse(
                 StatusCode::BAD_REQUEST,
                 "Send Upgrade: websocket or cloudroom-tunnel",
             );
         }
+    };
+    let accept = match request.headers().get("sec-websocket-key") {
+        Some(value) if protocol == "websocket" => {
+            let key = value.to_str().map(str::trim).unwrap_or("");
+            if key.is_empty() || key.len() > 256 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return refuse(StatusCode::BAD_REQUEST, "Invalid Sec-WebSocket-Key");
+            }
+            if request
+                .headers()
+                .get("sec-websocket-version")
+                .is_some_and(|v| v != "13")
+            {
+                return (
+                    StatusCode::UPGRADE_REQUIRED,
+                    [("sec-websocket-version", "13")],
+                    Json(json!({"error": "Unsupported WebSocket version"})),
+                )
+                    .into_response();
+            }
+            Some(ws_accept(key))
+        }
+        _ => None,
     };
     let terminal = match manager.terminals.get(&id) {
         Some(terminal) => terminal,
@@ -580,20 +753,23 @@ async fn attach(
             }
         }
     };
+    let ws = accept.is_some();
     let upgrade = hyper::upgrade::on(&mut request);
     tokio::spawn(async move {
         if let Ok(upgraded) = upgrade.await {
             terminal
-                .serve(hyper_util::rt::TokioIo::new(upgraded), input.since)
+                .serve_wire(hyper_util::rt::TokioIo::new(upgraded), input.since, ws)
                 .await;
         }
     });
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, protocol)
-        .body(Body::empty())
-        .unwrap()
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, protocol);
+    if let Some(accept) = accept {
+        response = response.header("sec-websocket-accept", accept);
+    }
+    response.body(Body::empty()).unwrap()
 }
 
 async fn close(
@@ -728,4 +904,13 @@ fn local_frame(out: &Mutex<io::Stdout>, kind: u8, data: &[u8]) -> io::Result<()>
     out.write_all(&(data.len() as u32).to_be_bytes())?;
     out.write_all(data)?;
     out.flush()
+}
+
+#[cfg(test)]
+#[test]
+fn rfc6455_accept_vector() {
+    assert_eq!(
+        ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
 }

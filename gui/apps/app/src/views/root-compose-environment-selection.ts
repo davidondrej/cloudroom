@@ -13,7 +13,7 @@ import {
   parseEnvironmentValue,
 } from "@/components/pickers/environment-picker-value";
 import type { ReuseThreadOption } from "@/components/pickers/ReuseEnvironmentPicker";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 interface ResolveRootComposeEffectiveEnvironmentValueArgs {
   environmentSelectionValue: string;

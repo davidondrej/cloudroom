@@ -25,10 +25,10 @@ afterEach(() => {
 describe("experimental_scanPublicSdkOnly", () => {
   it("walks the package, skipping node_modules and dist, and accepts the published SDK surface", () => {
     plant({
-      "server.ts": `import { z } from "zod";\nimport type { BbPluginApi } from "@get-bb/plugin-sdk";\nimport { join } from "node:path";\nimport { helper } from "./src/helper.js";\n`,
-      "src/helper.ts": `import "@get-bb/plugin-sdk/provider-bridge";\nimport "@get-bb/plugin-sdk/provider-bridge/acp";\nimport "@get-bb/plugin-sdk/host";\nexport const helper = 1;\n`,
-      "app.tsx": `import "@get-bb/plugin-sdk/app";\n`,
-      "server.test.ts": `import { it } from "vitest";\nimport "@get-bb/plugin-sdk/testing";\nimport "@get-bb/plugin-sdk/provider-bridge/testing";\n`,
+      "server.ts": `import { z } from "zod";\nimport type { RoomPluginApi } from "@cloudroom/plugin-sdk";\nimport { join } from "node:path";\nimport { helper } from "./src/helper.js";\n`,
+      "src/helper.ts": `import "@cloudroom/plugin-sdk/provider-bridge";\nimport "@cloudroom/plugin-sdk/provider-bridge/acp";\nimport "@cloudroom/plugin-sdk/host";\nexport const helper = 1;\n`,
+      "app.tsx": `import "@cloudroom/plugin-sdk/app";\n`,
+      "server.test.ts": `import { it } from "vitest";\nimport "@cloudroom/plugin-sdk/testing";\nimport "@cloudroom/plugin-sdk/provider-bridge/testing";\n`,
       "node_modules/dep/index.js": `require("@cloudroom/domain");\n`,
       "dist/server.js": `import "@cloudroom/domain";\n`,
     });
@@ -45,15 +45,15 @@ describe("experimental_scanPublicSdkOnly", () => {
 
   it("reports a private workspace import, a specifier outside the allowlist, and a testing subpath in plugin code", () => {
     plant({
-      "server.ts": `import { events } from "@cloudroom/db";\nimport yaml from "yaml";\nimport "@get-bb/plugin-sdk/testing";\n`,
-      "server.test.ts": `import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";\nimport { describe } from "vitest";\n`,
+      "server.ts": `import { events } from "@cloudroom/db";\nimport yaml from "yaml";\nimport "@cloudroom/plugin-sdk/testing";\n`,
+      "server.test.ts": `import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";\nimport { describe } from "vitest";\n`,
     });
     expect(scanPublicSdkOnly(packageRoot).violations).toEqual([
       { file: "server.ts", specifier: "@cloudroom/db", reason: "private-package" },
       { file: "server.ts", specifier: "yaml", reason: "outside-allowlist" },
       {
         file: "server.ts",
-        specifier: "@get-bb/plugin-sdk/testing",
+        specifier: "@cloudroom/plugin-sdk/testing",
         reason: "outside-allowlist",
       },
     ]);
@@ -145,7 +145,7 @@ describe("experimental_scanPublicSdkOnly", () => {
         "",
       ].join("\n"),
       "app.tsx": [
-        'import "@get-bb/plugin-sdk/app";',
+        'import "@cloudroom/plugin-sdk/app";',
         "export function Panel<T,>(props: { items: T[] }) {",
         "  return (",
         '    <section title="don\'t import">',
@@ -214,7 +214,7 @@ describe("experimental_scanPublicSdkOnly", () => {
     plant(
       { "server.ts": "" },
       {
-        dependencies: { "@get-bb/plugin-sdk": "^0.4.0", "@cloudroom/domain": "*" },
+        dependencies: { "@cloudroom/plugin-sdk": "^0.4.0", "@cloudroom/domain": "*" },
         devDependencies: { vitest: "^4", "@cloudroom/test-helpers": "*" },
       },
     );

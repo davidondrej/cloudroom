@@ -15,8 +15,8 @@ import {
   useRouteNavigate,
 } from "@/components/ui/app-route-anchor";
 import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 type SubagentState = "working" | "waiting" | "done" | "failed";
 

@@ -62,7 +62,7 @@ vi.mock("jotai", async (importOriginal) => ({
   useAtomValue: () => 40,
 }));
 
-vi.mock("react-resizable-panels", async () => {
+vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async () => {
   const React = await import("react");
 
   const PanelGroup = React.forwardRef<PanelGroupHandle, PanelGroupProps>(
@@ -142,6 +142,9 @@ vi.mock("@/components/right-panel/shell/panel-shell", async () => {
 
   return { ThreadSecondaryPanel };
 });
+
+// The logo reads local model download state through React Query; not under test here.
+vi.mock("@/components/layout/BrandMark", () => ({ TopRowBrandMark: () => null }));
 
 vi.mock("@/components/plugin/PluginHomepageSections", async () => {
   const React = await import("react");

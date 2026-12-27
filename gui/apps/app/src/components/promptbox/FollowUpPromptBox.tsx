@@ -1,4 +1,5 @@
 import type { IconName } from "@cloudroom/shared-ui/icon";
+import { OverlayTriggerHiddenContext } from "@cloudroom/shared-ui/overlay-trigger";
 import type { FollowUpSubmitMode } from "@cloudroom/client-core";
 import {
   memo,
@@ -17,8 +18,8 @@ import type {
   ThreadRuntimeDisplayStatus,
   ThreadTimelineActivePromptMode,
 } from "@cloudroom/domain";
-import type { ComposerView, PluginComposerScope } from "@get-bb/plugin-sdk";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerView, PluginComposerScope } from "@cloudroom/plugin-sdk";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import { modifierSubmitShortcutLabel } from "./modifier-submit-shortcut";
 import { isKeyboardFocusTarget } from "@/components/layout/useMobileVisualViewportHeight";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
@@ -45,10 +46,9 @@ import {
   type TypeaheadConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
-import {
-  usePromptVoice,
-  type PromptVoiceTarget,
-} from "@/components/promptbox/usePromptVoice";
+import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
+import type { PromptVoiceTarget } from "@/hooks/useUnsentVoice";
+import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import {
   ExecutionControls,
@@ -147,7 +147,7 @@ export interface FollowUpComposerProps {
   steerActiveThreadOnEnter: boolean;
   submitMode: FollowUpSubmitMode;
   threadRuntimeDisplayStatus: ThreadRuntimeDisplayStatus;
-  /** Where voice text lands, and how it is sent, if the user leaves before transcription finishes. */
+  /** The chat voice recordings belong to: where their text lands, and how it is sent, after the user leaves. */
   voiceTarget?: PromptVoiceTarget;
 }
 
@@ -159,6 +159,8 @@ export interface FollowUpPromptBoxProps {
   id?: string;
   attachments: AttachmentsConfig;
   stack: ReactNode | null;
+  header?: ReactNode;
+  submitBlockedReason?: string | null;
   activePromptMode?: ThreadTimelineActivePromptMode | null;
   composer: FollowUpComposerProps | null;
   environmentSummary: ReactNode | null;
@@ -183,6 +185,7 @@ export interface FollowUpPromptBoxProps {
   isPrimaryComposer?: boolean;
   showScrollToBottomButton?: boolean;
   pendingInteraction?: ReactNode;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 type FollowUpPromptBoxWithComposerProps = Omit<
@@ -235,6 +238,8 @@ function FollowUpPromptBoxWithComposer({
   id,
   attachments,
   stack,
+  header,
+  submitBlockedReason = null,
   activePromptMode = null,
   composer,
   environmentSummary,
@@ -259,6 +264,7 @@ function FollowUpPromptBoxWithComposer({
   isPrimaryComposer = true,
   showScrollToBottomButton = true,
   pendingInteraction = null,
+  telemetryExecution = "local",
 }: FollowUpPromptBoxWithComposerProps) {
   const submitMode = composer.submitMode;
   const hasPendingInteraction =
@@ -300,7 +306,7 @@ function FollowUpPromptBoxWithComposer({
   const attachFiles = useCallback((files: File[]) => {
     promptBoxRef.current?.attachFiles(files);
   }, []);
-  const voice = usePromptVoice(promptBoxRef, composer.voiceTarget);
+  const voice = usePromptVoice(promptBoxRef, composer.voiceTarget, telemetryExecution);
   const isCompactViewport = useIsCompactViewport();
   const isPointerCoarse = usePointerCoarse();
   const composerInteractionRef = useRef<HTMLDivElement>(null);
@@ -594,6 +600,7 @@ function FollowUpPromptBoxWithComposer({
     view: composerView,
     isFocused: isFocusedPane,
     isPrimary: isPrimaryComposer,
+    listed: suppressPluginComposerCustomizations !== true,
     collapseIfFocused,
     focusDefault,
     attachFiles: attachments.onAttachFiles ? attachFiles : undefined,
@@ -658,6 +665,7 @@ function FollowUpPromptBoxWithComposer({
         options={permission.options}
         onChange={permission.onChange}
         supported={permission.supported}
+        telemetryExecution={telemetryExecution}
         disabled={permissionPickerDisabled}
         showChevronWhenDisabled={permissionPickerDisabledByPlanMode}
         displayOverride={permissionDisplayOverride}
@@ -672,6 +680,7 @@ function FollowUpPromptBoxWithComposer({
       permissionDisplayOverride,
       permissionPickerDisabledByPlanMode,
       permissionPickerDisabled,
+      telemetryExecution,
     ],
   );
   const footerStart = useMemo(
@@ -687,7 +696,28 @@ function FollowUpPromptBoxWithComposer({
     ),
     [execution, executionControlsDisabled, permissionControl, permissionInToolbar],
   );
-  const composerElement = (
+  const fastModeCommand = useMemo(
+    () =>
+      executionCommandsEnabled
+        ? promptFastModeCommand(execution.serviceTier)
+        : undefined,
+    [execution.serviceTier, executionCommandsEnabled],
+  );
+  const modelShortcutCommands = useMemo(
+    () =>
+      canSwitchModel && threadProviderId
+        ? promptModelShortcuts(execution, {
+            providerId: threadProviderId,
+            models:
+              cloudShortcutModels ??
+              [...execution.model.options, ...execution.model.moreOptions].map(
+                ({ value }) => value,
+              ),
+          })
+        : undefined,
+    [canSwitchModel, cloudShortcutModels, execution, threadProviderId],
+  );
+  const composerBody = (
     <div
       ref={composerInteractionRef}
       className="relative z-20"
@@ -700,6 +730,7 @@ function FollowUpPromptBoxWithComposer({
     >
       <PromptBoxWithScrollAnchor
         id={id}
+        autoFocus={!(paneContext?.isHidden ?? false)}
         promptBoxRef={promptBoxRef}
         voice={voice}
         minHeight={FOLLOW_UP_PROMPT_BOX_MIN_HEIGHT}
@@ -734,51 +765,48 @@ function FollowUpPromptBoxWithComposer({
         }
         heightAnimationKey={isInteractionExpanded ? "expanded" : "compact"}
         mentionMenuPlacement="top"
+        header={header}
         submission={{
           label: composer.submitLabel,
           icon: composer.submitIcon,
           onStop: onStopRuntime,
           isSubmitting: composer.isFollowUpSubmitting,
           disabled:
+            submitBlockedReason !== null ||
             !canSubmit ||
             composer.isFollowUpSubmitting ||
             (steerOnPrimarySubmit && !composer.canModifierSubmit),
-          onModifierSubmit,
-          onHardQueueSubmit: composer.onHardQueueSubmit,
-          title: composer.isFollowUpSubmitting
-            ? "Submitting..."
-            : canSubmit && composer.submitTitle !== undefined
-              ? composer.submitTitle
-              : isStopping
-                ? "Queue for after the stop (Enter)"
-                : canQueueFollowUp
-                  ? steerOnPrimarySubmit
-                    ? isSteeringWhenReady
-                      ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
-                      : `Steer current run (Enter)${modifierSubmitHint("queue")}`
-                    : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
-                  : isLoadingExecutionOptions
-                    ? "Loading models..."
-                    : isLoadingPendingInteractions
-                      ? "Checking pending interactions..."
-                      : isUnavailable
-                        ? "Unavailable"
-                        : "Submit (Enter)",
+          onModifierSubmit:
+            submitBlockedReason !== null ? undefined : onModifierSubmit,
+          onHardQueueSubmit:
+            submitBlockedReason !== null ? undefined : composer.onHardQueueSubmit,
+          title:
+            submitBlockedReason ??
+            (composer.isFollowUpSubmitting
+              ? "Submitting..."
+              : canSubmit && composer.submitTitle !== undefined
+                ? composer.submitTitle
+                : isStopping
+                  ? "Queue for after the stop (Enter)"
+                  : canQueueFollowUp
+                    ? steerOnPrimarySubmit
+                      ? isSteeringWhenReady
+                        ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
+                        : `Steer current run (Enter)${modifierSubmitHint("queue")}`
+                      : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
+                    : isLoadingExecutionOptions
+                      ? "Loading models..."
+                      : isLoadingPendingInteractions
+                        ? "Checking pending interactions..."
+                        : isUnavailable
+                          ? "Unavailable"
+                          : "Submit (Enter)"),
           isRunning: canStopRuntime,
         }}
         typeahead={typeahead}
         reasoning={executionCommandsEnabled ? execution.reasoning : undefined}
-        fastMode={
-          executionCommandsEnabled ? promptFastModeCommand(execution.serviceTier) : undefined
-        }
-        modelShortcuts={
-          canSwitchModel && threadProviderId
-            ? promptModelShortcuts(execution, {
-                providerId: threadProviderId,
-                models: cloudShortcutModels ?? [...execution.model.options, ...execution.model.moreOptions].map(({ value }) => value),
-              })
-            : undefined
-        }
+        fastMode={fastModeCommand}
+        modelShortcuts={modelShortcutCommands}
         attachments={attachments}
         promptActions={promptActions}
         suppressPluginComposerCustomizations={
@@ -788,6 +816,7 @@ function FollowUpPromptBoxWithComposer({
         editorLayout="thread"
         onCollapse={isCompactViewport ? undefined : collapseWidePromptBox}
         footerStart={footerStart}
+        telemetryExecution={telemetryExecution}
       />
       {!isPromptBoxCompact && !permissionInToolbar ? (
         <div
@@ -810,6 +839,13 @@ function FollowUpPromptBoxWithComposer({
         </div>
       ) : null}
     </div>
+  );
+  // Hidden, not unmounted, while a question waits: close its popovers and
+  // menus, or they jump to the window's top-left corner.
+  const composerElement = (
+    <OverlayTriggerHiddenContext.Provider value={hasPendingInteraction}>
+      {composerBody}
+    </OverlayTriggerHiddenContext.Provider>
   );
 
   return (

@@ -73,11 +73,11 @@ sqlite3 --version
 
 Default-path QA must not use generic OpenAI API-key routes. Clear ambient
 `OPENAI_API_KEY` before a normal pass. To intentionally validate API-key routes,
-set `BB_QA_OPENAI_API_KEY` and record that the pass is opt-in.
+set `ROOM_QA_OPENAI_API_KEY` and record that the pass is opt-in.
 
 ```bash
-if [ -n "${OPENAI_API_KEY:-}" ] && [ -z "${BB_QA_OPENAI_API_KEY:-}" ]; then
-  echo "OPENAI_API_KEY is set. Unset it for default-path QA, or set BB_QA_OPENAI_API_KEY for an explicit API-key route pass."
+if [ -n "${OPENAI_API_KEY:-}" ] && [ -z "${ROOM_QA_OPENAI_API_KEY:-}" ]; then
+  echo "OPENAI_API_KEY is set. Unset it for default-path QA, or set ROOM_QA_OPENAI_API_KEY for an explicit API-key route pass."
   false
 fi
 ```
@@ -95,12 +95,12 @@ Start an isolated server + daemon pair and load the exported QA environment:
 ```bash
 eval "$(pnpm --silent qa:standalone:start --format env)"
 jq . "$STATE_PATH"
-SERVER_DB_PATH=$(jq -er '.server.dataDir + "/bb.db"' "$STATE_PATH")
+SERVER_DB_PATH=$(jq -er '.server.dataDir + "/cloudroom.db"' "$STATE_PATH")
 SERVER_LOG_DIR=$(jq -er '(.paths.serverDataDir // .server.dataDir) + "/logs"' "$STATE_PATH")
 DAEMON_LOG_DIR=$(jq -er '(.paths.daemonDataDir // .daemon.dataDir) + "/logs"' "$STATE_PATH")
 DAEMON_RESTART_PID_PATH=$(jq -er '.paths.daemonRestartPidPath' "$STATE_PATH")
 
-bb() { env -u BB_CLI node apps/cli/dist/index.js "$@"; }
+bb() { env -u ROOM_CLI node apps/cli/dist/index.js "$@"; }
 ```
 
 The machine-facing contract is the exported env block. The state file at `$STATE_PATH`
@@ -109,8 +109,8 @@ is the diagnostics contract for humans and debugging.
 Basic health checks:
 
 ```bash
-curl -fsS "$BB_SERVER_URL/api/v1/system/config" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/hosts" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/system/config" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/hosts" | jq
 bb status
 bb provider list
 ```
@@ -140,8 +140,8 @@ printf 'codex: %s\nclaude-code: %s\npi: %s\n' "$CODEX_MODEL" "$CLAUDE_MODEL" "$P
 
 case "$PI_MODEL" in
   openai/*)
-    if [ "${BB_QA_ALLOW_OPENAI_API_KEY_MODELS:-}" != "1" ]; then
-      echo "Pi resolved to generic OpenAI API-key model $PI_MODEL. Pick a subscription-backed model or set BB_QA_ALLOW_OPENAI_API_KEY_MODELS=1 for an explicit API-key route pass."
+    if [ "${ROOM_QA_ALLOW_OPENAI_API_KEY_MODELS:-}" != "1" ]; then
+      echo "Pi resolved to generic OpenAI API-key model $PI_MODEL. Pick a subscription-backed model or set ROOM_QA_ALLOW_OPENAI_API_KEY_MODELS=1 for an explicit API-key route pass."
       false
     fi
     ;;
@@ -165,7 +165,7 @@ Validate the upload-and-reference flow before any prompt/timeline attachment QA:
 ```bash
 ATTACHMENT_JSON=$(
   curl -fsS \
-    -X POST "$BB_SERVER_URL/api/v1/projects/$BB_PROJECT_ID/attachments" \
+    -X POST "$ROOM_SERVER_URL/api/v1/projects/$ROOM_PROJECT_ID/attachments" \
     -F "file=@$PROJECT_ROOT/alpha.txt"
 )
 echo "$ATTACHMENT_JSON" | jq
@@ -174,7 +174,7 @@ PROMPT_TEXT='Review @alpha.txt and reply exactly ATTACHMENT OK.'
 MENTION_TEXT='@alpha.txt'
 THREAD_CREATE_BODY=$(
   jq -n \
-    --arg projectId "$BB_PROJECT_ID" \
+    --arg projectId "$ROOM_PROJECT_ID" \
     --arg hostId "$HOST_ID" \
     --arg model "$CODEX_MODEL" \
     --arg text "$PROMPT_TEXT" \
@@ -232,10 +232,10 @@ THREAD_JSON=$(
   curl -fsS \
     -H 'content-type: application/json' \
     -d "$THREAD_CREATE_BODY" \
-    "$BB_SERVER_URL/api/v1/threads"
+    "$ROOM_SERVER_URL/api/v1/threads"
 )
 THREAD_ID=$(echo "$THREAD_JSON" | jq -er '.id')
-curl -fsS "$BB_SERVER_URL/api/v1/threads/$THREAD_ID/timeline" |
+curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$THREAD_ID/timeline" |
   jq '.rows[] | select(.kind == "conversation" and .role == "user") | {mentions, attachments}'
 ```
 
@@ -261,7 +261,7 @@ Spawn an unmanaged Codex thread and wait for it to finish:
 
 ```bash
 SMOKE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -289,7 +289,7 @@ malformed host-RPC message invariants require automated boundary tests.
 ```bash
 THREAD_PROTOCOL_STARTED_AT=$(date -u +"%Y-%m-%dT%H:%M")
 PROTOCOL_PARENT_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -300,7 +300,7 @@ PROTOCOL_PARENT_ID=$(bb thread spawn \
 bb thread wait "$PROTOCOL_PARENT_ID" --status idle --timeout 240
 
 PROTOCOL_CHILD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --parent-thread "$PROTOCOL_PARENT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
@@ -335,7 +335,7 @@ Create a managed worktree thread and inspect workspace status:
 
 ```bash
 WORKTREE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -344,7 +344,7 @@ WORKTREE_THREAD_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$WORKTREE_THREAD_ID" --status idle --timeout 120
-WORKTREE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$WORKTREE_THREAD_ID" | jq -r '.environmentId')
+WORKTREE_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$WORKTREE_THREAD_ID" | jq -r '.environmentId')
 
 bb thread show "$WORKTREE_THREAD_ID"
 bb thread output "$WORKTREE_THREAD_ID"
@@ -352,9 +352,9 @@ bb thread show "$WORKTREE_THREAD_ID" --work-status
 bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target uncommitted
 bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target branch_committed
 bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target all
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/status" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/diff/branches" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/status" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/diff/branches" | jq
 ```
 
 Verify Codex-backed helper inference for environment commit. This catches
@@ -362,7 +362,7 @@ regressions where the default helper path accidentally falls back to generic
 OpenAI API-key inference.
 
 ```bash
-WORKTREE_ENV_PATH=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq -er '.path')
+WORKTREE_ENV_PATH=$(curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq -er '.path')
 printf 'helper inference commit smoke\n' > "$WORKTREE_ENV_PATH/helper-inference-smoke.txt"
 
 bb environment commit "$WORKTREE_ENV_ID" --json | jq -e '.action == "commit" and (.commitSha | type == "string")'
@@ -371,7 +371,7 @@ bb environment commit "$WORKTREE_ENV_ID" --json | jq -e '.action == "commit" and
 Verify merge-base environment metadata:
 
 ```bash
-MERGE_BASE_BRANCH=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq -er '.defaultBranch // "main"')
+MERGE_BASE_BRANCH=$(curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq -er '.defaultBranch // "main"')
 
 bb environment update "$WORKTREE_ENV_ID" --merge-base-branch "$MERGE_BASE_BRANCH"
 bb environment show "$WORKTREE_ENV_ID" --json | jq -e --arg branch "$MERGE_BASE_BRANCH" '.mergeBaseBranch == $branch'
@@ -385,7 +385,7 @@ Archive and unarchive the smoke thread:
 
 ```bash
 bb thread archive "$SMOKE_THREAD_ID"
-curl -fsS "$BB_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq
 
 if bb thread tell "$SMOKE_THREAD_ID" "This should fail while archived"; then
   echo "expected archived thread tell to fail"
@@ -404,7 +404,7 @@ Verify archive cleanup for a dirty managed worktree:
 
 ```bash
 DIRTY_ARCHIVE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -413,15 +413,15 @@ DIRTY_ARCHIVE_THREAD_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$DIRTY_ARCHIVE_THREAD_ID" --status idle --timeout 120
-DIRTY_ARCHIVE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$DIRTY_ARCHIVE_THREAD_ID" | jq -r '.environmentId')
-DIRTY_ARCHIVE_ENV_PATH=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -er '.path')
+DIRTY_ARCHIVE_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$DIRTY_ARCHIVE_THREAD_ID" | jq -r '.environmentId')
+DIRTY_ARCHIVE_ENV_PATH=$(curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -er '.path')
 printf 'dirty archive safety\n' > "$DIRTY_ARCHIVE_ENV_PATH/dirty-archive.txt"
 bb thread show "$DIRTY_ARCHIVE_THREAD_ID" --work-status
 
 bb thread archive "$DIRTY_ARCHIVE_THREAD_ID"
 
-curl -fsS "$BB_SERVER_URL/api/v1/threads/$DIRTY_ARCHIVE_THREAD_ID" | jq -e '.archivedAt != null'
-DIRTY_ARCHIVE_ENV_STATUS=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -r '.status')
+curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$DIRTY_ARCHIVE_THREAD_ID" | jq -e '.archivedAt != null'
+DIRTY_ARCHIVE_ENV_STATUS=$(curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -r '.status')
 test "$DIRTY_ARCHIVE_ENV_STATUS" = "retiring"
 test -e "$DIRTY_ARCHIVE_ENV_PATH"
 
@@ -431,7 +431,7 @@ test -e "$DIRTY_ARCHIVE_ENV_PATH"
 bb thread delete "$DIRTY_ARCHIVE_THREAD_ID" --yes
 
 for i in $(seq 1 60); do
-  DIRTY_ARCHIVE_ENV_STATUS=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -r '.status')
+  DIRTY_ARCHIVE_ENV_STATUS=$(curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -r '.status')
   test "$DIRTY_ARCHIVE_ENV_STATUS" = "destroyed" && break
   sleep 1
 done
@@ -454,7 +454,7 @@ Create thread A and capture its environment:
 
 ```bash
 THREAD_A_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -462,7 +462,7 @@ THREAD_A_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$THREAD_A_ID" --status idle --timeout 120
-THREAD_A_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$THREAD_A_ID" | jq -r '.environmentId')
+THREAD_A_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$THREAD_A_ID" | jq -r '.environmentId')
 bb thread output "$THREAD_A_ID"
 ```
 
@@ -470,7 +470,7 @@ Create thread B in the same project source path and let the server reuse the rea
 
 ```bash
 THREAD_B_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -478,7 +478,7 @@ THREAD_B_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$THREAD_B_ID" --status idle --timeout 120
-THREAD_B_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$THREAD_B_ID" | jq -r '.environmentId')
+THREAD_B_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$THREAD_B_ID" | jq -r '.environmentId')
 
 printf 'thread A env: %s\nthread B env: %s\n' "$THREAD_A_ENV_ID" "$THREAD_B_ENV_ID"
 bb thread output "$THREAD_B_ID"
@@ -513,7 +513,7 @@ Run a mixed-provider pass in separate environments:
 
 ```bash
 CLAUDE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider claude-code \
   --model "$CLAUDE_MODEL" \
   --reasoning-level low \
@@ -522,7 +522,7 @@ CLAUDE_THREAD_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 PI_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider pi \
   --model "$PI_MODEL" \
   --reasoning-level low \
@@ -532,8 +532,8 @@ PI_THREAD_ID=$(bb thread spawn \
 
 bb thread wait "$CLAUDE_THREAD_ID" --status idle --timeout 120
 bb thread wait "$PI_THREAD_ID" --status idle --timeout 180
-CLAUDE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$CLAUDE_THREAD_ID" | jq -r '.environmentId')
-PI_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$PI_THREAD_ID" | jq -r '.environmentId')
+CLAUDE_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$CLAUDE_THREAD_ID" | jq -r '.environmentId')
+PI_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$PI_THREAD_ID" | jq -r '.environmentId')
 
 printf 'claude env: %s\npi env: %s\n' "$CLAUDE_ENV_ID" "$PI_ENV_ID"
 bb thread output "$CLAUDE_THREAD_ID"
@@ -553,13 +553,13 @@ Graceful daemon restart:
 
 ```bash
 kill -TERM "$DAEMON_PID"
-curl -fsS "$BB_SERVER_URL/api/v1/system/config" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/hosts" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/system/config" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/hosts" | jq
 
 eval "$RESTART_DAEMON_COMMAND"
 DAEMON_PID=$(cat "$DAEMON_RESTART_PID_PATH")
 
-curl -fsS "$BB_SERVER_URL/api/v1/hosts" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/hosts" | jq
 bb thread tell "$SMOKE_THREAD_ID" "Check recovery after daemon restart"
 bb thread wait "$SMOKE_THREAD_ID" --status idle --timeout 120
 bb thread output "$SMOKE_THREAD_ID"
@@ -585,7 +585,7 @@ git -C "$PROJECT_ROOT" add .bb-env-setup.sh
 git -C "$PROJECT_ROOT" commit -m "qa: fail one worktree setup"
 
 PROVISION_RETRY_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -594,8 +594,8 @@ PROVISION_RETRY_THREAD_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$PROVISION_RETRY_THREAD_ID" --status error --timeout 120
-PROVISION_RETRY_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$PROVISION_RETRY_THREAD_ID" | jq -er '.environmentId')
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$PROVISION_RETRY_ENV_ID" | jq -e '.status == "error"'
+PROVISION_RETRY_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$PROVISION_RETRY_THREAD_ID" | jq -er '.environmentId')
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$PROVISION_RETRY_ENV_ID" | jq -e '.status == "error"'
 bb thread log "$PROVISION_RETRY_THREAD_ID" --format json \
   | jq -e 'any(.[]; .type == "system/error" and (.data.code // .code // null) == "thread_provisioning_failed")'
 
@@ -605,7 +605,7 @@ bb thread log "$PROVISION_RETRY_THREAD_ID" --format json \
 bb thread tell "$PROVISION_RETRY_THREAD_ID" "Say exactly: provisioning retry ok" --mode auto
 bb thread wait "$PROVISION_RETRY_THREAD_ID" --status idle --timeout 180
 bb thread output "$PROVISION_RETRY_THREAD_ID"
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$PROVISION_RETRY_ENV_ID" | jq -e '.status == "ready"'
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$PROVISION_RETRY_ENV_ID" | jq -e '.status == "ready"'
 
 PROVISION_RETRY_MARKER="$(git -C "$PROJECT_ROOT" rev-parse --path-format=absolute --git-common-dir)/bb-qa-provision-failed-once"
 rm -f "$PROVISION_RETRY_MARKER"
@@ -628,7 +628,7 @@ Host offline before send:
 ```bash
 kill -TERM "$DAEMON_PID"
 for _ in $(seq 1 60); do
-  HOST_STATUS=$(curl -fsS "$BB_SERVER_URL/api/v1/hosts" | jq -r --arg host "$HOST_ID" '.[] | select(.id == $host) | .status')
+  HOST_STATUS=$(curl -fsS "$ROOM_SERVER_URL/api/v1/hosts" | jq -r --arg host "$HOST_ID" '.[] | select(.id == $host) | .status')
   [ "$HOST_STATUS" != "connected" ] && break
   sleep 1
 done
@@ -660,7 +660,7 @@ Daemon hot-replace mid-RPC:
 
 ```bash
 HOT_REPLACE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -673,7 +673,7 @@ eval "$RESTART_DAEMON_COMMAND"
 DAEMON_PID=$(cat "$DAEMON_RESTART_PID_PATH")
 test "$DAEMON_PID" != "$OLD_DAEMON_PID"
 
-curl -fsS "$BB_SERVER_URL/api/v1/hosts" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/hosts" | jq
 bb thread show "$HOT_REPLACE_THREAD_ID"
 bb thread log "$HOT_REPLACE_THREAD_ID" --format json | jq '.[-12:]'
 ```
@@ -699,7 +699,7 @@ bb thread show "$SMOKE_THREAD_ID"
 eval "$RESTART_DAEMON_COMMAND"
 DAEMON_PID=$(cat "$DAEMON_RESTART_PID_PATH")
 
-THREAD_STATE=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq -r '.status')
+THREAD_STATE=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq -r '.status')
 
 if [ "$THREAD_STATE" = "active" ]; then
   # The disconnect settlement can race this snapshot: `wait` may observe that
@@ -708,7 +708,7 @@ if [ "$THREAD_STATE" = "active" ]; then
   bb thread wait "$SMOKE_THREAD_ID" --status idle --timeout 180 || true
 fi
 
-THREAD_STATE=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq -r '.status')
+THREAD_STATE=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq -r '.status')
 if [ "$THREAD_STATE" != "idle" ]; then
   bb thread tell "$SMOKE_THREAD_ID" "Say exactly: recovery ok" --mode auto
   bb thread wait "$SMOKE_THREAD_ID" --status idle --timeout 120
@@ -725,7 +725,7 @@ Inspect logs and state:
 ```bash
 tail -n 200 "$SERVER_LOG_DIR"/server*.log
 tail -n 200 "$DAEMON_LOG_DIR"/host-daemon*.log
-curl -fsS "$BB_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$SMOKE_THREAD_ID" | jq
 ```
 
 Expected result:
@@ -748,7 +748,7 @@ Use the resolved model for each provider:
 
 ```bash
 PROVIDER_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider <provider-id> \
   --model <provider-model> \
   --reasoning-level low \
@@ -774,7 +774,7 @@ For workspace interaction, repeat on a worktree thread:
 
 ```bash
 PROVIDER_WORKTREE_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider <provider-id> \
   --model <provider-model> \
   --reasoning-level low \
@@ -783,10 +783,10 @@ PROVIDER_WORKTREE_THREAD_ID=$(bb thread spawn \
   --json | jq -r '.id')
 
 bb thread wait "$PROVIDER_WORKTREE_THREAD_ID" --status idle --timeout 120
-PROVIDER_WORKTREE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$PROVIDER_WORKTREE_THREAD_ID" | jq -r '.environmentId')
+PROVIDER_WORKTREE_ENV_ID=$(curl -fsS "$ROOM_SERVER_URL/api/v1/threads/$PROVIDER_WORKTREE_THREAD_ID" | jq -r '.environmentId')
 
 bb thread output "$PROVIDER_WORKTREE_THREAD_ID"
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$PROVIDER_WORKTREE_ENV_ID/status" | jq
+curl -fsS "$ROOM_SERVER_URL/api/v1/environments/$PROVIDER_WORKTREE_ENV_ID/status" | jq
 ```
 
 Run a pending-interaction pass with permission-restricted turns:
@@ -797,7 +797,7 @@ Run a pending-interaction pass with permission-restricted turns:
 APPROVAL_DIR=$(mktemp -d "${HOME:?}/.bb-approval-smoke.XXXXXX")
 APPROVAL_FILE="$APPROVAL_DIR/approval-smoke.txt"
 APPROVAL_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -838,7 +838,7 @@ Verify denial handling with a separate interaction:
 DENY_DIR=$(mktemp -d "${HOME:?}/.bb-denial-smoke.XXXXXX")
 DENY_FILE="$DENY_DIR/denied-smoke.txt"
 DENY_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider codex \
   --model "$CODEX_MODEL" \
   --reasoning-level low \
@@ -872,7 +872,7 @@ For `claude-code`, also verify grant semantics with a permission-grant interacti
 
 ```bash
 GRANT_THREAD_ID=$(bb thread spawn \
-  --project "$BB_PROJECT_ID" \
+  --project "$ROOM_PROJECT_ID" \
   --provider claude-code \
   --model "$CLAUDE_MODEL" \
   --reasoning-level low \

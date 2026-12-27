@@ -137,6 +137,55 @@ describe("public project attachments", () => {
     });
   });
 
+  it("refuses an oversized upload by its length and answers an interrupted one without a 500", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-project-attachment-early-limit",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const url = `/api/v1/projects/${project.id}/attachments`;
+      const contentType = "multipart/form-data; boundary=x";
+      const body = new ReadableStream({
+        pull() {
+          throw new Error("an oversized body must not be read");
+        },
+      });
+      const oversized = await harness.app.request(url, {
+        body,
+        duplex: "half",
+        headers: {
+          "content-length": String(200 * 1024 * 1024),
+          "content-type": contentType,
+        },
+        method: "POST",
+      } as RequestInit);
+      expect(oversized.status).toBe(413);
+      await expect(readJson(oversized)).resolves.toEqual({
+        code: "invalid_request",
+        message: "Attachment exceeds 100MB limit",
+      });
+
+      const reset = Object.assign(new Error("aborted"), { code: "ECONNRESET" });
+      const interrupted = await harness.app.request(url, {
+        body: new ReadableStream({
+          pull(controller) {
+            controller.error(reset);
+          },
+        }),
+        duplex: "half",
+        headers: { "content-type": contentType },
+        method: "POST",
+      } as RequestInit);
+      expect(interrupted.status).toBe(400);
+      await expect(readJson(interrupted)).resolves.toEqual({
+        code: "invalid_request",
+        message: "Attachment upload was interrupted",
+      });
+    });
+  });
+
   it("rejects HEIC/HEIF image uploads it cannot convert to JPEG", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {

@@ -1,5 +1,6 @@
 import type {
   ProviderCliInstallActionKind,
+  ProviderCliInstallEvent,
   ProviderCliStatus,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
@@ -14,6 +15,10 @@ import {
   callHostRetryableOnlineRpc,
   isHostUnavailableApiError,
 } from "../hosts/online-rpc.js";
+import {
+  reportCliInstall,
+  type CliInstallTrigger,
+} from "../cloudroom/setup-telemetry.js";
 import { listSystemProviderInfos } from "./execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
@@ -71,6 +76,134 @@ export async function aggregateProviderInstallations(
   );
 }
 
+// The last answer per host and provider. A check that fails or times out
+// reports it instead of dropping the provider, if it says installed and came
+// in the last 5 minutes (#2670). The host answers from a cache of at most 5
+// minutes, so a reported answer is at most 10 minutes old.
+const LAST_INSTALLATION_MAX_AGE_MS = 5 * 60_000;
+const lastInstallations = new WeakMap<
+  object,
+  Map<string, { at: number; status: ProviderInstallationStatus }>
+>();
+function lastInstallationsFor(deps: WorkSessionDeps) {
+  let answers = lastInstallations.get(deps.db);
+  if (!answers) {
+    answers = new Map();
+    lastInstallations.set(deps.db, answers);
+  }
+  const oldest = Date.now() - LAST_INSTALLATION_MAX_AGE_MS;
+  for (const [key, answer] of answers) {
+    if (answer.at < oldest) answers.delete(key);
+  }
+  return answers;
+}
+
+export function lastProviderInstallationStatus(
+  deps: WorkSessionDeps,
+  hostId: string,
+  provider: string,
+): ProviderInstallationStatus | null {
+  return lastInstallationsFor(deps).get(`${hostId}\0${provider}`)?.status ?? null;
+}
+
+export interface ProviderCliInstallSummary {
+  ok: boolean;
+  repair: boolean;
+  code: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  message: string | null;
+  fromVersion: string | null;
+  targetVersion: string | null;
+  actualVersion: string | null;
+  installed: boolean | null;
+}
+
+/** Summarizes a CLI install/update stream for both local logs and `cli_install` telemetry. */
+export function summarizeProviderCliInstall(
+  events: readonly ProviderCliInstallEvent[],
+  context: { fromVersion?: string | null; targetVersion?: string | null } = {},
+): ProviderCliInstallSummary {
+  const ok = events.some((event) => event.type === "completed" && event.success);
+  const repair = events.filter((event) => event.type === "started").length > 1;
+  const done = events.filter((event) => event.type === "completed").at(-1);
+  const error = events.filter((event) => event.type === "error").at(-1);
+  const exitCode = done?.type === "completed" ? done.exitCode : null;
+  const signal = done?.type === "completed" ? done.signal : null;
+  const fromVersion = context.fromVersion ?? null;
+  const targetVersion =
+    (error?.type === "error" ? error.targetVersion : undefined) ??
+    context.targetVersion ??
+    null;
+  const actualVersion =
+    (error?.type === "error" ? error.actualVersion : undefined) ?? null;
+  const installed =
+    (error?.type === "error" ? error.installed : undefined) ?? null;
+  if (ok) {
+    return { ok: true, repair, code: null, exitCode, signal, message: null, fromVersion, targetVersion, actualVersion, installed };
+  }
+  const lastStart = events.map((event) => event.type).lastIndexOf("started");
+  const tail = events
+    .slice(lastStart + 1)
+    .map((event) => (event.type === "output" ? event.text : ""))
+    .join("")
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-3)
+    .join(" ")
+    .slice(-300);
+  const exit =
+    done?.type !== "completed"
+      ? "it stopped early"
+      : exitCode !== null
+        ? `exit code ${exitCode}`
+        : `signal ${signal ?? "unknown"}`;
+  const code =
+    (error?.type === "error" ? error.code : undefined) ??
+    (done?.type === "completed" ? "non_zero_exit" : error?.type === "error" ? "spawn_error" : "no_completed_event");
+  const message =
+    error?.type === "error"
+      ? error.code === "verification_failed" && tail
+        ? `${tail} — ${error.message}`
+        : error.message
+      : tail
+        ? `${tail} (${exit})`
+        : `The installer failed (${exit})`;
+  return { ok: false, repair, code, exitCode, signal, message, fromVersion, targetVersion, actualVersion, installed };
+}
+
+export function reportProviderCliInstallResult(args: {
+  provider: string;
+  trigger: CliInstallTrigger;
+  action: ProviderCliInstallActionKind;
+  startedAt: number;
+  events: readonly ProviderCliInstallEvent[];
+  fromVersion?: string | null;
+  targetVersion?: string | null;
+  attempt?: number | null;
+  saveToDb?: boolean;
+}): ProviderCliInstallSummary {
+  const summary = summarizeProviderCliInstall(args.events, {
+    fromVersion: args.fromVersion ?? null,
+    targetVersion: args.targetVersion ?? null,
+  });
+  reportCliInstall(args.provider, args.trigger, summary.ok ? "ok" : "failed", Date.now() - args.startedAt, summary.message, {
+    action: args.action,
+    repair: summary.repair,
+    code: summary.code,
+    exitCode: summary.exitCode,
+    attempt: args.attempt ?? null,
+    fromVersion: summary.fromVersion,
+    targetVersion: summary.targetVersion,
+    actualVersion: summary.actualVersion,
+    installed: summary.installed,
+    saveToDb: args.saveToDb ?? true,
+  });
+  return summary;
+}
+
 export async function getProviderInstallations(
   deps: WorkSessionDeps,
   args: { hostId: string; providerIds?: readonly string[] },
@@ -117,9 +250,10 @@ export async function getProviderInstallations(
         );
         return null;
       }
+      const key = `${args.hostId}\0${provider.id}`;
       return async (timeoutMs) => {
         try {
-          return await callHostRetryableOnlineRpc(deps, {
+          const status = await callHostRetryableOnlineRpc(deps, {
             hostId: args.hostId,
             timeoutMs,
             command: {
@@ -128,19 +262,32 @@ export async function getProviderInstallations(
               bridgeLaunch,
             },
           });
+          lastInstallationsFor(deps).set(key, { at: Date.now(), status });
+          deps.lifecycleDedupers.providerModelCatalogs.noteCli(
+            deps,
+            args.hostId,
+            provider.id,
+            status,
+          );
+          return status;
         } catch (error) {
           if (!canOmitProviderInstallationStatusError(error)) {
             throw error;
           }
+          const saved = lastInstallationsFor(deps).get(key)?.status;
+          const last =
+            saved?.installed && !saved.versionUnsupported ? saved : null;
           deps.logger.warn(
             {
               failure: "status_request_failed",
               hostId: args.hostId,
               providerId: provider.id,
             },
-            "Failed to load provider installation status; omitting provider",
+            last === null
+              ? "Failed to load provider installation status; omitting provider"
+              : "Failed to load provider installation status; reporting the last answer",
           );
-          return null;
+          return last;
         }
       };
     },
@@ -150,26 +297,26 @@ export async function getProviderInstallations(
 const installationTails = new WeakMap<object, Map<string, Promise<void>>>();
 export async function serializeProviderInstallation<T>(
   deps: WorkSessionDeps,
-  hostId: string,
+  key: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  let hosts = installationTails.get(deps.db);
-  if (!hosts) {
-    hosts = new Map();
-    installationTails.set(deps.db, hosts);
+  let queues = installationTails.get(deps.db);
+  if (!queues) {
+    queues = new Map();
+    installationTails.set(deps.db, queues);
   }
-  const previous = hosts.get(hostId) ?? Promise.resolve();
+  const previous = queues.get(key) ?? Promise.resolve();
   let release: () => void = () => {};
   const tail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  hosts.set(hostId, tail);
+  queues.set(key, tail);
   await previous;
   try {
     return await run();
   } finally {
     release();
-    if (hosts.get(hostId) === tail) hosts.delete(hostId);
+    if (queues.get(key) === tail) queues.delete(key);
   }
 }
 
@@ -182,6 +329,8 @@ export async function runProviderCliInstall(
     provider: string;
     actionKind: ProviderCliInstallActionKind;
     automatic?: boolean;
+    /** Runs once the provider and its bridge check out, before the install waits in the host's queue. */
+    onAccepted?: () => void;
   },
 ) {
   await deps.providerRegistry.whenProviderRegistered(args.provider);
@@ -201,19 +350,19 @@ export async function runProviderCliInstall(
       `Provider bridge is unavailable for ${args.provider}`,
     );
   }
+  args.onAccepted?.();
   const result = await serializeProviderInstallation(
     deps,
-    args.hostId,
+    `${args.hostId}\0${args.provider}`,
     async () => {
-      // A queued automatic install must respect opt-out and machine suspension.
-      if (args.automatic) {
-        const host = getNonDestroyedHost(deps.db, args.hostId);
-        if (
-          host?.phase !== "active" ||
-          !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider)
-        ) {
-          return { events: [] };
-        }
+      // Recheck the machine and update preference after waiting in the queue.
+      if (
+        args.automatic &&
+        (args.actionKind !== "update" ||
+          getNonDestroyedHost(deps.db, args.hostId)?.phase !== "active" ||
+          !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider))
+      ) {
+        return { events: [] };
       }
       return callHostOnlineRpcForWork(deps, {
         hostId: args.hostId,
@@ -234,6 +383,7 @@ export async function runProviderCliInstall(
       hostId: args.hostId,
       providerId: args.provider,
     });
+    lastInstallationsFor(deps).delete(`${args.hostId}\0${args.provider}`);
     deps.lifecycleDedupers.providerModelCatalogs.markProviderStale(
       args.hostId,
       args.provider,

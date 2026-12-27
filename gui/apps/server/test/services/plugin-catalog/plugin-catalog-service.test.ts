@@ -13,18 +13,19 @@ import {
 } from "@cloudroom/db";
 import { ROOT_PLUGIN_SOURCE_SELECTION } from "@cloudroom/server-contract";
 import { PLUGIN_CATALOG_CATEGORIES } from "@cloudroom/domain";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPluginCatalogService } from "../../../src/services/plugin-catalog/plugin-catalog-service.js";
 import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import type { MarketplaceFetch } from "../../../src/services/plugin-catalog/marketplace-http.js";
+import type { PluginService } from "../../../src/services/plugins/plugin-service.js";
 import {
   CURATED_MARKETPLACE_V1_URL,
   CURATED_MARKETPLACE_V2_URL,
 } from "../../../src/services/plugin-catalog/marketplace-manifest.js";
 import { BUNDLED_CURATED_MARKETPLACE } from "../../../src/services/plugin-catalog/curated-marketplace.js";
 import {
-  BUILTIN_PLUGINS,
-  BUNDLED_PLUGINS,
+  OFFICIAL_BUILTIN_PLUGINS,
+  OFFICIAL_BUNDLED_PLUGINS,
   OFFICIAL_PLUGINS,
   listBundledPluginRegistrations,
 } from "../../../src/services/plugins/builtin-registry.js";
@@ -32,6 +33,7 @@ import {
 const MANIFEST_URL = "https://marketplace.test/marketplace.json";
 const ICON_URL = "https://marketplace.test/icons/widgets.svg";
 const STATS_URL = "https://marketplace.test/stats.json";
+const LISTED_COMMIT = "c".repeat(40);
 const V1_MANIFEST_URL = CURATED_MARKETPLACE_V1_URL;
 const V2_MANIFEST_URL = CURATED_MARKETPLACE_V2_URL;
 const CUSTOM_V1_MANIFEST_URL =
@@ -97,6 +99,7 @@ describe("plugin catalog service", () => {
   let db: DbConnection;
   let installedNames: string[];
   let installedCatalogEntries: unknown[];
+  let resolvedGitSources: unknown[];
 
   let dataDir: string;
 
@@ -105,6 +108,7 @@ describe("plugin catalog service", () => {
     migrate(db);
     installedNames = [];
     installedCatalogEntries = [];
+    resolvedGitSources = [];
     dataDir = await mkdtemp(join(tmpdir(), "bb-catalog-data-"));
   });
 
@@ -120,6 +124,7 @@ describe("plugin catalog service", () => {
     fetch?: MarketplaceFetch;
     marketplaceUrl?: string;
     warn?: (message: string) => void;
+    resolveNpm?: PluginService["resolveCatalogNpmSource"];
   }) {
     return createPluginCatalogService({
       db,
@@ -135,10 +140,16 @@ describe("plugin catalog service", () => {
           installedCatalogEntries.push(args);
           throw new Error("catalog installation stopped by test");
         },
-        resolveCatalogNpmSource: async () => ({
-          outcome: "unavailable" as const,
-          detail: "no registry in this test",
-        }),
+        resolveCatalogNpmSource:
+          options?.resolveNpm ??
+          (async () => ({
+            outcome: "unavailable" as const,
+            detail: "no registry in this test",
+          })),
+        resolveCatalogGitSource: async (args) => {
+          resolvedGitSources.push(args);
+          return { outcome: "resolved" as const, commit: LISTED_COMMIT };
+        },
       },
       ...(options?.bundledPlugins === undefined
         ? {}
@@ -157,7 +168,7 @@ describe("plugin catalog service", () => {
       source: `builtin:${args.name}`,
       provenance: {
         kind: "catalog",
-        marketplace: "bb-official",
+        marketplace: "room-official",
         entryId: args.name,
       },
       sourceIntent: { kind: "builtin", name: args.name },
@@ -178,15 +189,15 @@ describe("plugin catalog service", () => {
   it("lists bundled plugins and the seeded official catalog", async () => {
     const catalog = service();
     expect(catalog.status()).toEqual({
-      pluginCount: BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
-      includedPluginCount: BUILTIN_PLUGINS.length,
+      pluginCount: OFFICIAL_BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
+      includedPluginCount: OFFICIAL_BUILTIN_PLUGINS.length,
       optionalPluginCount: OFFICIAL_PLUGINS.length + SEED_ENTRY_COUNT,
     });
 
     const results = await catalog.search("");
     expect(results.map((entry) => entry.entryId).sort()).toEqual(
       [
-        ...BUNDLED_PLUGINS.map((plugin) => plugin.name),
+        ...OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.name),
         ...BUNDLED_CURATED_MARKETPLACE.plugins.map((entry) => entry.id),
       ].sort(),
     );
@@ -200,26 +211,26 @@ describe("plugin catalog service", () => {
       screenshots: [],
       collections: [
         {
-          id: "bb-official",
-          rank: BUNDLED_PLUGINS.findIndex(
+          id: "room-official",
+          rank: OFFICIAL_BUNDLED_PLUGINS.findIndex(
             (plugin) => plugin.pluginId === "tasks",
           ),
         },
       ],
       source: "builtin:tasks",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       marketplaceDisplayName: "Cloudroom Official",
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
-      author: { name: "BB", url: "https://github.com/get-bb/bb" },
+      author: { name: "Cloudroom", url: null },
       installed: false,
       compatible: true,
     });
     expect(catalog.collections()).toEqual([
       {
-        id: "bb-official",
+        id: "room-official",
         displayName: "Cloudroom Official",
-        pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+        pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
       },
     ]);
     for (const category of PLUGIN_CATALOG_CATEGORIES) {
@@ -254,6 +265,8 @@ describe("plugin catalog service", () => {
     expect(
       (await catalog.search("tasks")).map((entry) => entry.entryId),
     ).toContain("tasks");
+    expect((await catalog.search("repo"))[0]?.entryId).toBe("repo-sync");
+    expect((await catalog.search("repo sync"))[0]?.entryId).toBe("repo-sync");
     expect(
       (await catalog.search("sidebar")).map((entry) => entry.entryId),
     ).toContain("thread-hover-cards");
@@ -285,6 +298,73 @@ describe("plugin catalog service", () => {
     await expect(
       catalog.install({ entryId: "does-not-exist" }),
     ).rejects.toThrow('unknown plugin catalog entry "does-not-exist"');
+  });
+
+  it("refuses confirmedSource when installing a bundled plugin", async () => {
+    const catalog = service();
+    await expect(
+      catalog.install({
+        entryId: "tasks",
+        confirmedSource: {
+          kind: "git",
+          url: "https://github.com/acme/plugins.git",
+          ref: "v1.0.0",
+          resolvedCommit: LISTED_COMMIT,
+        },
+      }),
+    ).rejects.toThrow(/applies only to marketplace listings/u);
+    expect(installedNames).toEqual([]);
+  });
+
+  it("runs periodic refresh on start, stops rescheduling after stop, and ignores stale in-flight cycles", async () => {
+    vi.useFakeTimers();
+    try {
+      let fetchCalls = 0;
+      const deferred = () => {
+        let resolve = (): void => {};
+        const promise = new Promise<void>((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const firstFetch = deferred();
+      const secondFetch = deferred();
+      const catalog = service({
+        fetch: async (url) => {
+          if (url === MANIFEST_URL) {
+            fetchCalls += 1;
+            if (fetchCalls === 1) await firstFetch.promise;
+            if (fetchCalls === 2) await secondFetch.promise;
+            return jsonResponse(manifest([remoteEntry({ icon: "Zap" })]));
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+      catalog.startPeriodicRefresh();
+      catalog.startPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCalls).toBe(1);
+
+      // Advance past the 2-hour window while run #1 is still in flight, then stop and restart.
+      // Without epoch tracking, run #1's stale finally block would see delay=0 and fire a third run.
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      catalog.stopPeriodicRefresh();
+      catalog.startPeriodicRefresh();
+      firstFetch.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCalls).toBe(2);
+
+      secondFetch.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      expect(fetchCalls).toBe(3);
+
+      catalog.stopPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1_000);
+      expect(fetchCalls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops entries whose bundled manifest is unreadable", async () => {
@@ -334,17 +414,17 @@ describe("plugin catalog service", () => {
       (entry) => entry.entryId === withGlyph.name,
     );
     expect(svgEntry?.icon?.startsWith("./")).toBe(true);
-    const icon = await catalog.icon("bb-official", withSvg.name);
+    const icon = await catalog.icon("room-official", withSvg.name);
     expect(icon?.contentType).toBe("image/svg+xml");
     expect(svgEntry?.iconUrl).toBe(
-      `/api/v1/plugin-catalog/icons/bb-official/${withSvg.name}?h=${icon?.hash}`,
+      `/api/v1/plugin-catalog/icons/room-official/${withSvg.name}?h=${icon?.hash}`,
     );
     expect(new TextDecoder().decode(icon?.bytes)).toContain("<svg");
     expect(svgEntry?.iconTinted).toBe(true);
 
     expect(glyphEntry?.iconUrl).toBeNull();
     expect(glyphEntry?.iconTinted).toBe(false);
-    expect(await catalog.icon("bb-official", withGlyph.name)).toBeUndefined();
+    expect(await catalog.icon("room-official", withGlyph.name)).toBeUndefined();
   });
 
   describe("refresh", () => {
@@ -560,9 +640,9 @@ describe("plugin catalog service", () => {
       expect(uncategorized?.collections).toEqual([]);
       expect(catalog.collections()).toEqual([
         {
-          id: "bb-official",
+          id: "room-official",
           displayName: "Cloudroom Official",
-          pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+          pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
         {
           id: "new-and-notable",
@@ -604,9 +684,9 @@ describe("plugin catalog service", () => {
       expect((await catalog.search("widgets"))[0]?.collections).toEqual([]);
       expect(catalog.collections()).toEqual([
         {
-          id: "bb-official",
+          id: "room-official",
           displayName: "Cloudroom Official",
-          pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+          pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
       ]);
     });
@@ -622,7 +702,7 @@ describe("plugin catalog service", () => {
           manifestV2([], {
             collections: [
               {
-                id: "bb-official",
+                id: "room-official",
                 displayName: "Duplicate",
                 pluginIds: [],
               },
@@ -638,7 +718,7 @@ describe("plugin catalog service", () => {
       });
 
       expect(() => service()).toThrow(
-        'duplicate reserved marketplace collection id "bb-official" in "bb-official" and "bb-community"',
+        'duplicate reserved marketplace collection id "room-official" in "room-official" and "bb-community"',
       );
     });
 
@@ -767,7 +847,7 @@ describe("plugin catalog service", () => {
         "HTTP 503",
       );
       expect((await catalog.search("")).length).toBe(
-        BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
+        OFFICIAL_BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
       );
       expect(getPluginMarketplace(db, "bb-community")?.lastError).toContain(
         "HTTP 503",
@@ -1096,22 +1176,46 @@ describe("plugin catalog service", () => {
   });
 
   describe("catalog installs", () => {
-    async function refreshedCatalog(entry: Record<string, unknown>) {
+    async function refreshedCatalog(
+      entry: Record<string, unknown>,
+      options?: { resolveNpm?: PluginService["resolveCatalogNpmSource"] },
+    ) {
       const catalog = service({
         fetch: async (url) =>
           url === MANIFEST_URL
             ? jsonResponse(manifest([entry]))
             : new Response(VALID_SVG, { status: 200 }),
+        ...(options?.resolveNpm === undefined
+          ? {}
+          : { resolveNpm: options.resolveNpm }),
       });
       await refreshCuratedMarketplace(catalog, 1_000);
       return catalog;
     }
 
-    it("routes a subdirectory entry through the install pipeline", async () => {
+    async function confirmedSource(
+      catalog: ReturnType<typeof service>,
+      entryId: string,
+    ) {
+      const plan = await catalog.installPlan({ entryId });
+      if (plan.kind !== "marketplace") throw new Error("expected a listing");
+      return plan.resolvedSource;
+    }
+
+    it("routes a subdirectory entry through the install pipeline, pinned to the confirmed commit", async () => {
       const catalog = await refreshedCatalog(remoteEntry());
+      // Cloudroom's own catalog is crawled without review: an install must confirm the exact source first.
       await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
+        /confirm the listed source first/u,
       );
+      expect(installedCatalogEntries).toEqual([]);
+
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
@@ -1119,12 +1223,22 @@ describe("plugin catalog service", () => {
           pluginId: "widgets",
           source: "git:https://github.com/acme/plugins.git@v1.0.0",
           selection: { kind: "subdirectory", path: "plugins/widgets" },
+          expectedGitCommit: LISTED_COMMIT,
         },
       ]);
+      // The plan and its confirmation resolve exactly what the install installs.
+      const resolvedFor = {
+        marketplace: "bb-community",
+        entryId: "widgets",
+        pluginId: "widgets",
+        source: "git:https://github.com/acme/plugins.git@v1.0.0",
+        selection: { kind: "subdirectory", path: "plugins/widgets" },
+      };
+      expect(resolvedGitSources).toEqual([resolvedFor, resolvedFor]);
       expect(installedNames).toEqual([]);
     });
 
-    it("routes an npm entry with its dist-tag and registry", async () => {
+    it("routes an npm entry with its dist-tag and registry, pinned to the confirmed version", async () => {
       const catalog = await refreshedCatalog(
         remoteEntry({
           icon: "Zap",
@@ -1136,10 +1250,20 @@ describe("plugin catalog service", () => {
             },
           },
         }),
+        {
+          resolveNpm: async () => ({
+            outcome: "resolved" as const,
+            version: "2.0.0-beta.3",
+            integrity: "sha512-listed",
+          }),
+        },
       );
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
@@ -1148,6 +1272,8 @@ describe("plugin catalog service", () => {
           source: "npm:bb-plugin-widgets@beta",
           selection: ROOT_PLUGIN_SOURCE_SELECTION,
           npmRegistry: "https://npm.acme.test",
+          expectedNpmVersion: "2.0.0-beta.3",
+          expectedNpmIntegrity: "sha512-listed",
         },
       ]);
     });
@@ -1164,9 +1290,12 @@ describe("plugin catalog service", () => {
         compatible: true,
         incompatibleReason: null,
       });
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
     });
 
     it("reads the installed flag from catalog provenance", async () => {

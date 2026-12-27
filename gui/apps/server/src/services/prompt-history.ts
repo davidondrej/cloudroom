@@ -1,5 +1,7 @@
+import { and, desc, eq } from "drizzle-orm";
 import {
   createPromptHistoryEntry,
+  events,
   listPromptHistoryCommandUses,
   listQueuedThreadMessages,
   listStoredProjectPromptHistoryRows,
@@ -9,11 +11,13 @@ import {
   type StoredPromptHistoryEntryRow,
 } from "@cloudroom/db";
 import {
+  PROMPT_HISTORY_ENTRY_LIMIT,
   promptInputSchema,
   takeVisiblePromptHistoryEntries,
   type PromptHistoryEntry,
   type PromptHistoryScope,
   type Thread,
+  type ThreadQueuedMessage,
   type ThreadTurnInitiator,
   type TurnRequestTarget,
 } from "@cloudroom/domain";
@@ -36,6 +40,15 @@ interface ProjectPromptHistoryArgs extends PromptHistoryArgs {
 
 interface ThreadPromptHistoryArgs extends PromptHistoryArgs {
   threadId: string;
+}
+
+type CloudQueuedPromptMessage = Pick<
+  ThreadQueuedMessage,
+  "id" | "createdAt" | "content" | "initiator" | "senderThreadId"
+>;
+
+interface CloudThreadPromptHistoryArgs extends ThreadPromptHistoryArgs {
+  queuedMessages: readonly CloudQueuedPromptMessage[];
 }
 
 type PromptHistoryServiceDeps = Pick<AppDeps, "db">;
@@ -116,6 +129,27 @@ function comparePromptHistoryEntries(
     return left.state === "queued" ? -1 : 1;
   }
   return right.id.localeCompare(left.id);
+}
+
+function parseVisiblePromptInput(input: unknown): PromptHistoryEntryInput | null {
+  if (!Array.isArray(input)) {
+    return null;
+  }
+  const visible = input.filter(
+    (item) =>
+      item !== null &&
+      typeof item === "object" &&
+      (item as { visibility?: unknown }).visibility !== "agent-only",
+  );
+  const parsed = storedPromptHistoryInputSchema.safeParse(visible);
+  if (!parsed.success) {
+    return null;
+  }
+  return parsed.data.some(
+    (part) => part.type !== "text" || part.text.trim().length > 0,
+  )
+    ? parsed.data
+    : null;
 }
 
 function toPromptHistoryEntry(
@@ -219,6 +253,98 @@ export function listThreadPromptHistory(
   );
 }
 
+/**
+ * Cloud threads already store every sent user prompt in `events` as
+ * `client/turn/requested` and pending ones in `cloudroom_commands`, so derive
+ * prompt history directly without duplicating rows into `prompt_history_entries`.
+ */
+export function listCloudThreadPromptHistory(
+  deps: PromptHistoryServiceDeps,
+  args: CloudThreadPromptHistoryArgs,
+): PromptHistoryEntry[] {
+  if (args.limit <= 0) {
+    return [];
+  }
+
+  const queuedEntries: InternalPromptHistoryEntry[] = [];
+  for (const message of args.queuedMessages) {
+    if (message.initiator !== "user" || message.senderThreadId) {
+      continue;
+    }
+    const input = parseVisiblePromptInput(message.content);
+    if (!input) {
+      continue;
+    }
+    queuedEntries.push({
+      id: `queued-message:${message.id}`,
+      createdAt: message.createdAt,
+      input,
+      state: "queued",
+    });
+  }
+  queuedEntries.sort(comparePromptHistoryEntries);
+
+  const rawLimit = Math.min(
+    PROMPT_HISTORY_ENTRY_LIMIT * 4,
+    args.limit + PROMPT_HISTORY_ENTRY_LIMIT * 2,
+  );
+  const rows = deps.db
+    .select({
+      id: events.id,
+      createdAt: events.createdAt,
+      data: events.data,
+    })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, args.threadId),
+        eq(events.type, "client/turn/requested"),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(rawLimit)
+    .all();
+
+  const acceptedEntries: InternalPromptHistoryEntry[] = [];
+  for (const row of rows) {
+    let parsed: {
+      initiator?: unknown;
+      input?: unknown;
+      retryOfRequestId?: unknown;
+      senderThreadId?: unknown;
+    };
+    try {
+      parsed = JSON.parse(row.data) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      (parsed.initiator ?? "user") !== "user" ||
+      parsed.senderThreadId ||
+      parsed.retryOfRequestId
+    ) {
+      continue;
+    }
+    const input = parseVisiblePromptInput(parsed.input);
+    if (!input) {
+      continue;
+    }
+    acceptedEntries.push({
+      id: row.id,
+      createdAt: row.createdAt,
+      input,
+      state: "accepted",
+    });
+  }
+
+  // Queued prompts always come after started turns, and started turns are
+  // already ordered newest-first by `events.sequence` (immune to clock skew).
+  return takeVisiblePromptHistoryEntries({
+    entries: [...queuedEntries, ...acceptedEntries],
+    limit: args.limit,
+  }).map(toPromptHistoryEntry);
+}
+
 export function recordAcceptedPromptHistoryEntry(
   deps: PromptHistoryRecordDeps,
   args: RecordAcceptedPromptHistoryEntryArgs,
@@ -243,14 +369,30 @@ export function recordAcceptedPromptHistoryEntry(
     requestSequence: args.requestSequence,
     input,
   });
+  commandUsageVersion += 1;
   return true;
 }
+
+const COMMAND_USAGE_CACHE_TTL_MS = 60_000;
+let commandUsageVersion = 0;
+const commandUsageCache = new WeakMap<
+  object,
+  { computedAt: number; version: number; usage: Map<string, number> }
+>();
 
 /** Recency-weighted uses per command or skill name: each use halves in weight every 14 days. */
 export function listCommandUsage(
   deps: PromptHistoryServiceDeps,
   now = Date.now(),
 ): Map<string, number> {
+  const cached = commandUsageCache.get(deps.db);
+  if (
+    cached !== undefined &&
+    cached.version === commandUsageVersion &&
+    Math.abs(now - cached.computedAt) < COMMAND_USAGE_CACHE_TTL_MS
+  ) {
+    return cached.usage;
+  }
   const usage = new Map<string, number>();
   const uses = listPromptHistoryCommandUses(
     deps.db,
@@ -261,5 +403,10 @@ export function listCommandUsage(
     const weight = 0.5 ** ((now - createdAt) / COMMAND_USAGE_HALF_LIFE_MS);
     usage.set(name, (usage.get(name) ?? 0) + weight);
   }
+  commandUsageCache.set(deps.db, {
+    computedAt: now,
+    version: commandUsageVersion,
+    usage,
+  });
   return usage;
 }

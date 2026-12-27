@@ -18,6 +18,7 @@ import {
 } from "@cloudroom/shared-ui/activity-row-styles";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 
 const STATUS_SORT_RANK: Record<ThreadTimelinePendingTodoItemStatus, number> = {
   in_progress: 0,
@@ -132,7 +133,7 @@ function TodoBody({
               )}
               title={item.text}
             >
-              {item.text}
+              <Shine active={isActive}>{item.text}</Shine>
             </span>
           </li>
         );
@@ -167,23 +168,27 @@ export function ThreadTodoCard({
           onClick={onToggle}
           className={TODO_HEADER_BUTTON_CLASS}
         >
-          <Icon
-            name="ListTodo"
-            className={activityIconClass("active", "size-3.5 shrink-0")}
-            aria-hidden="true"
-          />
+          <Shine active>
+            <Icon
+              name="ListTodo"
+              className={activityIconClass("active", "size-3.5 shrink-0")}
+              aria-hidden="true"
+            />
+          </Shine>
           <span
             className={activityTextClass(
               "active",
               "min-w-0 flex-1 truncate text-left",
             )}
           >
-            {summary.visible}
+            <Shine active>{summary.visible}</Shine>
           </span>
-          <PromptStackCardChevron
-            isExpanded={isExpanded}
-            className={activityIconClass("active")}
-          />
+          <Shine active>
+            <PromptStackCardChevron
+              isExpanded={isExpanded}
+              className={activityIconClass("active")}
+            />
+          </Shine>
         </button>
       </div>
       <AnimatedBody

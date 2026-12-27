@@ -32,7 +32,7 @@ const official = {
 
 const bundled = {
   ...official,
-  name: "bb-official",
+  name: "room-official",
   displayName: "Cloudroom Official",
   sourceKind: "path" as const,
   source: "/app/builtin-plugins",
@@ -95,7 +95,7 @@ describe("room-cli marketplace", () => {
     await runCommand(["marketplace", "list"], register);
 
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("bb-official (official)");
+    expect(output).toContain("room-official (official)");
     expect(output).toContain("bb-community (official)");
     expect(output).toContain("acme-plugins");
     expect(output).toContain("https://acme.test/marketplace.json");

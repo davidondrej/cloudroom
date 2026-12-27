@@ -22,11 +22,8 @@ import type { SkillSummary } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
-import { sdk } from "@/lib/sdk";
-import {
-  buildRegistrySkillReferencePrompt,
-  type RegistrySkill,
-} from "@/lib/skills-registry";
+import { sdk } from "@/lib/net/sdk";
+import { type RegistrySkill } from "@cloudroom/server-contract";
 import { SkillDetailView } from "../components/tools/SkillDetailView";
 import {
   RegistrySkillDetailView,
@@ -187,7 +184,7 @@ function renderRegistryBrowse(
       query=""
       onQueryChange={() => {}}
       onLoadMore={() => {}}
-      onFork={() => {}}
+      onAdd={() => {}}
       onSelect={() => {}}
       {...overrides}
     />,
@@ -247,6 +244,12 @@ function stubRegistryFetch(
         { status: 200 },
       );
     }
+    if (url === "/api/v1/skills-registry/install") {
+      return Response.json({
+        ok: true,
+        filePath: `/home/u/.cloudroom/skills/${registrySkill.skillId}/SKILL.md`,
+      });
+    }
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -288,12 +291,12 @@ describe("SkillsOverview", () => {
         makeSkill({
           name: "aa-user-skill",
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
         }),
         makeSkill({
           name: "zz-official-skill",
           provider: null,
-          scope: "bb-builtin",
+          scope: "room-builtin",
           manageable: false,
         }),
       ],
@@ -317,7 +320,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
           makeSkill({
@@ -330,7 +333,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "user-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
         ]}
         isLoading={false}
@@ -399,7 +402,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
         ]}
@@ -490,7 +493,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
           makeSkill({
@@ -542,7 +545,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
         ]}
@@ -585,7 +588,7 @@ describe("SkillsOverview", () => {
             query=""
             onQueryChange={() => {}}
             onLoadMore={() => {}}
-            onFork={() => {}}
+            onAdd={() => {}}
             onSelect={() => {}}
           />
         }
@@ -701,7 +704,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "bb-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
           makeSkill({ name: "claude-skill", provider: "claude-code" }),
         ]}
@@ -761,7 +764,7 @@ describe("SkillsOverview", () => {
         id: `skill_${"b".repeat(64)}`,
         name: "bb-skill",
         provider: null,
-        scope: "bb-user",
+        scope: "room-user",
       }),
       makeSkill({ name: "claude-skill", provider: "claude-code" }),
     ];
@@ -799,7 +802,7 @@ describe("SkillsOverview", () => {
             id: `skill_${"c".repeat(64)}`,
             name: "new-bb-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
         ]}
         isLoading={false}
@@ -819,7 +822,7 @@ describe("SkillsOverview", () => {
         makeSkill({
           name: "bb-skill",
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
           manageable: true,
         }),
         makeSkill({ name: "provider-skill" }),
@@ -838,7 +841,7 @@ describe("SkillsOverview", () => {
       renderDom(
         <SkillsOverview
           providerRoster={NO_PROVIDER_ROSTER}
-          skills={[makeSkill({ provider: null, scope: "bb-user" })]}
+          skills={[makeSkill({ provider: null, scope: "room-user" })]}
           isLoading={false}
           hasError={false}
           onCreateSkill={() => {}}
@@ -925,21 +928,33 @@ describe("SkillsLibrary registry detail lifecycle", () => {
       ),
     ).toBeTruthy();
     expect(
-      screen.queryByRole("button", { name: /Fork Useful skill/ }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("button", {
-        name: /Fork Useful skill/,
-      }),
+      screen.queryByRole("button", { name: /Add Useful skill/ }),
     ).toBeNull();
   });
 
   it.each(["/skills", "/skills/"])(
-    "opens %s on Browse before Library and can start a skill from the registry",
+    "opens %s on Browse before Library and installs a skill when clicking Add",
     async (path) => {
       const registrySkill = makeRegistrySkill();
-      vi.spyOn(sdk.skills, "list").mockResolvedValue({ skills: [] });
+      const installed: SkillSummary[] = [];
+      vi.spyOn(sdk.skills, "list").mockImplementation(async () => ({
+        skills: [...installed],
+      }));
       const fetchMock = stubRegistryFetch(registrySkill, { list: true });
+      const baseImpl = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+        if (requestPath(input) === "/api/v1/skills-registry/install") {
+          installed.push(
+            makeSkill({
+              name: registrySkill.skillId,
+              provider: null,
+              scope: "room-user",
+              registrySkillId: registrySkill.id,
+            }),
+          );
+        }
+        return baseImpl(input);
+      });
       const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
       renderDom(
         <MemoryRouter initialEntries={[path]}>
@@ -954,8 +969,8 @@ describe("SkillsLibrary registry detail lifecycle", () => {
         </MemoryRouter>,
       );
 
-      let forkButton = await screen.findByRole("button", {
-        name: "Fork Useful skill into a new Cloudroom skill",
+      let addButton = await screen.findByRole("button", {
+        name: "Add Useful skill to Cloudroom",
       });
       expect(screen.queryByRole("tab")).toBeNull();
       const registryListRequests = () =>
@@ -973,27 +988,24 @@ describe("SkillsLibrary registry detail lifecycle", () => {
         await screen.findByRole("textbox", { name: "Search skills" }),
       ).toBeTruthy();
       fireEvent.click(screen.getByText("go-browse"));
-      forkButton = await screen.findByRole("button", {
-        name: "Fork Useful skill into a new Cloudroom skill",
+      addButton = await screen.findByRole("button", {
+        name: "Add Useful skill to Cloudroom",
       });
       expect(registryListRequests()).toHaveLength(1);
 
-      fireEvent.click(forkButton);
+      fireEvent.click(addButton);
 
-      const state = JSON.parse(
-        (await screen.findByTestId("location-state")).textContent ?? "null",
-      );
-      expect(state).toEqual({
-        focusPrompt: true,
-        initialPrompt: buildRegistrySkillReferencePrompt(registrySkill),
-        replaceInitialPrompt: true,
-        createDraftKind: "skill",
+      await waitFor(() => {
+        expect(
+          fetchMock.mock.calls.some(
+            ([input]) =>
+              requestPath(input) === "/api/v1/skills-registry/install",
+          ),
+        ).toBe(true);
       });
       expect(
-        fetchMock.mock.calls.some(
-          ([input]) => requestPath(input) === "/api/v1/skills-registry/install",
-        ),
-      ).toBe(false);
+        await screen.findByLabelText("Useful skill is added"),
+      ).toBeTruthy();
     },
   );
 
@@ -1288,11 +1300,11 @@ describe("RegistrySkillsBrowsePage", () => {
       stars: 10,
     });
     const onSelect = vi.fn();
-    const onFork = vi.fn();
+    const onAdd = vi.fn();
     const { container } = renderRegistryBrowse({
       skills: [alpha, zulu],
       hasMore: true,
-      onFork,
+      onAdd,
       onSelect,
     });
     fireEvent.click(
@@ -1304,14 +1316,14 @@ describe("RegistrySkillsBrowsePage", () => {
     expect(screen.getAllByText("owner/repo").length).toBeGreaterThan(0);
     expect(
       screen.getByRole("button", {
-        name: "Fork Alpha into a new Cloudroom skill",
+        name: "Add Alpha to Cloudroom",
       }).textContent,
-    ).toBe("Fork");
-    const zuluCreate = screen.getByRole("button", {
-      name: "Fork Zulu into a new Cloudroom skill",
+    ).toBe("Add");
+    const zuluAdd = screen.getByRole("button", {
+      name: "Add Zulu to Cloudroom",
     });
-    fireEvent.click(zuluCreate);
-    expect(onFork).toHaveBeenCalledWith(zulu);
+    fireEvent.click(zuluAdd);
+    expect(onAdd).toHaveBeenCalledWith(zulu);
     expect(screen.queryByRole("button", { name: /Save .* to bb/ })).toBeNull();
 
     expect(screen.queryByRole("button", { name: "Sort" })).toBeNull();
@@ -1480,12 +1492,50 @@ describe("SkillsLibrary registry browse paging", () => {
     expect(await screen.findByText("Bravo")).toBeTruthy();
     expect(screen.queryByText("Alpha")).toBeNull();
   });
+
+  it("finds a skill by its plain name when the slash search has no literal match", async () => {
+    const gemini = makeRegistrySkill({
+      id: "owner/repo/gemini-review",
+      skillId: "gemini-review",
+      name: "Gemini review",
+    });
+    vi.spyOn(sdk.skills, "list").mockResolvedValue({ skills: [] });
+    const searches: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = requestPath(input);
+      if (url.startsWith("/api/v1/skills-registry?")) {
+        const query =
+          new URL(url, window.location.origin).searchParams.get("q") ?? "";
+        searches.push(query);
+        return Response.json({
+          skills: query === "gemini" ? [gemini] : [],
+          pagination: { page: 0, perPage: 24, total: 0, hasMore: false },
+          ranking: "trending",
+        });
+      }
+      if (url === "/api/v1/skills-registry/entries") {
+        return Response.json({ entries: [gemini] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderBrowse();
+
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Search skills" }),
+      { target: { value: "/gemini" } },
+    );
+
+    expect(await screen.findByText("Gemini review")).toBeTruthy();
+    expect(searches).toContain("/gemini");
+    expect(searches).toContain("gemini");
+  });
 });
 
-describe("RegistrySkillDetailView reference creation", () => {
-  it("keeps forking available whether or not a local copy exists", () => {
+describe("RegistrySkillDetailView add action", () => {
+  it("shows Add when absent and Added once a local copy exists", () => {
     const registrySkill = makeRegistrySkill();
-    const onFork = vi.fn();
+    const onAdd = vi.fn();
     const props = {
       skill: registrySkill,
       detail: {
@@ -1498,18 +1548,17 @@ describe("RegistrySkillDetailView reference creation", () => {
       localSkill: null,
       localPath: null,
       onRetry: () => {},
-      onFork,
+      onAdd,
       onEditLocalSkill: () => {},
     };
     const view = renderDom(<RegistrySkillDetailView {...props} />);
 
-    const forkButton = screen.getByRole("button", {
-      name: "Fork Useful skill into a new Cloudroom skill",
+    const addButton = screen.getByRole("button", {
+      name: "Add Useful skill to Cloudroom",
     });
-    expect(forkButton.textContent).toContain("Fork");
-    fireEvent.click(forkButton);
-    expect(onFork).toHaveBeenCalledWith(registrySkill);
-    expect(screen.queryByRole("button", { name: /Save .* to bb/ })).toBeNull();
+    expect(addButton.textContent).toContain("Add");
+    fireEvent.click(addButton);
+    expect(onAdd).toHaveBeenCalledWith(registrySkill);
 
     view.rerender(
       <RegistrySkillDetailView
@@ -1517,18 +1566,72 @@ describe("RegistrySkillDetailView reference creation", () => {
         localSkill={makeSkill({
           name: registrySkill.skillId,
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
           registrySkillId: registrySkill.id,
         })}
-        localPath="/home/u/.bb/skills/useful-skill/SKILL.md"
+        localPath="/home/u/.cloudroom/skills/useful-skill/SKILL.md"
       />,
     );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Fork Useful skill into a new Cloudroom skill",
-      }),
+    expect(screen.getByLabelText("Useful skill is added")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Add Useful skill to Cloudroom" }),
+    ).toBeNull();
+  });
+
+  it("resets the selected file to SKILL.md when switching away and returning to a skill", () => {
+    const first = makeRegistrySkill({
+      id: "owner/repo/first",
+      skillId: "first",
+      name: "First",
+    });
+    const second = makeRegistrySkill({
+      id: "owner/repo/second",
+      skillId: "second",
+      name: "Second",
+    });
+    const firstDetail = {
+      id: first.id,
+      source: first.source,
+      skillId: first.skillId,
+      hash: null,
+      files: [
+        { path: "SKILL.md", contents: "# First main" },
+        { path: "reference.md", contents: "# First ref" },
+      ],
+    };
+    const secondDetail = {
+      id: second.id,
+      source: second.source,
+      skillId: second.skillId,
+      hash: null,
+      files: [
+        { path: "SKILL.md", contents: "# Second main" },
+        { path: "reference.md", contents: "# Second ref" },
+      ],
+    };
+    const renderProps = (skill: typeof first, detail: typeof firstDetail) => (
+      <RegistrySkillDetailView
+        skill={skill}
+        detail={detail}
+        localSkill={null}
+        localPath={null}
+        onRetry={() => {}}
+        onAdd={() => {}}
+        onEditLocalSkill={() => {}}
+      />
     );
-    expect(onFork).toHaveBeenCalledTimes(2);
+    const view = renderDom(renderProps(first, firstDetail));
+
+    fireEvent.click(screen.getByRole("button", { name: "reference.md" }));
+    expect(screen.getByText("First ref")).toBeTruthy();
+
+    view.rerender(renderProps(second, secondDetail));
+    expect(screen.getByText("Second main")).toBeTruthy();
+    expect(screen.queryByText("Second ref")).toBeNull();
+
+    view.rerender(renderProps(first, firstDetail));
+    expect(screen.getByText("First main")).toBeTruthy();
+    expect(screen.queryByText("First ref")).toBeNull();
   });
 });
 
@@ -1537,7 +1640,7 @@ describe("SkillDetailDialogView", () => {
     const skill = makeSkill({
       name: "bb-cli",
       provider: null,
-      scope: "bb-builtin",
+      scope: "room-builtin",
       manageable: false,
     });
     renderSkillDetailDialog(skill);
@@ -1626,7 +1729,7 @@ describe("SkillDetailDialogView", () => {
     const skill = makeSkill({
       name: "bb-skill",
       provider: null,
-      scope: "bb-user",
+      scope: "room-user",
       manageable: true,
       filePath: "/home/u/.bb/skills/bb-skill/SKILL.md",
     });

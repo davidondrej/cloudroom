@@ -3,7 +3,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import type { Thread } from "@cloudroom/domain";
 import type { TimelineRow } from "@cloudroom/server-contract";
 import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 const MISSING_SESSION = /\bno rollout found for thread id\b/i;
 

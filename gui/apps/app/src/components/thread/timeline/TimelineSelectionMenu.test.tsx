@@ -11,7 +11,7 @@ import type { MessageProseSelection } from "./SelectableMessageProse";
 const { copyToClipboardWithToast } = vi.hoisted(() => ({
   copyToClipboardWithToast: vi.fn(),
 }));
-vi.mock("@/lib/clipboard", () => ({ copyToClipboardWithToast }));
+vi.mock("@/lib/composer/clipboard", () => ({ copyToClipboardWithToast }));
 
 afterEach(() => {
   cleanup();

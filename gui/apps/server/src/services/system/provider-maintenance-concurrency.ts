@@ -1,4 +1,4 @@
-const PROVIDER_MAINTENANCE_CONCURRENCY = 3;
+export const PROVIDER_MAINTENANCE_CONCURRENCY = 3;
 
 export async function mapProviderMaintenanceRequests<TValue, TResult>(
   values: readonly TValue[],

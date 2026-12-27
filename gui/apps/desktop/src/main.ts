@@ -3,12 +3,17 @@ import {
   callerTokenFor,
   renewCallerToken,
 } from "@cloudroom/config/caller-proof";
-import { createLocalCallerAuth } from "./local-caller-auth.js";
+import {
+  createLocalCallerAuth,
+  createLocalServerGate,
+  localServerFetch,
+  serverProofFetch,
+} from "./local-caller-auth.js";
 import { randomUUID } from "node:crypto";
-import { accessSync, appendFileSync, constants as fsConstants, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { accessSync, appendFileSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { arch, homedir, release, type as osType } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import {
   app,
   autoUpdater as squirrelUpdater,
@@ -36,7 +41,9 @@ import { promises as originalFs } from "original-fs";
 import {
   APP_SURFACE_DESKTOP,
   APP_SURFACE_ENV_NAME,
+  APP_SURFACE_HEADER_NAME,
 } from "@cloudroom/config/app-surface";
+import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import {
   createHumanClickSigner,
   HUMAN_CLICK_PUBLIC_KEY_ENV,
@@ -51,7 +58,12 @@ import {
   type RoomDesktopVitals,
   type RoomDesktopWindowState,
 } from "@cloudroom/desktop-contract";
-import { installSocketTypeOfServiceGuard } from "@cloudroom/process-utils/socket-type-of-service";
+import { stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import { installWindowsProgramSearchGuard } from "@cloudroom/process-utils/windows";
+import {
+  installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
+} from "@cloudroom/process-utils/socket-type-of-service";
 import {
   pluginSignalSchema,
   serverMessageLenientSchema,
@@ -59,16 +71,22 @@ import {
 } from "@cloudroom/server-contract";
 import { z } from "zod";
 import {
+  appDataDir,
   assertPathExists,
+  resolveDataDirFromEnv,
   resolveDesktopBridgePath,
   resolveDesktopIconPath,
   type DesktopPathContext,
 } from "./app-paths.js";
 import {
   ensureRoomCliShim,
+  ensureWindowsRoomCliShims,
   resolveBundledRoomCliPath,
 } from "./room-cli-shim.js";
-import { ensureLinuxDesktopEntry } from "./linux-desktop-entry.js";
+import {
+  ensureLinuxDesktopEntry,
+  setLinuxAutostartEntry,
+} from "./linux-desktop-entry.js";
 import {
   resolveRoomAppProcessRuntime,
   type RoomAppProcess,
@@ -91,7 +109,11 @@ import {
 } from "./desktop-app-window-policy.js";
 import { createLocalViewUrl, STARTUP_RETRY_CHANNEL } from "./local-view.js";
 import { installApplicationMenu } from "./menu.js";
-import { noteQuit, startMacVitals } from "./mac-vitals.js";
+import { noteQuit, startDesktopVitals } from "./desktop-vitals.js";
+import {
+  createRecordingAppDetector,
+  type RecordingAppDetector,
+} from "./recording-apps.js";
 import {
   DEFAULT_APPLICATION_MENU_ACCELERATORS,
   resolveApplicationMenuAccelerators,
@@ -102,7 +124,7 @@ import {
   writeOwnedRuntimePidFile,
 } from "./owned-runtime-supervisor.js";
 import {
-  probeRoomServer,
+  probeLocalServer,
   waitForCompatibleServer,
   type CompatibleServerProbeResult,
   type ServerProbeResult,
@@ -165,7 +187,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, captureBackendLogStart, detectDesktopGraphicsEnv, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -203,8 +225,11 @@ import {
   appOnReadOnlyVolume,
   createWindowsUpdateStager,
   installNeedsPassword,
+  listShipItStaging,
   macAppLocation,
+  removeShipItStaging,
   reopenAfterExit,
+  shipItGaveUp,
   shipItRunning,
   startIdleInstall,
   takeAppOwnership,
@@ -216,6 +241,7 @@ import {
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
   ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL,
   ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
   ROOM_DESKTOP_FOCUS_WINDOW_CHANNEL,
   ROOM_DESKTOP_SET_BADGE_COUNT_CHANNEL,
@@ -223,8 +249,13 @@ import {
 import { allowQuitWithoutAsking, canQuitNow } from "./desktop-quit-prompt.js";
 import {
   ROOM_DESKTOP_APP_COMMAND_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
+  ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_OPEN_NEW_TAB_CHANNEL,
@@ -254,13 +285,25 @@ import {
   ROOM_DESKTOP_BROWSER_TARGET_CHANNEL,
   ROOM_DESKTOP_BROWSER_GET_CONTROL_CHANNEL,
   ROOM_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
   ROOM_DESKTOP_BROWSER_IMPORT_COOKIES_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL,
 } from "./desktop-browser-ipc.js";
 import { parseDesktopSystemConfig } from "./desktop-system-config.js";
-import { ensurePackagedUserShellPath } from "./desktop-shell-path.js";
-import { resolveDesktopReloadShortcut } from "./desktop-reload-shortcut.js";
+import {
+  dropOwnAppImageMountPaths,
+  dropStaleAppImageMountPaths,
+  ensurePackagedUserShellPath,
+} from "./desktop-shell-path.js";
+import {
+  reloadWhenRendererGone,
+  resolveDesktopReloadShortcut,
+} from "./desktop-reload-shortcut.js";
+import {
+  createRendererAutoRefresh,
+  type RendererAutoRefreshController,
+} from "./desktop-renderer-refresh.js";
 import { registerAltChordMenuGuard } from "./desktop-alt-chord-menu-guard.js";
 import {
   createLogTailer,
@@ -291,7 +334,9 @@ import {
   type WindowStateKey,
 } from "./types.js";
 
+installWindowsProgramSearchGuard();
 installSocketTypeOfServiceGuard();
+raiseAutoSelectFamilyAttemptTimeout();
 
 const OWNED_RUNTIME_STOP_TIMEOUT_MS = 6_000;
 const OWNED_RUNTIME_KILL_TIMEOUT_MS = 1_000;
@@ -301,7 +346,7 @@ const FOREIGN_RUNTIME_KILL_TIMEOUT_MS = 3_000;
 const REMOTE_SYSTEM_CONFIG_POLL_INTERVAL_MS = 5 * 60 * 1000;
 
 interface DesktopRuntime {
-  bbProcess: RoomAppProcess | null;
+  roomProcess: RoomAppProcess | null;
   ownership: RuntimeOwnership;
   serverUrl: string;
   userDataPath: string | null;
@@ -359,11 +404,6 @@ interface ServerProbeStartupRaceResult {
   result: ServerProbeResult;
 }
 
-interface ResolveDataDirFromEnvArgs {
-  env: NodeJS.ProcessEnv;
-  homeDir: string;
-}
-
 interface ResolveDesktopServerUrlArgs {
   env: NodeJS.ProcessEnv;
 }
@@ -400,11 +440,15 @@ let desktopBrowserBrokerClient: ReturnType<
   typeof createDesktopBrowserBrokerClient
 > | null = null;
 let currentAppKeybindings: AppKeybindings = [];
+let currentLiteMode = false;
 let currentApplicationMenuAccelerators = DEFAULT_APPLICATION_MENU_ACCELERATORS;
 let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
+let openAtLoginState: boolean | undefined;
 let idleInstall: ReturnType<typeof startIdleInstall> | null = null;
-let macVitals: RoomDesktopVitals | undefined;
+let desktopVitals: RoomDesktopVitals | undefined;
+let detectedRecordingApp: string | null = null;
+let recordingAppDetector: RecordingAppDetector | null = null;
 let currentRuntime: DesktopRuntime | null = null;
 let shellPathReady: Promise<void> = Promise.resolve();
 
@@ -422,20 +466,22 @@ function prependPackagedMacGitBin(): void {
   process.env.PATH = `${gitBin}:${current}`;
 }
 
+// True on this version's first launch here; the marker's mtime is when that was.
 async function clearRendererCacheOnVersionChange(
   userDataPath: string,
   desktopVersion: string,
-): Promise<void> {
+): Promise<boolean> {
   const markerPath = join(userDataPath, RENDERER_CACHE_VERSION_FILE);
   const previous = await readFile(markerPath, "utf8").then(
     (text) => text.trim(),
     () => null,
   );
   if (previous === desktopVersion) {
-    return;
+    return false;
   }
   await session.defaultSession.clearCache();
   await writeFile(markerPath, desktopVersion, "utf8").catch(() => undefined);
+  return true;
 }
 let currentWindowUrl: string | null = null;
 let logViewerLineBuffer: LogLineBuffer | null = null;
@@ -446,6 +492,7 @@ let systemConfigSync: SystemConfigSync | null = null;
 let systemConfigRefreshToken = 0;
 let refreshRemoteSystemConfig: (() => void) | null = null;
 const applicationWindowWebContentsIds = new Set<number>();
+const activeVoiceWebContentsIds = new Set<number>();
 // Made fresh at each launch and kept in memory: only this app can make a human click.
 const humanClickSigner = createHumanClickSigner();
 const localCallerAuth = createLocalCallerAuth({
@@ -453,6 +500,12 @@ const localCallerAuth = createLocalCallerAuth({
   signHumanClick: humanClickSigner.sign,
   localServerUrl: () => currentRuntime?.serverUrl ?? builtinServerUrl,
   reloadAppWindows: () => reloadApplicationWindows(),
+});
+// The app session's check that each reply from this computer's server, and its host daemon, proves it is this user's Cloudroom.
+const localServerGate = createLocalServerGate({
+  daemonOrigins: () => localCallerAuth.daemonOrigins(),
+  dataDir: appDataDir,
+  serverUrl: () => builtinServerUrl,
 });
 let roomAppLoaded = false;
 let startupRetryUrl: string | null = null;
@@ -476,6 +529,7 @@ let computerList: ComputerList | null = null;
 let computersSkipReason: ComputersFailure | null = null;
 let relayCredentialCache: ConnectCredentialCache | null = null;
 let relayCredential: ConnectCredential | null = null;
+let rendererAutoRefresh: RendererAutoRefreshController | null = null;
 // Set while this Mac stands in for the chosen Mac: it didn't answer, or the user picked "Use this Mac" (`chosen`).
 // Once that Mac is online again, the app goes back to it by itself (ADR 20261113-210101). After "Use this Mac",
 // `back` turns true instead, so the app only offers to switch.
@@ -488,7 +542,7 @@ let serverUrlDialogPreloadPath: string | null = null;
 let existingServerDialogPreloadPath: string | null = null;
 
 function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
-  const rawPort = args.env.BB_SERVER_PORT?.trim();
+  const rawPort = args.env.ROOM_SERVER_PORT?.trim();
   if (rawPort === undefined || rawPort.length === 0) {
     return DEFAULT_ROOM_SERVER_URL;
   }
@@ -498,11 +552,11 @@ function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
     return `http://127.0.0.1:${port}`;
   }
 
-  throw new Error("BB_SERVER_PORT must be a valid TCP port");
+  throw new Error("ROOM_SERVER_PORT must be a valid TCP port");
 }
 
 function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
-  const rawAppUrl = args.env.BB_DESKTOP_APP_URL?.trim();
+  const rawAppUrl = args.env.ROOM_DESKTOP_APP_URL?.trim();
   if (rawAppUrl === undefined || rawAppUrl.length === 0) {
     return args.serverUrl;
   }
@@ -510,10 +564,10 @@ function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
   try {
     parsedAppUrl = new URL(rawAppUrl);
   } catch {
-    throw new Error("BB_DESKTOP_APP_URL must be a valid URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be a valid URL");
   }
   if (parsedAppUrl.protocol !== "http:" && parsedAppUrl.protocol !== "https:") {
-    throw new Error("BB_DESKTOP_APP_URL must be an http(s) URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be an http(s) URL");
   }
   return rawAppUrl;
 }
@@ -534,7 +588,7 @@ function canReplaceAppImage(appImagePath: string): boolean {
 function resolveDesktopUpdateFeedUrl(
   args: ResolveDesktopUpdateFeedUrlArgs,
 ): string {
-  const rawFeedUrl = args.env.BB_DESKTOP_VERSION_FEED_URL?.trim();
+  const rawFeedUrl = args.env.ROOM_DESKTOP_VERSION_FEED_URL?.trim();
   if (rawFeedUrl === undefined || rawFeedUrl.length === 0) {
     return createDesktopUpdateFeedUrl(args.platform);
   }
@@ -544,16 +598,16 @@ function resolveDesktopUpdateFeedUrl(
 function readDesktopAboutFacts(applicationName: string): DesktopAboutFacts {
   return {
     applicationName,
-    buildDate: process.env.BB_DESKTOP_BUILD_DATE ?? "",
+    buildDate: process.env.ROOM_DESKTOP_BUILD_DATE ?? "",
     channel: DESKTOP_RELEASE_CHANNEL,
-    commit: process.env.BB_DESKTOP_COMMIT ?? "",
+    commit: process.env.ROOM_DESKTOP_COMMIT ?? "",
     electronVersion: process.versions.electron,
     osArch: arch(),
     osRelease: release(),
     osType: osType(),
     platform: process.platform,
-    pluginSdkVersion: process.env.BB_DESKTOP_PLUGIN_SDK_VERSION ?? "",
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    pluginSdkVersion: process.env.ROOM_DESKTOP_PLUGIN_SDK_VERSION ?? "",
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -591,8 +645,10 @@ function getCurrentDesktopInfo(): RoomDesktopInfo | null {
     ...info,
     computers: describeComputers(),
     ...(updateNeedsMove ? { installNeedsMove: true } : {}),
+    ...(openAtLoginState !== undefined ? { openAtLogin: openAtLoginState } : {}),
+    recordingApp: detectedRecordingApp,
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
-    ...(macVitals ? { vitals: macVitals } : {}),
+    ...(desktopVitals ? { vitals: desktopVitals } : {}),
   };
 }
 
@@ -706,7 +762,7 @@ function sendDesktopWindowStateChanged(
   );
 }
 
-const hideWindowsForTests = process.env.BB_DESKTOP_HIDE_WINDOWS === "1";
+const hideWindowsForTests = process.env.ROOM_DESKTOP_HIDE_WINDOWS === "1";
 
 // Linux launchers can exit and close the pipe behind stdout/stderr. The next
 // log write then fails (EPIPE) and Electron shows a crash dialog. Logs are
@@ -746,20 +802,6 @@ const otherMacRequestLog = createOtherMacRequestLog({
   log: writeDesktopLog,
 });
 
-function resolveDataDirFromEnv(args: ResolveDataDirFromEnvArgs): string {
-  const rawDataDir = args.env.BB_DATA_DIR?.trim();
-  if (rawDataDir === undefined || rawDataDir.length === 0) {
-    return join(args.homeDir, ".gui-cloudroom");
-  }
-  if (rawDataDir === "~") {
-    return args.homeDir;
-  }
-  if (rawDataDir.startsWith("~/")) {
-    return resolve(args.homeDir, rawDataDir.slice(2));
-  }
-  return resolve(rawDataDir);
-}
-
 function formatLogDirectory(): string {
   return join(
     resolveDataDirFromEnv({
@@ -768,6 +810,30 @@ function formatLogDirectory(): string {
     }),
     "logs",
   );
+}
+
+function couldNotConnectError(): LoadStartupErrorArgs {
+  return {
+    details:
+      `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running. ` +
+      `Port ${new URL(builtinServerUrl).port || 80} is in use; if an older Cloudroom is still closing, Try again in a moment.`,
+    logs: "",
+    retryable: true,
+    title: "Could not connect",
+  };
+}
+
+// A program holds this computer's server port but could not prove it is this user's Cloudroom: it is never opened.
+function unverifiedServerError(serverUrl: string): LoadStartupErrorArgs {
+  return {
+    details:
+      `A program on port ${new URL(serverUrl).port || "80"} answers, but it could not prove it is your Cloudroom on this ${COMPUTER}, so Cloudroom did not open it. ` +
+      "If an older Cloudroom is still running, quit it. If you started Cloudroom's server in a terminal, stop it and start it again with this version and the same data folder. " +
+      "Otherwise stop the program that uses this port. Then click Try again.",
+    logs: "",
+    retryable: true,
+    title: "Could not verify Cloudroom",
+  };
 }
 
 function formatExitResult(result: RoomAppProcessExit): string {
@@ -909,10 +975,10 @@ function buildMenuServerItems(connectServers: ConnectServerRef[]): Array<{
   return items;
 }
 
-// The app's Settings → Updates route; loading views (data: URLs) stay as they are.
-function settingsUpdatesWindowUrl(): string | null {
+// The app's Settings → General route (About / updates); loading views (data: URLs) stay as they are.
+function settingsWindowUrl(): string | null {
   return currentWindowUrl !== null && routeFromUrl(currentWindowUrl) !== null
-    ? applyRoute(currentWindowUrl, "/settings/updates")
+    ? applyRoute(currentWindowUrl, "/settings")
     : currentWindowUrl;
 }
 
@@ -939,9 +1005,9 @@ function refreshApplicationMenu(): void {
       });
       const browserWindow = getFocusedApplicationWindow();
       if (browserWindow === null) {
-        // Mac keeps running with every window closed. Settings → Updates checks when it loads.
+        // Mac keeps running with every window closed. Open Settings so the user sees the update status.
         void createApplicationWindow({
-          initialUrl: settingsUpdatesWindowUrl(),
+          initialUrl: settingsWindowUrl(),
           stateKey: null,
         });
         return;
@@ -1141,7 +1207,7 @@ function createSystemConfigSync(serverUrl: string): SystemConfigSync {
         parsed.data.entity === "system" &&
         parsed.data.changes.includes("config-changed")
       ) {
-        void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+        void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
       }
     } catch {
       return;
@@ -1152,7 +1218,7 @@ function createSystemConfigSync(serverUrl: string): SystemConfigSync {
     if (stopped) {
       return;
     }
-    const token = await callerTokenFor(serverUrl);
+    const token = await callerTokenFor(serverUrl, { fetch: serverProofFetch });
     if (stopped) {
       return;
     }
@@ -1167,11 +1233,13 @@ function createSystemConfigSync(serverUrl: string): SystemConfigSync {
     socket.addEventListener("open", () => {
       opened = true;
       socket?.send(JSON.stringify(subscribeMessage));
-      void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+      void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
     });
     socket.addEventListener("message", handleMessage);
     socket.addEventListener("close", () => {
-      if (!opened) void renewCallerToken(serverUrl, token);
+      if (!opened) {
+        void renewCallerToken(serverUrl, token, undefined, serverProofFetch);
+      }
       scheduleReconnect();
     });
     socket.addEventListener("error", () => {
@@ -1203,6 +1271,7 @@ async function refreshSystemConfig(
       return;
     }
     currentAppKeybindings = config.keybindings;
+    currentLiteMode = config.liteMode;
     currentApplicationMenuAccelerators = resolveApplicationMenuAccelerators(
       currentAppKeybindings,
     );
@@ -1293,7 +1362,7 @@ function createLocalAlertSync(serverUrl: string): SystemConfigSync {
 
   async function connect(): Promise<void> {
     if (stopped) return;
-    const token = await callerTokenFor(serverUrl);
+    const token = await callerTokenFor(serverUrl, { fetch: serverProofFetch });
     if (stopped) return;
     let opened = false;
     const HeaderWebSocket = WebSocket as unknown as new (
@@ -1308,7 +1377,9 @@ function createLocalAlertSync(serverUrl: string): SystemConfigSync {
     });
     socket.addEventListener("message", handleMessage);
     socket.addEventListener("close", () => {
-      if (!opened) void renewCallerToken(serverUrl, token);
+      if (!opened) {
+        void renewCallerToken(serverUrl, token, undefined, serverProofFetch);
+      }
       scheduleReconnect();
     });
     socket.addEventListener("error", () => {
@@ -1347,7 +1418,7 @@ function stopLocalAlertSync(): void {
 function startSystemConfigSync(serverUrl: string): void {
   systemConfigSync?.stop();
   systemConfigSync = createSystemConfigSync(serverUrl);
-  void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+  void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
 }
 
 function startRemoteSystemConfigSync(serverUrl: string): void {
@@ -1374,6 +1445,12 @@ function deliverOpenLink(url: string): void {
 
 function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
   const webContentsId = browserWindow.webContents.id;
+  (browserWindow as BrowserWindow).webContents.on("did-navigate", () => {
+    activeVoiceWebContentsIds.delete(webContentsId);
+  });
+  (browserWindow as BrowserWindow).webContents.on("render-process-gone", () => {
+    activeVoiceWebContentsIds.delete(webContentsId);
+  });
   (browserWindow as BrowserWindow).webContents.on("did-finish-load", () => {
     for (const url of pendingOpenLinks.splice(0)) {
       sendToApplicationRenderer(browserWindow as BrowserWindow, ROOM_DESKTOP_OPEN_LINK_CHANNEL, url);
@@ -1417,34 +1494,52 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
   browserWindow.on("closed", () => {
     desktopBrowserBroker?.releaseWindow(webContentsId);
     applicationWindowWebContentsIds.delete(webContentsId);
+    activeVoiceWebContentsIds.delete(webContentsId);
   });
 }
 
-async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
+/** "unverified": a program on this computer's port could not prove it is this user's Cloudroom, so it was not attached. */
+async function ensureBuiltinRuntimeAttached(): Promise<"attached" | "failed" | "unverified"> {
   if (currentRuntime !== null) {
-    return true;
+    return "attached";
   }
   if (desktopBridgePath === null || desktopUserDataPath === null) {
-    return false;
+    return "failed";
   }
 
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
+    dataDir: appDataDir(),
     serverUrl: builtinServerUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
 
   if (existingProbe.kind === "compatible") {
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
     });
-    return true;
+    return "attached";
+  }
+
+  if (existingProbe.kind === "unverified") {
+    desktopLogger.warn(
+      `[desktop] ${builtinServerUrl} answers, but ${existingProbe.reason}; not attached`,
+    );
+    return "unverified";
+  }
+
+  // Never start a second server onto a held port, and stop nothing: showThisMac offers Try again (#2806).
+  if (existingProbe.kind === "busy") {
+    desktopLogger.warn(
+      `[desktop] ${builtinServerUrl} is in use but does not answer (${existingProbe.reason}); no server started`,
+    );
+    return "failed";
   }
 
   if (existingProbe.kind === "incompatible") {
-    return false;
+    return "failed";
   }
 
   const runtime = await startOwnedRuntime({
@@ -1452,7 +1547,7 @@ async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
     serverUrl: builtinServerUrl,
     userDataPath: desktopUserDataPath,
   });
-  return runtime !== null;
+  return runtime !== null ? "attached" : "failed";
 }
 
 async function retryStartup(): Promise<void> {
@@ -1477,7 +1572,13 @@ async function retryStartup(): Promise<void> {
 }
 
 /** `useThisMac`: the chosen Mac can't be reached and the user picked "Use this Mac", so show this Mac without trying it. */
-async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean } = {}): Promise<void> {
+async function applyServerTarget({
+  useThisMac = false,
+  preopened,
+}: {
+  useThisMac?: boolean;
+  preopened?: { handle: string; opened: OpenedComputer };
+} = {}): Promise<void> {
   startupRetryUrl = null;
   desktopBrowserBrokerClient?.reconnect();
   if (serverTargetStore === null) {
@@ -1505,7 +1606,12 @@ async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean 
         `[desktop] ${target.server.name} was a getbb.app address, which no longer works — opening ${BUILTIN_SERVER_NAME}`,
       );
       await serverTargetStore.setTarget("builtin");
-    } else if (!useThisMac && (await openOtherMac(target.server.handle, isCurrent))) {
+    } else if (
+      !useThisMac &&
+      (preopened?.handle === target.server.handle
+        ? await loadOtherMac(target.server.handle, preopened.opened, isCurrent)
+        : await openOtherMac(target.server.handle, isCurrent))
+    ) {
       refreshApplicationMenu();
       return;
     } else {
@@ -1539,16 +1645,14 @@ async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean 
 async function showThisMac(isCurrent: () => boolean): Promise<boolean> {
   const attached = await ensureBuiltinRuntimeAttached();
   if (!isCurrent()) return false;
-  if (!attached) {
+  if (attached !== "attached") {
     // A failed start already shows its own error, with logs and Try again; keep it.
     if (startupRetryUrl === null) {
-      await loadStartupError({
-        details:
-          `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running.`,
-        logs: "",
-        retryable: true,
-        title: "Could not connect",
-      });
+      await loadStartupError(
+        attached === "unverified"
+          ? unverifiedServerError(builtinServerUrl)
+          : couldNotConnectError(),
+      );
     }
     return false;
   }
@@ -1638,7 +1742,7 @@ async function returnToPickedMac(handle: string): Promise<void> {
     const opened = await openOnRelay(handle);
     if (!opened.ok || computerFallback?.handle !== handle || computerFallback.chosen) return;
     desktopLogger.info(`[desktop] ${computerFallback.name} is back — showing it again`);
-    await applyServerTarget();
+    await applyServerTarget({ preopened: { handle, opened: opened.value } });
     // Back on this Mac: the page didn't load. The Switch toast takes over, so this Mac reloads at most once.
     if (computerFallback !== null) computerFallback = { ...computerFallback, chosen: true };
   } finally {
@@ -1981,6 +2085,59 @@ function installAppWindowNavigationGuard(webContents: WebContents): void {
   });
 }
 
+let showingServerProofError = false;
+let recheckingLocalServer: Promise<boolean> | null = null;
+let lastUnprovenReplyLogAt = 0;
+
+function showUnverifiedServer(): void {
+  if (quitting || showingServerProofError) return;
+  showingServerProofError = true;
+  // The server this app attached to is gone, so Try again probes the port afresh instead of reusing it.
+  if (currentRuntime?.ownership === "attached") setCurrentRuntime(null);
+  void loadStartupError(unverifiedServerError(builtinServerUrl)).finally(() => {
+    showingServerProofError = false;
+  });
+}
+
+// One check of this computer's server at a time. Only a reply with its server proof unblocks the port.
+function recheckLocalServer(): Promise<boolean> {
+  recheckingLocalServer ??= serverProofFetch(new URL("/health", builtinServerUrl), {
+    signal: AbortSignal.timeout(5_000),
+  })
+    .then(
+      (response) => {
+        void response.body?.cancel();
+        localServerGate.unblock();
+        return true;
+      },
+      () => false,
+    )
+    .finally(() => {
+      recheckingLocalServer = null;
+    });
+  return recheckingLocalServer;
+}
+
+// A reply from this computer's server port without its server proof was refused, and the gate now cancels every
+// request to the port (createLocalServerGate). In an app window that means another program may hold the port: a
+// refused page shows why at once. After any other refused reply, one check decides, and a timeout or an error keeps
+// the port blocked and shows the same error.
+function onUnprovenLocalReply(details: { resourceType: string; url: string; webContentsId?: number }): void {
+  if (Date.now() - lastUnprovenReplyLogAt > 10_000) {
+    lastUnprovenReplyLogAt = Date.now();
+    desktopLogger.warn(`[desktop] refused ${details.url}: its server could not prove it is Cloudroom; nothing more goes to it until it does`);
+  }
+  const inAppWindow =
+    details.webContentsId !== undefined && applicationWindowWebContentsIds.has(details.webContentsId);
+  if (inAppWindow && details.resourceType === "mainFrame") {
+    showUnverifiedServer();
+    return;
+  }
+  void recheckLocalServer().then((passed) => {
+    if (!passed && inAppWindow) showUnverifiedServer();
+  });
+}
+
 function permissionRequestIsAudioOnly(details: {
   mediaTypes?: Array<"video" | "audio">;
 }): boolean {
@@ -2060,16 +2217,20 @@ function getLoadingLogoSrc(): string {
   return loadingLogoSrc;
 }
 
+function createLoadingViewUrl(): string {
+  return createLocalViewUrl({
+    viewModel: {
+      kind: "loading",
+      logoSrc: getLoadingLogoSrc(),
+      title: "Opening Cloudroom",
+    },
+  });
+}
+
 async function loadLoadingView(): Promise<void> {
   roomAppLoaded = false;
   await loadWindowUrl({
-    url: createLocalViewUrl({
-      viewModel: {
-        kind: "loading",
-        logoSrc: getLoadingLogoSrc(),
-        title: "Opening Cloudroom",
-      },
-    }),
+    url: createLoadingViewUrl(),
   });
 }
 
@@ -2090,6 +2251,11 @@ async function loadStartupError(args: LoadStartupErrorArgs): Promise<void> {
 }
 
 async function loadRoomApp(serverUrl: string): Promise<void> {
+  // After a reply failed its server proof, the app loads nothing from the port until a check passes.
+  if (localServerGate.blocked && !(await recheckLocalServer())) {
+    showUnverifiedServer();
+    return;
+  }
   roomAppLoaded = true;
   await localCallerAuth.prepare(
     currentRuntime?.serverUrl ?? builtinServerUrl,
@@ -2102,7 +2268,7 @@ async function loadRoomApp(serverUrl: string): Promise<void> {
 }
 
 function shouldOpenDevTools(): boolean {
-  return process.env.BB_DESKTOP_OPEN_DEVTOOLS === "1";
+  return process.env.ROOM_DESKTOP_OPEN_DEVTOOLS === "1";
 }
 
 async function createApplicationWindow(
@@ -2131,7 +2297,7 @@ async function stopOwnedRuntime(): Promise<void> {
 
   setCurrentRuntime(null);
   try {
-    await runtime.bbProcess?.stop({
+    await runtime.roomProcess?.stop({
       killSignal: "SIGKILL",
       killTimeoutMs: OWNED_RUNTIME_KILL_TIMEOUT_MS,
       signal: "SIGTERM",
@@ -2141,6 +2307,8 @@ async function stopOwnedRuntime(): Promise<void> {
     if (runtime.userDataPath !== null) {
       await clearOwnedRuntimePidFile({ userDataPath: runtime.userDataPath });
     }
+    // On Windows SIGTERM is TerminateProcess, so the server never stops the llama-server it started.
+    await stopManagedLlamaServer().catch(() => undefined);
   }
 }
 
@@ -2164,21 +2332,28 @@ function handleBeforeQuit(event: Event): void {
 }
 
 async function finishQuit(): Promise<void> {
-  desktopBrowserBrokerClient?.stop();
-  desktopBrowserBroker?.dispose();
-  stopSystemConfigSync();
-  stopLocalAlertSync();
-  desktopUpdateService?.stop();
-  desktopAutoUpdateService?.stop();
-  idleInstall?.stop();
-  desktopBrowserViewManager?.destroyAll();
-  await desktopWindowFactory?.persistOpenWindows();
-  // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
-  if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
-    const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
-    await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+  try {
+    desktopBrowserBrokerClient?.stop();
+    desktopBrowserBroker?.dispose();
+    stopSystemConfigSync();
+    stopLocalAlertSync();
+    desktopUpdateService?.stop();
+    desktopAutoUpdateService?.stop();
+    idleInstall?.stop();
+    desktopBrowserViewManager?.destroyAll();
+    await desktopWindowFactory?.persistOpenWindows().catch((error: unknown) => {
+      desktopLogger.warn(
+        `Could not save window state during quit: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+    // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
+    if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
+      const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
+      await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+    }
+  } finally {
+    await stopOwnedRuntime();
   }
-  await stopOwnedRuntime();
 }
 
 const quitFile = () => join(app.getPath("userData"), "quit-with-agents.json");
@@ -2253,7 +2428,7 @@ async function installDownloadedUpdate(): Promise<void> {
     if (process.platform === "win32" && pendingVersion) {
       await saveWindowsUpdateMarker(
         app.getPath("userData"),
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         pendingVersion,
       ).catch((error: unknown) => {
         desktopLogger.error(`Saving the update marker failed: ${String(error)}`);
@@ -2264,7 +2439,7 @@ async function installDownloadedUpdate(): Promise<void> {
       // reasons Squirrel.Mac never installs, so the failure report carries them.
       await saveUpdateAttempt(
         attemptDir,
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         displayVersion(pendingVersion),
         { location: macAppLocation(process.execPath), needs_password: installNeedsPassword(process.execPath) },
       ).catch((error: unknown) => {
@@ -2369,6 +2544,60 @@ async function moveToApplications(): Promise<boolean> {
   return moved;
 }
 
+const isMacOrWin = process.platform === "darwin" || process.platform === "win32";
+const openAtLoginFile = (userDataPath: string) => join(userDataPath, "open-at-login");
+
+async function applyOpenAtLoginToOs(enabled: boolean, appImagePath: string): Promise<void> {
+  if (isMacOrWin) {
+    if (!updateNeedsMove) app.setLoginItemSettings({ openAtLogin: enabled });
+    return;
+  }
+  await setLinuxAutostartEntry({
+    appImagePath,
+    applicationName: DESKTOP_RELEASE_INFO.applicationName,
+    configHome: process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"),
+    dataHome: process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"),
+    desktopName: process.env.CHROME_DESKTOP,
+    enabled,
+  });
+}
+
+async function initOpenAtLogin(userDataPath: string, appImagePath: string): Promise<void> {
+  if (!app.isPackaged || DESKTOP_RELEASE_INFO.channel !== "latest" || (!isMacOrWin && appImagePath.length === 0)) return;
+  const saved = await readFile(openAtLoginFile(userDataPath), "utf8").then((t) => t.trim(), () => null);
+  try {
+    if (saved === null) {
+      await applyOpenAtLoginToOs(true, appImagePath);
+      if (!updateNeedsMove) await writeFile(openAtLoginFile(userDataPath), "1", "utf8");
+      openAtLoginState = true;
+    } else if (isMacOrWin) {
+      openAtLoginState = updateNeedsMove ? saved === "1" : app.getLoginItemSettings().openAtLogin;
+    } else {
+      if (saved === "1") await applyOpenAtLoginToOs(true, appImagePath);
+      openAtLoginState = saved === "1";
+    }
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login init failed: ${error instanceof Error ? error.message : String(error)}`);
+    openAtLoginState = saved === "1";
+  }
+}
+
+async function setOpenAtLogin(enabled: boolean): Promise<boolean> {
+  if (openAtLoginState === undefined || desktopUserDataPath === null) return false;
+  const file = openAtLoginFile(desktopUserDataPath);
+  try {
+    await applyOpenAtLoginToOs(enabled, process.env.APPIMAGE?.trim() ?? "");
+    // On macOS before Move to Applications, clearing the file on re-enable lets the first run from /Applications register it.
+    if (updateNeedsMove && enabled) await rm(file, { force: true });
+    else await writeFile(file, enabled ? "1" : "0", "utf8");
+    openAtLoginState = enabled;
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login update failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  sendDesktopInfoChanged();
+  return openAtLoginState;
+}
+
 // Shares a check that is still running, so the Updates page's own check joins it if it starts before this one ends.
 async function checkForDesktopUpdates(): Promise<void> {
   await Promise.all([
@@ -2418,6 +2647,15 @@ function registerDesktopUpdateIpc(): void {
     if (!isPrivilegedAppSender(event)) return false;
     return moveToApplications();
   });
+  ipcMain.handle(
+    ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
+    async (event, payload: unknown) => {
+      if (!isPrivilegedAppSender(event) || typeof payload !== "boolean") {
+        return openAtLoginState ?? false;
+      }
+      return setOpenAtLogin(payload);
+    },
+  );
   ipcMain.on(ROOM_DESKTOP_SET_THEME_CHANNEL, (event, payload: unknown) => {
     if (!isPrivilegedAppSender(event)) return;
     const parsed = roomDesktopThemeSchema.safeParse(payload);
@@ -2464,23 +2702,50 @@ function registerDesktopUpdateIpc(): void {
       resolveApplicationWindow(event.sender)?.close();
     }
   });
-  ipcMain.on(
+  ipcMain.on(ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    rendererAutoRefresh?.handleCheckResponse(event.sender.id, payload);
+  });
+  ipcMain.on(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "number" || !Number.isFinite(payload)) return;
+    rendererAutoRefresh?.reportFreezes(event.sender.id, payload);
+  });
+  ipcMain.on(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    recordingAppDetector?.setEnabled(payload);
+  });
+  ipcMain.on(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    if (payload) activeVoiceWebContentsIds.add(event.sender.id);
+    else activeVoiceWebContentsIds.delete(event.sender.id);
+  });
+  // Answers whether the system browser opened, so sign-in can offer the link to copy (#4251).
+  ipcMain.handle(
     ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
-    (event, payload: unknown) => {
-      if (!isPrivilegedAppSender(event)) return;
+    async (event, payload: unknown) => {
+      if (!isPrivilegedAppSender(event)) return false;
       if (typeof payload !== "string") {
-        return;
+        return false;
       }
       let parsed: URL;
       try {
         parsed = new URL(payload);
       } catch {
-        return;
+        return false;
       }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return;
+        return false;
       }
-      void shell.openExternal(parsed.toString());
+      // Windows rejects when the default https browser was uninstalled.
+      return shell.openExternal(parsed.toString()).then(
+        () => true,
+        (error: unknown) => {
+          writeDesktopLog(
+            `[desktop] could not open ${parsed.origin} in the system browser: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return false;
+        },
+      );
     },
   );
 }
@@ -2538,6 +2803,11 @@ async function startOwnedRuntime(
     return null;
   }
   await shellPathReady;
+  const bundledPiCandidate = app.isPackaged
+    ? join(process.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "pi", "dist", "bundle", "cli.js")
+    : join(app.getAppPath(), ".bundled-runtimes", "pi", "dist", "bundle", "cli.js");
+  const bundledPiCli = existsSync(bundledPiCandidate) ? bundledPiCandidate : undefined;
+  const backendLogOffsets = captureBackendLogStart();
   const roomProcess = startRoomAppProcess({
     bridgePath: args.bridgePath,
     cwd: homedir(),
@@ -2546,8 +2816,9 @@ async function startOwnedRuntime(
       [APP_SURFACE_ENV_NAME]: APP_SURFACE_DESKTOP,
       // Only the public half: the server it starts trusts this app's clicks (ADR 0260).
       [HUMAN_CLICK_PUBLIC_KEY_ENV]: humanClickSigner.publicKey,
-      BB_DESKTOP_VERSION: process.env.BB_DESKTOP_VERSION,
-      BB_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ROOM_DESKTOP_VERSION: process.env.ROOM_DESKTOP_VERSION,
+      ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ...(bundledPiCli ? { ROOM_BUNDLED_PI_CLI: bundledPiCli } : {}),
     },
     logLineLimit: PROCESS_LOG_LINE_LIMIT,
     runtime: resolveRoomAppProcessRuntime({
@@ -2558,7 +2829,7 @@ async function startOwnedRuntime(
     }),
   });
   const runtime: DesktopRuntime = {
-    bbProcess: roomProcess,
+    roomProcess,
     ownership: "spawned",
     serverUrl: args.serverUrl,
     userDataPath: args.userDataPath,
@@ -2569,7 +2840,10 @@ async function startOwnedRuntime(
     serverUrl: args.serverUrl,
     userDataPath: args.userDataPath,
   });
-  setCurrentRuntime(runtime);
+  // Owned from now on, so a crash or quit stops it. Its background clients start once its server proves itself.
+  currentRuntime = runtime;
+  refreshApplicationMenu();
+  sendDesktopInfoChanged();
   const attempt = args.attempt ?? 1;
   let ready = false;
 
@@ -2579,7 +2853,10 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: roomProcess.logs.text().split("\n").slice(-50).join("\n"), attempt });
+    // Clean exits and Windows session-end termination (0x40010004) are not crashes.
+    if (exit.code !== 0 && exit.code !== 1073807364) {
+      saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
+    }
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.
@@ -2599,6 +2876,7 @@ async function startOwnedRuntime(
 
   const raceResult = await Promise.race<StartupRaceResult>([
     waitForCompatibleServer({
+      dataDir: appDataDir(),
       intervalMs: STARTUP_POLL_INTERVAL_MS,
       serverUrl: args.serverUrl,
       timeoutMs: STARTUP_TIMEOUT_MS,
@@ -2634,6 +2912,7 @@ async function startOwnedRuntime(
 
   if (raceResult.result.kind === "compatible") {
     ready = true;
+    setCurrentRuntime(runtime);
     void resumeThreadsAfterUpdate({
       logger: desktopLogger,
       serverUrl: runtime.serverUrl,
@@ -2646,19 +2925,28 @@ async function startOwnedRuntime(
 
   await args.windowsReady;
   const logs = roomProcess.logs.text();
+  const failure = raceResult.result;
+  // Another program answered instead of the server this launch started.
+  if (failure.kind === "unverified") {
+    desktopLogger.warn(`[desktop] ${args.serverUrl} answers, but ${failure.reason}; not opened`);
+  }
   // Stop the backend before offering Try again, so a retry never meets the old one still shutting down.
   try {
     await stopOwnedRuntime();
   } finally {
-    await loadStartupError({
-      details:
-        raceResult.result.kind === "incompatible"
-          ? `Port ${args.serverUrl} is responding, but it does not look like Cloudroom: ${raceResult.result.reason}.`
-          : `Timed out waiting for Cloudroom at ${args.serverUrl}: ${raceResult.result.reason}.`,
-      logs,
-      retryable: true,
-      title: "Could not start Cloudroom",
-    });
+    await loadStartupError(
+      failure.kind === "unverified"
+        ? { ...unverifiedServerError(args.serverUrl), logs }
+        : {
+            details:
+              failure.kind === "incompatible"
+                ? `Port ${args.serverUrl} is responding, but it does not look like Cloudroom: ${failure.reason}.`
+                : `Timed out waiting for Cloudroom at ${args.serverUrl}: ${failure.reason}.`,
+            logs,
+            retryable: true,
+            title: "Could not start Cloudroom",
+          },
+    );
   }
   return null;
 }
@@ -2678,16 +2966,17 @@ function shouldAskBeforeAttaching(): boolean {
   ) {
     return false;
   }
-  if (process.env.BB_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
+  if (process.env.ROOM_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
     return false;
   }
-  return (process.env.BB_DESKTOP_APP_URL ?? "").trim().length === 0;
+  return (process.env.ROOM_DESKTOP_APP_URL ?? "").trim().length === 0;
 }
 
 async function waitForServerToStop(serverUrl: string): Promise<boolean> {
   const deadline = Date.now() + FOREIGN_RUNTIME_STOP_TIMEOUT_MS;
   while (Date.now() <= deadline) {
-    const probe = await probeRoomServer({
+    const probe = await probeLocalServer({
+      dataDir: appDataDir(),
       serverUrl,
       timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
     });
@@ -2715,8 +3004,9 @@ async function decideOnExistingServer(
     return "attach";
   }
 
+  // This app's own record, never a folder the server names.
   const details = await readForeignRuntimeDetails({
-    dataDir: probe.dataDir,
+    dataDir: appDataDir(),
     serverUrl: probe.serverUrl,
   });
   const choice = await openExistingServerDialog({
@@ -2782,10 +3072,19 @@ async function decideOnExistingServer(
 }
 
 async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
+    dataDir: appDataDir(),
     serverUrl: args.serverUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
+
+  // Never the "already running" question: Connect would open a program that could not prove it is Cloudroom.
+  if (existingProbe.kind === "unverified") {
+    await args.windowsReady;
+    desktopLogger.warn(`[desktop] ${args.serverUrl} answers, but ${existingProbe.reason}; not attached`);
+    await loadStartupError(unverifiedServerError(args.serverUrl));
+    return;
+  }
 
   if (existingProbe.kind === "compatible") {
     await args.windowsReady;
@@ -2810,7 +3109,7 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
     }
 
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
@@ -2834,6 +3133,13 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
       retryable: false,
       title: "Port conflict",
     });
+    return;
+  }
+
+  // The normal flow checks once more and shows Could not connect with Try again; a server picked meanwhile wins.
+  if (existingProbe.kind === "busy") {
+    await args.windowsReady;
+    await applyServerTarget();
     return;
   }
 
@@ -2870,7 +3176,14 @@ async function runDesktopApp(): Promise<void> {
     );
   }
   if (app.isPackaged) {
+    if (process.platform === "linux") {
+      dropStaleAppImageMountPaths(process.env);
+      // Runs before electron-updater's own install-on-quit handler, added once an update downloads.
+      app.once("quit", () => dropOwnAppImageMountPaths(process.env));
+    }
     applyPackagedDesktopRuntimeEnv({ env: process.env, homeDir: homedir() });
+    // The dev UI address is for `pnpm dev` only: a packaged app always loads its own server's page.
+    delete process.env.ROOM_DESKTOP_APP_URL;
   }
   if (process.platform === "darwin") {
     process.env.CURL_SSL_BACKEND ??= "secure-transport";
@@ -2906,7 +3219,22 @@ async function runDesktopApp(): Promise<void> {
 
   app.on("second-instance", (_event, argv) => {
     deliverArgvShareLink(argv);
-    if (desktopWindowFactory?.focusFirstWindow() === true) {
+    if (
+      desktopWindowFactory === null ||
+      updateInstallStarted ||
+      quitting ||
+      stoppingForQuit
+    ) {
+      return;
+    }
+    if (desktopWindowFactory.focusFirstWindow()) {
+      if (process.platform === "darwin" && !hideWindowsForTests) {
+        app.focus({ steal: true });
+      }
+      return;
+    }
+    // A window is already restoring or being created; avoid opening a duplicate.
+    if (desktopWindowFactory.hasOpenWindows()) {
       return;
     }
     void createApplicationWindow({
@@ -2918,7 +3246,16 @@ async function runDesktopApp(): Promise<void> {
   app.on("open-url", (event, url) => {
     event.preventDefault();
     if (url.startsWith("cloudroom://share/")) deliverOpenLink(url);
-    desktopWindowFactory?.focusFirstWindow();
+    if (updateInstallStarted || quitting || stoppingForQuit) {
+      return;
+    }
+    if (
+      desktopWindowFactory?.focusFirstWindow() === true &&
+      process.platform === "darwin" &&
+      !hideWindowsForTests
+    ) {
+      app.focus({ steal: true });
+    }
   });
   if (
     app.isPackaged &&
@@ -2939,7 +3276,7 @@ async function runDesktopApp(): Promise<void> {
       : null;
   const restartFailed =
     updateAttempt !== null &&
-    updateAttempt.from === getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+    updateAttempt.from === getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   // Squirrel.Mac cancels the install if this old version opens before it's done ("App Still Running"),
   // e.g. from the Dock right after Restart to update. Quit once and let it finish; the helper reopens whichever version is installed.
   if (
@@ -2967,7 +3304,12 @@ async function runDesktopApp(): Promise<void> {
     }
   });
   app.on("activate", () => {
-    if (desktopWindowFactory?.hasOpenWindows() === false) {
+    if (
+      !updateInstallStarted &&
+      !quitting &&
+      !stoppingForQuit &&
+      desktopWindowFactory?.hasOpenWindows() === false
+    ) {
       void createApplicationWindow({
         initialUrl: currentWindowUrl,
         stateKey: null,
@@ -2978,6 +3320,17 @@ async function runDesktopApp(): Promise<void> {
     void desktopUpdateService?.checkAfterActive();
     void desktopAutoUpdateService?.checkAfterActive();
     refreshRemoteSystemConfig?.();
+    if (
+      openAtLoginState !== undefined &&
+      !updateNeedsMove &&
+      (process.platform === "darwin" || process.platform === "win32")
+    ) {
+      const current = app.getLoginItemSettings().openAtLogin;
+      if (current !== openAtLoginState) {
+        openAtLoginState = current;
+        sendDesktopInfoChanged();
+      }
+    }
   });
   app.on("browser-window-created", (_event, browserWindow) => {
     // Tests run on developers' Macs. Hide any window that shows anyway; preload-build.test.ts fails on this log line.
@@ -3000,6 +3353,9 @@ async function runDesktopApp(): Promise<void> {
         const runtimeUrl = currentRuntime?.serverUrl ?? null;
         if (!canQuitNow(runtimeUrl, retry)) event.preventDefault();
       });
+      browserWindow.on("query-session-end", () => {
+        void desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
+      });
       browserWindow.on("session-end", allowQuitWithoutAsking);
     }
     if (desktopBrowserViewManager === null) {
@@ -3021,6 +3377,7 @@ async function runDesktopApp(): Promise<void> {
     state: createDesktopShutdownState(),
     async stopOwnedRuntime() {
       quitting = true;
+      await desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
       await stopOwnedRuntime();
     },
   });
@@ -3031,17 +3388,25 @@ async function runDesktopApp(): Promise<void> {
 
   const paths = createDesktopPathContext();
   const appImagePath = process.env.APPIMAGE?.trim() ?? "";
-  if (
-    paths.isPackaged &&
-    (process.platform === "darwin" || process.platform === "linux")
-  ) {
-    void ensureRoomCliShim({
-      appImagePath: process.platform === "linux" ? appImagePath : undefined,
-      cliPath: resolveBundledRoomCliPath(paths.appPath),
-      homeDir: homedir(),
-    })
-      .then((result) => {
-        if (result.kind !== "unchanged") {
+  if (paths.isPackaged) {
+    const cliPath = resolveBundledRoomCliPath(paths.appPath);
+    void (
+      process.platform === "win32"
+        ? ensureWindowsRoomCliShims({
+            cliPath,
+            homeDir: homedir(),
+            path: process.env.PATH,
+          })
+        : ensureRoomCliShim({
+            appImagePath:
+              process.platform === "linux" ? appImagePath : undefined,
+            cliPath,
+            homeDir: homedir(),
+          }).then((result) => [result])
+    )
+      .then((results) => {
+        for (const result of results) {
+          if (result.kind === "unchanged") continue;
           desktopLogger.info(
             `[desktop] ${result.shimPath}: ${result.kind === "skipped" ? `left alone (${result.reason})` : result.kind}`,
           );
@@ -3077,7 +3442,7 @@ async function runDesktopApp(): Promise<void> {
   const serverUrl = resolveDesktopServerUrl({ env: process.env });
   builtinServerUrl = serverUrl;
   desktopBridgePath = bridgePath;
-  const desktopVersion = getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+  const desktopVersion = getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   const desktopPlatform = resolveRoomDesktopPlatform(process.platform);
   const desktopUpdateFeedUrl = resolveDesktopUpdateFeedUrl({
     env: process.env,
@@ -3085,11 +3450,11 @@ async function runDesktopApp(): Promise<void> {
   });
   const userDataPath = app.getPath("userData");
   desktopUserDataPath = userDataPath;
-  if (app.isPackaged) {
-    await clearRendererCacheOnVersionChange(userDataPath, desktopVersion);
-  }
+  const versionChanged =
+    app.isPackaged &&
+    (await clearRendererCacheOnVersionChange(userDataPath, desktopVersion));
 
-  assertPathExists({ label: "bb-app bridge", path: bridgePath });
+  assertPathExists({ label: "room-runtime bridge", path: bridgePath });
   assertPathExists({
     label: "existing server dialog preload script",
     path: resolvedExistingServerDialogPreloadPath,
@@ -3133,6 +3498,8 @@ async function runDesktopApp(): Promise<void> {
       });
   }
 
+  await initOpenAtLogin(userDataPath, appImagePath);
+
   if (hideWindowsForTests) {
     app.dock?.hide();
   } else if (
@@ -3142,11 +3509,15 @@ async function runDesktopApp(): Promise<void> {
   ) {
     app.dock.setIcon(iconPath);
   }
-  await reapStaleOwnedRuntime({
+  const cleanup = await reapStaleOwnedRuntime({
     signal: "SIGTERM",
     timeoutMs: 5_000,
     userDataPath,
   });
+  // Kind and PID only: a process that reused the saved PID can have secrets in its command line.
+  desktopLogger.info(
+    `[desktop] Stale backend cleanup: ${"pid" in cleanup ? `${cleanup.kind} (pid ${cleanup.pid})` : cleanup.kind}`,
+  );
 
   serverTargetStore = createServerTargetStore({
     storagePath: join(userDataPath, SERVER_TARGET_FILE_NAME),
@@ -3189,13 +3560,34 @@ async function runDesktopApp(): Promise<void> {
   });
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     otherMacRequestLog.started(details);
-    localCallerAuth.beforeSendHeaders(details, callback);
+    // While the port is blocked, nothing goes to it, not even a request whose caller token was on its way.
+    if (localServerGate.blocks(details.url)) {
+      callback({ cancel: true });
+      return;
+    }
+    localServerGate.beforeSendHeaders(details);
+    localCallerAuth.beforeSendHeaders(details, (response) =>
+      callback(localServerGate.blocks(details.url) ? { cancel: true } : response),
+    );
+  });
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (localServerGate.headersReceived(details)) {
+      callback({});
+      return;
+    }
+    callback({ cancel: true });
+    // A helper port's refused reply is only dropped (createLocalServerGate).
+    if (localServerGate.blocks(details.url)) onUnprovenLocalReply(details);
   });
   session.defaultSession.webRequest.onResponseStarted((details) => otherMacRequestLog.answered(details));
-  session.defaultSession.webRequest.onErrorOccurred((details) => otherMacRequestLog.errored(details));
+  session.defaultSession.webRequest.onErrorOccurred((details) => {
+    localServerGate.finished(details.id);
+    otherMacRequestLog.errored(details);
+  });
   setInterval(() => otherMacRequestLog.tick(), otherMacRequestLog.tickMs).unref();
   // "Sign in required" from the Mac on screen: its sign-in expired or "Sign out all phones" ended it.
   session.defaultSession.webRequest.onCompleted((details) => {
+    localServerGate.finished(details.id);
     otherMacRequestLog.completed(details);
     if (details.statusCode === 401 && isRelayUrl(details.url)) {
       void relaySessionKeeper?.onSignInRequired(
@@ -3258,6 +3650,36 @@ async function runDesktopApp(): Promise<void> {
     platform: desktopPlatform,
   });
   const updateNeedsPassword = appUpdateNeedsPassword();
+  // Squirrel.Mac's own folder: ShipIt's log, ShipItState.plist, and the folder each download is unpacked into (#4305).
+  const macPackaged = process.platform === "darwin" && app.isPackaged;
+  const shipItDir = join(
+    homedir(),
+    "Library",
+    "Caches",
+    `${DESKTOP_RELEASE_INFO.appId}.ShipIt`,
+  );
+  // After an update (or a new install), the earlier downloads' folders are stale. Listed before the updater can stage.
+  const staleStaging =
+    macPackaged && versionChanged
+      ? await listShipItStaging(shipItDir, originalFs)
+      : [];
+  // ShipIt gave up on an install since this version first ran here, so it is still installed. Its log only grows,
+  // so it is read only when written since then.
+  const shipItLog = join(shipItDir, "ShipIt_stderr.log");
+  const since =
+    macPackaged && !versionChanged && !restartFailed
+      ? await stat(join(userDataPath, RENDERER_CACHE_VERSION_FILE)).then(
+          (info) => info.mtimeMs,
+          () => null,
+        )
+      : null;
+  const shipItFailed =
+    since !== null &&
+    (await stat(shipItLog).then(
+      (info) => info.mtimeMs >= since,
+      () => false,
+    )) &&
+    shipItGaveUp(await readFile(shipItLog, "utf8").catch(() => ""), since);
   if (updateNeedsMove) {
     desktopLogger.warn(
       "Cloudroom runs from the disk image, Downloads or another disk, so it can't update itself until it's moved to Applications.",
@@ -3277,7 +3699,7 @@ async function runDesktopApp(): Promise<void> {
         isPackaged: app.isPackaged,
       }),
     forceDevUpdateConfig:
-      !app.isPackaged && process.env.BB_DESKTOP_AUTO_UPDATE === "1",
+      !app.isPackaged && process.env.ROOM_DESKTOP_AUTO_UPDATE === "1",
     installNeedsPassword: updateNeedsPassword,
     logger: desktopLogger,
     platform: desktopPlatform,
@@ -3306,6 +3728,28 @@ async function runDesktopApp(): Promise<void> {
       `Restart to update didn't install ${updateAttempt.to}; offering it again.`,
     );
     desktopAutoUpdateService.markInstallFailed(updateAttempt.to);
+  } else if (shipItFailed) {
+    desktopLogger.error(
+      "Squirrel.Mac gave up installing the update after Cloudroom quit; offering it again.",
+    );
+    desktopAutoUpdateService.markInstallFailed();
+  }
+  if (staleStaging.length > 0) {
+    void removeShipItStaging(
+      shipItDir,
+      staleStaging,
+      process.execPath,
+      originalFs,
+    ).then(
+      (removed) =>
+        desktopLogger.info(
+          `Removed ${removed} of ${staleStaging.length} old Squirrel.Mac staging folders.`,
+        ),
+      (error: unknown) =>
+        desktopLogger.warn(
+          `Removing old Squirrel.Mac staging folders failed: ${String(error)}`,
+        ),
+    );
   }
   if (process.platform === "win32") {
     void takeFailedWindowsUpdate(userDataPath, desktopVersion)
@@ -3322,11 +3766,12 @@ async function runDesktopApp(): Promise<void> {
   // A password prompt or Windows installer must never pop up unattended, so skip idle and remote-window installs.
   if (process.platform !== "win32" && !updateNeedsPassword) {
     idleInstall = startIdleInstall({
-      // After a failed restart only a click (here, a browser, or a phone) tries again, never an idle Mac.
-      autoInstall: !restartFailed,
+      // After a failed install only a click (here, a browser, or a phone) tries again, never an idle Mac.
+      autoInstall: !restartFailed && !shipItFailed,
       isUpdateDownloaded: () =>
         desktopAutoUpdateService?.getInfo().updateDownloaded === true,
       systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+      isBusyNow: () => activeVoiceWebContentsIds.size > 0,
       hasRunningThreads: async () =>
         currentRuntime?.ownership === "spawned" &&
         (await runningLocalThreadIds(currentRuntime.serverUrl)).length > 0,
@@ -3343,15 +3788,19 @@ async function runDesktopApp(): Promise<void> {
       },
     });
   }
+  recordingAppDetector = createRecordingAppDetector((name) => {
+    detectedRecordingApp = name;
+    sendDesktopInfoChanged();
+  });
+  app.once("will-quit", () => recordingAppDetector?.stop());
   registerDesktopUpdateIpc();
-  if (process.platform === "darwin") {
-    startMacVitals((vitals) => {
-      macVitals = vitals;
-      sendDesktopInfoChanged();
-    }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
-  }
+  startDesktopVitals((vitals) => {
+    desktopVitals = vitals;
+    sendDesktopInfoChanged();
+  }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
     sessionDataPath: app.getPath("sessionData"),
+    isLiteMode: () => currentLiteMode,
     dispatchAppShortcut(target) {
       const browserWindow = BrowserWindow.getAllWindows().find(
         (candidate) => candidate.webContents.id === target.hostWebContentsId,
@@ -3455,6 +3904,19 @@ async function runDesktopApp(): Promise<void> {
         : null;
     },
   );
+  ipcMain.handle(
+    ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
+    (event, payload: unknown) => {
+      const parsed = roomDesktopBrowserTabRefSchema.safeParse(payload);
+      const hostWindow = BrowserWindow.fromWebContents(event.sender);
+      return parsed.success && hostWindow && isPrivilegedAppSender(event)
+        ? (desktopBrowserViewManager?.captureStill({
+            hostWindow,
+            tabId: parsed.data.tabId,
+          }) ?? null)
+        : null;
+    },
+  );
   ipcMain.on(
     ROOM_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
     (event, payload: unknown) => {
@@ -3487,15 +3949,54 @@ async function runDesktopApp(): Promise<void> {
 
   startCrashReports(
     resolveDataDirFromEnv({ env: process.env, homeDir: homedir() }),
-    getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
+  if (!hideWindowsForTests && process.env.ROOM_DISABLE_AUTO_REFRESH !== "1") {
+    rendererAutoRefresh = createRendererAutoRefresh({
+      beforeReload: (win) => desktopBrowserViewManager?.prepareWindowReload(win),
+      isQuitting: () => quitting || isSessionEnding(),
+      log: writeDesktopLog,
+      sendCheck: (win) =>
+        sendToApplicationRenderer(win, ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL, null),
+      systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+    });
+    powerMonitor.on("lock-screen", () => rendererAutoRefresh?.onPowerEvent("lock-screen"));
+    powerMonitor.on("resume", () => rendererAutoRefresh?.onPowerEvent("resume"));
+  }
+  startProcessMetricsLog(writeDesktopLog, (metrics, elapsedMs) => {
+    rendererAutoRefresh?.onMetrics(metrics);
+    // Skip gaps after sleep. Only the local backend aggregates Electron's share of total CPU.
+    if (!currentRuntime || !metrics.length || elapsedMs <= 0 || elapsedMs > 45_000) return;
+    const url = new URL("/api/v1/perf", currentRuntime.serverUrl);
+    if (!isLoopbackHostname(url.hostname)) return;
+    const cpu = metrics.reduce((sum, m) => sum + m.cpu.percentCPUUsage, 0);
+    if (!Number.isFinite(cpu) || cpu < 0) return;
+    let graphicsEnv = {};
+    try {
+      graphicsEnv = detectDesktopGraphicsEnv(app.getGPUFeatureStatus());
+    } catch {}
+    void localServerFetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", [APP_SURFACE_HEADER_NAME]: APP_SURFACE_DESKTOP },
+      body: JSON.stringify({ desktopCpuPct: Math.min(cpu, 100), elapsedMs, ...graphicsEnv }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  });
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);
       // Install before the factory loads the first URL, so no window is ever unguarded.
       installAppWindowNavigationGuard(window.webContents);
-      watchWindowCrashes(window);
+      watchWindowCrashes(window, writeDesktopLog);
+      reloadWhenRendererGone(window, {
+        // Windows shutdown and sign-out skip before-quit.
+        isQuitting: () => quitting || isSessionEnding(),
+        beforeReload: () =>
+          desktopBrowserViewManager?.prepareWindowReload(window),
+      });
+      rendererAutoRefresh?.watch(window);
       return window;
     },
   };
@@ -3523,7 +4024,7 @@ async function runDesktopApp(): Promise<void> {
       platform: process.platform,
     }),
     isQuitting() {
-      return quitting;
+      return quitting || isSessionEnding();
     },
     // Only web and mail links. A cloudroom:// link clicked in the app would come straight back to it.
     openExternalUrl(openArgs) {
@@ -3536,7 +4037,9 @@ async function runDesktopApp(): Promise<void> {
   installLogViewerIpcHandlers();
 
   refreshApplicationMenu();
-  await loadLoadingView();
+  roomAppLoaded = false;
+  startupRetryUrl = null;
+  currentWindowUrl = createLoadingViewUrl();
   const windowsReady = desktopWindowFactory.restoreSavedWindows({
     initialUrl: currentWindowUrl,
   });

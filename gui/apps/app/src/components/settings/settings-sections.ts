@@ -3,34 +3,35 @@ import {
   SETTINGS_ROUTE_PATH,
   getPluginConfigurationRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import type { PluginSettingsEntry } from "./plugin-settings-entries";
 
 export const SETTINGS_NAV_SECTIONS = [
   { icon: "UserRound", id: "account", label: "Account" },
   { icon: "ChartColumn", id: "analytics", label: "Analytics" },
+  { icon: "Star", id: "leaderboard", label: "Leaderboard" },
   { icon: "Link", id: "referrals", label: "Referrals" },
   { icon: "Settings", id: "general", label: "General" },
   { icon: "Star", id: "defaults", label: "Defaults" },
+  { icon: "SlidersHorizontal", id: "limits", label: "Limits" },
   { icon: "Cloud", id: "cloud-environment", label: "Cloud environment" },
   { icon: "Clock", id: "auto-delete", label: "Auto-delete" },
+  { icon: "MessageSquare", id: "thread-access", label: "Thread access" },
   { icon: "Bot", id: "providers", label: "Harness" },
+  { icon: "ElectricPlugs", id: "connectors", label: "Connectors" },
   { icon: "Download", id: "import", label: "Import chats" },
   { icon: "FolderOpen", id: "export", label: "Export chats" },
   { icon: "Palette", id: "appearance", label: "Appearance" },
   { icon: "SlidersHorizontal", id: "keyboard", label: "Keyboard" },
   { icon: "Browser", id: "browser", label: "Browser" },
   { icon: "File", id: "files", label: "Files" },
+  { icon: "FileText", id: "changelog", label: "Changelog" },
   { icon: "FolderGit", id: "projects", label: "Projects" },
   { icon: "Laptop", id: "machines", label: "Machines" },
-  { icon: "PackageReceive", id: "updates", label: "Updates" },
   { icon: "ElectricPlugs", id: "plugins", label: "Installed plugins" },
   { icon: "Puzzle", id: "marketplaces", label: "Plugin marketplaces" },
-  { icon: "Lock", id: "command-guard", label: "Command Guard" },
   { icon: "Bot", id: "system-prompt", label: "System prompt" },
   { icon: "Edit", id: "feature-prompts", label: "Feature prompts" },
-  { icon: "Beaker", id: "experiments", label: "Experiments" },
-  { icon: "MessageSquare", id: "community", label: "Community" },
   { icon: "Archive", id: "archived", label: "Archived threads" },
 ] as const satisfies readonly {
   icon: IconName;
@@ -89,7 +90,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     icon: "UserRound",
     id: "account",
     label: "Account",
-    members: [section("account"), section("analytics"), section("referrals")],
+    members: [section("account"), section("analytics"), section("leaderboard"), section("referrals")],
   },
   {
     icon: "Settings",
@@ -101,6 +102,8 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       section("files"),
       plugin("push-notifications", "Notifications"),
       plugin("keep-awake", "Keep Awake"),
+      plugin("streamer-mode", "Streamer mode"),
+      section("changelog"),
     ],
   },
   {
@@ -108,17 +111,17 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     id: "agents",
     label: "Agents",
     members: [
-      section("providers"),
       plugin("accounts", "Accounts"),
+      section("providers"),
       section("defaults"),
-      section("command-guard"),
-      plugin("provider-claude-code", "Claude Code"),
-      plugin("provider-codex", "Codex"),
-      plugin("provider-acp", "ACP"),
-      plugin("provider-retry", "Retry"),
-      plugin("internet-watch", "Internet"),
-      plugin("director", "Director"),
+      section("limits"),
     ],
+  },
+  {
+    icon: "ElectricPlugs",
+    id: "connectors",
+    label: "Connectors",
+    members: [section("connectors")],
   },
   {
     icon: "Edit",
@@ -135,7 +138,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     icon: "Cloud",
     id: "cloud",
     label: "Cloud",
-    members: [section("cloud-environment"), plugin("repo-sync", "RepoSync"), section("auto-delete")],
+    members: [section("cloud-environment"), plugin("repo-sync", "RepoSync"), section("auto-delete"), section("thread-access")],
   },
   {
     icon: "Laptop",
@@ -170,17 +173,22 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       section("marketplaces", "Marketplaces"),
     ],
   },
-  {
-    icon: "PackageReceive",
-    id: "updates",
-    label: "Updates",
-    members: [
-      section("updates"),
-      section("community"),
-      section("experiments"),
-    ],
-  },
 ];
+
+/** The Settings group a plugin has its own tab in, like General for Notifications. */
+export function pluginSettingsGroup(
+  pluginId: string,
+): SettingsNavGroup | undefined {
+  return SETTINGS_NAV_GROUPS.find((group) =>
+    group.members.some(
+      (member) => member.kind === "plugin" && member.id === pluginId,
+    ),
+  );
+}
+
+export function pluginHasSettingsTab(pluginId: string): boolean {
+  return pluginSettingsGroup(pluginId) !== undefined;
+}
 
 export function findSettingsNavGroup(
   activeSection: SettingsSectionId | null,
@@ -193,9 +201,8 @@ export function findSettingsNavGroup(
         : member.kind === "section" && member.id === activeSection,
     ),
   );
-  const fallbackId = activePluginId !== null ? "plugins" : "general";
   return (
-    group ?? SETTINGS_NAV_GROUPS.find((candidate) => candidate.id === fallbackId)!
+    group ?? SETTINGS_NAV_GROUPS.find((candidate) => candidate.id === "general")!
   );
 }
 
@@ -203,7 +210,7 @@ export function getSettingsGroupLinks(
   group: SettingsNavGroup,
   state: SettingsNavLinkState,
 ): SettingsNavLink[] {
-  const links = group.members.flatMap((member): SettingsNavLink[] => {
+  return group.members.flatMap((member): SettingsNavLink[] => {
     if (member.kind === "section") {
       const available = state.sections.find((entry) => entry.id === member.id);
       return available
@@ -219,7 +226,9 @@ export function getSettingsGroupLinks(
           ]
         : [];
     }
-    return state.pluginEntries.some((entry) => entry.id === member.id)
+    // A plugin that is off has no tab, except while its own page is open.
+    return state.activePluginId === member.id ||
+      state.pluginEntries.some((entry) => entry.id === member.id)
       ? [
           {
             active: state.activePluginId === member.id,
@@ -230,19 +239,4 @@ export function getSettingsGroupLinks(
         ]
       : [];
   });
-  const activePluginId = state.activePluginId;
-  if (
-    group.id === "plugins" &&
-    activePluginId !== null &&
-    !links.some((link) => link.active)
-  ) {
-    const entry = state.pluginEntries.find(({ id }) => id === activePluginId);
-    links.push({
-      active: true,
-      key: activePluginId,
-      label: entry?.label ?? activePluginId,
-      to: getPluginConfigurationRoutePath({ pluginId: activePluginId }),
-    });
-  }
-  return links;
 }

@@ -1,7 +1,7 @@
 export { experimental_THREAD_ACTION_GROUPS } from "../../../packages/plugin-sdk/src/thread-action-groups";
-import { pluginSdkAppImplementation } from "../src/lib/plugin-sdk-app-impl";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 
-export type * from "@get-bb/plugin-sdk";
+export type * from "@cloudroom/plugin-sdk";
 
 export const {
   experimental_Icon,
@@ -12,6 +12,7 @@ export const {
   experimental_FileLink,
   UrlLink,
   experimental_NewThreadComposer,
+  experimental_useThreadVoice,
   experimental_ProviderModelPicker,
   experimental_PermissionModePicker,
   experimental_BranchPicker,
@@ -23,8 +24,8 @@ export const {
   useRealtime,
   useRealtimeConnectionState,
   useSettings,
-  useBbContext,
-  useBbNavigate,
+  useRoomContext,
+  useRoomNavigate,
   experimental_useAppPanel,
   experimental_useFixedTabTarget,
   useComposer,

@@ -12,56 +12,41 @@ export interface WritePidFileRequest {
   pidPath: string;
 }
 
-function isErrorWithCode(error: Error): error is NodeJS.ErrnoException {
-  return "code" in error;
-}
+const errCode = (err: unknown): string | undefined =>
+  err instanceof Error && "code" in err
+    ? String((err as NodeJS.ErrnoException).code)
+    : undefined;
 
-function assertPositivePid(pid: number, args: RunningPidRequest): void {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    rmSync(args.pidPath, { force: true });
-    throw new Error(
-      `Invalid PID file for ${args.serviceName}: ${args.pidPath}`,
-    );
-  }
-}
-
-export async function readRunningPid(args: RunningPidRequest): Promise<number> {
-  let pidText: string;
-
+export async function readRunningPid({
+  pidPath,
+  serviceName,
+}: RunningPidRequest): Promise<number> {
+  let raw: string;
   try {
-    pidText = await readFile(args.pidPath, "utf8");
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      isErrorWithCode(error) &&
-      error.code === "ENOENT"
-    ) {
+    raw = await readFile(pidPath, "utf8");
+  } catch (err) {
+    if (errCode(err) === "ENOENT") {
       throw new Error(
-        `No running ${args.serviceName} dev supervisor found at ${args.pidPath}`,
+        `No running ${serviceName} dev supervisor found at ${pidPath}`,
       );
     }
-
-    throw error;
+    throw err;
   }
 
-  const pid = Number.parseInt(pidText.trim(), 10);
-  assertPositivePid(pid, args);
+  const pid = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    rmSync(pidPath, { force: true });
+    throw new Error(`Invalid PID file for ${serviceName}: ${pidPath}`);
+  }
 
   try {
     process.kill(pid, 0);
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      isErrorWithCode(error) &&
-      error.code === "ESRCH"
-    ) {
-      await rm(args.pidPath, { force: true });
-      throw new Error(
-        `Stale PID file for ${args.serviceName}: ${args.pidPath}`,
-      );
+  } catch (err) {
+    if (errCode(err) === "ESRCH") {
+      await rm(pidPath, { force: true });
+      throw new Error(`Stale PID file for ${serviceName}: ${pidPath}`);
     }
-
-    throw error;
+    throw err;
   }
 
   return pid;
@@ -71,7 +56,10 @@ export function removePidFileSync(pidPath: string): void {
   rmSync(pidPath, { force: true });
 }
 
-export async function writePidFile(args: WritePidFileRequest): Promise<void> {
-  await mkdir(dirname(args.pidPath), { recursive: true });
-  await writeFile(args.pidPath, `${args.pid}\n`, "utf8");
+export async function writePidFile({
+  pid,
+  pidPath,
+}: WritePidFileRequest): Promise<void> {
+  await mkdir(dirname(pidPath), { recursive: true });
+  await writeFile(pidPath, `${pid}\n`, "utf8");
 }

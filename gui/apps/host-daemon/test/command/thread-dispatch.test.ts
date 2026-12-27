@@ -9,6 +9,7 @@ import type {
   HostDaemonBridgeLaunch,
   HostDaemonCommand,
 } from "@cloudroom/host-daemon-contract";
+import { JsonRpcResponseError } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import {
   createStandaloneBuiltinCompactCommandInput,
   encodeClientTurnRequestIdNumber,
@@ -986,16 +987,17 @@ describe("thread command dispatch", () => {
     expect(fetchProjectAttachment).toHaveBeenCalledTimes(2);
     expect(harness.provisions).toEqual([]);
     expect(harness.runtimeState.startedThreadId).toBeUndefined();
-    await expect(
-      fs.stat(
-        path.join(
-          threadStorageRootPath,
-          "thread-failed-stage-attachments",
-          "Attachments",
-          "first-uploaded.txt",
-        ),
+    const firstStaged = fs.stat(
+      path.join(
+        threadStorageRootPath,
+        "thread-failed-stage-attachments",
+        "Attachments",
+        "first-uploaded.txt",
       ),
-    ).rejects.toThrow();
+    );
+    // macOS keeps it: Node has no unlinkat there, so cleanup never unlinks by path.
+    if (process.platform === "darwin") await expect(firstStaged).resolves.toBeTruthy();
+    else await expect(firstStaged).rejects.toThrow();
   });
 
   it("rejects attachment responses that do not match declared size", async () => {
@@ -2240,6 +2242,66 @@ describe("thread command dispatch", () => {
     expect(harness.runtimeState.ranTurnText).toBe("hello");
   });
 
+  it("reopens the saved session once when the agent no longer holds a thread the runtime lists (#3192)", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-lost-session" });
+    harness.threadControls.setProviderSession("thread-1", {
+      providerId: "fake",
+      providerThreadId: "provider-1",
+    });
+    const runTurn = vi.spyOn(harness.runtime, "runTurn");
+    // The Claude bridge closed the thread for a Stop the runtime gave up on.
+    runTurn.mockRejectedValueOnce(
+      new JsonRpcResponseError(
+        -32000,
+        "No active session",
+        null,
+        "no_active_session",
+      ),
+    );
+    const stopThread = vi.spyOn(harness.runtime, "stopThread");
+
+    const result = await dispatchCommand(
+      {
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        type: "turn.submit",
+        environmentId: "env-lost-session",
+        threadId: "thread-1",
+        requestId: nextClientRequestId(),
+        input: [textPromptInput("after stop")],
+        options: {
+          model: "gpt-5",
+          serviceTier: "default",
+          reasoningLevel: "medium",
+          providerOptions: {},
+          permissionMode: "full",
+          permissionScope: "full",
+          approvalReviewer: null,
+          permissionEscalation: null,
+        },
+        resumeContext: {
+          bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+          workspaceContext: { workspacePath: "/tmp/env-lost-session" },
+          projectId: "project-1",
+          providerId: "fake",
+          providerThreadId: "provider-1",
+          instructions: "Be a helpful coding agent.",
+          dynamicTools: [],
+          contributedEnv: [],
+          injectedSkillSources: [],
+          instructionMode: "append",
+        },
+        target: { mode: "start" },
+      },
+      harness.dispatchOptions(),
+    );
+
+    expect(result).toEqual({ appliedAs: "new-turn" });
+    expect(stopThread).toHaveBeenCalledTimes(1);
+    expect(harness.runtimeState.resumedProviderThreadId).toBe("provider-1");
+    expect(runTurn).toHaveBeenCalledTimes(2);
+    expect(harness.runtimeState.ranTurnText).toBe("after stop");
+  });
+
   it("re-resolves thread runtime after provider exit clears known threads", async () => {
     const exitedFake = createFakeRuntime();
     const replacementFake = createFakeRuntime();
@@ -2343,6 +2405,7 @@ describe("thread command dispatch", () => {
       {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         type: "provider.list_models",
+        env: {},
         providerId: "fake",
         cwd: "/tmp/worktree",
       },
@@ -2603,6 +2666,60 @@ describe("thread command dispatch", () => {
       message: expect.stringContaining("escapes"),
     });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects thread.start when threadStoragePath traverses a symlink outside storage root",
+    async () => {
+      const tempDir = await makeTempDir("bb-thread-storage-start-symlink-");
+      const storageRoot = path.join(tempDir, "storage");
+      const outsideDir = path.join(tempDir, "outside");
+      await fs.mkdir(storageRoot, { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+      await fs.symlink(outsideDir, path.join(storageRoot, "thr_1"));
+      const harness = createHarness();
+
+      await expect(
+        dispatchCommand(
+          {
+            bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+            type: "thread.start",
+            environmentId: "env-1",
+            threadId: "thr_1",
+            workspaceContext: {
+              workspacePath: "/tmp/env-1",
+            },
+            projectId: "project-1",
+            providerId: "fake",
+            requestId: nextClientRequestId(),
+            input: [textPromptInput("hello")],
+            options: {
+              model: "gpt-5",
+              serviceTier: "default",
+              reasoningLevel: "medium",
+              providerOptions: {},
+              permissionMode: "full",
+              permissionScope: "full",
+              approvalReviewer: null,
+              permissionEscalation: null,
+            },
+            instructions: "test",
+            dynamicTools: [],
+            contributedEnv: [],
+            injectedSkillSources: [],
+            instructionMode: "append",
+            threadStoragePath: path.join(storageRoot, "thr_1", "nested"),
+          },
+          harness.dispatchOptions({ threadStorageRootPath: storageRoot }),
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_path",
+        message: expect.stringContaining("escapes"),
+      });
+      await expect(
+        fs.lstat(path.join(outsideDir, "nested")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
 });
 
 describe("reopening a thread before a message", () => {
@@ -2672,6 +2789,80 @@ describe("reopening a thread before a message", () => {
     expect(harness.runtimeState.ranTurnText).toBe("hi");
   }, 20_000);
 
+  it("retries a fresh Cursor start its servers refused and sends the message once (#3282)", async () => {
+    const harness = createHarness();
+    const start = harness.runtime.startThread.bind(harness.runtime);
+    const runTurn = harness.runtime.runTurn.bind(harness.runtime);
+    let starts: unknown[] = [];
+    let turns = 0;
+    let onRetry = () => {};
+    let onRefusal = () => {};
+    harness.runtime.startThread = async (args) => {
+      starts.push(args.input);
+      if (starts.length === 1) {
+        onRefusal();
+        throw Object.assign(new Error("Failed to initialize session services"), {
+          reason: "agent_unreachable",
+        });
+      }
+      onRetry();
+      return start(args);
+    };
+    harness.runtime.runTurn = async (args) => {
+      turns += 1;
+      return runTurn(args);
+    };
+    const startCommand = (threadId: string) => {
+      const { resumeContext, target, type, ...submit } = submitTo("acp-cursor", threadId);
+      return { ...submit, ...resumeContext, type: "thread.start" as const };
+    };
+
+    const ok = startCommand("thread-cursor-fresh");
+    await dispatchCommand(ok, harness.dispatchOptions());
+    // The retry opens the session alone, then sends the message once.
+    expect(starts).toEqual([ok.input, undefined]);
+    expect(turns).toBe(1);
+    expect(harness.runtimeState.ranTurnText).toBe("hi");
+
+    // A Stop, archive or delete, a dropped server session or the deadline
+    // while the retry opens, or before it: never sent.
+    let ended = false;
+    const session = new AbortController();
+    const gates = [
+      { cause: "stop-or-archive", arrive: () => (ended = true) },
+      { cause: "deleted-before-retry", before: () => (ended = true) },
+      { cause: "dropped", arrive: () => session.abort() },
+      {
+        cause: "deadline",
+        arrive: () => {
+          const late = Date.now() + 4 * 60_000;
+          vi.spyOn(Date, "now").mockImplementation(() => late);
+        },
+      },
+    ];
+    for (const { cause, arrive, before } of gates) {
+      starts = [];
+      onRetry = arrive ?? (() => {});
+      onRefusal = before ?? (() => {});
+      const threadId = `thread-cursor-${cause}`;
+      await expect(
+        dispatchCommand(startCommand(threadId), {
+          ...harness.dispatchOptions(),
+          isThreadEnded: () => ended,
+          ...(cause === "dropped" ? { sessionSignal: session.signal } : {}),
+        }),
+      ).rejects.toMatchObject({ message: expect.stringContaining("not sent") });
+      expect(turns).toBe(1);
+      if (before) {
+        expect(starts).toHaveLength(1);
+      } else {
+        expect(harness.runtimeState.stoppedThreadId).toBe(threadId);
+      }
+      ended = false;
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
+
   it("names the agent and the internet after 3 minutes of retries", async () => {
     const { harness } = harnessWithFailingResumes(Infinity);
     let now = Date.now();
@@ -2721,6 +2912,33 @@ describe("reopening a thread before a message", () => {
       code: "stopped_before_send",
       message: "Stopped before Antigravity started. Your message was not sent.",
     });
+    expect(harness.runtimeState.ranTurnText).toBeUndefined();
+  });
+
+  it("aborts turn.submit without running a turn when the session closes mid-reopen", async () => {
+    const harness = createHarness();
+    const resume = harness.runtime.resumeThread.bind(harness.runtime);
+    const session = new AbortController();
+    let releaseResume!: () => void;
+    const resumeEntered = new Promise<void>((resolve) => {
+      harness.runtime.resumeThread = async (args) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseResume = done;
+        });
+        return resume(args);
+      };
+    });
+
+    const pending = dispatchCommand(submitTo("claude-code", "thread-dropped"), {
+      ...harness.dispatchOptions(),
+      sessionSignal: session.signal,
+    });
+    await resumeEntered;
+    session.abort(new Error("Server session closed"));
+    releaseResume();
+
+    await expect(pending).rejects.toMatchObject({ code: "session_closed" });
     expect(harness.runtimeState.ranTurnText).toBeUndefined();
   });
 });

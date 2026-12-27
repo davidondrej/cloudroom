@@ -15,7 +15,7 @@ import { AppCommandProvider } from "@/components/commands/AppCommandProvider";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   FollowUpPromptBox,
   type FollowUpSubmitMode,
@@ -297,9 +297,6 @@ function createFollowUpPromptBoxProps(
         suggestions: [],
         isLoading: false,
         isError: false,
-        hasMore: false,
-        isLoadingMore: false,
-        loadMore: vi.fn(),
         onQueryChange: vi.fn(),
       },
     },

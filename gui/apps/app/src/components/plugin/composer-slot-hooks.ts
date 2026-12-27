@@ -1,80 +1,62 @@
 import { useMemo, useSyncExternalStore } from "react";
-import type { PluginComposerScope } from "@get-bb/plugin-sdk";
+import type { PluginComposerScope } from "@cloudroom/plugin-sdk";
 import {
   resolveComposerActions,
   resolveComposerBanners,
   resolveComposerDraftObservers,
   resolveComposerEditorEffects,
   resolveComposerPlusMenuItems,
-} from "@/lib/plugin-slot-resolvers";
+  resolveComposerPopups,
+  resolveComposerSendMenuItems,
+} from "@/lib/plugins/resolvers";
 import {
   EMPTY_PLUGIN_SLOT_SNAPSHOT,
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginComposerCustomizationSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 
-type ComposerScopeKind = PluginComposerScope["kind"] | null;
+type ScopeKind = PluginComposerScope["kind"];
 
-type ComposerRegistrations = readonly PluginComposerCustomizationSlot[];
-
-function useComposerCustomizationRegistrations(): ComposerRegistrations {
-  return useSyncExternalStore(
-    subscribePluginSlots,
-    () => getPluginSlotSnapshot().composerCustomizations,
-    () => EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations,
-  );
-}
-
-function useResolvedComposerSlot<T>(
-  scopeKind: ComposerScopeKind,
+/** What plugins add to one kind of composer. Null: this composer shows nothing of theirs. */
+function createContributionHook<Contributions>(
   resolve: (
-    registrations: ComposerRegistrations,
-    kind: PluginComposerScope["kind"],
-  ) => T,
-  empty: () => T,
-): T {
-  const registrations = useComposerCustomizationRegistrations();
-  return useMemo(
-    () => (scopeKind === null ? empty() : resolve(registrations, scopeKind)),
-    [empty, registrations, resolve, scopeKind],
-  );
-}
-
-const emptyList = () => [];
-
-function resolveComposerEditor(
-  registrations: ComposerRegistrations,
-  kind: PluginComposerScope["kind"],
+    slots: readonly PluginComposerCustomizationSlot[],
+    scopeKind: ScopeKind,
+  ) => Contributions,
 ) {
-  return {
-    effects: resolveComposerEditorEffects(registrations, kind),
-    observers: resolveComposerDraftObservers(registrations, kind),
+  const nothing = resolve([], "thread");
+  return function useContributions(scopeKind: ScopeKind | null): Contributions {
+    const slots = useSyncExternalStore(
+      subscribePluginSlots,
+      () => getPluginSlotSnapshot().composerCustomizations,
+      () => EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations,
+    );
+    return useMemo(
+      () => (scopeKind === null ? nothing : resolve(slots, scopeKind)),
+      [scopeKind, slots],
+    );
   };
 }
 
-const emptyComposerEditor = () => ({ effects: [], observers: [] });
-
-export function useResolvedComposerActions(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(scopeKind, resolveComposerActions, emptyList);
-}
-
-export function useResolvedComposerBanners(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(scopeKind, resolveComposerBanners, emptyList);
-}
-
-export function useResolvedComposerPlusMenuItems(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(
-    scopeKind,
-    resolveComposerPlusMenuItems,
-    emptyList,
-  );
-}
-
-export function useResolvedComposerEditor(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(
-    scopeKind,
-    resolveComposerEditor,
-    emptyComposerEditor,
-  );
-}
+export const useResolvedComposerActions = createContributionHook(
+  resolveComposerActions,
+);
+export const useResolvedComposerBanners = createContributionHook(
+  resolveComposerBanners,
+);
+export const useResolvedComposerPlusMenuItems = createContributionHook(
+  resolveComposerPlusMenuItems,
+);
+export const useResolvedComposerSendMenuItems = createContributionHook(
+  resolveComposerSendMenuItems,
+);
+export const useResolvedComposerPopups = createContributionHook(
+  resolveComposerPopups,
+);
+export const useResolvedComposerEditor = createContributionHook(
+  (slots, scopeKind) => ({
+    effects: resolveComposerEditorEffects(slots, scopeKind),
+    observers: resolveComposerDraftObservers(slots, scopeKind),
+  }),
+);

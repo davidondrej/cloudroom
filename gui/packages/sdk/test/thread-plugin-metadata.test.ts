@@ -2,8 +2,8 @@ import type { JsonObject } from "@cloudroom/domain";
 import { describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
 import { createRoomSdk } from "../src/core.js";
-import type { FetchImplementation } from "../src/response.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import type { FetchImplementation } from "../src/http.js";
+import { createHttpTransport } from "../src/http.js";
 
 interface RecordedRequest {
   url: string;

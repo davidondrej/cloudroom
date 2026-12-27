@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import semver from "semver";
+import * as semver from "@cloudroom/domain/semver";
 import {
   createConnection,
   createEnvironment,
@@ -175,7 +175,7 @@ describe("plugin service", () => {
     const rootDir = await writePlugin(workDir, {
       name: "bb-plugin-greeter",
       serverSource: `
-        import type { BbPluginApi } from "@get-bb/plugin-sdk";
+        import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
         export default function plugin(bb: any) {
           (globalThis as any).__greeterLoads = ((globalThis as any).__greeterLoads ?? 0) + 1;
           bb.log.info("hello from greeter");
@@ -818,7 +818,9 @@ describe("plugin service", () => {
 
     await tracked.start();
 
-    expect(captured.filter((event) => event.name === "plugin_installed")).toEqual([]);
+    expect(
+      captured.filter((event) => event.name === "plugin_installed"),
+    ).toEqual([]);
     expect(
       tracked.list().find((entry) => entry.id === "reconciled")?.status,
     ).toBe("running");
@@ -1278,7 +1280,7 @@ describe("plugin service", () => {
 
     await service.installPath(managedRoot);
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
+      expect.stringContaining("Cloudroom-managed workspace"),
     );
   });
 
@@ -1297,7 +1299,7 @@ describe("plugin service", () => {
 
     await service.installPath(checkoutRoot);
     expect(warnSpy).not.toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
+      expect.stringContaining("Cloudroom-managed workspace"),
     );
   });
 
@@ -1316,8 +1318,38 @@ describe("plugin service", () => {
 
     await service.installPath(ownedRoot);
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
+      expect.stringContaining("Cloudroom-managed workspace"),
     );
+  });
+
+  it("does not start a plugin disabled while reload-all is in progress", async () => {
+    const slowDir = await writePlugin(workDir, {
+      name: "bb-plugin-aaa-slow",
+      serverSource: `export default function plugin(bb) {
+        bb.background.service("slow", {
+          start(signal) {
+            return new Promise((resolve) => {
+              signal.addEventListener("abort", () => setTimeout(resolve, 150), { once: true });
+            });
+          },
+        });
+      }`,
+    });
+    const peerDir = await writePlugin(workDir, {
+      name: "bb-plugin-zzz-peer",
+      serverSource: `export default function plugin() {}`,
+    });
+    await service.installPath(slowDir);
+    await service.installPath(peerDir);
+
+    const reloading = service.reload();
+    const disabling = service.setEnabled("zzz-peer", false);
+    await Promise.all([reloading, disabling]);
+
+    const entry = service.list().find((plugin) => plugin.id === "zzz-peer");
+    expect(entry?.enabled).toBe(false);
+    expect(entry?.status).toBe("disabled");
+    expect(service.getApi("zzz-peer")).toBeUndefined();
   });
 });
 

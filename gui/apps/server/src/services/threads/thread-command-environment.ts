@@ -6,7 +6,10 @@ import type { EnvironmentRow } from "@cloudroom/db";
 import type { Thread } from "@cloudroom/domain";
 import { threadHasProviderSession, type DbConnection } from "@cloudroom/db";
 import type { WorkSessionDeps } from "../../types.js";
-import { restoreParkedWorktree } from "../environments/environment-engine.js";
+import {
+  assertWorktreeCheckout,
+  restoreParkedWorktree,
+} from "../environments/environment-engine.js";
 import { requireEnvironment } from "../lib/entity-lookup.js";
 import {
   goneThreadEnvironmentDetails,
@@ -72,6 +75,7 @@ export async function requireThreadCommandEnvironment(
     if (goneDetails && environment.environmentProviderId === null) {
       throwThreadEnvironmentUnavailable(goneDetails);
     }
+    assertWorktreeCheckout(deps, environment);
     const admission = { ...environment, threadId: args.thread.id };
     if (args.waitForPathClaim === true) {
       await waitForEnvironmentPathAvailable(deps, admission);

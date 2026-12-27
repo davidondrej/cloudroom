@@ -1,6 +1,11 @@
-import { COMPUTER, maskStoredShellEnvValues } from "@cloudroom/domain";
+import { readRegularFile } from "@cloudroom/config/chat-file-copies";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, isStoredFile, maskStoredShellEnvValues, serviceTierSchema } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { BlockList } from "node:net";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   and,
   asc,
@@ -21,41 +26,53 @@ import {
   getEnvironment,
   getProject,
   getThread,
+  getThreadSpeed,
   listNonDeletedChildThreads,
   listQueuedThreadMessages,
   queuedThreadMessages,
+  threadHasProviderSession,
   threads,
 } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
 import type { PromptInput, Thread } from "@cloudroom/domain";
+import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../../errors.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   restoreParkedWorktree,
-  shortenWorktreeRetirement,
+  startTeleportedWorktreeWait,
 } from "../environments/environment-engine.js";
 import {
   getLastExecutionOptions,
   getLastProviderThreadId,
 } from "../threads/thread-events.js";
+import {
+  loadMergedJournalEventRows,
+  rehydrateThreadJournalToSqlite,
+} from "../threads/history-timeline.js";
 import { pendingImportFork } from "../threads/thread-fork-history.js";
 import { stopThreadForCurrentState } from "../threads/thread-lifecycle.js";
 import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../threads/background-task-reconciliation.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-config.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
+import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
-import { homeFolder, planProjectCopy } from "./project-copy.js";
+import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
+import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
+import { scrub } from "./setup-telemetry.js";
 import {
   CloudroomError,
+  type CloudroomClient,
   type TeleportManifest,
   type TeleportStatus,
 } from "./client.js";
 import {
   binding,
+  command,
   pendingTeleports,
   saveBinding,
   saveTeleportProgress,
@@ -106,6 +123,11 @@ type Harness = (typeof HARNESSES)[keyof typeof HARNESSES];
 function harnessOf(providerId: string): Harness | undefined {
   return HARNESSES[providerId as keyof typeof HARNESSES];
 }
+export function assertTeleportAllowed(thread: Thread | null): void {
+  if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
+    throw new ApiError(409, "teleport_unavailable", DIRECTOR_TELEPORT_MESSAGE);
+}
+
 const blocksTeleport = (deps: AppDeps, child: Thread) =>
   child.executionTarget === "cloud" &&
   !child.archivedAt &&
@@ -131,11 +153,92 @@ export function teleports(deps: AppDeps): Teleport {
   return service;
 }
 
+// A custom Pi provider can point to a server that stays on the user’s network.
+const localNetworks = [
+  ["0.0.0.0", 32], ["127.0.0.0", 8], ["10.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["169.254.0.0", 16],
+  ["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10],
+] as const;
+const localAddresses = new BlockList();
+for (const [address, prefix] of localNetworks)
+  localAddresses.addSubnet(address, prefix, address.includes(":") ? "ipv6" : "ipv4");
+
+async function localPiEndpoint(provider: string) {
+  if (provider === "uncensored" || provider === "cloudroom") return false; // The sandbox supplies these providers itself.
+  const home = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  const file = await readRegularFile(join(home, "models.json"), 4 * 1024 * 1024);
+  if (!file) return false;
+  let host;
+  try {
+    const url = JSON.parse(file.toString())?.providers?.[provider]?.baseUrl;
+    if (typeof url !== "string") return false;
+    host = new URL(url).hostname.replace(/^\[|\]$|\.$/gu, "");
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  const addresses = await Promise.race([
+    lookup(host, { all: true }).catch(() => []),
+    delay(2000, [], { ref: false }),
+  ]);
+  return addresses.some(({ address, family }) => localAddresses.check(address, family === 6 ? "ipv6" : "ipv4"));
+}
+
+// Path segments Core refuses (EXCLUDED in core/src/sync/files.py).
+const CORE_EXCLUDED = new Set([".git", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".next", ".turbo", ".pnpm-store", "target", ".DS_Store", ".cloudroom-imported"]);
+
+/** A project in a subfolder of its repo (#626): its mentioned files go under that subfolder in a Cloud clone, stay as they
+ *  are in a whole-folder upload, and are left out while the Cloud folder is empty, since this Teleport's copy then brings
+ *  every untracked file, wherever its clone lands. A subfolder Core refuses leaves them here, listed as unavailable. */
+async function mentionedFiles<File extends { kind: string; path: string }>(deps: AppDeps, client: CloudroomClient, projectId: string, folder: string, captured: File[], unavailable: string[] = []): Promise<{ files: File[]; omitted: string[] }> {
+  const omitted = [...unavailable];
+  const place = await clonePlace(folder, await projectRepository(deps, projectId, folder));
+  const holds = place && (await cloudFolder(client, workspaceId(projectId)).catch(() => null))?.holds;
+  if (!place || holds === "files") return { files: captured, omitted };
+  const refused = place.prefix.split("/").some((part) => CORE_EXCLUDED.has(part) || part.startsWith(".cloudroom-sync-"));
+  const files = captured.flatMap((file) => {
+    if (file.kind !== "project") return [file];
+    if (holds !== "git") return [];
+    if (!refused) return [{ ...file, path: place.prefix + file.path }];
+    omitted.push(file.path);
+    return [];
+  });
+  return { files, omitted };
+}
+
 class Teleport {
   private readonly active = new Map<string, Promise<void>>();
   // Checks running in this process. Recovery only drops checks a restart interrupted.
   private readonly checking = new Set<string>();
+  private readonly steps = new Map<string, string>();
   constructor(private readonly deps: AppDeps) {}
+  private report(
+    threadId: string,
+    outcome: "ok" | "failed" | "cancelled",
+    info: { id?: string; step?: string; error?: unknown; startedAt?: number } = {},
+  ) {
+    const provider = getThread(this.deps.db, threadId)?.providerId ?? "unknown";
+    const started = info.startedAt ?? (info.id ? command(this.deps.db, info.id)?.createdAt : undefined);
+    const ms = started ? Math.max(0, Date.now() - started) : undefined;
+    const code = outcome === "failed" ? telemetryErrorCode(info.error) : null;
+    const message = info.error instanceof Error ? info.error.message : info.error ? String(info.error) : null;
+    if (outcome === "ok") {
+      this.deps.logger.info({ threadId, transferId: info.id, direction: "to_cloud", provider, ms }, "Teleport to Cloud completed");
+    } else {
+      this.deps.logger.warn({ threadId, transferId: info.id, direction: "to_cloud", provider, outcome, step: info.step, code, ms, error: message }, "Teleport to Cloud ended");
+    }
+    this.deps.telemetry.capture({
+      name: "teleport",
+      properties: {
+        direction: "to_cloud",
+        provider,
+        outcome,
+        step: outcome === "ok" ? null : (info.step ?? null),
+        code,
+        ...(ms !== undefined ? { ms } : {}),
+        error_message: outcome === "ok" ? null : scrub(message),
+      },
+    });
+  }
   private save(state: State): void {
     this.deps.db
       .update(cloudroomCommands)
@@ -178,20 +281,47 @@ class Teleport {
     retry = false,
   ) {
     const harness = harnessOf(providerId)!;
-    const separator = execution.model.indexOf("/");
-    const check = async () => (
-      await cloudroom(this.deps).teleportClient(threadId)
-    ).checkTeleport({
-      harness,
-      model:
-        harness === "pi" && separator > 0
-          ? execution.model.slice(separator + 1)
-          : execution.model,
-      reasoning: execution.reasoning,
-      service_tier: execution.serviceTier,
-    });
+    const check = async () => {
+      const { model, reasoning, serviceTier } = execution;
+      const settings = { harness, model, reasoning, service_tier: serviceTier };
+      const pi = harness === "pi";
+      const named = pi || (harness === "opencode" && model.includes("/"));
+      const unavailable = { ok: false, code: "model_unavailable", error: `Cloud ${harness} does not offer ${model}.` } as const;
+      const [provider] = model.split("/");
+      if (named && isLocalProviderId(provider)) return unavailable;
+      if (pi && provider && await localPiEndpoint(provider)) return unavailable;
+
+      const client = await cloudroom(this.deps).teleportClient(threadId);
+      if (!named) return client.checkTeleport(settings);
+      const capabilities = capabilitiesSchema.parse(await client.capabilities(undefined, { harness }));
+      const profile = harnessProfile(capabilities, harness);
+      // Core names the missing harness itself.
+      if (!profile) return client.checkTeleport(settings);
+      if (!pi) {
+        // OpenCode keeps its full provider/model ID and can run without a catalog.
+        if (profile.models && !profile.models.some((row) => row.model === model)) return unavailable;
+        return client.checkTeleport(settings);
+      }
+
+      let pick;
+      try {
+        pick = coreModel(harness, model, capabilities);
+      } catch (error) {
+        if (error instanceof ApiError) return unavailable;
+        throw error;
+      }
+      if (profile.teleport_provider) return client.checkTeleport({ ...settings, ...pick });
+      // Older Cores reject a provider field and check only effort. `/v1/vm/run` can't see the keys saved in
+      // Cloud environment settings, so without a catalog the local-provider check above is the only gate.
+      if (profile.models && !profile.models.some((row) => row.model === model || (row.model === pick.model && (!pick.provider || profile.provider === pick.provider)))) return unavailable;
+      return client.checkTeleport({ ...settings, model: pick.model });
+    };
     // The check changes nothing, so a sandbox found asleep at its saved address is woken and checked once more (#1840).
     const result = await check().catch((error: unknown) => {
+      // A thread back from Cloud keeps its old sandbox, which an archive since (say, from another device) may have
+      // closed. That archive may be deliberate, so it stays: say why instead of "This thread is archived" (#4584).
+      if (error instanceof CloudroomError && error.code === "sandbox_archived" && !binding(this.deps.db, threadId))
+        throw new ApiError(409, "sandbox_archived", `${retry ? "Retry did not start." : "Teleport did not start; this thread stays local."} Its old Cloud sandbox was archived, so Teleport can't reuse it. Start a new Cloud thread for the next part of the work.`);
       if (!cloudroom(this.deps).forgetTeleportSandbox(threadId, error)) throw error;
       return check();
     });
@@ -237,18 +367,12 @@ class Teleport {
     threadId: string,
     choice?: { model: string; reasoning: string },
   ): Promise<TeleportProgress> {
+    const startedAt = Date.now();
     try {
       return await this.start(threadId, choice);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.deps.logger.warn(
-        {
-          threadId,
-          code: error instanceof ApiError ? error.body.code : undefined,
-          error: message,
-        },
-        "Teleport did not start",
-      );
+      this.report(threadId, "failed", { step: "preflight", error, startedAt });
       if (error instanceof ApiError) throw error;
       // Cloud and network errors would otherwise reach the user as "Internal server error".
       throw new ApiError(
@@ -263,9 +387,12 @@ class Teleport {
     choice?: { model: string; reasoning: string },
   ) {
     const thread = getThread(this.deps.db, threadId);
+    assertTeleportAllowed(thread);
     const environment = thread?.environmentId
       ? getEnvironment(this.deps.db, thread.environmentId)
       : null;
+    if (thread?.executionTarget === "cloud" && !thread.archivedAt && !thread.deletedAt)
+      throw new ApiError(409, "teleport_unavailable", "This thread is already in Cloud.");
     if (
       !thread ||
       thread.executionTarget === "cloud" ||
@@ -286,11 +413,14 @@ class Teleport {
         "teleport_unavailable",
         `This thread's folder, ${environment.path}, is a home folder or holds one, so it would carry other projects' files and secrets to the cloud. Open a project folder instead, then Teleport.`,
       );
+    // Cursor goes to Local but not back yet (ADR 0260), so say so instead of only listing the others (#4395).
     if (!harnessOf(thread.providerId) || thread.providerId === "acp-cursor")
       throw new ApiError(
         409,
         "teleport_unavailable",
-        "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
+        thread.providerId === "acp-cursor"
+          ? `Cursor threads can't Teleport to Cloud yet, so this thread stays on this ${HERE}. Start a new Cloud thread to keep working in Cloud.`
+          : "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
       );
     const all = [thread];
     for (let i = 0; i < all.length; i++)
@@ -300,6 +430,23 @@ class Teleport {
         if (child.executionTarget !== "cloud") all.push(child);
         else if (blocksTeleport(this.deps, child)) throw openCloudChild(child);
       }
+    // Restore migrated Local history journals into SQLite so model lookup, size check, goals, and children see complete history.
+    for (const source of all) {
+      if (
+        this.deps.historyStore?.hasHistory(source.id) &&
+        !rehydrateThreadJournalToSqlite(
+          this.deps.db,
+          source.id,
+          this.deps.historyStore,
+        )
+      ) {
+        throw new ApiError(
+          409,
+          "teleport_unavailable",
+          `Local history journal for ${source.title ?? source.id} could not be verified. Nothing was transferred or deleted.`,
+        );
+      }
+    }
     // Archived children the agent ever worked in: any item besides the user's own messages, in one read.
     const archived = all.flatMap((source) =>
       source.archivedAt ? [source.id] : [],
@@ -368,7 +515,10 @@ class Teleport {
             ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
             : !nativeId && pendingImportFork(this.deps.db, source.id)
               ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
-              : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
+              : !nativeId && threadHasProviderSession(this.deps.db, source.id)
+                ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
+                  `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
+                : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
       );
     });
     const last = getLastExecutionOptions(this.deps, threadId);
@@ -381,7 +531,7 @@ class Teleport {
     const execution = {
       model: choice?.model ?? last.model,
       reasoning: choice?.reasoning ?? last.reasoningLevel ?? "none",
-      serviceTier: last.serviceTier ?? "default",
+      serviceTier: getThreadSpeed(this.deps.db, threadId) ?? last.serviceTier ?? "default",
     };
     const queuedRows = sessions.flatMap((source) =>
       listQueuedThreadMessages(this.deps.db, source.threadId),
@@ -475,6 +625,7 @@ class Teleport {
   ): Promise<TeleportProgress> {
     const existing = teleportProgress(this.deps.db, threadId);
     if (existing && existing.phase !== "cancelled") {
+      assertTeleportAllowed(getThread(this.deps.db, threadId));
       if (existing.owner !== threadId)
         throw new ApiError(
           409,
@@ -602,7 +753,8 @@ class Teleport {
         for (const part of input)
           if (
             ["localImage", "localFile"].includes(part.type) &&
-            typeof part.path === "string"
+            typeof part.path === "string" &&
+            !isStoredFile(part)
           )
             attachments.add(
               isAbsolute(part.path)
@@ -736,6 +888,9 @@ class Teleport {
     keepBinding = false,
     error?: string,
   ) {
+    const previous = teleportProgress(this.deps.db, state.threadId);
+    const step = this.steps.get(state.id) ?? previous?.phase;
+    this.steps.delete(state.id);
     this.deps.db.transaction((tx) => {
       for (const source of state.sessions) {
         if (teleportProgress(tx, source.threadId)?.id !== state.id) continue;
@@ -758,6 +913,9 @@ class Teleport {
           )
           .run();
     });
+    if (previous?.phase !== "cancelled") {
+      this.report(state.threadId, "cancelled", { id: state.id, step, error });
+    }
     this.notify(state.threadId);
   }
   recover(): void {
@@ -849,10 +1007,14 @@ class Teleport {
           phase: transient ? progress.phase : "error",
           error: message.slice(0, 2000),
         });
-        this.deps.logger.warn(
-          { threadId, transferId: id, error: message },
-          transient ? "Teleport retrying" : "Teleport paused",
-        );
+        if (transient) {
+          this.deps.logger.warn(
+            { threadId, transferId: id, step: this.steps.get(id) ?? progress.phase, error: message },
+            "Teleport retrying",
+          );
+        } else {
+          this.report(threadId, "failed", { id, step: this.steps.get(id) ?? progress.phase, error });
+        }
         this.notify(threadId);
       })
       .catch((error: unknown) =>
@@ -861,12 +1023,16 @@ class Teleport {
           "Teleport failure handling failed",
         ),
       )
-      .finally(() => this.active.delete(threadId));
+      .finally(() => {
+        this.steps.delete(id);
+        this.active.delete(threadId);
+      });
     this.active.set(threadId, work);
   }
   private async run(id: string) {
     let state = this.load(id);
     if (!state.stopped) {
+      this.steps.set(id, "stop");
       await Promise.all(
         state.sessions.map((source) => {
           const thread = getThread(this.deps.db, source.threadId);
@@ -893,6 +1059,7 @@ class Teleport {
       this.finishCancellation(state);
       return;
     }
+    this.steps.set(id, "capabilities");
     const client = await cloudroom(this.deps).teleportClient(state.threadId);
     const capability = await client.capabilities();
     if (capability.teleport !== true)
@@ -902,6 +1069,7 @@ class Teleport {
         "Update the cloud core before using Teleport. The local task is stopped and preserved.",
       );
     if (!state.manifest) {
+      this.steps.set(id, "capture");
       const rows = state.sessions.flatMap((source) =>
         this.deps.db
           .select()
@@ -926,8 +1094,10 @@ class Teleport {
           "A queued message selects a different model. Cancel Teleport and align the queued models first; Cloud keeps one model per thread.",
         );
       state.queuedIds = rows.map((row) => row.id);
-      state.queuedDisplay = rows.map(
-        (row) => JSON.parse(row.content) as PromptInput[],
+      state.queuedDisplay = await Promise.all(
+        rows.map((row) =>
+          withPluginContext(JSON.parse(row.content) as PromptInput[]),
+        ),
       );
       state.queued = rows.map((row, index) => {
         const prompt = promptPayload(
@@ -1045,20 +1215,30 @@ class Teleport {
           threadId: source.threadId,
           title: getThread(this.deps.db, source.threadId)?.title,
           harness: source.harness,
-          events: this.deps.db
-            .select({
-              sequence: events.sequence,
-              type: events.type,
-              data: events.data,
-            })
-            .from(events)
-            .where(eq(events.threadId, source.threadId))
-            .orderBy(asc(events.sequence))
-            .all()
-            .map((row) => ({
-              ...row,
-              data: maskStoredShellEnvValues(row.type, JSON.parse(row.data)),
-            })),
+          events: (this.deps.historyStore?.hasHistory(source.threadId)
+            ? loadMergedJournalEventRows(
+                this.deps.db,
+                source.threadId,
+                this.deps.historyStore,
+              ).rows.map((row) => ({
+                sequence: row.sequence,
+                type: row.type,
+                data: row.data,
+              }))
+            : this.deps.db
+                .select({
+                  sequence: events.sequence,
+                  type: events.type,
+                  data: events.data,
+                })
+                .from(events)
+                .where(eq(events.threadId, source.threadId))
+                .orderBy(asc(events.sequence))
+                .all()
+          ).map((row) => ({
+            ...row,
+            data: maskStoredShellEnvValues(row.type, JSON.parse(row.data)),
+          })),
         })),
         queued: state.queuedDisplay,
         goals,
@@ -1116,6 +1296,7 @@ class Teleport {
       });
       const thread = getThread(this.deps.db, state.threadId)!;
       const project = getProject(this.deps.db, thread.projectId)!;
+      const { files, omitted } = await mentionedFiles(this.deps, client, thread.projectId, state.workspacePath, capture.files, capture.omitted);
       const separator = state.model.indexOf("/");
       const provider =
         thread.providerId === "pi" && separator > 0
@@ -1143,8 +1324,15 @@ class Teleport {
                   .stripAiCoAuthorsEnabled,
               }
             : {}),
+          ...(capability.codex_context_window === true &&
+          getAppSettings(this.deps.db).codexContextWindow !== null
+            ? {
+                codex_context_window: getAppSettings(this.deps.db)
+                  .codexContextWindow!,
+              }
+            : {}),
           ...(capability.system_prompt === true
-            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud") }
+            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud", { ownCore: !cloudroom(this.deps).teleportUrl(state.threadId).startsWith(SANDBOX_PREFIX), free: cloudroom(this.deps).sandboxes.currentPlan() === "free" }) }
             : {}),
           // Core gives the agent's shells ROOM_THREAD_ID and ROOM_PROJECT_ID, like Local (#199).
           ...(capability.room_ids === true
@@ -1156,13 +1344,14 @@ class Teleport {
               .replace(/[^a-zA-Z0-9_.-]/g, "-")
               .replace(/^\.+/, "")
               .slice(0, 80) || "project",
-          files: capture.files,
+          files,
           queued: state.queued,
-          handoff: `${state.idle && !state.queued.length ? "This thread was idle when it moved to Cloud, so its last request may already be finished. Read the conversation first and don't repeat work that already succeeded, including laptop-side effects you can't see from here (threads, pushes, messages). If something is still unfinished (a child result, a queued message, a background job), continue only that. If nothing is left, say so in one line." : "Continue unfinished work in this same conversation; if the task is already complete, confirm that instead of redoing it."} Before working, read the preserved user and project instructions in gui-history.json and the instruction files in the index. If this project is new on the VM, Cloudroom is copying it into this folder now (a GitHub clone or an upload from the laptop, plus uncommitted edits and .env files): run \`room-cli files wait\` before touching project files. It returns once they land, or says the copy failed and where the files are; don't recreate missing files. Otherwise, use Git to match the local branch and commit in git-state.txt, which also lists uncommitted tracked edits that stayed on the laptop. Untracked files mentioned in the conversation were also copied. Other GUI history and child traces are reference context; read them as needed. Queued follow-ups will run separately after this continuation; do not execute them from the history file. Existing goals remain instructions, not automatic loops.\nActive goals: ${goals.join("\n") || "none"}.\nOld local workspace: ${state.workspacePath}.\nChildren: ${[...state.sessions.slice(1).map((s) => s.threadId), ...nativeChildren.keys()].join(", ") || "none"}.\nChildren's own worktrees, which stayed on the laptop with their commits and uncommitted edits (only this thread's code came to the cloud): ${childWorktrees.join("; ") || "none"}. To use that work, read or push it from the laptop with room-cli mac run if Mac access is on, or ask the user to push those branches; don't redo it.\nKnown unavailable local paths: ${(capture.omitted ?? []).join(", ") || "none"}.`,
+          handoff: `${state.idle && !state.queued.length ? "This thread was idle when it moved to Cloud, so its last request may already be finished. Read the conversation first and don't repeat work that already succeeded, including laptop-side effects you can't see from here (threads, pushes, messages). If something is still unfinished (a child result, a queued message, a background job), continue only that. If nothing is left, say so in one line." : "Continue unfinished work in this same conversation; if the task is already complete, confirm that instead of redoing it."} Before working, read the preserved user and project instructions in gui-history.json and the instruction files in the index. If this project is new on the VM, Cloudroom is copying it into this folder now (a GitHub clone or an upload from the laptop, plus uncommitted edits and .env files): run \`room-cli files wait\` before touching project files. It returns once they land, or says the copy failed and where the files are; don't recreate missing files. Otherwise, use Git to match the local branch and commit in git-state.txt, which also lists uncommitted tracked edits that stayed on the laptop. Untracked files mentioned in the conversation were also copied. Other GUI history and child traces are reference context; read them as needed. Queued follow-ups will run separately after this continuation; do not execute them from the history file. Existing goals remain instructions, not automatic loops.\nActive goals: ${goals.join("\n") || "none"}.\nOld local workspace: ${state.workspacePath}.\nChildren: ${[...state.sessions.slice(1).map((s) => s.threadId), ...nativeChildren.keys()].join(", ") || "none"}.\nChildren's own worktrees, which stayed on the laptop with their commits and uncommitted edits (only this thread's code came to the cloud): ${childWorktrees.join("; ") || "none"}. To use that work, read or push it from the laptop with room-cli mac run if Mac access is on, or ask the user to push those branches; don't redo it.\nKnown unavailable local paths: ${omitted.join(", ") || "none"}.`,
         },
       };
       this.save(state);
     }
+    this.steps.set(id, "prepare");
     const copy = await planProjectCopy(this.deps, client, state.threadId, state.manifest!.workspace, { localPath: state.workspacePath, teleport: true });
     let remote = await client.prepareTeleport(state.manifest!);
     if (copy) cloudroom(this.deps).copyInto(client, copy);
@@ -1262,6 +1451,7 @@ class Teleport {
       return true;
     };
     const files = state.manifest!.files;
+    this.steps.set(id, "upload");
     for (let i = 0; i < files.length; i++)
       if (TEXT.includes(files[i]!.kind) && !(await upload(i)))
         return;
@@ -1271,13 +1461,16 @@ class Teleport {
       if (await cancelled()) return;
     }
     this.save(state);
+    this.steps.set(id, "activate");
     remote = await client.activateTeleport(id, state.retryRequestId);
     await this.bind(state, remote);
     // Binding resets progress; show the next stage's bytes at once, not after its first piece.
     this.progress(state, bytes());
+    this.steps.set(id, "upload");
     for (let i = 0; i < files.length; i++)
       if (!TEXT.includes(files[i]!.kind) && !(await upload(i)))
         return;
+    this.steps.set(id, "verify");
     remote = await client.teleportStatus(id);
     const attempt = state.retryRequestId
       ? `teleport_retry_${state.retryRequestId}`
@@ -1316,6 +1509,7 @@ class Teleport {
             ? "Cloud produced no reply. Fix any provider error, then retry this transfer. Source history is preserved."
             : `Cloud conversation could not resume: ${remote.error_detail ?? remote.error}. Source history is preserved.`,
       );
+    const wasComplete = teleportProgress(this.deps.db, state.threadId)?.phase === "complete";
     this.progress(state, {
       phase: complete ? "complete" : "running",
       completed: remote.files.filter((f) => f.complete).length,
@@ -1324,9 +1518,10 @@ class Teleport {
       error: undefined,
     });
     if (complete) {
+      if (!wasComplete) this.report(state.threadId, "ok", { id });
       // A project copy an app restart cut off waited for the move to finish (#1970).
       cloudroom(this.deps).resumeCopy(state.threadId, client);
-      shortenWorktreeRetirement(this.deps, state.environmentId);
+      startTeleportedWorktreeWait(this.deps, state.environmentId);
       for (const source of state.sessions.slice(1))
         saveTeleportProgress(this.deps.db, source.threadId, {
           id,
@@ -1366,6 +1561,7 @@ class Teleport {
           })
           .run();
       else saveBinding(tx, state.threadId, { sessionId: remote.session_id });
+      cloudroom(this.deps).saveSpeed(getThread(tx, state.threadId)!, serviceTierSchema.parse(state.serviceTier), tx);
       tx.update(threads)
         .set({
           executionTarget: "cloud",
@@ -1374,6 +1570,8 @@ class Teleport {
         })
         .where(eq(threads.id, state.threadId))
         .run();
+      // Cleanup can't take the worktree while files still upload, or as soon as the thread is stopped (#4923).
+      startTeleportedWorktreeWait({ db: tx, hub }, state.environmentId);
       for (const [index, queued] of state.queued.entries()) {
         const input = typeof queued === "string" ? { text: queued } : queued;
         tx.insert(cloudroomCommands)

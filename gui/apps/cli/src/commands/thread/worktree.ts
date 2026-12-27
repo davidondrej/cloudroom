@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID } from "@cloudroom/client-core";
 import { Command } from "commander";
 import { action } from "../../action.js";
 import { createCliRoomSdk } from "../../client.js";
@@ -8,8 +9,13 @@ import { resolveLocalHostId } from "../../daemon.js";
 import { outputJson } from "../helpers.js";
 
 const exec = promisify(execFile);
-const git = async (cwd: string, args: string[]) =>
-  (await exec("git", ["-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024 })).stdout;
+/** Without the caller's repo-local Git env (GIT_DIR, GIT_WORK_TREE, …), which would beat `-C` (#3137). Windows env
+ *  names ignore case, so `Git_Dir` counts too. */
+const git = async (cwd: string, args: string[]) => {
+  const local = new Set((await exec("git", ["rev-parse", "--local-env-vars"])).stdout.split("\n"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !local.has(name.toUpperCase())));
+  return (await exec("git", ["-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024 })).stdout;
+};
 
 /** Changed, deleted, and new files, relative to the thread's folder. A rename shows both names. */
 async function uncommittedFiles(cwd: string): Promise<string[]> {
@@ -54,13 +60,28 @@ export function registerWorktreeCommand(parent: Command, getUrl: () => string): 
             throw new Error("Cloud threads already run in their own sandbox.");
           if (source.environmentId === null) throw new Error("This thread has no folder yet.");
           const environment = await sdk.environments.get({ environmentId: source.environmentId });
+          // As the server refuses it. Only these get parked, so a missing folder never reaches Git below.
+          if (
+            environment.environmentProviderId ===
+            GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID
+          )
+            throw new Error("This thread already has its own worktree.");
           if (!environment.path || environment.hostId !== (await resolveLocalHostId()))
             throw new Error("Run this on the computer the thread runs on.");
           let dirty: string[];
           try {
             dirty = await uncommittedFiles(environment.path);
-          } catch {
-            throw new Error(`${environment.path} is not a Git checkout with commits.`);
+          } catch (error) {
+            // "No commits" only when Git says so; any other failure shows the Git call, its folder and Git's reason (#3137).
+            const noCommits = await git(environment.path, ["rev-parse", "--verify", "--quiet", "HEAD"]).then(
+              () => false,
+              (probe: { code?: unknown; stderr?: unknown }) =>
+                probe.code === 1 || /not a git repository/iu.test(String(probe.stderr)),
+            );
+            if (noCommits) throw new Error(`${environment.path} is not a Git checkout with commits.`);
+            throw new Error(
+              `Git could not list the uncommitted files in ${environment.path}: ${error instanceof Error ? error.message.trim() : String(error)}`,
+            );
           }
           const carry = opts.carry ?? [];
           const left = dirty.filter((file) => !carry.some((carried) => covers(carried, file)));

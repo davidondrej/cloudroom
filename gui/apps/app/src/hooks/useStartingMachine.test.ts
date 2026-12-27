@@ -52,4 +52,12 @@ describe("starting machine (default: a picked Local sticks for 24 hours)", () =>
     saveNewThreadMachine("a", true, "local", "local", true);
     expect(startingExecutionTarget(true, "a")).toBe("cloud");
   });
+
+  it("always starts Local when the setting is Local, even after a Cloud thread", async () => {
+    localStorage.setItem("cloudroom.startingMachine", "local");
+    vi.resetModules();
+    const saved = await import("./useStartingMachine");
+    saved.saveNewThreadMachine("a", false, "cloud", "cloud", false);
+    expect(saved.startingExecutionTarget(true, "a")).toBe("local");
+  });
 });

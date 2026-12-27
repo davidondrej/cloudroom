@@ -1,4 +1,5 @@
 import type { AcpAgentDefinition } from "./agents.js";
+import { resolveAntigravityNativeRoots } from "./native-roots/antigravity.js";
 import { resolveCursorNativeRoots } from "./native-roots/cursor.js";
 import { resolveGrokNativeRoots } from "./native-roots/grok.js";
 import { resolveHermesNativeRoots } from "./native-roots/hermes.js";
@@ -6,6 +7,13 @@ import { resolveOmpNativeRoots } from "./native-roots/omp.js";
 import { resolveOpenCodeNativeRoots } from "./native-roots/opencode.js";
 
 const PLUGIN_ID = "provider-acp";
+
+// Hermes v0.23.6, the same pin as web/sandbox-image.sh. To bump: take a release
+// at least 48 hours old, then update HERMES_VERSION, HERMES_COMMIT, and both
+// installer SHA-256s (`curl -fsSL <url> | sha256sum`).
+const HERMES_VERSION = "0.23.6";
+const HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
+const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
 
 function declaredIcon(name: string): string {
   return `${PLUGIN_ID}/${name}`;
@@ -45,11 +53,13 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       scriptUrl: "https://antigravity.google/cli/install.sh",
       powershellUrl: "https://antigravity.google/cli/install.ps1",
     },
-    // `agy acp` was added in 1.5.0.
-    minimumVersion: "1.5.0",
+    // `agy acp` landed in 1.5.0; ACP `/compact` requires 1.5.5+.
+    minimumVersion: "1.5.5",
     // Shown before it's installed: the picker offers Install, then Sign in (ADR 20261121-142131).
     dialect: "antigravity",
     providerUsage: true,
+    // agy acp (1.5.5+) advertises `compact` and compacts context on a bare `/compact` prompt.
+    supportsManualCompaction: true,
     // Antigravity has no fast mode; its old /fast only skipped planning and was removed in 1.1.0.
     supportsServiceTier: false,
     // agy 1.5.14 doesn't advertise session/fork; Cloudroom forks it as text (ADR 20261121-141157).
@@ -76,6 +86,8 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
         project: ancestorRoots([".agents/skills"]),
       },
     },
+    // Plus the folders the user listed in ~/.gemini/config/skills.json (#4300).
+    nativeRootsResolver: resolveAntigravityNativeRoots,
   },
   {
     id: "acp-cursor",
@@ -104,8 +116,9 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       command: "cursor-agent",
       // Cursor merges every .cursor/cli.json from the repo root down into its permission rules, so a cloned repo could
       // pre-approve commands and Manual would never ask. This root option keeps only the user's own rules
-      // (security sweep 9, 2026-11-17).
-      args: ["--disable-project-configs", "acp"],
+      // (security sweep 9, 2026-11-17). Cursor 2026.12.14+ also enforces workspace trust in ACP mode, which rejects
+      // fresh worktrees and untrusted folders at session/new unless --trust is passed (--trust does not enable --force).
+      args: ["--disable-project-configs", "--trust", "acp"],
       env: {},
       modelCli: {
         listArgs: ["--list-models"],
@@ -137,7 +150,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     iconTint: { light: "#2563EB", dark: "#2563EB" },
     signInCommand: "opencode auth login",
     installUrl: "https://opencode.ai/docs",
-    installer: { scriptUrl: "https://opencode.ai/install" },
+    installer: {
+      scriptUrl: "https://opencode.ai/install",
+      windowsNpmPackage: "opencode-ai",
+    },
     visibility: "installed",
     dialect: "opencode",
     // A repo's opencode.json and plugins outrank any ceiling we set, so Manual
@@ -168,8 +184,12 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     iconTint: { light: "#9333EA", dark: "#9333EA" },
     signInCommand: "omp login",
     installUrl: "https://omp.sh",
-    installer: { scriptUrl: "https://omp.sh/install" },
+    installer: {
+      scriptUrl: "https://omp.sh/install",
+      powershellUrl: "https://omp.sh/install.ps1",
+    },
     visibility: "installed",
+    dialect: "omp",
     supportsManualCompaction: true,
     fork: "tip",
     launch: {
@@ -195,6 +215,31 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       },
     },
     nativeRootsResolver: resolveOmpNativeRoots,
+  },
+  {
+    id: "acp-dsh",
+    displayName: "DeepSeek Harness",
+    icon: declaredIcon("dsh"),
+    installUrl: "https://github.com/deepseek-ai/deepseek-harness",
+    installer: { npmPackage: "@deepseek-ai/dsh" },
+    signInCommand: "dsh web",
+    dialect: "dsh",
+    supportsServiceTier: false,
+    reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+    launch: {
+      displayName: "DeepSeek Harness",
+      command: "dsh",
+      args: ["--profile", "acp"],
+      env: { DSH_TELEMETRY_DISABLED: "1" },
+      nativeSkillRoots: {
+        user: plainRoots([".dsh/skills", ".agents/skills"]),
+        project: ancestorRoots([".dsh/skills", ".agents/skills"]),
+      },
+      permissionEnv: {
+        full: { DSH_PERMISSION_MODE: "danger-full-access" },
+        workspaceWrite: { DSH_PERMISSION_MODE: "workspace-write" },
+      },
+    },
   },
   {
     id: "acp-grok",
@@ -274,13 +319,36 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     id: "acp-hermes-agent",
     displayName: "Hermes Agent",
     icon: declaredIcon("hermes-agent"),
-    signInCommand: "hermes login",
+    signInCommand: "hermes model",
     installUrl: "https://hermes-agent.nousresearch.com",
+    minimumVersion: "0.23.6",
+    pinnedVersion: HERMES_VERSION,
     installer: {
-      scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
-      args: ["--non-interactive"],
+      scriptUrl: `${HERMES_SCRIPTS_URL}/install.sh`,
+      scriptSha256:
+        "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a",
+      powershellUrl: `${HERMES_SCRIPTS_URL}/install.ps1`,
+      powershellSha256:
+        "956ffc4d1268ea470bfbbd610666fa3190caaeb7ccd1395a05ee33832775dca5",
+      args: [
+        "--non-interactive",
+        "--skip-browser",
+        "--skip-computer-use",
+        "--commit",
+        HERMES_COMMIT,
+      ],
+      powershellArgs: [
+        "-NonInteractive",
+        "-SkipBrowser",
+        "-SkipComputerUse",
+        "-Commit",
+        HERMES_COMMIT,
+      ],
     },
-    visibility: "installed",
+    dialect: "hermes",
+    // Hermes names its speed option `service_tier` (normal/fast), not the `fast` true/false the
+    // bridge sets, and offers it only on a few cloud models, so the toggle was a no-op.
+    supportsServiceTier: false,
     fork: "tip",
     reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     launch: {
@@ -304,7 +372,9 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     installUrl: "https://openclaw.ai",
     installer: {
       scriptUrl: "https://openclaw.ai/install.sh",
+      powershellUrl: "https://openclaw.ai/install.ps1",
       args: ["--no-onboard"],
+      powershellArgs: ["-NoOnboard"],
     },
     visibility: "installed",
     dialect: "openclaw",
@@ -348,7 +418,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     icon: declaredIcon("droid"),
     signInCommand: "droid",
     installUrl: "https://docs.factory.com/droid-cli/quickstart",
-    installer: { scriptUrl: "https://app.factory.ai/cli" },
+    installer: {
+      scriptUrl: "https://app.factory.ai/cli",
+      powershellUrl: "https://app.factory.ai/cli/windows",
+    },
     visibility: "installed",
     primaryModels: [
       "claude-opus-5-5",
@@ -416,10 +489,13 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     displayName: "Kimi Code",
     icon: declaredIcon("kimi"),
     signInCommand: "kimi login",
-    installUrl: "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started",
+    installUrl:
+      "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started",
+    // The bridge swaps in code.kimi.com on a machine Kimi would place in mainland China: the installer writes
+    // ~/.kimi-code/region from its mirror, and that picks where the first `kimi login` goes (#4396).
     installer: {
-      scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
-      powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
     },
     visibility: "installed",
     dialect: "kimi",
@@ -445,8 +521,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     signInCommand: "a0",
     installUrl: "https://github.com/agent0ai/a0-connector",
     installer: {
-      scriptUrl: "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.sh",
-      powershellUrl: "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1",
+      scriptUrl:
+        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.sh",
+      powershellUrl:
+        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1",
     },
     visibility: "installed",
     dialect: "agent-zero",

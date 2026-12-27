@@ -3,7 +3,10 @@ import { useSetAtom } from "jotai";
 import { NavLink } from "react-router";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
-import { isSidebarProjectThread } from "@cloudroom/client-core";
+import {
+  getThreadRoutePath,
+  isSidebarProjectThread,
+} from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import {
@@ -12,8 +15,7 @@ import {
 } from "@/components/thread/ThreadTitleMentions";
 import { listSidebarNavigationThreads } from "@/hooks/cache-owners/query-cache";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 /**
  * Threads waiting on the user, one entry per thread, newest first. It reads the same

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { usesTextFork } from "../src/provider-fork.js";
-import { providerInfoSchema } from "../src/provider-types.js";
+import { providerInfoSchema, usesTextFork } from "../src/providers.js";
 
 describe("usesTextFork", () => {
   it("clones a session only when the same harness can clone it there", () => {

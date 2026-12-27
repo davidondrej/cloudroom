@@ -5,7 +5,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { WaveformVisualizer } from "./WaveformVisualizer.js";
 
 interface VoiceRecordingBarProps {
-  state: "recording" | "transcribing";
+  state: "starting" | "recording" | "transcribing";
   stream: MediaStream | null;
   onConfirm: () => void;
   // When set, shows a Stop button (insert only) and a Send button.
@@ -24,6 +24,8 @@ export function VoiceRecordingBar({
   onCancel,
 }: VoiceRecordingBarProps) {
   const isTranscribing = state === "transcribing";
+  // The mic is still opening: nothing to stop or send yet.
+  const isStarting = state === "starting";
   const [sendPressed, setSendPressed] = useState(false);
   const spinner = <Icon name="Spinner" className="size-4 animate-spin" />;
 
@@ -43,12 +45,27 @@ export function VoiceRecordingBar({
       </Button>
       <div className="relative flex min-w-0 flex-1 items-center">
         <div
-          className={cn("h-7 w-full", isTranscribing && "animate-shine-icon")}
+          className={cn(
+            "h-7 w-full",
+            isTranscribing && "shine",
+            isStarting && "motion-safe:animate-pulse",
+          )}
         >
-          <WaveformVisualizer stream={stream} active={!isTranscribing} />
+          {/* The spans of Shine, always here: remounting would clear the waveform. */}
+          <span>
+            <span>
+              <span>
+                <WaveformVisualizer stream={stream} active={!isTranscribing} />
+              </span>
+            </span>
+          </span>
         </div>
         <span className="sr-only" aria-live="polite">
-          {isTranscribing ? "Transcribing" : "Recording"}
+          {isTranscribing
+            ? "Transcribing"
+            : isStarting
+              ? "Opening microphone"
+              : "Recording"}
         </span>
       </div>
       {onSend ? (
@@ -58,7 +75,7 @@ export function VoiceRecordingBar({
             size="icon"
             variant="secondary"
             aria-label="Stop and transcribe recording"
-            disabled={isTranscribing}
+            disabled={isTranscribing || isStarting}
             onClick={() => {
               setSendPressed(false);
               onConfirm();
@@ -79,7 +96,7 @@ export function VoiceRecordingBar({
             size="icon"
             variant="default"
             aria-label="Stop and send recording"
-            disabled={isTranscribing}
+            disabled={isTranscribing || isStarting}
             onClick={() => {
               setSendPressed(true);
               onSend();
@@ -103,7 +120,7 @@ export function VoiceRecordingBar({
               ? "Transcribing voice input"
               : "Stop and transcribe recording"
           }
-          disabled={isTranscribing}
+          disabled={isTranscribing || isStarting}
           onClick={onConfirm}
           className={CONTROL_BUTTON_CLASS}
         >

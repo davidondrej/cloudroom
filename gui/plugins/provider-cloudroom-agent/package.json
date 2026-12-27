@@ -1,38 +1,39 @@
 {
-  "name": "bb-plugin-provider-cloudroom-agent",
+  "name": "room-plugin-provider-cloudroom-agent",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on a mix of frontier models, paid with Cloud Credits.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
-    "name": "Cloudroom Agent",
+  "room": {
+    "name": "Cloudroom",
     "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on a mix of frontier models, paid with Cloud Credits.",
     "branding": {
-      "icon": "Cloud"
+      "icon": "Cloud",
+      "experimental_icons": {
+        "cloudroom-agent": "./icons/cloudroom-agent.svg"
+      }
     },
     "server": "./server.ts",
-    "host": "./src/host.ts",
-    "app": "./app.tsx"
+    "host": "./src/host.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
+    "test": "node --test src/host.test.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
-    "bb-plugin-provider-pi": "workspace:*"
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "room-plugin-provider-pi": "workspace:*"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
     "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
-    "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

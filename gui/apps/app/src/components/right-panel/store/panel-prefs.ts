@@ -1,12 +1,12 @@
 import { atom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import {
   getLocalStorage,
   withLocalStorage,
   type SyncStorage,
-} from "@/lib/browser-storage";
-import { hasThreadId } from "@/lib/thread-id";
+} from "@/lib/settings/storage";
+import { hasThreadId } from "@/lib/threads/threads";
 
 function readWithFallback(key: string, legacyKey?: string): string | null {
   return withLocalStorage((storage) => {

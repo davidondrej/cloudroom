@@ -1,109 +1,142 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { DiffPatchEntry } from "@cloudroom/server-contract";
-import { HEAVY_PAYLOAD_GC_TIME_MS } from "../queries/query-policies";
 import {
   environmentDiffPatchQueryKey,
   environmentDiffPatchQueryKeyPrefix,
 } from "../queries/query-keys";
+import { HEAVY_PAYLOAD_GC_TIME_MS } from "../queries/query-policies";
 
 export interface PatchQueryIdentity {
   environmentId: string;
-  targetType: string | null;
   targetKey: string | null;
+  targetType: string | null;
 }
 
-const diffPatchEvictionGenerations = new Map<string, number>();
-const diffPatchFreshnessGenerations = new Map<string, number>();
-
-let allEnvironmentsEvictionGeneration = 0;
-
-export function getDiffPatchEvictionGeneration(environmentId: string): number {
-  return (
-    (diffPatchEvictionGenerations.get(environmentId) ?? 0) +
-    allEnvironmentsEvictionGeneration
-  );
+interface EnvironmentPatchCounters {
+  eviction: number;
+  freshness: number;
 }
 
-export function bumpDiffPatchEvictionGeneration(environmentId: string): void {
-  diffPatchEvictionGenerations.set(
-    environmentId,
-    (diffPatchEvictionGenerations.get(environmentId) ?? 0) + 1,
-  );
-  bumpDiffPatchFreshnessGeneration(environmentId);
+interface ClientEnvironmentPatchSlot {
+  entryFreshness: Map<string, number>;
+  evictionTimer: ReturnType<typeof setTimeout> | null;
+  readers: number;
 }
 
-export function getDiffPatchFreshnessGeneration(environmentId: string): number {
-  return diffPatchFreshnessGenerations.get(environmentId) ?? 0;
-}
+// Single generation table for all environments + single per-client WeakMap slot table.
+const envGenerationState = {
+  byEnvironment: new Map<string, EnvironmentPatchCounters>(),
+  globalEvictionEpoch: 0,
+};
 
-export function bumpDiffPatchFreshnessGeneration(environmentId: string): void {
-  diffPatchFreshnessGenerations.set(
-    environmentId,
-    getDiffPatchFreshnessGeneration(environmentId) + 1,
-  );
-}
-
-export function bumpAllDiffPatchEvictionGenerations(): void {
-  allEnvironmentsEvictionGeneration += 1;
-}
-
-interface ReadDiffPatchEntryArgs {
-  queryClient: QueryClient;
-  identity: PatchQueryIdentity;
-  path: string;
-}
-
-const diffPatchFreshnessByClient = new WeakMap<
+const clientPatchSlots = new WeakMap<
   QueryClient,
-  Map<string, Map<string, number>>
+  Map<string, ClientEnvironmentPatchSlot>
 >();
 
-function getDiffPatchFreshnessEntries(
-  queryClient: QueryClient,
-  environmentId: string,
-): Map<string, number> {
-  let entriesByEnvironment = diffPatchFreshnessByClient.get(queryClient);
-  if (entriesByEnvironment === undefined) {
-    entriesByEnvironment = new Map();
-    diffPatchFreshnessByClient.set(queryClient, entriesByEnvironment);
+function readCounters(environmentId: string): EnvironmentPatchCounters {
+  let counters = envGenerationState.byEnvironment.get(environmentId);
+  if (!counters) {
+    counters = { eviction: 0, freshness: 0 };
+    envGenerationState.byEnvironment.set(environmentId, counters);
   }
-  let entries = entriesByEnvironment.get(environmentId);
-  if (entries === undefined) {
-    entries = new Map();
-    entriesByEnvironment.set(environmentId, entries);
-  }
-  return entries;
+  return counters;
 }
 
-function diffPatchEntryFreshnessKey(
-  identity: PatchQueryIdentity,
-  path: string,
-): string {
+function getOrCreateClientSlot(
+  queryClient: QueryClient,
+  environmentId: string,
+): ClientEnvironmentPatchSlot {
+  let byEnv = clientPatchSlots.get(queryClient);
+  if (!byEnv) {
+    byEnv = new Map();
+    clientPatchSlots.set(queryClient, byEnv);
+  }
+  let slot = byEnv.get(environmentId);
+  if (!slot) {
+    slot = {
+      entryFreshness: new Map(),
+      evictionTimer: null,
+      readers: 0,
+    };
+    byEnv.set(environmentId, slot);
+  }
+  return slot;
+}
+
+function maybePruneClientSlot(
+  queryClient: QueryClient,
+  environmentId: string,
+): void {
+  const byEnv = clientPatchSlots.get(queryClient);
+  const slot = byEnv?.get(environmentId);
+  if (
+    slot &&
+    slot.readers === 0 &&
+    slot.evictionTimer === null &&
+    slot.entryFreshness.size === 0
+  ) {
+    byEnv?.delete(environmentId);
+  }
+}
+
+function encodeEntryKey(identity: PatchQueryIdentity, path: string): string {
   return JSON.stringify([identity.targetType, identity.targetKey, path]);
 }
 
+export function getDiffPatchEvictionGeneration(environmentId: string): number {
+  return (
+    (envGenerationState.byEnvironment.get(environmentId)?.eviction ?? 0) +
+    envGenerationState.globalEvictionEpoch
+  );
+}
+
+export function getDiffPatchFreshnessGeneration(environmentId: string): number {
+  return envGenerationState.byEnvironment.get(environmentId)?.freshness ?? 0;
+}
+
+export function bumpDiffPatchFreshnessGeneration(environmentId: string): void {
+  readCounters(environmentId).freshness += 1;
+}
+
+export function bumpDiffPatchEvictionGeneration(environmentId: string): void {
+  const counters = readCounters(environmentId);
+  counters.eviction += 1;
+  counters.freshness += 1;
+}
+
+export function bumpAllDiffPatchEvictionGenerations(): void {
+  envGenerationState.globalEvictionEpoch += 1;
+}
+
 export function isDiffPatchEntryFresh({
-  queryClient,
   identity,
   path,
-}: ReadDiffPatchEntryArgs): boolean {
-  const freshnessGeneration = getDiffPatchFreshnessGeneration(
-    identity.environmentId,
-  );
-  const entryGeneration = getDiffPatchFreshnessEntries(
-    queryClient,
-    identity.environmentId,
-  ).get(diffPatchEntryFreshnessKey(identity, path));
-  return entryGeneration === undefined
-    ? freshnessGeneration === 0
-    : entryGeneration === freshnessGeneration;
+  queryClient,
+}: {
+  identity: PatchQueryIdentity;
+  path: string;
+  queryClient: QueryClient;
+}): boolean {
+  const currentGen = getDiffPatchFreshnessGeneration(identity.environmentId);
+  const recordedGen = clientPatchSlots
+    .get(queryClient)
+    ?.get(identity.environmentId)
+    ?.entryFreshness.get(encodeEntryKey(identity, path));
+  return recordedGen === undefined
+    ? currentGen === 0
+    : recordedGen === currentGen;
 }
 
 export function readDiffPatchEntry({
-  queryClient,
   identity,
   path,
-}: ReadDiffPatchEntryArgs): DiffPatchEntry | undefined {
+  queryClient,
+}: {
+  identity: PatchQueryIdentity;
+  path: string;
+  queryClient: QueryClient;
+}): DiffPatchEntry | undefined {
   return queryClient.getQueryData<DiffPatchEntry>(
     environmentDiffPatchQueryKey(
       identity.environmentId,
@@ -114,19 +147,20 @@ export function readDiffPatchEntry({
   );
 }
 
-interface WriteDiffPatchEntryArgs {
-  queryClient: QueryClient;
-  identity: PatchQueryIdentity;
+export function writeDiffPatchEntry({
+  entry,
+  freshnessGeneration,
+  identity,
+  queryClient,
+}: {
   entry: DiffPatchEntry;
   freshnessGeneration?: number;
-}
-
-export function writeDiffPatchEntry({
-  queryClient,
-  identity,
-  entry,
-  freshnessGeneration = getDiffPatchFreshnessGeneration(identity.environmentId),
-}: WriteDiffPatchEntryArgs): void {
+  identity: PatchQueryIdentity;
+  queryClient: QueryClient;
+}): void {
+  const resolvedGen =
+    freshnessGeneration ??
+    getDiffPatchFreshnessGeneration(identity.environmentId);
   const queryKey = environmentDiffPatchQueryKey(
     identity.environmentId,
     identity.targetType,
@@ -135,54 +169,27 @@ export function writeDiffPatchEntry({
   );
   queryClient
     .getQueryCache()
-    .build(queryClient, { queryKey, gcTime: Infinity });
+    .build(queryClient, { gcTime: Number.POSITIVE_INFINITY, queryKey });
   queryClient.setQueryData<DiffPatchEntry>(queryKey, entry);
-  getDiffPatchFreshnessEntries(queryClient, identity.environmentId).set(
-    diffPatchEntryFreshnessKey(identity, entry.path),
-    freshnessGeneration,
-  );
+
+  const slot = getOrCreateClientSlot(queryClient, identity.environmentId);
+  slot.entryFreshness.set(encodeEntryKey(identity, entry.path), resolvedGen);
 }
 
-export function pruneDiffPatchEntries({
-  queryClient,
-  identity,
-  paths,
-}: {
-  queryClient: QueryClient;
-  identity: PatchQueryIdentity;
-  paths: readonly string[];
-}): void {
-  const retainedPaths = new Set(paths);
-  const entries = getDiffPatchFreshnessEntries(
-    queryClient,
-    identity.environmentId,
-  );
-  for (const key of Array.from(entries.keys())) {
-    const [targetType, targetKey, path] = JSON.parse(key) as [
-      string | null,
-      string | null,
-      string,
-    ];
-    if (
-      targetType !== identity.targetType ||
-      targetKey !== identity.targetKey ||
-      retainedPaths.has(path)
-    ) {
-      continue;
-    }
-    removeDiffPatchEntry({ queryClient, identity, path });
-  }
-}
-
-/** Drops one file's cached patch, so a stale diff never shows in place of a newer answer. */
+/** Drops one file's cached patch so stale diffs never mask a fresh failure. */
 export function removeDiffPatchEntry({
-  queryClient,
   identity,
   path,
-}: ReadDiffPatchEntryArgs): void {
-  getDiffPatchFreshnessEntries(queryClient, identity.environmentId).delete(
-    diffPatchEntryFreshnessKey(identity, path),
-  );
+  queryClient,
+}: {
+  identity: PatchQueryIdentity;
+  path: string;
+  queryClient: QueryClient;
+}): void {
+  const slot = clientPatchSlots.get(queryClient)?.get(identity.environmentId);
+  slot?.entryFreshness.delete(encodeEntryKey(identity, path));
+  maybePruneClientSlot(queryClient, identity.environmentId);
+
   queryClient.removeQueries({
     exact: true,
     queryKey: environmentDiffPatchQueryKey(
@@ -194,63 +201,62 @@ export function removeDiffPatchEntry({
   });
 }
 
-interface DiffPatchRetentionLease {
-  readers: number;
-  evictionTimer: ReturnType<typeof setTimeout> | null;
-}
+export function pruneDiffPatchEntries({
+  identity,
+  paths,
+  queryClient,
+}: {
+  identity: PatchQueryIdentity;
+  paths: readonly string[];
+  queryClient: QueryClient;
+}): void {
+  const slot = clientPatchSlots.get(queryClient)?.get(identity.environmentId);
+  if (!slot || slot.entryFreshness.size === 0) return;
 
-const diffPatchRetentionLeases = new WeakMap<
-  QueryClient,
-  Map<string, DiffPatchRetentionLease>
->();
-
-function getDiffPatchRetentionLeases(
-  queryClient: QueryClient,
-): Map<string, DiffPatchRetentionLease> {
-  let leases = diffPatchRetentionLeases.get(queryClient);
-  if (leases === undefined) {
-    leases = new Map();
-    diffPatchRetentionLeases.set(queryClient, leases);
+  const keep = new Set(paths);
+  for (const encodedKey of Array.from(slot.entryFreshness.keys())) {
+    const [targetType, targetKey, path] = JSON.parse(encodedKey) as [
+      string | null,
+      string | null,
+      string,
+    ];
+    if (
+      targetType === identity.targetType &&
+      targetKey === identity.targetKey &&
+      !keep.has(path)
+    ) {
+      removeDiffPatchEntry({ identity, path, queryClient });
+    }
   }
-  return leases;
 }
 
 export function retainDiffPatchQueries({
-  queryClient,
   environmentId,
+  queryClient,
 }: {
-  queryClient: QueryClient;
   environmentId: string;
+  queryClient: QueryClient;
 }): () => void {
-  const leases = getDiffPatchRetentionLeases(queryClient);
-  let lease = leases.get(environmentId);
-  if (lease === undefined) {
-    lease = { readers: 0, evictionTimer: null };
-    leases.set(environmentId, lease);
+  const slot = getOrCreateClientSlot(queryClient, environmentId);
+  if (slot.evictionTimer !== null) {
+    clearTimeout(slot.evictionTimer);
+    slot.evictionTimer = null;
   }
-  if (lease.evictionTimer !== null) {
-    clearTimeout(lease.evictionTimer);
-    lease.evictionTimer = null;
-  }
-  lease.readers += 1;
+  slot.readers += 1;
+
   let released = false;
   return () => {
-    if (released) {
-      return;
-    }
+    if (released) return;
     released = true;
-    lease.readers -= 1;
-    if (lease.readers > 0) {
-      return;
-    }
-    lease.evictionTimer = setTimeout(() => {
-      lease.evictionTimer = null;
-      if (lease.readers > 0) {
-        return;
-      }
-      leases.delete(environmentId);
+    slot.readers -= 1;
+    if (slot.readers > 0) return;
+
+    slot.evictionTimer = setTimeout(() => {
+      slot.evictionTimer = null;
+      if (slot.readers > 0) return;
+      slot.entryFreshness.clear();
+      maybePruneClientSlot(queryClient, environmentId);
       bumpDiffPatchEvictionGeneration(environmentId);
-      diffPatchFreshnessByClient.get(queryClient)?.delete(environmentId);
       queryClient.removeQueries({
         queryKey: environmentDiffPatchQueryKeyPrefix(environmentId),
       });

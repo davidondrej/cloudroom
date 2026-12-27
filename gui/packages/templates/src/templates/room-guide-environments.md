@@ -45,7 +45,7 @@ Making your repo work with bb:
   fails with a message naming it. The hook
   inherits the host daemon's sanitized environment: NODE_ENV and every BB_*
   variable are removed, and cloudroom does not inject ROOM_PROJECT_ID, ROOM_ENVIRONMENT_ID,
-  or BB_SOURCE_PATH.
+  or ROOM_SOURCE_PATH.
 
   Core admits and claims the path before hooks, and runs hooks only
   after create confirms ownsPath: true. Attached project
@@ -222,7 +222,7 @@ Remote access (cloudroom connect):
   (`room-cli plugin disable connect`) cuts off all remote access; re-enable with
   `room-cli plugin enable connect`.
 
-Core owns environment retirement and teardown. After the last live thread is archived or deleted, the provider policy sets the retirement deadline. `room-cli environment show <id>` reports lifecycle phase and teardown status, attempt and failure message. Failed teardown retries automatically; checkout environments do not retire.
+Core owns environment retirement and teardown. After the last live thread is archived or deleted, the provider policy sets the retirement deadline. `room-cli environment show <id>` reports lifecycle phase and teardown status, attempt and failure message. Failed teardown retries automatically; checkout environments do not retire. A worktree whose folder was removed to save disk reports `parked`, and `restoring` while unarchive or a message rebuilds it: use its folder only once it reports `active`. `room-cli environment status <id>` waits for the rebuild (up to a minute). A failed rebuild stays `parked` with a restore error; the thread's next message retries it. A worktree whose work can't be saved automatically (such as over 200 MB of its own ignored files) stays `retiring`, shows `Kept:` with the reason, and is checked again every hour.
 
 Explicit environment or project deletion bypasses the retirement grace, including the never-retire policy. Provider cleanup retains the host, path and resource until removal completes; inspect progress with `room-cli environment show <id>`.
 

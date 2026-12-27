@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
 import { promisify } from "node:util";
-import { cursorAuthFile } from "@cloudroom/process-utils";
+import { cursorAuthFile, readCursorAuth } from "@cloudroom/process-utils";
 import { z } from "zod";
 import type { UsageWindow } from "./contract.js";
 import { SignInAgainError } from "./tokens.js";
@@ -31,10 +30,10 @@ async function exchange(apiKey: string): Promise<string> {
     body: "{}",
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (response.status >= 500)
-    throw new Error(`Cursor is unavailable (HTTP ${response.status}).`);
-  if (!response.ok)
+  if (response.status === 401 || response.status === 403)
     throw new SignInAgainError("Cursor rejected this API key. Add a new one.");
+  if (!response.ok)
+    throw new Error(`Cursor is unavailable (HTTP ${response.status}).`);
   return z
     .object({ accessToken: z.string().min(1) })
     .parse(await response.json()).accessToken;
@@ -140,19 +139,13 @@ export async function cursorUsage(apiKey: string): Promise<UsageWindow[]> {
   return windows;
 }
 
-/** The email of the Mac's own Cursor CLI login, or null when it is signed out. Read like Cloud's copy of it
- *  (sandboxes.ts macCursorLogin), so macOS shows no prompt. */
-export async function localCursorEmail(): Promise<string | null> {
-  const file = cursorAuthFile();
-  const token = file
-    ? await fs
-        .readFile(file, "utf8")
-        .then(
-          (text) =>
-            z.object({ accessToken: z.string() }).parse(JSON.parse(text))
-              .accessToken,
-        )
-        .catch(() => null)
+/** Whether this computer's Cursor CLI holds a local login, plus its email when Cursor answers. */
+export async function localCursorStatus(): Promise<{ signedIn: boolean; email: string | null }> {
+  // Linux and Windows: auth.json, or the OS secret store its marker points to (#3304, #3498).
+  const token = cursorAuthFile()
+    ? await readCursorAuth().then((saved) =>
+        typeof saved?.accessToken === "string" ? saved.accessToken : null,
+      )
     : process.platform === "darwin"
       ? await promisify(execFile)(
           "/usr/bin/security",
@@ -170,7 +163,10 @@ export async function localCursorEmail(): Promise<string | null> {
           () => null,
         )
       : null;
-  return token
-    ? ((await account(token).catch(() => null))?.email ?? null)
-    : null;
+  if (!token) return { signedIn: false, email: null };
+  return { signedIn: true, email: (await account(token).catch(() => null))?.email ?? null };
 }
+
+/** The email of the Mac's own Cursor CLI login, or null when signed out or unreachable. */
+export const localCursorEmail = async (): Promise<string | null> =>
+  (await localCursorStatus()).email;

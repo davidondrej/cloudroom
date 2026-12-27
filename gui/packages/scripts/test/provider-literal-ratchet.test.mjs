@@ -214,12 +214,12 @@ describe("ratchet CLI refusal paths (fixture root)", () => {
   it("refuses --write when the live total rises above the committed baseline", () => {
     write("packages/core/a.ts", 'const id = "codex";\n');
     write("scripts/provider-literal-baseline.json", baseline({}));
-    const r = run(["--write"], { BB_RATCHET_ROOT: dir });
+    const r = run(["--write"], { ROOM_RATCHET_ROOT: dir });
     expect(r.code, r.out).toBe(1);
     expect(r.out).toMatch(/Refusing to raise the baseline \(0 → 1\)/);
     // The override is the documented escape hatch.
     expect(
-      run(["--write"], { BB_RATCHET_ROOT: dir, BB_RATCHET_ALLOW_INCREASE: "1" })
+      run(["--write"], { ROOM_RATCHET_ROOT: dir, ROOM_RATCHET_ALLOW_INCREASE: "1" })
         .code,
     ).toBe(0);
   });
@@ -231,7 +231,7 @@ describe("ratchet CLI refusal paths (fixture root)", () => {
       "scripts/provider-literal-baseline.json",
       baseline({ "packages/core/a.ts": 1 }, { "packages/core/a.ts": entry(1) }),
     );
-    const r = run([], { BB_RATCHET_ROOT: dir });
+    const r = run([], { ROOM_RATCHET_ROOT: dir });
     expect(r.code, r.out).toBe(1);
     expect(r.out).toMatch(/core gained provider-id references/);
     expect(r.out).toMatch(/\+ packages\/core\/b\.ts: 1/);
@@ -272,8 +272,8 @@ describe("ratchet CLI refusal paths (fixture root)", () => {
           { "packages/core/a.ts": entry(2) },
         ),
       );
-      expect(run([], { BB_RATCHET_ROOT: workspace }).code).toBe(0); // exact match alone passes
-      const r = run(["--base", "HEAD"], { BB_RATCHET_ROOT: workspace });
+      expect(run([], { ROOM_RATCHET_ROOT: workspace }).code).toBe(0); // exact match alone passes
+      const r = run(["--base", "HEAD"], { ROOM_RATCHET_ROOT: workspace });
       expect(r.code, r.out).toBe(1);
       expect(r.out).toMatch(/FAILED vs HEAD/);
       expect(r.out).toMatch(/↑ packages\/core\/a\.ts: 1 → 2/);
@@ -286,7 +286,7 @@ describe("ratchet CLI refusal paths (fixture root)", () => {
       "scripts/provider-literal-baseline.json",
       baseline({ "packages/core/a.ts": 1 }),
     );
-    const r = run([], { BB_RATCHET_ROOT: dir });
+    const r = run([], { ROOM_RATCHET_ROOT: dir });
     expect(r.code, r.out).toBe(1);
     expect(r.out).toMatch(/outside the allowlist/);
   });

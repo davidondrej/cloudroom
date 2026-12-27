@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  desktopBrowserCommandSchema,
-  desktopBrowserResultSchemas,
-} from "../src/desktop-browser.js";
+import { desktopBrowserCommandSchema, desktopBrowserResultSchemas } from "../src/desktop-tabs.js";
 
 const scope = {
   instanceId: "window",

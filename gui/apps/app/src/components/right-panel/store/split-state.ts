@@ -15,8 +15,8 @@ import {
   type SplitLayout,
   type SplitPath,
   type SplitSide,
-} from "@/lib/split-layout";
-import type { SplitDropTarget } from "@/lib/split-drag";
+} from "@/lib/split/layout";
+import type { SplitDropTarget } from "@/lib/split/drag";
 import {
   FIXED_PANEL_TABS_IDLE_EXPIRY_MS,
   createThreadInfoFixedPanelTab,
@@ -709,7 +709,7 @@ function parseLayoutNode(v: unknown): LayoutNode | null {
       if (!node) return null;
       children.push(node);
     }
-    return { type: "split", dir: v.dir, sizes, children };
+    return { type: "split", dir: v.dir, children, sizes };
   }
   return null;
 }

@@ -1,4 +1,4 @@
-export const BUNDLED_MARKETPLACE_NAME = "bb-official";
+export const BUNDLED_MARKETPLACE_NAME = "room-official";
 export const BUNDLED_MARKETPLACE_GENERATED_DIRECTORY =
-  "bb-official-marketplace";
+  "room-official-marketplace";
 export const BUNDLED_MARKETPLACE_FILENAME = "marketplace.json";

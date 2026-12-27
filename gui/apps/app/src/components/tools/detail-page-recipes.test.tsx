@@ -14,9 +14,9 @@ import type { SkillSummary } from "@cloudroom/server-contract";
 import type {
   ExperimentalPermissionModePickerProps,
   ExperimentalProviderModelPickerProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 
-vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
+vi.mock("@cloudroom/plugin-sdk/app", async (importOriginal) => ({
   ...(await importOriginal()),
   experimental_ProviderIcon: (await import("@/components/plugin/ProviderIcon"))
     .ProviderIcon,
@@ -79,11 +79,11 @@ import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginDetail } from "./PluginDetail";
 import { SkillDetailView, splitMarkdownIntoChunks } from "./SkillDetailView";
 import { projectSkillsQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   makePluginListItem,
   makePluginRegistrationSet,
@@ -133,11 +133,9 @@ function renderPlugin(
     <MemoryRouter>
       <QueryClientWrapper>
         <PluginDetail
-          isLoading={false}
           plugin={plugin}
           pending={false}
           openSourceDisabled
-          onToggle={() => {}}
           onEdit={() => {}}
           onOpenSource={() => {}}
           onDelete={() => {}}
@@ -153,10 +151,7 @@ describe("Plugin detail recipe", () => {
   it("omits Capabilities when the plugin has no capability rows", () => {
     const { container } = renderPlugin(PLUGIN);
 
-    expect(renderedRecipe(container)).toEqual([
-      ["overview", ""],
-      ["release", "Release"],
-    ]);
+    expect(renderedRecipe(container)).toEqual([["release", "Release"]]);
   });
 
   it("names each activity section after its own object, with no Health wrapper", () => {
@@ -176,7 +171,6 @@ describe("Plugin detail recipe", () => {
     });
 
     expect(renderedRecipe(container)).toEqual([
-      ["overview", ""],
       ["release", "Release"],
       ["activity", "Background services"],
       ["activity", "Scheduled jobs"],
@@ -190,21 +184,9 @@ describe("Plugin detail recipe", () => {
     });
 
     expect(renderedRecipe(container)).toEqual([
-      ["overview", ""],
       ["release", "Release"],
       ["activity", "Background services"],
     ]);
-  });
-
-  it("keeps the description present when a plugin declares no description", () => {
-    const { container } = renderPlugin({ ...PLUGIN, description: null });
-
-    expect(renderedRecipe(container).map(([kind]) => kind)).toContain(
-      "overview",
-    );
-    expect(
-      screen.getByText("This plugin does not describe itself."),
-    ).toBeTruthy();
   });
 
   it("lists declared capabilities without category chrome", () => {
@@ -411,7 +393,6 @@ describe("Plugin detail recipe", () => {
     );
 
     const destinations = [
-      ["Settings", "/settings/plugins/github"],
       ["Issues", "/plugins/github/issues"],
       ["GitHub dashboard", "/#plugin-homepage:github:dashboard"],
       ["GitHub threads", "/settings/appearance"],
@@ -428,7 +409,8 @@ describe("Plugin detail recipe", () => {
       "configuration",
       "Configuration",
     ]);
-    expect(screen.getAllByRole("link", { name: "Settings" })).toHaveLength(1);
+    // The page is the plugin's settings, so it never links to itself.
+    expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Inspect issue" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Sync status" })).toBeNull();
     expect(listSkills).not.toHaveBeenCalled();
@@ -739,5 +721,83 @@ describe("Skill detail recipe", () => {
       expect(fenceCount % 2).toBe(0);
     }
     expect(chunks.join("\n")).toBe(fenced);
+  });
+
+  it("resets chunk pagination and viewport state across content changes and restores", () => {
+    const intersectionCallbacks = new Set<IntersectionObserverCallback>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class IntersectionObserverMock {
+        constructor(private readonly callback: IntersectionObserverCallback) {
+          intersectionCallbacks.add(this.callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          intersectionCallbacks.delete(this.callback);
+        }
+      },
+    );
+    try {
+      const section = (marker: string) =>
+        `## ${marker}\n${Array.from({ length: 125 }, (_, i) => `${marker} line ${i}`).join("\n")}\n`;
+      const first = `${section("alpha")}\n${section("beta")}`;
+      const second = `${section("gamma")}\n${section("delta")}`;
+      const { container, rerender } = render(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: first }}
+        />,
+      );
+      const initialViewport = container.querySelector<HTMLElement>(
+        "[data-skill-content-viewport]",
+      )!;
+      initialViewport.scrollTop = 240;
+      act(() => {
+        for (const callback of intersectionCallbacks) {
+          callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        }
+      });
+      expect(screen.getByText(/beta line 0/)).toBeTruthy();
+
+      rerender(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: second }}
+        />,
+      );
+      expect(screen.getByText(/gamma line 0/)).toBeTruthy();
+      expect(screen.queryByText(/delta line 0/)).toBeNull();
+      expect(
+        container.querySelector<HTMLElement>("[data-skill-content-viewport]")!
+          .scrollTop,
+      ).toBe(0);
+
+      rerender(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: first }}
+        />,
+      );
+      expect(screen.getByText(/alpha line 0/)).toBeTruthy();
+      expect(screen.queryByText(/beta line 0/)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -48,7 +48,7 @@ function createTreePayload(name: string, body: string): HostDaemonSkillTree {
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   );
   const hash = createHash("sha256");
-  hash.update("bb-skill-tree-v1");
+  hash.update("room-skill-tree-v1");
   for (const entry of entries) {
     const bytes = Buffer.from(entry.contentBase64, "base64");
     hash.update("\0file\0");

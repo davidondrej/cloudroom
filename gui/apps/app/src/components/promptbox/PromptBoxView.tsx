@@ -1,4 +1,5 @@
 // The prompt box's buttons and visual behaviours: transitions, drag and drop, press handling. No editor logic.
+import { nativeHaptic } from "@/lib/native-app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {
@@ -30,7 +31,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ComposerActionsSlot } from "@/components/plugin/PluginComposerActions";
+import {
+  ComposerActionsSlot,
+  ComposerSendMenu,
+} from "@/components/plugin/PluginComposerActions";
 import { voiceUnsupportedMessage } from "@/hooks/voice-input-support";
 import { PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS } from "./banner/PromptStackCard";
 import type { AttachmentFailure, PromptVoiceConfig } from "./prompt-box-types";
@@ -53,14 +57,14 @@ const prefersReducedMotion = () => getMediaQuerySnapshot(REDUCED_MOTION_QUERY);
 
 // --- Voice bar transition -------------------------------------------------
 
-type VoicePhase = "recording" | "transcribing";
+type VoicePhase = "starting" | "recording" | "transcribing";
 /** "hidden" is unmounted. The other three are the bar's fade in, rest, and fade out. */
 type VoiceStage = "hidden" | "entering" | "active" | "exiting";
 
-/** Fades the voice bar over the action row while recording or transcribing. */
+/** Fades the voice bar over the action row from the click until transcription ends. */
 export function usePromptVoiceAction(voice: PromptVoiceConfig | undefined) {
   const phase: VoicePhase | null =
-    voice?.state === "recording" || voice?.state === "transcribing"
+    voice && voice.state !== "idle" && voice.state !== "error"
       ? voice.state
       : null;
   const isActive = phase !== null;
@@ -213,7 +217,8 @@ export function usePromptHeightAnimation(
     Object.assign(style, {
       overflow: "hidden",
       willChange: "height",
-      transition: "height 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+      // Phones open and close the one-line composer quicker (Doop vwxL6aQxdm feedback).
+      transition: `height ${window.matchMedia?.("(max-width: 767px)").matches ? 150 : 240}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       height: `${to}px`,
     });
 
@@ -321,7 +326,7 @@ export function PromptDropOverlay({
       data-promptbox-drop-overlay=""
       aria-hidden
       className={cn(
-        "absolute z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-composer text-sm text-muted-foreground shadow-message transition-[top,bottom,left,right,opacity] duration-150 ease-out motion-reduce:transition-none",
+        "absolute z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-foreground/40 bg-composer text-sm text-muted-foreground shadow-message transition-[top,bottom,left,right,opacity] duration-150 ease-out motion-reduce:transition-none",
         direction === null
           ? "pointer-events-none inset-0 opacity-0"
           : isCompact
@@ -349,7 +354,7 @@ export function PromptAttachmentFailures({
   if (failures.length === 0) return null;
   return (
     <div className="mx-3 mb-1 mt-1 flex flex-wrap gap-1.5">
-      {failures.map(({ name, reason }, index) => (
+      {failures.map(({ name, reason, action }, index) => (
         <div
           key={`${name}-${index}`}
           title={`${name}: ${reason}`}
@@ -360,6 +365,15 @@ export function PromptAttachmentFailures({
             {name}
           </span>
           <span className="truncate text-destructive">{reason}</span>
+          {action ? (
+            <button
+              type="button"
+              onClick={action.run}
+              className="shrink-0 cursor-pointer rounded font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {action.label}
+            </button>
+          ) : null}
           {onDismiss ? (
             <button
               type="button"
@@ -571,11 +585,18 @@ export function PromptActionRow({
   onStop: (() => void) | undefined;
   submit: PromptSubmitState;
 }) {
-  const stopPress = useOwnPress(() => onStop?.());
+  // The native app's taps (phone roadmap Phase 5): a firmer one for Stop, a light one as the mic starts.
+  const stopPress = useOwnPress(() => {
+    nativeHaptic("medium");
+    onStop?.();
+  });
   // On touch, keep the press from moving focus: pointerdown stops the press
   // itself, and mousedown stops iOS from blurring the editor and dropping click.
   const voicePress = {
-    ...useOwnPress(onStartVoice, (event) => {
+    ...useOwnPress(() => {
+      nativeHaptic("light");
+      onStartVoice();
+    }, (event) => {
       if (isPointerCoarse) event.preventDefault();
     }),
     onMouseDown: isPointerCoarse
@@ -627,7 +648,7 @@ export function PromptActionRow({
             state={voiceAction.phase}
             stream={voice.stream}
             onConfirm={voice.stop}
-            onSend={isPointerCoarse ? voice.stopAndSend : undefined}
+            onSend={voice.stopAndSend}
             onCancel={voiceAction.cancel}
           />
         </div>
@@ -708,11 +729,16 @@ export function PromptActionRow({
                 <Icon name="Mic" className="size-4" />
               </Button>
             ) : (
-              <PromptSubmitButton
-                submit={submit}
-                isCompact={isCompact}
-                className={primaryButtonClass}
-              />
+              <>
+                <PromptSubmitButton
+                  submit={submit}
+                  isCompact={isCompact}
+                  className={primaryButtonClass}
+                />
+                {includePluginActions && submit.canSubmit ? (
+                  <ComposerSendMenu />
+                ) : null}
+              </>
             )}
           </div>
         </ComposerActionsSlot>

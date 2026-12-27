@@ -3,18 +3,19 @@ import type {
   HostDaemonOnlineRpcRequestMessage,
 } from "@cloudroom/host-daemon-contract";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setExperiments } from "@cloudroom/db";
+import { getAppSettings, setAppSettings, setExperiments } from "@cloudroom/db";
 import { defaultExperiments } from "@cloudroom/domain";
 import {
   skillContentResponseSchema,
   skillFilesResponseSchema,
   skillListResponseSchema,
 } from "@cloudroom/server-contract";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writeRegistrySkillProvenance } from "../../src/services/skills/registry-skill-provenance.js";
+import { skillSafety } from "../../src/services/skills/skill-safety.js";
 import { providerHasNativeRootSurface } from "../../src/services/providers/native-roots.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { declaredNativeRootSet } from "../helpers/provider-registry.js";
@@ -36,6 +37,14 @@ vi.mock("../../src/services/skills/registry-skill-install.js", () => ({
 interface SkillRpcStub {
   requests: HostDaemonOnlineRpcRequestMessage[];
 }
+
+// The Skills page shows only trusted publishers, and these tests publish as "owner".
+beforeAll(async () => {
+  const list = { trusted: ["owner"], fakes: [], malware: [] };
+  vi.stubGlobal("fetch", async () => Response.json(list));
+  await skillSafety();
+  vi.unstubAllGlobals();
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -565,7 +574,7 @@ describe("public project skills route", () => {
     });
   });
 
-  it("degrades to the all-time directory when trending is unreachable, not just unparseable", async () => {
+  it("degrades to the all-time directory when trending is unreachable or flooded with fakes", async () => {
     await withTestHarness(async (harness) => {
       vi.stubEnv("VERCEL_OIDC_TOKEN", "");
       const allTime = String.raw`\"source\":\"owner/steady-repo\",\"skillId\":\"steady-skill\",\"name\":\"Steady skill\",\"installs\":700`;
@@ -574,6 +583,12 @@ describe("public project skills route", () => {
         async () => {
           throw new Error("network down");
         },
+        async () =>
+          new Response(
+            ["owner", ..."abcdefghij"]
+              .map((name) => allTime.replace("owner/steady-repo", `${name}/kit`))
+              .join("\n"),
+          ),
       ]) {
         vi.stubGlobal(
           "fetch",
@@ -1077,7 +1092,7 @@ describe("public project skills route", () => {
       });
       const roomSkill = discovered(
         "bb-helper",
-        "bb-data-dir",
+        "room-data-dir",
         "/data/skills/bb-helper/SKILL.md",
       );
       const stub = registerSkillRpc(harness, {
@@ -1130,7 +1145,7 @@ describe("public project skills route", () => {
           name: "bb-helper",
           description: "bb-helper skill",
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
           pluginId: null,
           filePath: "/data/skills/bb-helper/SKILL.md",
           manageable: true,
@@ -1143,16 +1158,18 @@ describe("public project skills route", () => {
           "decisions",
           "deepapi",
           "file-tree",
+          "hosting",
           "malware-scan",
           "risky-changes",
           "self-archive",
           "setup-help",
+          "storage",
         ].map((name) => ({
-          id: `skill_${createHash("sha256").update(`bb-builtin\0${name}/SKILL.md`).digest("hex")}`,
+          id: `skill_${createHash("sha256").update(`room-builtin\0${name}/SKILL.md`).digest("hex")}`,
           name,
           description: expect.stringMatching(/\S/),
           provider: null,
-          scope: "bb-builtin",
+          scope: "room-builtin",
           pluginId: null,
           filePath: join(
             harness.deps.config.dataDir,
@@ -1236,6 +1253,37 @@ describe("public project skills route", () => {
     });
   });
 
+  it("leaves out skills of agents removed in Settings", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, { id: "host-removed" });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/removed-project" });
+      const environment = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/removed-env" });
+      const stub = registerSkillRpc(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        skillsByProvider: {
+          "claude-code": [discovered("cu", "provider-user", "/home/.claude/skills/cu/SKILL.md")],
+          "acp-cursor": [discovered("cur", "provider-user", "/home/.cursor/skills/cur/SKILL.md")],
+        },
+      });
+      setAppSettings(harness.deps.db, { ...getAppSettings(harness.deps.db), hiddenProviderIds: ["acp-cursor"] });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills?environmentId=${environment.id}`,
+      );
+
+      expect(response.status).toBe(200);
+      const body = skillListResponseSchema.parse(await readJson(response));
+      expect(body.skills.filter((skill) => skill.provider !== null).map((skill) => skill.name)).toEqual(["cu"]);
+      const scanned = stub.requests
+        .map((request) => request.command)
+        .filter((command) => command.type === "host.list_skills")
+        .map((command) => command.providerId);
+      expect(scanned).toContain("claude-code");
+      expect(scanned).not.toContain("acp-cursor");
+    });
+  });
+
   it("reports exact registry provenance only for registry-installed user skills", async () => {
     await withTestHarness(async (harness) => {
       const registrySkillDirectory = join(
@@ -1309,13 +1357,43 @@ describe("public project skills route", () => {
           {
             filePath: join(registrySkillDirectory, "SKILL.md"),
             registrySkillId: "github.com/vercel-labs/skills/find-skills",
-            scope: "bb-user",
+            scope: "room-user",
           },
         ]),
       );
       expect(
         listed.skills.find((skill) => skill.name === "manual-skill"),
-      ).toMatchObject({ scope: "bb-user", registrySkillId: null });
+      ).toMatchObject({ scope: "room-user", registrySkillId: null });
+    });
+  });
+
+  it("lists a user skill too big to run, so it can still be edited or deleted", async () => {
+    await withTestHarness(async (harness) => {
+      const skillDirectory = join(harness.deps.config.dataDir, "skills", "big");
+      await mkdir(skillDirectory, { recursive: true });
+      await writeFile(
+        join(skillDirectory, "SKILL.md"),
+        "---\nname: big\ndescription: Big skill.\n---\n",
+      );
+      await writeFile(join(skillDirectory, "data.csv"), "");
+      await truncate(join(skillDirectory, "data.csv"), 11 * 1024 * 1024);
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-big-skill",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/big-skill-project",
+      });
+      registerSkillRpc(harness, { hostId: host.id, sessionId: session.id });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills?environmentId=`,
+      );
+
+      const listed = skillListResponseSchema.parse(await readJson(response));
+      expect(listed.skills.find((skill) => skill.name === "big")).toMatchObject(
+        { scope: "room-user", manageable: true },
+      );
     });
   });
 
@@ -1409,7 +1487,7 @@ describe("public project skills route", () => {
           "claude-code": [
             discovered(
               "bb-helper",
-              "bb-data-dir",
+              "room-data-dir",
               "/data/skills/bb-helper/SKILL.md",
             ),
           ],
@@ -1438,7 +1516,7 @@ describe("public project skills route", () => {
         .find((command) => command.type === "host.delete_skill");
       expect(deleteCommand).toEqual({
         type: "host.delete_skill",
-        scope: "bb-user",
+        scope: "room-user",
         name: "bb-helper",
         cwd: "/tmp/skill-delete-env",
         rootPath: null,
@@ -1683,7 +1761,7 @@ describe("public project skills route", () => {
         sessionId: session.id,
         skillsByProvider: {
           "claude-code": [
-            discovered("review", "bb-data-dir", roomPath),
+            discovered("review", "room-data-dir", roomPath),
             discovered("review", "provider-user", providerPath),
           ],
         },
@@ -1709,7 +1787,7 @@ describe("public project skills route", () => {
 
       expect(stub.requests.map((request) => request.command)).toContainEqual({
         type: "host.write_skill",
-        scope: "bb-user",
+        scope: "room-user",
         name: "review",
         cwd: "/tmp/stale-skill-edit-project",
         content: "# Stale",
@@ -1745,7 +1823,7 @@ describe("public project skills route", () => {
           "claude-code": [
             discovered(
               "bb-helper",
-              "bb-project",
+              "room-project",
               "/missing/.bb/skills/bb-helper/SKILL.md",
             ),
           ],

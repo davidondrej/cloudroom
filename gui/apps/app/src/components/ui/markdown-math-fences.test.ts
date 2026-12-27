@@ -67,4 +67,34 @@ describe("normalizeMathFences", () => {
       "$$\nT_{a}\n\\approx 73\n$$\n\r\n## After",
     );
   });
+
+  it("treats a bare opener with trailing spaces as bare without adding a blank line", () => {
+    const input = ["$$   ", "\\frac{1}{2}", "$$"].join("\n");
+    expect(normalizeMathFences(input)).toBe(
+      ["$$", "\\frac{1}{2}", "$$"].join("\n"),
+    );
+  });
+
+  it("preserves up to 3 spaces of opener indentation on normalized delimiters", () => {
+    const input = ["  $$a", "  b$$"].join("\n");
+    expect(normalizeMathFences(input)).toBe(
+      ["  $$", "  a", "  b", "  $$"].join("\n"),
+    );
+  });
+
+  it("does not match glued closers across embedded carriage returns or Unicode line separators", () => {
+    for (const sep of ["\r", "\u2028", "\u2029"]) {
+      const input = `$$x\na${sep}b$$\n\nNext`;
+      expect(normalizeMathFences(input)).toBe(input);
+    }
+  });
+
+  it("handles many unmatched openers in linear time and still normalizes blocks after a code fence", () => {
+    const unmatched = Array.from({ length: 2_000 }, (_, i) => `$$x${i}`).join(
+      "\n",
+    );
+    const input = `${unmatched}\n\`\`\`\ncode\n\`\`\`\n$$a\nb$$`;
+    const expected = `${unmatched}\n\`\`\`\ncode\n\`\`\`\n$$\na\nb\n$$`;
+    expect(normalizeMathFences(input)).toBe(expected);
+  }, 500);
 });

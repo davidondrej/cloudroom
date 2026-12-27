@@ -1,142 +1,31 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
-type OverflowFadePlacement = "above" | "below" | "left" | "right";
 export type OverflowFadeTone = "background" | "sidebar" | "surface-raised";
-type OverflowFadeSize = "default" | "sm" | "lg";
 
 interface OverflowFadeProps {
   className?: string;
-  placement: OverflowFadePlacement;
+  placement: "above" | "below" | "left" | "right";
   tone?: OverflowFadeTone;
   inset?: boolean;
-  size?: OverflowFadeSize;
+  size?: "default" | "sm" | "lg";
 }
 
-interface VerticalSizeClasses {
-  height: string;
-  aboveOffset: string;
-  belowOffset: string;
-}
-
-const OVERFLOW_FADE_VERTICAL_SIZE_CLASSES: Record<
-  OverflowFadeSize,
-  VerticalSizeClasses
-> = {
-  default: {
-    height: "h-6",
-    aboveOffset: "-top-6",
-    belowOffset: "-bottom-6",
-  },
-  sm: {
-    height: "h-2",
-    aboveOffset: "-top-2",
-    belowOffset: "-bottom-2",
-  },
-  lg: {
-    height: "h-24",
-    aboveOffset: "-top-24",
-    belowOffset: "-bottom-24",
-  },
-};
-
-const OVERFLOW_FADE_HORIZONTAL_WIDTH_CLASS: Record<OverflowFadeSize, string> = {
-  default: "w-6",
-  sm: "w-2",
-  lg: "w-24",
-};
-
-function isHorizontalPlacement(
-  placement: OverflowFadePlacement,
-): placement is "left" | "right" {
-  return placement === "left" || placement === "right";
-}
-
-interface OverflowFadeGradientClasses {
-  background: string;
-  sidebar: string;
-  "surface-raised": string;
-}
-
-const OVERFLOW_FADE_GRADIENT_CLASSES: Record<
-  OverflowFadePlacement,
-  OverflowFadeGradientClasses
-> = {
-  above: {
-    background: "bg-gradient-to-b from-transparent to-background",
-    sidebar: "bg-gradient-to-b from-transparent to-sidebar",
-    "surface-raised":
-      "bg-gradient-to-b from-transparent to-surface-raised-solid",
-  },
-  below: {
-    background: "bg-gradient-to-b to-transparent from-background",
-    sidebar: "bg-gradient-to-b to-transparent from-sidebar",
-    "surface-raised":
-      "bg-gradient-to-b to-transparent from-surface-raised-solid",
-  },
-  left: {
-    background: "bg-gradient-to-l from-transparent to-background",
-    sidebar: "bg-gradient-to-l from-transparent to-sidebar",
-    "surface-raised":
-      "bg-gradient-to-l from-transparent to-surface-raised-solid",
-  },
-  right: {
-    background: "bg-gradient-to-r from-transparent to-background",
-    sidebar: "bg-gradient-to-r from-transparent to-sidebar",
-    "surface-raised":
-      "bg-gradient-to-r from-transparent to-surface-raised-solid",
-  },
-};
-
-const OVERFLOW_FADE_INSET_VERTICAL_GRADIENT_CLASSES: Record<
-  "above" | "below",
-  OverflowFadeGradientClasses
-> = {
-  above: {
-    background: "bg-gradient-to-b from-background to-transparent",
-    sidebar: "bg-gradient-to-b from-sidebar to-transparent",
-    "surface-raised":
-      "bg-gradient-to-b from-surface-raised-solid to-transparent",
-  },
-  below: {
-    background: "bg-gradient-to-b from-transparent to-background",
-    sidebar: "bg-gradient-to-b from-transparent to-sidebar",
-    "surface-raised":
-      "bg-gradient-to-b from-transparent to-surface-raised-solid",
-  },
-};
-
-function getOverflowFadeGradientClass(
-  placement: OverflowFadePlacement,
-  tone: OverflowFadeTone,
-  inset: boolean,
-): string {
-  if (inset && !isHorizontalPlacement(placement)) {
-    return OVERFLOW_FADE_INSET_VERTICAL_GRADIENT_CLASSES[placement][tone];
-  }
-  return OVERFLOW_FADE_GRADIENT_CLASSES[placement][tone];
-}
-
-function getOverflowFadeLayoutClasses(
-  placement: OverflowFadePlacement,
-  size: OverflowFadeSize,
-  inset: boolean,
-): string {
-  if (isHorizontalPlacement(placement)) {
-    const widthClass = OVERFLOW_FADE_HORIZONTAL_WIDTH_CLASS[size];
-    const sideClass = placement === "left" ? "left-0" : "right-0";
-    return cn("inset-y-0", sideClass, widthClass);
-  }
-
-  const sizeClasses = OVERFLOW_FADE_VERTICAL_SIZE_CLASSES[size];
-  const offsetClass = inset
-    ? placement === "above"
-      ? "top-0"
-      : "bottom-0"
-    : placement === "above"
-      ? sizeClasses.aboveOffset
-      : sizeClasses.belowOffset;
-  return cn("inset-x-0", sizeClasses.height, offsetClass);
-}
+const WIDTH_CLASS = { default: "w-6", sm: "w-2", lg: "w-24" } as const;
+const HEIGHT_CLASS = { default: "h-6", sm: "h-2", lg: "h-24" } as const;
+const OUTSET_OFFSET = {
+  above: { default: "-top-6", sm: "-top-2", lg: "-top-24" },
+  below: { default: "-bottom-6", sm: "-bottom-2", lg: "-bottom-24" },
+} as const;
+const TONE_TO = {
+  background: "to-background",
+  sidebar: "to-sidebar",
+  "surface-raised": "to-surface-raised-solid",
+} as const;
+const TONE_FROM = {
+  background: "from-background",
+  sidebar: "from-sidebar",
+  "surface-raised": "from-surface-raised-solid",
+} as const;
 
 export function OverflowFade({
   className,
@@ -145,6 +34,32 @@ export function OverflowFade({
   inset = false,
   size = "default",
 }: OverflowFadeProps) {
+  const horizontal = placement === "left" || placement === "right";
+  const positionClass = horizontal
+    ? cn(
+        "inset-y-0",
+        placement === "left" ? "left-0" : "right-0",
+        WIDTH_CLASS[size],
+      )
+    : cn(
+        "inset-x-0",
+        HEIGHT_CLASS[size],
+        inset
+          ? placement === "above"
+            ? "top-0"
+            : "bottom-0"
+          : OUTSET_OFFSET[placement][size],
+      );
+  const gradientClass = horizontal
+    ? cn(
+        placement === "left" ? "bg-gradient-to-l" : "bg-gradient-to-r",
+        "from-transparent",
+        TONE_TO[tone],
+      )
+    : (placement === "above") !== inset
+      ? cn("bg-gradient-to-b from-transparent", TONE_TO[tone])
+      : cn("bg-gradient-to-b", TONE_FROM[tone], "to-transparent");
+
   return (
     <div
       aria-hidden
@@ -153,8 +68,8 @@ export function OverflowFade({
       data-overflow-fade-inset={inset ? "" : undefined}
       className={cn(
         "pointer-events-none absolute",
-        getOverflowFadeLayoutClasses(placement, size, inset),
-        getOverflowFadeGradientClass(placement, tone, inset),
+        positionClass,
+        gradientClass,
         className,
       )}
     />

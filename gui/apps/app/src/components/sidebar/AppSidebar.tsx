@@ -1,67 +1,58 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useAtomValue, useSetAtom } from "jotai";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { setSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
-import { THREAD_JUMP_APP_COMMAND_IDS } from "@cloudroom/domain";
+import {
+  Suspense,
+  useCallback,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
+import { useSetAtom } from "jotai";
 import { useNavigate } from "react-router";
-import { OverflowFade } from "@/components/ui/overflow-fade.js";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { OptionalLazy } from "@/components/AppErrorBoundary";
+import {
+  closeSidebarPurposeCardAtom,
+  SidebarPurposeHoverCardHost,
+} from "@/components/thread/ThreadPurposeHoverCard";
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
-  SidebarMenu,
   useCloseMobileSidebar,
   useSidebar,
 } from "@/components/ui/sidebar.js";
-import { ProjectList } from "./ProjectList";
-import { PluginThreadList } from "./PluginThreadList";
-import { useThreadListReplacement } from "./threadListProvider";
-import {
-  PluginSidebarFooterDisclosure,
-  PluginSidebarFooterItems,
-  usePluginSidebarFooterDisclosure,
-} from "@/components/plugin/PluginSidebarFooterItems";
-import { SidebarPluginAttentionGlyph } from "./SidebarPluginAttentionGlyph";
-import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
-import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
-import { SIDEBAR_FOOTER_ACTION_CLASS } from "./sidebarRowClasses";
-import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
+import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { useSidebarPreload } from "@/hooks/useCloudThreadWake";
-import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
-import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
-import { MacAccessChip } from "./MacAccessChip";
-import { ViewingMacBar } from "@/components/settings/YourComputers";
-import { CloudCapacityChip, CloudQueueChip, PlanCard } from "@/components/CloudQueue";
-import {
-  EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS,
-  getSidebarThreadNavigationTargets,
-  getSidebarThreadShortcutTargets,
-  revealSidebarProject,
-  revealSidebarThread,
-  SidebarThreadShortcutKeysContext,
-  type SidebarThreadShortcutPresentation,
-  type SidebarThreadShortcutTarget,
-} from "./sidebarThreadShortcuts";
-import {
-  useAppCommandHandler,
-  useAppCommandShortcut,
-  useAppCommandShortcuts,
-  useIsAppCommandModifierHeld,
-  useIndexedAppCommandHandlers,
-} from "@/components/commands/AppCommandProvider";
+import { useLiteMode } from "@/hooks/useLiteMode";
+import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { useRouteState } from "@/hooks/useRouteState";
+import { useSidebarScrollJankMonitor, useSlowRenderSpan } from "@/lib/perf";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
+import { useSetRootComposeIntent } from "@/lib/composer/new-thread";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+import {
+  LazyGhostChats,
+  LazyPluginThreadList,
+  LazyViewingMacBar,
+} from "./app-sidebar/lazy-components";
+import { useSidebarShortcutNavigation } from "./app-sidebar/shortcut-navigation";
+import { SidebarFooterRegion } from "./app-sidebar/SidebarFooterRegion";
+import {
+  summarizeSidebarRevision,
+  useDirectorThreadWarmup,
+  useShortcutTargetPreload,
+} from "./app-sidebar/warmup-hooks";
+import { ProjectList } from "./ProjectList";
+import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
 import { SidebarNavigationRegion } from "./SidebarNavigationRegion";
 import { SidebarNeedsYou } from "./SidebarNeedsYou";
-import {
-  sidebarProjectRevealRequestAtom,
-  sidebarProjectRevealStateAtom,
-} from "./sidebarCollapsedAtoms";
-import { closeSidebarPurposeCardAtom } from "@/components/thread/ThreadPurposeHoverCard";
+import { SidebarThreadShortcutKeysContext } from "./sidebarThreadShortcuts";
+import { useThreadListReplacement } from "./threadListProvider";
+import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
 
-const NEW_THREAD_PANE_CONTENT = { kind: "new-thread" } as const;
+const NEW_THREAD_SPLIT_TARGET = { kind: "new-thread" } as const;
 
-interface AppSidebarProps {
-  onResizeMouseDown: (event: React.MouseEvent<HTMLDivElement>) => void;
+export interface AppSidebarProps {
+  onResizeMouseDown: (event: MouseEvent<HTMLDivElement>) => void;
   isResizing: boolean;
   settingsRoutePath: string;
   mobileHosted?: { hidden: boolean };
@@ -73,254 +64,107 @@ export function AppSidebar({
   settingsRoutePath,
   mobileHosted,
 }: AppSidebarProps) {
-  const quickCreateProject = useQuickCreateProjectController();
-  const threadListReplacement = useThreadListReplacement();
+  useSlowRenderSpan("sidebar");
+
+  const navigate = useNavigate();
+  const sidebarRef = useRef<HTMLDivElement | null>(null);
+  const quickCreate = useQuickCreateProjectController();
+  const replacement = useThreadListReplacement();
   const { projectId: activeProjectId, threadId: activeThreadId } =
     useRouteState();
-  const navigate = useNavigate();
+  const closeOnMobile = useCloseMobileSidebar();
+  const closePurposeCard = useSetAtom(closeSidebarPurposeCardAtom);
+  const setComposeIntent = useSetRootComposeIntent();
+  const { isCompactViewport, openMobile } = useSidebar();
+  const isPointerCoarse = usePointerCoarse();
+
+  const hiddenHosted = mobileHosted?.hidden === true;
+  const customizeAllowed = isCompactViewport && openMobile && !hiddenHosted;
+  const [customizeState, setCustomizeState] = useState({
+    allowed: customizeAllowed,
+    enabled: false,
+  });
+  if (customizeState.allowed !== customizeAllowed) {
+    setCustomizeState({ allowed: customizeAllowed, enabled: false });
+  }
+  const customizeActive = customizeAllowed && customizeState.enabled;
+
+  const setCustomizeMode = useCallback((next: boolean) => {
+    setCustomizeState((prev) => ({
+      ...prev,
+      enabled: prev.allowed ? next : false,
+    }));
+  }, []);
+
   const newThreadSplit = usePaneContentSplitDrag({
-    content: NEW_THREAD_PANE_CONTENT,
+    content: NEW_THREAD_SPLIT_TARGET,
     enabled: true,
     label: "New thread",
   });
-  const closeOnMobile = useCloseMobileSidebar();
-  const cardsRef = useCallback(
-    (element: HTMLDivElement | null) =>
-      setSidebarCards(element && { element, close: closeOnMobile }),
-    [closeOnMobile],
-  );
-  const closePurposeCard = useSetAtom(closeSidebarPurposeCardAtom);
-  const { isCompactViewport, openMobile } = useSidebar();
-  const [compactCustomizeMode, setCompactCustomizeMode] = useState(false);
-  const [threadShortcutKeysById, setThreadShortcutKeysById] = useState<
-    ReadonlyMap<string, SidebarThreadShortcutPresentation>
-  >(EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS);
-  const sidebarRef = useRef<HTMLDivElement | null>(null);
-  useSidebarPreload(sidebarRef);
-  const threadShortcutTargetsRef = useRef<
-    readonly SidebarThreadShortcutTarget[]
-  >([]);
-  const threadJumpShortcuts = useAppCommandShortcuts(
-    THREAD_JUMP_APP_COMMAND_IDS,
-  );
-  const isAppCommandModifierHeld = useIsAppCommandModifierHeld();
-  const settingsShortcut = useAppCommandShortcut("settings.open");
-  const pluginSidebarFooter = usePluginSidebarFooterDisclosure();
 
-  const handleNewChat = useCallback(() => {
+  const { data: revision } = useSidebarNavigationThreadSelection(
+    summarizeSidebarRevision,
+  );
+  useSidebarPreload(sidebarRef, revision);
+  useSidebarScrollJankMonitor(sidebarRef, hiddenHosted);
+
+  const preloadOff =
+    useLiteMode() || hiddenHosted || isCompactViewport || isPointerCoarse;
+  useShortcutTargetPreload(
+    sidebarRef,
+    activeProjectId,
+    activeThreadId,
+    revision,
+    preloadOff,
+  );
+  useDirectorThreadWarmup(sidebarRef, activeThreadId, preloadOff);
+
+  const shortcutKeysById = useSidebarShortcutNavigation({
+    sidebarRef,
+    activeProjectId,
+    activeThreadId,
+    isHidden: hiddenHosted,
+    closeOnMobile,
+  });
+
+  const openNewChat = useCallback(() => {
     closeOnMobile();
-    void navigate(getRootComposeRoutePath(), {
-      state: { focusPrompt: true },
-    });
-  }, [closeOnMobile, navigate]);
+    setComposeIntent();
+    void navigate(getRootComposeRoutePath());
+  }, [closeOnMobile, navigate, setComposeIntent]);
 
-  const showThreadShortcuts = useCallback(() => {
-    const targets = getSidebarThreadShortcutTargets(sidebarRef.current);
-    threadShortcutTargetsRef.current = targets;
-    setThreadShortcutKeysById(
-      new Map(
-        targets.flatMap((target, index) => {
-          const command = THREAD_JUMP_APP_COMMAND_IDS[index];
-          const shortcut = command
-            ? threadJumpShortcuts.get(command)
-            : undefined;
-          return shortcut ? [[target.threadId, shortcut] as const] : [];
-        }),
-      ),
-    );
-  }, [threadJumpShortcuts]);
-
-  const hideThreadShortcuts = useCallback(() => {
-    threadShortcutTargetsRef.current = [];
-    setThreadShortcutKeysById(EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS);
-  }, []);
-
-  const openNavigationTarget = useCallback(
-    (target: SidebarThreadShortcutTarget | undefined): boolean => {
-      if (!target) return false;
-      if (target.element) {
-        target.element.click();
-        revealSidebarThread(sidebarRef.current, target.threadId);
-        return true;
-      }
-      if (!target.projectId) return false;
-      closeOnMobile();
-      void navigate(
-        getThreadRoutePath({
-          projectId: target.projectId,
-          threadId: target.threadId,
-        }),
-      );
-      revealSidebarThread(sidebarRef.current, target.threadId);
-      return true;
-    },
-    [closeOnMobile, navigate],
-  );
-
-  const activateThreadShortcut = useCallback(
-    (index: number): boolean => {
-      return openNavigationTarget(
-        threadShortcutTargetsRef.current[index] ??
-          getSidebarThreadShortcutTargets(sidebarRef.current)[index],
-      );
-    },
-    [openNavigationTarget],
-  );
-
-  const activateAdjacentThread = useCallback(
-    (offset: -1 | 1): boolean => {
-      const targets = getSidebarThreadNavigationTargets(sidebarRef.current);
-      if (targets.length === 0) return false;
-      const activeIndex = targets.findIndex(
-        (target) => target.threadId === activeThreadId,
-      );
-      const nextIndex =
-        activeIndex === -1
-          ? offset === 1
-            ? 0
-            : targets.length - 1
-          : (activeIndex + offset + targets.length) % targets.length;
-      return openNavigationTarget(targets[nextIndex]);
-    },
-    [activeThreadId, openNavigationTarget],
-  );
-
-  const activateOldestProjectThread = useCallback((): boolean => {
-    const targets = getSidebarThreadNavigationTargets(sidebarRef.current);
-    const projectId =
-      activeProjectId ??
-      targets.find((target) => target.threadId === activeThreadId)?.projectId;
-    if (!projectId) return false;
-    // Skip the open thread: after a send it stays last until the list re-sorts.
-    return openNavigationTarget(
-      targets
-        .filter(
-          (target) =>
-            target.projectId === projectId &&
-            !target.isChild &&
-            target.threadId !== activeThreadId,
-        )
-        .at(-1),
-    );
-  }, [activeProjectId, activeThreadId, openNavigationTarget]);
-
-  const activateLastPinnedThread = useCallback(
-    (): boolean =>
-      openNavigationTarget(
-        getSidebarThreadNavigationTargets(
-          sidebarRef.current?.querySelector<HTMLElement>(
-            '[data-sidebar-section-id="pinned"]',
-          ) ?? null,
-        )
-          .filter(
-            (target) => !target.isChild && target.threadId !== activeThreadId,
-          )
-          .at(-1),
-      ),
-    [activeThreadId, openNavigationTarget],
-  );
-
-  const isHiddenHostedBody = mobileHosted?.hidden === true;
-  const isCompactCustomizeModeActive =
-    isCompactViewport && compactCustomizeMode;
-  useEffect(() => {
-    if (!isCompactViewport || !openMobile || isHiddenHostedBody) {
-      setCompactCustomizeMode(false);
-    }
-  }, [isCompactViewport, isHiddenHostedBody, openMobile]);
-  const activateVisibleThreadShortcut = useCallback(
-    (index: number) =>
-      isHiddenHostedBody ? false : activateThreadShortcut(index),
-    [activateThreadShortcut, isHiddenHostedBody],
-  );
-  useIndexedAppCommandHandlers(
-    THREAD_JUMP_APP_COMMAND_IDS,
-    activateVisibleThreadShortcut,
-  );
-  useAppCommandHandler("thread.previous", () =>
-    isHiddenHostedBody ? false : activateAdjacentThread(-1),
-  );
-  useAppCommandHandler("thread.next", () =>
-    isHiddenHostedBody ? false : activateAdjacentThread(1),
-  );
-  useAppCommandHandler("thread.oldestInProject", () =>
-    isHiddenHostedBody ? false : activateOldestProjectThread(),
-  );
-  useAppCommandHandler("thread.lastPinned", () =>
-    isHiddenHostedBody ? false : activateLastPinnedThread(),
-  );
-
-  const projectRevealState = useAtomValue(sidebarProjectRevealStateAtom);
-  const setProjectRevealRequest = useSetAtom(sidebarProjectRevealRequestAtom);
-
-  useEffect(() => {
-    if (activeThreadId && !isHiddenHostedBody) {
-      revealSidebarThread(sidebarRef.current, activeThreadId);
-    }
-  }, [activeThreadId, isHiddenHostedBody]);
-
-  useEffect(() => {
-    if (
-      isHiddenHostedBody ||
-      projectRevealState.status === "idle" ||
-      projectRevealState.status === "waiting-expand"
-    ) {
-      return;
-    }
-    const clearRequest = () => {
-      setProjectRevealRequest((current) =>
-        current?.id === projectRevealState.id ? null : current,
-      );
-    };
-    if (projectRevealState.status === "skip") {
-      clearRequest();
-      return;
-    }
-    return revealSidebarProject(
-      sidebarRef.current,
-      projectRevealState.projectId,
-      clearRequest,
-    );
-  }, [isHiddenHostedBody, projectRevealState, setProjectRevealRequest]);
-
-  useEffect(() => {
-    if (isAppCommandModifierHeld) {
-      showThreadShortcuts();
-      return;
-    }
-    hideThreadShortcuts();
-  }, [hideThreadShortcuts, isAppCommandModifierHeld, showThreadShortcuts]);
-
-  const originalThreadList = (
+  const defaultThreadList = (
     <ProjectList
       onNewProject={
-        quickCreateProject.isAvailable
-          ? quickCreateProject.openCreateDialog
-          : undefined
+        quickCreate.isAvailable ? quickCreate.openCreateDialog : undefined
       }
       onProjectSelect={closeOnMobile}
-      isCreatingProject={quickCreateProject.isCreating}
+      isCreatingProject={quickCreate.isCreating}
     />
   );
 
-  const body = (
+  const innerContent = (
     <>
       <SidebarTopReserveRow testId="app-sidebar-top-reserve-row" />
-      <ViewingMacBar />
+      {getRoomDesktopInfo() !== null ? (
+        <OptionalLazy>
+          <LazyViewingMacBar />
+        </OptionalLazy>
+      ) : null}
       <SidebarNavigationRegion
-        compactCustomizeMode={isCompactCustomizeModeActive}
-        onCompactCustomizeModeChange={setCompactCustomizeMode}
+        compactCustomizeMode={customizeActive}
+        onCompactCustomizeModeChange={setCustomizeMode}
         onNavigate={closeOnMobile}
         splitEnabled
         newThreadSplit={newThreadSplit}
-        onNewChat={handleNewChat}
+        onNewChat={openNewChat}
         onSearchThreads={closeOnMobile}
       />
       <div
         aria-hidden="true"
         className={cn(
-          "mx-2 my-2 shrink-0 border-t border-sidebar-border/25",
-          isCompactCustomizeModeActive && "hidden",
+          "room-sidebar-hairline mx-2 my-2 shrink-0",
+          customizeActive && "hidden",
         )}
         data-testid="app-sidebar-navigation-divider"
       />
@@ -328,60 +172,41 @@ export function AppSidebar({
         <SidebarNeedsYou onNavigate={closeOnMobile} />
       )}
       <SidebarContent
-        className={cn(isCompactCustomizeModeActive && "hidden")}
-        aria-hidden={isCompactCustomizeModeActive ? true : undefined}
-        inert={isCompactCustomizeModeActive ? true : undefined}
+        // The footer's Archived list shrinks before the threads do.
+        className={cn("min-h-24", customizeActive && "hidden")}
+        aria-hidden={customizeActive ? true : undefined}
+        inert={customizeActive ? true : undefined}
         onPointerLeave={closePurposeCard}
         onScroll={closePurposeCard}
       >
-        <PluginThreadList
-          replacement={threadListReplacement}
-          original={originalThreadList}
-          searchQuery=""
-          onNavigate={closeOnMobile}
-        />
+        {replacement.kind === "plugin" ? (
+          <Suspense fallback={defaultThreadList}>
+            <LazyPluginThreadList
+              replacement={replacement}
+              original={defaultThreadList}
+              searchQuery=""
+              onNavigate={closeOnMobile}
+            />
+          </Suspense>
+        ) : (
+          <>
+            {defaultThreadList}
+            {isCompactViewport ? null : (
+              <OptionalLazy>
+                <LazyGhostChats />
+              </OptionalLazy>
+            )}
+          </>
+        )}
       </SidebarContent>
-      <SidebarFooter className="relative">
-        <OverflowFade placement="above" tone="sidebar" size="sm" />
-        <PluginSidebarFooterDisclosure
-          item={pluginSidebarFooter.activeItem}
-          warmItem={pluginSidebarFooter.warmItem}
-          onDismiss={pluginSidebarFooter.dismiss}
-        />
-        <div ref={cardsRef} className="empty:hidden" />
-        <PlanCard />
-        <SidebarMenu className="flex-row flex-wrap-reverse items-center gap-1">
-          <PluginSidebarFooterItems
-            activeDisclosureKey={pluginSidebarFooter.activeKey}
-            onDisclosureCommand={pluginSidebarFooter.handleCommand}
-            onDisclosureWarm={pluginSidebarFooter.handleWarm}
-            onNavigate={closeOnMobile}
-            builtInActions={[
-              {
-                id: "settings",
-                href: settingsRoutePath,
-                ariaLabel: settingsShortcut
-                  ? `Settings (${settingsShortcut.label})`
-                  : "Settings",
-                ariaKeyShortcuts: settingsShortcut?.ariaKeyshortcuts,
-                onActivate: () => {
-                  closeOnMobile();
-                  void navigate(settingsRoutePath);
-                },
-              },
-            ]}
-          />
-          <li aria-hidden="true" className="min-w-0 flex-1" />
-          <SidebarPluginAttentionGlyph
-            className={SIDEBAR_FOOTER_ACTION_CLASS}
-            onNavigate={closeOnMobile}
-          />
-          <SidebarUpdatesBadge onNavigate={closeOnMobile} />
-          <CloudQueueChip />
-          <CloudCapacityChip />
-          <MacAccessChip hidden={isHiddenHostedBody} />
-        </SidebarMenu>
-      </SidebarFooter>
+      {hiddenHosted ? null : <SidebarPurposeHoverCardHost />}
+      <SidebarFooterRegion
+        compactCustomizeActive={customizeActive}
+        isCompactViewport={isCompactViewport}
+        isHiddenHostedBody={hiddenHosted}
+        settingsRoutePath={settingsRoutePath}
+        closeOnMobile={closeOnMobile}
+      />
       <SidebarResizeHandle
         testId="app-sidebar-resize-handle"
         isResizing={isResizing}
@@ -391,7 +216,7 @@ export function AppSidebar({
   );
 
   return (
-    <SidebarThreadShortcutKeysContext.Provider value={threadShortcutKeysById}>
+    <SidebarThreadShortcutKeysContext.Provider value={shortcutKeysById}>
       {mobileHosted ? (
         <div
           ref={sidebarRef}
@@ -399,10 +224,10 @@ export function AppSidebar({
           hidden={mobileHosted.hidden}
           className="flex min-h-0 flex-1 flex-col"
         >
-          {body}
+          {innerContent}
         </div>
       ) : (
-        <Sidebar ref={sidebarRef}>{body}</Sidebar>
+        <Sidebar ref={sidebarRef}>{innerContent}</Sidebar>
       )}
     </SidebarThreadShortcutKeysContext.Provider>
   );

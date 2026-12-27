@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { updateHost } from "@cloudroom/db";
 import {
+  seedHost,
   seedHostSession,
   seedPrimaryHost,
 } from "../../../test/helpers/seed.js";
@@ -8,7 +10,11 @@ import {
   type TestAppHarness,
 } from "../../../test/helpers/test-app.js";
 import { ApiError } from "../../errors.js";
-import { assertUsableHostId, resolvePrimaryHostId } from "./primary-host.js";
+import {
+  assertUsableHostId,
+  isPrimaryHost,
+  resolvePrimaryHostId,
+} from "./primary-host.js";
 
 let harness: TestAppHarness | undefined;
 
@@ -88,5 +94,48 @@ describe("assertUsableHostId", () => {
     seedPrimaryHost(harness.deps, providerMachine.id);
 
     expect(resolvePrimaryHostId(harness.deps)).toBe(providerMachine.id);
+  });
+});
+
+describe("isPrimaryHost", () => {
+  it("matches only the configured primary host and rejects non-primary or Connect hosts", async () => {
+    harness = await createTestAppHarness();
+    const { host: primary } = seedHostSession(harness.deps, {
+      id: "host_primary",
+      name: "primary",
+    });
+    const { host: lanRemote } = seedHostSession(harness.deps, {
+      id: "host_lan_remote",
+      name: "lan-remote",
+    });
+    const connectRemote = seedHost(harness.deps, {
+      id: "host_connect_remote",
+      name: "connect-remote",
+      connectMachineId: "machine_1",
+    });
+    seedPrimaryHost(harness.deps, primary.id);
+
+    expect(isPrimaryHost(harness.deps, primary.id)).toBe(true);
+    expect(isPrimaryHost(harness.deps, lanRemote.id)).toBe(false);
+    expect(isPrimaryHost(harness.deps, connectRemote.id)).toBe(false);
+
+    updateHost(harness.db, harness.deps.hub, primary.id, {
+      phase: "removing",
+    });
+    expect(isPrimaryHost(harness.deps, primary.id)).toBe(false);
+  });
+
+  it("fails closed when host-id is absent and a Connect host or multiple hosts exist", async () => {
+    harness = await createTestAppHarness();
+    const connectOnly = seedHost(harness.deps, {
+      id: "host_connect_only",
+      connectMachineId: "machine_only",
+    });
+    expect(isPrimaryHost(harness.deps, connectOnly.id)).toBe(false);
+
+    const { host: first } = seedHostSession(harness.deps, { id: "host_a" });
+    const { host: second } = seedHostSession(harness.deps, { id: "host_b" });
+    expect(isPrimaryHost(harness.deps, first.id)).toBe(false);
+    expect(isPrimaryHost(harness.deps, second.id)).toBe(false);
   });
 });

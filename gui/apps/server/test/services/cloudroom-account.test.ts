@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { once } from "node:events";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { cloudroomThreads, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
@@ -58,7 +58,8 @@ it("pairs through a loopback callback, keeps secrets out of status, persists/rec
     let text = ""; for await (const chunk of req) text += chunk;
     const body = JSON.parse(text);
     expect(createHash("sha256").update(body.verifier).digest("hex")).toBe(expectedChallenge);
-    expect(body.code).toBe("c".repeat(64));
+    if (body.code === "EEEEFFFF" || body.code === "e".repeat(64)) { res.writeHead(401); res.end(); return; }
+    expect(["c".repeat(64), "K7QFM2XD"]).toContain(body.code);
     redeemed++;
     if (redemptionDelay) await redemptionDelay;
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -130,7 +131,17 @@ it("pairs through a loopback callback, keeps secrets out of status, persists/rec
     await expect(cloudroom(harness.deps).control(thread.id, "stop")).rejects.toThrow(/sign in/i);
     expect(coreCalls.some(path => path.includes("/stop") || path.includes("/close"))).toBe(false);
     owner = owners[1]!;
-    expect((await finish(await start())).status).toBe(200);
+    const manual = await start();
+    expect(manual.searchParams.has("manual")).toBe(false);
+    expect(manual.searchParams.has("trace")).toBe(false);
+    const paste = (code: string) => request("/sign-in-code", { code });
+    expect((await paste("short")).status).toBe(400);
+    expect((await paste("0000-0000")).status).toBe(400);
+    expect((await paste("EEEE-FFFF")).status).toBe(400);
+    expect((await account.status()).signingIn).toBe(true);
+    expect((await paste("k7qf-m2xd")).status).toBe(200);
+    expect((await paste("K7QF-M2XD")).status).toBe(409);
+    await expect(finish(manual)).rejects.toThrow();
     expect(await account.status()).toMatchObject({ ready: true, account: owners[1] });
     expect(harness.db.select().from(cloudroomThreads).get()?.accountId).toBe(owners[0]!.id);
     await expect(cloudroom(harness.deps).control(thread.id, "stop")).rejects.toThrow("Sign in to the account that owns this thread.");
@@ -145,12 +156,14 @@ it("pairs through a loopback callback, keeps secrets out of status, persists/rec
     const cancelled = await start();
     expect((await request("/cancel", {})).status).toBe(200);
     await expect(finish(cancelled)).rejects.toThrow();
+    expect((await paste("K7QF-M2XD")).status).toBe(409);
     let release!: () => void;
     redemptionDelay = new Promise<void>(resolve => { release = resolve; });
     const inFlightUrl = await start();
     const inFlight = finish(inFlightUrl).catch(() => null);
     await expect.poll(() => redeemed).toBe(4);
     expect((await finish(inFlightUrl)).status).toBe(400);
+    expect((await paste("K7QF-M2XD")).status).toBe(409);
     expect((await account.status()).signingIn).toBe(true);
     await account.logout();
     release();
@@ -201,6 +214,39 @@ it("keeps browser sign-in open while a VM is provisioned and does not call the w
     globalThis.fetch = realFetch;
     globalThis.setTimeout = realTimeout;
     account.cancel();
+    await harness.cleanup();
+  }
+});
+
+it("tells a signed-out user to sign in to Cloudroom when they add a Codex account (#3351)", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const response = await harness.app.request("/api/v1/cloudroom/account/codex-accounts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start" }) });
+    expect(response.status).not.toBe(500);
+    expect((await response.json()).message).toContain("Sign in to Cloudroom");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+it("passes the website's Snippets errors through: 409 stays 409, a website 500 is 400, no website is 503 (#3791)", async () => {
+  const harness = await createTestAppHarness();
+  let reply = { status: 409, error: "The library changed during this operation. Retry with its current version." };
+  const website = createServer((_req, res) => { res.writeHead(reply.status, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: reply.error })); });
+  try {
+    const url = await listen(website);
+    const account = vi.spyOn(cloudroom(harness.deps).sandboxes, "account").mockResolvedValue({ website: url, userId: "user-fixture", token: "fake-token" });
+    const sync = async () => {
+      const response = await harness.app.request("/api/v1/cloudroom/account/snippets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "exchange" }) });
+      return [response.status, (await response.json()).message];
+    };
+    expect(await sync()).toEqual([409, reply.error]);
+    reply = { status: 500, error: "Storage did not return a revision." };
+    expect(await sync()).toEqual([400, reply.error]);
+    account.mockResolvedValue({ website: "http://127.0.0.1:9", userId: "user-fixture", token: "fake-token" });
+    expect((await sync())[0]).toBe(503);
+  } finally {
+    await close(website);
     await harness.cleanup();
   }
 });

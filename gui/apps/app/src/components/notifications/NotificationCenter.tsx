@@ -10,8 +10,8 @@ import {
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
 import { appToast, iconForTone } from "@/components/ui/app-toast";
-import { copyTextToClipboard } from "@/lib/clipboard";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { copyTextToClipboard } from "@/lib/composer/clipboard";
+import { formatRelativeTime } from "@/lib/threads/time";
 import {
   clearNotifications,
   closeNotificationCenter,
@@ -20,7 +20,7 @@ import {
   useNotificationCenterState,
   useNotifications,
   type AppNotification,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 
 interface NotificationRowProps {
   focused: boolean;

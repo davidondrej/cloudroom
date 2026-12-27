@@ -2,23 +2,30 @@ import { chatFileCopyName } from "@cloudroom/config/chat-file-copies";
 import { and, eq } from "drizzle-orm";
 import {
   claimQueuedThreadMessage,
+  cloudroomCommands,
+  cloudroomThreads,
   createQueuedThreadMessageId,
   createThreadSection,
   deleteQueuedThreadMessage,
+  deleteThreadEventSuffixInTransaction,
   environments,
   events,
   getEnvironment,
   getPreparingEnvironment,
   getQueuedThreadMessage,
+  getThreadEventRewriteGeneration,
   hosts,
   insertEvents,
   listQueuedThreadMessages,
   getThread,
   queuedThreadMessages,
   setThreadExecutionOverride,
+  threads,
 } from "@cloudroom/db";
 import {
+  DIRECTOR_PLUGIN_ID,
   encodeClientTurnRequestIdNumber,
+  threadListEntrySchema,
   threadQueuedMessageSchema,
   threadScope,
   threadSchema,
@@ -40,6 +47,19 @@ import {
 import { renderTemplate } from "@cloudroom/templates";
 import { z } from "zod";
 import { describe, expect, it, vi } from "vitest";
+import { asleepSince } from "../../src/services/cloudroom/cloud-sync.js";
+import {
+  projectFollowUp,
+  retractStillQueuedPrompts,
+} from "../../src/services/cloudroom/events.js";
+import {
+  queuedPrompts,
+  saveBinding,
+  saveCommandState,
+} from "../../src/services/cloudroom/store.js";
+import { buildThreadStatusChangeMetadata } from "../../src/services/threads/thread-runtime-display.js";
+import { countTimelineOrderingContextEntries } from "../../src/services/threads/timeline-context-order.js";
+import { countTimelineSelectionMemoEntries } from "../../src/services/threads/timeline-selection-memo.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import {
   reportNextEnvironmentAttachSuccess,
@@ -300,6 +320,201 @@ describe("public thread data routes", () => {
       expect(response.status).toBe(200);
       const listed = z.array(threadSchema).parse(await readJson(response));
       expect(listed.map((thread) => thread.id)).toEqual([onEnvironment.id]);
+    });
+  });
+
+  it("lists and shows a thread's last event time apart from its status time (#3294)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const quiet = seedThread(harness.deps, { projectId: project.id });
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud" })
+        .where(eq(threads.id, cloud.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ updatedAt: 1_000 })
+        .where(eq(threads.id, thread.id))
+        .run();
+      seedEvent(harness.deps, {
+        createdAt: 5_000,
+        data: {
+          direction: "outbound",
+          source: "tell",
+          initiator: "agent",
+          senderThreadId: "thr_director",
+          requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+          input: textInput("hello"),
+          target: { kind: "new-turn" },
+          request: { method: "turn/start", params: {} },
+          execution: {
+            model: "gpt-5",
+            reasoningLevel: "high",
+            permissionMode: "workspace-write",
+            source: "client/turn/requested",
+            serviceTier: "default",
+          },
+        },
+        scope: threadScope(),
+        sequence: 1,
+        threadId: thread.id,
+        type: "client/turn/requested",
+      });
+      // An older event appended after it does not hide the newer time.
+      seedEvent(harness.deps, {
+        createdAt: 3_000,
+        data: { providerThreadId: "provider-1" },
+        scope: turnScope("turn-0"),
+        sequence: 2,
+        threadId: thread.id,
+        type: "turn/started",
+      });
+      seedEvent(harness.deps, {
+        createdAt: 9_000,
+        data: { providerThreadId: "provider-2" },
+        scope: turnScope("turn-2"),
+        sequence: 1,
+        threadId: cloud.id,
+        type: "turn/started",
+      });
+
+      const listed = z
+        .array(threadListEntrySchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      const shown = threadSchema.parse(
+        await readJson(
+          await harness.app.request(`/api/v1/threads/${thread.id}`),
+        ),
+      );
+      expect(listed.find((row) => row.id === thread.id)).toMatchObject({
+        updatedAt: 1_000,
+        lastActivityAt: 5_000,
+        model: "gpt-5",
+        reasoningLevel: "high",
+        lastSenderThreadId: "thr_director",
+      });
+      expect(listed.find((row) => row.id === quiet.id)?.lastActivityAt).toBeNull();
+      // Cloud threads get none, as before: a Cloud replay can bury the newest time.
+      expect(listed.find((row) => row.id === cloud.id)?.lastActivityAt).toBeNull();
+      expect(shown).toMatchObject({ updatedAt: 1_000, lastActivityAt: 5_000 });
+
+      // Deleting an event suffix recomputes the cached columns on threads.
+      harness.db.transaction((tx) => {
+        deleteThreadEventSuffixInTransaction(tx, {
+          threadId: thread.id,
+          cutoffSequence: 1,
+          oldMaxSequence: 2,
+        });
+      });
+      const afterDelete = z
+        .array(threadListEntrySchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      expect(afterDelete.find((row) => row.id === thread.id)).toMatchObject({
+        lastActivityAt: null,
+        model: null,
+        reasoningLevel: null,
+      });
+      expect(
+        afterDelete.find((row) => row.id === thread.id)?.lastSenderThreadId,
+      ).toBeUndefined();
+    });
+  });
+
+  it("lists each thread's last sender, model and effort from one read of its latest turn request (#3674)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread: local } = seedThreadFixture(harness);
+      const picked = seedThread(harness.deps, { projectId: project.id });
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud" })
+        .where(eq(threads.id, cloud.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ modelOverride: "gpt-5-mini", reasoningLevelOverride: "high" })
+        .where(eq(threads.id, picked.id))
+        .run();
+      for (const threadId of [local.id, picked.id, cloud.id]) {
+        seedEvent(harness.deps, {
+          threadId,
+          sequence: 1,
+          type: "client/turn/requested",
+          scope: threadScope(),
+          data: {
+            direction: "outbound",
+            requestId: encodeClientTurnRequestIdNumber({ value: 301 }),
+            input: [{ type: "text", text: "Go" }],
+            target: { kind: "thread-start" },
+            execution: {
+              model: "gpt-5",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "client/turn/requested",
+            },
+            initiator: "user",
+            senderThreadId: "thr_director",
+            request: { method: "thread/start", params: {} },
+            source: "tell",
+          },
+        });
+      }
+
+      const listed = z
+        .array(threadListEntrySchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      const row = (id: string) => listed.find((thread) => thread.id === id);
+      expect(row(local.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+      });
+      expect(row(picked.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: "gpt-5-mini",
+        reasoningLevel: "high",
+      });
+      // A Cloud thread's model comes from its session, not its last request.
+      expect(row(cloud.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: null,
+        reasoningLevel: null,
+      });
+    });
+  });
+
+  it("lists when a Cloud thread's sandbox fell asleep, for Thread cleanup (#4458)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread: local } = seedThreadFixture(harness);
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      const awake = seedThread(harness.deps, { projectId: project.id });
+      for (const id of [cloud.id, awake.id]) {
+        harness.db
+          .update(threads)
+          .set({ executionTarget: "cloud" })
+          .where(eq(threads.id, id))
+          .run();
+      }
+      asleepSince.set(cloud.id, "2026-12-01T00:00:00.000Z");
+      // Left over after a Teleport to Local: a Local thread has no sandbox to sleep.
+      asleepSince.set(local.id, "2026-12-01T00:00:00.000Z");
+      try {
+        const listed = z
+          .array(threadListEntrySchema)
+          .parse(await readJson(await harness.app.request("/api/v1/threads")));
+        const row = (id: string) => listed.find((thread) => thread.id === id);
+        expect(row(cloud.id)?.asleepSince).toBe("2026-12-01T00:00:00.000Z");
+        expect(row(awake.id)).not.toHaveProperty("asleepSince");
+        expect(row(local.id)).not.toHaveProperty("asleepSince");
+      } finally {
+        asleepSince.delete(cloud.id);
+        asleepSince.delete(local.id);
+      }
     });
   });
 
@@ -2171,6 +2386,109 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("shows an active thread's turn-start warning (#3202)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const message =
+        "The provider did not start this turn within 120s. It accepted the turn, then sent nothing and gave no reason.";
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        scope: threadScope(),
+        sequence: 1,
+        type: "system/error",
+        data: { code: "provider_turn_start_timeout", message },
+      });
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/output`,
+      );
+      await expect(readJson(response)).resolves.toMatchObject({
+        error: message,
+      });
+    });
+  });
+
+  it("names why an idle thread's last turn failed, never an earlier recovered error (#3982)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const message =
+        "The model `gpt-6.1-terra` does not exist: Reported by Codex (modelNotFound).";
+      let sequence = 0;
+      const seed = (type: string, data: object, turnId?: string) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          providerThreadId: "provider-output",
+          scope: turnId ? turnScope(turnId) : threadScope(),
+          sequence: ++sequence,
+          type,
+          data: type.startsWith("turn/")
+            ? { providerThreadId: "provider-output", ...data }
+            : data,
+        } as never);
+      // A Cloud thread goes idle again after a failed turn: its error counts until a later turn completes.
+      const turn = (turnId: string, status: string | null, error?: string) => {
+        seed("client/turn/requested", {
+          direction: "outbound",
+          requestId: encodeClientTurnRequestIdNumber({ value: sequence + 1 }),
+          input: [{ type: "text", text: "Read" }],
+          target: { kind: "new-turn" },
+          initiator: "user",
+          senderThreadId: null,
+          request: { method: "turn/start", params: {} },
+          execution: {
+            model: "gpt-6.1-terra",
+            reasoningLevel: "low",
+            permissionMode: "full",
+            serviceTier: "default",
+            source: "client/turn/requested",
+          },
+          source: "tell",
+        });
+        if (status) seed("turn/started", {}, turnId);
+        if (error)
+          seed(
+            "system/error",
+            { code: "modelNotFound", message: error },
+            turnId,
+          );
+        if (status) seed("turn/completed", { status }, turnId);
+      };
+      const error = async () =>
+        (
+          (await readJson(
+            await harness.app.request(`/api/v1/threads/${thread.id}/output`),
+          )) as { error: unknown }
+        ).error;
+      turn("turn-1", "failed", message);
+      expect(await error()).toBe(message);
+      turn("turn-2", "completed");
+      expect(await error()).toBeNull();
+      // A late child failure does not undo the parent's successful reply.
+      seed("turn/started", { parentToolCallId: "call-1" }, "child");
+      seed("system/error", { code: "modelNotFound", message }, "child");
+      seed("turn/completed", { status: "failed" }, "child");
+      expect(await error()).toBeNull();
+      turn("turn-3", "failed");
+      expect(await error()).toBeNull();
+      // A stalled start stopped before its turn began never failed.
+      turn("turn-4", null, "The provider did not start this turn within 120s.");
+      expect(await error()).toBeNull();
+      // Cloudflare's challenge page is named, never pasted (#2601, #5181).
+      const page = `<!DOCTYPE html><html><head><title>Just a moment...</title><style>${"x".repeat(2_000)}</style></head><body></body></html>`;
+      turn(
+        "turn-5",
+        "failed",
+        `unexpected status 403 Forbidden: ${page}, request id: req_1`,
+      );
+      expect(await error()).toBe(
+        'unexpected status 403 Forbidden: [HTML page "Just a moment..." omitted], request id: req_1',
+      );
+    });
+  });
+
   it("names a newer reply the open turn is still writing, until it completes (#2451)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness, {
@@ -2231,12 +2549,38 @@ describe("public thread data routes", () => {
         partialOutput: "Handoff: start validation",
       });
 
+      // A finished message in the still-open turn is marked as progress (#3025).
       seed("turn-2", "item/completed", "msg-2", "Handoff: start validation");
       await expect(read()).resolves.toEqual({
         output: "Handoff: start validation",
+        outputInProgress: true,
         error: null,
         interruption: null,
       });
+      // So is a subagent's reply from its own nested turn while the root turn runs.
+      seed("child-1", "item/completed", "msg-3", "Subagent reply", "call-2");
+      await expect(read()).resolves.toMatchObject({
+        output: "Subagent reply",
+        outputInProgress: true,
+      });
+      // A nested turn can still post after the root turn completed; the thread is busy until idle.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-output",
+        scope: turnScope("turn-2"),
+        sequence: ++sequence,
+        type: "turn/completed",
+        data: { status: "completed" },
+      } as never);
+      seed("child-2", "item/completed", "msg-4", "Late subagent update", "call-3");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      const setStatus = (status: "stopping" | "idle") =>
+        harness.deps.db.update(threads).set({ status }).where(eq(threads.id, thread.id)).run();
+      setStatus("stopping");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      setStatus("idle");
+      await expect(read()).resolves.not.toHaveProperty("outputInProgress");
     });
   });
 
@@ -2616,12 +2960,13 @@ describe("public thread data routes", () => {
       });
       expect(capture).toHaveBeenCalledWith({
         name: "user_message_sent",
-        properties: {
+        properties: expect.objectContaining({
           execution: "local",
           is_child_thread: false,
           message_source: "queued_message",
           provider: "codex",
-        },
+          started_by: "script",
+        }),
       });
       const queuedMessageBeforeUpdate = getQueuedThreadMessage(
         harness.db,
@@ -4727,6 +5072,140 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("returns compact item rows without output, diff or reasoning bodies", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      const items = [
+        {
+          type: "commandExecution",
+          id: "cmd",
+          command: "npm test",
+          cwd: "/w",
+          status: "failed",
+          approvalStatus: null,
+          aggregatedOutput: "x".repeat(40_000),
+          exitCode: 1,
+        },
+        {
+          type: "fileChange",
+          id: "fc",
+          status: "completed",
+          approvalStatus: null,
+          changes: [
+            {
+              path: "a.ts",
+              kind: "update",
+              diff: "@@ -1 +1,2 @@\n-old\n+new\n+more",
+            },
+          ],
+        },
+        { type: "reasoning", id: "r", summary: ["think"], content: ["deep"] },
+        { type: "agentMessage", id: "msg", text: "excluded" },
+      ];
+      items.forEach((item, index) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: "provider-thread-1",
+          scope: turnScope("turn-1"),
+          sequence: index + 1,
+          type: "item/completed",
+          data: { item },
+        }),
+      );
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/events?types=item%2Fcompleted&itemKinds=commandExecution%2CfileChange%2Creasoning&compact=true`,
+      );
+      expect(response.status).toBe(200);
+      const rows = (await readJson(response)) as {
+        data: { item: Record<string, unknown> };
+      }[];
+      expect(rows.map((row) => row.data.item)).toEqual([
+        {
+          type: "commandExecution",
+          id: "cmd",
+          command: "npm test",
+          cwd: "/w",
+          status: "failed",
+          approvalStatus: null,
+          exitCode: 1,
+          truncation: expect.any(Object),
+        },
+        {
+          type: "fileChange",
+          id: "fc",
+          status: "completed",
+          approvalStatus: null,
+          changes: [
+            {
+              path: "a.ts",
+              kind: "update",
+              diffStats: { added: 2, removed: 1 },
+            },
+          ],
+        },
+        { type: "reasoning", id: "r", summary: [], content: [] },
+      ]);
+    });
+  });
+
+  it("matches item kinds on parsed Cloud tool calls across filtered pages", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      // 150 non-matching tool calls push the read-ahead past full pages.
+      const mcp = Array<string>(150).fill("mcp__docs__search");
+      ["Bash", ...mcp, "Bash"].forEach((tool, index) =>
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: "provider-thread-1",
+          scope: turnScope("turn-1"),
+          itemId: `tool-${index}`,
+          itemKind: "toolCall",
+          sequence: index + 1,
+          type: "item/completed",
+          data: {
+            item: {
+              type: "toolCall",
+              id: `tool-${index}`,
+              tool,
+              arguments: { command: "ls" },
+              status: "completed",
+            },
+          },
+        }),
+      );
+      const read = async (query: string) => {
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}/events?${query}`,
+        );
+        expect(response.status).toBe(200);
+        const rows = (await readJson(response)) as {
+          seq: number;
+          data: { item: { type: string } };
+        }[];
+        return rows.map((row) => [row.seq, row.data.item.type]);
+      };
+
+      const commands = "itemKinds=commandExecution&limit=1";
+      await expect(read(commands)).resolves.toEqual([[1, "commandExecution"]]);
+      await expect(read(`${commands}&afterSeq=1`)).resolves.toEqual([
+        [152, "commandExecution"],
+      ]);
+      await expect(read(`${commands}&order=desc`)).resolves.toEqual([
+        [152, "commandExecution"],
+      ]);
+      await expect(
+        read(`${commands}&order=desc&beforeSeq=152`),
+      ).resolves.toEqual([[1, "commandExecution"]]);
+      await expect(read("itemKinds=toolCall&limit=2")).resolves.toEqual([
+        [2, "toolCall"],
+        [3, "toolCall"],
+      ]);
+    });
+  });
+
   it("rejects thread event list pages above the public limit", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
@@ -4759,6 +5238,10 @@ describe("public thread data routes", () => {
         code: "invalid_request",
         message: "Invalid thread event types",
       });
+      const kindResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/events?itemKinds=commandExecution%2Cnot-a-kind`,
+      );
+      expect(kindResponse.status).toBe(400);
     });
   });
 
@@ -4900,6 +5383,484 @@ describe("public thread data routes", () => {
         code: "invalid_request",
         message: "Invalid event type",
       });
+    });
+  });
+
+  it("hydrates archived Director sender metadata and skips deleted senders across timeline, outline, and queue routes", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, project, thread } = seedThreadFixture(harness);
+      const director = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        title: "Director",
+        visibility: "hidden",
+        originPluginId: DIRECTOR_PLUGIN_ID,
+      });
+      const deletedSender = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        title: "Deleted agent",
+      });
+      harness.db
+        .update(threads)
+        .set({ archivedAt: 1000 })
+        .where(eq(threads.id, director.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ deletedAt: 1000 })
+        .where(eq(threads.id, deletedSender.id))
+        .run();
+
+      const seedSenderRequest = (
+        sequence: number,
+        senderThreadId: string,
+        body: string,
+      ) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          sequence,
+          type: "client/turn/requested",
+          scope: threadScope(),
+          data: {
+            direction: "outbound",
+            requestId: encodeClientTurnRequestIdNumber({ value: sequence }),
+            input: textInput(`[message from thread:${senderThreadId}] ${body}`),
+            target: { kind: "new-turn" },
+            execution: {
+              model: "gpt-5",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "client/turn/requested",
+            },
+            initiator: "agent",
+            senderThreadId,
+            request: { method: "turn/start", params: {} },
+            source: "tell",
+          },
+        });
+      seedSenderRequest(1, director.id, "Ship the fix.");
+      seedSenderRequest(2, deletedSender.id, "Old ping.");
+
+      const timeline = threadTimelineResponseSchema.parse(
+        await readJson(
+          await harness.app.request(`/api/v1/threads/${thread.id}/timeline`),
+        ),
+      );
+      const directorRow = timeline.rows.find(
+        (r) =>
+          r.kind === "conversation" &&
+          r.role === "user" &&
+          r.senderThreadId === director.id,
+      );
+      const deletedRow = timeline.rows.find(
+        (r) =>
+          r.kind === "conversation" &&
+          r.role === "user" &&
+          r.senderThreadId === deletedSender.id,
+      );
+      expect(directorRow).toMatchObject({
+        sender: {
+          projectId: project.id,
+          title: "Director",
+          pluginId: DIRECTOR_PLUGIN_ID,
+          isSideChat: false,
+        },
+      });
+      expect(
+        deletedRow?.kind === "conversation" && deletedRow.role === "user"
+          ? deletedRow.sender
+          : "missing",
+      ).toBeUndefined();
+
+      const outline = threadConversationOutlineResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/conversation-outline`,
+          ),
+        ),
+      );
+      expect(outline.senderTitles).toEqual({ [director.id]: "Director" });
+
+      const queuedA = seedQueuedMessage(harness.deps, {
+        threadId: thread.id,
+        senderThreadId: director.id,
+        content: textInput("Queued from Director"),
+      });
+      const queuedB = seedQueuedMessage(harness.deps, {
+        threadId: thread.id,
+        content: textInput("Queued from user"),
+      });
+      const listed = threadQueuedMessageListResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages`,
+          ),
+        ),
+      );
+      expect(
+        listed.find((m) => m.id === queuedA.id)?.senderThreadTitle,
+      ).toBe("Director");
+
+      const updated = threadQueuedMessageSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages/${queuedA.id}`,
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                input: textInput("Edited queued message"),
+                expectedUpdatedAt: queuedA.updatedAt,
+              }),
+            },
+          ),
+        ),
+      );
+      expect(updated.senderThreadTitle).toBe("Director");
+
+      const reordered = threadQueuedMessageListResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages/${queuedB.id}/order`,
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                previousQueuedMessageId: null,
+                nextQueuedMessageId: queuedA.id,
+              }),
+            },
+          ),
+        ),
+      );
+      expect(
+        reordered.find((m) => m.id === queuedA.id)?.senderThreadTitle,
+      ).toBe("Director");
+    });
+  });
+
+  it("drops only the rewritten thread's cached timeline selection on history-rewritten without keeping rewrite keys", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread } = seedThreadFixture(harness);
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const queuedId = "cmd_http_retract";
+      harness.db
+        .insert(cloudroomThreads)
+        .values({
+          threadId: thread.id,
+          coreUrl: `sandbox:${thread.id}`,
+          startRequestId: `start_${thread.id}`,
+          sessionId: `sess_${thread.id}`,
+          nativeId: "native_http_retract",
+          model: "gpt-5",
+          reasoning: "medium",
+          cursor: 1,
+          queuePaused: false,
+          turnId: null,
+          error: null,
+        })
+        .run();
+      harness.db
+        .insert(cloudroomCommands)
+        .values({
+          id: queuedId,
+          threadId: thread.id,
+          command: "prompt",
+          input: JSON.stringify({ text: "Retracted HTTP prompt" }),
+          state: "sending",
+          createdAt: 1_800_000_000_000,
+        })
+        .run();
+      expect(
+        harness.db.transaction((tx) =>
+          projectFollowUp(tx, thread.id, queuedId),
+        ),
+      ).toBe(true);
+      harness.db.transaction((tx) => {
+        saveBinding(tx, thread.id, { turnId: "turn-live" });
+        saveCommandState(tx, thread.id, queuedId, "accepted");
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 2,
+        type: "turn/started",
+        scope: turnScope("turn-live"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 3,
+        type: "item/started",
+        scope: turnScope("turn-live"),
+        data: { item: { id: "msg-live", text: "", type: "agentMessage" } },
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("sib-turn"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("sib-turn"),
+        data: { item: { id: "sib-msg", text: "", type: "agentMessage" } },
+      });
+
+      const readTimeline = async (id: string, query = "") =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline${query}`),
+          ),
+        );
+
+      const before = await readTimeline(thread.id);
+      expect(JSON.stringify(before.rows)).toContain("Retracted HTTP prompt");
+      await readTimeline(sibling.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // No-op retraction leaves warm caches untouched and adds no rewrite key.
+      expect(
+        retractStillQueuedPrompts(harness.db, thread.id, ["cmd_unmatched"]),
+      ).toBe(false);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Production retraction path (CloudMessaging.retractQueuedHistory).
+      const queued = queuedPrompts(harness.db, thread.id).map((c) => c.id);
+      if (retractStillQueuedPrompts(harness.db, thread.id, queued)) {
+        harness.deps.hub.notifyThread(thread.id, ["history-rewritten"]);
+      }
+      expect(getThreadEventRewriteGeneration(thread.id)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      // Unchanged-sequence refresh (even with afterSequence) returns clean rows.
+      const after = await readTimeline(
+        thread.id,
+        `?afterSequence=${before.maxSeq}`,
+      );
+      expect(after.maxSeq).toBe(before.maxSeq);
+      expect(after.delta).toBeUndefined();
+      expect(JSON.stringify(after.rows)).not.toContain("Retracted HTTP prompt");
+
+      // Subsequent appendable delta reuses the rebuilt clean selection.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 4,
+        type: "item/agentMessage/delta",
+        scope: turnScope("turn-live"),
+        data: { itemId: "msg-live", delta: "clean delta\n" },
+      });
+      const appended = await readTimeline(thread.id);
+      expect(JSON.stringify(appended.rows)).toContain("clean delta");
+      expect(JSON.stringify(appended.rows)).not.toContain(
+        "Retracted HTTP prompt",
+      );
+
+      // Sibling thread stays warm and reuses its selection on append.
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 3,
+        type: "item/agentMessage/delta",
+        scope: turnScope("sib-turn"),
+        data: { itemId: "sib-msg", delta: "sibling delta\n" },
+      });
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      try {
+        const siblingAfter = await readTimeline(sibling.id);
+        expect(JSON.stringify(siblingAfter.rows)).toContain("sibling delta");
+        expect(prepare).not.toHaveBeenCalledWith(
+          expect.stringContaining('"turn_id" is not null'),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+  });
+
+  it("keeps sibling ordering context warm on history-rewritten and evicts archived or deleted threads", async () => {
+    await withTestHarness(async (harness) => {
+      const { project } = seedThreadFixture(harness);
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-a"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-b"),
+        data: {},
+      });
+      const readTimeline = async (id: string) =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline`),
+          ),
+        );
+
+      await readTimeline(thread.id);
+      await readTimeline(sibling.id);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Rewriting thread A evicts only A; sibling B's ordering context stays warm across a toolCall rebuild.
+      harness.deps.hub.notifyThread(thread.id, ["history-rewritten"]);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("turn-b"),
+        data: {
+          item: {
+            type: "toolCall",
+            id: "sib-tool-1",
+            tool: "Read",
+            arguments: { path: "/a" },
+            status: "pending",
+          },
+        },
+      });
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      try {
+        await readTimeline(sibling.id);
+        expect(prepare).not.toHaveBeenCalledWith(
+          expect.stringContaining("json_extract(\"data\", '$.requestId')"),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
+
+      // Unarchiving leaves warm caches alone; archiving or deleting evicts that thread.
+      harness.deps.hub.notifyThread(sibling.id, ["archived-changed"], {
+        archived: false,
+      });
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      harness.deps.hub.notifyThread(sibling.id, ["archived-changed"], {
+        archived: true,
+      });
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(0);
+
+      await readTimeline(sibling.id);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      harness.deps.hub.notifyThread(sibling.id, ["thread-deleted"]);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(0);
+    });
+  });
+
+  it("evicts only the finished thread's cached timeline selection on non-active status-changed", async () => {
+    await withTestHarness(async (harness) => {
+      const { project } = seedThreadFixture(harness);
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-a"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-b"),
+        data: {},
+      });
+      const readTimeline = async (id: string) =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline`),
+          ),
+        );
+
+      await readTimeline(thread.id);
+      await readTimeline(sibling.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+
+      // Active status-changed keeps both cached selections warm.
+      harness.deps.hub.notifyThread(
+        thread.id,
+        ["status-changed"],
+        buildThreadStatusChangeMetadata(harness.deps, thread),
+      );
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Idle status-changed with metadata evicts only the finished thread's selection memo.
+      harness.deps.hub.notifyThread(
+        thread.id,
+        ["status-changed"],
+        buildThreadStatusChangeMetadata(harness.deps, {
+          ...thread,
+          status: "idle",
+        }),
+      );
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+
+      // Without statusChange metadata, a DB-idle thread is still evicted while sibling stays warm.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("turn-a"),
+        data: { item: { id: "msg-a", text: "", type: "agentMessage" } },
+      });
+      await readTimeline(thread.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.deps.hub.notifyThread(thread.id, ["status-changed"]);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
     });
   });
 });

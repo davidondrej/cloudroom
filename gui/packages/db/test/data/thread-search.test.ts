@@ -54,6 +54,7 @@ function runThreadSearchMigrationFiles(
     "0040_thread_search_rowid_fts.sql",
     "0101_thread_search_prefix_fts.sql",
     "0128_thread_search_trigram_fts.sql",
+    "0143_drop_trigram_external_fts.sql",
   ]) {
     const migrationSql = readFileSync(
       resolve(__dirname, "../../drizzle", migrationFile),
@@ -682,9 +683,16 @@ describe("thread search data", () => {
     }
   });
 
-  it("finds three-letter-or-longer words anywhere inside a word", () => {
+  it("matches word prefixes with external-content FTS5 without a trigram table", () => {
     const { db, project } = setup();
     try {
+      const trigramTable = db.$client
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_search_segments_trigram'",
+        )
+        .get();
+      expect(trigramTable).toBeUndefined();
+
       const thread = createThread(db, noopNotifier, {
         projectId: project.id,
         providerId: "codex",
@@ -697,7 +705,7 @@ describe("thread search data", () => {
         data: turnRequestData([textInput("The microphone permission is denied")]),
       });
 
-      for (const query of ["phone", "palette", "phone palette", "fi"]) {
+      for (const query of ["micro", "command", "micro command", "fi"]) {
         const results = searchThreadsWithPendingInteractionState(db, {
           query,
           limitPerGroup: 20,
@@ -707,12 +715,12 @@ describe("thread search data", () => {
         );
       }
       const results = searchThreadsWithPendingInteractionState(db, {
-        query: "phone",
+        query: "micro",
         limitPerGroup: 20,
       });
       expect(results.active.results[0]?.matches[0]).toMatchObject({
         text: "The microphone permission is denied",
-        highlightRanges: [{ start: 9, end: 14 }],
+        highlightRanges: [{ start: 4, end: 9 }],
       });
     } finally {
       closeConnection(db);

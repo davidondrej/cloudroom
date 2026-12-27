@@ -3,9 +3,10 @@ const { createServer } = require("node:http");
 const { writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { app, ipcMain } = require("electron");
+const { createServerProofSigner } = require("./server-proof-signer.cjs");
 
-const desktopRoot = process.env.BB_STARTUP_SMOKE_APP_PATH;
-const scenario = process.env.BB_STARTUP_SMOKE_SCENARIO ?? "custom";
+const desktopRoot = process.env.ROOM_STARTUP_SMOKE_APP_PATH ?? process.env.BB_STARTUP_SMOKE_APP_PATH;
+const scenario = process.env.ROOM_STARTUP_SMOKE_SCENARIO ?? process.env.BB_STARTUP_SMOKE_SCENARIO ?? "custom";
 const channel = "room-desktop:retry-startup";
 const loads = [];
 let contents;
@@ -19,7 +20,11 @@ async function until(check) {
 }
 
 async function run() {
+  // Its own data folder, so its key never replaces the one the other smoke app checks.
+  process.env.ROOM_DATA_DIR = join(app.getPath("userData"), "data");
+  const signServerProof = createServerProofSigner(process.env.ROOM_DATA_DIR);
   const server = createServer((request, response) => {
+    signServerProof(request, response);
     if (scenario === "fatal") {
       response.writeHead(503);
       response.end();
@@ -46,7 +51,7 @@ async function run() {
   if (scenario === "custom") {
     await new Promise((resolve) => server.close(resolve));
   }
-  process.env.BB_SERVER_PORT = String(port);
+  process.env.ROOM_SERVER_PORT = String(port);
   await writeFile(
     join(app.getPath("userData"), "server-target.json"),
     JSON.stringify(
@@ -100,7 +105,7 @@ async function run() {
   );
   assert.equal(
     await contents.executeJavaScript(
-      'document.querySelectorAll("[data-testid=bb-startup-retry]").length',
+      'document.querySelectorAll("[data-testid=room-startup-retry]").length',
     ),
     1,
   );
@@ -152,7 +157,7 @@ async function run() {
   }
   const before = loads.length;
   await contents.executeJavaScript(
-    'const button = document.querySelector("[data-testid=bb-startup-retry]"); for (let i = 0; i < 10; i++) button.click();',
+    'const button = document.querySelector("[data-testid=room-startup-retry]"); for (let i = 0; i < 10; i++) button.click();',
   );
   await until(() => contents.getURL() === `${serverUrl}/`);
   await until(() =>

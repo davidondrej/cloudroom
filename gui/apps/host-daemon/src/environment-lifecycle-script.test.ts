@@ -52,6 +52,7 @@ describe("core environment scripts", () => {
     );
     expect(env).toEqual({
       HOME: "h",
+      NoDefaultCurrentDirectoryInExePath: "1",
       PATH: ["C:\\Git\\usr\\bin", "C:\\cr\\bin;C:\\Windows"].join(delimiter),
     });
   });
@@ -101,7 +102,7 @@ describe("core environment scripts", () => {
     ).toBe(await realpath(workspacePath));
     expect(output).toContain("second");
     expect(output).toContain("stderr");
-    expect(output).toContain("Running .bb-env-setup.sh");
+    expect(output).toContain("Running .room-env-setup.sh");
   });
 
   it("surfaces output before setup failure", async () => {
@@ -319,7 +320,7 @@ describe("core environment scripts", () => {
       expect(
         (await readFile(join(args.workspacePath, "info"), "utf8")).split("\n"),
       ).toEqual([
-        "./.bb-env-setup.sh",
+        "./.room-env-setup.sh",
         await realpath(args.workspacePath),
         "yes",
         "5",

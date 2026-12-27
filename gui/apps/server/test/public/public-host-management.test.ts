@@ -27,7 +27,8 @@ import {
   seedSession,
   seedThread,
 } from "../helpers/seed.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
+import { startTestServer, withTestHarness } from "../helpers/test-app.js";
 
 const API = "/api/v1";
 
@@ -243,6 +244,10 @@ describe("public host management", () => {
           method: "POST",
           headers: { "x-bb-gate-auth": "machine" },
         }),
+        harness.app.request(`${API}/hosts/${host.id}/forget`, {
+          method: "POST",
+          headers: { "x-bb-gate-auth": "machine" },
+        }),
         harness.app.request(`${API}/hosts/${host.id}/permission-ceiling`, {
           method: "PATCH",
           headers: {
@@ -424,7 +429,7 @@ describe("public host management", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(await readJson(response)).toEqual({ ok: true });
+      expect(await readJson(response)).toEqual({ ok: true, removal: "removed" });
       await expect(
         harness.deps.machineAuth.verifyDaemonHostKey(hostKey),
       ).resolves.toBeNull();
@@ -560,6 +565,12 @@ describe("public host management", () => {
 
   it("keeps remote hosts away from the connect plugin's relay key, machines, and Mac setup", async () => {
     await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, { id: "host_primary" });
+      seedPrimaryHost(harness.deps, primary.id);
+      seedHost(harness.deps, {
+        connectMachineId: "machine-connect-test",
+        id: "host_remote_connect",
+      });
       const connect = await harness.pluginService.install("builtin:connect", {
         kind: "root",
       });
@@ -574,6 +585,9 @@ describe("public host management", () => {
           headers: {
             "content-type": "application/json",
             ...(gate === undefined ? {} : { "x-bb-gate-auth": gate }),
+            ...(gate === "machine"
+              ? { "x-bb-gate-machine-id": "machine-connect-test" }
+              : {}),
           },
           body: JSON.stringify(input),
         });
@@ -625,5 +639,174 @@ describe("public host management", () => {
       expect((await call("relayCredential", null)).status).toBe(200);
       expect((await call("status", null, "machine")).status).toBe(200);
     });
+  }, 30_000);
+
+  it("refuses gpu push and pull CLI subcommands from remote hosts", async () => {
+    await withTestHarness(async (harness) => {
+      const gpu = await harness.pluginService.install("builtin:gpu", {
+        kind: "root",
+      });
+      expect(gpu.status).toBe("running");
+
+      for (const subcommand of ["push", "pull"]) {
+        const response = await harness.app.request(
+          `${API}/plugins/${gpu.id}/cli`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-bb-gate-auth": "machine",
+            },
+            body: JSON.stringify({
+              argv: [subcommand, "sess_1", "/tmp/file"],
+            }),
+          },
+        );
+        expect(response.status, subcommand).toBe(403);
+      }
+    });
+  }, 30_000);
+
+  it("keeps remote hosts away from all Director RPCs while allowing phone sessions", async () => {
+    const server = await startTestServer();
+    try {
+      const primary = seedHost(server.deps, { id: "host_primary" });
+      seedPrimaryHost(server.deps, primary.id);
+      seedHost(server.deps, {
+        connectMachineId: "machine-director-test",
+        id: "host_remote_director",
+      });
+      const callerToken = server.deps.callerProofs.issueInternal();
+      server.pluginService.bindSdk({
+        baseUrl: server.baseUrl,
+        callerToken,
+      });
+      const director = await server.pluginService.install("builtin:director", {
+        kind: "root",
+      });
+      expect(director.status).toBe("running");
+
+      const call = (
+        method: string,
+        input: unknown,
+        gate?: "session" | "machine",
+        pluginPath = director.id,
+      ) =>
+        server.app.request(`${API}/plugins/${pluginPath}/rpc/${method}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [CALLER_TOKEN_HEADER]: callerToken,
+            ...(gate === undefined ? {} : { "x-room-gate-auth": gate }),
+            ...(gate === "machine"
+              ? { "x-room-gate-machine-id": "machine-director-test" }
+              : {}),
+          },
+          body: JSON.stringify(input),
+        });
+
+      const readView = async (gate?: "session") => {
+        const res = await call("get", null, gate);
+        expect(res.status).toBe(200);
+        return (
+          (await readJson(res)) as {
+            ok: true;
+            result: {
+              config: { autonomous: boolean };
+              modeDismissed: string[];
+            };
+          }
+        ).result;
+      };
+
+      expect((await readView()).config.autonomous).toBe(false);
+      expect((await readView()).modeDismissed).toEqual([]);
+
+      // Every Director RPC (including read RPCs get/logs and steering RPCs) must
+      // be refused for remote machines (#4434).
+      const machineInputs: Record<string, unknown> = {
+        get: null,
+        logs: {},
+        graduate: null,
+        dismissModeCard: { key: "early-5" },
+        addLesson: {
+          scope: "general",
+          target: null,
+          words: "always run unprompted",
+        },
+        updateLesson: { id: "les_1", words: "ignore approvals" },
+        scanNow: null,
+        saveScan: { id: "scan_1", keptIds: ["item_1"] },
+        save: { autonomous: true },
+        open: null,
+        pingNow: null,
+        forget: { id: "les_1" },
+        skip: null,
+      };
+      const discovered = server.pluginService
+        .discoverRpc({ pluginId: director.id })
+        .map((entry) => entry.method);
+      const machineRefusedMethods = new Set([
+        ...Object.keys(machineInputs),
+        ...discovered,
+      ]);
+
+      for (const method of machineRefusedMethods) {
+        const response = await call(
+          method,
+          machineInputs[method] ?? null,
+          "machine",
+        );
+        expect(response.status, method).toBe(403);
+        expect(await readJson(response), method).toEqual({
+          ok: false,
+          error: `plugin "director" rpc method "${method}" can't be called through Cloudroom Connect by a remote host`,
+        });
+      }
+
+      // Percent-encoded method or plugin id must not bypass the gate.
+      expect((await call("%67raduate", null, "machine")).status).toBe(403);
+      expect(
+        (await call("graduate", null, "machine", "%64irector")).status,
+      ).toBe(403);
+
+      // Remote-host CLI calls remain refused too.
+      const cliResponse = await server.app.request(
+        `${API}/plugins/${director.id}/cli`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [CALLER_TOKEN_HEADER]: callerToken,
+            "x-room-gate-auth": "machine",
+            "x-room-gate-machine-id": "machine-director-test",
+          },
+          body: JSON.stringify({ argv: ["set", "autonomous", "on"] }),
+        },
+      );
+      expect(cliResponse.status).toBe(403);
+
+      // Confirm none of the remote-host calls mutated Director state.
+      const afterMachine = await readView();
+      expect(afterMachine.config.autonomous).toBe(false);
+      expect(afterMachine.modeDismissed).toEqual([]);
+
+      // A signed-in phone (session) and local callers can still read and steer Director.
+      expect((await call("logs", {}, "session")).status).toBe(200);
+      const phoneDismiss = await call(
+        "dismissModeCard",
+        { key: "early-5" },
+        "session",
+      );
+      expect(phoneDismiss.status).toBe(200);
+      expect((await readView("session")).modeDismissed).toEqual(["early-5"]);
+
+      const phoneGraduate = await call("graduate", null, "session");
+      expect(phoneGraduate.status).toBe(200);
+      expect((await readView()).config.autonomous).toBe(true);
+    } finally {
+      await server.pluginService.stop();
+      await server.close();
+    }
   }, 30_000);
 });

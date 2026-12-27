@@ -74,6 +74,9 @@ const LATE_TURN_START_DELAY_MS = 60;
 const SLOW_TURN_START_PROMPT_TEXT = "/slow-start";
 const SLOW_TURN_START_DELAY_MS = 400;
 
+/** A prompt whose turn/start fails, as when Codex refuses the turn. */
+const FAILED_TURN_START_PROMPT_TEXT = "/fail-turn-start";
+
 /** A prompt that stays open until the client sends turn/interrupt. */
 const INTERRUPTIBLE_PROMPT_TEXT = "/wait-for-interrupt";
 
@@ -84,6 +87,8 @@ const INTERRUPTIBLE_PROMPT_TEXT = "/wait-for-interrupt";
  * the thread.
  */
 const SUBAGENT_THEN_CRASH_PROMPT_TEXT = "/subagent-then-crash";
+/** Ends the turn with its subagent still running. */
+const SUBAGENT_THEN_IDLE_PROMPT_TEXT = "/subagent-then-idle";
 
 function firstInputText(input) {
   const first = Array.isArray(input) ? input[0] : undefined;
@@ -149,6 +154,8 @@ const scriptPath = process.argv[2];
 const script = scriptPath ? JSON.parse(readFileSync(scriptPath, "utf8")) : null;
 const scriptedTurns = script?.turns ?? null;
 const requestLogPath = script?.requestLogPath ?? null;
+/** `userAgent`: initialize's userAgent, which names the Codex version. */
+const userAgent = script?.userAgent ?? null;
 const modelListFailOnceMarkerPath = script?.modelListFailOnceMarkerPath ?? null;
 /**
  * `archiveStatePath`: a JSON file of archived thread ids shared by every fake
@@ -187,6 +194,7 @@ const stallThreadStart = script?.stallThreadStart ?? false;
  * `turn/completed`, which this sends 100 ms later (#986).
  */
 const steerFindsEndedTurn = script?.steerFindsEndedTurn ?? false;
+const steerRefusalMessage = script?.steerRefusalMessage ?? null;
 const sigtermDelayMs = script?.sigtermDelayMs ?? 0;
 /**
  * `goalStatePath`: a JSON file of Goals by thread id, shared by every fake
@@ -323,6 +331,11 @@ async function runScriptFileTurn(threadId) {
       await requestFromClient(entry.method, params);
       continue;
     }
+    if (entry.kind === "pause") {
+      // Lets pending requests, like a terminal lookup, answer mid-turn.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
     if (entry.method === "turn/started") {
       openTurnIdsByThreadId.set(threadId, params.turn.id);
     }
@@ -349,7 +362,7 @@ async function handleRequest(message) {
   }
   switch (method) {
     case "initialize":
-      respond(id, {});
+      respond(id, userAgent === null ? {} : { userAgent });
       return;
     case "configRequirements/read":
       // "hang" never answers, like a stuck app-server; absent is unknown method.
@@ -477,7 +490,16 @@ async function handleRequest(message) {
         respond(id, {});
         return;
       }
-      if (firstInputText(params.input) === SUBAGENT_THEN_CRASH_PROMPT_TEXT) {
+      if (firstInputText(params.input) === FAILED_TURN_START_PROMPT_TEXT) {
+        respondError(id, -32603, "turn/start failed");
+        return;
+      }
+      const subagentThenIdle =
+        firstInputText(params.input) === SUBAGENT_THEN_IDLE_PROMPT_TEXT;
+      if (
+        subagentThenIdle ||
+        firstInputText(params.input) === SUBAGENT_THEN_CRASH_PROMPT_TEXT
+      ) {
         turnCounter += 1;
         const turnId = `turn-fx-${turnCounter}`;
         openTurnIdsByThreadId.set(params.threadId, turnId);
@@ -497,6 +519,14 @@ async function handleRequest(message) {
           },
         });
         respond(id, {});
+        if (subagentThenIdle) {
+          notify("turn/completed", {
+            threadId: params.threadId,
+            turn: { id: turnId, status: "completed" },
+          });
+          openTurnIdsByThreadId.delete(params.threadId);
+          return;
+        }
         setTimeout(() => process.exit(1), 20);
         return;
       }
@@ -538,13 +568,17 @@ async function handleRequest(message) {
       return;
     }
     case "turn/steer": {
-      if (!steerFindsEndedTurn) {
+      if (!steerFindsEndedTurn && steerRefusalMessage === null) {
         respond(id, {});
         return;
       }
       const endedTurnId = openTurnIdsByThreadId.get(params.threadId);
       openTurnIdsByThreadId.delete(params.threadId);
-      respondError(id, -32600, "no active turn to steer");
+      respondError(
+        id,
+        -32600,
+        steerRefusalMessage ?? "no active turn to steer",
+      );
       if (endedTurnId !== undefined) {
         setTimeout(() => {
           notify("turn/completed", {
@@ -568,7 +602,23 @@ async function handleRequest(message) {
       return;
     }
     case "thread/backgroundTerminals/clean":
+      // `cleanNotifications`: what the ended commands report, like exits.
+      for (const entry of script?.cleanNotifications ?? []) {
+        notify(entry.method, withThreadId(entry.params, params.threadId));
+      }
       respond(id, {});
+      return;
+    case "thread/backgroundTerminals/list":
+      // `backgroundTerminals`: item IDs of the commands still running. Without
+      // it, an older Codex that lacks this method.
+      if (script?.backgroundTerminals === undefined) {
+        respondError(id, -32601, `Unknown method "${method}"`);
+        return;
+      }
+      respond(id, {
+        data: script.backgroundTerminals.map((itemId) => ({ itemId })),
+        nextCursor: script.backgroundTerminalsNextCursor ?? null,
+      });
       return;
     case "thread/archive":
       // The real app-server moves the rollout into its archived dir, so a

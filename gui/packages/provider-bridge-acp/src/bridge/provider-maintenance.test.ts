@@ -1,15 +1,28 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  ANTIGRAVITY_ACP_MAINTENANCE,
   CURSOR_ACP_MAINTENANCE,
   __testing,
   acpInstallerCommand,
   acpInstallerSchema,
   getAcpProviderHealth,
+  getAcpProviderInstallationRun,
   getAcpProviderInstallationStatus,
+  withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
 
 function cursorMissingInstallationStatus() {
@@ -31,6 +44,38 @@ function cursorMissingInstallationStatus() {
     needsUpdate: false,
     versionUnsupported: false,
   };
+}
+
+/** Cursor at `current` while the install script names 2026.12.10-bbb5732 (#4235). */
+async function cursorUpdateCheck(
+  current: string,
+  updateTarget = CURSOR_ACP_MAINTENANCE.updateTarget!,
+) {
+  const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-cursor-"));
+  try {
+    const command = path.join(dir, "cursor-agent");
+    await writeFile(command, `#!/bin/sh\necho "${current}"\n`);
+    await chmod(command, 0o755);
+    const target = {
+      maintenance: {
+        ...CURSOR_ACP_MAINTENANCE,
+        latestVersion: async () => "2026.12.10-bbb5732",
+        updateTarget,
+      },
+      installer: CURSOR_ACP_MAINTENANCE.installer,
+      command,
+    };
+    const status = await getAcpProviderInstallationStatus(target);
+    return {
+      needsUpdate: status.needsUpdate,
+      run: __testing.buildProviderInstallationRun(status, {
+        ...target,
+        action: "update",
+      }),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 describe("ACP provider maintenance", () => {
@@ -159,6 +204,52 @@ describe("ACP provider maintenance", () => {
     },
   );
 
+  // Cursor's Unix installer points the launcher at the exact build it installs.
+  it.skipIf(process.platform === "win32")(
+    "offers a same-day Cursor build on Unix and verifies that exact build (#4235)",
+    async () => {
+      expect(await cursorUpdateCheck("2026.12.10-878bda3")).toMatchObject({
+        needsUpdate: true,
+        run: {
+          verification: {
+            kind: "version_at_least",
+            version: "2026.12.10-bbb5732",
+          },
+        },
+      });
+    },
+  );
+
+  // Cursor's Windows launcher runs the newest day's build, whatever its commit.
+  it.skipIf(process.platform === "win32")(
+    "treats any build of the latest day as Cursor's update on Windows (#4235)",
+    async () => {
+      const onWindows = (latestVersion: string) => {
+        const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        try {
+          return CURSOR_ACP_MAINTENANCE.updateTarget!(latestVersion);
+        } finally {
+          Object.defineProperty(process, "platform", platform);
+        }
+      };
+      expect(
+        await cursorUpdateCheck("2026.12.10-878bda3", onWindows),
+      ).toMatchObject({ needsUpdate: false, run: { available: false } });
+      expect(
+        await cursorUpdateCheck("2026.12.9-aaa1111", onWindows),
+      ).toMatchObject({
+        needsUpdate: true,
+        run: {
+          verification: { kind: "version_at_least", version: "2026.12.10-0" },
+        },
+      });
+    },
+  );
+
   // #1823: cmux ships a `grok` wrapper that only forwards to the real CLI.
   it.skipIf(process.platform === "win32")(
     "treats a wrapper whose CLI is missing as not installed",
@@ -219,19 +310,501 @@ describe("ACP provider maintenance", () => {
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "reads Hermes's version from install-stamp.json and gates old versions (#4693)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-hermes-stamp-"));
+      try {
+        const checkout = path.join(dir, "O'Brien's dir", "hermes-agent");
+        await mkdir(checkout, { recursive: true });
+        const stamp = path.join(checkout, "install-stamp.json");
+        await writeFile(stamp, `\uFEFF{"baseVersion":"0.23.5"}\n`);
+        const command = path.join(dir, "hermes");
+        const escaped = checkout.replace(/([ '])/gu, "\\$1");
+        await writeFile(
+          command,
+          `#!/bin/sh\ntouch "${dir}/ran"\nexec ${escaped}/.hermes/bin/hermes "$@"\n`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: undefined,
+          installer: () => ({
+            command: "sh",
+            args: [],
+            displayCommand: "update-hermes",
+          }),
+          command,
+          minimumVersion: "0.23.6",
+        };
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "unsupported_version", installedVersion: "0.23.5" },
+        });
+        expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
+          installed: true,
+          currentVersion: "0.23.5",
+          versionUnsupported: true,
+          installAction: { kind: "update" },
+        });
+        await writeFile(stamp, `{"displayVersion":"0.23.6"}\n`);
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "ready", installedVersion: "0.23.6" },
+        });
+        expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
+          versionUnsupported: false,
+          installAction: null,
+        });
+        expect(existsSync(path.join(dir, "ran"))).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3040: agy's self-update runs the new agy in a visible console window on Windows; agy skips it only for "true".
+  it.skipIf(process.platform === "win32")(
+    "checks the Antigravity sign-in with agy's self-update off",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh\n[ "$1" = models ] && printf %s "$AGY_CLI_DISABLE_AUTO_UPDATE" > "${dir}/env"\necho "1.5.20"\n`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
+          installer: undefined,
+          command,
+        };
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "ready" },
+        });
+        expect(await readFile(path.join(dir, "env"), "utf8")).toBe("true");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "deduplicates and serializes concurrent Antigravity probes so agy never races on Keychain writes",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-serial-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.24"; exit 0; fi
+if ! mkdir "${dir}/lock" 2>/dev/null; then
+  echo "CONCURRENT" >> "${dir}/overlap"
+  exit 45
+fi
+trap 'rmdir "${dir}/lock" 2>/dev/null' EXIT
+if [ "$1" = "models" ]; then
+  echo "1" >> "${dir}/models-count"
+  sleep 0.15
+  echo "gemini-4-neon"
+  exit 0
+fi
+exit 0
+`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
+          installer: undefined,
+          command,
+        };
+        const [health1, health2] = await Promise.all([
+          getAcpProviderHealth(target),
+          getAcpProviderHealth(target),
+        ]);
+        expect(health1).toMatchObject({ health: { status: "ready" } });
+        expect(health2).toMatchObject({ health: { status: "ready" } });
+        expect(existsSync(path.join(dir, "overlap"))).toBe(false);
+        const modelsCalls = (
+          await readFile(path.join(dir, "models-count"), "utf8")
+        )
+          .trim()
+          .split("\n");
+        expect(modelsCalls).toHaveLength(1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3564: agy starts the user's MCP servers and leaves them running when it exits.
+  it.skipIf(process.platform === "win32")(
+    "ends the MCP servers agy's usage and tier probes started",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-mcp-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+sleep 30 >/dev/null 2>&1 & echo $! >> "${dir}/mcp.pid"
+[ "$1" = models ] && { echo gemini-x; exit 0; }
+[ "$1" = acp ] || exit 0
+read _; read _
+echo '{"jsonrpc":"2.0","id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Google AI Ultra"}}}}}'
+read _
+`,
+        );
+        await chmod(command, 0o755);
+        expect(
+          await ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command),
+        ).toMatchObject({ usage: { planLabel: "Google AI Ultra" } });
+        // From `agy models` and the status line run, where agy exits on its own, and from `agy acp`.
+        const pids = (await readFile(path.join(dir, "mcp.pid"), "utf8"))
+          .trim()
+          .split("\n")
+          .map(Number);
+        expect(pids).toHaveLength(3);
+        await expect
+          .poll(() =>
+            pids.filter((pid) => {
+              try {
+                return process.kill(pid, 0);
+              } catch {
+                return false;
+              }
+            }),
+          )
+          .toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #4188: `agy models` can fail for other reasons, such as Google's location check, while the status line still works.
+  it.skipIf(process.platform === "win32")(
+    "reads Antigravity usage from the status line when agy models fails without a sign-in error",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-region-"));
+      try {
+        const readUsage = async (name: string, status: string | null) => {
+          const command = path.join(dir, name);
+          await writeFile(
+            command,
+            `#!/bin/sh\n[ "$1" = models ] && { echo "Eligibility check failed: not available in your location" >&2; exit 1; }\n${
+              status === null
+                ? "exit 0"
+                : `[ "$1" = --settings ] || exit 0\necho '${status}' | sh -c "$(printf %s "$2" | sed 's/.*"command": "//; s/"}}$//; s/\\\\"/"/g')"\nsleep 3`
+            }\n`,
+            { mode: 0o755 },
+          );
+          return ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command);
+        };
+        await expect(
+          readUsage(
+            "agy",
+            '{"email":"a@example.com","plan_tier":"Google AI Pro","quota":{"gemini-5h":{"remaining_fraction":0.75}}}',
+          ),
+        ).resolves.toMatchObject({
+          usage: {
+            status: "ok",
+            accountEmail: "a@example.com",
+            planLabel: "Google AI Pro",
+            windows: [{ label: "Five-hour limit", usedPercent: 25 }],
+          },
+        });
+        // An email without usable quota (offline, disabled, or before the quota arrives) keeps agy's error, not empty bars.
+        for (const [name, status] of [
+          ["agy-email", '{"email":"a@example.com"}'],
+          [
+            "agy-disabled",
+            '{"email":"a@example.com","quota":{"gemini-5h":{"disabled":true}}}',
+          ],
+          ["agy-silent", null],
+        ] as const)
+          await expect(readUsage(name, status)).resolves.toMatchObject({
+            usage: {
+              status: "error",
+              message: expect.stringContaining("Eligibility check failed"),
+            },
+          });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3564: an MCP server agy started may keep agy's stderr open until its group ends.
+  it.skipIf(process.platform === "win32")(
+    "answers the sign-in check while an MCP server holds agy's stderr",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-stderr-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+sleep 30 >/dev/null & echo $! > "${dir}/mcp.pid"
+echo "Please sign in" >&2
+exit 1
+`,
+        );
+        await chmod(command, 0o755);
+        const started = Date.now();
+        await expect(
+          ANTIGRAVITY_ACP_MAINTENANCE.readAccount!(command),
+        ).resolves.toBeNull();
+        expect(Date.now() - started).toBeLessThan(5_000);
+        const pid = Number(await readFile(path.join(dir, "mcp.pid"), "utf8"));
+        await expect
+          .poll(() => {
+            try {
+              return process.kill(pid, 0);
+            } catch {
+              return false;
+            }
+          })
+          .toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "reads Cursor's usage login from the OS secret store auth.json points to (#3304, #3498)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-cursor-store-"));
+      try {
+        // Cursor CLI 2026.12 on a Linux desktop: the marker in auth.json, the login in the Secret Service (fake token).
+        await mkdir(path.join(dir, "cursor"));
+        await writeFile(
+          path.join(dir, "cursor", "auth.json"),
+          '{"storedIn":"os-secret-store"}',
+        );
+        await writeFile(
+          path.join(dir, "secret-tool"),
+          '#!/bin/sh\nprintf \'[/1]\\nsecret = {"accessToken":"fake-a"}\\n\'\n',
+          { mode: 0o755 },
+        );
+        vi.stubEnv("XDG_CONFIG_HOME", dir);
+        vi.stubEnv("PATH", `${dir}:${process.env.PATH}`);
+        await expect(
+          CURSOR_ACP_MAINTENANCE.readAccount("cursor-agent"),
+        ).resolves.toEqual({ email: null });
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("runs Kimi's PowerShell installer on Windows, not the Unix script (#1696)", () => {
     const installer = acpInstallerSchema.parse({
-      scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
-      powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
     });
     const windows = acpInstallerCommand(installer, "win32");
     expect(windows).toMatchObject({
       command: "powershell.exe",
-      displayCommand: "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
+      displayCommand: "irm https://code.kimi.ai/kimi-code/install.ps1 | iex",
     });
     // Its failure path asks "Press Enter to exit"; nobody answers.
     expect(windows.args).toContain("-NonInteractive");
     expect(acpInstallerCommand(installer, "linux").command).toBe("sh");
+  });
+
+  describe("installs Kimi from the mirror Kimi itself would sign in to on this machine (#4396)", () => {
+    const kimi = acpInstallerSchema.parse({
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
+    });
+    const mirror = (timeZone: string, locale: string) =>
+      withKimiMirrorForThisMachine(kimi, { timeZone, locale });
+
+    it("uses code.kimi.com in a China timezone, whatever the locale", () => {
+      expect(mirror("Asia/Urumqi", "en-US")).toMatchObject({
+        scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
+        powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      });
+    });
+
+    it("uses code.kimi.com for a Simplified Chinese locale with an untelling timezone", () => {
+      expect(mirror("Etc/UTC", "zh-Hans-CN")).toMatchObject({
+        scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
+      });
+    });
+
+    it("uses code.kimi.ai elsewhere", () => {
+      expect(mirror("America/New_York", "zh-CN")).toEqual(kimi);
+      expect(mirror("UTC", "zh-TW")).toEqual(kimi);
+    });
+
+    it("leaves every other installer alone", () => {
+      const hermes = acpInstallerSchema.parse({
+        scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
+      });
+      expect(
+        withKimiMirrorForThisMachine(hermes, { timeZone: "Asia/Shanghai" }),
+      ).toBe(hermes);
+    });
+  });
+
+  it("runs Hermes's PowerShell installer with script-level -NonInteractive on Windows (#2715)", () => {
+    const installer = acpInstallerSchema.parse({
+      scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
+      powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
+      args: ["--non-interactive"],
+      powershellArgs: ["-NonInteractive"],
+    });
+    const windows = acpInstallerCommand(installer, "win32");
+    expect(windows).toEqual({
+      command: "powershell.exe",
+      args: [
+        "-NonInteractive",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+      ],
+      displayCommand:
+        "& ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive",
+    });
+    expect(acpInstallerCommand(installer, "darwin")).toMatchObject({
+      command: "sh",
+      displayCommand: expect.stringContaining(
+        'bash "$tmp" --non-interactive </dev/null',
+      ),
+    });
+    expect(acpInstallerCommand(installer, "linux").command).toBe("sh");
+  });
+
+  const pinnedCommit = "1234567e89abcdef0123456789abcdef01234567";
+
+  it.runIf(process.platform !== "win32")(
+    "runs a pinned install script only when its SHA-256 matches (#3823)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-pinned-"));
+      try {
+        // The fake curl "downloads" a script that records how it was run.
+        const script = `echo "$@" > '${dir}/ran'\n`;
+        await writeFile(
+          path.join(dir, "curl"),
+          `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ncat > "$2" <<'EOF'\n${script}EOF\n`,
+          { mode: 0o755 },
+        );
+        const run = (scriptSha256: string) => {
+          const { command, args } = acpInstallerCommand(
+            acpInstallerSchema.parse({
+              scriptUrl: "https://example.test/install.sh",
+              scriptSha256,
+              args: ["--commit", pinnedCommit],
+            }),
+            "linux",
+          );
+          return spawnSync(command, args, {
+            encoding: "utf8",
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+          });
+        };
+        const tampered = run("0".repeat(64));
+        expect(tampered.status).toBe(1);
+        expect(tampered.stderr).toContain("Refusing to run");
+        expect(existsSync(path.join(dir, "ran"))).toBe(false);
+        expect(
+          run(createHash("sha256").update(script).digest("hex")).status,
+        ).toBe(0);
+        expect(await readFile(path.join(dir, "ran"), "utf8")).toBe(
+          `--commit ${pinnedCommit}\n`,
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "installs OpenCode with npm on Windows only when Git Bash has no unzip (#3441)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-unzip-"));
+      const bin = (name: string, body: string) =>
+        writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`, {
+          mode: 0o755,
+        });
+      try {
+        for (const tool of ["sh", "bash", "mktemp", "rm"]) {
+          await symlink(
+            ["/bin", "/usr/bin"]
+              .map((d) => path.join(d, tool))
+              .find(existsSync)!,
+            path.join(dir, tool),
+          );
+        }
+        await bin(
+          "curl",
+          `while [ "$1" != -o ]; do shift; done; echo 'echo script > ${dir}/ran' > "$2"`,
+        );
+        // Fake cmd.exe: `where npm` finds a plain, non-executable npm.cmd file,
+        // in the working directory first unless the Windows variable is set.
+        await bin(
+          "cmd.exe",
+          `shift 2; if [ "$1" = where ]; then { [ -z "$NoDefaultCurrentDirectoryInExePath" ] && [ -e npm.cmd ]; } || [ -e ${dir}/npm.cmd ]; else echo "$MSYS2_ARG_CONV_EXCL $NoDefaultCurrentDirectoryInExePath $PWD $*" > ${dir}/ran; fi`,
+        );
+        const home = path.join(dir, "home");
+        const checkout = path.join(dir, "checkout");
+        await mkdir(home);
+        await mkdir(checkout);
+        await writeFile(path.join(dir, "npm.cmd"), "");
+        const { command, args } = acpInstallerCommand(
+          acpInstallerSchema.parse({
+            scriptUrl: "https://example.test/install.sh",
+            windowsNpmPackage: "opencode-ai",
+          }),
+          "win32",
+        );
+        const run = async () => {
+          await rm(path.join(dir, "ran"), { force: true });
+          spawnSync(command, args, {
+            cwd: checkout,
+            env: { PATH: dir, HOME: home },
+          });
+          return readFile(path.join(dir, "ran"), "utf8");
+        };
+        // No unzip: npm runs through cmd.exe, which `command -v` can't skip.
+        expect(await run()).toBe(
+          `* 1 ${home} npm install -g opencode-ai@latest\n`,
+        );
+        // With unzip, or without npm, the install script runs as before.
+        await bin("unzip", "");
+        expect(await run()).toBe("script\n");
+        await rm(path.join(dir, "unzip"));
+        await rm(path.join(dir, "npm.cmd"));
+        expect(await run()).toBe("script\n");
+        // An npm.cmd in the working directory (a checkout) is never used.
+        await writeFile(path.join(checkout, "npm.cmd"), "");
+        expect(await run()).toBe("script\n");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("hashes a pinned PowerShell installer in memory and runs those bytes, with a quoted commit (#3823)", () => {
+    const sha256 = "a".repeat(64);
+    const url = "https://example.test/install.ps1";
+    const { args } = acpInstallerCommand(
+      acpInstallerSchema.parse({
+        scriptUrl: "https://example.test/install.sh",
+        powershellUrl: url,
+        powershellSha256: sha256,
+        powershellArgs: ["-NonInteractive", "-Commit", pinnedCommit],
+      }),
+      "win32",
+    );
+    expect(args.at(-1)).toBe(
+      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
+    );
   });
 
   it("runs Cursor's PowerShell installer on Windows, not the Unix script (#1897)", () => {
@@ -249,6 +822,88 @@ describe("ACP provider maintenance", () => {
       ).toContain(
         "$env:CI = '1'; & 'C:\\O''N\\ca.cmd' update; exit $LASTEXITCODE",
       );
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("refuses Unix-only installers like fx and a0lite on Windows targets while allowing Linux and macOS targets", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const cases = [
+      {
+        name: "fx",
+        command: "/nonexistent/fx",
+        scriptUrl: "https://fx.sh/setup.sh",
+      },
+      {
+        name: "a0lite",
+        command: "/nonexistent/a0lite",
+        scriptUrl: "https://a0lite.agent-zero.ai/install.sh",
+      },
+    ] as const;
+    try {
+      for (const { name, command, scriptUrl } of cases) {
+        const installer = acpInstallerSchema.parse({ scriptUrl });
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        const windowsTarget = {
+          maintenance: undefined,
+          installer: () => acpInstallerCommand(installer, "win32"),
+          command,
+        };
+        expect(await getAcpProviderHealth(windowsTarget)).toMatchObject({
+          supported: true,
+          health: { status: "not_installed", canInstall: false },
+        });
+        expect(
+          await getAcpProviderInstallationStatus(windowsTarget),
+        ).toMatchObject({
+          installed: false,
+          installAction: null,
+        });
+        expect(
+          await getAcpProviderInstallationRun({
+            ...windowsTarget,
+            action: "install",
+          }),
+        ).toEqual({
+          available: false,
+          message: `${name} does not have a native Windows installer.`,
+        });
+
+        for (const unixPlatform of ["linux", "darwin"] as const) {
+          Object.defineProperty(process, "platform", {
+            ...platform,
+            value: unixPlatform,
+          });
+          const unixTarget = {
+            maintenance: undefined,
+            installer: () => acpInstallerCommand(installer, unixPlatform),
+            command,
+          };
+          expect(await getAcpProviderHealth(unixTarget)).toMatchObject({
+            supported: true,
+            health: { status: "not_installed", canInstall: true },
+          });
+          expect(
+            await getAcpProviderInstallationStatus(unixTarget),
+          ).toMatchObject({
+            installed: false,
+            installAction: { kind: "install", label: "Install" },
+          });
+          expect(
+            await getAcpProviderInstallationRun({
+              ...unixTarget,
+              action: "install",
+            }),
+          ).toMatchObject({
+            available: true,
+            command: { command: "sh" },
+          });
+        }
+      }
     } finally {
       Object.defineProperty(process, "platform", platform);
     }

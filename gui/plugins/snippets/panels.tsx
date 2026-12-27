@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import { search, type Snippet } from "./library.ts";
 import { argumentFields } from "./template.ts";
 import type { View } from "./service.ts";
@@ -204,6 +205,7 @@ export function SnippetForm({
   run: Run;
 }) {
   const row = entry?.row;
+  const { ask, popup } = useConfirm();
   return (
     <form
       className="space-y-3"
@@ -271,8 +273,14 @@ export function SnippetForm({
         <button
           type="button"
           className={button}
-          onClick={() => {
-            if (window.confirm("Delete this snippet?"))
+          onClick={async () => {
+            if (
+              await ask({
+                title: "Delete snippet?",
+                description: `“${row.name}” will be permanently removed${entry.scope === "organization" ? " for your whole organization" : ""}.`,
+                confirmLabel: "Delete",
+              })
+            )
               void run(
                 ["delete", row.id, "--revision", row.revision],
                 entry.scope,
@@ -282,6 +290,7 @@ export function SnippetForm({
           Delete
         </button>
       )}
+      {popup}
     </form>
   );
 }

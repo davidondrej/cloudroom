@@ -14,7 +14,7 @@ import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import type { AgentRuntimeSkillRoot } from "@cloudroom/agent-runtime";
 import type {
   HostDaemonInjectedSkillSource,
@@ -68,6 +68,14 @@ function requireSkillRoot(
     );
   }
   return root;
+}
+
+// Every stage gone, as cleanup leaves them once they are a week unused.
+async function removeStages(dataDir: string): Promise<void> {
+  await rm(path.join(dataDir, "runtime", "global-skills"), {
+    recursive: true,
+    force: true,
+  });
 }
 
 async function writeSkill(args: WriteSkillArgs): Promise<string> {
@@ -129,7 +137,7 @@ function createTreePayload(
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   );
   const hash = createHash("sha256");
-  hash.update("bb-skill-tree-v1");
+  hash.update("room-skill-tree-v1");
   for (const entry of entries) {
     const bytes = Buffer.from(entry.contentBase64, "base64");
     hash.update("\0file\0");
@@ -171,6 +179,25 @@ async function seedStoredTree(
     writeFile(path.join(treeRootPath, ".last-used"), ""),
   ]);
   return treeRootPath;
+}
+
+function countStoreReads(readSpy: MockInstance<typeof fs.readFile>): number {
+  const count = readSpy.mock.calls.filter(([file]) =>
+    String(file).includes("skill-store"),
+  ).length;
+  readSpy.mockClear();
+  return count;
+}
+
+function storedTreeFile(dataDir: string, treeHash: string, file: string) {
+  return path.join(
+    dataDir,
+    "runtime",
+    "skill-store",
+    treeHash,
+    "content",
+    file,
+  );
 }
 
 function createTreeSource(
@@ -234,6 +261,145 @@ describe("injected skill staging", () => {
     expect(fetchSkillTree).toHaveBeenCalledWith(payload.treeHash);
   });
 
+  it("reads an unchanged store tree once, and again only to rebuild its stage", async () => {
+    const dataDir = await makeTempDir();
+    const payload = createTreePayload("read-once");
+    const args = {
+      dataDir,
+      fetchSkillTree: async () => payload,
+      injectedSkillSources: [createTreeSource("read-once", payload.treeHash)],
+    };
+    const readSpy = vi.spyOn(fs, "readFile");
+    try {
+      const first = await stageInjectedSkillSources(args);
+      expect(countStoreReads(readSpy)).toBe(2);
+      await writeFile(
+        storedTreeFile(dataDir, payload.treeHash, "scripts/run.sh"),
+        "changed\n",
+      );
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      expect(countStoreReads(readSpy)).toBe(0);
+
+      await removeStages(dataDir);
+      const rebuilt = await stageInjectedSkillSources(args);
+      expect(countStoreReads(readSpy)).toBe(2);
+      expect(rebuilt.catalogHash).not.toBe(first.catalogHash);
+      await expect(
+        readFile(
+          path.join(
+            requireSkillRoot(rebuilt.skillRoots).path,
+            "read-once/scripts/run.sh",
+          ),
+          "utf8",
+        ),
+      ).resolves.toBe("changed\n");
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it("reads an unchanged path skill once, and again after a file changes", async () => {
+    const dataDir = await makeTempDir();
+    const skillRootPath = await writeSkill({
+      rootPath: path.join(dataDir, "source-skills"),
+      name: "path-once",
+    });
+    const args = {
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({ dataDir, skillName: "path-once", skillRootPath }),
+      ],
+    };
+    const readSpy = vi.spyOn(fs, "readFile");
+    const countSkillReads = () => {
+      const count = readSpy.mock.calls.filter(([file]) =>
+        String(file).startsWith(skillRootPath),
+      ).length;
+      readSpy.mockClear();
+      return count;
+    };
+    let later: MockInstance<typeof Date.now> | undefined;
+    let access: MockInstance<typeof fs.access> | undefined;
+    try {
+      // Just written: a same-tick write could keep the stats, so read again.
+      const first = await stageInjectedSkillSources(args);
+      await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(4);
+      later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(2);
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      expect(countSkillReads()).toBe(0);
+
+      await writeFile(
+        path.join(skillRootPath, "references", "notes.md"),
+        "changed\n",
+      );
+      const changed = await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(2);
+      expect(changed.catalogHash).not.toBe(first.catalogHash);
+
+      await removeStages(dataDir);
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(changed);
+      expect(countSkillReads()).toBe(2);
+
+      // Deleted after its stats matched, before the gone stage's reread.
+      await removeStages(dataDir);
+      const realAccess = fs.access.bind(fs);
+      access = vi
+        .spyOn(fs, "access")
+        .mockImplementationOnce(async (target, mode) => {
+          await rm(skillRootPath, { recursive: true, force: true });
+          return realAccess(target, mode);
+        });
+      await expect(stageInjectedSkillSources(args)).resolves.toMatchObject({
+        skillRoots: [],
+      });
+    } finally {
+      readSpy.mockRestore();
+      later?.mockRestore();
+      access?.mockRestore();
+    }
+  });
+
+  it("rebuilds a stage removed mid-call only from store bytes that still match it", async () => {
+    const dataDir = await makeTempDir();
+    const payload = createTreePayload("raced-stage");
+    const args = {
+      dataDir,
+      fetchSkillTree: async () => payload,
+      injectedSkillSources: [createTreeSource("raced-stage", payload.treeHash)],
+    };
+    const first = await stageInjectedSkillSources(args);
+    const realAccess = fs.access.bind(fs);
+    // The first stage check still sees the stage; it is gone by the write.
+    const removeStageMidCall = async () => {
+      await removeStages(dataDir);
+      let seen = false;
+      return vi.spyOn(fs, "access").mockImplementation(async (target, mode) => {
+        if (seen || !String(target).endsWith("catalog.json")) {
+          return realAccess(target, mode);
+        }
+        seen = true;
+      });
+    };
+    let access = await removeStageMidCall();
+    try {
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      access.mockRestore();
+      await writeFile(
+        storedTreeFile(dataDir, payload.treeHash, "scripts/run.sh"),
+        "changed\n",
+      );
+      access = await removeStageMidCall();
+      await expect(stageInjectedSkillSources(args)).rejects.toThrow(
+        "Stored skill tree changed on disk",
+      );
+    } finally {
+      access.mockRestore();
+    }
+  });
+
   it("surfaces a failed required tree pull instead of silently skipping it", async () => {
     const dataDir = await makeTempDir();
     const payload = createTreePayload("failed-pull");
@@ -258,6 +424,73 @@ describe("injected skill staging", () => {
         message: "Failed to pull required injected skill tree",
       }),
     ]);
+  });
+
+  it("keeps a path skill's small dependencies, drops them only from a too-big tree, and names an oversized fetched skill", async () => {
+    const dataDir = await makeTempDir();
+    const sourceRoot = await makeTempDir();
+    const smallRoot = await writeSkill({ rootPath: sourceRoot, name: "small" });
+    const bigRoot = await writeSkill({
+      rootPath: sourceRoot,
+      name: "big-deps",
+    });
+    for (const root of [smallRoot, bigRoot]) {
+      for (const dir of ["node_modules/pkg", ".git", "__pycache__"]) {
+        await mkdir(path.join(root, dir), { recursive: true });
+        await writeFile(path.join(root, dir, "file"), "x");
+      }
+    }
+    // Sparse: over the byte limit without writing 10 MB.
+    await writeFile(path.join(bigRoot, "node_modules/pkg/big.bin"), "");
+    await fs.truncate(
+      path.join(bigRoot, "node_modules/pkg/big.bin"),
+      10 * 1024 * 1024,
+    );
+    const staged = await stageInjectedSkillSources({
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({
+          dataDir,
+          skillRootPath: smallRoot,
+          skillName: "small",
+        }),
+        createDataDirSource({
+          dataDir,
+          skillRootPath: bigRoot,
+          skillName: "big-deps",
+        }),
+      ],
+    });
+    const stagedNames = (name: string) =>
+      readdir(path.join(requireSkillRoot(staged.skillRoots).path, name)).then(
+        (names) => names.sort(),
+      );
+    await expect(stagedNames("small")).resolves.toEqual([
+      "SKILL.md",
+      "__pycache__",
+      "node_modules",
+      "references",
+    ]);
+    await expect(stagedNames("big-deps")).resolves.toEqual([
+      "SKILL.md",
+      "references",
+    ]);
+
+    const payload = createTreePayload("too-many");
+    const entries = Array.from({ length: 1_001 }, (_, index) => ({
+      path: `f${index}`,
+      mode: 0o644,
+      contentBase64: "",
+    }));
+    await expect(
+      stageInjectedSkillSources({
+        dataDir,
+        fetchSkillTree: async () => ({ ...payload, entries }),
+        injectedSkillSources: [createTreeSource("too-many", payload.treeHash)],
+      }),
+    ).rejects.toThrow(
+      "Skill too-many has 1001 files, over the 1000 file limit",
+    );
   });
 
   it("rejects fetched tree content that does not match its declared hash", async () => {
@@ -347,7 +580,7 @@ describe("injected skill staging", () => {
       ).toString("base64"),
     });
     const hash = createHash("sha256");
-    hash.update("bb-skill-tree-v1");
+    hash.update("room-skill-tree-v1");
     for (const entry of [...entries].sort((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     )) {
@@ -387,7 +620,18 @@ describe("injected skill staging", () => {
       residents.map(({ payload }) => seedStoredTree(dataDir, payload)),
     );
     const oldestRoot = residentRoots[0];
-    if (!oldestRoot) throw new Error("Expected an oldest resident tree");
+    const oldestResident = residents[0];
+    if (!oldestRoot || !oldestResident) {
+      throw new Error("Expected an oldest resident tree");
+    }
+    const oldestArgs = {
+      dataDir,
+      fetchSkillTree: async () => oldestResident.payload,
+      injectedSkillSources: [
+        createTreeSource(oldestResident.name, oldestResident.payload.treeHash),
+      ],
+    };
+    await stageInjectedSkillSources(oldestArgs);
     const oldest = new Date(1);
     await utimes(path.join(oldestRoot, ".last-used"), oldest, oldest);
 
@@ -412,6 +656,16 @@ describe("injected skill staging", () => {
     await expect(
       lstat(path.join(dataDir, "runtime", "skill-store", payload.treeHash)),
     ).resolves.toBeDefined();
+
+    // Its cached digests went with it: a peer's new copy is read again.
+    await seedStoredTree(dataDir, oldestResident.payload);
+    const readSpy = vi.spyOn(fs, "readFile");
+    try {
+      await stageInjectedSkillSources(oldestArgs);
+      expect(countStoreReads(readSpy)).toBe(2);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 
   it("exempts in-flight tree hashes from garbage collection", async () => {
@@ -509,8 +763,8 @@ describe("injected skill staging", () => {
       staged.catalogHash,
     );
     expect(root).toEqual({
-      id: `global-skills:${staged.catalogHash}`,
-      path: path.join(stageRootPath, "skills"),
+      id: `project-skills:${staged.catalogHash}`,
+      path: path.join(stageRootPath, "project-skills"),
       skills: [
         {
           description: "Use release-notes when host staging tests run.",
@@ -529,7 +783,7 @@ describe("injected skill staging", () => {
     ).resolves.toBe("supporting notes\n");
     await expect(
       readdir(stageRootPath).then((entries) => entries.sort()),
-    ).resolves.toEqual(["catalog.json", "skills"]);
+    ).resolves.toEqual(["catalog.json", "project-skills", "skills"]);
   });
 
   it("stages workspace-path skill sources into the shared catalog", async () => {
@@ -601,6 +855,56 @@ describe("injected skill staging", () => {
     await expect(
       readFile(path.join(root.path, "shared-review", "SKILL.md"), "utf8"),
     ).resolves.toContain("name: shared-review");
+  });
+
+  it("stages a repo's skills in their own root, but not the user's skills when the workspace is home (#4258)", async () => {
+    const dataDir = await makeTempDir();
+    const home = await makeTempDir();
+    vi.stubEnv("HOME", home);
+    try {
+      const repo = await writeSkill({
+        rootPath: path.join(dataDir, "repo", ".agents", "skills"),
+        name: "repo-skill",
+      });
+      const user = await writeSkill({
+        rootPath: path.join(home, ".cloudroom", "skills"),
+        name: "home-skill",
+      });
+      const staged = await stageInjectedSkillSources({
+        dataDir,
+        injectedSkillSources: [
+          {
+            kind: "host-path",
+            sourceType: "shared-project",
+            name: "repo-skill",
+            description: "Repo skill.",
+            sourceRootPath: repo,
+            skillFilePath: path.join(repo, "SKILL.md"),
+          },
+          createDataDirSource({
+            dataDir,
+            skillName: "home-skill",
+            skillRootPath: user,
+          }),
+        ],
+      });
+      expect(
+        staged.skillRoots.map((root) => [
+          root.id,
+          path.basename(root.path),
+          root.skills.map((skill) => skill.name),
+        ]),
+      ).toEqual([
+        [`global-skills:${staged.catalogHash}`, "skills", ["home-skill"]],
+        [
+          `project-skills:${staged.catalogHash}`,
+          "project-skills",
+          ["repo-skill"],
+        ],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("changes the catalog hash when skill content changes", async () => {
@@ -678,7 +982,7 @@ describe("injected skill staging", () => {
             "runtime",
             "global-skills",
             entry.catalogHash,
-            "skills",
+            "project-skills",
           ),
         );
       }
@@ -689,7 +993,7 @@ describe("injected skill staging", () => {
             "runtime",
             "global-skills",
             firstStaged.catalogHash,
-            "skills",
+            "project-skills",
             "release-notes",
             "SKILL.md",
           ),
@@ -797,6 +1101,57 @@ describe("cleanupInjectedSkillStagingDirs", () => {
 
     expect(await exists(keptPath)).toBe(true);
     expect(await exists(unkeptPath)).toBe(false);
+  });
+
+  it("keeps an unused catalog for a week after its last use, the newest 16 at most (#4187)", async () => {
+    const { dataDir, stagingRootPath } = await makeStagingRoot();
+    const makeStage = async (name: string, ageMs: number) => {
+      const catalogPath = path.join(stagingRootPath, name, "catalog.json");
+      await mkdir(path.dirname(catalogPath));
+      await writeFile(catalogPath, "{}\n");
+      const usedAt = new Date(Date.now() - ageMs);
+      await utimes(catalogPath, usedAt, usedAt);
+      return path.dirname(catalogPath);
+    };
+    const recent = await makeStage("hash-recent", 60_000);
+    const stale = await makeStage("hash-stale", 8 * 24 * 60 * 60 * 1000);
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(recent)).toBe(true);
+    expect(await exists(stale)).toBe(false);
+
+    for (let index = 0; index < 16; index += 1) {
+      await makeStage(`hash-newer-${index}`, 1_000);
+    }
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(recent)).toBe(false);
+  });
+
+  it("counts a staged-again catalog as used again (#4187)", async () => {
+    const dataDir = await makeTempDir();
+    const skillRootPath = await writeSkill({
+      rootPath: path.join(dataDir, "source-skills"),
+      name: "reused",
+    });
+    const args = {
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({ dataDir, skillName: "reused", skillRootPath }),
+      ],
+    };
+    const { catalogHash } = await stageInjectedSkillSources(args);
+    const catalogPath = path.join(
+      dataDir,
+      "runtime",
+      "global-skills",
+      catalogHash,
+      "catalog.json",
+    );
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    await utimes(catalogPath, weekAgo, weekAgo);
+
+    await stageInjectedSkillSources(args);
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(catalogPath)).toBe(true);
   });
 });
 

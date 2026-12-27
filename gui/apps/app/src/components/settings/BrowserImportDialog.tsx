@@ -39,9 +39,8 @@ export interface BrowserImportDialogProps {
 }
 
 const TILE_CLASS =
-  "flex w-full items-center gap-2.5 rounded-md border px-3 py-2 text-left text-sm transition-colors hover:bg-state-hover";
-const TILE_SELECTED_CLASS =
-  "border-surface-selected-border bg-surface-selected";
+  "flex w-full items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors hover:bg-state-hover";
+const TILE_SELECTED_CLASS = "border-foreground/35 bg-foreground/[0.06]";
 const TILE_IDLE_CLASS = "border-border";
 
 export function BrowserImportDialog({
@@ -153,25 +152,26 @@ export function BrowserImportDialog({
             <DialogHeader>
               {title(`Allow Full Disk Access for ${source.name}`)}
               <DialogDescription>
-                {source.name} keeps its cookies in a protected folder. Turn on
-                Full Disk Access for Cloudroom in System Settings → Privacy &amp;
-                Security, then come back. You can turn it off again after the
-                import.
+                {source.name} keeps its cookies in a protected folder. In System
+                Settings → Privacy &amp; Security → Full Disk Access, turn on
+                Cloudroom, or click + to add it. If macOS asks, choose Bypass
+                System Protections. If Cloudroom quits, open it again and restart
+                the import. You can turn access off afterward.
               </DialogDescription>
             </DialogHeader>
             {step.checked ? (
               <p className="text-xs text-destructive-text">
-                Full Disk Access is still off. macOS may require quitting and
-                reopening Cloudroom before the grant applies.
+                Full Disk Access is still off. Quit Cloudroom and open it again
+                so macOS applies it.
               </p>
             ) : null}
             <DialogFooter>
-              <Button variant="outline" onClick={onClose}>
+              <Button variant="secondary" onClick={onClose}>
                 Cancel
               </Button>
               {desktopBrowser.openFullDiskAccessSettings ? (
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   onClick={() => desktopBrowser.openFullDiskAccessSettings?.()}
                 >
                   Open System Settings
@@ -201,7 +201,7 @@ export function BrowserImportDialog({
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
-              <Button variant="outline" onClick={onClose}>
+              <Button variant="secondary" onClick={onClose}>
                 Close
               </Button>
               {isRetryableDesktopBrowserImportReason(step.reason) ? (
@@ -270,7 +270,7 @@ export function BrowserImportDialog({
               for Keychain access to its encryption key; choose Allow.
             </p>
             <DialogFooter>
-              <Button variant="outline" onClick={onClose}>
+              <Button variant="secondary" onClick={onClose}>
                 Cancel
               </Button>
               <Button

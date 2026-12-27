@@ -4,15 +4,24 @@ import {
 } from "./public-thread-test-harness.js";
 
 import {
+  cloudroomThreads,
   createProjectSource,
   getProjectExecutionDefaults,
+  markThreadDeleted,
   listThreadsWithPendingInteractionState,
   replaceStoredProviderModelCatalog,
   setExperiments,
   upsertProjectExecutionDefaults,
 } from "@cloudroom/db";
 import { defaultExperiments, threadSchema } from "@cloudroom/domain";
-import { sidebarBootstrapResponseSchema } from "@cloudroom/server-contract";
+import {
+  createThreadRequestSchema,
+  sidebarBootstrapResponseSchema,
+} from "@cloudroom/server-contract";
+import {
+  createThreadOnce,
+  findThreadByRequestId,
+} from "../../src/services/threads/thread-create.js";
 import { registerTestHostRpcCapture, waitForQueuedCommand } from "../helpers/commands.js";
 import { availableModelFixture } from "../helpers/available-models.js";
 import { registerHostRpcResponder, registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
@@ -107,6 +116,86 @@ describe("public thread default routes", () => {
         serviceTier: "fast",
         reasoningLevel: "high",
         permissionMode: "accept-edits",
+      });
+    });
+  });
+
+  it("looks up what a spawn's request ID made without spawning (#3556)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/thread-request-lookup",
+      });
+      const { project: other } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/thread-request-lookup-other",
+      });
+      const lookup = async (requestId: string, projectId = project.id) =>
+        readJson(
+          await harness.app.request(
+            `/api/v1/threads/by-request-id?projectId=${projectId}&requestId=${requestId}`,
+          ),
+        );
+      expect(await lookup("spawn-1")).toEqual({
+        state: "none",
+        threadId: null,
+        thread: null,
+      });
+
+      // While its create runs the request ID says so, then names the thread it made.
+      const creating = createThreadOnce(
+        harness.deps,
+        createThreadRequestSchema.parse({
+          origin: "cli",
+          requestId: "spawn-1",
+          projectId: project.id,
+          providerId: "codex",
+          model: "gpt-5-mini",
+          input: [{ type: "text", text: "hello" }],
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: { type: "unmanaged", path: null },
+          },
+        }),
+      );
+      expect(
+        findThreadByRequestId(harness.deps, project.id, "spawn-1").state,
+      ).toBe("creating");
+      const made = await creating;
+      expect(await lookup("spawn-1")).toMatchObject({
+        state: "created",
+        threadId: made.id,
+        thread: { id: made.id },
+      });
+
+      // A Cloud start saves its request ID on its binding; another project's lookup doesn't see it.
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .insert(cloudroomThreads)
+        .values({
+          threadId: cloud.id,
+          coreUrl: `sandbox:${cloud.id}`,
+          startRequestId: "spawn-2",
+          model: "gpt-5",
+          reasoning: "medium",
+        })
+        .run();
+      expect(await lookup("spawn-2")).toMatchObject({
+        state: "created",
+        threadId: cloud.id,
+      });
+      expect(await lookup("spawn-2", other.id)).toMatchObject({
+        state: "none",
+      });
+
+      // A deleted thread is named, never shown.
+      markThreadDeleted(harness.db, harness.deps.hub, { threadId: made.id });
+      expect(await lookup("spawn-1")).toEqual({
+        state: "deleted",
+        threadId: made.id,
+        thread: null,
       });
     });
   });
@@ -558,6 +647,7 @@ describe("public thread default routes", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             origin,
+            ...(origin === "plugin" ? { originPluginId: "automations" } : {}),
             projectId: project.id,
             providerId: "acp-opencode",
             model: startModel,
@@ -586,6 +676,10 @@ describe("public thread default routes", () => {
       };
 
       expect(await start()).toBe("high");
+      // A model opencode doesn't list fails at create, not at every turn (#3815).
+      expect(await start("high", "cli", "opencode/no-think")).toBe(400);
+      // A loop's or workflow's run starts the model its config stored, as on main.
+      expect(await start("high", "plugin", "opencode/no-think")).toBe("high");
       // A model sharing no level with the provider fails as on main.
       expect(await start(undefined, "cli", "opencode-go/none-only")).toBe(400);
       // An app start is saved as the project default, so it reconciles nothing, as on main.
@@ -694,7 +788,12 @@ describe("public thread default routes", () => {
       body: {
         code: "model_catalog_unavailable",
         message: expect.stringContaining("Unable to load codex models"),
-        details: { providerId: "codex", code: "failed", canRestart: true },
+        details: {
+          providerId: "codex",
+          code: "failed",
+          canRestart: true,
+          detail: "Codex model discovery failed",
+        },
         retryable: true,
       },
     },

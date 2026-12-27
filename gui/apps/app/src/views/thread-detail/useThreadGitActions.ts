@@ -10,7 +10,7 @@ import type { Environment, Thread, WorkspaceStatus } from "@cloudroom/domain";
 import type { CommitActionResponse } from "@cloudroom/server-contract";
 import { useDialogState } from "@/hooks/useDialogState";
 import type { ThreadGitActionDialogTarget } from "@/components/dialogs/ThreadGitActionDialog";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import type { RequestEnvironmentActionMutationLike } from "./threadDetailMutationTypes";
 
 interface EnqueueGitActionParams {

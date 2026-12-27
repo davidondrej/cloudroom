@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { StartBranchPicker } from "@cloudroom/shared-ui/branch-picker-primitives";
 import { BranchPicker, type BranchPickerProps } from "./BranchPicker";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 
@@ -112,6 +113,25 @@ export function Overview() {
         hint="branch names wrap inside the popover"
         picker={longBranchPicker}
       />
+    </StoryCard>
+  );
+}
+
+export function StartFrom() {
+  const [value, setValue] = useState("main");
+  return (
+    <StoryCard labelWidth="190px">
+      <StoryRow label="cloud start branch" hint="new Cloud thread: branches on the remote">
+        <StartBranchPicker
+          prefix="Branch from:"
+          label={value}
+          sections={[{ label: "On GitHub", icon: "Globe", branches: ["main", ...branches.slice(1)] }]}
+          selected={value}
+          badges={{ main: "default" }}
+          note="Push a local branch to see it here."
+          onSelect={setValue}
+        />
+      </StoryRow>
     </StoryCard>
   );
 }

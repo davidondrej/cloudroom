@@ -90,7 +90,7 @@ describe("npm update candidate selection", () => {
       candidate: { version: "1.2.0" },
       blocked: {
         version: { version: "1.3.0" },
-        reasons: [{ engine: "bbPluginSdk", required: ">=99" }],
+        reasons: [{ engine: "roomPluginSdk", required: ">=99" }],
       },
     });
   });
@@ -113,7 +113,7 @@ describe("npm update candidate selection", () => {
       newest: { version: "2.0.0" },
       reasons: [
         {
-          engine: "bbPluginSdk",
+          engine: "roomPluginSdk",
           actual: PLUGIN_SDK_VERSION,
         },
       ],
@@ -559,7 +559,7 @@ describe("git semver tag resolution", () => {
               devMode: false,
               reasons: [
                 {
-                  engine: "bbPluginSdk",
+                  engine: "roomPluginSdk",
                   required: ">=99.0.0",
                   actual: PLUGIN_SDK_VERSION,
                   message: "requires Cloudroom plugin SDK >=99.0.0",
@@ -577,7 +577,7 @@ describe("git semver tag resolution", () => {
       candidate: { version: commitOf.get("v1.1.0") },
       blocked: {
         version: { version: commitOf.get("v2.0.0") },
-        reasons: [{ engine: "bbPluginSdk" }],
+        reasons: [{ engine: "roomPluginSdk" }],
       },
     });
   });
@@ -600,7 +600,7 @@ describe("git semver tag resolution", () => {
           devMode: false,
           reasons: [
             {
-              engine: "bbPluginSdk",
+              engine: "roomPluginSdk",
               required: ">=99.0.0",
               actual: PLUGIN_SDK_VERSION,
               message: "requires Cloudroom plugin SDK >=99.0.0",
@@ -612,7 +612,7 @@ describe("git semver tag resolution", () => {
       outcome: "current",
       blocked: {
         version: { version: commitOf.get("v1.1.0") },
-        reasons: [{ engine: "bbPluginSdk" }],
+        reasons: [{ engine: "roomPluginSdk" }],
       },
     });
   });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { definePluginApp, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRealtime, useRealtimeConnectionState, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Slider } from "@cloudroom/shared-ui/slider";
 import { Switch } from "@cloudroom/shared-ui/switch";

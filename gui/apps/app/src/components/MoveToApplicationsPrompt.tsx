@@ -106,7 +106,7 @@ export function MoveToApplicationsPrompt() {
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[6px] duration-200 animate-in fade-in-0">
       <div ref={card} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Move Cloudroom to Applications" data-testid="move-to-applications"
         onKeyDown={(event) => { if (event.key === "Escape") notNow(); }}
-        className="w-[540px] max-w-full rounded-2xl border border-border bg-popover p-7 shadow-[0_30px_80px_rgba(0,0,0,.6)] outline-none duration-200 animate-in fade-in-0 zoom-in-95">
+        className="w-[540px] max-w-full rounded-2xl border border-menu-border bg-popover p-7 shadow-[0_30px_80px_rgba(0,0,0,.6)] outline-none duration-200 animate-in fade-in-0 zoom-in-95">
         <DiskImageWindow />
         <h2 className="mt-6 text-xl font-semibold text-foreground">Move Cloudroom to Applications</h2>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">

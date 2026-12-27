@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import { makeEnvironment } from "@cloudroom/test-helpers/domain-fixtures";
 import { threadSearchQueryKey } from "../queries/query-keys";
 import { applyEnvironmentUpdateResult } from "./environment-workspace-cache-owner";

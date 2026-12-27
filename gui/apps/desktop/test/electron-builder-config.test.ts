@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   access,
   chmod,
@@ -13,8 +13,10 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { z } from "zod";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDesktopReleaseInfo } from "../src/desktop-update-provider.js";
 
 const desktopPackageRoot = process.cwd();
@@ -135,7 +137,17 @@ const workspacePackageJsonSchema = z
   })
   .passthrough();
 
+const azureSigningEnvironment = {
+  AZURE_TENANT_ID: "tenant-id",
+  AZURE_CLIENT_ID: "client-id",
+  AZURE_CLIENT_SECRET: "client-secret-value",
+  AZURE_SIGNING_ENDPOINT: "https://eus.codesigning.azure.net/",
+  AZURE_SIGNING_ACCOUNT: "cloudroom",
+  AZURE_SIGNING_PROFILE: "cloudroom-public",
+};
 const signingEnvironmentKeys = [
+  ...Object.keys(azureSigningEnvironment),
+  "CLOUDROOM_TRUSTED_SIGNING_MODULE",
   "APPLE_APP_SPECIFIC_PASSWORD",
   "APPLE_ID",
   "APPLE_TEAM_ID",
@@ -146,6 +158,11 @@ const signingEnvironmentKeys = [
 ];
 const audioInputEntitlementPattern =
   /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\s*\/>/u;
+// Commands the helper runs (FFmpeg, #2933) ask macOS for the camera as Cloudroom.
+const cameraEntitlementPattern = /<key>com\.apple\.security\.device\.camera<\/key>\s*<true\s*\/>/u;
+// Without it and NSAppleEventsUsageDescription, macOS refuses Apple Events from commands with no prompt (#2937).
+const appleEventsEntitlementPattern =
+  /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\s*\/>/u;
 
 type ElectronBuilderConfig = z.infer<typeof electronBuilderConfigSchema>;
 type EnvironmentOverrides = Record<string, string | undefined>;
@@ -294,7 +311,7 @@ describe("electron-builder signing config", () => {
     );
   });
 
-  it("unpacks the ESM bb-app bridge with an explicit module extension", async () => {
+  it("unpacks the ESM room-runtime bridge with an explicit module extension", async () => {
     const configText = await readFile(
       resolve(desktopPackageRoot, "electron-builder.config.json"),
       "utf8",
@@ -409,8 +426,8 @@ describe("electron-builder signing config", () => {
 
     expect(config.files).toContainEqual({
       filter: ["**/*"],
-      from: "node_modules/bb-app/server/dist/app-scaffold-template",
-      to: "node_modules/bb-app/server/dist/app-scaffold-template",
+      from: "node_modules/room-runtime/server/dist/app-scaffold-template",
+      to: "node_modules/room-runtime/server/dist/app-scaffold-template",
     });
   });
 
@@ -474,7 +491,7 @@ describe("electron-builder signing config", () => {
     const appOutDir = await mkdtemp(resolve(tmpdir(), "bb-desktop-napi-"));
     const nodeModules = resolve(appOutDir, "node_modules");
     const requireFromRuntime = createRequire(
-      resolve(desktopPackageRoot, "../../packages/bb-app/package.json"),
+      resolve(desktopPackageRoot, "../../packages/room-runtime/package.json"),
     );
     // Verification only runs against the installed Electron, so pass its version.
     const electronVersion = createRequire(
@@ -574,7 +591,7 @@ describe("electron-builder signing config", () => {
     expect(config.win.target).toEqual([{ arch: ["x64"], target: "nsis" }]);
     expect(config.nsis).toEqual({ include: "build/installer.nsh", oneClick: true, perMachine: false });
     expect(config.win.extraResources[0].to).toBe(
-      "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
+      "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
     );
     expect(config.extraMetadata.name).toBe("Cloudroom");
     expect(JSON.parse(linux.stdout).extraMetadata.name).toBeUndefined();
@@ -598,7 +615,7 @@ describe("electron-builder signing config", () => {
     expect(script).toContain("${If} $0 == 1");
   });
 
-  it("keeps every date-fns file pino-roll loads in the slimmer Windows build", async () => {
+  it("ships a working logger in the Windows server and host daemon bundles", async () => {
     const config = JSON.parse(
       await readFile(resolve(desktopPackageRoot, "electron-builder.config.json"), "utf8"),
     );
@@ -611,31 +628,33 @@ describe("electron-builder signing config", () => {
       config.win,
       { config, debugLogger: { isEnabled: false } },
     ).createFilter();
-    const pinoRoll = createRequire(resolve(desktopPackageRoot, "node_modules/bb-app/package.json")).resolve("pino-roll");
-    const dateFnsRoot = dirname(createRequire(pinoRoll).resolve("date-fns/package.json"));
-    const loaded = await new Promise<string>((done, fail) => {
-      const child = spawn(process.execPath, [
-        "-e",
-        `require(${JSON.stringify(resolve(dirname(pinoRoll), "lib/utils.js"))}); console.log(JSON.stringify(Object.keys(require.cache)))`,
-      ]);
-      let out = "";
-      child.stdout.on("data", (chunk) => (out += chunk));
-      child.on("error", fail);
-      child.on("close", () => done(out));
-    });
-    const files = (JSON.parse(loaded) as string[])
-      .filter((file) => file.startsWith(dateFnsRoot))
-      .map((file) => file.slice(dateFnsRoot.length + 1).replaceAll("\\", "/"));
-    const kept = (file: string) =>
-      keep(resolve(dateFnsRoot, file), {
+    for (const file of ["server/dist/index.js", "host-daemon/dist/daemon-bundle.mjs"]) {
+      const moduleFullFilePath = `node_modules/room-runtime/${file}`;
+      expect(keep(resolve(desktopPackageRoot, moduleFullFilePath), {
         isDirectory: () => false,
-        moduleFullFilePath: `node_modules/date-fns/${file}`,
-      });
+        moduleFullFilePath,
+      })).toBe(true);
+    }
 
-    expect(files.length).toBeGreaterThan(100);
-    expect(files.filter((file) => !kept(file))).toEqual([]);
-    expect(kept("package.json")).toBe(true);
-    expect(kept("fp/format.cjs") || kept("locale/de.cjs") || kept("format.js") || kept("format.d.ts")).toBe(false);
+    // Run the packaged logger outside the workspace, using the production
+    // bundler and only Node's built-ins at runtime.
+    const dir = await mkdtemp(resolve(tmpdir(), "desktop-logger-"));
+    const run = promisify(execFile);
+    try {
+      await run(process.execPath, [
+        "../../scripts/build-node-entry.mjs",
+        "../../packages/logger/src/index.ts",
+        resolve(dir, "logger.mjs"),
+      ], { cwd: desktopPackageRoot });
+      await run(process.execPath, ["--input-type=module", "-e", `
+        import { createLogger } from "./logger.mjs";
+        createLogger({ component: "server", dataDir: "." }).info("packaged");
+      `], { cwd: dir });
+      const line = await readFile(resolve(dir, "logs/server.1.log"), "utf8");
+      expect(JSON.parse(line)).toMatchObject({ component: "server", msg: "packaged" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("signs Windows-only builds with CSC_LINK without asking for Apple credentials", async () => {
@@ -648,7 +667,65 @@ describe("electron-builder signing config", () => {
     expect(mac.stderr).toContain("Incomplete macOS signing/notarization environment");
   });
 
-  it("grants audio input to the signed app and helper processes", async () => {
+  it("signs Windows with Azure only when all six Azure settings are set", async () => {
+    const signed = await runConfigScript(azureSigningEnvironment, ["--win", "--x64"]);
+    const partial = await runConfigScript({ ...azureSigningEnvironment, AZURE_CLIENT_SECRET: undefined }, ["--win", "--x64"]);
+    const unsigned = await runConfigScript({}, ["--win", "--x64"]);
+
+    expect(signed.exitCode).toBe(0);
+    expect(JSON.parse(signed.stdout).win.azureSignOptions).toEqual({
+      publisherName: "Cloudroom Inc.",
+      endpoint: "https://eus.codesigning.azure.net/",
+      codeSigningAccountName: "cloudroom",
+      certificateProfileName: "cloudroom-public",
+    });
+    expect(signed.stdout).not.toContain("client-secret-value");
+    expect(partial.exitCode).not.toBe(0);
+    expect(partial.stderr).toContain("Incomplete Azure signing environment. Missing: AZURE_CLIENT_SECRET.");
+    expect(unsigned.exitCode).toBe(0);
+    expect(JSON.parse(unsigned.stdout).win.azureSignOptions).toBeUndefined();
+  });
+
+  it("signs with Azure through the checked TrustedSigning module only, installing nothing", async () => {
+    const builderRequire = createRequire(require.resolve("electron-builder/package.json"));
+    const { WindowsSignAzureManager } = builderRequire("app-builder-lib/out/codeSign/windowsSignAzureManager.js");
+    const commands: string[] = [];
+    const vm = {
+      powershellCommand: { value: Promise.resolve("pwsh.exe") },
+      toVmFile: (file: string) => file,
+      exec: async (_file: string, args: string[]) => {
+        commands.push(args.at(-1) ?? "");
+        return "";
+      },
+    };
+    const azureSignOptions = {
+      publisherName: "Cloudroom Inc.",
+      endpoint: "https://eus.codesigning.azure.net/",
+      codeSigningAccountName: "cloudroom",
+      certificateProfileName: "cloudroom-public",
+    };
+    const manager = new WindowsSignAzureManager({ vm: { value: Promise.resolve(vm) }, platformSpecificBuildOptions: { azureSignOptions } });
+    const importModule = "Import-Module -Name 'C:\\Users\\o''brien\\TrustedSigning.psd1' -ErrorAction Stop";
+
+    try {
+      vi.stubEnv("CLOUDROOM_TRUSTED_SIGNING_MODULE", undefined);
+      await expect(manager.initialize()).rejects.toThrow("pinned TrustedSigning module");
+      expect(commands).toEqual([]);
+
+      vi.stubEnv("CLOUDROOM_TRUSTED_SIGNING_MODULE", "C:\\Users\\o'brien\\TrustedSigning.psd1");
+      await manager.initialize();
+      await manager.signFile({ path: "C:\\out\\Cloudroom.exe", options: { azureSignOptions } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).toBe(importModule);
+    expect(commands[1]).toMatch(/^Import-Module .+; Invoke-TrustedSigning .*-Files 'C:\\out\\Cloudroom\.exe'$/);
+    expect(commands[1].startsWith(`${importModule}; `)).toBe(true);
+    expect(commands.join("\n")).not.toContain("Install-");
+  });
+
+  it("grants audio input, camera and Apple Events to the signed app and helper processes", async () => {
     const configText = await readFile(
       resolve(desktopPackageRoot, "electron-builder.config.json"),
       "utf8",
@@ -666,7 +743,13 @@ describe("electron-builder signing config", () => {
       );
 
       expect(entitlements).toMatch(audioInputEntitlementPattern);
+      expect(entitlements).toMatch(cameraEntitlementPattern);
+      expect(entitlements).toMatch(appleEventsEntitlementPattern);
     }
+    expect(config.mac.extendInfo).toHaveProperty(
+      "NSAppleEventsUsageDescription",
+      expect.any(String),
+    );
   });
 
   it("keeps the fork isolated from BB identity and publication feeds", async () => {
@@ -687,11 +770,11 @@ describe("electron-builder signing config", () => {
 
   it("creates a separate nightly fork identity without enabling publication", async () => {
     const { config } = await readResolvedConfig({
-      BB_DESKTOP_RELEASE_CHANNEL: "nightly",
+      ROOM_DESKTOP_RELEASE_CHANNEL: "nightly",
     });
     const nightlyRelease = createDesktopReleaseInfo("nightly");
 
-    expect(config.appId).toBe("dev.cloudroom.gui.nightly");
+    expect(config.appId).toBe(nightlyRelease.appId);
     expect(config.productName).toBe(nightlyRelease.applicationName);
     expect(config.artifactName).toBe(
       "gui-cloudroom-nightly-${version}-${arch}.${ext}",
@@ -716,8 +799,8 @@ describe("electron-builder signing config", () => {
       await writeFile(resolve(packageRoot, ".cloudroom-version"), "v17\n");
       for (const channel of ["latest", "nightly"]) {
         const result = await runConfigScript({
-          BB_CLOUDROOM_STAMP: "1",
-          BB_DESKTOP_RELEASE_CHANNEL: channel,
+          ROOM_CLOUDROOM_STAMP: "1",
+          ROOM_DESKTOP_RELEASE_CHANNEL: channel,
         }, ["--ad-hoc"], packageRoot);
         expect(result.exitCode).toBe(0);
         const config = JSON.parse(result.stdout);
@@ -728,7 +811,7 @@ describe("electron-builder signing config", () => {
           : "gui-cloudroom-nightly-v17-${arch}.${ext}");
         expect(config.publish).toBeNull();
       }
-      const release = await runConfigScript({ BB_CLOUDROOM_STAMP: "1" }, [], packageRoot);
+      const release = await runConfigScript({ ROOM_CLOUDROOM_STAMP: "1" }, [], packageRoot);
       expect(release.exitCode).toBe(0);
       expect(JSON.parse(release.stdout).publish).toEqual({
         provider: "generic",
@@ -742,12 +825,12 @@ describe("electron-builder signing config", () => {
 
   it("rejects unknown desktop release channels", async () => {
     const result = await runConfigScript({
-      BB_DESKTOP_RELEASE_CHANNEL: "canary",
+      ROOM_DESKTOP_RELEASE_CHANNEL: "canary",
     });
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
-      "BB_DESKTOP_RELEASE_CHANNEL must be latest or nightly",
+      "ROOM_DESKTOP_RELEASE_CHANNEL must be latest or nightly",
     );
   });
 
@@ -774,10 +857,12 @@ describe("electron-builder signing config", () => {
     const config = JSON.parse(result.stdout);
     expect(config.mac.identity).toBe("-");
     expect(config.mac.notarize).toBe(false);
+    // No .pyc filter: the precompiled stdlib ships, so Python never writes bytecode into the signed app (#4556).
+    // The app's seal covers each .pyc; codesigning ~1,080 of them one by one would only slow release signing.
+    expect(config.mac.signIgnore).toEqual(["\\.pyc$"]);
     expect(config.mac.extraResources).toContainEqual({
       from: ".bundled-runtimes/python",
-      to: "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
-      filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"],
+      to: "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
     });
     expect(config.mac.extraResources).toContainEqual({ from: ".bundled-runtimes/git", to: "git" });
     expect(config.publish).toBeNull();
@@ -819,4 +904,213 @@ describe("electron-builder signing config", () => {
     expect(completeAppleCredentials.config.afterSign).toBe("scripts/notarize.cjs");
     expect(completeAppleCredentials.config.dmg.sign).toBe(true);
   });
+
+  it("packages bundled Pi runtime dependencies across macOS, Linux, and Windows", async () => {
+    const config = JSON.parse(
+      await readFile(
+        resolve(desktopPackageRoot, "electron-builder.config.json"),
+        "utf8",
+      ),
+    );
+    const builderRequire = createRequire(
+      require.resolve("electron-builder/package.json"),
+    );
+    const { copyFiles, getFileMatchers } = builderRequire(
+      "app-builder-lib/out/fileMatcher.js",
+    );
+    const { PI_RUNTIME_DEPS } = (await import(
+      pathToFileURL(
+        resolve(desktopPackageRoot, "scripts", "prepare-runtimes.mjs"),
+      ).href
+    )) as { PI_RUNTIME_DEPS: string[] };
+
+    const stageRoot = await mkdtemp(resolve(tmpdir(), "desktop-pi-resources-"));
+    try {
+      const piSource = resolve(stageRoot, ".bundled-runtimes", "pi");
+      await mkdir(resolve(piSource, "dist", "bundle"), { recursive: true });
+      await writeFile(resolve(piSource, "package.json"), '{"name":"pi"}\n');
+      await writeFile(
+        resolve(piSource, "dist", "bundle", "cli.js"),
+        "export {};\n",
+      );
+      for (const dep of PI_RUNTIME_DEPS) {
+        const depDir = resolve(piSource, "node_modules", dep);
+        await mkdir(depDir, { recursive: true });
+        await writeFile(
+          resolve(depDir, "package.json"),
+          JSON.stringify({ name: dep, version: "1.0.0", main: "index.js" }),
+        );
+        await writeFile(resolve(depDir, "index.js"), "module.exports = {};\n");
+      }
+      await writeFile(
+        resolve(
+          piSource,
+          "node_modules",
+          "@silvia-odwyer",
+          "photon-node",
+          "photon_rs_bg.wasm",
+        ),
+        "wasm-bytes",
+      );
+
+      for (const platform of ["mac", "linux", "win"] as const) {
+        const outDir = resolve(stageRoot, `out-${platform}`);
+        const piResources = (
+          config[platform].extraResources as Array<{ from?: string }>
+        ).filter((entry) => entry.from?.startsWith(".bundled-runtimes/pi"));
+        const matchers = getFileMatchers(
+          { extraResources: piResources },
+          "extraResources",
+          outDir,
+          {
+            customBuildOptions: {},
+            defaultSrc: stageRoot,
+            globalOutDir: resolve(stageRoot, "release.noindex"),
+            macroExpander: (value: string) => value,
+          },
+        );
+        await copyFiles(matchers, null, false);
+
+        const packagedPi = resolve(
+          outDir,
+          "app.asar.unpacked",
+          "node_modules",
+          "room-runtime",
+          "server",
+          "dist",
+          "assets",
+          "pi",
+        );
+        await expect(
+          access(resolve(packagedPi, "dist", "bundle", "cli.js")),
+        ).resolves.toBeUndefined();
+        for (const dep of PI_RUNTIME_DEPS) {
+          await expect(
+            access(resolve(packagedPi, "node_modules", dep, "package.json")),
+          ).resolves.toBeUndefined();
+        }
+        await expect(
+          access(
+            resolve(
+              packagedPi,
+              "node_modules",
+              "@silvia-odwyer",
+              "photon-node",
+              "photon_rs_bg.wasm",
+            ),
+          ),
+        ).resolves.toBeUndefined();
+      }
+    } finally {
+      await rm(stageRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("verifies packaged bundled Pi runtime deps and rejects missing or escaped photon-node", async () => {
+    const electron = require("electron") as string;
+    const { PI_RUNTIME_DEPS } = (await import(
+      pathToFileURL(
+        resolve(desktopPackageRoot, "scripts", "prepare-runtimes.mjs"),
+      ).href
+    )) as { PI_RUNTIME_DEPS: string[] };
+    const smokeModuleUrl = pathToFileURL(
+      resolve(desktopPackageRoot, "scripts", "smoke-packaged-npm.mjs"),
+    ).href;
+    const run = promisify(execFile);
+    const runPiSmoke = (resources: string) =>
+      run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { smokePackagedPi } from ${JSON.stringify(smokeModuleUrl)};
+const result = await smokePackagedPi(${JSON.stringify(electron)}, { resources: ${JSON.stringify(resources)} });
+process.stdout.write(JSON.stringify(result));`,
+        ],
+        { cwd: desktopPackageRoot, timeout: 60_000 },
+      );
+
+    const stageRoot = await mkdtemp(resolve(tmpdir(), "desktop-pi-smoke-"));
+    try {
+      const resources = resolve(stageRoot, "resources");
+      const piRoot = resolve(
+        resources,
+        "app.asar.unpacked",
+        "node_modules",
+        "room-runtime",
+        "server",
+        "dist",
+        "assets",
+        "pi",
+      );
+      await mkdir(resolve(piRoot, "dist", "bundle", "chunks"), {
+        recursive: true,
+      });
+      await writeFile(resolve(piRoot, "package.json"), '{"type":"module"}\n');
+      await writeFile(
+        resolve(piRoot, "dist", "bundle", "cli.js"),
+        "export {};\n",
+      );
+      await writeFile(
+        resolve(piRoot, "dist", "bundle", "chunks", "image-resize-worker.js"),
+        `import { parentPort } from "node:worker_threads";
+parentPort.once("message", async ({ inputBytes }) => {
+  const photon = await import("@silvia-odwyer/photon-node");
+  const img = photon.PhotonImage.new_from_byteslice(inputBytes);
+  try {
+    parentPort.postMessage({
+      type: "pi:image-resize-response",
+      result: { width: img.get_width(), height: img.get_height() },
+    });
+  } finally {
+    img.free();
+  }
+});
+`,
+      );
+      for (const dep of PI_RUNTIME_DEPS) {
+        const depDir = resolve(piRoot, "node_modules", dep);
+        await mkdir(depDir, { recursive: true });
+        await writeFile(
+          resolve(depDir, "package.json"),
+          JSON.stringify({ name: dep, version: "1.0.0", main: "index.cjs" }),
+        );
+        await writeFile(
+          resolve(depDir, "index.cjs"),
+          dep === "@silvia-odwyer/photon-node"
+            ? `exports.PhotonImage = { new_from_byteslice: () => ({ get_width: () => 1, get_height: () => 1, free: () => {} }) };\n`
+            : "module.exports = {};\n",
+        );
+      }
+      await writeFile(resolve(piRoot, "node_modules", "quickjs-wasi", "quickjs.wasm"), "");
+
+      const pass = await runPiSmoke(resources);
+      const parsed = JSON.parse(pass.stdout.trim().split("\n").at(-1) ?? "{}");
+      expect(parsed.deps).toEqual(PI_RUNTIME_DEPS);
+
+      // Moving photon-node out of pi/node_modules into a parent resources/node_modules
+      // must fail the packaged smoke check even though Node could walk up to find it.
+      const piPhoton = resolve(
+        piRoot,
+        "node_modules",
+        "@silvia-odwyer",
+        "photon-node",
+      );
+      const escapedPhoton = resolve(
+        resources,
+        "node_modules",
+        "@silvia-odwyer",
+        "photon-node",
+      );
+      await mkdir(dirname(escapedPhoton), { recursive: true });
+      await cp(piPhoton, escapedPhoton, { recursive: true });
+      await rm(piPhoton, { force: true, recursive: true });
+
+      await expect(runPiSmoke(resources)).rejects.toThrow(
+        /escaped packaged Pi node_modules|ERR_MODULE_NOT_FOUND/,
+      );
+    } finally {
+      await rm(stageRoot, { force: true, recursive: true });
+    }
+  }, 60_000);
 });

@@ -1,15 +1,16 @@
 export interface FetchProjectAttachmentArgs {
-  expectedSizeBytes?: number;
-  maxBytes: number;
-  path: string;
-  projectId: string;
-  threadId: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly path: string;
+  readonly maxBytes: number;
+  readonly expectedSizeBytes?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface FetchedProjectAttachment {
-  bytes: Uint8Array;
+  readonly bytes: Uint8Array;
 }
 
 export type FetchProjectAttachment = (
-  args: FetchProjectAttachmentArgs,
+  request: FetchProjectAttachmentArgs,
 ) => Promise<FetchedProjectAttachment>;

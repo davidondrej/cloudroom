@@ -1,22 +1,45 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { dirname, join, sep } from "node:path";
 import { expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { ApiError } from "../../src/errors.js";
 import { chatFileCopyPath } from "@cloudroom/config/chat-file-copies";
-import { openSession } from "@cloudroom/db";
+import { cloudroomThreads, getThread, openSession, projectSources, threads } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { CHAT_FILE_COPIES_DIR_NAME, ensureDataPrivateDir, tarCommand } from "@cloudroom/process-utils";
-import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
+import { CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { seedHost, seedPrimaryHost } from "../helpers/seed.js";
+import { seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { checksOutCrlf } from "../../src/services/cloudroom/project-copy.js";
+import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
-import { allowance, applyChanges, cloudChanges, cloudFile, codexLineage, conversationParser, download, moveAntigravityConversation, moveAntigravityWorkspace, packChangesCommand, saveCloudImages } from "../../src/services/cloudroom/teleport-local.js";
+import {
+  allowance,
+  applyChanges,
+  cloudChanges,
+  cloudFile,
+  codexLineage,
+  conversationParser,
+  download,
+  localCommits,
+  packChangesCommand,
+  saveCloudImages,
+} from "../../src/services/cloudroom/teleport-local.js";
+import {
+  moveAntigravityConversation,
+  moveAntigravityWorkspace,
+} from "@cloudroom/process-utils/antigravity-status";
+
+// Like Windows, the real path of a file reached by its short name (GI7F2A~1 below) ends in its long name, .git.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, realpath: async (path: string) => (await fs.realpath(path)).replace(/\/GI7F2A~1$/, "/.git") };
+});
 
 it("Teleport to Local never overwrites Mac work and never writes into .git", async () => {
   const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-local-"));
@@ -45,10 +68,64 @@ it("Teleport to Local never overwrites Mac work and never writes into .git", asy
     const archive = join(temp, "changes.tgz");
     execFileSync("tar", ["-czf", archive, "-C", cloud, ...files]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", base)).toEqual(["main.txt", "wip.txt"]);
+    expect(await applyChanges(root, readFileSync(archive), "run", base, temp)).toEqual(["main.txt", "wip.txt"]);
     expect([read("main.txt"), read("wip.txt"), read("clean.txt"), read("new.txt")]).toEqual(["mac", "mac", "cloud", "cloud"]);
     expect([read(".cloudroom/teleport/run/main.txt"), read(".cloudroom/teleport/run/wip.txt")]).toEqual(["cloud", "cloud"]);
     expect(existsSync(join(root, ".git/hooks/pre-commit"))).toBe(false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+// Windows opens each of these as .git or .cloudroom: GIT~1 is .git's short name, and it drops trailing dots and spaces
+// and reads "::$DATA" as the file itself (#3544). A worktree's .git file must not take a cloud "gitdir:" this way.
+it.skipIf(process.platform === "win32")("Teleport to Local never writes a name Windows opens as .git or .cloudroom", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-ntfs-"));
+  const [root, cloud] = ["mac", "cloud"].map((name) => join(temp, name));
+  const planted = ["GIT~1", "sub/Git~2/config", ".git.", "sub/.git .", ".git::$DATA", "CLOUDR~1/plugins.json", ".cloudroom /plugins.json"];
+  // Too long for a short name, which has at most 8 characters before its dot.
+  const ordinary = ["ok.txt", "docs/git~12345/notes.txt", "CLOUDR~12/a.txt", "sub/.gitignore"];
+  try {
+    mkdirSync(root);
+    writeFileSync(join(root, ".git"), "gitdir: ../repo/.git/worktrees/mac\n");
+    for (const path of [...planted, ...ordinary]) {
+      mkdirSync(dirname(join(cloud, path)), { recursive: true });
+      writeFileSync(join(cloud, path), "gitdir: ./.evil\n");
+    }
+    const archive = join(temp, "changes.tgz");
+    execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, ...planted, ...ordinary]);
+
+    expect(await applyChanges(root, readFileSync(archive), "run", null, temp)).toEqual([]);
+    expect(planted.filter((path) => existsSync(join(root, path)))).toEqual([]);
+    expect(ordinary.filter((path) => existsSync(join(root, path)))).toEqual(ordinary);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+// Windows can give .git any short name, like GI7F2A~1, and names the file by its long name in its real path. A hard link
+// plays that short name here: the same file by another name, which `git status` doesn't list (#3544).
+it.skipIf(process.platform === "win32")("Teleport to Local never writes over a worktree's .git file by another name", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-alias-"));
+  const [root, cloud, store] = ["mac", "cloud", "store"].map((name) => join(temp, name));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]).toString().trim();
+  try {
+    [root, cloud].forEach((folder) => mkdirSync(folder));
+    git("init", "-q", "--separate-git-dir", store);
+    writeFileSync(join(root, "a.txt"), "base");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const gitfile = readFileSync(join(root, ".git"), "utf8");
+    linkSync(join(root, ".git"), join(root, "GI7F2A~1"));
+    mkdirSync(join(store, "info"), { recursive: true });
+    writeFileSync(join(store, "info", "exclude"), "GI7F2A~1\n");
+    writeFileSync(join(cloud, "GI7F2A~1"), "gitdir: ./.evil\n");
+    const archive = join(temp, "changes.tgz");
+    execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, "GI7F2A~1"]);
+
+    expect(await applyChanges(root, readFileSync(archive), "run", git("rev-parse", "HEAD"), temp)).toEqual(["GI7F2A~1"]);
+    expect(readFileSync(join(root, "GI7F2A~1"), "utf8")).toBe(gitfile);
+    expect(readFileSync(join(root, ".cloudroom", "teleport", "run", "GI7F2A~1"), "utf8")).toBe("gitdir: ./.evil\n");
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -182,10 +259,50 @@ it.skipIf(process.platform !== "linux")("Teleport to Local stops before switchin
   }
 });
 
+it("Teleport retries only the interrupted read and counts the file once", async () => {
+  const reply = (text: string) => ({ code: 0, stdout: Buffer.from(text).toString("hex"), stderr: "", truncated: false });
+  const dropped = new CloudroomError("Bad gateway", 502);
+  const runOnVm = vi.fn<CloudroomClient["runOnVm"]>()
+    .mockRejectedValueOnce(dropped).mockResolvedValueOnce(reply("3"))
+    .mockRejectedValueOnce(dropped).mockResolvedValueOnce(reply("abc"));
+  const allowed = { ...allowance(1), signal: new AbortController().signal };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const file = download({ runOnVm } as unknown as CloudroomClient, "a", allowed);
+    await vi.runAllTimersAsync();
+    expect(await file).toEqual(Buffer.from("abc"));
+    expect(allowed.bytes).toBe(1024 * 1024 - 3);
+    const commands = runOnVm.mock.calls.map(([input]) => input.command);
+    expect(commands).toEqual([expect.stringContaining("wc -c"), commands[0], expect.stringContaining("tail -c"), commands[2]]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancelling Teleport clears a pending retry without another read", async () => {
+  const reads = new AbortController();
+  const runOnVm = vi.fn().mockRejectedValue(new CloudroomError("Bad gateway", 502));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const file = download({ runOnVm } as unknown as CloudroomClient, "a", { ...allowance(), signal: reads.signal });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    reads.abort();
+    await expect(file).rejects.toMatchObject({ name: "AbortError" });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(runOnVm).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("a replaced Core can't make downloads hold more than their sizes, shared allowance, and JSON values", async () => {
   // `wc -c` reports `size`, and each piece holds `piece` bytes.
   const cloud = (size: string, piece: number) => async (command: string) => command.startsWith("[ -f") ? Buffer.from(`${size}\n`) : Buffer.alloc(piece);
   const client = {} as CloudroomClient;
+  await expect(download(client, "a", undefined, cloud("", 0))).rejects.toThrow("no valid size");
+  await expect(download(client, "a", undefined, cloud("0", 0))).resolves.toHaveLength(0);
+  await expect(download(client, "a", undefined, cloud("10", 9))).rejects.toThrow("only part of a");
   await expect(download(client, "a", undefined, cloud("Infinity", 0))).rejects.toThrow("no valid size");
   await expect(download(client, "a", undefined, cloud(String(2 ** 40), 0))).rejects.toThrow("a is over the 1024 MB limit.");
   await expect(download(client, "a", undefined, cloud("10", 11))).rejects.toThrow("more of a than was asked for");
@@ -231,7 +348,7 @@ it.skipIf(process.platform !== "linux")("A folder link round-trips to Mac and Li
     await symlink("docs", join(workspace, "docs-link"));
 
     const changes = await cloudChanges(localCloud(home), workspace, null, Date.now());
-    expect(await applyChanges(mac, changes.archive, "run", null)).toEqual([]);
+    expect(await applyChanges(mac, changes.archive, "run", null, home)).toEqual([]);
     expect(readlinkSync(join(mac, "docs-link"))).toBe("docs");
     expect(readFileSync(join(mac, "docs-link", "a.md"), "utf8")).toBe("a\n");
 
@@ -265,7 +382,7 @@ it.skipIf(process.platform !== "linux")("A Windows Teleport refuses a link out o
     Object.defineProperty(process, "platform", platform);
     const mac = join(home, "mac");
     await mkdir(mac);
-    expect(await applyChanges(mac, changes.archive, "run", null)).toEqual([]);
+    expect(await applyChanges(mac, changes.archive, "run", null, home)).toEqual([]);
     expect(readFileSync(join(mac, "inside.md"), "utf8")).toBe("a\n");
   } finally {
     Object.defineProperty(process, "platform", platform);
@@ -300,12 +417,12 @@ it("Teleport to Local never overwrites a dirty file it reaches by another spelli
     writeFileSync(join(root, "src", "Foo.ts"), "mac");
 
     const incoming = windows ? "src/foo.ts" : "alias/Foo.ts";
-    expect(await applyChanges(root, pack(join(temp, "one.tgz"), { [incoming]: "cloud" }), "run", base)).toHaveLength(1);
+    expect(await applyChanges(root, pack(join(temp, "one.tgz"), { [incoming]: "cloud" }), "run", base, temp)).toHaveLength(1);
     expect(readFileSync(join(root, "src", "Foo.ts"), "utf8")).toBe("mac");
     expect(readFileSync(join(root, ".cloudroom", "teleport", "run", incoming), "utf8")).toBe("cloud");
 
     const twins: Record<string, string> = windows ? { "src/new.ts": "a", "src/NEW.ts": "b" } : { "alias/new.ts": "a", "src/new.ts": "b" };
-    await expect(applyChanges(root, pack(join(temp, "two.tgz"), twins), "twins", base)).rejects.toThrow("are the same file");
+    await expect(applyChanges(root, pack(join(temp, "two.tgz"), twins), "twins", base, temp)).rejects.toThrow("are the same file");
     expect(existsSync(join(root, "src", "new.ts"))).toBe(false);
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -324,7 +441,7 @@ it.skipIf(process.platform === "win32")("Teleport to Local ignores a cloud .clou
     const archive = join(temp, "changes.tgz");
     execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, "././.cloudroom", "a.txt"]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", null)).toHaveLength(1);
+    expect(await applyChanges(root, readFileSync(archive), "run", null, temp)).toHaveLength(1);
     expect(readdirSync(outside)).toEqual([]);
     expect(readFileSync(join(root, "a.txt"), "utf8")).toBe("mac");
     expect(readFileSync(join(root, ".cloudroom", "teleport", "run", "a.txt"), "utf8")).toBe("cloud");
@@ -344,6 +461,11 @@ it("Antigravity's saved workspace moves to the Local folder, so its commands run
   expect(local.toString("latin1")).toContain("$" + id + ":"); // the rest is untouched
   expect(local.toString("latin1").endsWith("\x92\x01\x13default-cli-project")).toBe(true);
   expect(moveAntigravityWorkspace(cloud, "/tmp/agyrepro/co", "/elsewhere")).toEqual(cloud);
+  // Without `from`, the first saved folder moves (#3060); one already there, or all of /, stays as it came.
+  expect(moveAntigravityWorkspace(cloud, undefined, to)).toEqual(local);
+  expect(moveAntigravityWorkspace(local, undefined, to)).toEqual(local);
+  const root = Buffer.from("3a0866696c653a2f2f2f", "hex"); // field 7: file:///
+  expect(moveAntigravityWorkspace(root, undefined, to)).toEqual(root);
   // A 10-byte varint (a negative int64) is valid protobuf and is kept as it came.
   const negative = Buffer.from([0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
   expect(moveAntigravityWorkspace(Buffer.concat([negative, cloud]), "/tmp/agyrepro/code", to)).toEqual(Buffer.concat([negative, local]));
@@ -409,9 +531,16 @@ it("Cloud chat file copies go only where no sandbox can write, never through a l
       mkdirSync(old, { recursive: true });
       symlinkSync(outside, join(old, image.split(sep)[1]!));
 
-      await saveCloudImages(harness.deps, threadId, `![Shot](${image})`);
+      // The sandbox goes away after one image (two calls: size, then bytes): the turn's last reply's image is the one saved.
+      const earlier = join(temp, "sandbox", "earlier.png");
+      writeFileSync(earlier, "earlier");
+      let calls = 0;
+      const lost = { runOnVm: async (input: { command: string }) => { if (++calls > 2) throw new Error("disconnected"); return sandbox.runOnVm(input as never); } } as unknown as CloudroomClient;
+      threadClient.mockResolvedValueOnce(lost);
+      await saveCloudImages(harness.deps, threadId, [`![Earlier](${earlier})`, `![Shot](${image})`]);
       expect(readdirSync(outside)).toEqual([]);
       expect(readFileSync(chatFileCopyPath(dataDir, threadId, image)!, "utf8")).toBe("image");
+      expect(existsSync(chatFileCopyPath(dataDir, threadId, earlier)!)).toBe(false);
       // A copy that can be shown spares the sandbox a wake.
       await expect(cloudFile(harness.deps, threadId, image)).resolves.toEqual(Buffer.from("image"));
       expect(threadClient).toHaveBeenLastCalledWith(threadId, false);
@@ -424,6 +553,119 @@ it("Cloud chat file copies go only where no sandbox can write, never through a l
       expect(readdirSync(outside)).toEqual([]);
     } finally {
       rmSync(temp, { recursive: true, force: true });
+    }
+  });
+});
+
+it.skipIf(process.platform !== "linux")("Teleport to Local lands a monorepo package's Cloud changes at their real repo paths (#626)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-monorepo-"));
+  const mac = join(home, "mac"), cloud = join(home, "cloud"), pkg = join(mac, "gems/pkg");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args]).toString().trim();
+  const write = (folder: string, text: string) => (path: string) => {
+    mkdirSync(dirname(join(folder, path)), { recursive: true });
+    writeFileSync(join(folder, path), text);
+  };
+  try {
+    mkdirSync(mac);
+    git(mac, "init", "-q");
+    ["gems/pkg/lib/x.rb", "gems/other/y.rb"].forEach(write(mac, "base"));
+    git(mac, "add", ".");
+    git(mac, "commit", "-qm", "base");
+    // The Cloud clone holds the whole repo; the Mac project is the gems/pkg folder, with an uncommitted edit next door.
+    execFileSync("git", ["clone", "-q", mac, cloud]);
+    ["gems/pkg/lib/x.rb", "gems/other/y.rb", ".github/ci.yml", "gems/pkg/.cloudroom/planted"].forEach(write(cloud, "cloud"));
+    write(mac, "mac")("gems/other/y.rb");
+
+    const place = (await repoPlace(pkg))!;
+    expect(place.prefix).toBe("gems/pkg/");
+    const changes = await cloudChanges(localCloud(home), cloud, git(pkg, "rev-parse", "HEAD"), Date.now(), undefined, "https://github.com/acme/app");
+    expect(changes.top).toBe(true);
+    expect(await applyChanges(pkg, changes.archive, "run", changes.base, home, place.top)).toEqual(["gems/other/y.rb"]);
+    const read = (path: string) => readFileSync(join(mac, path), "utf8");
+    expect([read("gems/pkg/lib/x.rb"), read(".github/ci.yml"), read("gems/other/y.rb")]).toEqual(["cloud", "cloud", "mac"]);
+    expect(read("gems/pkg/.cloudroom/teleport/run/gems/other/y.rb")).toBe("cloud");
+    expect([existsSync(join(pkg, "gems")), existsSync(join(pkg, ".cloudroom/planted"))]).toEqual([false, false]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Teleport to Local lands a Cloud-only edit after an unrelated Local commit (#3323)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-local-commit-"));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { env: { ...process.env, HOME: home } }).toString().trim();
+  const mac = join(home, "mac"), cloud = join(home, "cloud");
+  try {
+    git(home, "init", "-q", "--bare", "origin.git");
+    git(join(home, "origin.git"), "config", "uploadpack.allowFilter", "true");
+    git(home, "clone", "-q", join(home, "origin.git"), "mac");
+    ["a.txt", "b.txt", "both.txt", "hidden.txt"].forEach((name) => writeFileSync(join(mac, name), "base\n"));
+    git(home, "init", "-q", "lib");
+    git(join(home, "lib"), "commit", "-q", "--allow-empty", "-m", "lib");
+    git(mac, "-c", "protocol.file.allow=always", "submodule", "add", "-q", join(home, "lib"), "sub");
+    git(mac, "add", ".");
+    git(mac, "commit", "-qm", "base");
+    git(mac, "push", "-q", "origin", "HEAD");
+    git(home, "clone", "-q", "--filter=blob:none", `file://${join(home, "origin.git")}`, "cloud");
+    rmSync(join(cloud, "sub"), { recursive: true });
+    writeFileSync(join(cloud, "sub"), "cloud\n");
+    ["a.txt", "both.txt", "hidden.txt"].forEach((name) => writeFileSync(join(cloud, name), "cloud\n"));
+    ["b.txt", "both.txt"].forEach((name) => writeFileSync(join(mac, name), "mac\n"));
+    git(mac, "commit", "-qam", "unpushed mac commit");
+    // A file Git ignores only on the Mac, or whose edits skip-worktree hides, has nothing to prove it unchanged: set aside.
+    writeFileSync(join(mac, ".git/info/exclude"), "notes.local\n");
+    writeFileSync(join(mac, "hidden.txt"), "mac\n");
+    git(mac, "update-index", "--skip-worktree", "hidden.txt");
+    writeFileSync(join(mac, "notes.local"), "mac\n");
+    writeFileSync(join(cloud, "notes.local"), "cloud\n");
+
+    const changes = await cloudChanges(localCloud(home), cloud, await localCommits(mac), Date.now());
+    expect(changes.base).toBe(git(mac, "rev-parse", "HEAD~1"));
+    expect(await applyChanges(mac, changes.archive, "run", changes.base, home, mac, changes.older)).toEqual(["both.txt", "hidden.txt", "sub", "notes.local"]);
+    expect(["a.txt", "b.txt", "both.txt", "hidden.txt", "notes.local"].map((name) => readFileSync(join(mac, name), "utf8"))).toEqual(["cloud\n", "mac\n", "mac\n", "mac\n", "mac\n"]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux").each(["process_lost", "failed"])("rescues a %s Pi session only without an active request, never a closed session (#4397)", async (state) => {
+  await withTestHarness(async (harness) => {
+    const { deps, db } = harness;
+    const folder = deps.config.dataDir;
+    const { host, project, thread } = seedThreadFixture(harness, { environment: { path: folder }, thread: { providerId: "pi" } });
+    seedPrimaryHost(deps, host.id);
+    db.update(projectSources).set({ path: folder }).where(eq(projectSources.projectId, project.id)).run();
+    db.update(threads).set({ executionTarget: "cloud", environmentId: null, status: "error" }).where(eq(threads.id, thread.id)).run();
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_pi", nativeId: "native", model: "local/qwen", reasoning: "high" }).run();
+    seedTurnStarted(deps, { threadId: thread.id, turnId: "turn", providerThreadId: "native" });
+    const home = join(folder, "cloud");
+    const sessions = join(home, ".pi/agent/sessions");
+    await mkdir(sessions, { recursive: true });
+    await mkdir(join(home, "repo"));
+    await writeFile(join(sessions, "chat.jsonl"), '{"type":"session","id":"native","cwd":"/cloud"}\n');
+    const client = Object.assign(localCloud(home, join(home, "repo")), {
+      session: vi.fn().mockResolvedValueOnce({ state: "closed", current_request: null })
+        .mockResolvedValueOnce({ state, current_request: "running" }).mockResolvedValue({ state, current_request: null }),
+      close: vi.fn().mockResolvedValue({}),
+    });
+    const service = cloudroom(deps);
+    vi.spyOn(service, "teleportClient").mockResolvedValue(client);
+    vi.spyOn(service, "freezeForTeleport").mockResolvedValue({ id: "move", check: vi.fn(), end: vi.fn() });
+    const gone = new CloudroomError("Cloudroom rejected the request (HTTP 409): process unavailable; history does not restore execution", 409);
+    vi.spyOn(service, "control").mockRejectedValue(Object.assign(new ApiError(409, "cloudroom_unavailable", gone.message), { cause: gone }));
+    const move = () => harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
+    vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", folder);
+    try {
+      expect((await move()).status).toBe(409);
+      expect((await move()).status).toBe(409);
+      expect(client.close).not.toHaveBeenCalled();
+      expect(getThread(db, thread.id)?.executionTarget).toBe("cloud");
+      const result = await move();
+      expect(result.status, await result.text()).toBe(200);
+      expect(JSON.parse(readFileSync(join(folder, "native.jsonl"), "utf8"))).toMatchObject({ id: "native", cwd: folder });
+      expect(getThread(db, thread.id)).toMatchObject({ executionTarget: "local", status: "idle" });
+      expect(client.close).toHaveBeenCalledWith("cr_pi", expect.any(String), "move");
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });

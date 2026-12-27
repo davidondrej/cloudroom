@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import {
   experimental_defineHostEntry,
   type ExperimentalHostWorkerLease,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import { keepAwakeHostContract, type HostState } from "./contract.js";
 
 const REASON = "Keep Awake is on in Cloudroom";
@@ -13,6 +13,11 @@ const RESTART_MIN_MS = 1_000;
 const RESTART_MAX_MS = 60_000;
 /** A helper that ran this long was healthy, so its next restart is quick again. */
 const HEALTHY_MS = 10_000;
+/**
+ * After this many short runs in a row, wait for the next state change. Security
+ * software that kills the helper shows a popup for every restart (#3716).
+ */
+const MAX_FAST_EXITS = 3;
 
 /**
  * The helper that keeps this OS awake. Every helper watches process `pid` and
@@ -51,8 +56,10 @@ export function keepAwakeCommand(
     const args = ["--app-id", "Cloudroom", "--reason", REASON, "--inhibit", "idle"];
     return [GNOME_INHIBIT, [...args, ...untilPidExits]];
   }
+  // Elsewhere, a logind idle lock stops idle sleep and screen off (KDE, Sway,
+  // Hyprland). Never take a sleep lock: it makes lid close and Suspend fail.
   if (!exists(SYSTEMD_INHIBIT)) return null;
-  const args = ["--what=idle:sleep", "--who=Cloudroom", `--why=${REASON}`, "--mode=block"];
+  const args = ["--what=idle", "--who=Cloudroom", `--why=${REASON}`, "--mode=block"];
   return [SYSTEMD_INHIBIT, [...args, ...untilPidExits]];
 }
 
@@ -61,10 +68,23 @@ let state: HostState = "off";
 let helper: ChildProcess | null = null;
 let restart: ReturnType<typeof setTimeout> | null = null;
 let restartMs = RESTART_MIN_MS;
+/** Helpers in a row that ended before `HEALTHY_MS`. */
+let fastExits = 0;
 /** Stops the daemon from closing this idle worker, which would end the helper. */
 let lease: ExperimentalHostWorkerLease | null = null;
 
-function restartLater(): void {
+/** Restart a helper that ended after `ranMs`, unless it keeps ending at once. */
+function restartLater(ranMs: number, command: string): void {
+  if (ranMs >= HEALTHY_MS) {
+    restartMs = RESTART_MIN_MS;
+    fastExits = 0;
+  } else if (++fastExits >= MAX_FAST_EXITS) {
+    console.warn(
+      `Keep Awake: ${command} ended ${MAX_FAST_EXITS} times in a row right after it started. ` +
+        "Security software may be blocking it. Keep Awake stays off on this host until its state changes.",
+    );
+    return;
+  }
   restart = setTimeout(() => {
     restart = null;
     start();
@@ -75,20 +95,20 @@ function restartLater(): void {
 function start(): void {
   const command = state === "off" ? null : keepAwakeCommand(process.platform, process.pid, state === "display");
   if (command === null || helper !== null || restart !== null) return;
+  if (fastExits >= MAX_FAST_EXITS) return; // keeps failing: wait for a new state
   const startedAt = Date.now();
   let next: ChildProcess;
   try {
     next = spawn(command[0], command[1], { stdio: "ignore", windowsHide: true });
   } catch {
-    restartLater();
+    restartLater(0, command[0]);
     return;
   }
   helper = next;
   const ended = (): void => {
     if (helper !== next) return; // stopped on purpose, or already handled
     helper = null;
-    if (Date.now() - startedAt >= HEALTHY_MS) restartMs = RESTART_MIN_MS;
-    restartLater();
+    restartLater(Date.now() - startedAt, command[0]);
   };
   next.once("error", ended).once("exit", ended);
 }
@@ -97,6 +117,7 @@ function stopHelper(): void {
   if (restart !== null) clearTimeout(restart);
   restart = null;
   restartMs = RESTART_MIN_MS;
+  fastExits = 0;
   const running = helper;
   helper = null;
   running?.kill("SIGTERM");
@@ -121,7 +142,12 @@ export default experimental_defineHostEntry({
         lease ??= context.experimental_retainWorker();
         start();
       }
-      return { state: helper === null ? "off" : state, supported };
+      // A helper that keeps failing counts as unsupported until the state
+      // changes, so the server stops retrying it.
+      return {
+        state: helper === null ? "off" : state,
+        supported: supported && fastExits < MAX_FAST_EXITS,
+      };
     },
   },
   dispose: stop,

@@ -916,12 +916,19 @@ export class TerminalSessionLifecycle {
       const session = getSessionById(this.options.db, {
         sessionId: daemonSessionId,
       });
-      if (session?.status !== "active" || session.leaseExpiresAt > Date.now()) {
+      if (session?.status !== "active") {
+        return null;
+      }
+      const leaseExpiresAt = this.options.hub.getEffectiveDaemonLeaseExpiresAt(
+        session.id,
+        session.leaseExpiresAt,
+      );
+      if (leaseExpiresAt > Date.now()) {
         return null;
       }
       if (Date.now() >= deadline) {
         return Math.round(
-          (Date.now() - session.leaseExpiresAt + session.leaseTimeoutMs) / 1000,
+          (Date.now() - leaseExpiresAt + session.leaseTimeoutMs) / 1000,
         );
       }
       await new Promise((resolve) => setTimeout(resolve, 250));

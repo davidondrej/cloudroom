@@ -1,5 +1,4 @@
-import { hostPathEquals } from "./host-path-sql.js";
-import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { asc, desc, eq, isNotNull, isNull, type SQL } from "drizzle-orm";
 import { PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
 import type {
   DbConnection,
@@ -7,10 +6,22 @@ import type {
   DbTransaction,
 } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
-import { projects, projectSources } from "../schema.js";
 import { createProjectId, createProjectSourceId } from "../ids.js";
-import { toProjectSource } from "./project-sources.js";
+import { projects, projectSources } from "../schema.js";
+import { hostPathEquals } from "./host-path-sql.js";
+import { executeNeighborReorder } from "./neighbor-reorder.js";
 import { createOrderKeyAfter, createOrderKeyBetween } from "./order-keys.js";
+import { toProjectSource } from "./project-sources.js";
+import {
+  allOf,
+  deleteWhere,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  rowExists,
+  updateManyRows,
+  updateOneRow,
+} from "./table-ops.js";
 
 export interface CreateProjectLocalPathSourceInput {
   type: "local_path";
@@ -33,11 +44,6 @@ export interface ReorderProjectArgs {
   notifier: DbNotifier;
   previousProjectId: string | null;
   projectId: string;
-}
-
-interface ResolveProjectNeighborArgs {
-  movedProjectId: string;
-  neighborProjectId: string | null;
 }
 
 export interface ReorderProjectSuccess {
@@ -71,8 +77,19 @@ export type ReorderProjectResult =
 
 export type ProjectVisibilityFilter = "visible" | "hidden" | "all";
 
-function publicProjectFilter(visibility: ProjectVisibilityFilter = "all") {
-  return and(
+export interface UpdateProjectInput {
+  name?: string;
+}
+
+export interface MarkProjectDeletedArgs {
+  deletedAt?: number;
+  projectId: string;
+}
+
+function standardProjectFilter(
+  visibility: ProjectVisibilityFilter = "all",
+): SQL | undefined {
+  return allOf(
     eq(projects.kind, "standard"),
     isNull(projects.deletedAt),
     visibility === "visible" ? isNull(projects.hiddenAt) : undefined,
@@ -80,44 +97,21 @@ function publicProjectFilter(visibility: ProjectVisibilityFilter = "all") {
   );
 }
 
-export function listPublicProjects(
+function updateProjectAndNotify(
   db: DbQueryConnection,
-  visibility: ProjectVisibilityFilter = "visible",
-): ProjectRow[] {
-  return db
-    .select()
-    .from(projects)
-    .where(publicProjectFilter(visibility))
-    .orderBy(asc(projects.sortKey), asc(projects.id))
-    .all();
-}
-
-function getLastPublicProject(db: DbQueryConnection): ProjectRow | null {
-  return (
-    db
-      .select()
-      .from(projects)
-      .where(publicProjectFilter())
-      .orderBy(desc(projects.sortKey), desc(projects.id))
-      .limit(1)
-      .get() ?? null
-  );
-}
-
-function getPublicProjectForMutation(
-  db: DbQueryConnection,
+  notifier: DbNotifier,
   id: string,
+  where: SQL | undefined,
+  patch: Partial<typeof projects.$inferInsert>,
 ): ProjectRow | null {
-  return (
-    db
-      .select()
-      .from(projects)
-      .where(and(eq(projects.id, id), publicProjectFilter()))
-      .get() ?? null
-  );
+  const row = updateOneRow(db, projects, where, patch);
+  if (row) {
+    notifier.notifyProject(id, ["project-updated"]);
+  }
+  return row;
 }
 
-function getPublicProjectWithLocalPathSource(
+function lookupStandardProjectByLocalSource(
   db: DbQueryConnection,
   source: CreateProjectLocalPathSourceInput,
 ) {
@@ -127,8 +121,8 @@ function getPublicProjectWithLocalPathSource(
       .from(projects)
       .innerJoin(projectSources, eq(projectSources.projectId, projects.id))
       .where(
-        and(
-          publicProjectFilter(),
+        allOf(
+          standardProjectFilter("all"),
           eq(projectSources.type, source.type),
           eq(projectSources.hostId, source.hostId),
           hostPathEquals(projectSources.path, source.path),
@@ -140,54 +134,45 @@ function getPublicProjectWithLocalPathSource(
   );
 }
 
-export function getPublicProjectByLocalPathSource(
-  db: DbQueryConnection,
-  source: CreateProjectLocalPathSourceInput,
-): ProjectRow | null {
-  return getPublicProjectWithLocalPathSource(db, source)?.project ?? null;
-}
-
-function insertProjectRow(
+function createStandardProjectRecord(
   tx: DbTransaction,
   input: { name: string; gitRemoteUrl?: string; githubRepoId?: number },
-) {
+): ProjectRow {
   const now = Date.now();
-  const lastProject = getLastPublicProject(tx);
-  const sortKey = lastProject
-    ? createOrderKeyAfter({ previousKey: lastProject.sortKey })
+  const last = findOneRow(tx, projects, standardProjectFilter("all"), [
+    desc(projects.sortKey),
+    desc(projects.id),
+  ]);
+  const sortKey = last
+    ? createOrderKeyAfter({ previousKey: last.sortKey })
     : createOrderKeyBetween({ previousKey: null, nextKey: null });
-  return tx
-    .insert(projects)
-    .values({
-      id: createProjectId(),
-      name: input.name,
-      sortKey,
-      ...(input.gitRemoteUrl ? { gitRemoteUrl: stripGitUrlCredentials(input.gitRemoteUrl) } : {}),
-      ...(input.githubRepoId ? { githubRepoId: input.githubRepoId } : {}),
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning()
-    .get();
+
+  return insertOneRow(tx, projects, {
+    id: createProjectId(),
+    name: input.name,
+    sortKey,
+    ...(input.gitRemoteUrl
+      ? { gitRemoteUrl: stripGitUrlCredentials(input.gitRemoteUrl) }
+      : {}),
+    ...(input.githubRepoId ? { githubRepoId: input.githubRepoId } : {}),
+    createdAt: now,
+    updatedAt: now,
+  });
 }
 
-function insertProject(tx: DbTransaction, input: CreateProjectInput) {
+function createLocalProjectBundle(tx: DbTransaction, input: CreateProjectInput) {
   const now = Date.now();
-  const project = insertProjectRow(tx, { name: input.name });
-  const source = tx
-    .insert(projectSources)
-    .values({
-      id: createProjectSourceId(),
-      projectId: project.id,
-      type: input.source.type,
-      hostId: input.source.hostId,
-      path: input.source.path,
-      isDefault: true,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning()
-    .get();
+  const project = createStandardProjectRecord(tx, { name: input.name });
+  const source = insertOneRow(tx, projectSources, {
+    id: createProjectSourceId(),
+    projectId: project.id,
+    type: input.source.type,
+    hostId: input.source.hostId,
+    path: input.source.path,
+    isDefault: true,
+    createdAt: now,
+    updatedAt: now,
+  });
   return { project, source };
 }
 
@@ -196,18 +181,21 @@ function notifyProjectCreated(notifier: DbNotifier, projectId: string): void {
   notifier.notifyProject(projectId, ["project-sources-changed"]);
 }
 
-function resolveProjectNeighbor(
+export function listPublicProjects(
   db: DbQueryConnection,
-  args: ResolveProjectNeighborArgs,
-): ProjectRow | null | false {
-  if (args.neighborProjectId === null) {
-    return null;
-  }
-  if (args.neighborProjectId === args.movedProjectId) {
-    return false;
-  }
+  visibility: ProjectVisibilityFilter = "visible",
+): ProjectRow[] {
+  return findManyRows(db, projects, {
+    where: standardProjectFilter(visibility),
+    orderBy: [asc(projects.sortKey), asc(projects.id)],
+  });
+}
 
-  return getPublicProjectForMutation(db, args.neighborProjectId) ?? false;
+export function getPublicProjectByLocalPathSource(
+  db: DbQueryConnection,
+  source: CreateProjectLocalPathSourceInput,
+): ProjectRow | null {
+  return lookupStandardProjectByLocalSource(db, source)?.project ?? null;
 }
 
 export function createProject(
@@ -215,18 +203,22 @@ export function createProject(
   notifier: DbNotifier,
   input: CreateProjectInput,
 ) {
-  const { project, source } = db.transaction((tx) => insertProject(tx, input));
-  notifyProjectCreated(notifier, project.id);
-  return { project, source: toProjectSource(source) };
+  const bundle = db.transaction((tx) => createLocalProjectBundle(tx, input));
+  notifyProjectCreated(notifier, bundle.project.id);
+  return {
+    project: bundle.project,
+    source: toProjectSource(bundle.source),
+  };
 }
 
-/** A project known only by its Git remote. Each machine clones it the first time a thread there needs it. */
 export function createRemoteProject(
   db: DbConnection,
   notifier: DbNotifier,
   input: { name: string; gitRemoteUrl: string; githubRepoId?: number },
-) {
-  const project = db.transaction((tx) => insertProjectRow(tx, input));
+): ProjectRow {
+  const project = db.transaction((tx) =>
+    createStandardProjectRecord(tx, input),
+  );
   notifier.notifyProject(project.id, ["project-created"]);
   return project;
 }
@@ -236,41 +228,41 @@ export function findOrCreateProjectByLocalPathSource(
   notifier: DbNotifier,
   input: CreateProjectInput,
 ) {
-  const { created, project, source } = db.transaction(
+  const result = db.transaction(
     (tx) => {
-      const existing = getPublicProjectWithLocalPathSource(tx, input.source);
-      if (existing) {
-        return { created: false, ...existing };
+      const match = lookupStandardProjectByLocalSource(tx, input.source);
+      if (match) {
+        return { isNew: false, ...match };
       }
-      return { created: true, ...insertProject(tx, input) };
+      return { isNew: true, ...createLocalProjectBundle(tx, input) };
     },
     { behavior: "immediate" },
   );
 
-  if (created) {
-    notifyProjectCreated(notifier, project.id);
+  if (result.isNew) {
+    notifyProjectCreated(notifier, result.project.id);
   }
-  return { project, source: toProjectSource(source) };
+  return {
+    project: result.project,
+    source: toProjectSource(result.source),
+  };
 }
 
-export function getProject(db: DbConnection, id: string) {
-  return db.select().from(projects).where(eq(projects.id, id)).get() ?? null;
+export function getProject(db: DbConnection, id: string): ProjectRow | null {
+  return findOneRow(db, projects, eq(projects.id, id));
 }
 
-export function getPersonalProject(db: DbConnection) {
-  return (
-    db
-      .select()
-      .from(projects)
-      .where(and(eq(projects.id, PERSONAL_PROJECT_ID), eq(projects.kind, "personal")))
-      .get() ?? null
+export function getPersonalProject(db: DbConnection): ProjectRow | null {
+  return findOneRow(
+    db,
+    projects,
+    allOf(eq(projects.id, PERSONAL_PROJECT_ID), eq(projects.kind, "personal")),
   );
 }
 
-export function ensurePersonalProject(db: DbConnection) {
+export function ensurePersonalProject(db: DbConnection): ProjectRow {
   const now = Date.now();
-  db
-    .insert(projects)
+  db.insert(projects)
     .values({
       id: PERSONAL_PROJECT_ID,
       kind: "personal",
@@ -282,33 +274,36 @@ export function ensurePersonalProject(db: DbConnection) {
     .onConflictDoNothing()
     .run();
 
-  const project = getPersonalProject(db);
-  if (!project) {
+  const personal = getPersonalProject(db);
+  if (!personal) {
     throw new Error("Personal project row was not created");
   }
-  return project;
+  return personal;
 }
 
-export interface UpdateProjectInput {
-  name?: string;
-}
-
-/** Saves the project's GitHub repo ID, and its remote under the repo's current name after a rename or transfer. With
- *  `from`, only while the remote is still the one the lookup started with, so a newer save is never undone. The remote
- *  is the saved one renamed, so a legacy row keeps its token as on main (#2190). */
 export function setProjectGithubRepo(
   db: DbConnection,
   notifier: DbNotifier,
   id: string,
   input: { githubRepoId: number; gitRemoteUrl: string },
   from?: string,
-) {
-  const updated = db.update(projects)
-    .set({ ...input, updatedAt: Date.now() })
-    .where(and(eq(projects.id, id), from === undefined ? undefined : eq(projects.gitRemoteUrl, from)))
-    .returning({ id: projects.id })
-    .get();
-  if (updated) notifier.notifyProject(id, ["project-updated"]);
+): void {
+  const changed = updateManyRows(
+    db,
+    projects,
+    allOf(
+      eq(projects.id, id),
+      from === undefined ? undefined : eq(projects.gitRemoteUrl, from),
+    ),
+    {
+      githubRepoId: input.githubRepoId,
+      gitRemoteUrl: input.gitRemoteUrl,
+      updatedAt: Date.now(),
+    },
+  );
+  if (changed > 0) {
+    notifier.notifyProject(id, ["project-updated"]);
+  }
 }
 
 export function setProjectGitRemoteUrlIfMissing(
@@ -316,38 +311,37 @@ export function setProjectGitRemoteUrlIfMissing(
   notifier: DbNotifier,
   id: string,
   gitRemoteUrl: string,
-) {
-  const updated = db
-    .update(projects)
-    .set({ gitRemoteUrl: stripGitUrlCredentials(gitRemoteUrl), updatedAt: Date.now() })
-    .where(and(eq(projects.id, id), isNull(projects.gitRemoteUrl)))
-    .returning()
-    .get();
-  if (updated) {
-    notifier.notifyProject(id, ["project-updated"]);
-  }
-  return updated ?? null;
+): ProjectRow | null {
+  return updateProjectAndNotify(
+    db,
+    notifier,
+    id,
+    allOf(eq(projects.id, id), isNull(projects.gitRemoteUrl)),
+    {
+      gitRemoteUrl: stripGitUrlCredentials(gitRemoteUrl),
+      updatedAt: Date.now(),
+    },
+  );
 }
 
-/** Swaps a project's Git remote only while it still holds `from`, so a newer save is never overwritten. The old repo's
- *  GitHub ID goes too, so a rename check can't bring the old remote back. */
 export function replaceProjectGitRemoteUrl(
   db: DbConnection,
   notifier: DbNotifier,
   id: string,
   from: string,
   gitRemoteUrl: string,
-) {
-  const updated = db
-    .update(projects)
-    .set({ gitRemoteUrl: stripGitUrlCredentials(gitRemoteUrl), githubRepoId: null, updatedAt: Date.now() })
-    .where(and(eq(projects.id, id), eq(projects.gitRemoteUrl, from)))
-    .returning()
-    .get();
-  if (updated) {
-    notifier.notifyProject(id, ["project-updated"]);
-  }
-  return updated ?? null;
+): ProjectRow | null {
+  return updateProjectAndNotify(
+    db,
+    notifier,
+    id,
+    allOf(eq(projects.id, id), eq(projects.gitRemoteUrl, from)),
+    {
+      gitRemoteUrl: stripGitUrlCredentials(gitRemoteUrl),
+      githubRepoId: null,
+      updatedAt: Date.now(),
+    },
+  );
 }
 
 export function setProjectHidden(
@@ -355,28 +349,18 @@ export function setProjectHidden(
   notifier: DbNotifier,
   id: string,
   hidden: boolean,
-) {
+): ProjectRow | null {
   const now = Date.now();
-  const updated = db
-    .update(projects)
-    .set({ hiddenAt: hidden ? now : null, updatedAt: now })
-    .where(
-      and(
-        eq(projects.id, id),
-        hidden ? isNull(projects.hiddenAt) : isNotNull(projects.hiddenAt),
-      ),
-    )
-    .returning()
-    .get();
-  if (updated) {
-    notifier.notifyProject(id, ["project-updated"]);
-  }
-  return updated ?? null;
-}
-
-export interface MarkProjectDeletedArgs {
-  deletedAt?: number;
-  projectId: string;
+  return updateProjectAndNotify(
+    db,
+    notifier,
+    id,
+    allOf(
+      eq(projects.id, id),
+      hidden ? isNull(projects.hiddenAt) : isNotNull(projects.hiddenAt),
+    ),
+    { hiddenAt: hidden ? now : null, updatedAt: now },
+  );
 }
 
 export function updateProject(
@@ -384,42 +368,26 @@ export function updateProject(
   notifier: DbNotifier,
   id: string,
   input: UpdateProjectInput,
-) {
-  const now = Date.now();
-  const updated = db
-    .update(projects)
-    .set({ ...input, updatedAt: now })
-    .where(eq(projects.id, id))
-    .returning()
-    .get();
-  if (updated) {
-    notifier.notifyProject(id, ["project-updated"]);
-  }
-  return updated ?? null;
+): ProjectRow | null {
+  return updateProjectAndNotify(db, notifier, id, eq(projects.id, id), {
+    ...input,
+    updatedAt: Date.now(),
+  });
 }
 
 export function markProjectDeleted(
   db: DbConnection | DbTransaction,
   notifier: DbNotifier,
   args: MarkProjectDeletedArgs,
-) {
+): ProjectRow | null {
   const deletedAt = args.deletedAt ?? Date.now();
-  const updated =
-    db
-      .update(projects)
-      .set({
-        deletedAt,
-        updatedAt: deletedAt,
-      })
-      .where(and(eq(projects.id, args.projectId), isNull(projects.deletedAt)))
-      .returning()
-      .get() ?? null;
-
-  if (updated) {
-    notifier.notifyProject(args.projectId, ["project-updated"]);
-  }
-
-  return updated;
+  return updateProjectAndNotify(
+    db,
+    notifier,
+    args.projectId,
+    allOf(eq(projects.id, args.projectId), isNull(projects.deletedAt)),
+    { deletedAt, updatedAt: deletedAt },
+  );
 }
 
 export function reorderProject({
@@ -429,85 +397,53 @@ export function reorderProject({
   previousProjectId,
   projectId,
 }: ReorderProjectArgs): ReorderProjectResult {
-  const result = db.transaction(
+  const findStandard = (tx: DbTransaction, id: string) =>
+    findOneRow(tx, projects, allOf(eq(projects.id, id), standardProjectFilter("all")));
+
+  const outcome = db.transaction(
     (tx): ReorderProjectResult => {
-      const movedProject = getPublicProjectForMutation(tx, projectId);
-      if (!movedProject) {
+      if (!findStandard(tx, projectId)) {
         return { kind: "not_found" };
       }
 
-      const previousProject = resolveProjectNeighbor(tx, {
-        movedProjectId: projectId,
-        neighborProjectId: previousProjectId,
+      const result = executeNeighborReorder({
+        allowUnlistedSubject: true,
+        movedId: projectId,
+        previousId: previousProjectId,
+        nextId: nextProjectId,
+        resolveNeighbor: (neighborId) => findStandard(tx, neighborId),
+        getSortKey: (project) => project.sortKey,
+        listItems: () => listPublicProjects(tx),
+        applySortKey: (sortKey) =>
+          updateManyRows(tx, projects, eq(projects.id, projectId), {
+            sortKey,
+            updatedAt: Date.now(),
+          }) > 0,
       });
-      const nextProject = resolveProjectNeighbor(tx, {
-        movedProjectId: projectId,
-        neighborProjectId: nextProjectId,
-      });
-      if (previousProject === false || nextProject === false) {
-        return { kind: "stale_neighbor" };
-      }
-      if (
-        previousProject !== null &&
-        nextProject !== null &&
-        previousProject.sortKey >= nextProject.sortKey
-      ) {
-        return { kind: "invalid_neighbor_order" };
-      }
 
-      const currentProjects = listPublicProjects(tx);
-      const currentIndex = currentProjects.findIndex(
-        (project) => project.id === projectId,
-      );
-      const currentPreviousProjectId =
-        currentProjects[currentIndex - 1]?.id ?? null;
-      const currentNextProjectId = currentProjects[currentIndex + 1]?.id ?? null;
-      if (
-        currentPreviousProjectId === previousProjectId &&
-        currentNextProjectId === nextProjectId
-      ) {
-        return {
-          kind: "unchanged",
-          projects: currentProjects,
-        };
+      if (result.kind === "reordered" || result.kind === "unchanged") {
+        return { kind: result.kind, projects: result.items };
       }
-
-      const sortKey = createOrderKeyBetween({
-        previousKey: previousProject?.sortKey ?? null,
-        nextKey: nextProject?.sortKey ?? null,
-      });
-      const updated = tx
-        .update(projects)
-        .set({ sortKey, updatedAt: Date.now() })
-        .where(eq(projects.id, projectId))
-        .returning({ id: projects.id })
-        .get();
-      if (!updated) {
-        return { kind: "stale_neighbor" };
-      }
-
-      return {
-        kind: "reordered",
-        projects: listPublicProjects(tx),
-      };
+      return result;
     },
     { behavior: "immediate" },
   );
 
-  if (result.kind === "reordered") {
+  if (outcome.kind === "reordered") {
     notifier.notifyProject(projectId, ["project-order-changed"]);
   }
-  return result;
+  return outcome;
 }
 
 export function deleteProject(
   db: DbConnection,
   notifier: DbNotifier,
   id: string,
-) {
-  const existing = db.select().from(projects).where(eq(projects.id, id)).get();
-  if (!existing) return false;
-  db.delete(projects).where(eq(projects.id, id)).run();
+): boolean {
+  if (!rowExists(db, projects, eq(projects.id, id))) {
+    return false;
+  }
+  deleteWhere(db, projects, eq(projects.id, id));
   notifier.notifyProject(id, ["project-deleted"]);
   return true;
 }

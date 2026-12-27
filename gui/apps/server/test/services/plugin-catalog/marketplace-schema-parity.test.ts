@@ -480,13 +480,13 @@ describe("published marketplace schema parity", () => {
     const validate = await compilePublishedSchema(2);
     const manifest = {
       ...manifestV2With({ source: { bundled: { plugin: "docs" } } }),
-      name: "bb-official",
+      name: "room-official",
       displayName: "Cloudroom Official",
     };
 
     expect(validate(manifest)).toBe(false);
     expect(parseBundledMarketplaceManifest(manifest, "fixture")).toMatchObject({
-      name: "bb-official",
+      name: "room-official",
     });
     expect(() => parseMarketplaceManifest(manifest, "fixture")).toThrow(
       /not allowed in fetched or third-party documents/u,

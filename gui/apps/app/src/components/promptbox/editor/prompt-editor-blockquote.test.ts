@@ -4,6 +4,7 @@ import StarterKit from "@tiptap/starter-kit";
 import { Node } from "@tiptap/pm/model";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { promptEditorValueFromDoc } from "./prompt-editor-serialization";
+import { PromptMentionExtension } from "./prompt-mention-extension";
 import {
   createExitTrailingBlockquoteBreakTransaction,
   createInsertParagraphBeforeBlockquoteTransaction,
@@ -26,6 +27,7 @@ const schema = getSchema([
     orderedList: false,
     strike: false,
   }),
+  PromptMentionExtension,
 ]);
 
 function stateFromJson(docJson: unknown, selectionPosition: number) {
@@ -214,6 +216,46 @@ describe("createRemoveEmptyBlockquotesTransaction", () => {
         ],
       },
       2,
+    );
+
+    expect(createRemoveEmptyBlockquotesTransaction(state)).toBeNull();
+  });
+
+  it("keeps blockquotes that contain only a mention pill", () => {
+    const state = stateFromJson(
+      {
+        type: "doc",
+        content: [
+          {
+            type: "blockquote",
+            content: [
+              {
+                type: "paragraph",
+                content: [
+                  {
+                    type: "mention",
+                    attrs: {
+                      resource: {
+                        kind: "path",
+                        source: "workspace",
+                        entryKind: "file",
+                        path: "app/_components/Header.tsx",
+                        label: "Header.tsx",
+                      },
+                      serializedText: "@app/_components/Header.tsx",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: "after" }],
+          },
+        ],
+      },
+      6,
     );
 
     expect(createRemoveEmptyBlockquotesTransaction(state)).toBeNull();

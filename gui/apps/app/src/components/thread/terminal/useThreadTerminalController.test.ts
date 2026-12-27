@@ -7,7 +7,7 @@ import {
 import {
   shouldCloseUnretainedDisconnectedTerminalSession,
   shouldShowRetainedTerminalSession,
-} from "@/lib/terminal-session-visibility";
+} from "@/lib/threads/threads";
 import { makeTerminalSession as terminalSession } from "@/test/fixtures/terminal-sessions";
 
 describe("terminal visibility", () => {

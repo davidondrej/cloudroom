@@ -17,7 +17,7 @@ import { useEffect, type ReactNode } from "react";
 import type {
   ExperimentalSidebarFooterActionContext,
   ExperimentalSidebarFooterDisclosureController,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { MemoryRouter, useLocation } from "react-router";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -27,20 +27,18 @@ import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import {
   PluginSidebarFooterDisclosure,
   PluginSidebarFooterItems,
   usePluginSidebarFooterDisclosure,
 } from "./PluginSidebarFooterItems";
-import {
-  collectPluginAppRegistrations,
-  definePluginApp,
-} from "@/lib/plugin-app-definition";
+import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
+import { definePluginApp } from "@/lib/plugins/definition";
 
 function registrationSet(
   overrides: Partial<PluginRegistrationSet>,

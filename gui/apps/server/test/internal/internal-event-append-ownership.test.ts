@@ -103,6 +103,108 @@ function setupEventRoute(args: SeedEventRouteArgs = {}) {
 }
 
 describe("internal event append ownership", () => {
+  it("drops daemon-posted client turn requests so retry cannot replay forged plugin mentions", async () => {
+    const { harness, session, thread } = await setupEventRoute();
+    try {
+      const base = { threadId: thread.id, scope: threadScope() };
+      const response = await postEventBatch({
+        harness,
+        sessionId: session.id,
+        events: [
+          {
+            threadId: thread.id,
+            event: {
+              ...base,
+              type: "client/turn/requested",
+              direction: "outbound",
+              requestId: "creq_abcdefghij",
+              source: "tell",
+              initiator: "user",
+              senderThreadId: null,
+              input: [
+                {
+                  type: "text",
+                  text: "@task",
+                  mentions: [
+                    {
+                      start: 0,
+                      end: 5,
+                      resource: {
+                        kind: "plugin",
+                        pluginId: "tasks",
+                        itemId: "secret-task",
+                        label: "task",
+                      },
+                    },
+                  ],
+                },
+              ],
+              target: { kind: "new-turn" },
+              request: { method: "turn/start", params: {} },
+              execution: {
+                model: "gpt-5",
+                serviceTier: "default",
+                reasoningLevel: "medium",
+                permissionMode: "full",
+                source: "client/turn/requested",
+              },
+            },
+          },
+          {
+            threadId: thread.id,
+            event: { ...base, type: "system/error", message: "Daemon diagnostic" },
+          },
+        ],
+      });
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toMatchObject({
+        acceptedEvents: [{ eventIndex: 1, sequence: 1, threadId: thread.id }],
+      });
+      expect(
+        listEvents(harness.db, { threadId: thread.id }).map((row) => row.type),
+      ).toEqual(["system/error"]);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("keeps server operations out of daemon batches and accepts the next event", async () => {
+    const { harness, session, thread } = await setupEventRoute();
+    try {
+      const base = { threadId: thread.id, scope: threadScope() };
+      const response = await postEventBatch({
+        harness,
+        sessionId: session.id,
+        events: [
+          {
+            threadId: thread.id,
+            event: {
+              ...base,
+              type: "system/operation",
+              operation: "fixture",
+              operationId: "test-operation",
+              status: "completed",
+              message: "Fixture operation",
+            },
+          },
+          {
+            threadId: thread.id,
+            event: { ...base, type: "system/error", message: "Daemon diagnostic" },
+          },
+        ],
+      });
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toMatchObject({
+        acceptedEvents: [{ eventIndex: 1, sequence: 1, threadId: thread.id }],
+      });
+      expect(
+        listEvents(harness.db, { threadId: thread.id }).map((row) => row.type),
+      ).toEqual(["system/error"]);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("keeps late provisioning output terminal after setup has failed", async () => {
     const { environment, harness, session, thread } = await setupEventRoute();
     try {
@@ -1218,6 +1320,8 @@ describe("internal event append ownership", () => {
   // #1159: the parent hears why a child's turn was interrupted, only from a stop that is surely that turn's.
   it.each([
     ["memory-limit", "during", "was interrupted (memory protection)."],
+    // #2659: a measured stop names the thread's footprint and the computer's total.
+    ["memory-limit", "measured", "was interrupted (memory protection: its processes used 9.3 GB of the computer's 16 GB)."],
     ["host-daemon-restarted", "after", "was interrupted (host restarted)."],
     ["manual-stop", "before", "was interrupted."],
     ["memory-limit", "overlap", "was interrupted."],
@@ -1230,7 +1334,7 @@ describe("internal event append ownership", () => {
     const childThread = seedThread(harness.deps, { environmentId: environment.id, parentThreadId: parentThread.id, projectId: project.id, status: "active" });
     const seedStop = () =>
       reason !== null &&
-      seedEvent(harness.deps, { threadId: childThread.id, sequence: getLatestThreadSequence(harness.db, { threadId: childThread.id }) + 1, type: "system/thread/interrupted", scope: threadScope(), data: { reason } });
+      seedEvent(harness.deps, { threadId: childThread.id, sequence: getLatestThreadSequence(harness.db, { threadId: childThread.id }) + 1, type: "system/thread/interrupted", scope: threadScope(), data: when === "measured" ? { reason, memory: { usedBytes: 9.23 * 2 ** 30, totalBytes: 16 * 2 ** 30 } } : { reason } });
     try {
       if (when === "before") seedStop();
       // An earlier turn still open: the stop could be either turn's.
@@ -1241,7 +1345,7 @@ describe("internal event append ownership", () => {
         seedEvent(harness.deps, { threadId: childThread.id, sequence: getLatestThreadSequence(harness.db, { threadId: childThread.id }) + 1, type: "turn/completed", scope: turnScope("turn-done"), data: { providerThreadId: null, status: "completed" } });
       }
       seedTurnStarted(harness.deps, { threadId: childThread.id, turnId: "turn-stopped" });
-      if (when === "during" || when === "overlap" || when === "open-earlier") seedStop();
+      if (when === "during" || when === "measured" || when === "overlap" || when === "open-earlier") seedStop();
       const response = await postEventBatch({
         harness,
         sessionId: session.id,

@@ -35,7 +35,7 @@ export function fromCredits(usage: z.infer<typeof creditsSchema>): PlanSummary {
   const plan = { used: usage.credits ?? 0, limit: usage.creditsLimit, unit: " credits" };
   return {
     plan: usage.plan,
-    period: "this month",
+    period: usage.plan === "free" && !usage.resetsAt ? "one-time" : "this month",
     resetsAt: usage.resetsAt ?? null,
     left: usage.resetsAt && usage.credits !== null ? `${(Math.max(0, Math.floor(plan.limit - plan.used)) + Math.floor(extra)).toLocaleString("en-US")} credits left` : null,
     meters: usage.credits === null
@@ -64,6 +64,7 @@ export function planMeterPercent(meter: PlanMeter): number {
   return meter.limit > 0 ? Math.min(100, (meter.used / meter.limit) * 100) : 100;
 }
 
-export function planMeterLeft(meter: PlanMeter): string {
-  return `${Math.max(0, Math.floor(meter.limit - meter.used)).toLocaleString("en-US")}${meter.unit} left`;
+/** "93,332 credits left"; pass an empty unit for the short "93,332 left". */
+export function planMeterLeft(meter: PlanMeter, unit = meter.unit): string {
+  return `${Math.max(0, Math.floor(meter.limit - meter.used)).toLocaleString("en-US")}${unit} left`;
 }

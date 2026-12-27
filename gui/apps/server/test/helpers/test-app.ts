@@ -27,8 +27,8 @@ import {
   createProviderUsageReader,
 } from "../../src/services/providers/provider-registry.js";
 import { registerFirstPartyProviders } from "./provider-registry.js";
-import { validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
+import { validatePluginProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
+import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
 import { SkillTreeRegistry } from "../../src/services/skills/injected-skills.js";
 import { PluginHostArtifactRegistry } from "../../src/services/plugins/plugin-host-artifact-registry.js";
@@ -215,7 +215,6 @@ export async function createTestAppHarness(
   }
   const lifecycleDedupers = createLifecycleDedupers();
   const machineAuth = await createMachineAuthService({
-    dataDir,
     db,
     logger,
   });
@@ -293,7 +292,7 @@ export async function createTestAppHarness(
   const callerToken = callerProofs.issueInternal();
   const deps: ServerAppDeps = {
     appVersion,
-    bbAppManagedConfig: roomAppManagedConfig,
+    roomAppManagedConfig,
     callerProofs,
     config,
     db,

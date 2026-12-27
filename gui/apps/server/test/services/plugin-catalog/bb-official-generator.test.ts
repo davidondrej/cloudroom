@@ -18,7 +18,10 @@ import {
   parseBundledMarketplaceManifestJson,
 } from "../../../src/services/plugin-catalog/marketplace-manifest.js";
 import { loadBundledMarketplace } from "../../../src/services/plugin-catalog/bundled-marketplace.js";
-import { BUNDLED_PLUGINS } from "../../../src/services/plugins/builtin-registry.js";
+import {
+  BUNDLED_PLUGINS,
+  OFFICIAL_BUNDLED_PLUGINS,
+} from "../../../src/services/plugins/builtin-registry.js";
 
 const run = promisify(execFile);
 const cleanup: string[] = [];
@@ -38,7 +41,7 @@ describe("bb-official marketplace generator", () => {
   it("generates one valid v2 entry for every bundled plugin", async () => {
     const raw = await readFile(
       new URL(
-        "../../../src/generated/bb-official-marketplace/marketplace.json",
+        "../../../src/generated/room-official-marketplace/marketplace.json",
         import.meta.url,
       ),
       "utf8",
@@ -50,25 +53,30 @@ describe("bb-official marketplace generator", () => {
     const fields = parseRoomOfficialCatalogFields(
       JSON.parse(
         await readFile(
-          new URL("../../../../../plugins/bb-official.json", import.meta.url),
+          new URL("../../../../../plugins/room-official.json", import.meta.url),
           "utf8",
         ),
       ),
-      BUNDLED_PLUGINS,
+      OFFICIAL_BUNDLED_PLUGINS,
     );
 
     expect(catalog.name).toBe(BUNDLED_MARKETPLACE_NAME);
     expect(catalog.displayName).toBe("Cloudroom Official");
     expect(catalog.categories).toEqual(PLUGIN_CATALOG_CATEGORIES);
-    expect(catalog.plugins).toHaveLength(BUNDLED_PLUGINS.length);
+    expect(catalog.plugins).toHaveLength(OFFICIAL_BUNDLED_PLUGINS.length);
     expect(catalog.collections).toEqual([
       {
-        id: "bb-official",
+        id: "room-official",
         displayName: "Cloudroom Official",
-        pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+        pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
       },
     ]);
-    for (const plugin of BUNDLED_PLUGINS) {
+    for (const plugin of BUNDLED_PLUGINS.filter((p) => p.official === false)) {
+      expect(
+        catalog.plugins.some((entry) => entry.id === plugin.pluginId),
+      ).toBe(false);
+    }
+    for (const plugin of OFFICIAL_BUNDLED_PLUGINS) {
       const entry = catalog.plugins.find(
         (candidate) =>
           isBundledMarketplaceEntry(candidate) &&
@@ -225,7 +233,7 @@ describe("bb-official marketplace generator", () => {
       "# Sample\n\nA long-form description.\n",
     );
     await writeFile(
-      path.join(origin, "plugins", "bb-official.json"),
+      path.join(origin, "plugins", "room-official.json"),
       JSON.stringify({
         sample: { category: "utilities", screenshots: [] },
       }),
@@ -253,7 +261,7 @@ describe("bb-official marketplace generator", () => {
 
     await generateRoomOfficialMarketplace({
       repositoryRoot: checkout,
-      catalogFieldsPath: path.join(checkout, "plugins", "bb-official.json"),
+      catalogFieldsPath: path.join(checkout, "plugins", "room-official.json"),
       outputPath,
       plugins: [{ name: "sample", pluginId: "sample" }],
       warn: (message) => warnings.push(message),

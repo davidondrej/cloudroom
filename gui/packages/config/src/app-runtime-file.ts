@@ -3,7 +3,8 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import { isProcessRunning } from "./verified-process-stop.js";
 
-const ROOM_APP_RUNTIME_FILE_NAME = "bb-app-runtime.json";
+const ROOM_APP_RUNTIME_FILE_NAME = "room-runtime.json";
+const LEGACY_ROOM_APP_RUNTIME_FILE_NAME = "bb-app-runtime.json";
 
 const roomAppRuntimeFileSchema = z.object({
   entryPath: z.string().min(1),
@@ -82,6 +83,7 @@ export async function claimRoomAppRuntimeFile(
 
 async function clearRoomAppRuntimeFile(dataDir: string): Promise<void> {
   await rm(formatRoomAppRuntimeFilePath(dataDir), { force: true });
+  await rm(join(dataDir, LEGACY_ROOM_APP_RUNTIME_FILE_NAME), { force: true });
 }
 
 export async function clearOwnRoomAppRuntimeFile(args: {
@@ -103,17 +105,23 @@ export function roomAppRuntimeVerifyTokens(entryPath: string): string[] {
 export async function readRoomAppRuntimeFile(
   dataDir: string,
 ): Promise<RoomAppRuntimeFile | null> {
-  let rawContents: string;
-  try {
-    rawContents = await readFile(formatRoomAppRuntimeFilePath(dataDir), "utf8");
-  } catch {
-    return null;
-  }
+  for (const filePath of [
+    formatRoomAppRuntimeFilePath(dataDir),
+    join(dataDir, LEGACY_ROOM_APP_RUNTIME_FILE_NAME),
+  ]) {
+    let rawContents: string;
+    try {
+      rawContents = await readFile(filePath, "utf8");
+    } catch {
+      continue;
+    }
 
-  try {
-    const parsed = roomAppRuntimeFileSchema.safeParse(JSON.parse(rawContents));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
+    try {
+      const parsed = roomAppRuntimeFileSchema.safeParse(JSON.parse(rawContents));
+      if (parsed.success) return parsed.data;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }

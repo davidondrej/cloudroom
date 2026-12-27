@@ -1,14 +1,16 @@
 import {
   createEventId,
+  getEnvironment,
   getProjectExecutionDefaults,
   getThreadExecutionOverride,
   setThreadExecutionOverride,
   type ThreadExecutionOverride,
 } from "@cloudroom/db";
 import {
-  reconcileReasoningLevel,
   threadScope,
   THREAD_MODEL_SELECTION_OPERATION,
+  unofferedModelMessage,
+  type AgentSwitch,
   type AvailableModel,
   type CallerExecutionInputSource,
   type ReasoningLevel,
@@ -22,9 +24,19 @@ import type { ProviderRegistryService } from "../providers/provider-registry.js"
 import {
   providerSetupError,
   resolveSystemExecutionOptionsForValidation,
+  resolveSystemProviderModels,
 } from "../system/execution-options.js";
-import { appendThreadEventInTransaction, getLastExecutionOptions } from "./thread-events.js";
-import { getSupportedReasoningLevelsForProvider } from "./thread-reasoning-policy.js";
+import {
+  appendThreadEventInTransaction,
+  getLastExecutionOptions,
+  getLastTurnExecution,
+  isPreSwitchModel,
+} from "./thread-events.js";
+import { findKnownProviderModel } from "./thread-execution-plan.js";
+import {
+  reconcileInheritedReasoningLevel,
+  resolveSupportedReasoningLevelsForModel,
+} from "./thread-reasoning-policy.js";
 
 interface ThreadExecutionOverridePatch {
   model?: string | null;
@@ -41,6 +53,10 @@ interface ResolveThreadExecutionOverrideUpdateArgs {
 
 interface ApplyThreadExecutionOverrideArgs {
   recordModelSelection?: boolean;
+  /** Set when the thread's chat shows the change. */
+  agentSwitch?: AgentSwitch | undefined;
+  /** Keeps an active Never Stop bridge alive when swapping models inside the bridge popover. */
+  neverStopKeepBridge?: boolean;
   beforeSave?: (() => void) | undefined;
   thread: Thread;
   patch: ThreadExecutionOverridePatch;
@@ -49,6 +65,8 @@ interface ApplyThreadExecutionOverrideArgs {
 interface RecoverThreadModelOverrideArgs {
   model: string | undefined;
   modelSource: CallerExecutionInputSource | undefined;
+  /** The model the turn's plan picked. */
+  resolvedModel: string;
   reasoningLevel: ReasoningLevel | undefined;
   reasoningLevelSource: CallerExecutionInputSource | undefined;
   thread: Thread;
@@ -70,13 +88,19 @@ export function resolveThreadExecutionOverrideUpdate(
         (candidate) => candidate.model === patch.model,
       );
       if (!target) {
-        throw new ApiError(
-          400,
-          "invalid_request",
-          `Model "${patch.model}" is not available in this thread's ${providerId} model catalog. Choose a model offered by ${providerId}.`,
-        );
+        // Store "acp-default" so thread-execution-plan does not fall back to a rejected lastExecution.model (#2822).
+        if (providerId.startsWith("acp-") && patch.model === "acp-default") {
+          nextModel = "acp-default";
+        } else {
+          throw new ApiError(
+            400,
+            "invalid_request",
+            `Model "${patch.model}" is not available in this thread's ${providerId} model catalog. ${offeredModelsHint(models, providerId)}`,
+          );
+        }
+      } else {
+        nextModel = patch.model;
       }
-      nextModel = patch.model;
     }
   }
 
@@ -84,11 +108,14 @@ export function resolveThreadExecutionOverrideUpdate(
   const effectiveModelEntry = effectiveModel
     ? models.find((candidate) => candidate.model === effectiveModel)
     : undefined;
-  const supportedReasoning: readonly ReasoningLevel[] = effectiveModelEntry
-    ? effectiveModelEntry.supportedReasoningEfforts.map(
-        (effort) => effort.reasoningEffort,
-      )
-    : getSupportedReasoningLevelsForProvider(registry, providerId);
+  // Explicit and inherited effort read the same levels, so an agent-managed placeholder falls back to the provider's (#2692).
+  const supportedReasoning: readonly ReasoningLevel[] =
+    effectiveModelEntry?.supportedReasoningEfforts.length === 0
+      ? []
+      : resolveSupportedReasoningLevelsForModel(registry, {
+          model: effectiveModelEntry,
+          providerId,
+        });
 
   let nextReasoning = existing.reasoningLevelOverride;
   if ("reasoningLevel" in patch) {
@@ -111,15 +138,35 @@ export function resolveThreadExecutionOverrideUpdate(
       }
       nextReasoning = patch.reasoningLevel;
     }
-  } else if (
-    nextReasoning !== null &&
-    supportedReasoning.length > 0 &&
-    !supportedReasoning.includes(nextReasoning)
-  ) {
-    nextReasoning = reconcileReasoningLevel(nextReasoning, supportedReasoning);
+  } else if (nextReasoning !== null) {
+    nextReasoning = reconcileInheritedReasoningLevel(registry, {
+      level: nextReasoning,
+      model: effectiveModelEntry,
+      providerId,
+    });
   }
 
   return { modelOverride: nextModel, reasoningLevelOverride: nextReasoning };
+}
+
+const OFFERED_MODELS_SHOWN = 12;
+
+/** The models this check accepts, default first, so an agent recovers in one step even when its list was older (#4366). */
+function offeredModelsHint(
+  models: readonly AvailableModel[],
+  providerId: string,
+): string {
+  if (models.length === 0) return `Choose a model offered by ${providerId}.`;
+  const sorted = [...models].sort(
+    (a, b) => Number(b.isDefault) - Number(a.isDefault),
+  );
+  const shown = sorted
+    .slice(0, OFFERED_MODELS_SHOWN)
+    .map((model) =>
+      model.isDefault ? `${model.model} (default)` : model.model,
+    );
+  const more = models.length - shown.length;
+  return `Choose one of: ${shown.join(", ")}${more > 0 ? `, or ${more} more (room-cli provider models ${providerId})` : ""}.`;
 }
 
 export async function applyThreadExecutionOverride(
@@ -160,6 +207,16 @@ export async function applyThreadExecutionOverride(
           operationId: createEventId(),
           status: "completed",
           message: `Selected ${patch.model} for the next turn.`,
+          ...(args.agentSwitch || args.neverStopKeepBridge
+            ? {
+                metadata: {
+                  ...(args.agentSwitch ? { agentSwitch: args.agentSwitch } : {}),
+                  ...(args.neverStopKeepBridge
+                    ? { model: patch.model, neverStopKeepBridge: true }
+                    : {}),
+                },
+              }
+            : {}),
         },
       });
     }
@@ -167,30 +224,60 @@ export async function applyThreadExecutionOverride(
   if (args.recordModelSelection) deps.hub.notifyThread(thread.id, ["events-appended"], { projectId: thread.projectId });
 }
 
-/** A harness switch (ADR 0211) checks the model against the new harness's catalog and starts its overrides fresh. */
+/**
+ * A harness switch (ADR 0211) checks the model against the new harness's catalog and reconciles inherited effort when omitted.
+ * It fails now, before the old agent stops; the returned function takes the last turn's effort, read after the stop.
+ */
 export async function resolveHarnessSwitchOverride(
   deps: LoggedWorkSessionDeps,
-  thread: Thread,
-  target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null },
-): Promise<ThreadExecutionOverride> {
-  return resolveThreadExecutionOverrideUpdate(deps.providerRegistry, {
-    existing: { modelOverride: null, reasoningLevelOverride: null },
-    patch: { model: target.model, reasoningLevel: target.reasoningLevel },
-    models: await loadThreadProviderModels(
-      deps,
-      { ...thread, providerId: target.providerId },
-      target.model,
-      true,
-    ),
-    providerId: target.providerId,
-    fallbackModel: null,
-  });
+  thread: Thread & Pick<ThreadExecutionOverride, "reasoningLevelOverride">,
+  target: {
+    providerId: string;
+    model: string;
+    reasoningLevel?: ReasoningLevel | null;
+  },
+): Promise<
+  (lastReasoningLevel: ReasoningLevel | null) => ThreadExecutionOverride
+> {
+  const models = await loadThreadProviderModels(
+    deps,
+    { ...thread, providerId: target.providerId },
+    target.model,
+    true,
+  );
+  const resolve = (lastReasoningLevel: ReasoningLevel | null) =>
+    resolveThreadExecutionOverrideUpdate(deps.providerRegistry, {
+      existing: {
+        modelOverride: null,
+        reasoningLevelOverride:
+          target.reasoningLevel === undefined
+            ? (thread.reasoningLevelOverride ?? lastReasoningLevel)
+            : null,
+      },
+      patch:
+        target.reasoningLevel === undefined
+          ? { model: target.model }
+          : { model: target.model, reasoningLevel: target.reasoningLevel },
+      models,
+      providerId: target.providerId,
+      fallbackModel: null,
+    });
+  // Only the model and an explicit effort can fail; inherited effort is reconciled.
+  resolve(null);
+  return resolve;
 }
 
 export async function recoverThreadModelOverride(
   deps: LoggedWorkSessionDeps,
   args: RecoverThreadModelOverrideArgs,
 ): Promise<void> {
+  // The plan ran the switch's saved model, not the old agent's: neither it nor its effort is a new choice (#3315).
+  if (
+    args.modelSource !== undefined &&
+    args.model !== undefined &&
+    args.model !== args.resolvedModel
+  )
+    return;
   const existing = getThreadExecutionOverride(deps.db, args.thread.id);
   const patch: ThreadExecutionOverridePatch = {};
   if (
@@ -215,6 +302,70 @@ export async function recoverThreadModelOverride(
     thread: args.thread,
     patch,
   });
+}
+
+/** A message's model must be offered too, read in the thread's folder as a create's is (#3815). An override PATCH
+ *  checked, or the last turn's model, is not new, so a send that keeps the model reads no catalog. Returns the payload
+ *  to send: the old agent's model after a switch drops with its effort, so the switch's saved ones run (#3315). */
+export async function requireOfferedMessageModel<
+  P extends {
+    model?: string | undefined;
+    reasoningLevel?: ReasoningLevel | undefined;
+    executionInputSources?: { model?: CallerExecutionInputSource } | undefined;
+  },
+>(deps: LoggedWorkSessionDeps, thread: Thread, payload: P): Promise<P> {
+  const { model } = payload;
+  // Without a source the plan ignores the model (buildExistingThreadExecutionInput).
+  if (
+    !model ||
+    (payload.executionInputSources && !payload.executionInputSources.model)
+  )
+    return payload;
+  const saved = getThreadExecutionOverride(deps.db, thread.id)?.modelOverride;
+  const current = saved ?? getLastExecutionOptions(deps, thread.id)?.model;
+  if (model === current) return payload;
+  const environment =
+    thread.environmentId === null
+      ? null
+      : getEnvironment(deps.db, thread.environmentId);
+  const hostId = environment?.hostId;
+  if (!hostId) return payload;
+  const unoffered = await unofferedModelMessage(thread.providerId, model, () =>
+    resolveSystemProviderModels(deps, {
+      ...(environment.path ? { cwd: environment.path } : {}),
+      hostId,
+      providerId: thread.providerId,
+      requiredModel: model,
+    }),
+  );
+  if (unoffered === null) return payload;
+  // With no saved model, nothing can replace the old one: skip the last-turn read.
+  if (
+    saved != null &&
+    isPreSwitchModel(deps, {
+      threadId: thread.id,
+      providerId: thread.providerId,
+      model,
+      savedModel: saved,
+      lastTurn: getLastTurnExecution(deps, thread.id),
+      offers: (providerId, candidate) =>
+        providerId !== thread.providerId &&
+        findKnownProviderModel(deps, {
+          getCwd: () => environment.path,
+          hostId,
+          model: candidate,
+          providerId,
+        }) !== undefined,
+    })
+  ) {
+    const {
+      model: _staleModel,
+      reasoningLevel: _staleEffort,
+      ...kept
+    } = payload;
+    return kept as P;
+  }
+  throw new ApiError(400, "invalid_request", unoffered);
 }
 
 async function loadThreadProviderModels(

@@ -1,272 +1,100 @@
-import { setTimeout as sleep } from "node:timers/promises";
-import { refreshProviderRetirement, restoreParkedWorktree } from "../../services/environments/environment-engine.js";
-import {
-  deleteQueuedThreadMessage,
-  getEnvironment,
-  getQueuedThreadMessage,
-  getThread,
-  listActiveVisiblePinnedThreadRootsWithPendingInteractionState,
-  pinThread,
-  reorderPinnedThread,
-  reorderQueuedThreadMessage,
-  unpinThread,
-  updateQueuedThreadMessage,
-  updateThread,
-  type ReorderPinnedThreadResult,
-  type ReorderQueuedThreadMessageResult,
-} from "@cloudroom/db";
+import { isStandaloneBuiltinTeleportCommand } from "@cloudroom/domain";
 import {
   publicApiRoutes,
   typedRoutes,
-  type ThreadListResponse,
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
-import {
-  createStandaloneBuiltinCompactCommandInput,
-  isStandaloneBuiltinTeleportCommand,
-  type Thread,
-  type ThreadQueuedMessage,
-} from "@cloudroom/domain";
-import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import {
-  emitPluginMessageCancelled,
-  emitPluginThreadUnarchived,
-} from "../../services/plugins/plugin-thread-events.js";
-import { toThreadQueuedMessage } from "../../services/threads/thread-queued-messages.js";
+  assertMachinePromptInputAllowed,
+  assertMachineThreadAllowed,
+} from "../../machine-access-guard.js";
+import { getGateAuthKind } from "../../request-context.js";
 import {
-  cancelRetriesForExplicitStop,
-  retryFailedTurn,
-} from "../../services/threads/turn-retry.js";
-import { cancelInterruptedThreadStartInput } from "../../services/threads/thread-startup-store.js";
-import {
-  requireConnectedHostSession,
-  requirePublicThread,
-} from "../../services/lib/entity-lookup.js";
-import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
-import { validatePromptAttachmentReferences } from "../../services/projects/attachments.js";
-import {
-  createQueuedMessageForThread,
-  sendQueuedMessageNow,
-  wasQueuedMessageDrainAccepted,
-} from "../../services/threads/queued-messages.js";
-import {
-  ensureThreadIsNotAwaitingUserInteraction,
-  ensureThreadIsWritable,
-  ensureThreadQueueIsWritable,
-  sendThreadMessage,
-} from "../../services/threads/thread-send.js";
-import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
-import { editThreadMessage } from "../../services/threads/thread-edit-message.js";
-import { clearThreadContext } from "../../services/threads/thread-context-clear.js";
-import { continueInFreshSession } from "../../services/threads/thread-harness-switch.js";
-import {
-  installThreadMoves,
-  moveThreadToProject,
-} from "../../services/threads/thread-move.js";
-import { requestThreadWorktreeMove } from "../../services/threads/thread-worktree-move.js";
-import {
-  buildExecutionOptions,
-  dispatchThreadUnarchiveCommand,
-  prepareTurnSubmitCommandPayload,
-  setThreadGoal,
-} from "../../services/threads/thread-commands.js";
-import {
-  appendThreadInterruptedEventInTransaction,
-  getLastProviderThreadId,
-  isManualCompactionActive,
-} from "../../services/threads/thread-events.js";
-import {
-  hasQueuedCompaction,
-  holdCompactFollowUp,
-  queueFirst,
-} from "../../services/threads/compact-follow-up.js";
-import { stopThreadForCurrentState } from "../../services/threads/thread-lifecycle.js";
-import {
-  getThreadPromptBannerActivity,
-  toThreadListEntryResponses,
-  toThreadResponseFromThread,
-} from "../../services/threads/thread-runtime-display.js";
-import { archiveThreadAndChildren, listThreadsArchivedWith, listThreadWithDescendants } from "../../services/threads/thread-archive.js";
-import { unarchiveThreadKeepingOpenParent } from "../../services/threads/thread-ownership.js";
-import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
+  cloudExecution,
+  cloudroom,
+  isCloudThread,
+} from "../../services/cloudroom/commands.js";
 import { teleports } from "../../services/cloudroom/teleport.js";
-import { binding } from "../../services/cloudroom/store.js";
 import { teleportToLocal } from "../../services/cloudroom/teleport-local.js";
-import {
-  requireThreadCommandEnvironment,
-  requireThreadHostCommandEnvironment,
-  resolveThreadHostCommandEnvironment,
-} from "../../services/threads/thread-command-environment.js";
-import {
-  LIVE_DAEMON_COMMAND_TIMEOUT_MS,
-  runLiveHostCommand,
-} from "../../services/hosts/live-command.js";
-
-function toQueuedMessageOrderResponse(
-  result: ReorderQueuedThreadMessageResult,
-): ThreadQueuedMessage[] {
-  switch (result.kind) {
-    case "reordered":
-    case "unchanged":
-      return result.queuedMessages.map(toThreadQueuedMessage);
-    case "not_found":
-      throw new ApiError(404, "invalid_request", "Queued message not found");
-    case "claimed":
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Queued message is already being sent",
-      );
-    case "stale_neighbor":
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Queued message order changed",
-      );
-    case "invalid_neighbor_order":
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Queued message order is invalid",
-      );
-  }
-}
-
-// Goals run only on providers that offer /goal, today Codex (#855).
-// Waits out startup registration; an unknown provider ends at settle.
-async function requireGoalSupport(
-  deps: AppDeps,
-  thread: Thread,
-): Promise<void> {
-  await deps.providerRegistry.whenProviderRegistered(thread.providerId);
-  const actions = deps.providerRegistry.get(thread.providerId)?.info
-    .composerActions;
-  if (!actions?.some((action) => action.kind === "goal")) {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      `Provider "${thread.providerId}" does not support Goals. Goals work on Codex threads.`,
-    );
-  }
-}
-
-/**
- * `room-cli thread compact`: an idle thread compacts now, a busy one first thing after its turn, so an agent can
- * compact itself. `then` runs right after it, saying how it went (compact-follow-up.ts; Core does this for Cloud).
- */
-async function compactThreadContext(
-  deps: AppDeps,
-  thread: Thread,
-  then?: string,
-): Promise<void> {
-  ensureThreadIsWritable(thread);
-  if (isCloudThread(thread)) return cloudroom(deps).compact(thread, then);
-  if (!deps.providerRegistry.supportsManualCompaction(thread.providerId)) {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      `Provider "${thread.providerId}" does not support manual context compaction`,
-    );
-  }
-  if (!["idle", "error", "active"].includes(thread.status)) {
-    throw new ApiError(409, "invalid_request", `Context can't be compacted while the thread is ${thread.status}`);
-  }
-  if (isManualCompactionActive(deps, thread) || hasQueuedCompaction(deps, thread.id)) {
-    throw new ApiError(409, "invalid_request", "This thread is already compacting or has a compaction queued");
-  }
-  const input = createStandaloneBuiltinCompactCommandInput();
-  const first: string[] = [];
-  if (thread.status === "active") {
-    const sent = await acceptThreadSendRequest(deps, { thread, payload: { input, mode: "queue-if-active" } });
-    if (sent.delivery === "queued") first.push(sent.queuedMessage.id);
-  } else {
-    const environment = await requireThreadCommandEnvironment(deps, { thread });
-    await sendThreadMessage(deps, { environment, payload: { input, mode: "start" }, thread, trigger: "user" });
-  }
-  if (then !== undefined) {
-    const followUp = await createQueuedMessageForThread(deps, {
-      thread: getThread(deps.db, thread.id) ?? thread,
-      payload: { input: [{ type: "text", text: then, mentions: [] }] },
-    });
-    holdCompactFollowUp(thread.id, followUp.id);
-    first.push(followUp.id);
-  }
-  queueFirst(deps, thread.id, first);
-}
-
-function buildActivePinnedThreadRootListResponse(
-  deps: AppDeps,
-): ThreadListResponse {
-  return toThreadListEntryResponses(deps, {
-    threads: listActiveVisiblePinnedThreadRootsWithPendingInteractionState(
-      deps.db,
-    ),
-  });
-}
-
-function assertPinnedThreadOrderResult(
-  result: ReorderPinnedThreadResult,
-): void {
-  switch (result.kind) {
-    case "reordered":
-    case "unchanged":
-      return;
-    case "not_found":
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    case "not_pinned":
-      throw new ApiError(409, "invalid_request", "Thread is not pinned");
-    case "stale_neighbor":
-      throw new ApiError(409, "invalid_request", "Pinned thread order changed");
-    case "invalid_neighbor_order":
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Pinned thread order is invalid",
-      );
-  }
-}
+import { requirePublicThread } from "../../services/lib/entity-lookup.js";
+import { adoptMovedThreadAttachments } from "../../services/projects/attachments.js";
+import { requireThreadCommandEnvironment } from "../../services/threads/thread-command-environment.js";
+import { editThreadMessage } from "../../services/threads/thread-edit-message.js";
+import { getLastProviderThreadId } from "../../services/threads/thread-events.js";
+import { continueInFreshSession } from "../../services/threads/thread-harness-switch.js";
+import { installThreadMoves } from "../../services/threads/thread-move.js";
+import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
+import { ensureThreadIsWritable } from "../../services/threads/thread-send.js";
+import { retryFailedTurn } from "../../services/threads/turn-retry.js";
+import type { AppDeps } from "../../types.js";
+import { registerThreadLifecycleActionRoutes } from "./lifecycle-routes.js";
+import { registerThreadQueuedMessageRoutes } from "./queued-message-routes.js";
 
 export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
-  const { post, patch, del } = typedRoutes<PublicApiSchema>(app, {
-    onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
+  const router = typedRoutes<PublicApiSchema>(app, {
+    onValidationError: (message) =>
+      new ApiError(400, "invalid_request", message),
   });
-  const routes = publicApiRoutes.threads;
+  const endpoints = publicApiRoutes.threads;
+
   installThreadMoves(deps);
 
-  post(routes.send, async (context, payload) => {
+  router.post(endpoints.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (isStandaloneBuiltinTeleportCommand(payload.input)) {
-      if (isCloudThread(thread)) await teleportToLocal(deps, thread.id);
-      else await teleports(deps).begin(thread.id);
-      return context.json({ ok: true, delivery: "sent" } as const);
+    assertMachinePromptInputAllowed(context, payload.input);
+    // Remote hosts may only attribute notices to their own threads (#4433).
+    if (payload.senderThreadId) {
+      assertMachineThreadAllowed(deps, context, payload.senderThreadId);
     }
+
+    if (isStandaloneBuiltinTeleportCommand(payload.input)) {
+      if (getGateAuthKind(context) === "machine") {
+        throw new ApiError(
+          403,
+          "machine_host_scope_forbidden",
+          "Remote hosts cannot teleport threads",
+        );
+      }
+      if (isCloudThread(thread)) {
+        await teleportToLocal(deps, thread.id);
+      } else {
+        await teleports(deps).begin(thread.id);
+      }
+      return context.json({ delivery: "sent", ok: true } as const);
+    }
+
+    await adoptMovedThreadAttachments(deps, {
+      input: payload.input,
+      projectId: thread.projectId,
+      threadId: thread.id,
+    });
     return context.json(
       await acceptThreadSendRequest(deps, { payload, thread }),
     );
   });
 
-  post(routes.editMessage, async (context, payload) => {
+  router.post(endpoints.editMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (isCloudThread(thread)) {
-      return context.json(await cloudroom(deps).editMessage(thread, payload));
-    }
-    const environment = await requireThreadCommandEnvironment(deps, {
-      thread,
-    });
-    const result = await editThreadMessage(deps, {
-      environment,
-      payload,
-      thread,
-    });
-    return context.json(result);
+    const cloud = isCloudThread(thread);
+    const execution = cloud ? cloudExecution(deps, thread.id) : "local";
+
+    const outcome = cloud
+      ? await cloudroom(deps).editMessage(thread, payload)
+      : await editThreadMessage(deps, {
+          environment: await requireThreadCommandEnvironment(deps, { thread }),
+          payload,
+          thread,
+        });
+    deps.telemetry.recordFeatureUsage(execution, { thread_rewind: 1 });
+    return context.json(outcome);
   });
 
-  post(routes.retry, async (context, payload) => {
+  router.post(endpoints.retry, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadIsWritable(thread);
-    const result = payload.freshSession
+    const outcome = payload.freshSession
       ? await continueInFreshSession(
           deps,
           thread.id,
@@ -274,459 +102,9 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
           payload,
         )
       : await retryFailedTurn(deps, { request: payload, thread });
-    return context.json(result);
+    return context.json(outcome);
   });
 
-  post(routes.createQueuedMessage, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const queuedMessage = await createQueuedMessageForThread(deps, {
-      payload,
-      thread,
-    });
-    return context.json(queuedMessage, 201);
-  });
-
-  post(routes.sendQueuedMessage, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    ensureThreadQueueIsWritable(thread);
-    // A delivered message stays "sent" even if its turn now asks the user (#1954).
-    if (
-      wasQueuedMessageDrainAccepted(deps.db, {
-        queuedMessageId: context.req.param("queuedMessageId"),
-        threadId: thread.id,
-      })
-    ) {
-      return context.json({ ok: true, delivery: "sent" as const });
-    }
-    ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
-    const result = await sendQueuedMessageNow(deps, {
-      queuedMessageId: context.req.param("queuedMessageId"),
-      mode: payload.mode,
-      threadId: context.req.param("id"),
-    });
-    return context.json({ ok: true, ...result });
-  });
-
-  patch(routes.reorderQueuedMessage, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (isCloudThread(thread)) {
-      return context.json(await cloudroom(deps).reorderQueued(thread, { ...payload, queuedMessageId: context.req.param("queuedMessageId") }));
-    }
-    ensureThreadQueueIsWritable(thread);
-    return context.json(
-      toQueuedMessageOrderResponse(
-        reorderQueuedThreadMessage({
-          db: deps.db,
-          notifier: deps.hub,
-          threadId: thread.id,
-          queuedMessageId: context.req.param("queuedMessageId"),
-          previousQueuedMessageId: payload.previousQueuedMessageId,
-          nextQueuedMessageId: payload.nextQueuedMessageId,
-        }),
-      ),
-    );
-  });
-
-  patch(routes.updateQueuedMessage, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (isCloudThread(thread)) {
-      return context.json(await cloudroom(deps).editQueued(thread, context.req.param("queuedMessageId"), payload));
-    }
-    ensureThreadQueueIsWritable(thread);
-    await validatePromptAttachmentReferences({
-      dataDir: deps.config.dataDir,
-      input: payload.input,
-      projectId: thread.projectId,
-    });
-    const result = updateQueuedThreadMessage(deps.db, deps.hub, {
-      content: payload.input,
-      expectedUpdatedAt: payload.expectedUpdatedAt,
-      id: context.req.param("queuedMessageId"),
-      threadId: thread.id,
-    });
-    if (result.kind === "not_found") {
-      throw new ApiError(404, "invalid_request", "Queued message not found");
-    }
-    if (result.kind === "claimed") {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Queued message is already being sent",
-      );
-    }
-    if (result.kind === "stale") {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "Queued message changed since editing began",
-      );
-    }
-    return context.json(toThreadQueuedMessage(result.queuedMessage));
-  });
-
-  del(routes.deleteQueuedMessage, async (context) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (isCloudThread(thread)) {
-      await cloudroom(deps).cancelQueued(thread, context.req.param("queuedMessageId"));
-      return context.json({ ok: true });
-    }
-    const queuedMessage = getQueuedThreadMessage(
-      deps.db,
-      context.req.param("queuedMessageId"),
-    );
-    if (!queuedMessage || queuedMessage.threadId !== context.req.param("id")) {
-      throw new ApiError(404, "invalid_request", "Queued message not found");
-    }
-    const deleted = deleteQueuedThreadMessage(
-      deps.db,
-      deps.hub,
-      context.req.param("queuedMessageId"),
-    );
-    if (!deleted) {
-      throw new ApiError(404, "invalid_request", "Queued message not found");
-    }
-    emitPluginMessageCancelled(toThreadQueuedMessage(queuedMessage));
-    return context.json({ ok: true });
-  });
-
-  post(routes.stop, async (context, query) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const environment = resolveThreadHostCommandEnvironment({
-      db: deps.db,
-      thread,
-    });
-    teleports(deps).abandon(thread.id);
-    const cancelledRetries = cancelRetriesForExplicitStop(deps, thread.id);
-    cancelInterruptedThreadStartInput(deps.db, thread.id);
-    if (thread.status === "error" && !isCloudThread(thread)) {
-      deps.db.transaction((tx) =>
-        appendThreadInterruptedEventInTransaction(tx, {
-          threadId: thread.id,
-          reason: "manual-stop",
-        }),
-      );
-      deps.hub.notifyThread(thread.id, ["events-appended"], {
-        eventTypes: ["system/thread/interrupted"],
-      });
-    }
-    await stopThreadForCurrentState(
-      deps,
-      thread,
-      environment,
-      query.endProcesses === "true"
-        ? { endProcesses: true }
-        : { keepSession: true },
-    );
-    return context.json({ ok: true, cancelledRetries });
-  });
-
-  post(routes.compact, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    await compactThreadContext(deps, thread, payload.then);
-    return context.json({ ok: true });
-  });
-
-  post(routes.clearContext, async (context) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const environment = await requireThreadCommandEnvironment(deps, { thread });
-    await clearThreadContext(deps, { environment, thread });
-    return context.json({ ok: true });
-  });
-
-  post(routes.cancelPlan, async (context) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const activity = getThreadPromptBannerActivity(deps, thread);
-    if (activity.activePlanModeCount === 0) {
-      throw new ApiError(409, "invalid_request", "Plan mode is not active");
-    }
-    if (activity.activePlanTurnId === null) {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "The active Plan turn could not be identified",
-      );
-    }
-    const environment = requireThreadHostCommandEnvironment({
-      db: deps.db,
-      thread,
-    });
-    await runLiveHostCommand(deps, {
-      command: {
-        type: "thread.plan.cancel",
-        environmentId: environment.id,
-        threadId: thread.id,
-        expectedTurnId: activity.activePlanTurnId,
-      },
-      hostId: environment.hostId,
-      timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
-    });
-    const updatedThread = requirePublicThread(deps.db, thread.id);
-    if (
-      getThreadPromptBannerActivity(deps, updatedThread).activePlanModeCount > 0
-    ) {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "The provider did not confirm that Plan mode exited",
-      );
-    }
-    return context.json({ ok: true });
-  });
-
-  post(routes.clearGoal, async (context) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    await requireGoalSupport(deps, thread);
-    if (!getThreadPromptBannerActivity(deps, thread).hasGoal) {
-      throw new ApiError(409, "invalid_request", "No Goal to clear");
-    }
-    const environment = await requireThreadCommandEnvironment(deps, {
-      thread,
-    });
-    requireConnectedHostSession(deps, environment.hostId);
-    const execution = await buildExecutionOptions(
-      deps,
-      {},
-      { threadId: thread.id },
-    );
-    const preparedRuntimeCommand = await prepareTurnSubmitCommandPayload(deps, {
-      environment,
-      execution,
-      input: [],
-      permissionEscalation: "ask",
-      target: { mode: "auto", expectedTurnId: null },
-      thread,
-    });
-    const result = await runLiveHostCommand(deps, {
-      command: {
-        type: "thread.goal.clear",
-        environmentId: environment.id,
-        threadId: thread.id,
-        options: preparedRuntimeCommand.options,
-        resumeContext: preparedRuntimeCommand.resumeContext,
-        bridgeLaunch: preparedRuntimeCommand.bridgeLaunch,
-      },
-      hostId: environment.hostId,
-      timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
-    });
-    const updatedThread = requirePublicThread(deps.db, thread.id);
-    const updatedActivity = getThreadPromptBannerActivity(deps, updatedThread);
-    if (updatedActivity.hasGoal && !result.cleared) {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "The provider did not clear the Goal",
-      );
-    }
-    if (updatedActivity.hasGoal) {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "The provider did not confirm that the Goal was cleared",
-      );
-    }
-    return context.json({ ok: true });
-  });
-
-  post(routes.setGoal, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    await requireGoalSupport(deps, thread);
-    await setThreadGoal(deps, thread, payload);
-    return context.json({ ok: true });
-  });
-
-  post(routes.open, (context, payload) => {
-    const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    if (payload.file !== null) {
-      parseSafeRelativeRoutePath(payload.file.path);
-    }
-    const delivered = deps.hub.notifyThreadOpen(
-      { projectId: publicThread.projectId, threadId: publicThread.id },
-      { split: payload.split ?? "replace", file: payload.file },
-    );
-    return context.json({ delivered });
-  });
-
-  post(routes.paneAction, (context, payload) => {
-    const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    const delivered = deps.hub.notifyThreadPaneAction(
-      { projectId: publicThread.projectId, threadId: publicThread.id },
-      payload.action,
-    );
-    return context.json({ delivered });
-  });
-
-  post(routes.move, async (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const result = await moveThreadToProject(
-      deps,
-      thread.id,
-      payload.projectId,
-      "local",
-    );
-    return context.json({
-      ...result,
-      thread: toThreadResponseFromThread(deps, { thread: result.thread }),
-    });
-  });
-
-  post(routes.worktree, (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    return context.json(
-      requestThreadWorktreeMove(deps, thread.id, payload.carry ?? [], {
-        self: payload.self ?? true,
-      }),
-    );
-  });
-
-  post(routes.pin, (context) => {
-    const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    const thread = pinThread(deps.db, deps.hub, {
-      threadId: publicThread.id,
-    });
-    if (!thread) {
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    }
-    return context.json(toThreadResponseFromThread(deps, { thread }));
-  });
-
-  post(routes.unpin, (context) => {
-    const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    const thread = unpinThread(deps.db, deps.hub, {
-      threadId: publicThread.id,
-    });
-    if (!thread) {
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    }
-    return context.json(toThreadResponseFromThread(deps, { thread }));
-  });
-
-  patch(routes.pinOrder, (context, payload) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    assertPinnedThreadOrderResult(
-      reorderPinnedThread({
-        db: deps.db,
-        notifier: deps.hub,
-        threadId: thread.id,
-        previousThreadId: payload.previousThreadId,
-        nextThreadId: payload.nextThreadId,
-      }),
-    );
-    return context.json(buildActivePinnedThreadRootListResponse(deps));
-  });
-
-  post(routes.archiveAll, async (context, query) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const family = listThreadWithDescendants(deps, thread);
-    const includeLive = query.includeLive === "true";
-    if (!family.some(item => isCloudThread(item) && item.archivedAt === null)) {
-      return context.json({ ok: true, ...archiveThreadAndChildren(deps, { parentThread: thread, includeLive }, family) });
-    }
-    const checkOwner = await cloudroom(deps).threadOwnerCheck();
-    // A child may have joined or been archived during the account read.
-    const result = archiveThreadAndChildren(deps, { parentThread: requirePublicThread(deps.db, thread.id), includeLive, checkOwner });
-    return context.json({ ok: true, ...result });
-  });
-
-  /** Waits, only reading, while a Local worktree is being removed. Returns why the thread can't come back yet, or null. */
-  async function worktreeRemovalBlock(
-    thread: ReturnType<typeof requirePublicThread>,
-    deadline: number,
-  ): Promise<string | null> {
-    const environmentId = thread.environmentId;
-    if (isCloudThread(thread) || environmentId === null) return null;
-    const status = () => getEnvironment(deps.db, environmentId)?.teardownStatus;
-    while (status() === "running" && Date.now() < deadline) await sleep(250);
-    const final = status();
-    if (final === "running")
-      return "This thread's worktree is still being removed. Try again in a moment.";
-    // A failed removal may have deleted the folder already; its retry parks it.
-    if (final === "failed")
-      return "This thread's worktree couldn't be removed. Cloudroom retries every minute, so try again after that.";
-    return null;
-  }
-
-  /** One thread's restore, with everything that follows it. */
-  async function unarchiveWithEffects(
-    archived: ReturnType<typeof requirePublicThread>,
-    keepParent: boolean,
-    deadline: number,
-  ): Promise<void> {
-    // A worktree mid-removal would be deleted under the restored thread, so
-    // wait for it to park; the restore below rebuilds it.
-    const blocked = await worktreeRemovalBlock(archived, deadline);
-    if (blocked !== null)
-      throw new ApiError(409, "environment_removing", blocked);
-    // Read again: it may have been deleted during the wait.
-    const thread = requirePublicThread(deps.db, archived.id);
-    const providerThreadId = getLastProviderThreadId(deps, thread.id);
-    if (isCloudThread(thread)) {
-      const saved = binding(deps.db, thread.id);
-      if (saved) await cloudroom(deps).requireOwnThread(saved);
-    }
-    const unarchivedThread = unarchiveThreadKeepingOpenParent(
-      deps,
-      thread.id,
-      keepParent,
-    );
-    if (unarchivedThread !== null) {
-      if (isCloudThread(unarchivedThread)) void cloudroom(deps).restore(unarchivedThread.id).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's sandbox could not be restored"));
-      if (!isCloudThread(unarchivedThread) && unarchivedThread.environmentId !== null) {
-        refreshProviderRetirement(deps, unarchivedThread.environmentId);
-        void restoreParkedWorktree(deps, unarchivedThread.id, unarchivedThread.environmentId).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's worktree could not be restored"));
-      }
-      emitPluginThreadUnarchived(unarchivedThread);
-    }
-    const environment = thread.environmentId
-      ? getEnvironment(deps.db, thread.environmentId)
-      : null;
-    if (!isCloudThread(thread) && providerThreadId && environment) {
-      dispatchThreadUnarchiveCommand(deps, {
-        environment,
-        providerThreadId,
-        thread,
-      });
-    }
-  }
-
-  post(routes.unarchive, async (context, query) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const archivedWith =
-      query.withChildren === "true" ? listThreadsArchivedWith(deps, thread) : [];
-    // One deadline for the whole request, under the remote relay's 30 s.
-    const deadline = Date.now() + 20_000;
-    await unarchiveWithEffects(thread, query.keepParent === "true", deadline);
-    const unarchivedThreadIds = [thread.id];
-    for (const child of archivedWith) {
-      // Its parent is open again, so it stays under it. One that can't come back never fails the others.
-      try {
-        await unarchiveWithEffects(child, true, deadline);
-        unarchivedThreadIds.push(child.id);
-      } catch (error) {
-        deps.logger.warn({ threadId: child.id, error: error instanceof Error ? error.message : String(error) }, "A thread archived with its parent could not be restored");
-      }
-    }
-    return context.json({ ok: true, unarchivedThreadIds });
-  });
-
-  post(routes.read, (context) => {
-    requirePublicThread(deps.db, context.req.param("id"));
-    const thread = updateThread(deps.db, deps.hub, context.req.param("id"), {
-      lastReadAt: Date.now(),
-    });
-    if (!thread) {
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    }
-    return context.json(toThreadResponseFromThread(deps, { thread }));
-  });
-
-  post(routes.unread, (context) => {
-    requirePublicThread(deps.db, context.req.param("id"));
-    const thread = updateThread(deps.db, deps.hub, context.req.param("id"), {
-      lastReadAt: null,
-    });
-    if (!thread) {
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    }
-    return context.json(toThreadResponseFromThread(deps, { thread }));
-  });
+  registerThreadQueuedMessageRoutes(router, deps);
+  registerThreadLifecycleActionRoutes(router, deps);
 }

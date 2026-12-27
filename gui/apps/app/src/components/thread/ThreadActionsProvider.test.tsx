@@ -21,8 +21,8 @@ import type { Thread } from "@cloudroom/domain";
 import { makeThread as makeThreadFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { sdk } from "@/lib/net/sdk";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 import {
   ThreadActionsProvider,
   useThreadActions,
@@ -102,7 +102,7 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   ) => appCommandHandlers.set(command, { handler, enabled }),
   useAppCommandShortcut: () => null,
 }));
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       archiveAll: vi.fn(),
@@ -319,16 +319,16 @@ describe("Cloud archive", () => {
     expect(appToast.error).not.toHaveBeenCalled();
   });
 
-  it("offers Retry, Cancel and explicit archive when Cloud cannot answer", async () => {
+  it("asks only about running work, never because Cloud cannot answer", async () => {
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ running: null }))
       .mockResolvedValueOnce(Response.json({ running: ["child"] }))
+      .mockResolvedValueOnce(Response.json({ running: ["child"] }))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
       .mockResolvedValueOnce(Response.json({ running: null }));
     vi.stubGlobal("fetch", fetch);
     renderProvider(<ArchiveButton thread={cloud} />);
     clickArchive();
-    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     await screen.findByText("Archive running thread?");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(sdk.threads.archiveAll).not.toHaveBeenCalled();
@@ -338,10 +338,14 @@ describe("Cloud archive", () => {
         name: "Archive",
       }),
     );
-    await vi.waitFor(() =>
-      expect(sdk.threads.archiveAll).toHaveBeenCalledTimes(1),
-    );
-    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const archived of [1, 2, 3]) {
+      await vi.waitFor(() =>
+        expect(sdk.threads.archiveAll).toHaveBeenCalledTimes(archived),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      if (archived < 3) clickArchive();
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 
   it("confirms on a second archive shortcut, but not in the first 400ms", async () => {

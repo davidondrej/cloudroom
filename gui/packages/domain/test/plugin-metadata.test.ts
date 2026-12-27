@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  PLUGIN_METADATA_MAX_BYTES,
-  deepFreezePluginMetadata,
-  parsePersistedPluginMetadata,
-  pluginMetadataSchema,
-  validatePluginMetadata,
-} from "../src/plugin-metadata.js";
+import { PLUGIN_METADATA_MAX_BYTES, deepFreezePluginMetadata, parsePersistedPluginMetadata, pluginMetadataSchema, validatePluginMetadata } from "../src/plugins.js";
 
 describe("plugin metadata", () => {
   it("requires a plain object and deep-clones input", () => {

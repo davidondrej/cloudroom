@@ -75,12 +75,12 @@ bb.providers.register({
   ],
   serviceTiers: undefined,       // optional; open list, model/list is precise
   composerActions: ["plan"],     // "plan" | "goal"
-  completedTurnDisplay: "flat",  // "collapse" (default) | "flat"; the user's per-provider setting wins
+  completedTurnDisplay: "collapse", // "collapse" (default) | "flat"; the user's per-provider setting wins
   extensionKinds: {},            // "<name>": { item?: Schema, state?: Schema }
   models: { fallback: [], scope: "host" }, // cold-cache placeholder; scope is
                                  // "host" | "workspace" (default): how far one
                                  // model/list answer travels
-  env: { passthrough: ["BB_CLAUDE_CODE_EXECUTABLE"] },
+  env: { passthrough: ["ROOM_CLAUDE_CODE_EXECUTABLE"] },
   deriveProviderOptions(ctx) {   // called on every command
     // ctx: { threadId, projectId, model, permissionMode, promptMode?, settings }
     return {};                   // opaque JSON handed to this plugin's bridge
@@ -288,7 +288,7 @@ profile are codex extension kinds, with read-time conversion of persisted
 rows.
 
 Core keeps no table of tool names. The one exception is a quarantined
-legacy-data adapter in `packages/domain/src/legacy-thread-events.ts`: a
+legacy-data adapter in `packages/domain/src/old-events.ts`: a
 `toolCall` row persisted before bridges stamped `presentation` upgrades at
 read time to the item the bridge emits today (`fileRead` / `search`, a
 suppressed bookkeeping call, a trimmed agent result). It is keyed on the
@@ -420,7 +420,7 @@ are plugin-served too. A plugin registers
 implements `experimental_aiServicesHostContract`
 (`@get-bb/plugin-sdk/ai-services`: `ai.inference.complete`,
 `ai.voice.transcribe`, each carrying `serviceId`) in its `bb.host` entry. The
-user chooses with `BB_INFERENCE` / `BB_TRANSCRIPTION` = `<serviceId>/<model>`;
+user chooses with `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` = `<serviceId>/<model>`;
 core calls the registered plugin on the primary host and applies its own
 retry/fallback policy to the `{ ok: false, code }` results. The codex plugin
 serves `codex` from the codex CLI's own credentials; there is no daemon-bundled

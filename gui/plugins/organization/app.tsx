@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { definePluginApp, experimental_Icon as Icon, Markdown, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
-import { Board } from "./board.js";
+import { ScriptReview } from "./script.js";
 import { button, errorText, primary, SettingsTab } from "./settings.js";
 
 // Organizations v1 (docs/scopes/organizations.md): the Organization page (Settings, like the website's /org, and
-// teammates' Threads, or the Board where the team board is on), the lock button, and the invite popup.
-type Opened = Pick<SharedThread, "owner" | "ownerName" | "thread" | "title" | "repo">;
+// teammates' Threads), the lock button, and the invite popup.
 type View = { state: OrgState | null; error: string | null };
 const when = (at: string) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -22,46 +21,44 @@ function useOrg(): [View | null, (view: View) => void] {
 
 function OrgPanel() {
   const rpc = useRpc<typeof orgRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [view, setView] = useOrg();
-  const [tab, setTab] = useState<"settings" | "threads">("settings");
+  const [tab, setTab] = useState<"settings" | "environment" | "threads">("settings");
   const [threads, setThreads] = useState<SharedThread[] | null>(null);
-  const [open, setOpen] = useState<Opened | null>(null);
+  const [open, setOpen] = useState<SharedThread | null>(null);
   const [messages, setMessages] = useState<OrgMessage[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const org = view?.state?.org ?? null, board = Boolean(org?.board);
+  const org = view?.state?.org ?? null;
   const loadList = useCallback(() => {
     setProblem(null);
     void rpc.call("list", {}).then(({ threads: list }) => setThreads(list), (failure) => setProblem(errorText(failure)));
   }, [rpc]);
-  useEffect(() => { if (org && !board) loadList(); }, [org?.name, board, loadList]);
-  const pick = (next: "settings" | "threads") => { setTab(next); setOpen(null); setProblem(null); if (next === "threads" && !board) loadList(); };
-  const show = (thread: Opened) => {
+  useEffect(() => { if (org) loadList(); }, [org?.name, loadList]);
+  const pick = (next: "settings" | "environment" | "threads") => { setTab(next); setOpen(null); setProblem(null); if (next === "threads") loadList(); };
+  const show = (thread: SharedThread) => {
     setOpen(thread); setMessages(null); setProblem(null);
     void rpc.call("view", { owner: thread.owner, thread: thread.thread }).then(({ messages: list }) => setMessages(list), (failure) => setProblem(errorText(failure)));
   };
-  // Take over moves the thread to you; fork copies it and leaves the owner's thread running.
-  const continueThread = async (thread: Opened, how: "takeover" | "fork") => {
+  const takeOver = async (thread: SharedThread) => {
     setBusy(true); setProblem(null);
     try {
-      const { threadId } = await rpc.call(how, { owner: thread.owner, thread: thread.thread });
+      const { threadId } = await rpc.call("takeover", { owner: thread.owner, thread: thread.thread });
       setOpen(null);
-      if (!board) loadList();
+      loadList();
       navigate.toThread(threadId);
     } catch (failure) { setProblem(errorText(failure)); }
     finally { setBusy(false); }
   };
-  const takeOver = (thread: Opened) => continueThread(thread, "takeover");
   const answer = async (orgId: string, accept: boolean) => {
     setBusy(true);
     try { setView(await rpc.call("invite", { orgId, accept })); } catch (failure) { setProblem(errorText(failure)); } finally { setBusy(false); }
   };
-  const tabs = [["settings", "Settings", "Settings"], ["threads", board ? "Board" : "Threads", board ? "Columns2" : "MessageSquare"]] as const;
+  const tabs = [["settings", "Settings", "Settings"], ["environment", "Environment", "Cloud"], ["threads", "Threads", "MessageSquare"]] as const;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className={`mx-auto w-full px-6 py-6 ${board && tab === "threads" && !open ? "max-w-6xl" : "max-w-4xl"}`}>
+      <div className="mx-auto w-full max-w-4xl px-6 py-6">
         <p className="text-[11px] font-medium uppercase tracking-[0.2em] text-muted-foreground">Organization</p>
         <h1 className="mt-1 truncate text-2xl font-semibold text-foreground">{org?.name ?? "Work as a team."}</h1>
         {!org && <p className="mt-1 text-sm text-muted-foreground">Share agent instructions, see each other's Cloud threads, and take them over.</p>}
@@ -70,7 +67,7 @@ function OrgPanel() {
             {tabs.map(([id, label, icon]) => (
               <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => pick(id)}
                 className={`-mb-px inline-flex items-center gap-2 border-b-2 pb-2.5 text-sm ${tab === id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
-                <Icon name={icon} className="size-3.5" />{label}{id === "threads" && !board && threads !== null && <span className="text-muted-foreground">{threads.length}</span>}
+                <Icon name={icon} className="size-3.5" />{label}{id === "threads" && threads !== null && <span className="text-muted-foreground">{threads.length}</span>}
               </button>
             ))}
           </div>
@@ -82,8 +79,11 @@ function OrgPanel() {
             <>
               {view.state.invites.map((invite) => (
                 <div key={invite.orgId} className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-raised px-4 py-3">
-                  <span className="text-sm">You're invited to join <b>{invite.name}</b>.</span>
-                  <span className="flex gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm">You're invited to join <b className="wrap-anywhere">{invite.name}</b>.</p>
+                    <Admins emails={invite.admins} className="mt-0.5" />
+                  </div>
+                  <span className="flex shrink-0 gap-2">
                     <button type="button" className={button} disabled={busy} onClick={() => void answer(invite.orgId, false)}>Decline</button>
                     <button type="button" className={primary} disabled={busy} onClick={() => void answer(invite.orgId, true)}>Accept</button>
                   </span>
@@ -92,11 +92,8 @@ function OrgPanel() {
               {!view.state.invites.length && <p className="text-xs text-muted-foreground">You're not in an organization. Ask your team's admin to invite you.</p>}
             </>
           )}
-          {org && tab === "settings" && <SettingsTab />}
-          {org && tab === "threads" && !open && board && (
-            <Board actions={{ read: show, fork: (card) => void continueThread(card, "fork"), takeOver: (card) => void takeOver(card), busy }} />
-          )}
-          {org && tab === "threads" && !open && !board && (
+          {org && tab !== "threads" && <SettingsTab pane={tab} />}
+          {org && tab === "threads" && !open && (
             <>
               {threads === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}
               {threads?.length === 0 && <p className="text-xs text-muted-foreground">Nothing shared yet. Jev shares teammates' new Cloud threads in your organization's repos, based on each person's sharing rule.</p>}
@@ -123,14 +120,11 @@ function OrgPanel() {
             <>
               <div className="flex items-center justify-between gap-3">
                 <button type="button" className={button} onClick={() => setOpen(null)}>Back</button>
-                <span className="flex gap-2">
-                  {board && <button type="button" className={button} disabled={busy} onClick={() => void continueThread(open, "fork")}>Fork</button>}
-                  <button type="button" className={primary} disabled={busy} onClick={() => void takeOver(open)}>{busy ? "Working…" : "Take over"}</button>
-                </span>
+                <button type="button" className={primary} disabled={busy} onClick={() => void takeOver(open)}>{busy ? "Working…" : "Take over"}</button>
               </div>
               <div>
                 <div className="text-sm font-medium text-foreground">{open.title}</div>
-                <div className="text-xs text-muted-foreground">{open.ownerName}'s thread · {open.repo}. Read-only: {board ? "fork it, or take it over," : "take it over"} to continue it in your own Cloud thread.</div>
+                <div className="text-xs text-muted-foreground">{open.ownerName}'s thread · {open.repo}. Read-only: take it over to continue it in your own Cloud thread.</div>
               </div>
               {messages === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}
               {messages?.map((item, index) => (
@@ -172,6 +166,17 @@ function LockButton({ threadId }: { threadId: string }) {
   );
 }
 
+// Who runs a team you're invited to, by full email and never cut off: its name is anyone's to pick, since anyone can
+// buy a team (security fix, 2026-12-20).
+function Admins({ emails, className = "" }: { emails: string[]; className?: string }) {
+  if (!emails.length) return null;
+  return (
+    <p className={`text-xs text-muted-foreground ${className}`}>
+      {emails.length > 1 ? "Admins" : "Admin"}: <span className="wrap-anywhere font-medium text-foreground">{emails.join(", ")}</span>
+    </p>
+  );
+}
+
 function InvitePopup() {
   const rpc = useRpc<typeof orgRpcContract>();
   const [view, setView] = useOrg();
@@ -189,7 +194,9 @@ function InvitePopup() {
   };
   return (
     <div style={corner.style} className={`${corner.className} w-80 space-y-3 rounded-xl border border-border bg-surface-raised-solid p-4 shadow-lg`}>
-      <p className="text-sm">You're invited to join <b>{invite.name}</b> on Cloudroom. Your team shares agent instructions and Cloud threads.</p>
+      <p className="text-sm">You're invited to join <b className="wrap-anywhere">{invite.name}</b> on Cloudroom. Your team shares agent instructions and Cloud threads.</p>
+      {/* A long list scrolls, so Accept and Decline stay in the window. */}
+      <Admins emails={invite.admins} className="max-h-32 overflow-y-auto" />
       <div className="flex justify-end gap-2">
         <button type="button" className={button} disabled={busy} onClick={() => void answer(false)}>Decline</button>
         <button type="button" className={primary} disabled={busy} onClick={() => void answer(true)}>Accept</button>
@@ -198,8 +205,15 @@ function InvitePopup() {
   );
 }
 
+function ScriptPopup() {
+  const [view, setView] = useOrg();
+  const state = view?.state;
+  return state?.script ? <ScriptReview key={state.script.id} script={state.script} onAnswer={() => setView({ ...view!, state: { ...state, script: null } })} /> : null;
+}
+
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "organization", title: "Organization", icon: "UserRound", path: "org", component: OrgPanel });
   app.slots.experimental_threadHeaderAction({ id: "lock", title: "Share with organization", component: LockButton });
   app.slots.experimental_appOverlay({ id: "invites", component: InvitePopup });
+  app.slots.experimental_appOverlay({ id: "script", component: ScriptPopup });
 });

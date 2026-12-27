@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-composer-customization",
+  "name": "room-plugin-composer-customization",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.3"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Composer customization",
     "description": "Reference implementation for every composer customization region.",
     "branding": {
@@ -17,13 +17,13 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"

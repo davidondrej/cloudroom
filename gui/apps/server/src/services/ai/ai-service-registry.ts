@@ -3,9 +3,9 @@ import type {
   ExperimentalAiInferenceCompleteOutput,
   ExperimentalAiVoiceTranscribeInput,
   ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
-import type { PluginAiServiceDeclaration } from "@get-bb/plugin-sdk";
-import { aiServiceAlreadyRegisteredMessage } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/ai-services";
+import type { PluginAiServiceDeclaration } from "@cloudroom/plugin-sdk";
+import { aiServiceAlreadyRegisteredMessage } from "@cloudroom/plugin-sdk/internal/host-policy";
 
 export interface AiServiceCallOptions {
   hostId: string;

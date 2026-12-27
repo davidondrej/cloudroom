@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { useNavigate } from "react-router";
+import { getSettingsSectionRoutePath } from "@/components/settings/settings-sections";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useSystemVersion } from "@/hooks/queries/system-queries";
 import { useDesktopUpdate, useInstallDesktopUpdate } from "@/hooks/queries/cloudroom-queries";
@@ -8,6 +10,7 @@ export function CloudroomVersionMark() {
   const app = getRoomDesktopInfo()?.version;
   const live = useSystemVersion().data?.desktopVersion;
   const [server, setServer] = useState<string>();
+  const navigate = useNavigate();
   if (live && server === undefined) setServer(live);
   if (app === undefined || app.length === 0) {
     return null;
@@ -16,7 +19,14 @@ export function CloudroomVersionMark() {
   return (
     <div className="pointer-events-none fixed right-2 bottom-1 z-[48] select-none text-[9px] leading-none text-neutral-500">
       <DesktopUpdateNote />
-      {server && server !== app ? `server ${server} · app ${app}` : app}
+      <button
+        type="button"
+        title="Open changelog"
+        className="pointer-events-auto cursor-pointer transition-colors hover:text-foreground"
+        onClick={() => void navigate(getSettingsSectionRoutePath("changelog"))}
+      >
+        {server && server !== app ? `server ${server} · app ${app}` : app}
+      </button>
     </div>
   );
 }

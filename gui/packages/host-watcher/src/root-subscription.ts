@@ -10,7 +10,9 @@ import { pathExists } from "./path-exists.js";
 import { isRescanRequiredMessage } from "./watch-recovery.js";
 import {
   describeSubscribeFailure,
+  isWatchLimitMessage,
   toWatchErrorMessage,
+  WATCH_LIMIT_RETRY_DELAY_MS,
 } from "./watch-error.js";
 
 export type { ParcelWatcherEventBatch } from "./parcel-watcher-backend.js";
@@ -88,7 +90,7 @@ export class RootSubscription {
     this.args.onWatchError(message);
   }
 
-  private scheduleRetry(): void {
+  private scheduleRetry(watchLimitReached = false): void {
     if (
       this.disposed ||
       this.retryTimer !== null ||
@@ -102,21 +104,27 @@ export class RootSubscription {
         this.retryTimer = null;
         this.start();
       },
-      calculateExponentialBackoffDelay({
-        attempt: this.retryAttempt,
-        baseDelayMs: this.args.retryDelayMs,
-        maxDelayMs: this.args.maxRetryDelayMs,
-      }),
+      watchLimitReached
+        ? WATCH_LIMIT_RETRY_DELAY_MS
+        : calculateExponentialBackoffDelay({
+            attempt: this.retryAttempt,
+            baseDelayMs: this.args.retryDelayMs,
+            maxDelayMs: this.args.maxRetryDelayMs,
+          }),
     );
   }
 
-  private handleRecoverableSubscriptionFailure(): void {
+  private handleRecoverableSubscriptionFailure(message: string): void {
     if (this.subscription !== null) {
       const subscription = this.subscription;
       this.subscription = null;
       this.stopSubscription(subscription);
     }
-    this.scheduleRetry();
+    const watchLimitReached = isWatchLimitMessage(message);
+    if (watchLimitReached) {
+      this.reportWatchError(describeSubscribeFailure(message));
+    }
+    this.scheduleRetry(watchLimitReached);
   }
 
   private async startAsync(signal: AbortSignal): Promise<void> {
@@ -150,7 +158,7 @@ export class RootSubscription {
               recoverableFailureObserved = true;
               this.recoveryPending = true;
               this.args.onDroppedEvents();
-              this.handleRecoverableSubscriptionFailure();
+              this.handleRecoverableSubscriptionFailure(message);
               return;
             }
             terminalFailureObserved = true;
@@ -189,10 +197,9 @@ export class RootSubscription {
       if (this.disposed) {
         return;
       }
-      this.reportWatchError(
-        describeSubscribeFailure(toWatchErrorMessage(error)),
-      );
-      this.scheduleRetry();
+      const message = toWatchErrorMessage(error);
+      this.reportWatchError(describeSubscribeFailure(message));
+      this.scheduleRetry(isWatchLimitMessage(message));
     }
   }
 }

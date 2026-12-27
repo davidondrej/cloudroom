@@ -1,9 +1,9 @@
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   MessageDispatchHookContext,
   MessageDispatchHookDecision,
   PluginTurnFailedEvent,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   STABLE_STEPS_MS,
   createInternetMonitor,
@@ -22,8 +22,17 @@ export const MAX_WAIT_MS = 6 * 60 * 60 * 1_000;
 export const REASK_MS = 60_000;
 export const GAVE_UP_MESSAGE =
   "No internet for 6 hours, so Cloudroom stopped waiting. Press Send now to retry.";
-/** The same cap as Provider retry: the original attempt plus four retries. */
+/**
+ * This plugin's own budget: the attempt that failed on the network plus four
+ * retries of its own in a row. Provider retry's plan-limit and overload
+ * retries don't count against it (#2366).
+ */
 const MAX_ATTEMPTS = 5;
+/**
+ * A cap on the turn's total attempts, which rides the turn and survives a
+ * restart that forgets this plugin's own count: Provider retry's 5, then 4 here.
+ */
+const MAX_TOTAL_ATTEMPTS = 2 * MAX_ATTEMPTS - 1;
 /**
  * A retry first waits on the clock for a moment. An attempt made right away is
  * inline, with no queued row yet, so the hook could not tell it is ours.
@@ -37,8 +46,11 @@ const MAYBE_NETWORK = new Set(["stream-disconnected", "too-many-failed-attempts"
 
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
 type FailureInfo = PluginTurnFailedEvent["errorInfo"];
+type RetryPayload = Extract<QueuedRow["payload"], { kind: "retry" }>;
 
-function isNetworkRetry(row: QueuedRow): boolean {
+function isNetworkRetry(
+  row: QueuedRow,
+): row is QueuedRow & { payload: RetryPayload } {
   return (
     row.payload.kind === "retry" && row.payload.reason === NETWORK_RETRY_REASON
   );
@@ -113,7 +125,7 @@ export function createDispatchPolicy(
 }
 
 export default function plugin(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   options: { probe?: () => Promise<boolean> } = {},
 ): void {
   const probe = options.probe ?? probeInternet;
@@ -144,10 +156,37 @@ export default function plugin(
       });
   }
 
+  // Per thread: this plugin's retries in a row, and the last one's attempt.
+  // Kept only while its retry is queued or running: every failure, Stop, or
+  // removed retry row ends it. A restart forgets it; MAX_TOTAL_ATTEMPTS still
+  // caps the turn.
+  const ownRetries = new Map<string, { attempt: number; count: number }>();
+  room.events.on("message.cancelled", ({ entry }) => {
+    if (isNetworkRetry(entry)) ownRetries.delete(entry.threadId);
+  });
+  for (const name of [
+    "thread.idle",
+    "thread.archived",
+    "thread.deleted",
+  ] as const) {
+    room.events.on(name, ({ thread }) => void ownRetries.delete(thread.id));
+  }
+
   room.events.on("turn.failed", async (event) => {
+    const mine = ownRetries.get(event.threadId);
+    ownRetries.delete(event.threadId);
+    // An attempt below this plugin's last retry is a newer turn.
+    const retried =
+      mine !== undefined && event.attemptNumber >= mine.attempt
+        ? mine.count
+        : 0;
     const kind = networkFailureKind(event.errorInfo);
     if (kind === null) return;
-    if (event.turnStartedBeforeBoot || event.attemptNumber >= MAX_ATTEMPTS) {
+    if (
+      event.turnStartedBeforeBoot ||
+      retried >= MAX_ATTEMPTS - 1 ||
+      event.attemptNumber >= MAX_TOTAL_ATTEMPTS
+    ) {
       return;
     }
     try {
@@ -156,12 +195,13 @@ export default function plugin(
       if (thread.executionTarget === "cloud") return;
       if (kind === "maybe" && (proxied || (await probe()))) return;
       if (!proxied) monitor.reportNetworkFailure();
-      await room.sdk.threads.retry({
+      const { attempt } = await room.sdk.threads.retry({
         threadId: event.threadId,
         turnRequestId: event.requestId,
         sendAt: Date.now() + RETRY_DELAY_MS,
         reason: NETWORK_RETRY_REASON,
       });
+      ownRetries.set(event.threadId, { attempt, count: retried + 1 });
     } catch (error) {
       room.log.debug(
         `Network retry not scheduled for ${event.threadId}: ${errorText(error)}`,
@@ -176,14 +216,14 @@ export default function plugin(
       {
         name: "status",
         summary: "Show the internet state and threads waiting for it",
-        usage: "bb internet-watch status [--json]",
+        usage: "room-cli internet-watch status [--json]",
       },
     ],
     async run(argv) {
       if (argv[0] !== "status") {
         return {
           exitCode: 2,
-          stderr: "Usage: bb internet-watch status [--json]\n",
+          stderr: "Usage: room-cli internet-watch status [--json]\n",
         };
       }
       const rows = await room.sdk.threads.queue.list({});

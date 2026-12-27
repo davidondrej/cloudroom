@@ -7,7 +7,8 @@ editingNotes: Keep only sender identity in the prefix; reply instructions cause 
 variables:
   senderThreadId: The thread ID that sent the message.
   messageText: The original message text sent by the agent.
+  senderNote?: Set by the server for a sender the user trusts, such as their Director. Starts with `; `.
 ---
-[message from thread:{{senderThreadId}}]
+[message from thread:{{senderThreadId}}{{senderNote}}]
 
 {{messageText}}

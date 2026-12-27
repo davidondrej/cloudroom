@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import type { MachineExecutor } from "@get-bb/plugin-sdk";
+import type { MachineExecutor } from "@cloudroom/plugin-sdk";
 
 export const SSH_CONNECTION_FAILED_EXIT_CODE = 255;
 

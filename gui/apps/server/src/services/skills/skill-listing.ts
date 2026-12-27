@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getAppSettings } from "@cloudroom/db";
 import type { DiscoveredSkill, SkillRootKind } from "@cloudroom/host-daemon-contract";
 import type {
   SkillProvider,
@@ -36,9 +37,9 @@ const SERVER_SKILL_FILE_LIMIT = 200;
 const SERVER_SKILL_CONTENT_LIMIT_BYTES = 25 * 1024 * 1024;
 
 const SKILL_SCOPE_ORDER: readonly SkillScope[] = [
-  "bb-project",
-  "bb-user",
-  "bb-builtin",
+  "room-project",
+  "room-user",
+  "room-builtin",
   "shared-project",
   "shared-user",
   "provider-project",
@@ -68,12 +69,12 @@ export function mapSkillScope(
   filePath: string,
 ): MappedScope {
   switch (rootKind) {
-    case "bb-project":
-      return { scope: "bb-project", provider: null, manageable: true };
-    case "bb-data-dir":
-      return { scope: "bb-user", provider: null, manageable: true };
-    case "bb-builtin":
-      return { scope: "bb-builtin", provider: null, manageable: false };
+    case "room-project":
+      return { scope: "room-project", provider: null, manageable: true };
+    case "room-data-dir":
+      return { scope: "room-user", provider: null, manageable: true };
+    case "room-builtin":
+      return { scope: "room-builtin", provider: null, manageable: false };
     case "provider-project":
       return { scope: "provider-project", provider, manageable: true };
     case "provider-user":
@@ -158,6 +159,7 @@ function skillId(identitySeed: string, logicalPath: string): string {
 function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
   return resolveServerOwnedSkillCatalogEntries({
     builtinSkillsRootPath: null,
+    includeTreeHash: false,
     userSkillsRootPath: deps.config.userSkillsRootPath,
     logger: deps.logger,
     skillTreeRegistry: deps.skillTreeRegistry,
@@ -170,11 +172,11 @@ function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
       );
       const logicalPath = `${runtimeSource.name}/${runtimeSource.entryPath}`;
       return {
-        id: skillId("bb-data-dir", logicalPath),
+        id: skillId("room-data-dir", logicalPath),
         name: runtimeSource.name,
         description: runtimeSource.description,
         provider: null,
-        scope: "bb-user",
+        scope: "room-user",
         pluginId: null,
         filePath: path.join(rootPath, runtimeSource.entryPath),
         manageable: true,
@@ -200,14 +202,14 @@ function listRoomPluginSkills(deps: AppDeps): SkillSummary[] {
       return {
         id: skillId(
           provenance.kind === "builtin"
-            ? "bb-builtin"
+            ? "room-builtin"
             : `bb-plugin:${provenance.pluginId}`,
           logicalPath,
         ),
         name: runtimeSource.name,
         description: runtimeSource.description,
         provider: null,
-        scope: provenance.kind === "builtin" ? "bb-builtin" : "plugin",
+        scope: provenance.kind === "builtin" ? "room-builtin" : "plugin",
         pluginId: provenance.kind === "builtin" ? null : provenance.pluginId,
         filePath: path.join(rootPath, runtimeSource.entryPath),
         manageable: false,
@@ -222,8 +224,11 @@ export async function listProjectSkills(
   deps: AppDeps,
   args: { workspace: CommandWorkspace },
 ): Promise<SkillSummary[]> {
+  // Agents removed in Settings (ADR 0327) leave My Skills too: their leftover skill folders are not the user's skills.
+  const removed = new Set(getAppSettings(deps.db).hiddenProviderIds);
   const skillProviders = deps.providerRegistry
     .list()
+    .filter((registration) => !removed.has(registration.info.id))
     .filter(providerHasNativeRootSurface);
   const [perProvider, sharedSkills] = await Promise.all([
     Promise.all(
@@ -261,14 +266,14 @@ function isServerOwnedSkill(deps: AppDeps, skill: SkillSummary): boolean {
   ) {
     return true;
   }
-  if (skill.scope === "bb-user") {
+  if (skill.scope === "room-user") {
     return (
       path.dirname(skillDirectoryPath) ===
       deps.config.userSkillsRootPath
     );
   }
   return (
-    skill.scope === "bb-builtin" &&
+    skill.scope === "room-builtin" &&
     (path.dirname(skillDirectoryPath) === deps.config.builtinSkillsRootPath ||
       path.dirname(skillDirectoryPath) ===
         resolveSharedBuiltinSkillsRootPath(deps.config.builtinSkillsRootPath))
@@ -477,14 +482,14 @@ export async function writeProjectSkill(
       "Bundled skills cannot be edited in Cloudroom",
     );
   }
-  if (editableScope.data === "bb-project" && args.workspace.cwd === null) {
+  if (editableScope.data === "room-project" && args.workspace.cwd === null) {
     throw new ApiError(
       409,
       "invalid_request",
       "No workspace resolved for this project's skills",
     );
   }
-  if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {
+  if (editableScope.data === "room-user" && isServerOwnedSkill(deps, skill)) {
     const skillFilePath = await resolveServerSkillFile(skill, SKILL_FILE_NAME);
     const currentContents = await fs.readFile(skillFilePath);
     const currentRevision = createHash("sha256")
@@ -494,7 +499,7 @@ export async function writeProjectSkill(
       throw new ApiError(409, "conflict", "Skill changed before it was saved");
     }
     const currentMode = (await fs.stat(skillFilePath)).mode & 0o777;
-    const temporaryPath = `${skillFilePath}.bb-write-${randomUUID()}`;
+    const temporaryPath = `${skillFilePath}.room-write-${randomUUID()}`;
     try {
       const handle = await fs.open(temporaryPath, "wx", currentMode);
       try {
@@ -521,7 +526,7 @@ export async function writeProjectSkill(
     const revision = createHash("sha256").update(args.content).digest("hex");
     return { filePath: skillFilePath, revision };
   }
-  if (editableScope.data !== "bb-user" && editableScope.data !== "bb-project") {
+  if (editableScope.data !== "room-user" && editableScope.data !== "room-project") {
     const result = await callHostOnlineRpcForWork(deps, {
       hostId: args.workspace.hostId,
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -574,14 +579,14 @@ export async function deleteProjectSkill(
       "Bundled skills cannot be deleted in Cloudroom",
     );
   }
-  if (editableScope.data === "bb-project" && args.workspace.cwd === null) {
+  if (editableScope.data === "room-project" && args.workspace.cwd === null) {
     throw new ApiError(
       409,
       "invalid_request",
       "No workspace resolved for this project's skills",
     );
   }
-  if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {
+  if (editableScope.data === "room-user" && isServerOwnedSkill(deps, skill)) {
     const skillsRootPath = deps.config.userSkillsRootPath;
     const skillDirectoryPath = path.dirname(skill.filePath);
     const [realRootPath, realSkillPath] = await Promise.all([
@@ -611,7 +616,7 @@ export async function deleteProjectSkill(
   }
   let daemonName = skill.name;
   let rootPath: string | null = null;
-  if (editableScope.data !== "bb-user" && editableScope.data !== "bb-project") {
+  if (editableScope.data !== "room-user" && editableScope.data !== "room-project") {
     const skillDirPath = hostPathDirname(skill.filePath);
     daemonName = hostPathBasename(skillDirPath);
     rootPath = hostPathDirname(skillDirPath);

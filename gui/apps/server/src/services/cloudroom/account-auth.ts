@@ -3,14 +3,16 @@ import { rm } from "node:fs/promises";
 import { z } from "zod";
 import { cloudLoginName, cloudLoginProvider, COMPUTER, COMPUTER_TITLE, type CloudLoginProvider } from "@cloudroom/domain";
 import { findCliExecutable } from "@cloudroom/process-utils";
+import { CLOUDROOM_INFERENCE_PROVIDERS, syncAllLocalCloudroomInferenceConfigs } from "@cloudroom/process-utils/cloudroom-inference";
 import { ApiError } from "../../errors.js";
-import type { LoggedWorkSessionDeps } from "../../types.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { ACCOUNT_CHANGED } from "./claude-token.js";
 import { authRequiredMessages, CloudroomClient, CloudroomConnectionError, CloudroomError, type CodexAuthStatus } from "./client.js";
 import { stopPreviews } from "./previews.js";
 import {
   accountSchema,
   connectionSchema,
+  devProdSyncBlocked,
   HOSTED_WEBSITE,
   ownerOf,
   publicError,
@@ -25,15 +27,15 @@ import {
   cursorKeyRejected,
   macCodexDigest,
   macCodexLogin,
-  macCodexLoginExpired,
+  macCodexLoginWorks,
   macCursorLogin,
   revokeDesktopToken,
   sandboxThread,
-  startMacCodexLogin,
 } from "./sandboxes.js";
 import { cliPlace, reportAgentConnect } from "./setup-telemetry.js";
+import { markEndedByWebsite } from "./signed-out.js";
 import { binding, bindings, stampBindings } from "./store.js";
-import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCopyMacLogin, skillInCloud, stopSync } from "./sync.js";
+import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCloudSkills, setCopyMacLogin, skillInCloud, stopSync, withCloudSkillChange } from "./sync.js";
 
 export interface AuthHooks {
   start: () => void;
@@ -51,14 +53,24 @@ export class CloudAccountAuth {
   private signInCopyAt = 0;
   /** The Mac Codex login last resent after a Cloud refusal: each one is tried once, then only a new sign-in helps. */
   private codexTried: string | null = null;
-  private healingCodex = false;
+  private healingCodex = 0;
+  /** This Mac's Codex login is on its way to Cloud: a waiting thread shows that before it offers Sign in. */
+  get codexHealing(): boolean { return this.healingCodex > Date.now(); }
+  private skillSyncTimer: ReturnType<typeof setTimeout> | null = null;
   /** A Codex sign-in started here on the cloud VM (not a sandbox), so the status that sees it connected resumes. */
   private codexSigningIn = false;
   private loopLogins: { at: number; counts: Partial<Record<CloudLoginProvider, number>> } | null = null;
 
   constructor(private readonly rt: CloudRuntime, private readonly hooks: AuthHooks) {}
 
-  resetOnStop(): void { this.claudeConnected = null; }
+  resetOnStop(): void {
+    this.claudeConnected = null;
+    this.rt.codexAccounts.cancelBrowserSignIn();
+    if (this.skillSyncTimer) {
+      clearTimeout(this.skillSyncTimer);
+      this.skillSyncTimer = null;
+    }
+  }
 
   async beforeWake(): Promise<void> {
     void this.uploadMacConfig();
@@ -71,7 +83,7 @@ export class CloudAccountAuth {
   async copyPiSetup(client: CloudroomClient, sandbox: boolean): Promise<void> {
     if (!sandbox) return importPiLogin(this.rt.host.deps);
     try {
-      if (await copyLogins(this.rt.host.deps) !== true) return;
+      if (await copyLogins(this.rt.host.deps) !== true || await this.devProdSyncBlocked()) return;
       const setup = await macPiSetup(this.rt.host.deps);
       if (setup) await client.piSetup(setup);
     } catch (error) {
@@ -131,14 +143,26 @@ export class CloudAccountAuth {
         ...(account && existing?.account?.id === account.id && existing.url === connection?.url ? { onboarding: existing.onboarding } : {}),
       });
       // Again once the new account is saved, so a request the old one sent during the save can't fill its state (#1940).
-      if (previousAccount) this.rt.sandboxes.reset();
+      // After a sign-out too, or waits from wakes that failed meanwhile hold its messages for up to 5 minutes.
+      if (previousAccount || !existing?.sandboxToken) this.rt.sandboxes.reset();
       if (signal?.aborted) {
         if (existing) await this.rt.saveConnection(existing); else await rm(this.rt.connectionPath, { force: true });
         if (existing?.token || existing?.sandboxToken) this.hooks.start();
         signal.throwIfAborted();
       }
       this.hooks.start();
+      this.invalidateInferenceCatalogs();
     });
+  }
+
+  private invalidateInferenceCatalogs(): void {
+    const primaryHostId = readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir });
+    if (!primaryHostId) return;
+    const catalogs = (this.rt.host.deps as { lifecycleDedupers?: { providerModelCatalogs: { markProviderStale(hostId: string, providerId: string): void } } }).lifecycleDedupers?.providerModelCatalogs;
+    if (!catalogs) return;
+    for (const providerId of CLOUDROOM_INFERENCE_PROVIDERS) {
+      catalogs.markProviderStale(primaryHostId, providerId);
+    }
   }
 
   /** Signs out. `refused` is a token the website just refused as signed out (a password reset, say): the app then
@@ -157,6 +181,7 @@ export class CloudAccountAuth {
       if (saved) {
         const { token: _token, gateToken: _gateToken, sandboxToken, ...binding } = saved;
         await this.rt.saveConnection(binding);
+        await markEndedByWebsite(this.rt, refused !== undefined);
         // A refused token is already gone from the website.
         if (!refused && sandboxToken && saved.account) {
           revokeDesktopToken({ website: saved.websiteUrl ?? HOSTED_WEBSITE, userId: saved.account.id, token: sandboxToken });
@@ -165,6 +190,8 @@ export class CloudAccountAuth {
       this.rt.sandboxes.reset();
       this.rt.codexAccounts.reset();
       await this.rt.sandboxes.removeDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be removed from this Mac", error));
+      await syncAllLocalCloudroomInferenceConfigs(null).catch(() => {});
+      this.invalidateInferenceCatalogs();
       await stopSync(this.rt.host.deps);
     });
   }
@@ -177,22 +204,65 @@ export class CloudAccountAuth {
     return { state: logins[name] ? "connected" : "missing", email: null, plan: null, message: null, login_id: null, verification_url: null, user_code: null };
   }
 
+  async devProdSyncBlocked(): Promise<boolean> {
+    if (!this.rt.host.config.isDevelopment) return false;
+    return devProdSyncBlocked(true, (await this.rt.sandboxes.account())?.website);
+  }
+
   async uploadMacConfig(): Promise<void> {
-    if (!await this.rt.sandboxMode()) return;
+    try {
+      if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+    } catch {
+      return; // An unreadable cloudroom.json, every 1.5 s and never awaited: skipped, not fatal. syncLogins logs it (#3947).
+    }
     await Promise.all([
       this.rt.sandboxes.copyMacConfig(skillInCloud(await cloudSkills(this.rt.host.deps))).catch((error) => this.rt.host.warn("Skills could not be copied to cloud sandboxes", error)),
       this.rt.sandboxes.refreshMacMcp().catch((error) => this.rt.host.warn("MCP servers could not be copied to cloud sandboxes", error)),
     ]);
   }
 
+  /** Enables a newly added skill for Cloud and schedules a debounced push to awake sandboxes.
+   *  Returns the owning computer name when another computer owns Cloud skills for this account. */
+  async syncSkillNow(name: string): Promise<{ skippedOwner: string | null }> {
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) {
+      return { skippedOwner: null };
+    }
+    const owner = this.rt.sandboxes.configOwner;
+    const me = await this.rt.sandboxes.computerIdentity();
+    if (owner && me && owner.id !== me.id) {
+      return { skippedOwner: owner.name };
+    }
+    await withCloudSkillChange(async () => {
+      const current = await cloudSkills(this.rt.host.deps);
+      if (!skillInCloud(current)(name)) {
+        current.chosen[name] = true;
+        await setCloudSkills(this.rt.host.deps, current);
+      }
+    });
+    if (this.skillSyncTimer) clearTimeout(this.skillSyncTimer);
+    this.skillSyncTimer = setTimeout(() => {
+      this.skillSyncTimer = null;
+      void cloudSkills(this.rt.host.deps)
+        .then((choice) => this.rt.sandboxes.copyMacConfig(skillInCloud(choice), true))
+        .catch((error: unknown) => this.rt.host.warn("Added skill could not be copied to cloud sandboxes", error));
+    }, 2_000);
+    this.skillSyncTimer.unref?.();
+    return { skippedOwner: null };
+  }
+
   /** Copies logins both ways when the user allowed it (ADRs 0130, 0175), and the DeepAPI key to this Mac
-   *  (ADR 20261111-214204). Only the Mac → cloud copy is awaited. */
+   *  (ADR 20261111-214204). Only the Mac → cloud copy is awaited. Never throws: most callers don't wait for it, so an
+   *  unreadable cloudroom.json would crash the server (#3947). A wake still fails on its own read, with the clear error. */
   async syncLogins(cloudChanged = false): Promise<void> {
-    if (!await this.rt.sandboxMode()) return;
-    void this.rt.sandboxes.copyDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be copied to this Mac", error));
-    if (await copyLogins(this.rt.host.deps) !== true) return;
-    void this.rt.sandboxes.copyCloudLogins(cloudChanged).catch((error) => this.rt.host.warn("Cloud logins could not be copied to this Mac", error));
-    await this.rt.sandboxes.copyMacLogins().catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
+    try {
+      if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+      void this.rt.sandboxes.copyDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be copied to this Mac", error));
+      if (await copyLogins(this.rt.host.deps) !== true) return;
+      void this.rt.sandboxes.copyCloudLogins(cloudChanged).catch((error) => this.rt.host.warn("Cloud logins could not be copied to this Mac", error));
+      await this.rt.sandboxes.copyMacLogins().catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
+    } catch (error) {
+      this.rt.host.warn("Logins could not be copied", error);
+    }
   }
 
   resetSignInCopy(): void {
@@ -205,7 +275,7 @@ export class CloudAccountAuth {
   async copyLoginsNow(): Promise<void> {
     if (Date.now() - this.signInCopyAt < 60_000) return;
     this.signInCopyAt = Date.now();
-    if (!await this.rt.sandboxMode() || await copyLogins(this.rt.host.deps) !== true) return;
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked() || await copyLogins(this.rt.host.deps) !== true) return;
     await this.rt.sandboxes.copyMacLogins(true).catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
   }
 
@@ -257,9 +327,12 @@ export class CloudAccountAuth {
     const digest = await macCodexDigest();
     if (!digest || digest === this.codexTried) return false;
     if (!await this.rt.newThreadsInSandboxes() || await copyLogins(this.rt.host.deps) !== true) return false;
+    const account = await this.rt.sandboxes.account();
+    if (!account) return false;
     this.codexTried = digest;
-    if (await macCodexLoginExpired()) return false;
-    const sent = await this.rt.sandboxes.resendMacCodexLogin();
+    if (!await macCodexLoginWorks()) return false;
+    if ((await this.rt.sandboxes.account())?.userId !== account.userId) return false;
+    const sent = await this.rt.sandboxes.resendMacCodexLogin(account.userId);
     if (sent) this.codexTried = sent;
     return Boolean(sent);
   }
@@ -267,19 +340,24 @@ export class CloudAccountAuth {
   /** Self-heal: when Cloud refuses Codex, resend this Mac's working login and continue the waiting starts, with no click.
    *  Skipped while Cloud uses a website Codex account: only the website renews those (ADR 0195). */
   healCodex(): void {
-    if (this.healingCodex) return;
-    this.healingCodex = true;
+    if (this.codexHealing) return;
+    this.healingCodex = Date.now() + 30_000;
     void (async () => {
       const digest = await macCodexDigest();
-      if (!digest || digest === this.codexTried || await this.rt.codexAccounts.selected()) return;
-      if (await this.resendMacCodex()) this.codexFixed();
-    })().catch((error) => this.rt.host.warn("This Mac's Codex login could not be resent to Cloud", error)).finally(() => { this.healingCodex = false; });
+      if (!digest || digest === this.codexTried || await this.rt.codexAccounts.selected() || !await this.resendMacCodex()) this.healingCodex = 0;
+      else this.codexFixed();
+    })().catch((error) => { this.healingCodex = 0; this.rt.host.warn("This Mac's Codex login could not be resent to Cloud", error); });
   }
 
   /** Codex works in Cloud again: waiting starts continue, and the banner asks the website about paused loops again. */
   private codexFixed(): void {
     this.loopLogins = null;
+    this.rt.sandboxes.invalidateAutomations();
     this.resumeStarts("codex");
+    // Core goes on with a thread the old login paused, but a sleeping one must wake to get the new login.
+    for (const { threadId, queuePaused } of bindings(this.rt.host.db)) {
+      if (queuePaused && this.rt.threadStates.get(threadId)?.loginPaused) void this.rt.wakeAhead(threadId, "thread_view", false).catch(() => {});
+    }
   }
 
   /** Cloud loops the website paused because an agent's Cloud login was refused. Read at most every 15 minutes. */
@@ -295,14 +373,16 @@ export class CloudAccountAuth {
         last_run_at: z.string().nullable().catch(null),
         created_at: z.string().catch(""),
       }).passthrough()),
-    }).safeParse(await this.rt.sandboxes.automations({ action: "list" }).catch(() => null));
+    }).safeParse(await this.rt.sandboxes.automations({ action: "list" }, { cached: true }).catch(() => null));
     if (!listed.success) return last;
     const counts: Partial<Record<CloudLoginProvider, number>> = {};
     for (const loop of listed.data.automations) {
       const paused = !loop.enabled && /^Paused after \d+ failed runs\./.test(loop.last_error ?? "");
+      // A loop the website skips while its agent's login is rejected ("Skipped: Claude Code disconnected in Cloud.") counts too.
+      const skipped = loop.enabled && (loop.last_error ?? "").startsWith("Skipped: ");
       // Like the sidebar's paused label: pauses older than a week stay quiet.
       const recent = now - Date.parse(loop.last_run_at ?? loop.created_at) < 7 * 86_400_000;
-      const provider = paused && recent ? cloudLoginProvider((loop.last_error ?? "").replace(/^Paused after \d+ failed runs\.\s*(?:Last error: |The last run failed: )?/, "")) : null;
+      const provider = (paused || skipped) && recent ? cloudLoginProvider((loop.last_error ?? "").replace(/^(?:Skipped: |Paused after \d+ failed runs\.\s*(?:Last error: |The last run failed: )?)/, "")) : null;
       if (provider) counts[provider] = (counts[provider] ?? 0) + 1;
     }
     if (this.loopLogins.at === now) this.loopLogins = { at: now, counts };
@@ -372,15 +452,15 @@ export class CloudAccountAuth {
 
   async antigravityLogin(input: Record<string, unknown>) {
     const result = await this.rt.sandboxes.antigravityLogin(input);
-    if (result.connected && (input.action === "complete" || input.action === "key")) {
+    if (result.connected && (input.action === "complete" || input.action === "key" || input.action === "sync")) {
       this.loopLogins = null;
       this.resumeStarts("acp-antigravity");
     }
     return result;
   }
 
-  async cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string) {
-    const status = await this.cursorAuthStatus(action, requestId, apiKey);
+  async cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string, follow = false) {
+    const status = await this.cursorAuthStatus(action, requestId, apiKey, follow);
     // A new Cursor login: the starts that waited for it continue by themselves.
     if (status.state === "connected" && (action === "login" || action === "key")) {
       this.loopLogins = null;
@@ -389,21 +469,24 @@ export class CloudAccountAuth {
     return status;
   }
 
-  private async cursorAuthStatus(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string) {
+  private async cursorAuthStatus(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string, follow = false) {
     const sandbox = await this.sandboxLogin("cursor");
     if (sandbox) {
       // Signing in copies this Mac's Cursor login; clicking is the consent, even when automatic copying is off.
       if (action === "login") {
+        if (!follow) await markLogin(this.rt.host.deps, "cursor", null);
+        const only = await this.rt.sandboxes.bindLogin();
         const login = await macCursorLogin();
         if (!login) throw new ApiError(409, "cursor_auth_required", `Cursor is not signed in on this ${COMPUTER}. Run \`cursor-agent login\` in your terminal, then click Sign in with Cursor again, or use a Cursor API key.`);
-        await this.rt.sandboxes.saveLogin("cursor", login);
+        if (!await this.rt.sandboxes.saveLogin("cursor", login, only, follow)) return sandbox;
         return { ...sandbox, state: "connected" as const };
       }
       if (action !== "key") return sandbox.state === "connected" ? sandbox : { ...sandbox, message: `Cloud threads use this ${COMPUTER}'s Cursor login, or a Cursor user API key.` };
       const key = apiKey?.trim() ?? "";
       if (!/^[\x21-\x7e]{1,4096}$/.test(key)) throw new ApiError(400, "invalid_request", "Enter a valid Cursor API key.");
       if (await cursorKeyRejected(key)) throw new ApiError(400, "invalid_request", "Cursor says this API key is invalid. Check it and try again.");
-      await this.rt.sandboxes.saveLogin("cursor", JSON.stringify({ apiKey: key }));
+      if (!follow) await markLogin(this.rt.host.deps, "cursor", null);
+      if (!await this.rt.sandboxes.saveLogin("cursor", JSON.stringify({ apiKey: key }), undefined, follow)) return sandbox;
       if ((await this.rt.savedConnection())?.token) await this.vmCursorAuth(action, requestId, key).catch((error) => this.rt.host.warn("Cursor could not be connected on the VM", error));
       return { ...sandbox, state: "connected" as const };
     }
@@ -412,15 +495,16 @@ export class CloudAccountAuth {
 
   /** The Accounts plugin's Cursor account in use: its key becomes the Cloud login, and this Mac's own Cursor login stops
    *  copying over it. `null` (This Mac) copies this Mac's login again, and fails when it has none. */
-  cursorAccount(requestId: string, apiKey: string | null) {
+  cursorAccount(requestId: string, apiKey: string | null, follow = false) {
     return this.rt.sandboxes.withLogins(async () => {
       if (apiKey === null) {
         if (!await macCursorLogin()) throw new ApiError(409, "cursor_auth_required", `Cursor is not signed in on this ${COMPUTER}. Run \`cursor-agent login\`, then pick This ${COMPUTER_TITLE} again.`);
-        await setCopyMacLogin(this.rt.host.deps, "cursor", true);
-        return this.cursorAuth("login", requestId);
+        const status = await this.cursorAuth("login", requestId, undefined, follow);
+        if (status.state === "connected") await setCopyMacLogin(this.rt.host.deps, "cursor", true);
+        return status;
       }
-      const status = await this.cursorAuth("key", requestId, apiKey);
-      await setCopyMacLogin(this.rt.host.deps, "cursor", false);
+      const status = await this.cursorAuth("key", requestId, apiKey, follow);
+      if (status.state === "connected") await setCopyMacLogin(this.rt.host.deps, "cursor", false);
       return status;
     });
   }
@@ -448,35 +532,105 @@ export class CloudAccountAuth {
     const sandbox = await this.sandboxLogin("codex");
     if (sandbox) {
       let copied = false;
-      if (action === "cancel") cancelMacCodexLogin();
+      if (action === "cancel") {
+        this.rt.codexAccounts.cancelBrowserSignIn();
+        cancelMacCodexLogin();
+      }
       if (action === "login") {
         await markLogin(this.rt.host.deps, "codex", null);
-        const account = sandbox.state === "connected" ? await this.rt.codexAccounts.selected() : null;
-        if (account) throw new ApiError(409, "codex_account_rejected", `Cloud uses your Codex account ${account}. Sign in to it again with Add in Settings → Agents → Codex, or pick This ${COMPUTER_TITLE} there.`);
-        if (await copyLogins(this.rt.host.deps) !== true) {
-          reportAgentConnect("codex", "failed", { code: "copy_logins_off" });
-          throw new ApiError(409, "codex_auth_unsupported", `Cloud sandboxes use this ${COMPUTER}'s Codex login. Turn on "Auth my agents in the cloud automatically" in Settings → Cloud, then try again.`);
+        // When Cloud has no Codex login yet and this computer already has a live-verified Codex login with
+        // login copying enabled, reuse it with zero clicks. Otherwise run website-managed browser PKCE OAuth:
+        // no local CLI install, no copy_logins_off dead-end, and central website token renewal (ADR 0195).
+        const canCopyLocal = sandbox.state === "missing"
+          && await copyLogins(this.rt.host.deps) === true
+          && !await this.rt.codexAccounts.selected();
+        if (canCopyLocal && await this.resendMacCodex()) copied = true;
+        else await this.rt.codexAccounts.startBrowserSignIn();
+      }
+      const oauth = this.rt.codexAccounts.browserSignIn();
+      if (oauth && !copied) {
+        if (!oauth.done) {
+          return {
+            ...sandbox,
+            state: "waiting" as const,
+            login_id: "oauth",
+            verification_url: oauth.url,
+            user_code: null,
+            message: "Finish signing in to ChatGPT in your browser.",
+          };
         }
-        // Cloud lacks the login or refused it: resend this Mac's working one (once per login). Otherwise sign in on this
-        // Mac first, then the next status check copies the new login.
-        if (await this.resendMacCodex()) copied = true;
-        else startMacCodexLogin(this.rt.host.deps as LoggedWorkSessionDeps);
+        if (oauth.error) {
+          if (!oauth.reported) {
+            oauth.reported = true;
+            reportAgentConnect("codex", "failed", {
+              code: oauth.errorCode ?? "login_failed",
+              message: oauth.error,
+              ms: Date.now() - oauth.startedAt,
+              cliPlace: "oauth",
+            });
+          }
+          return { ...sandbox, state: "error" as const, message: oauth.error };
+        }
+        if (oauth.cloudSynced) {
+          const status = (await this.sandboxLogin("codex")) ?? sandbox;
+          if (!oauth.reported) {
+            oauth.reported = true;
+            reportAgentConnect("codex", "ok", { ms: Date.now() - oauth.startedAt, cliPlace: "oauth" });
+            this.codexFixed();
+            const localHostId = this.rt.host.config?.dataDir
+              ? readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir })
+              : null;
+            if (localHostId) {
+              this.rt.host.deps.lifecycleDedupers?.providerModelCatalogs.markProviderStale(localHostId, "codex");
+              this.rt.host.deps.hub?.notifyHost(localHostId, ["provider-model-catalog-changed"]);
+            }
+          }
+          return { ...status, state: "connected" as const };
+        }
       }
       const run = macCodexLogin();
-      if (run?.done && !run.error) {
-        await this.rt.sandboxes.copyMacLogins(true);
-        copied = true;
+      let reread = false;
+      // A finished sign-in reaches Cloud once, and only when the user lets Cloudroom copy logins there.
+      const canCopy = !!run?.done && !run.error && !run.cloudCopied && await copyLogins(this.rt.host.deps) === true && !await this.devProdSyncBlocked();
+      // Checked again after the awaits: another status check may have started the upload meanwhile.
+      if (run && canCopy && !run.cloudCopy && !run.cloudCopied) {
+        run.cloudCopy = this.rt.sandboxes.copyMacLogins(true);
+        try {
+          await run.cloudCopy;
+          run.cloudCopied = true;
+          copied = true;
+        } finally {
+          run.cloudCopy = null;
+        }
+      } else if (run?.cloudCopy) {
+        // Another status check is uploading this login: wait for it, so this one doesn't report Codex as missing.
+        await run.cloudCopy.catch(() => {});
+        reread = true;
+      } else if (run?.cloudCopied && sandbox.state !== "connected") {
+        // Another status check finished the upload after this one read Cloud's status.
+        reread = true;
       }
-      const status = copied ? (await this.sandboxLogin("codex"))! : sandbox;
+      const status = copied || reread ? (await this.sandboxLogin("codex"))! : sandbox;
       if (run?.installingSince) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: null, message: null, installing_since: run.installingSince };
       if (run && !run.done) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: run.url, message: "Finish signing in to ChatGPT in your browser." };
-      if (run?.error) {
-        reportAgentConnect("codex", "failed", { code: "login_failed", message: run.error, cliPlace: cliPlace(findCliExecutable("codex")) });
+      // A failed sign-in wins over "connected": Cloud can still hold the old login it refuses. The Keychain hint wins only
+      // after a Cloud Connect: a sign-in started on this computer alone never hides a working Cloud login (#114).
+      if (run?.error && !copied && (run.cloud || !run.keychain)) {
+        if (!run.reported) {
+          run.reported = true;
+          reportAgentConnect("codex", "failed", { code: run.errorCode ?? "login_failed", message: run.error, ms: Date.now() - run.startedAt, cliPlace: cliPlace(findCliExecutable("codex")) });
+        }
         return { ...status, state: "error" as const, message: run.error };
       }
-      if (status.state === "connected" && (action === "login" || run?.done)) reportAgentConnect("codex", "ok", { cliPlace: cliPlace(findCliExecutable("codex")) });
-      // A new login reached Cloud: the starts that waited for it continue by themselves, with no "Continue to task".
-      if (copied && status.state === "connected") this.codexFixed();
+      if (status.state === "connected") {
+        if (action === "login" || (run?.done && !run.error && !run.reported)) {
+          if (run) run.reported = true;
+          reportAgentConnect("codex", "ok", { ms: run ? Date.now() - run.startedAt : null, cliPlace: cliPlace(findCliExecutable("codex")) });
+        }
+        // A new login reached Cloud: the starts that waited for it continue by themselves, with no "Continue to task".
+        if (copied) this.codexFixed();
+        return status;
+      }
       return status;
     }
     try {

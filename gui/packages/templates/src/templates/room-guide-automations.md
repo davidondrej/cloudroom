@@ -23,7 +23,8 @@ run a prompt in a thread; script loops run stored code without model usage.
   room-cli loop settings [--stop-at-limit on|off]
 
 Every loop has a priority, P1 (essential) to P4 (niche): `--priority 1-4` on
-create and update. Loops start at P3, or at their template's.
+create and update. Loops start at P3, or at their template's. A template added
+to another repo later takes the schedule and priority of its other copies.
 
 A fresh-thread Cloud loop gets only the API keys picked with
 `--secrets KEY,.env|none|all` on create and update (`.env` is the project's .env
@@ -33,12 +34,12 @@ Schedules:
 
   --cron <expression> --timezone <iana-timezone>
   --at <iso-date-time>
-  --in <duration>                 For example: 30s, 5m, 2h, or 1d
+  --in <duration>                 For example: 5m, 2h, or 24h
 
 Agent execution:
 
   --prompt <text> --provider <id> --model <model>
-  [--reasoning <none|low|medium|high|xhigh|ultracode|max|ultra>]
+  [--reasoning <none|low|medium|high|xhigh|ultracode|max|ultra|persistent>]
   [--service-tier <default|fast>]
   [--permission-mode <accept-edits|auto|full>]
   [--environment <environment-id|path> | --new-environment worktree]
@@ -48,16 +49,16 @@ Script execution:
 
   --script <inline> | --script-file <path> [--host <name-or-id>]
   [--interpreter <bash|sh|node|python3>]
-  [--timeout <milliseconds>] [--env-json '{"KEY":"value"}']
+  [--timeout <duration>]          For example: 30s or 5m (1s to 15m)
+  [--env-json '{"KEY":"value"}']
 
 `--script-file` reads the file relative to your current directory from the
 thread's environment host, or from the server host outside a thread. Pass
 `--host <name-or-id>` to read from another machine. The plugin stores a private
-copy that runs execute. The copy is a snapshot: edits to the source file do not
+snapshot in its database that runs execute: edits to the source file do not
 apply until you run `update <loopId> --script-file <path>` again;
-`create` and `update` print that exact command. `create`, `update`, and `show`
-print the stored copy path on the `Script:` line (`execution.storedScriptPath`
-with `--json`).
+`create` and `update` print that exact command. `show --json` includes the
+stored source in `execution.script`.
 
 `update` can combine name, schedule, and execution changes, and keeps every
 setting you don't pass. An agent loop accepts any of `--prompt`, `--provider`,

@@ -24,8 +24,7 @@ import {
   CORE_OWN,
   CUT_SHORT,
   feature,
-  noAnswer,
-  staleSandboxAddress,
+  staleOrSilent,
   STALLED,
   type Landed,
 } from "./protocol.js";
@@ -40,6 +39,8 @@ export interface TransferHooks {
 
 /** Coordinates Teleport sandboxes/freezes, project copies, cut-copy recovery, and branch setup. */
 export class CloudTransfers {
+  private readonly releasing = new Map<string, Promise<void>>();
+
   constructor(private readonly rt: CloudRuntime, private readonly hooks: TransferHooks) {}
 
   /** The core a thread's teleport picked, saved as its binding. */
@@ -50,7 +51,7 @@ export class CloudTransfers {
    *  restarts its Core. False when the error isn't one of those, or the teleport isn't going to a sandbox. */
   forgetTeleportSandbox(threadId: string, error: unknown): boolean {
     const sandbox = sandboxThread(this.teleportUrl(threadId));
-    if (!sandbox || !(staleSandboxAddress(error) || (error instanceof CloudroomError && noAnswer(error)))) return false;
+    if (!sandbox || !staleOrSilent(error)) return false;
     this.rt.sandboxes.forget(sandbox);
     return true;
   }
@@ -62,7 +63,7 @@ export class CloudTransfers {
       // Teleported threads get their own sandbox too; this wakes it for the transfer.
       const coreUrl = SANDBOX_PREFIX + sandbox;
       if (threadId) this.rt.state(threadId).teleportUrl = coreUrl;
-      return this.rt.client({ coreUrl } as Binding, true, trigger);
+      return this.rt.client({ coreUrl, threadId } as Binding, true, trigger);
     }
     const connection = await this.rt.connection();
     const saved = threadId ? binding(this.rt.host.db, threadId) : null;
@@ -79,19 +80,49 @@ export class CloudTransfers {
    *  until it lands or lets go. `check` renews it and fails when Core queued a message this computer hasn't seen, which
    *  the move would lose. Older Cores have no freeze: null. */
   async freezeForTeleport(threadId: string, client: CloudroomClient, session: string): Promise<{ id: string; check: () => Promise<void>; end: (release: boolean) => void } | null> {
-    if (!feature(await this.rt.capabilities(client), "cloud_threads")) return null;
-    const id = randomUUID();
-    await client.freeze(session, id).catch((error: unknown) => {
-      // Core may have applied it before the reply failed: let go now, or every try is `moving` for 5 minutes (#1554).
-      void client.freeze(session, id, true).catch(() => {});
+    const failTimeout = (error: unknown): never => {
+      if (error instanceof DOMException && error.name === "AbortError") throw new ApiError(504, "teleport_timeout", "Cloud took too long to respond. The thread stays in Cloud.");
       throw error;
+    };
+    if (!feature(await this.rt.capabilities(client, null, { models: false, signal: AbortSignal.timeout(12_000) }).catch(failTimeout), "cloud_threads")) return null;
+    // A quick retry must not race the previous move's background release.
+    await this.releasing.get(session);
+    const id = randomUUID();
+    let renewing: Promise<void> | undefined;
+    const releaseFreeze = async () => {
+      // A late renewal would take the freeze back for another 5 minutes.
+      if (renewing) await renewing;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await client.freeze(session, id, true);
+        } catch (error) {
+          if (error instanceof CloudroomError && (error.status === 409 || !error.retryable)) return;
+          if (attempt === 2) return this.rt.host.warn("Teleport's freeze could not be released", error, { threadId });
+          await new Promise((resolve) => setTimeout(resolve, attempt ? 1_000 : 250));
+        }
+      }
+    };
+    const releaseInBackground = () => {
+      const pending = releaseFreeze().finally(() => {
+        if (this.releasing.get(session) === pending) this.releasing.delete(session);
+      });
+      this.releasing.set(session, pending);
+    };
+    await client.freeze(session, id).catch((error: unknown) => {
+      // Core may have applied it before the reply failed (#1554). A conflict means we never held it.
+      if (!(error instanceof CloudroomError && error.status === 409)) releaseInBackground();
+      return failTimeout(error);
     });
-    const renew = setInterval(() => void client.freeze(session, id).catch((error: unknown) => this.rt.host.warn("Teleport's freeze could not be renewed", error, { threadId })), 120_000);
+    const renew = setInterval(() => {
+      renewing ??= client.freeze(session, id)
+        .catch((error: unknown) => this.rt.host.warn("Teleport's freeze could not be renewed", error, { threadId }))
+        .finally(() => { renewing = undefined; });
+    }, 120_000);
     renew.unref();
     const check = async () => {
-      await client.freeze(session, id);
+      await client.freeze(session, id).catch(failTimeout);
       // Only another computer's message would be lost; a loop's or Core's own prompt queued there is Core's.
-      const queued = (await client.session(session)).queue;
+      const queued = (await client.session(session).catch(failTimeout)).queue;
       const here = new Set(commands(this.rt.host.db, threadId).map((item) => item.id));
       if (queued.some((request) => !here.has(request) && !CORE_OWN.test(request))) {
         throw new ApiError(409, "teleport_unavailable", "A message for this thread is still waiting in Cloud (sent from another computer, the phone or another agent). Teleport again once it has run. The thread stays in Cloud.");
@@ -102,7 +133,7 @@ export class CloudTransfers {
       check,
       end: (release) => {
         clearInterval(renew);
-        if (release) void client.freeze(session, id, true).catch(() => {});
+        if (release) releaseInBackground();
       },
     };
   }
@@ -110,8 +141,9 @@ export class CloudTransfers {
   /** Each sandbox works on its own branch, named after the thread: room/<name>-<id> (docs/scopes/sandboxes.md).
    *  `create` switches a fresh checkout to it, and says why if it could not; later calls only rename it to match a new
    *  title, before its first push. `onKept` hears of a branch the agent made, which `create` leaves as it is. Once a
-   *  read timeout was asked again, a retry starts only until `retries` aborts, before the copy deadline (#2023). */
-  async ensureBranch(threadId: string, create: boolean, onKept?: (branch: string) => void, retries?: AbortSignal): Promise<string | null> {
+   *  read timeout was asked again, a retry starts only until `retries` aborts, before the copy deadline (#2023).
+   *  `bootstrap`: the `cloudroom/` branch a child's code just made, which the rename also moves. */
+  async ensureBranch(threadId: string, create: boolean, onKept?: (branch: string) => void, retries?: AbortSignal, bootstrap?: string): Promise<string | null> {
     const saved = binding(this.rt.host.db, threadId);
     const thread = this.rt.host.getThread(threadId);
     if (!saved?.sessionId || !thread || sandboxThread(saved.coreUrl) !== threadId) return null;
@@ -147,10 +179,23 @@ export class CloudTransfers {
       // Only the branch Cloudroom's clone or snapshot checked out moves. One the agent made or checked out itself stays,
       // with its commits and any merge in progress (#1370, #1377). With no known default branch, it moves as before.
       const kept = 3;
-      const own = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${base}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
+      const moves = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${base}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
+      // A warm snapshot can hold another thread's old branch (#930). With no local changes and no upstream, the thread
+      // starts its own branch from the base's fresh commit; the old branch stays. Otherwise, as when the switch would
+      // overwrite an ignored file such as a copied `.env`, it is renamed, as a title change or a child's code did before.
+      // This thread's own branch ends in its ID: `room/<name>-<last 4>`, or all 10 for a loop's run. No base means the
+      // remote's HEAD; `origin/topic` tries `topic` first, like the clone.
+      const id = threadId.replace(/^thr_/, "");
+      const own = ["room", "cloudroom"].flatMap((prefix) => [`${prefix}/*-'${id.slice(-4)}'`, `${prefix}/*-'${id.slice(-10)}'`]).join("|");
+      const rename = `[ "$current" = ${quoted} ] || git rev-parse -q --verify "$current@{upstream}" >/dev/null || git branch -m ${quoted}`;
+      const fetch = (ref: string) => `git fetch -q origin '${ref}' 2>/dev/null`;
+      // The default branch is fetched by name, so `origin/<default>` moves too and the Diff panel compares against it.
+      const fetchBase = !base ? `{ { origin_head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) && git fetch -q origin "refs/heads/\${origin_head#origin/}" 2>/dev/null; } || ${fetch("HEAD")}; }` : base.startsWith("origin/") ? `{ ${fetch(`refs/heads/${base.slice(7)}`)} || ${fetch(`refs/heads/${base}`)}; }` : fetch(`refs/heads/${base}`);
+      const leftover = `case "$current" in ${own}) ;; *) { [ -z "$(git status --porcelain -uno)" ] && ! git rev-parse -q --verify "$current@{upstream}" >/dev/null && ${fetchBase} && git checkout -q --no-overwrite-ignore -b ${quoted} FETCH_HEAD 2>/dev/null; } || ${rename} ;; esac`;
       const script = create
-        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ;; *) ${own}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
-        : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) [ "$current" = ${quoted} ] || git rev-parse -q --verify "$current@{upstream}" >/dev/null || git branch -m ${quoted} ;; esac`;
+        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ${leftover} ;; *) ${moves}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
+        // A rename moves only this thread's branch, never a leftover one setup has yet to replace.
+        : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in ${own}${bootstrap ? `|'${bootstrap}'` : ""}) ${rename} ;; esac`;
       // One switch at a time per checkout: a retry waits for the try whose answer was lost, then finds its branch and
       // changes nothing, so the late try can't move the folder back to the base branch (#1524).
       const lock = `exec 9>>"$(git rev-parse --git-path cloudroom-branch.lock)" && flock 9; `;
@@ -196,7 +241,8 @@ export class CloudTransfers {
       const missing = error ?? partial;
       // `ready` comes after the branch, so the agent never starts work on the default branch.
       if (!started?.code) {
-        const branch = await this.ensureBranch(threadId, true, undefined, retries);
+        // Unmarked, the folder had no checkout at the start, so one here now is the agent's own clone (#1370).
+        const branch = marked ? await this.ensureBranch(threadId, true, undefined, retries) : null;
         await finish(missing ?? branch);
         return;
       }
@@ -209,7 +255,7 @@ export class CloudTransfers {
         : await landForkCode(current, started, stop.signal);
       // A child folder with no Git gets its repository only now, on a cloudroom/ branch: rename it to its room/ one
       // before the agent goes on.
-      if (!failure) await this.ensureBranch(threadId, false);
+      if (!failure) await this.ensureBranch(threadId, false, undefined, undefined, `cloudroom/${started.transfer}`);
       this.hooks.progress(threadId, [{ key: "fork", status: failure ? "failed" : "completed" }]);
       await finish(failure ?? missing ?? branch);
     };

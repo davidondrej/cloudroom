@@ -1,4 +1,10 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   BRANCH_PICKER_CONTENT_CLASS_NAME,
   BranchPickerRow,
@@ -14,8 +20,11 @@ import {
   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
 } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { blurActiveKeyboardInputWithin } from "@cloudroom/shared-ui/overlay-trigger";
-import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
-import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@cloudroom/shared-ui/popover";
 import {
   OPTION_BASE_CLASS_NAME,
   OPTION_INTERACTIVE_CLASS_NAME,
@@ -27,12 +36,9 @@ import type { GitBranchRefClassification } from "@cloudroom/domain";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 
-interface GetMergeBaseBranchCandidatesArgs {
-  mergeBaseBranch?: string;
-  mergeBaseBranchRef?: GitBranchRefClassification | null;
-  mergeBaseBranchOptions?: readonly string[];
-  remoteMergeBaseBranchOptions?: readonly string[];
-}
+const EMPTY_BRANCH_OPTIONS: readonly string[] = [];
+const BRANCH_FROM_PREFIX = "Branch from:";
+const BRANCH_SEARCH_DEBOUNCE_MS = 120;
 
 export interface MergeBaseBranchCandidateGroups {
   options: readonly string[];
@@ -44,153 +50,30 @@ export function getMergeBaseBranchCandidateGroups({
   mergeBaseBranchRef,
   mergeBaseBranchOptions,
   remoteMergeBaseBranchOptions,
-}: GetMergeBaseBranchCandidatesArgs): MergeBaseBranchCandidateGroups {
-  const fromProps = mergeBaseBranchOptions ?? [];
-  const fromRemoteProps = remoteMergeBaseBranchOptions ?? [];
-  const selectedRef =
-    mergeBaseBranchRef?.name === mergeBaseBranch ? mergeBaseBranchRef : null;
-  const selectedOptionKind =
-    selectedRef && selectedRef.kind !== "missing"
-      ? selectedRef.kind
-      : undefined;
+}: {
+  mergeBaseBranch?: string;
+  mergeBaseBranchRef?: GitBranchRefClassification | null;
+  mergeBaseBranchOptions?: readonly string[];
+  remoteMergeBaseBranchOptions?: readonly string[];
+}): MergeBaseBranchCandidateGroups {
+  const options = mergeBaseBranchOptions ?? [];
+  const remoteOptions = remoteMergeBaseBranchOptions ?? [];
   if (
     !mergeBaseBranch ||
-    fromProps.includes(mergeBaseBranch) ||
-    fromRemoteProps.includes(mergeBaseBranch)
+    options.includes(mergeBaseBranch) ||
+    remoteOptions.includes(mergeBaseBranch)
   ) {
-    return {
-      options: fromProps,
-      remoteOptions: fromRemoteProps,
-    };
+    return { options, remoteOptions };
   }
-  if (selectedOptionKind === "remote") {
-    return {
-      options: fromProps,
-      remoteOptions: [mergeBaseBranch, ...fromRemoteProps],
-    };
+  const kind =
+    mergeBaseBranchRef?.name === mergeBaseBranch
+      ? mergeBaseBranchRef.kind
+      : undefined;
+  if (kind === "remote") {
+    return { options, remoteOptions: [mergeBaseBranch, ...remoteOptions] };
   }
-  if (selectedOptionKind === "local" || selectedRef?.kind !== "missing") {
-    return {
-      options: [mergeBaseBranch, ...fromProps],
-      remoteOptions: fromRemoteProps,
-    };
-  }
-  return { options: fromProps, remoteOptions: fromRemoteProps };
-}
-
-const EMPTY_BRANCH_OPTIONS: readonly string[] = [];
-const BRANCH_LABEL_PREFIXES = ["Branch from:"] as const;
-const BRANCH_SEARCH_DEBOUNCE_MS = 120;
-
-interface BranchPlainLabelParts {
-  kind: "plain";
-  value: string;
-}
-
-interface BranchPrefixedLabelParts {
-  kind: "prefixed";
-  prefix: string;
-  value: string;
-}
-
-type BranchLabelParts = BranchPlainLabelParts | BranchPrefixedLabelParts;
-
-interface BranchPickerTextProps {
-  label: string;
-  emphasizePlainLabel?: boolean;
-  className?: string;
-  compactAffixesInPromptbox?: boolean;
-  wrap?: boolean;
-}
-
-interface BranchPickerMenuCopy {
-  title: string | null;
-  optionsSectionLabel: string | null;
-}
-
-const GENERIC_BRANCH_MENU_COPY: BranchPickerMenuCopy = {
-  title: null,
-  optionsSectionLabel: "Branches",
-};
-
-const BASE_BRANCH_MENU_COPY: BranchPickerMenuCopy = {
-  title: "Branch from:",
-  optionsSectionLabel: null,
-};
-
-interface OrderBranchPickerOptionsArgs {
-  options: readonly string[];
-  selectedValue: string | null;
-}
-
-function splitBranchLabel(label: string): BranchLabelParts {
-  for (const prefix of BRANCH_LABEL_PREFIXES) {
-    const prefixWithSpace = `${prefix} `;
-    if (label.startsWith(prefixWithSpace)) {
-      return {
-        kind: "prefixed",
-        prefix,
-        value: label.slice(prefixWithSpace.length),
-      };
-    }
-  }
-
-  return {
-    kind: "plain",
-    value: label,
-  };
-}
-
-function BranchPickerText({
-  label,
-  emphasizePlainLabel = false,
-  className,
-  compactAffixesInPromptbox = false,
-  wrap = false,
-}: BranchPickerTextProps) {
-  const valueClassName = wrap
-    ? "min-w-0 whitespace-normal break-words"
-    : "min-w-0 truncate";
-  const compactAffixProps = compactAffixesInPromptbox
-    ? { "data-promptbox-hide-compact": "" }
-    : {};
-  const parts = splitBranchLabel(label);
-  if (parts.kind === "plain") {
-    return (
-      <span
-        className={cn(
-          valueClassName,
-          emphasizePlainLabel && "font-medium text-foreground",
-          className,
-        )}
-      >
-        {parts.value}
-      </span>
-    );
-  }
-
-  return (
-    <span
-      className={cn(
-        "flex min-w-0 items-baseline gap-1",
-        wrap && "flex-wrap",
-        className,
-      )}
-    >
-      <span {...compactAffixProps} className="shrink-0 text-muted-foreground">
-        {parts.prefix}
-      </span>
-      <span className={cn(valueClassName, "font-medium text-foreground")}>
-        {parts.value}
-      </span>
-    </span>
-  );
-}
-
-function getBranchPickerMenuCopy(
-  menuKind: "base" | undefined,
-): BranchPickerMenuCopy {
-  return menuKind === "base" ? BASE_BRANCH_MENU_COPY : GENERIC_BRANCH_MENU_COPY;
+  if (kind === "missing") return { options, remoteOptions };
+  return { options: [mergeBaseBranch, ...options], remoteOptions };
 }
 
 export function buildBranchPickerOptionGroups({
@@ -201,35 +84,81 @@ export function buildBranchPickerOptionGroups({
   remoteOptions: readonly string[];
 }): { local: string[]; remote: string[] } {
   const local = [...options];
-  const localBranchNames = new Set(local);
-  const remote = remoteOptions.filter(
-    (branch) => !localBranchNames.has(branch),
-  );
-  return { local, remote };
+  const localSet = new Set(local);
+  return {
+    local,
+    remote: remoteOptions.filter((branch) => !localSet.has(branch)),
+  };
 }
 
 export function orderBranchPickerOptions({
   options,
   selectedValue,
-}: OrderBranchPickerOptionsArgs): string[] {
-  const availableOptions = new Set(options);
-  const ordered: string[] = [];
-  const seenOptions = new Set<string>();
+}: {
+  options: readonly string[];
+  selectedValue: string | null;
+}): string[] {
+  const unique = [...new Set(options.filter(Boolean))];
+  const index = selectedValue ? unique.indexOf(selectedValue) : -1;
+  if (index <= 0) return unique;
+  return [
+    selectedValue!,
+    ...unique.slice(0, index),
+    ...unique.slice(index + 1),
+  ];
+}
 
-  const append = (branch: string | null | undefined) => {
-    if (!branch || !availableOptions.has(branch) || seenOptions.has(branch)) {
-      return;
-    }
-    ordered.push(branch);
-    seenOptions.add(branch);
-  };
-
-  append(selectedValue);
-  for (const branch of options) {
-    append(branch);
+function BranchPickerText({
+  label,
+  emphasizePlainLabel = false,
+  className,
+  compactAffixesInPromptbox = false,
+  wrap = false,
+}: {
+  label: string;
+  emphasizePlainLabel?: boolean;
+  className?: string;
+  compactAffixesInPromptbox?: boolean;
+  wrap?: boolean;
+}) {
+  const valueClassName = wrap
+    ? "min-w-0 whitespace-normal break-words"
+    : "min-w-0 truncate";
+  const prefix = `${BRANCH_FROM_PREFIX} `;
+  if (!label.startsWith(prefix)) {
+    return (
+      <span
+        className={cn(
+          valueClassName,
+          emphasizePlainLabel && "font-medium text-foreground",
+          className,
+        )}
+      >
+        {label}
+      </span>
+    );
   }
-
-  return ordered;
+  return (
+    <span
+      className={cn(
+        "flex min-w-0 items-baseline gap-1",
+        wrap && "flex-wrap",
+        className,
+      )}
+    >
+      <span
+        {...(compactAffixesInPromptbox
+          ? { "data-promptbox-hide-compact": "" }
+          : undefined)}
+        className="shrink-0 text-muted-foreground"
+      >
+        {BRANCH_FROM_PREFIX}
+      </span>
+      <span className={cn(valueClassName, "font-medium text-foreground")}>
+        {label.slice(prefix.length)}
+      </span>
+    </span>
+  );
 }
 
 export interface BranchPickerProps {
@@ -277,86 +206,85 @@ export function BranchPicker({
 }: BranchPickerProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState("");
-  const optionsScrollRef = useResetPickerScroll<HTMLDivElement>(query);
   const deferredQuery = useDeferredValue(query);
+  const optionsScrollRef = useResetPickerScroll<HTMLDivElement>(query);
   const inputRef = useRef<HTMLInputElement>(null);
+  const onSearchQueryChangeRef = useRef(onSearchQueryChange);
+  const lastEmittedQueryRef = useRef("");
+
+  useLayoutEffect(() => {
+    onSearchQueryChangeRef.current = onSearchQueryChange;
+  }, [onSearchQueryChange]);
+
   const normalizedQuery = deferredQuery.trim().toLowerCase();
-  const isSearching = normalizedQuery.length > 0;
-  const debouncedNormalizedQuery = useDebouncedValue(
-    normalizedQuery,
-    BRANCH_SEARCH_DEBOUNCE_MS,
+  const emitSearchQuery = (nextQuery: string) => {
+    if (lastEmittedQueryRef.current === nextQuery) return;
+    lastEmittedQueryRef.current = nextQuery;
+    onSearchQueryChangeRef.current?.(nextQuery);
+  };
+
+  useEffect(() => {
+    if (!open || normalizedQuery.length === 0) {
+      if (lastEmittedQueryRef.current !== "") {
+        lastEmittedQueryRef.current = "";
+        onSearchQueryChangeRef.current?.("");
+      }
+      return;
+    }
+    const timeoutId = window.setTimeout(() => {
+      if (lastEmittedQueryRef.current !== normalizedQuery) {
+        lastEmittedQueryRef.current = normalizedQuery;
+        onSearchQueryChangeRef.current?.(normalizedQuery);
+      }
+    }, BRANCH_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timeoutId);
+  }, [normalizedQuery, open]);
+
+  useEffect(
+    () => () => {
+      if (lastEmittedQueryRef.current !== "") {
+        lastEmittedQueryRef.current = "";
+        onSearchQueryChangeRef.current?.("");
+      }
+    },
+    [],
   );
-  const menuCopy = getBranchPickerMenuCopy(menuKind);
-  const branchOptionGroups = useMemo(
-    () =>
-      buildBranchPickerOptionGroups({
-        options,
-        remoteOptions,
-      }),
-    [options, remoteOptions],
-  );
-  const combinedBranchOptions = useMemo(
-    () => [...branchOptionGroups.local, ...branchOptionGroups.remote],
-    [branchOptionGroups.local, branchOptionGroups.remote],
-  );
-  const filteredCombinedBranchOptions = useMemo(
-    () =>
-      searchPickerOptions({
-        options: combinedBranchOptions,
-        query: deferredQuery,
-        getLabel: (branch) => branch,
-      }),
-    [combinedBranchOptions, deferredQuery],
-  );
-  const filteredBranchOptions = useMemo(
-    () =>
-      orderBranchPickerOptions({
-        options: filteredCombinedBranchOptions,
-        selectedValue: isSearching ? null : value,
-      }),
-    [filteredCombinedBranchOptions, isSearching, value],
-  );
-  const firstFilteredOption = filteredBranchOptions[0];
-  const enterSelection = value
-    ? (filteredBranchOptions.find((branch) => branch === value) ??
-      firstFilteredOption)
-    : firstFilteredOption;
-  const unresolvedTriggerLabel = loading
-    ? "Loading branches..."
-    : (placeholder ?? "Select branch");
-  const triggerLabel = triggerLabelOverride ?? value ?? unresolvedTriggerLabel;
-  const triggerHasPlainBranchValue =
-    emphasizeTriggerValue &&
-    triggerLabelOverride === undefined &&
-    value !== null;
+
+  const { local, remote } = buildBranchPickerOptionGroups({
+    options,
+    remoteOptions,
+  });
+  const filteredBranchOptions = orderBranchPickerOptions({
+    options: searchPickerOptions({
+      options: [...local, ...remote],
+      query: deferredQuery,
+      getLabel: (branch) => branch,
+    }),
+    selectedValue: normalizedQuery.length > 0 ? null : value,
+  });
+  const enterSelection =
+    value !== null && filteredBranchOptions.includes(value)
+      ? value
+      : filteredBranchOptions[0];
+  const isBaseMenu = menuKind === "base";
+  const triggerLabel =
+    triggerLabelOverride ??
+    value ??
+    (loading ? "Loading branches..." : (placeholder ?? "Select branch"));
+
   const updateOpen = (nextOpen: boolean) => {
     if (!nextOpen) {
       blurActiveKeyboardInputWithin(inputRef.current);
+      setQuery("");
+      emitSearchQuery("");
     }
     setOpen(nextOpen);
     onOpenChange?.(nextOpen);
   };
-  const closePicker = () => {
-    updateOpen(false);
-  };
   const selectBranchAndClose = (branch: string) => {
     onChange(branch);
-    closePicker();
+    updateOpen(false);
   };
-
-  useEffect(() => {
-    if (!open) {
-      setQuery("");
-      onSearchQueryChange?.("");
-      return;
-    }
-
-    if (debouncedNormalizedQuery !== normalizedQuery) {
-      return;
-    }
-
-    onSearchQueryChange?.(debouncedNormalizedQuery);
-  }, [debouncedNormalizedQuery, normalizedQuery, onSearchQueryChange, open]);
 
   return (
     <Popover modal={modal} open={open} onOpenChange={updateOpen}>
@@ -367,6 +295,8 @@ export function BranchPicker({
           size="sm"
           disabled={disabled}
           aria-label="Branch"
+          role="combobox"
+          aria-expanded={open}
           className={cn(
             LIST_HOVER_TRANSITION,
             variant === "default" &&
@@ -381,38 +311,34 @@ export function BranchPicker({
             variant === "option" && muted && OPTION_MUTED_CLASS_NAME,
             className,
           )}
-          role="combobox"
-          aria-expanded={open}
         >
-          {variant === "option" ? (
-            <span
-              className={OPTION_TRIGGER_CONTENT_CLASS_NAME}
-              title={triggerTitle ?? triggerLabel}
-            >
+          <span
+            className={
+              variant === "option"
+                ? OPTION_TRIGGER_CONTENT_CLASS_NAME
+                : "flex min-w-0 items-center overflow-hidden"
+            }
+            title={triggerTitle ?? triggerLabel}
+          >
+            {variant === "option" ? (
               <Icon
                 name="GitMerge"
                 className={COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS}
               />
-              <BranchPickerText
-                label={triggerLabel}
-                emphasizePlainLabel={triggerHasPlainBranchValue}
-                className="truncate"
-                compactAffixesInPromptbox
-              />
-            </span>
-          ) : (
-            <span
-              className="flex min-w-0 items-center overflow-hidden"
-              title={triggerTitle ?? triggerLabel}
-            >
-              <BranchPickerText
-                label={triggerLabel}
-                emphasizePlainLabel={triggerHasPlainBranchValue}
-                className="truncate text-left"
-                compactAffixesInPromptbox
-              />
-            </span>
-          )}
+            ) : null}
+            <BranchPickerText
+              label={triggerLabel}
+              emphasizePlainLabel={
+                emphasizeTriggerValue &&
+                triggerLabelOverride === undefined &&
+                value !== null
+              }
+              className={
+                variant === "option" ? "truncate" : "truncate text-left"
+              }
+              compactAffixesInPromptbox
+            />
+          </span>
           <Icon
             name="ChevronDown"
             className={cn(
@@ -428,7 +354,7 @@ export function BranchPicker({
         align={popoverAlign}
         sideOffset={6}
         collisionPadding={16}
-        mobileTitle={menuCopy.title ?? "Branch"}
+        mobileTitle={isBaseMenu ? BRANCH_FROM_PREFIX : "Branch"}
         autoFocusRef={inputRef}
         className={cn(BRANCH_PICKER_CONTENT_CLASS_NAME, "md:min-w-40")}
       >
@@ -443,16 +369,11 @@ export function BranchPicker({
           <div
             ref={optionsScrollRef}
             className="min-h-0 max-h-[60vh] overflow-y-auto overscroll-contain px-1 pb-1 pt-0 md:max-h-80"
-            onWheel={(event) => {
-              event.stopPropagation();
-            }}
+            onWheel={(event) => event.stopPropagation()}
           >
-            {menuCopy.title ? (
-              <BranchPickerSectionHeader label={menuCopy.title} />
-            ) : null}
-            {menuCopy.optionsSectionLabel ? (
-              <BranchPickerSectionHeader label={menuCopy.optionsSectionLabel} />
-            ) : null}
+            <BranchPickerSectionHeader
+              label={isBaseMenu ? BRANCH_FROM_PREFIX : "Branches"}
+            />
             {filteredBranchOptions.map((branch) => (
               <BranchPickerRow
                 key={branch}

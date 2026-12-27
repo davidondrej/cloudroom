@@ -1,33 +1,6 @@
 import { z } from "zod";
 
-const acpTextContentBlockSchema = z
-  .object({
-    type: z.literal("text"),
-    text: z.string(),
-  })
-  .passthrough();
-
-const acpOtherContentBlockSchema = z
-  .object({
-    type: z.string(),
-  })
-  .passthrough();
-
-const acpContentBlockSchema = z.union([
-  acpTextContentBlockSchema,
-  acpOtherContentBlockSchema,
-]);
-export type AcpContentBlock = z.infer<typeof acpContentBlockSchema>;
-
-export function extractAcpContentText(
-  content: AcpContentBlock | undefined,
-): string | undefined {
-  if (!content) {
-    return undefined;
-  }
-  const parsed = acpTextContentBlockSchema.safeParse(content);
-  return parsed.success ? parsed.data.text : undefined;
-}
+export const ACP_PROTOCOL_VERSION = 1;
 
 export const ACP_TOOL_KINDS = [
   "read",
@@ -41,9 +14,9 @@ export const ACP_TOOL_KINDS = [
   "switch_mode",
   "other",
 ] as const;
+
 export const acpToolKindSchema = z.enum(ACP_TOOL_KINDS);
 export type AcpToolKind = z.infer<typeof acpToolKindSchema>;
-const ACP_TOOL_KIND_SET: ReadonlySet<string> = new Set(ACP_TOOL_KINDS);
 
 export const ACP_TOOL_CALL_STATUSES = [
   "pending",
@@ -52,17 +25,51 @@ export const ACP_TOOL_CALL_STATUSES = [
   "failed",
   "cancelled",
 ] as const;
-const acpToolCallStatusSchema = z.enum(ACP_TOOL_CALL_STATUSES);
-export type AcpToolCallStatus = z.infer<typeof acpToolCallStatusSchema>;
-const ACP_TOOL_CALL_STATUS_SET: ReadonlySet<string> = new Set(
+
+const toolCallStatusSchema = z.enum(ACP_TOOL_CALL_STATUSES);
+export type AcpToolCallStatus = z.infer<typeof toolCallStatusSchema>;
+
+const KNOWN_TOOL_KINDS: ReadonlySet<string> = new Set(ACP_TOOL_KINDS);
+const KNOWN_TOOL_STATUSES: ReadonlySet<string> = new Set(
   ACP_TOOL_CALL_STATUSES,
 );
 
-const acpToolCallContentSchema = z.union([
+const nullableStringField = z
+  .union([z.string(), z.null()])
+  .transform((v) => (v === null ? undefined : v))
+  .optional();
+
+const textContentSchema = z
+  .object({
+    type: z.literal("text"),
+    text: z.string(),
+  })
+  .passthrough();
+
+const genericContentSchema = z
+  .object({
+    type: z.string(),
+  })
+  .passthrough();
+
+const contentBlockSchema = z.union([textContentSchema, genericContentSchema]);
+export type AcpContentBlock = z.infer<typeof contentBlockSchema>;
+
+export function extractAcpContentText(
+  block: AcpContentBlock | undefined,
+): string | undefined {
+  if (!block) {
+    return undefined;
+  }
+  const checked = textContentSchema.safeParse(block);
+  return checked.success ? checked.data.text : undefined;
+}
+
+const toolCallContentItemSchema = z.union([
   z
     .object({
       type: z.literal("content"),
-      content: acpContentBlockSchema,
+      content: contentBlockSchema,
     })
     .passthrough(),
   z
@@ -80,82 +87,90 @@ const acpToolCallContentSchema = z.union([
     })
     .passthrough(),
 ]);
-export type AcpToolCallContent = z.infer<typeof acpToolCallContentSchema>;
+export type AcpToolCallContent = z.infer<typeof toolCallContentItemSchema>;
 
-const acpToolCallContentListSchema = z.array(z.unknown()).transform((entries) =>
-  entries.flatMap((entry) => {
-    const parsed = acpToolCallContentSchema.safeParse(entry);
-    return parsed.success ? [parsed.data] : [];
-  }),
-);
+const filteredToolCallContentSchema = z
+  .array(z.unknown())
+  .transform((items) => {
+    const valid: AcpToolCallContent[] = [];
+    for (const item of items) {
+      const checked = toolCallContentItemSchema.safeParse(item);
+      if (checked.success) {
+        valid.push(checked.data);
+      }
+    }
+    return valid;
+  });
 
-const acpToolCallLocationSchema = z
+const toolCallLocationSchema = z
   .object({
     path: z.string(),
-    line: z.number().optional().nullable(),
+    line: z.number().nullable().optional(),
   })
   .passthrough();
 
-const acpToolCallNameSchema = z
-  .union([z.string(), z.null()])
-  .transform((value) => value ?? undefined)
-  .optional();
-
-const acpToolCallFieldsSchema = z.object({
+const baseToolCallSchema = z.object({
   toolCallId: z.string(),
   title: z.string().optional(),
-  name: acpToolCallNameSchema,
+  name: nullableStringField,
   kind: acpToolKindSchema.optional(),
   rawKind: z.string().optional(),
-  status: acpToolCallStatusSchema.optional(),
-  content: acpToolCallContentListSchema.optional(),
-  locations: z.array(acpToolCallLocationSchema).optional(),
+  status: toolCallStatusSchema.optional(),
+  content: filteredToolCallContentSchema.optional(),
+  locations: z.array(toolCallLocationSchema).optional(),
   rawInput: z.unknown().optional(),
   rawOutput: z.unknown().optional(),
 });
 
-function openAcpToolCallEnums(value: unknown): unknown {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return value;
+function coerceOpenToolCallFields(input: unknown): unknown {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return input;
   }
-  const fields = value as Record<string, unknown>;
-  const { kind, status, ...rest } = fields;
-  const next: Record<string, unknown> = rest;
-  if (typeof kind === "string") {
-    if (ACP_TOOL_KIND_SET.has(kind)) {
-      next["kind"] = kind;
-    } else {
-      next["kind"] = "other";
-      next["rawKind"] = kind;
+  const raw = input as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k !== "kind" && k !== "status") {
+      out[k] = v;
     }
-  } else if (kind !== undefined && kind !== null) {
-    next["kind"] = kind;
   }
-  if (typeof status === "string") {
-    next["status"] = ACP_TOOL_CALL_STATUS_SET.has(status) ? status : "pending";
-  } else if (status !== undefined && status !== null) {
-    next["status"] = status;
+  const kindVal = raw["kind"];
+  if (typeof kindVal === "string") {
+    if (KNOWN_TOOL_KINDS.has(kindVal)) {
+      out["kind"] = kindVal;
+    } else {
+      out["kind"] = "other";
+      out["rawKind"] = kindVal;
+    }
+  } else if (kindVal !== undefined && kindVal !== null) {
+    out["kind"] = kindVal;
   }
-  return next;
+
+  const statusVal = raw["status"];
+  if (typeof statusVal === "string") {
+    out["status"] = KNOWN_TOOL_STATUSES.has(statusVal) ? statusVal : "pending";
+  } else if (statusVal !== undefined && statusVal !== null) {
+    out["status"] = statusVal;
+  }
+  return out;
 }
 
 export const acpAgentMessageChunkUpdateSchema = z
   .object({
     sessionUpdate: z.literal("agent_message_chunk"),
-    content: acpContentBlockSchema,
+    content: contentBlockSchema,
   })
   .passthrough();
 
 export const acpAgentThoughtChunkUpdateSchema = z
   .object({
     sessionUpdate: z.literal("agent_thought_chunk"),
-    content: acpContentBlockSchema,
+    content: contentBlockSchema,
   })
   .passthrough();
 
 export const acpToolCallUpdateEventSchema = z.preprocess(
-  openAcpToolCallEnums,
-  acpToolCallFieldsSchema
+  coerceOpenToolCallFields,
+  baseToolCallSchema
     .extend({
       sessionUpdate: z.enum(["tool_call", "tool_call_update"]),
     })
@@ -165,12 +180,6 @@ export type AcpToolCallUpdateEvent = z.infer<
   typeof acpToolCallUpdateEventSchema
 >;
 
-const acpPlanEntryStatusSchema = z.enum([
-  "pending",
-  "in_progress",
-  "completed",
-]);
-
 export const acpPlanUpdateSchema = z
   .object({
     sessionUpdate: z.literal("plan"),
@@ -178,7 +187,7 @@ export const acpPlanUpdateSchema = z
       z
         .object({
           content: z.string(),
-          status: acpPlanEntryStatusSchema.optional(),
+          status: z.enum(["pending", "in_progress", "completed"]).optional(),
         })
         .passthrough(),
     ),
@@ -194,7 +203,7 @@ export const acpUsageUpdateSchema = z
   .passthrough();
 export type AcpUsageUpdate = z.infer<typeof acpUsageUpdateSchema>;
 
-const acpOtherSessionUpdateSchema = z
+const fallbackSessionUpdateSchema = z
   .object({
     sessionUpdate: z.string(),
   })
@@ -206,7 +215,7 @@ export const acpSessionUpdateSchema = z.union([
   acpToolCallUpdateEventSchema,
   acpPlanUpdateSchema,
   acpUsageUpdateSchema,
-  acpOtherSessionUpdateSchema,
+  fallbackSessionUpdateSchema,
 ]);
 export type AcpSessionUpdate = z.infer<typeof acpSessionUpdateSchema>;
 
@@ -216,8 +225,6 @@ export const acpSessionNotificationParamsSchema = z
     update: acpSessionUpdateSchema,
   })
   .passthrough();
-
-export const ACP_PROTOCOL_VERSION = 1;
 
 export const acpInitializeResultSchema = z
   .object({
@@ -246,134 +253,141 @@ export const acpInitializeResultSchema = z
   })
   .passthrough();
 
-const acpOptionalString = z
-  .union([z.string(), z.null()])
-  .transform((value) => value ?? undefined)
-  .optional();
-
-const acpConfigOptionSelectOptionSchema = z
+const selectLeafSchema = z
   .object({
     value: z.string(),
-    name: acpOptionalString,
+    name: nullableStringField,
   })
   .passthrough();
 
-const acpConfigOptionSchema = z
+const selectEntrySchema = z.union([
+  selectLeafSchema.transform((item) => [item]),
+  z
+    .object({
+      group: z.string(),
+      name: nullableStringField,
+      options: z.array(selectLeafSchema),
+    })
+    .passthrough()
+    .transform((grp) => grp.options),
+]);
+
+const strictConfigOptionSchema = z
   .object({
     id: z.string(),
-    name: acpOptionalString,
-    category: acpOptionalString,
+    name: nullableStringField,
+    category: nullableStringField,
     type: z.string(),
-    currentValue: acpOptionalString,
-    options: z.array(acpConfigOptionSelectOptionSchema).optional(),
+    currentValue: nullableStringField,
+    options: z
+      .array(selectEntrySchema)
+      .transform((groups) => groups.flat())
+      .optional(),
   })
   .passthrough();
-export type AcpConfigOption = z.infer<typeof acpConfigOptionSchema>;
+export type AcpConfigOption = z.infer<typeof strictConfigOptionSchema>;
 
-const acpSessionModelSchema = z
+const sessionModelEntrySchema = z
   .object({
     modelId: z.string(),
-    name: acpOptionalString,
-    description: acpOptionalString,
+    name: nullableStringField,
+    description: nullableStringField,
   })
   .passthrough();
 
-const acpSessionModelsSchema = z
+const sessionModelsSchema = z
   .object({
-    currentModelId: acpOptionalString,
-    availableModels: z.array(acpSessionModelSchema).optional(),
+    currentModelId: nullableStringField,
+    availableModels: z.array(sessionModelEntrySchema).optional(),
   })
   .passthrough();
-export type AcpSessionModels = z.infer<typeof acpSessionModelsSchema>;
+export type AcpSessionModels = z.infer<typeof sessionModelsSchema>;
 
-const acpLooseConfigOptionSchema = z
+const looseConfigOptionSchema = z
   .object({
     id: z.string().optional(),
     name: z.unknown().optional(),
-    category: acpOptionalString,
+    category: nullableStringField,
     type: z.unknown().optional(),
     currentValue: z.unknown().optional(),
     options: z.unknown().optional(),
   })
   .passthrough();
 
-function parseAcpConfigOptions(
-  options: unknown[] | null | undefined,
+function decodeConfigOptionList(
+  rawList: unknown[] | null | undefined,
   ctx: z.RefinementCtx,
 ): AcpConfigOption[] | undefined {
-  if (options == null) {
+  if (rawList === null || rawList === undefined) {
     return undefined;
   }
-  const parsedOptions: AcpConfigOption[] = [];
-  for (const option of options) {
-    const loose = acpLooseConfigOptionSchema.safeParse(option);
-    if (!loose.success) {
+  const results: AcpConfigOption[] = [];
+  for (const rawItem of rawList) {
+    const rough = looseConfigOptionSchema.safeParse(rawItem);
+    if (!rough.success) {
       continue;
     }
-    const isModelOption =
-      loose.data.category === "model" || loose.data.id === "model";
-    if (isModelOption) {
-      const strict = acpConfigOptionSchema.safeParse(option);
+    const data = rough.data;
+    if (data.category === "model" || data.id === "model") {
+      const strict = strictConfigOptionSchema.safeParse(rawItem);
       if (strict.success) {
-        parsedOptions.push(strict.data);
-        continue;
+        results.push(strict.data);
+      } else {
+        ctx.addIssue({
+          code: "custom",
+          message: `Invalid ACP model config option: ${strict.error.message}`,
+        });
       }
-      ctx.addIssue({
-        code: "custom",
-        message: `Invalid ACP model config option: ${strict.error.message}`,
-      });
       continue;
     }
-    if (loose.data.id === undefined) {
+    if (data.id === undefined) {
       continue;
     }
-    parsedOptions.push({
-      id: loose.data.id,
-      ...(typeof loose.data.name === "string" ? { name: loose.data.name } : {}),
-      ...(loose.data.category !== undefined
-        ? { category: loose.data.category }
-        : {}),
-      type: typeof loose.data.type === "string" ? loose.data.type : "",
-      ...(typeof loose.data.currentValue === "string"
-        ? { currentValue: loose.data.currentValue }
-        : {}),
-      ...(Array.isArray(loose.data.options)
-        ? {
-            options: loose.data.options.flatMap((selectOption) => {
-              const parsed =
-                acpConfigOptionSelectOptionSchema.safeParse(selectOption);
-              return parsed.success ? [parsed.data] : [];
-            }),
-          }
-        : {}),
-    });
+    const normalized: AcpConfigOption = {
+      id: data.id,
+      type: typeof data.type === "string" ? data.type : "",
+    };
+    if (typeof data.name === "string") {
+      normalized.name = data.name;
+    }
+    if (data.category !== undefined) {
+      normalized.category = data.category;
+    }
+    if (typeof data.currentValue === "string") {
+      normalized.currentValue = data.currentValue;
+    }
+    if (Array.isArray(data.options)) {
+      const flattened: NonNullable<AcpConfigOption["options"]> = [];
+      for (const entry of data.options) {
+        const parsed = selectEntrySchema.safeParse(entry);
+        if (parsed.success) {
+          flattened.push(...parsed.data);
+        }
+      }
+      normalized.options = flattened;
+    }
+    results.push(normalized);
   }
-  return parsedOptions;
+  return results;
 }
 
-export const acpSessionNewResultSchema = z
-  .object({
-    sessionId: z.string(),
-    models: acpSessionModelsSchema.optional(),
-    configOptions: z
-      .array(z.unknown())
-      .nullable()
-      .optional()
-      .transform((options, ctx) => parseAcpConfigOptions(options, ctx)),
-  })
-  .passthrough();
+const configOptionsField = z
+  .array(z.unknown())
+  .nullable()
+  .optional()
+  .transform((list, ctx) => decodeConfigOptionList(list, ctx));
 
 export const acpConfigStateResultSchema = z
   .object({
-    models: acpSessionModelsSchema.optional(),
-    configOptions: z
-      .array(z.unknown())
-      .nullable()
-      .optional()
-      .transform((options, ctx) => parseAcpConfigOptions(options, ctx)),
+    models: sessionModelsSchema.optional(),
+    configOptions: configOptionsField,
   })
   .passthrough();
 export type AcpConfigStateResult = z.infer<typeof acpConfigStateResultSchema>;
+
+export const acpSessionNewResultSchema = acpConfigStateResultSchema.extend({
+  sessionId: z.string(),
+});
 
 export const acpSessionForkResultSchema = acpConfigStateResultSchema.extend({
   sessionId: z.string(),
@@ -394,35 +408,35 @@ export const acpPromptResultSchema = z
   })
   .passthrough();
 
-const acpPermissionOptionKindSchema = z.enum([
+const permissionOptionKindSchema = z.enum([
   "allow_once",
   "allow_always",
   "reject_once",
   "reject_always",
 ]);
 export type AcpPermissionOptionKind = z.infer<
-  typeof acpPermissionOptionKindSchema
+  typeof permissionOptionKindSchema
 >;
 
-const acpPermissionOptionSchema = z
+const permissionOptionSchema = z
   .object({
     optionId: z.string(),
     name: z.string(),
-    kind: acpPermissionOptionKindSchema,
+    kind: permissionOptionKindSchema,
   })
   .passthrough();
-export type AcpPermissionOption = z.infer<typeof acpPermissionOptionSchema>;
+export type AcpPermissionOption = z.infer<typeof permissionOptionSchema>;
 
 export const acpRequestPermissionParamsSchema = z
   .object({
     sessionId: z.string(),
     toolCall: z
       .preprocess(
-        openAcpToolCallEnums,
-        acpToolCallFieldsSchema.partial().passthrough(),
+        coerceOpenToolCallFields,
+        baseToolCallSchema.partial().passthrough(),
       )
       .optional(),
-    options: z.array(acpPermissionOptionSchema).min(1),
+    options: z.array(permissionOptionSchema).min(1),
   })
   .passthrough();
 

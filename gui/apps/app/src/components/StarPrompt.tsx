@@ -6,9 +6,9 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { useIsNativeBrowserViewShown } from "@/hooks/useBrowserDimmingModal";
-import { fetchWithAppSurface, getAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface, getAppSurface } from "@/lib/shell/surface";
 import { closeStarCard, useCard, useCardBudget, usePopup } from "@/lib/popups";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 const PATH = "/api/v1/cloudroom/star-prompt";
 type Prompt = { eligible: boolean; card: boolean; done: boolean; login: string | null; url: string; days: number; stars: number | null };

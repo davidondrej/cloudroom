@@ -183,8 +183,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(css.headers.get("content-type")).toContain("text/css");
     const cssText = await css.text();
     expect(cssText).toContain("line-clamp-2");
-    const scope =
-      ":where([data-room-plugin=appy],[data-room-plugin-root]:not([data-room-plugin]),[data-bb-plugin=appy],[data-bb-plugin-root]:not([data-bb-plugin]))";
+    const scope = ":where([data-room-plugin=appy])";
     expect(cssText).toContain(`${scope} .line-clamp-2`);
     expect(cssText).toContain(`${scope}.line-clamp-2`);
     expect(cssText).not.toMatch(/@layer utilities\{\./);
@@ -247,7 +246,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     await writeAppPluginFixture(rootDir, {
       name: "bb-plugin-typed-rpc",
       serverSource: `
-        import { defineRpcContract } from "@get-bb/plugin-sdk";
+        import { defineRpcContract } from "@cloudroom/plugin-sdk";
         import { z } from "zod";
         const BACKEND_ONLY_SENTINEL = "backend-contract-must-not-bundle";
         export const rpcContract = defineRpcContract({
@@ -262,7 +261,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
         }
       `,
       appSource: `
-        import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
+        import { definePluginApp, useRpc } from "@cloudroom/plugin-sdk/app";
         import type { rpcContract } from "./server";
         function Panel() {
           const rpc = useRpc<typeof rpcContract>();

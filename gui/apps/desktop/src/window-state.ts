@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { screen } from "electron";
 import { z } from "zod";
@@ -15,6 +15,7 @@ import {
 
 const WINDOW_STATE_FILE_NAME = "window-state.json";
 const MIN_VISIBLE_AREA = 10_000;
+let writeCounter = 0;
 
 const windowBoundsSchema = z.object({
   height: z.number().int().positive(),
@@ -64,36 +65,17 @@ interface HasVisibleAreaArgs {
 
 export interface StatefulBrowserWindow {
   getBounds(): WindowBounds;
+  getNormalBounds?(): WindowBounds;
   isDestroyed(): boolean;
   isFullScreen(): boolean;
   isMaximized(): boolean;
-}
-
-export interface PersistBrowserWindowStateSnapshot {
-  browserWindow: StatefulBrowserWindow;
-  route: string | null;
-  stateKey: WindowStateKey;
-}
-
-interface PersistBrowserWindowStatesArgs {
-  snapshots: PersistBrowserWindowStateSnapshot[];
-  userDataPath: string;
+  isMinimized?(): boolean;
 }
 
 interface RestoreBrowserWindowStateArgs {
   displayWorkAreas: DisplayWorkArea[] | null;
   stateKey: WindowStateKey;
   userDataPath: string;
-}
-
-interface RemovePersistedWindowStateArgs {
-  stateKey: WindowStateKey;
-  userDataPath: string;
-}
-
-interface RemovePersistedWindowStateEntryArgs {
-  entries: PersistedWindowStateEntry[];
-  stateKey: WindowStateKey;
 }
 
 interface CreatePersistedWindowStateEntryArgs {
@@ -205,7 +187,19 @@ export async function readPersistedWindowStateEntries(
   try {
     const rawState = await readFile(windowStatePath(args.userDataPath), "utf8");
     const parsed = parsePersistedWindowStateFile(rawState);
-    return parsed === null ? [] : parsed.windows;
+    if (parsed === null) {
+      return [];
+    }
+    const seen = new Set<WindowStateKey>();
+    const deduped: PersistedWindowStateEntry[] = [];
+    for (const entry of parsed.windows) {
+      if (seen.has(entry.stateKey)) {
+        continue;
+      }
+      seen.add(entry.stateKey);
+      deduped.push(entry);
+    }
+    return deduped;
   } catch {
     return [];
   }
@@ -215,26 +209,59 @@ export async function writePersistedWindowStateEntries(
   args: WritePersistedWindowStateEntriesArgs,
 ): Promise<void> {
   await mkdir(args.userDataPath, { recursive: true });
-  await writeFile(
-    windowStatePath(args.userDataPath),
-    `${JSON.stringify({ windows: args.entries }, null, 2)}\n`,
-    "utf8",
-  );
+  const targetPath = windowStatePath(args.userDataPath);
+  writeCounter += 1;
+  const tempPath = `${targetPath}.${process.pid}.${writeCounter}.tmp`;
+  const payload = `${JSON.stringify({ windows: args.entries }, null, 2)}\n`;
+  try {
+    await writeFile(tempPath, payload, "utf8");
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
-function getDisplayWorkAreas(): DisplayWorkArea[] {
+export function getDisplayWorkAreas(): DisplayWorkArea[] {
   return screen.getAllDisplays().map((display) => display.workArea);
+}
+
+function isValidWindowBounds(bounds: WindowBounds): boolean {
+  return (
+    Number.isFinite(bounds.x) &&
+    Number.isFinite(bounds.y) &&
+    Number.isFinite(bounds.width) &&
+    Number.isFinite(bounds.height) &&
+    Math.round(bounds.width) > 0 &&
+    Math.round(bounds.height) > 0
+  );
 }
 
 function browserWindowBounds(
   browserWindow: StatefulBrowserWindow,
-): WindowBounds {
-  const bounds = browserWindow.getBounds();
+): WindowBounds | null {
+  const isNormalState =
+    !browserWindow.isMaximized() &&
+    !browserWindow.isFullScreen() &&
+    !(browserWindow.isMinimized?.() ?? false);
+  // In normal state, getBounds() is always authoritative; Electron's getNormalBounds()
+  // can stay stale on Linux after unmaximizing. Only consult getNormalBounds() when
+  // maximized, fullscreen, or minimized (avoids saving fullscreen or Windows -32000 bounds).
+  const normalBounds = isNormalState
+    ? undefined
+    : browserWindow.getNormalBounds?.();
+  const bounds =
+    normalBounds !== undefined && isValidWindowBounds(normalBounds)
+      ? normalBounds
+      : browserWindow.getBounds();
+  if (!isValidWindowBounds(bounds)) {
+    return null;
+  }
   return {
-    height: bounds.height,
-    width: bounds.width,
-    x: bounds.x,
-    y: bounds.y,
+    height: Math.round(bounds.height),
+    width: Math.round(bounds.width),
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
   };
 }
 
@@ -250,63 +277,21 @@ export async function restoreBrowserWindowState(
   });
 }
 
-function createPersistedWindowStateEntry(
+export function snapshotBrowserWindowState(
   args: CreatePersistedWindowStateEntryArgs,
-): PersistedWindowStateEntry {
+): PersistedWindowStateEntry | null {
+  if (args.browserWindow.isDestroyed()) {
+    return null;
+  }
+  const bounds = browserWindowBounds(args.browserWindow);
+  if (bounds === null) {
+    return null;
+  }
   return {
-    bounds: browserWindowBounds(args.browserWindow),
+    bounds,
     isFullScreen: args.browserWindow.isFullScreen(),
     isMaximized: args.browserWindow.isMaximized(),
     ...(args.route === null ? {} : { route: args.route }),
     stateKey: args.stateKey,
   };
-}
-
-function removePersistedWindowStateEntry(
-  args: RemovePersistedWindowStateEntryArgs,
-): PersistedWindowStateEntry[] {
-  const entries: PersistedWindowStateEntry[] = [];
-  for (const entry of args.entries) {
-    if (entry.stateKey !== args.stateKey) {
-      entries.push(entry);
-    }
-  }
-  return entries;
-}
-
-export async function removePersistedWindowState(
-  args: RemovePersistedWindowStateArgs,
-): Promise<void> {
-  const entries = await readPersistedWindowStateEntries({
-    userDataPath: args.userDataPath,
-  });
-  await writePersistedWindowStateEntries({
-    entries: removePersistedWindowStateEntry({
-      entries,
-      stateKey: args.stateKey,
-    }),
-    userDataPath: args.userDataPath,
-  });
-}
-
-export async function persistBrowserWindowStates(
-  args: PersistBrowserWindowStatesArgs,
-): Promise<void> {
-  const entries: PersistedWindowStateEntry[] = [];
-  for (const snapshot of args.snapshots) {
-    if (!snapshot.browserWindow.isDestroyed()) {
-      entries.push(
-        createPersistedWindowStateEntry({
-          browserWindow: snapshot.browserWindow,
-          route: snapshot.route,
-          stateKey: snapshot.stateKey,
-        }),
-      );
-    }
-  }
-
-  await writePersistedWindowStateEntries({
-    entries,
-    userDataPath: args.userDataPath,
-  });
 }

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testing/host";
 import { afterEach, expect, it, vi } from "vitest";
 import hostEntry, { keepAwakeCommand } from "./host.js";
 
@@ -41,6 +41,11 @@ it("picks the helper for each OS", () => {
   expect(keepAwakeCommand("win32", 7, true)?.[1].at(-1)).toContain("SetThreadExecutionState(2147483651)");
   expect(linux("ubuntu:GNOME", [GNOME, SYSTEMD])).toBe(GNOME);
   expect(linux("KDE", [GNOME, SYSTEMD])).toBe(SYSTEMD);
+  // Never a sleep lock: it would stop lid close and Suspend.
+  expect(keepAwakeCommand("linux", 7, false, { XDG_CURRENT_DESKTOP: "KDE" }, () => true)?.[1]).toEqual([
+    "--what=idle", "--who=Cloudroom", "--why=Keep Awake is on in Cloudroom", "--mode=block",
+    "tail", "--pid=7", "-f", "/dev/null",
+  ]);
   expect(linux("ubuntu:GNOME", [])).toBeNull();
   expect(keepAwakeCommand("freebsd", 7, false)).toBeNull();
 });
@@ -76,4 +81,32 @@ it("keeps one helper running, restarts it more slowly each time, swaps it on a n
   await expect(setState("off")).resolves.toEqual({ state: "off", supported: true });
   expect(helpers[3].kill).toHaveBeenCalledWith("SIGTERM");
   expect(harness.experimental_getRetainedWorkerLeaseCount()).toBe(0);
+});
+
+it("stops restarting a helper that keeps ending at once until the state changes", async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  spawn.mockReset().mockImplementation(() => {
+    const helper = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    queueMicrotask(() => helper.emit("exit", 1, null)); // security software kills it at once
+    return helper;
+  });
+  const harness = experimental_createHostEntryHarness(hostEntry);
+  const setState = (state: "off" | "awake" | "display") =>
+    harness.experimental_call("setState", { state });
+
+  await setState("awake");
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(spawn).toHaveBeenCalledTimes(3);
+  expect(warn).toHaveBeenCalledOnce();
+  // The server's retries resend the same state; they must not restart it.
+  await expect(setState("awake")).resolves.toEqual({
+    state: "off",
+    supported: false,
+  });
+  expect(spawn).toHaveBeenCalledTimes(3);
+  await setState("display");
+  expect(spawn).toHaveBeenCalledTimes(4);
+  await setState("off");
+  warn.mockRestore();
 });

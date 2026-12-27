@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer, type RawData } from "ws";
 import { openCloudPty, type CloudPty } from "./cloud-pty.js";
 
 interface Attach {
@@ -157,6 +158,30 @@ describe("cloud terminal connection", () => {
     expect(state.exitCode).toBe(3);
   });
 
+  it("rejects a malformed hello without throwing from the socket", async () => {
+    const core = await fakeCore([
+      (attach) => attach.socket.write(frame(2, "{")),
+    ]);
+
+    await expect(core.open()).rejects.toThrow(
+      "The cloud terminal closed before it started",
+    );
+  });
+
+  it("reconnects when an exit frame has malformed JSON", async () => {
+    const core = await fakeCore([
+      (attach) => attach.socket.write(Buffer.concat([hello(0), frame(1, "{")])),
+      (attach) => attach.socket.write(Buffer.concat([hello(0), exit(0)])),
+    ]);
+    const cloud = await core.open();
+    const state = watch(cloud);
+    while (state.exitCode === undefined) await wait(10);
+
+    expect(state.exitCode).toBe(0);
+    expect(core.upgrades()).toBe(2);
+    cloud.pty.dispose();
+  });
+
   it("runs one reconnect loop when a reconnect closes before its hello", async () => {
     const core = await fakeCore([
       (attach) => attach.socket.write(hello(0)),
@@ -231,5 +256,48 @@ describe("cloud terminal connection", () => {
 
     expect(state.exitCode).toBeNull();
     expect(core.deletes).toEqual([]);
+  });
+
+  it("speaks RFC 6455 WebSocket frames when the server returns Sec-WebSocket-Accept", async () => {
+    const wss = new WebSocketServer({ noServer: true });
+    const received: Buffer[] = [];
+    server = createServer((_, response) => response.end("{}"));
+    server.on("upgrade", (request, socket, head) => {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.send(hello(0));
+        ws.on("message", (data: RawData) => {
+          const buf = Buffer.isBuffer(data)
+            ? data
+            : Buffer.concat(data as Buffer[]);
+          received.push(buf);
+          if (Buffer.concat(received).includes("hi")) {
+            ws.send(frame(0, "ok"));
+            ws.send(exit(0));
+          }
+        });
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server?.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const cloud = await openCloudPty({
+      cols: 100,
+      command: null,
+      rows: 30,
+      target: {
+        session: "ses_1",
+        token: "secret",
+        url: `http://127.0.0.1:${port}`,
+      },
+      terminalId: "term_ws",
+    });
+    const state = watch(cloud);
+    cloud.pty.write("hi");
+    while (state.exitCode === undefined) await wait(10);
+
+    expect(state.output).toBe("ok");
+    expect(state.exitCode).toBe(0);
+    cloud.pty.dispose();
   });
 });

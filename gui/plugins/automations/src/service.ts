@@ -1,45 +1,54 @@
-import { join } from "node:path";
 import { personalProjectAllowsEnvironment } from "@cloudroom/domain";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
+  closeAutomationRun,
+  countWaitingWakes,
   createAutomation,
   createManualRun,
   decodeAutomationRow,
   deleteAutomation,
+  findWaitingWake,
   getAutomation,
   getAutomationForProject,
   getAutomationRun,
-  listWebhookAttempts,
-  countWaitingWakes,
+  getAutomationScriptSource,
+  getSentRun,
+  getStartingRun,
+  getThreadReportRun,
   isAutomationSpawnedThread,
+  linkRunThread,
   listAllAutomations,
   listAutomationRuns,
+  isWakeEvent,
   listAutomationsForProject,
-  getSentRun,
-  getThreadReportRun,
-  linkRunThread,
+  listWebhookAttempts,
+  markRunReport,
+  parseCachedScriptAgents,
   recoverFailedRun,
   setAutomationEnabled,
-  THREAD_ARCHIVED_ERROR,
   setReviewed,
+  settleSkippedRun,
   toAutomationResponse,
   toAutomationRunResponse,
   updateAutomation,
-  closeAutomationRun,
   type AutomationRow,
   type AutomationRunRow,
   type Db,
 } from "./data.js";
-import { waitsForSignIn } from "../lib/paused.js";
 import { createAutomationId } from "./ids.js";
+import { clearHolds } from "./fallback.js";
 import {
   providerRoutingForEnvironment,
-  resolvePermissionMode,
+  requireOfferedModel,
+  type OfferedModelsRead,
+  requireKeptReasoningLevel,
   requireReasoningLevel,
   requireServiceTier,
+  resolvePermissionMode,
 } from "./provider-permissions.js";
 import { publishAutomationChange, REVIEW_SIGNAL_PROJECT } from "./realtime.js";
+import { buildReview, reportsSchema } from "./review.js";
 import {
   AUTOMATION_RUNS_LIMIT_MAX,
   automationRunListResponseSchema,
@@ -47,61 +56,72 @@ import {
   type AgentExecutionUpdate,
   type AutomationAgentSummary,
   type AutomationExecution,
+  type AutomationFailureKind,
   type AutomationReadProblem,
   type AutomationReadResult,
+  type AutomationResponse,
   type AutomationRunListResponse,
   type AutomationRunRpcResponse,
-  type AutomationResponse,
   type AutomationsOverviewResponse,
-  type ResolvedCreateAutomationInput,
   type ResolvedAutomationRunsInput,
+  type ResolvedCreateAutomationInput,
   type ReviewResponse,
   type RunAutomationInput,
   type UpdateAutomationInput,
 } from "./rpc-types.js";
-import { buildReview, reportsSchema } from "./review.js";
+import {
+  currentTurnSentIds,
+  errorMessage,
+  executeAgentRun,
+  executeScriptRun,
+  signedOut,
+} from "./run.js";
 import {
   computeInitialNextRunAt,
-  computeNextScheduledTime,
+  computeNextRecurringTime,
+  validateIntervalDefinition,
   validateOnceDefinition,
   validateScheduleDefinition,
 } from "./schedule-helpers.js";
-import {
-  automationScriptDir,
-  deleteAutomationScriptDir,
-  deleteAutomationScriptFile,
-  readAutomationScript,
-  scriptAgents,
-  writeInlineAutomationScript,
-} from "./script-files.js";
-import { currentTurnSentIds, errorMessage, executeAgentRun, executeScriptRun, signedOut } from "./run.js";
-import { listLiveProjects } from "./sweep.js";
+import { listLiveProjects, loopWaitingReason } from "./scheduler.js";
+import type { ScriptRunScope } from "./script-runner.js";
 
-type ServiceApi = Pick<BbPluginApi, "realtime" | "log"> & {
+type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   sdk: {
-    projects: Pick<BbPluginApi["sdk"]["projects"], "get" | "list"> &
-      Partial<Pick<BbPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
-      Partial<Pick<BbPluginApi["sdk"]["threads"], "output">>;
+    projects: Pick<RoomPluginApi["sdk"]["projects"], "get" | "list"> &
+      Partial<Pick<RoomPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
+    providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+    system?: Pick<
+      RoomPluginApi["sdk"]["system"],
+      "config" | "executionOptions" | "providerStates" | "usageLimits"
+    >;
+    threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
+      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output" | "update">>;
     // Webhook loops' URLs live on the website (ADR 0262).
-    cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> &
-      Partial<Pick<BbPluginApi["sdk"]["cloudroom"], "status">>;
+    cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
+      Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
   };
 };
 
 export interface AutomationService {
   overview(): Promise<AutomationsOverviewResponse>;
-  list(input: { projectId: string }): AutomationReadResult[];
+  /** `wakes`: only wake events, or only loops. Without it, both. */
+  list(input: { projectId: string; wakes?: boolean }): AutomationReadResult[];
   get(input: {
     projectId: string;
     automationId: string;
   }): Promise<AutomationReadResult>;
-  create(input: ResolvedCreateAutomationInput): Promise<AutomationResponse>;
+  /** `models`: the read a template's model fallback already made where the loop runs, so the check reuses it (#3907). */
+  create(
+    input: ResolvedCreateAutomationInput,
+    models?: OfferedModelsRead | null,
+  ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
+  /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
     automationId: string;
+    wake?: boolean;
   }): Promise<{ ok: true }>;
   pause(input: { projectId: string; automationId: string }): AutomationResponse;
   resume(input: {
@@ -109,8 +129,7 @@ export interface AutomationService {
     automationId: string;
   }): AutomationResponse;
   run(input: RunAutomationInput): Promise<AutomationRunRpcResponse>;
-  /** Runs a batch of webhook events. True once a run has taken them (its thread started or its script ran), so the
-   *  batch can be acked; false while it must wait or try again. */
+  /** Runs a batch of webhook events. True once a run has taken them; false while it must wait or try again. */
   runWebhook(input: {
     automationId: string;
     batch: string;
@@ -126,7 +145,9 @@ export interface AutomationService {
   markReviewed(input: { itemIds: string[]; reviewed: boolean }): { ok: true };
   linkThread(input: { runId: string; threadId: string }): { linked: boolean };
   /** `room-cli loop report` in a Local loop run: saved with Cloud runs on the website (ADR 0298). */
-  report(input: LoopReport): Promise<{ reported: true }>;
+  report(input: LoopReport): Promise<{ reported: true; nextRunAt?: number }>;
+  /** Whether `report` finds a Local run for this thread: the server's loop grant opens exactly then (#5023). */
+  hasReportRun(threadId: string): Promise<boolean>;
 }
 
 export interface LoopReport {
@@ -135,6 +156,36 @@ export interface LoopReport {
   confidence: string;
   reason: string;
   actions: string[];
+  nextMs?: number;
+}
+
+const MIN_LOCAL_NEXT_MS = 60_000;
+const MAX_LOCAL_PACING_MS = 30 * 24 * 60 * 60_000;
+const MIN_LOCAL_BACKOFF_MAX_MS = 15 * 60_000;
+const LOCAL_BACKOFF_AFTER = 3;
+
+function validateLoopControls(
+  trigger: ResolvedCreateAutomationInput["trigger"],
+  execution: AutomationExecution,
+): void {
+  if (execution.mode !== "agent") return;
+  if (execution.singlePin && execution.targetThreadId !== undefined) {
+    throw new Error("--single-pin only applies to loops that start a new thread each run.");
+  }
+  if (execution.ifChanged && trigger.triggerType !== "schedule") {
+    throw new Error("--if-changed only applies to scheduled (--cron) loops.");
+  }
+  if (execution.backoff) {
+    if (trigger.triggerType !== "schedule") {
+      throw new Error("--backoff only applies to scheduled (--cron) loops.");
+    }
+    if (
+      execution.backoff.maxMs < MIN_LOCAL_BACKOFF_MAX_MS ||
+      execution.backoff.maxMs > MAX_LOCAL_PACING_MS
+    ) {
+      throw new Error("Use --max-interval between 15m and 30d (for example 24h).");
+    }
+  }
 }
 
 function requireProjectAutomation(
@@ -155,8 +206,25 @@ function validateTrigger(
       cron: trigger.cron,
       timezone: trigger.timezone,
     });
+  } else if (trigger.triggerType === "interval") {
+    validateIntervalDefinition(trigger.intervalSeconds);
   } else if (trigger.triggerType === "once") {
     validateOnceDefinition({ runAt: trigger.runAt, now });
+  }
+}
+
+function assertTriggerAllowedForExecution(
+  trigger: ResolvedCreateAutomationInput["trigger"],
+  execution: Pick<AutomationExecution, "mode">,
+): void {
+  if (
+    trigger.triggerType === "interval" &&
+    trigger.intervalSeconds < 60 &&
+    execution.mode !== "script"
+  ) {
+    throw new Error(
+      "Sub-minute intervals (under 60s) are only supported for script loops.",
+    );
   }
 }
 
@@ -165,14 +233,8 @@ function computeNextRunAt(
   now: number,
 ): number | null {
   if (trigger.triggerType === "webhook") return null;
-  if (trigger.triggerType === "once") {
-    return trigger.runAt;
-  }
-  return computeNextScheduledTime({
-    cron: trigger.cron,
-    timezone: trigger.timezone,
-    now,
-  });
+  if (trigger.triggerType === "once") return trigger.runAt;
+  return computeNextRecurringTime(trigger, now);
 }
 
 const MAX_WAITING_WAKES = 5;
@@ -195,105 +257,24 @@ function assertNotRecursiveCreation(
   if (!wake) throw new Error("Loop-spawned threads cannot create loops");
   if (countWaitingWakes(db, threadId) >= MAX_WAITING_WAKES) {
     throw new Error(
-      `This thread already has ${MAX_WAITING_WAKES} wakes waiting. Wait for one to fire, or delete one with room-cli loop delete.`,
+      `This thread already has ${MAX_WAITING_WAKES} wake events waiting. Wait for one to fire, or cancel one with room-cli wake cancel.`,
     );
   }
-}
-
-type ResolvedStoredExecution = {
-  execution: AutomationExecution;
-  writtenScriptFile?: string;
-};
-
-async function resolveStoredExecution(args: {
-  pluginDataDir: string;
-  automationId: string;
-  execution: AutomationExecution;
-}): Promise<ResolvedStoredExecution> {
-  if (args.execution.mode !== "script") {
-    return { execution: args.execution };
-  }
-  if (args.execution.script !== undefined) {
-    const scriptFile = await writeInlineAutomationScript({
-      dataDir: args.pluginDataDir,
-      automationId: args.automationId,
-      content: args.execution.script,
-      scriptFile: args.execution.scriptFile,
-    });
-    const { script: _script, ...rest } = args.execution;
-    return {
-      execution: { ...rest, scriptFile },
-      writtenScriptFile: scriptFile,
-    };
-  }
-  return { execution: args.execution };
-}
-
-async function discardUncommittedScript(args: {
-  bb: Pick<ServiceApi, "log">;
-  pluginDataDir: string;
-  automationId: string;
-  scriptFile: string | undefined;
-}): Promise<void> {
-  if (args.scriptFile === undefined) return;
-  try {
-    await deleteAutomationScriptFile({
-      dataDir: args.pluginDataDir,
-      automationId: args.automationId,
-      scriptFile: args.scriptFile,
-    });
-  } catch (error) {
-    args.bb.log.warn(
-      `Failed to discard uncommitted script for automation ${args.automationId}: ${errorMessage(error)}`,
-    );
-  }
-}
-
-function withStoredScriptPath(
-  pluginDataDir: string,
-  automation: AutomationResponse,
-): AutomationResponse {
-  if (
-    automation.execution.mode !== "script" ||
-    automation.execution.scriptFile === undefined
-  ) {
-    return automation;
-  }
-  return {
-    ...automation,
-    execution: {
-      ...automation.execution,
-      storedScriptPath: join(
-        automationScriptDir(pluginDataDir, automation.id),
-        automation.execution.scriptFile,
-      ),
-    },
-  };
 }
 
 type ProjectExecutionDefaults = Awaited<
-  ReturnType<BbPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
+  ReturnType<RoomPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
 >;
 
-async function overviewScriptAgents(
-  pluginDataDir: string,
+async function resolveOverviewScriptAgents(
+  row: AutomationRow,
   automation: AutomationReadResult,
   projectDefaults: (projectId: string) => Promise<ProjectExecutionDefaults>,
 ): Promise<AutomationAgentSummary[] | undefined> {
   if ("problem" in automation || automation.execution.mode !== "script") {
     return undefined;
   }
-  const { script, scriptFile } = automation.execution;
-  const source =
-    script ??
-    (scriptFile === undefined
-      ? ""
-      : await readAutomationScript({
-          dataDir: pluginDataDir,
-          automationId: automation.id,
-          scriptFile,
-        }).catch(() => ""));
-  const agents = scriptAgents(source);
+  const agents = parseCachedScriptAgents(row) ?? [];
   if (agents.every((agent) => !Object.values(agent).includes(null))) {
     return agents;
   }
@@ -308,13 +289,6 @@ async function overviewScriptAgents(
         }
       : agent,
   );
-}
-
-function toStoredAutomationResponse(
-  pluginDataDir: string,
-  row: AutomationRow,
-): AutomationResponse {
-  return withStoredScriptPath(pluginDataDir, toAutomationResponse(row));
 }
 
 type AutomationWriteOperation = "run" | "pause" | "resume" | "update";
@@ -348,7 +322,6 @@ function automationWriteError(
 }
 
 function requireCanonicalAutomationForWrite(
-  pluginDataDir: string,
   row: AutomationRow,
   operation: AutomationWriteOperation,
 ): AutomationResponse {
@@ -356,17 +329,20 @@ function requireCanonicalAutomationForWrite(
   if ("error" in decoded) {
     throw automationWriteError(row, operation, decoded.automation.problem);
   }
-  return withStoredScriptPath(pluginDataDir, decoded.automation);
+  return decoded.automation;
 }
 
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
-  pluginDataDir: string,
+  db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
   const decoded = decodeAutomationRow(row);
   if (!("error" in decoded)) {
-    return withStoredScriptPath(pluginDataDir, decoded.automation);
+    const waitingReason = loopWaitingReason(db, row);
+    return waitingReason === undefined
+      ? decoded.automation
+      : { ...decoded.automation, waitingReason };
   }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
@@ -376,88 +352,50 @@ function toStoredAutomationReadResult(
   return decoded.automation;
 }
 
-async function toEditableAutomationResponse(args: {
-  pluginDataDir: string;
-  automation: AutomationResponse;
-}): Promise<AutomationResponse> {
-  const { automation } = args;
-  if (
-    automation.execution.mode !== "script" ||
-    automation.execution.scriptFile === undefined
-  ) {
+function toEditableAutomationReadResult(
+  room: Pick<ServiceApi, "log">,
+  db: Db,
+  row: AutomationRow,
+): AutomationReadResult {
+  const automation = toStoredAutomationReadResult(room, db, row);
+  if ("problem" in automation || automation.execution.mode !== "script") {
     return automation;
   }
-  const { scriptFile, ...execution } = automation.execution;
+  const source =
+    getAutomationScriptSource(db, row.id) ?? automation.execution.script;
+  if (source === undefined) {
+    throw new Error("Script source was not found");
+  }
+  const { scriptFile: _scriptFile, ...execution } = automation.execution;
   return {
     ...automation,
     execution: {
       ...execution,
-      script: await readAutomationScript({
-        dataDir: args.pluginDataDir,
-        automationId: automation.id,
-        scriptFile,
-      }),
+      script: source,
     },
   };
-}
-
-async function toEditableAutomationReadResult(args: {
-  bb: Pick<ServiceApi, "log">;
-  pluginDataDir: string;
-  row: AutomationRow;
-}): Promise<AutomationReadResult> {
-  const automation = toStoredAutomationReadResult(
-    args.bb,
-    args.pluginDataDir,
-    args.row,
-  );
-  if ("problem" in automation) return automation;
-  return toEditableAutomationResponse({
-    pluginDataDir: args.pluginDataDir,
-    automation,
-  });
-}
-
-async function cleanupSupersededScript(args: {
-  bb: Pick<ServiceApi, "log">;
-  pluginDataDir: string;
-  automationId: string;
-  previous: AutomationExecution;
-  next: AutomationExecution;
-}): Promise<void> {
-  if (args.previous.mode !== "script") return;
-  try {
-    if (args.next.mode !== "script") {
-      await deleteAutomationScriptDir({
-        dataDir: args.pluginDataDir,
-        automationId: args.automationId,
-      });
-      return;
-    }
-    if (
-      args.previous.scriptFile !== undefined &&
-      args.next.scriptFile !== undefined &&
-      args.previous.scriptFile !== args.next.scriptFile
-    ) {
-      await deleteAutomationScriptFile({
-        dataDir: args.pluginDataDir,
-        automationId: args.automationId,
-        scriptFile: args.previous.scriptFile,
-      });
-    }
-  } catch (error) {
-    args.bb.log.warn(
-      `Failed to remove superseded script for automation ${args.automationId}: ${errorMessage(error)}`,
-    );
-  }
 }
 
 function encodeRunCursor(startedAt: number, id: string): string {
   return Buffer.from(`${startedAt}:${id}`, "utf8").toString("base64url");
 }
 
-/** Each agent of a loop that takes turns must be available where the loop runs, with the loop's permission mode and
- *  its own reasoning level. */
+function parseRunCursor(
+  cursor: string | undefined,
+): { startedAt: number; id: string } | null {
+  if (cursor === undefined) return null;
+  const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+  const separator = decoded.indexOf(":");
+  if (separator <= 0) throw new Error("Invalid runs cursor");
+  const startedAt = Number(decoded.slice(0, separator));
+  const id = decoded.slice(separator + 1);
+  if (!Number.isFinite(startedAt) || id.length === 0) {
+    throw new Error("Invalid runs cursor");
+  }
+  return { startedAt, id };
+}
+
+/** Each agent of a loop that takes turns must be available where the loop runs. */
 async function checkLoopAgents(
   bb: Parameters<typeof resolvePermissionMode>[0],
   execution: AutomationExecution,
@@ -465,9 +403,53 @@ async function checkLoopAgents(
   if (execution.mode !== "agent") return;
   const routing = providerRoutingForEnvironment(execution.environment);
   for (const agent of execution.agents ?? []) {
-    await resolvePermissionMode(bb, agent.providerId, execution.permissionMode, routing);
+    await resolvePermissionMode(
+      bb,
+      agent.providerId,
+      execution.permissionMode,
+      routing,
+    );
     if (agent.reasoningLevel !== undefined)
-      await requireReasoningLevel(bb, agent.providerId, agent.reasoningLevel, routing);
+      await requireReasoningLevel(
+        bb,
+        agent.providerId,
+        agent.reasoningLevel,
+        routing,
+      );
+  }
+}
+
+/** A loop's new models must be offered where it runs (#3815). One it already stores there is kept, so a loop whose
+ *  provider has since dropped its model still loads, lists, and takes other changes. A same-thread loop or wake sends
+ *  to its thread without a model, so its model is never run and never checked. */
+async function checkLoopModels(
+  bb: Parameters<typeof requireOfferedModel>[0],
+  projectId: string,
+  execution: AutomationExecution,
+  stored?: AutomationExecution,
+  models?: OfferedModelsRead | null,
+): Promise<void> {
+  if (execution.mode !== "agent" || execution.targetThreadId !== undefined)
+    return;
+  const key = (agent: { providerId: string; model: string }) =>
+    `${agent.providerId}\0${agent.model}`;
+  const checked = new Set(
+    stored?.mode === "agent" &&
+      JSON.stringify(stored.environment) ===
+        JSON.stringify(execution.environment)
+      ? [stored, ...(stored.agents ?? [])].map(key)
+      : [],
+  );
+  for (const agent of [execution, ...(execution.agents ?? [])]) {
+    if (checked.has(key(agent))) continue;
+    checked.add(key(agent));
+    await requireOfferedModel(
+      bb,
+      agent,
+      execution.environment,
+      projectId,
+      models,
+    );
   }
 }
 
@@ -500,10 +482,38 @@ function applyAgentExecutionUpdate(
   } else if (update.serviceTier !== undefined) {
     next.serviceTier = update.serviceTier;
   }
+  if (update.pinModel) next.pinModel = true;
+  else if (update.pinModel === false) delete next.pinModel;
+  if (update.singlePin) next.singlePin = true;
+  else if (update.singlePin === false) delete next.singlePin;
+  if (update.fallback) delete next.fallback;
+  else if (update.fallback === false) next.fallback = false;
+  if (update.ifChanged === null) {
+    delete next.ifChanged;
+  } else if (update.ifChanged !== undefined) {
+    const keepSha =
+      execution.ifChanged &&
+      (execution.ifChanged.branch ?? "") === (update.ifChanged.branch ?? "")
+        ? execution.ifChanged.lastSha
+        : undefined;
+    next.ifChanged = {
+      ...(update.ifChanged.branch ? { branch: update.ifChanged.branch } : {}),
+      ...(keepSha ? { lastSha: keepSha } : {}),
+    };
+  }
+  if (update.backoff === null) {
+    delete next.backoff;
+  } else if (update.backoff !== undefined) {
+    next.backoff = { maxMs: update.backoff.maxMs, streak: 0 };
+  }
   // A new list starts with its first agent; one agent, or a change to the agent alone, ends the turns.
   const [first, ...rest] = update.agents ?? [];
   if (first !== undefined) {
-    Object.assign(next, { providerId: first.providerId, model: first.model, reasoningLevel: first.reasoningLevel ?? "medium" });
+    Object.assign(next, {
+      providerId: first.providerId,
+      model: first.model,
+      reasoningLevel: first.reasoningLevel ?? "medium",
+    });
     if (first.serviceTier === undefined) delete next.serviceTier;
     else next.serviceTier = first.serviceTier;
   }
@@ -517,7 +527,9 @@ function applyAgentExecutionUpdate(
   )
     delete next.agents;
   if (update.target === undefined) return next;
+  delete next.moved;
   if (update.target.type === "target-thread") {
+    if (update.singlePin === undefined) delete next.singlePin;
     return { ...next, targetThreadId: update.target.threadId };
   }
   const { targetThreadId: _targetThreadId, ...withoutTargetThread } = next;
@@ -525,21 +537,6 @@ function applyAgentExecutionUpdate(
     ...withoutTargetThread,
     environment: update.target.environment,
   };
-}
-
-function parseRunCursor(
-  cursor: string | undefined,
-): { startedAt: number; id: string } | null {
-  if (cursor === undefined) return null;
-  const decoded = Buffer.from(cursor, "base64url").toString("utf8");
-  const separator = decoded.indexOf(":");
-  if (separator <= 0) throw new Error("Invalid runs cursor");
-  const startedAt = Number(decoded.slice(0, separator));
-  const id = decoded.slice(separator + 1);
-  if (!Number.isFinite(startedAt) || id.length === 0) {
-    throw new Error("Invalid runs cursor");
-  }
-  return { startedAt, id };
 }
 
 async function projectNameById(
@@ -626,11 +623,26 @@ export function createAutomationService(args: {
   db: Db;
   pluginDataDir: string;
   serverUrl: string;
+  scriptRuns?: ScriptRunScope;
+  onScheduleChange?: () => void;
 }): AutomationService {
-  const { bb, db, pluginDataDir, serverUrl } = args;
+  const { bb, db, pluginDataDir, serverUrl, scriptRuns, onScheduleChange } =
+    args;
+  /** Loop reports uploading now, by run ID. */
+  const uploads = new Map<string, Set<{ overlapped: boolean }>>();
 
-  /** Runs a claimed manual or webhook run: until an agent's thread starts, or a script ends. Webhook events reach
-   *  the agent or script as data. */
+  /** The Local run a report from this thread goes to; a wake event's goes to the run that started its thread. */
+  async function findReportRun(threadId: string) {
+    const turn =
+      getThreadReportRun(db, threadId) ??
+      getSentRun(db, threadId, await currentTurnSentIds(bb, threadId));
+    const due = turn ? getAutomation(db, turn.automationId) : null;
+    const wake = due !== null && isWakeEvent(due);
+    const run = wake ? getStartingRun(db, threadId) : turn;
+    const automation = wake ? run && getAutomation(db, run.automationId) : due;
+    return { turn, due, wake, run, automation };
+  }
+
   async function dispatchRun(
     automation: AutomationRow,
     run: AutomationRunRow,
@@ -642,11 +654,15 @@ export function createAutomationService(args: {
       automation.projectId,
       "automation-runs-changed",
     );
-    const closeFailedRun = (error: unknown): void => {
+    const closeFailedRun = (
+      error: unknown,
+      failureKind?: AutomationFailureKind | null,
+    ): void => {
       closeAutomationRun(db, {
         runId: run.id,
         status: "failed",
         error: errorMessage(error),
+        failureKind: failureKind ?? null,
         now: Date.now(),
       });
     };
@@ -667,12 +683,13 @@ export function createAutomationService(args: {
           execution,
           onFailure: closeFailedRun,
           serverUrl,
+          scriptRuns,
+          ...(onScheduleChange ? { onFinished: onScheduleChange } : {}),
           ...(events === undefined ? {} : { events }),
         });
       }
     } catch (error) {
-      // The plugin was reloaded mid-dispatch and closed its database: nothing is left to record.
-      if (!db.open) return;
+      if (scriptRuns?.stopped || !db.open) return;
       closeFailedRun(error);
       bb.log.error(
         `Automation run ${run.id} failed unexpectedly: ${errorMessage(error)}`,
@@ -703,11 +720,12 @@ export function createAutomationService(args: {
       };
       const automations: AutomationsOverviewResponse["automations"] = [];
       for (const row of listAllAutomations(db)) {
+        if (isWakeEvent(row)) continue;
         const projectName = projects.get(row.projectId);
         if (projects.size > 0 && projectName === undefined) continue;
-        const automation = toStoredAutomationReadResult(bb, pluginDataDir, row);
-        const agents = await overviewScriptAgents(
-          pluginDataDir,
+        const automation = toStoredAutomationReadResult(bb, db, row);
+        const agents = await resolveOverviewScriptAgents(
+          row,
           automation,
           projectDefaults,
         );
@@ -724,24 +742,26 @@ export function createAutomationService(args: {
     },
 
     list(input) {
-      return listAutomationsForProject(db, input.projectId).map((row) =>
-        toStoredAutomationReadResult(bb, pluginDataDir, row),
+      return listAutomationsForProject(db, input.projectId)
+        .filter((row) => input.wakes === undefined || isWakeEvent(row) === input.wakes)
+        .map((row) => toStoredAutomationReadResult(bb, db, row));
+    },
+
+    async get(input) {
+      return toEditableAutomationReadResult(
+        bb,
+        db,
+        requireProjectAutomation(db, input),
       );
     },
 
-    get(input) {
-      return toEditableAutomationReadResult({
-        bb,
-        pluginDataDir,
-        row: requireProjectAutomation(db, input),
-      });
-    },
-
-    async create(payload) {
+    async create(payload, models) {
       const project = await requireProjectAvailable(bb, payload.projectId);
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
       validateTrigger(payload.trigger, now);
+      assertTriggerAllowedForExecution(payload.trigger, payload.execution);
+      validateLoopControls(payload.trigger, payload.execution);
       assertNotRecursiveCreation(db, payload);
       await checkLoopAgents(bb, payload.execution);
       if (payload.execution.mode === "agent") {
@@ -752,47 +772,49 @@ export function createAutomationService(args: {
           providerRoutingForEnvironment(payload.execution.environment),
         );
       }
+      await checkLoopModels(
+        bb,
+        payload.projectId,
+        payload.execution,
+        undefined,
+        models,
+      );
+      if (
+        payload.execution.mode === "script" &&
+        payload.execution.script === undefined
+      ) {
+        throw new Error("Missing script content.");
+      }
       const automationId = createAutomationId();
       // A Local webhook loop lets anyone with its URL prompt an agent on this Mac, so one an agent makes starts
       // paused until a person turns it on in the Loops panel (ADR 0260, 0262).
       const webhook = payload.trigger.triggerType === "webhook";
       const enabled =
         payload.enabled && !(webhook && payload.origin === "agent");
-      const stored = await resolveStoredExecution({
-        pluginDataDir,
-        automationId,
+      const input = {
+        id: automationId,
+        projectId: payload.projectId,
+        name: payload.name,
+        enabled,
+        trigger: payload.trigger,
+        runMode: payload.execution.mode,
         execution: payload.execution,
-      });
-      let created: AutomationRow;
-      try {
-        created = createAutomation(db, {
-          id: automationId,
-          projectId: payload.projectId,
-          name: payload.name,
-          enabled,
+        origin: payload.origin,
+        createdByThreadId: payload.createdByThreadId ?? null,
+        ...(payload.priority !== undefined
+          ? { priority: payload.priority }
+          : {}),
+        nextRunAt: computeInitialNextRunAt({
           trigger: payload.trigger,
-          runMode: stored.execution.mode,
-          execution: stored.execution,
-          origin: payload.origin,
-          createdByThreadId: payload.createdByThreadId ?? null,
-          ...(payload.priority !== undefined
-            ? { priority: payload.priority }
-            : {}),
-          nextRunAt: computeInitialNextRunAt({
-            trigger: payload.trigger,
-            enabled,
-            now,
-          }),
-        });
-      } catch (error) {
-        await discardUncommittedScript({
-          bb,
-          pluginDataDir,
-          automationId,
-          scriptFile: stored.writtenScriptFile,
-        });
-        throw error;
-      }
+          enabled,
+          now,
+        }),
+      };
+      // The same wake asked for again (a second click, a remounted card) returns the waiting one:
+      // two would re-prompt the thread back to back (#3497).
+      const waiting = findWaitingWake(db, input);
+      if (waiting) return toAutomationResponse(waiting);
+      const created = createAutomation(db, input);
       // Its URL is shown only now. A loop that can't get one isn't kept.
       let url: string | undefined;
       if (webhook) {
@@ -803,16 +825,13 @@ export function createAutomationService(args: {
             projectId: payload.projectId,
             automationId: created.id,
           });
-          await deleteAutomationScriptDir({
-            dataDir: pluginDataDir,
-            automationId: created.id,
-          });
           throw error;
         }
       }
+      if (enabled) onScheduleChange?.();
       publishAutomationChange(bb, payload.projectId, "automations-changed");
       return {
-        ...toStoredAutomationResponse(pluginDataDir, created),
+        ...toAutomationResponse(created),
         ...(url ? { webhookUrl: url } : {}),
       };
     },
@@ -836,8 +855,8 @@ export function createAutomationService(args: {
       }
       const now = Date.now();
       const currentExecution = currentAutomation.execution;
-      let stagedScriptFile: string | undefined;
       const patch: Parameters<typeof updateAutomation>[1]["patch"] = {};
+      let threadMoved = false;
       if (input.name !== undefined) patch.name = input.name;
       if (input.priority !== undefined) patch.priority = input.priority;
       if (input.trigger !== undefined) {
@@ -864,14 +883,19 @@ export function createAutomationService(args: {
             input.execution.permissionMode,
             providerRoutingForEnvironment(input.execution.environment),
           );
+        } else if (
+          input.execution.script === undefined &&
+          getAutomationScriptSource(db, current.id) === null
+        ) {
+          throw new Error("Missing script content.");
         }
-        const stored = await resolveStoredExecution({
-          pluginDataDir,
-          automationId: current.id,
-          execution: input.execution,
-        });
-        patch.execution = stored.execution;
-        stagedScriptFile = stored.writtenScriptFile;
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          input.execution,
+          currentExecution,
+        );
+        patch.execution = input.execution;
       }
       if (input.agent !== undefined) {
         const updatedExecution = applyAgentExecutionUpdate(
@@ -912,12 +936,124 @@ export function createAutomationService(args: {
             providerRoutingForEnvironment(updatedExecution.environment),
           );
         }
-        if (input.agent.agents !== undefined)
-          await checkLoopAgents(bb, { ...updatedExecution, agents: input.agent.agents });
-        patch.execution = updatedExecution;
+        if (input.agent.agents !== undefined) {
+          if (updatedExecution.targetThreadId !== undefined && input.agent.agents.length > 1) {
+            throw new Error(
+              "A same-thread loop runs in one thread and can't take turns across agents.",
+            );
+          }
+          await checkLoopAgents(bb, {
+            ...updatedExecution,
+            agents: input.agent.agents,
+          });
+        }
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          updatedExecution,
+          currentExecution,
+        );
+        // A new model keeps the loop's reasoning level only if it offers it (#4498). A same-thread loop's model never runs.
+        const checkedLevel =
+          input.agent.reasoningLevel === undefined &&
+          input.agent.agents === undefined &&
+          updatedExecution.targetThreadId === undefined &&
+          currentExecution.mode === "agent" &&
+          (updatedExecution.providerId !== currentExecution.providerId ||
+            updatedExecution.model !== currentExecution.model) &&
+          (await requireKeptReasoningLevel(
+            bb,
+            updatedExecution,
+            updatedExecution.environment,
+            input.projectId,
+          ));
+        // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
+        const latest = decodeAutomationRow(
+          requireProjectAutomation(db, input),
+        ).automation;
+        // An agent changed during a check that ran is refused, never saved unchecked. A skipped check saves as before.
+        if (
+          checkedLevel &&
+          currentExecution.mode === "agent" &&
+          (!("execution" in latest) ||
+            latest.execution.mode !== "agent" ||
+            latest.execution.providerId !== currentExecution.providerId ||
+            latest.execution.model !== currentExecution.model ||
+            latest.execution.reasoningLevel !== currentExecution.reasoningLevel)
+        )
+          throw new Error(
+            "The loop changed while checking its model. Run the update again.",
+          );
+        const nextExecution =
+          "execution" in latest
+            ? applyAgentExecutionUpdate(latest.execution, input.agent)
+            : updatedExecution;
+        // Updating a same-thread loop's agent switches its target thread directly and clears any fallback move state.
+        if (
+          nextExecution.mode === "agent" &&
+          nextExecution.targetThreadId !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.reasoningLevel !== undefined ||
+            input.agent.serviceTier !== undefined ||
+            input.agent.agents !== undefined)
+        ) {
+          threadMoved = !!(await bb.sdk.threads.update?.({
+            threadId: nextExecution.targetThreadId,
+            providerId: nextExecution.providerId,
+            model: nextExecution.model,
+            reasoningLevel: nextExecution.reasoningLevel,
+          }));
+          patch.execution = nextExecution.moved
+            ? { ...nextExecution, moved: undefined }
+            : nextExecution;
+        } else {
+          patch.execution = nextExecution;
+        }
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);
+      assertTriggerAllowedForExecution(
+        patch.trigger ?? currentAutomation.trigger,
+        patch.execution ?? currentExecution,
+      );
+      const nextTrigger = patch.trigger ?? currentAutomation.trigger;
+      const explicitControls =
+        (input.agent !== undefined &&
+          (input.agent.ifChanged !== undefined || input.agent.backoff !== undefined)) ||
+        (input.execution?.mode === "agent" &&
+          (input.execution.ifChanged !== undefined || input.execution.backoff !== undefined));
+      if (
+        patch.trigger !== undefined &&
+        nextTrigger.triggerType !== "schedule" &&
+        !explicitControls &&
+        (patch.execution ?? currentExecution).mode === "agent"
+      ) {
+        const exec = (patch.execution ?? currentExecution) as Extract<
+          AutomationExecution,
+          { mode: "agent" }
+        >;
+        if (exec.ifChanged !== undefined || exec.backoff !== undefined) {
+          const { ifChanged: _ic, backoff: _bo, ...rest } = exec;
+          patch.execution = rest;
+        }
+      }
+      validateLoopControls(nextTrigger, patch.execution ?? currentExecution);
+      if (
+        patch.trigger !== undefined &&
+        (patch.execution ?? currentExecution).mode === "agent"
+      ) {
+        const exec = (patch.execution ?? currentExecution) as Extract<
+          AutomationExecution,
+          { mode: "agent" }
+        >;
+        if (exec.backoff?.streak) {
+          patch.execution = {
+            ...exec,
+            backoff: { maxMs: exec.backoff.maxMs, streak: 0 },
+          };
+        }
+      }
       if (
         "problem" in currentAutomation &&
         currentAutomation.problem === "missing-agent-prompt" &&
@@ -930,58 +1066,58 @@ export function createAutomationService(args: {
           currentAutomation.problem,
         );
       }
-      let updated: AutomationRow | null;
-      try {
-        updated = updateAutomation(db, {
-          projectId: input.projectId,
-          automationId: input.automationId,
-          patch,
-        });
-      } catch (error) {
-        await discardUncommittedScript({
-          bb,
-          pluginDataDir,
-          automationId: current.id,
-          scriptFile: stagedScriptFile,
-        });
-        throw error;
-      }
-      if (!updated) {
-        await discardUncommittedScript({
-          bb,
-          pluginDataDir,
-          automationId: current.id,
-          scriptFile: stagedScriptFile,
-        });
-        throw new Error("Loop not found");
-      }
-      if (patch.execution !== undefined) {
-        await cleanupSupersededScript({
-          bb,
-          pluginDataDir,
-          automationId: current.id,
-          previous: currentExecution,
-          next: patch.execution,
-        });
-      }
+      const nextLoop = patch.execution ?? currentExecution;
+      // A loop waiting for its agent's sign-in goes on at its next slot once an edit gives it another agent, or agents
+      // that take turns (#609): a same-thread loop only once its thread moved. A webhook loop waits for a person.
+      let updated = updateAutomation(db, {
+        projectId: input.projectId,
+        automationId: input.automationId,
+        patch,
+        ...(nextTrigger.triggerType !== "webhook" &&
+          (nextLoop.mode !== "agent" ||
+            nextLoop.targetThreadId === undefined ||
+            threadMoved) && {
+            signInNextRunAt: computeNextRunAt(nextTrigger, Date.now()),
+          }),
+      });
+      if (!updated) throw new Error("Loop not found");
       if (
-        current.lastError === THREAD_ARCHIVED_ERROR &&
+        current.pauseReason === "archived" &&
         updated.targetThreadId !== current.targetThreadId
-      )
+      ) {
         updated =
           setAutomationEnabled(db, {
             projectId: input.projectId,
             automationId: current.id,
             enabled: updated.enabled,
             nextRunAt: updated.nextRunAt,
+            pauseReason: null,
+            pauseMeta: null,
+            retryAt: null,
             lastError: null,
           }) ?? updated;
+      }
+      if (
+        input.execution !== undefined ||
+        (input.agent !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.agents !== undefined))
+      ) {
+        clearHolds(current.id);
+      }
+      if (updated.enabled && (patch.trigger !== undefined || !current.enabled))
+        onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toStoredAutomationResponse(pluginDataDir, updated);
+      return toAutomationResponse(updated);
     },
 
     async delete(input) {
       const automation = requireProjectAutomation(db, input);
+      if (input.wake && !isWakeEvent(automation))
+        throw new Error(
+          `${automation.id} is a loop, not a wake event. Nothing was deleted. To delete it, run room-cli loop delete ${automation.id} --project ${automation.projectId} --yes.`,
+        );
       deleteAutomation(db, input);
       // Its URL and waiting events go too; the website expires them in 7 days if this fails.
       if (automation.triggerType === "webhook") {
@@ -993,10 +1129,6 @@ export function createAutomationService(args: {
             ),
           );
       }
-      await deleteAutomationScriptDir({
-        dataDir: pluginDataDir,
-        automationId: automation.id,
-      });
       publishAutomationChange(bb, input.projectId, [
         "automations-changed",
         "automation-runs-changed",
@@ -1006,63 +1138,89 @@ export function createAutomationService(args: {
 
     pause(input) {
       const current = requireProjectAutomation(db, input);
-      requireCanonicalAutomationForWrite(pluginDataDir, current, "pause");
+      requireCanonicalAutomationForWrite(current, "pause");
+      const clearAutoPauseError =
+        current.pauseReason === "archived" ||
+        current.pauseReason === "failures" ||
+        current.pauseReason === "sign_in" ||
+        current.pauseReason === "outage";
       const updated = setAutomationEnabled(db, {
         projectId: input.projectId,
         automationId: current.id,
         enabled: false,
         nextRunAt: null,
-        // Paused by hand, a loop its failures paused stays off: it no longer tries again on its own.
-        // An archive-paused one no longer resumes when its thread is unarchived, nor one waiting for sign-in at a login.
-        ...(current.lastError === THREAD_ARCHIVED_ERROR ||
-        current.lastError?.endsWith("consecutive failures)") ||
-        waitsForSignIn(current.lastError)
-          ? { lastError: null }
-          : {}),
+        pauseReason: null,
+        pauseMeta: null,
+        retryAt: null,
+        ...(clearAutoPauseError ? { lastError: null } : {}),
       });
       if (!updated) throw new Error("Loop not found");
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toStoredAutomationResponse(pluginDataDir, updated);
+      return toAutomationResponse(updated);
     },
 
     resume(input) {
       const current = requireProjectAutomation(db, input);
-      const canonical = requireCanonicalAutomationForWrite(
-        pluginDataDir,
-        current,
-        "resume",
-      );
+      const canonical = requireCanonicalAutomationForWrite(current, "resume");
       const { trigger } = canonical;
       const now = Date.now();
       validateTrigger(trigger, now);
+      if (canonical.execution.mode === "agent" && canonical.execution.backoff?.streak) {
+        updateAutomation(db, {
+          projectId: input.projectId,
+          automationId: current.id,
+          patch: {
+            execution: {
+              ...canonical.execution,
+              backoff: { maxMs: canonical.execution.backoff.maxMs, streak: 0 },
+            },
+          },
+        });
+      }
       const updated = setAutomationEnabled(db, {
         projectId: input.projectId,
         automationId: current.id,
         enabled: true,
         nextRunAt: computeNextRunAt(trigger, now),
+        pauseReason: null,
+        pauseMeta: null,
+        retryAt: null,
         lastError: null,
         resetConsecutiveFailures: true,
       });
       if (!updated) throw new Error("Loop not found");
+      onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toStoredAutomationResponse(pluginDataDir, updated);
+      return toAutomationResponse(updated);
     },
 
     async run(input) {
       const automation = requireProjectAutomation(db, input);
       const { execution } = requireCanonicalAutomationForWrite(
-        pluginDataDir,
         automation,
         "run",
       );
       const now = Date.now();
+      let runExecution = execution;
+      if (execution.mode === "agent" && execution.backoff?.streak) {
+        runExecution = {
+          ...execution,
+          backoff: { maxMs: execution.backoff.maxMs, streak: 0 },
+        };
+        updateAutomation(db, {
+          projectId: automation.projectId,
+          automationId: automation.id,
+          patch: { execution: runExecution },
+          keepPauseAge: true,
+        });
+      }
       const { run, deduped } = createManualRun(db, {
         automationId: automation.id,
         runMode: automation.runMode,
         idempotencyKey: input.idempotencyKey ?? null,
         now,
       });
-      if (!deduped) void dispatchRun(automation, run, execution);
+      if (!deduped) void dispatchRun(automation, run, runExecution);
       return { run: toAutomationRunResponse(run) };
     },
 
@@ -1071,13 +1229,9 @@ export function createAutomationService(args: {
       if (automation?.triggerType !== "webhook" || !automation.enabled)
         return false;
       const { execution } = requireCanonicalAutomationForWrite(
-        pluginDataDir,
         automation,
         "run",
       );
-      // Each attempt at a batch is a run named after it, so a batch the website hands out again never runs twice.
-      // One that took the events confirms it; a failed attempt is tried again with the next name. Three failures in a
-      // row pause the loop, and the batch waits on the website until it is resumed.
       const key = `webhook:${input.batch}`;
       const attempts = listWebhookAttempts(db, automation.id, key);
       if (attempts.some(tookEvents)) return true;
@@ -1091,7 +1245,6 @@ export function createAutomationService(args: {
         trigger: "webhook",
         now: Date.now(),
       });
-      // Another run is going: the batch waits for the next ask.
       if (deduped) return false;
       await dispatchRun(automation, run, execution, input.events);
       const settled = getAutomationRun(db, run.id);
@@ -1103,7 +1256,7 @@ export function createAutomationService(args: {
       if (automation.triggerType !== "webhook")
         throw new Error("Only webhook loops have a URL.");
       return {
-        ...toStoredAutomationResponse(pluginDataDir, automation),
+        ...toAutomationResponse(automation),
         webhookUrl: await webhookUrl(bb, automation.id),
       };
     },
@@ -1140,23 +1293,51 @@ export function createAutomationService(args: {
       return { ok: true };
     },
 
+    async hasReportRun(threadId) {
+      const { run, automation } = await findReportRun(threadId);
+      return Boolean(run && automation);
+    },
+
     async report(input) {
-      // Else the run whose message Core put in this turn, though the turn before it closed the run (#1100).
-      const run =
-        getThreadReportRun(db, input.threadId) ??
-        getSentRun(db, input.threadId, await currentTurnSentIds(bb, input.threadId));
-      const automation = run ? getAutomation(db, run.automationId) : null;
-      if (!run || !automation)
-        throw new Error(
-          "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
-        );
+      const found = await findReportRun(input.threadId);
+      const { turn, due, wake } = found;
+      let { run, automation } = found;
+      if (!run || !automation) {
+        // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
+        // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.
+        const moved =
+          bb.sdk.cloudroom && !(await signedOut(bb.sdk))
+            ? await bb.sdk.cloudroom
+                .automations({
+                  action: "report",
+                  thread: input.threadId,
+                  outcome: input.outcome,
+                  confidence: input.confidence,
+                  reason: input.reason,
+                  actions: input.actions,
+                  ...(input.nextMs !== undefined ? { next: input.nextMs } : {}),
+                })
+                .catch((error: unknown) => {
+                  if ((error as { status?: unknown } | null)?.status === 404)
+                    return null;
+                  throw error;
+                })
+            : null;
+        if (!moved?.reported)
+          throw new Error(
+            "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
+          );
+        const nextRunAt = Date.parse(moved.next_run_at ?? "");
+        return {
+          reported: true,
+          ...(Number.isFinite(nextRunAt) ? { nextRunAt } : {}),
+        };
+      }
       if (!bb.sdk.cloudroom || (await signedOut(bb.sdk))) {
         throw new Error(
           "Loop reports need a Cloudroom sign-in; this run's local status is still recorded.",
         );
       }
-      // A finished run keeps the report it sent from this thread: a later turn there, such as a user's follow-up,
-      // can't flip it. Another thread of its check script can (the newest report wins). One read, only when late.
       if (run.status !== "running") {
         const saved = reportsSchema.parse(
           await bb.sdk.cloudroom.automations({
@@ -1165,11 +1346,32 @@ export function createAutomationService(args: {
             threads: [],
           }),
         );
-        if (saved.reports.some((row) => row.thread_id === input.threadId))
+        const before = saved.reports.find((row) => row.thread_id === input.threadId);
+        if (before && !wake)
           throw new Error(
             "This loop run already reported from this thread and has finished, so its report stays.",
           );
+        // A wake event's "done" never hides its loop's "needs you": it stays on the wake event's own run.
+        if (before?.outcome === "needs_you" && ["done", "acted"].includes(input.outcome))
+          [run, automation] = [turn!, due!];
       }
+      if (input.nextMs !== undefined) {
+        if (automation.triggerType !== "schedule") {
+          throw new Error("--next only applies to scheduled (--cron) loops.");
+        }
+        if (
+          !Number.isFinite(input.nextMs) ||
+          input.nextMs < MIN_LOCAL_NEXT_MS ||
+          input.nextMs > MAX_LOCAL_PACING_MS
+        ) {
+          throw new Error("Use --next between 1m and 30d (for example 15m or 24h).");
+        }
+      }
+      // Reports for one run that overlap can save in either order, so neither recovers its run (#4020).
+      const upload = { overlapped: false };
+      const flying = uploads.get(run.id) ?? new Set<{ overlapped: boolean }>();
+      for (const other of flying) other.overlapped = upload.overlapped = true;
+      uploads.set(run.id, flying.add(upload));
       await bb.sdk.cloudroom.automations({
         action: "report",
         local: automation.id,
@@ -1181,26 +1383,117 @@ export function createAutomationService(args: {
         confidence: input.confidence,
         reason: input.reason,
         actions: input.actions,
+      }).finally(() => {
+        flying.delete(upload);
+        if (!flying.size) uploads.delete(run.id);
       });
-      // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
-      // reports that it failed (#1443).
+      // Self-pacing (ADR 20261203-111112): one-shot --next override and/or opt-in --backoff streak update.
+      // Ignore stale reports from older runs so they never move the current schedule or streak.
+      let pacedNextRunAt: number | undefined;
+      const decoded = decodeAutomationRow(automation).automation;
+      const latestRun = listAutomationRuns(db, { automationId: automation.id, limit: 1 })[0];
       if (
-        run.status === "failed" &&
-        input.outcome !== "failed" &&
-        recoverFailedRun(db, run.id, Date.now())
-      )
+        !("problem" in decoded) &&
+        decoded.enabled &&
+        decoded.trigger.triggerType === "schedule" &&
+        (!latestRun || latestRun.id === run.id)
+      ) {
+        const now = Date.now();
+        const outcome = input.outcome.replace(/-/g, "_");
+        const exec = decoded.execution.mode === "agent" ? decoded.execution : null;
+        let streak = exec?.backoff?.streak ?? 0;
+        let nextExec: AutomationExecution | undefined;
+        if (exec?.backoff) {
+          if (outcome === "done") {
+            if (exec.backoff.lastRun !== run.id) {
+              streak += 1;
+              nextExec = {
+                ...exec,
+                backoff: { maxMs: exec.backoff.maxMs, streak, lastRun: run.id },
+              };
+            }
+          } else if (outcome === "acted" || outcome === "needs_you") {
+            streak = 0;
+            if (exec.backoff.streak || exec.backoff.lastRun) {
+              nextExec = { ...exec, backoff: { maxMs: exec.backoff.maxMs, streak: 0 } };
+            }
+          }
+        }
+        if (input.nextMs !== undefined) {
+          pacedNextRunAt = now + input.nextMs;
+        } else if (exec?.backoff && outcome === "done" && streak >= LOCAL_BACKOFF_AFTER) {
+          const t1 = computeNextRecurringTime(decoded.trigger, now);
+          const t2 = t1 !== null ? computeNextRecurringTime(decoded.trigger, t1) : null;
+          if (t1 !== null && t2 !== null) {
+            const baseGap = Math.max(t2 - t1, 60_000);
+            const gap = Math.min(
+              baseGap * 2 ** (streak - LOCAL_BACKOFF_AFTER + 1),
+              exec.backoff.maxMs,
+            );
+            pacedNextRunAt = Math.max(t1, now + gap);
+          }
+        }
+        if (nextExec !== undefined || pacedNextRunAt !== undefined) {
+          updateAutomation(db, {
+            projectId: automation.projectId,
+            automationId: automation.id,
+            patch: {
+              ...(nextExec ? { execution: nextExec } : {}),
+              ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
+            },
+            keepPauseAge: true,
+          });
+          if (pacedNextRunAt !== undefined) onScheduleChange?.();
+          publishAutomationChange(bb, automation.projectId, "automations-changed");
+        }
+      }
+      // A running run its agent reports failed stays running, tagged, so its turn's end closes it failed and it
+      // counts toward the pause (#4299). Not a one-time loop's: it has no streak, and only a success cleans it up.
+      // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
+      // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
+      // report's outcome, so Review shows it (#2763).
+      const failure = `Reported failed: ${input.reason.trim()}`.slice(0, 500);
+      if (!upload.overlapped && automation.triggerType !== "once")
+        markRunReport(db, run.id, input.outcome === "failed" ? failure : null);
+      if (
+        // Its current status: the run can fail, as on thread.start, while the report uploads.
+        (input.outcome !== "failed" &&
+          !upload.overlapped &&
+          recoverFailedRun(db, run.id, Date.now(), {
+            keepNext: pacedNextRunAt !== undefined,
+          })) ||
+        (run.status === "skipped" &&
+          settleSkippedRun(
+            db,
+            run,
+            input.outcome === "failed"
+              ? { status: "failed", error: failure }
+              : { status: "succeeded" },
+            Date.now(),
+          ))
+      ) {
+        onScheduleChange?.();
         publishAutomationChange(bb, automation.projectId, [
           "automations-changed",
           "automation-runs-changed",
         ]);
-      // A running run's idle event reloads Review; one that already settled needs this signal to show the report.
+        // A failure that paused the loop drops its --next.
+        if (
+          pacedNextRunAt !== undefined &&
+          !getAutomation(db, automation.id)?.enabled
+        )
+          pacedNextRunAt = undefined;
+      }
       if (run.status !== "running")
         publishAutomationChange(
           bb,
           REVIEW_SIGNAL_PROJECT,
           "automation-runs-changed",
         );
-      return { reported: true };
+      return {
+        reported: true,
+        ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
+      };
     },
 
     linkThread(input) {

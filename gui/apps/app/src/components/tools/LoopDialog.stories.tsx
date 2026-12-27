@@ -3,7 +3,7 @@ import {
   LoopDialog,
   type LoopDialogContext,
   type LoopDialogLoop,
-} from "bb-plugin-automations/loop-dialog";
+} from "room-plugin-automations/loop-dialog";
 import { PluginContext } from "../plugin/plugin-context";
 import { ModelPickerStoryQueryProvider } from "../../../.ladle/model-picker-query-provider";
 
@@ -39,7 +39,7 @@ const cloudLoop: LoopDialogLoop = {
   },
   agentEditable: true,
   runsOn: "Cloud · new thread each run",
-  secrets: { picked: ["SENTRY_AUTH_TOKEN", ".env"] },
+  secrets: { picked: ["SENTRY_AUTH_TOKEN", ".env"], loop: "loop_story" },
 };
 
 const context: LoopDialogContext = {

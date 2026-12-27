@@ -1,4 +1,3 @@
-import type { RefObject } from "react";
 import { RenameDialog, RenameDialogContent } from "./RenameDialog";
 
 export interface ProjectRenameDialogTarget {
@@ -17,7 +16,6 @@ interface ProjectRenameDialogContentProps {
   target: ProjectRenameDialogTarget;
   pending: boolean;
   onRename: (projectId: string, name: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }
 
 export function ProjectRenameDialog({
@@ -28,17 +26,14 @@ export function ProjectRenameDialog({
 }: ProjectRenameDialogProps) {
   return (
     <RenameDialog open={target !== null} onOpenChange={onOpenChange}>
-      {(inputRef) =>
-        target ? (
-          <ProjectRenameDialogContent
-            key={target.id}
-            target={target}
-            pending={pending}
-            onRename={onRename}
-            inputRef={inputRef}
-          />
-        ) : null
-      }
+      {target ? (
+        <ProjectRenameDialogContent
+          key={target.id}
+          target={target}
+          pending={pending}
+          onRename={onRename}
+        />
+      ) : null}
     </RenameDialog>
   );
 }
@@ -47,7 +42,6 @@ export function ProjectRenameDialogContent({
   target,
   pending,
   onRename,
-  inputRef,
 }: ProjectRenameDialogContentProps) {
   return (
     <RenameDialogContent
@@ -56,7 +50,6 @@ export function ProjectRenameDialogContent({
       pending={pending}
       autoCapitalize="words"
       onRename={(name) => onRename(target.id, name)}
-      inputRef={inputRef}
     />
   );
 }

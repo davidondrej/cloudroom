@@ -1,20 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import sharp from "sharp";
+import { decodePng, encodePng, extendRgba, resizeRgba } from "./png.mjs";
 
-const appDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const publicDir = join(appDir, "public");
-const checkOnly = process.argv.includes("--check");
-const source = await sharp(join(appDir, "../../assets/room-logo.png"))
-  .ensureAlpha()
-  .raw()
-  .toBuffer({ resolveWithObject: true });
-const raw = {
-  width: source.info.width,
-  height: source.info.height,
-  channels: 4,
-};
+const ALLOWED_ICON_CHUNKS = new Set(["IHDR", "IDAT", "IEND"]);
 const colors = {
   default: "#BFFF00",
   red: "#e5484d",
@@ -26,23 +15,41 @@ const colors = {
   purple: "#8e4ec6",
   pink: "#d6409f",
 };
-const mismatches = [];
 
-async function writeOrCheck(name, content) {
-  const target = join(publicDir, name);
-  if (!checkOnly) return writeFile(target, content);
-  const existing = await readFile(target).catch((error) => {
+function parseHex(color) {
+  return [1, 3, 5].map((index) =>
+    Number.parseInt(color.slice(index, index + 2), 16),
+  );
+}
+
+async function readExisting(target) {
+  return readFile(target).catch((error) => {
     if (error.code !== "ENOENT") throw error;
     return null;
   });
-  if (!existing?.equals(content)) mismatches.push(name);
 }
 
-function imagePixels(color, monochrome = false) {
-  const pixels = Buffer.from(source.data);
-  const rgb = [1, 3, 5].map((index) =>
-    Number.parseInt(color.slice(index, index + 2), 16),
-  );
+// Compare decoded RGBA pixels and require pure IHDR/IDAT/IEND 8-bit RGBA PNGs.
+// This keeps --check and build deterministic across Node/zlib versions while
+// catching any extra rendering metadata chunks (gAMA, sRGB, iCCP, etc.).
+export function isMatchingIconPng(existing, width, height, rgba) {
+  try {
+    const decoded = decodePng(existing);
+    return (
+      decoded.width === width &&
+      decoded.height === height &&
+      decoded.colorType === 6 &&
+      decoded.chunks.every((type) => ALLOWED_ICON_CHUNKS.has(type)) &&
+      decoded.data.equals(rgba)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function imagePixels(sourceData, color, monochrome = false) {
+  const pixels = Buffer.from(sourceData);
+  const rgb = parseHex(color);
   for (let i = 0; i < pixels.length; i += 4) {
     const [r, g, b] = pixels.subarray(i, i + 3);
     if (monochrome) {
@@ -57,88 +64,145 @@ function imagePixels(color, monochrome = false) {
   return pixels;
 }
 
-const baseManifest = JSON.parse(
-  await readFile(join(publicDir, "manifest.webmanifest"), "utf8"),
-);
-for (const [color, hex] of Object.entries(colors)) {
-  const suffix = color === "default" ? "" : `-${color}`;
-  const pixels = color === "default" ? source.data : imagePixels(hex);
-  for (const size of [192, 512]) {
-    await writeOrCheck(
-      `icon-${size}${suffix}.png`,
-      await sharp(pixels, { raw }).resize(size, size).png().toBuffer(),
-    );
-    const inset = Math.round(size * 0.14);
-    await writeOrCheck(
-      `icon-${size}-maskable${suffix}.png`,
-      await sharp(pixels, { raw })
-        .resize(size - inset * 2, size - inset * 2)
-        .extend({
-          top: inset,
-          bottom: inset,
-          left: inset,
-          right: inset,
-          background: hex,
-        })
-        .png()
-        .toBuffer(),
-    );
+export async function syncPwaIcons({ logoPath, publicDir, checkOnly = false }) {
+  const source = decodePng(await readFile(logoPath));
+  const mismatches = [];
+
+  async function writeOrCheckFile(name, content) {
+    const target = join(publicDir, name);
+    const existing = await readExisting(target);
+    if (existing?.equals(content)) return;
+    if (checkOnly) {
+      mismatches.push(name);
+      return;
+    }
+    await writeFile(target, content);
   }
-  await writeOrCheck(
-    `apple-touch-icon${suffix}.png`,
-    await sharp(pixels, { raw }).resize(180, 180).png().toBuffer(),
+
+  async function writeOrCheckPng(name, width, height, rgba) {
+    const target = join(publicDir, name);
+    const existing = await readExisting(target);
+    if (existing && isMatchingIconPng(existing, width, height, rgba)) return;
+    if (checkOnly) {
+      mismatches.push(name);
+      return;
+    }
+    await writeFile(target, encodePng(width, height, rgba));
+  }
+
+  const baseManifest = JSON.parse(
+    await readFile(join(publicDir, "manifest.webmanifest"), "utf8"),
   );
-  if (suffix) {
-    await writeOrCheck(
-      `manifest${suffix}.webmanifest`,
-      Buffer.from(
-        `${JSON.stringify(
-          {
-            ...baseManifest,
-            icons: baseManifest.icons.map((icon) =>
-              icon.purpose === "monochrome"
-                ? icon
-                : {
-                    ...icon,
-                    src: icon.src.replace(/\.png(?=\?|$)/u, `${suffix}.png`),
-                  },
-            ),
-          },
-          null,
-          2,
-        )}\n`,
+  for (const [color, hex] of Object.entries(colors)) {
+    const suffix = color === "default" ? "" : `-${color}`;
+    const pixels =
+      color === "default" ? source.data : imagePixels(source.data, hex);
+    const rgb = parseHex(hex);
+    for (const size of [192, 512]) {
+      await writeOrCheckPng(
+        `icon-${size}${suffix}.png`,
+        size,
+        size,
+        resizeRgba(pixels, source.width, source.height, size, size),
+      );
+      const inset = Math.round(size * 0.14);
+      const inner = size - inset * 2;
+      await writeOrCheckPng(
+        `icon-${size}-maskable${suffix}.png`,
+        size,
+        size,
+        extendRgba(
+          resizeRgba(pixels, source.width, source.height, inner, inner),
+          inner,
+          inner,
+          inset,
+          rgb,
+        ),
+      );
+    }
+    await writeOrCheckPng(
+      `apple-touch-icon${suffix}.png`,
+      180,
+      180,
+      resizeRgba(pixels, source.width, source.height, 180, 180),
+    );
+    if (suffix) {
+      await writeOrCheckFile(
+        `manifest${suffix}.webmanifest`,
+        Buffer.from(
+          `${JSON.stringify(
+            {
+              ...baseManifest,
+              icons: baseManifest.icons.map((icon) =>
+                icon.purpose === "monochrome"
+                  ? icon
+                  : {
+                      ...icon,
+                      src: icon.src.replace(/\.png(?=\?|$)/u, `${suffix}.png`),
+                    },
+              ),
+            },
+            null,
+            2,
+          )}\n`,
+        ),
+      );
+    }
+  }
+
+  for (const size of [192, 512]) {
+    await writeOrCheckPng(
+      `icon-monochrome-${size}.png`,
+      size,
+      size,
+      resizeRgba(
+        imagePixels(source.data, "#ffffff", true),
+        source.width,
+        source.height,
+        size,
+        size,
       ),
     );
   }
+  for (const [suffix, color] of [
+    ["", "#151515"],
+    ["-dark", "#f8f4e2"],
+    ["-dev", "#626262"],
+  ]) {
+    for (const size of [16, 32]) {
+      await writeOrCheckPng(
+        `favicon-${size}x${size}${suffix}.png`,
+        size,
+        size,
+        resizeRgba(
+          imagePixels(source.data, color, true),
+          source.width,
+          source.height,
+          size,
+          size,
+        ),
+      );
+    }
+  }
+
+  return mismatches;
 }
 
-for (const size of [192, 512]) {
-  await writeOrCheck(
-    `icon-monochrome-${size}.png`,
-    await sharp(imagePixels("#ffffff", true), { raw })
-      .resize(size, size)
-      .png()
-      .toBuffer(),
-  );
-}
-for (const [suffix, color] of [
-  ["", "#151515"],
-  ["-dark", "#f8f4e2"],
-  ["-dev", "#626262"],
-]) {
-  for (const size of [16, 32]) {
-    await writeOrCheck(
-      `favicon-${size}x${size}${suffix}.png`,
-      await sharp(imagePixels(color, true), { raw })
-        .resize(size, size)
-        .png()
-        .toBuffer(),
+const isMainModule =
+  process.argv[1] !== undefined &&
+  fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+
+if (isMainModule) {
+  const appDir = dirname(dirname(fileURLToPath(import.meta.url)));
+  const mismatches = await syncPwaIcons({
+    logoPath: join(appDir, "../../assets/room-logo.png"),
+    publicDir: join(appDir, "public"),
+    checkOnly: process.argv.includes("--check"),
+  });
+  if (mismatches.length) {
+    console.error(
+      `Generated Cloudroom icons are out of date:\n${mismatches.join("\n")}\nRun pnpm --filter @cloudroom/app generate:pwa-icons.`,
     );
+    process.exitCode = 1;
   }
-}
-if (mismatches.length) {
-  console.error(
-    `Generated Cloudroom icons are out of date:\n${mismatches.join("\n")}\nRun pnpm --filter @cloudroom/app generate:pwa-icons.`,
-  );
-  process.exitCode = 1;
 }

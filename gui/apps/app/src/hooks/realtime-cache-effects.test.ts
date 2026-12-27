@@ -9,7 +9,7 @@ import {
 } from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import { makeEnvironment } from "@cloudroom/test-helpers/domain-fixtures";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   archivedThreadsListQueryKey,
   environmentDiffFilesQueryKey,
@@ -47,6 +47,7 @@ import {
   threadTimelineTurnSummaryDetailsQueryKey,
 } from "./queries/query-keys";
 import { pluginContributionsQueryKey } from "./queries/query-keys";
+import { threadPublishKey } from "./queries/cloudroom-queries";
 import { systemEnvironmentProvidersQueryKey } from "./queries/environment-provider-queries";
 import {
   createRealtimeCacheEffects,
@@ -268,10 +269,11 @@ describe("createRealtimeCacheEffects", () => {
     }
   });
 
-  it("invalidates the affected thread tabs when another client changes them", () => {
+  it("invalidates the affected thread's tabs and site when another client or a deploy changes them", () => {
     const { effects, queryClient } = createRealtimeEffectsTestContext();
-    const tabsKey = threadTabsQueryKey("thr_1");
+    const tabsKey = threadTabsQueryKey("thr_1"), siteKey = threadPublishKey("thr_1");
     queryClient.setQueryData(tabsKey, { revision: 1, tabs: [] });
+    queryClient.setQueryData(siteKey, { site: null });
 
     effects.handleChanged({
       type: "changed",
@@ -280,7 +282,7 @@ describe("createRealtimeCacheEffects", () => {
       changes: ["tabs-changed"],
     });
 
-    expect(queryClient.getQueryState(tabsKey)?.isInvalidated).toBe(true);
+    expect([tabsKey, siteKey].map((key) => queryClient.getQueryState(key)?.isInvalidated)).toEqual([true, true]);
     effects.dispose();
   });
 

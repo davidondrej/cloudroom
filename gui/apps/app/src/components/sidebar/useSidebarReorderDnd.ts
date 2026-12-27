@@ -1,14 +1,14 @@
-import { useCallback, useEffect } from "react";
-import {
-  TouchSensor,
-  type DragEndEvent,
-  type DragStartEvent,
-} from "@dnd-kit/core";
 import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
   getMediaQuerySnapshot,
   subscribeMediaQuery,
 } from "@cloudroom/shared-ui/hooks/use-media-query";
+import {
+  TouchSensor,
+  type DragEndEvent,
+  type DragStartEvent,
+} from "@dnd-kit/core";
+import { useCallback, useEffect } from "react";
 import {
   isCompactSidebarDrawerShowing,
   subscribeCompactSidebarDrawerShowing,
@@ -19,21 +19,32 @@ import {
   type UseReorderDndResult,
 } from "@/components/ui/useReorderDnd";
 
-function setSidebarDraggingCursor(active: boolean): void {
-  if (active) {
-    document.body.dataset.sidebarDragging = "true";
-    return;
+class NonPassiveTouchGuard {
+  private active = false;
+  private readonly noopListener = () => {};
+
+  sync(): void {
+    const shouldAttach =
+      !getMediaQuerySnapshot(COMPACT_VIEWPORT_QUERY) ||
+      isCompactSidebarDrawerShowing();
+    if (shouldAttach === this.active) return;
+
+    if (shouldAttach) {
+      window.addEventListener("touchmove", this.noopListener, {
+        capture: false,
+        passive: false,
+      });
+    } else {
+      window.removeEventListener("touchmove", this.noopListener);
+    }
+    this.active = shouldAttach;
   }
-  delete document.body.dataset.sidebarDragging;
-}
 
-type UseSidebarReorderDndArgs = Omit<UseReorderDndArgs, "touchSensor">;
-
-function shouldInstallSidebarTouchMoveListener(): boolean {
-  return (
-    !getMediaQuerySnapshot(COMPACT_VIEWPORT_QUERY) ||
-    isCompactSidebarDrawerShowing()
-  );
+  dispose(): void {
+    if (!this.active) return;
+    window.removeEventListener("touchmove", this.noopListener);
+    this.active = false;
+  }
 }
 
 export class SidebarTouchSensor extends TouchSensor {
@@ -41,82 +52,67 @@ export class SidebarTouchSensor extends TouchSensor {
     if (typeof window === "undefined") {
       return () => {};
     }
-    const noop = () => {};
-    let installed = false;
-    const sync = () => {
-      const wanted = shouldInstallSidebarTouchMoveListener();
-      if (wanted && !installed) {
-        window.addEventListener("touchmove", noop, {
-          capture: false,
-          passive: false,
-        });
-        installed = true;
-      } else if (!wanted && installed) {
-        window.removeEventListener("touchmove", noop);
-        installed = false;
-      }
-    };
-    sync();
-    const unsubscribeDrawer = subscribeCompactSidebarDrawerShowing(sync);
-    const unsubscribeViewport = subscribeMediaQuery(
-      COMPACT_VIEWPORT_QUERY,
-      sync,
-    );
+
+    const guard = new NonPassiveTouchGuard();
+    const reconcile = () => guard.sync();
+    reconcile();
+
+    const disposers = [
+      subscribeCompactSidebarDrawerShowing(reconcile),
+      subscribeMediaQuery(COMPACT_VIEWPORT_QUERY, reconcile),
+      () => guard.dispose(),
+    ];
+
     return () => {
-      unsubscribeDrawer();
-      unsubscribeViewport();
-      if (installed) {
-        window.removeEventListener("touchmove", noop);
-        installed = false;
+      for (const dispose of disposers) {
+        dispose();
       }
     };
   }
 }
 
-export function useSidebarReorderDnd({
-  onDragEnd,
-  onDragStart,
-  onDragMove,
-  onDragOver,
-  onDragCancel,
-  collisionDetection,
-  axis,
-  measuring,
-}: UseSidebarReorderDndArgs): UseReorderDndResult {
-  const handleDragStart = useCallback(
+function writeDragBodyAttr(active: boolean): void {
+  const { dataset } = document.body;
+  if (active) {
+    dataset.sidebarDragging = "true";
+  } else {
+    delete dataset.sidebarDragging;
+  }
+}
+
+export function useSidebarReorderDnd(
+  args: Omit<UseReorderDndArgs, "touchSensor">,
+): UseReorderDndResult {
+  const { onDragStart, onDragCancel, onDragEnd, ...passthrough } = args;
+
+  const handleStart = useCallback(
     (event: DragStartEvent) => {
-      setSidebarDraggingCursor(true);
+      writeDragBodyAttr(true);
       onDragStart?.(event);
     },
     [onDragStart],
   );
-  const handleDragCancel = useCallback(() => {
-    setSidebarDraggingCursor(false);
+
+  const handleCancel = useCallback(() => {
+    writeDragBodyAttr(false);
     onDragCancel?.();
   }, [onDragCancel]);
-  const handleDragEnd = useCallback(
+
+  const handleEnd = useCallback(
     (event: DragEndEvent) => {
-      setSidebarDraggingCursor(false);
+      writeDragBodyAttr(false);
       onDragEnd(event);
     },
     [onDragEnd],
   );
 
-  useEffect(() => {
-    return () => {
-      setSidebarDraggingCursor(false);
-    };
-  }, []);
+  useEffect(() => () => writeDragBodyAttr(false), []);
 
   return useReorderDnd({
-    onDragEnd: handleDragEnd,
-    onDragStart: handleDragStart,
-    onDragMove,
-    onDragOver,
-    onDragCancel: handleDragCancel,
-    collisionDetection,
+    ...passthrough,
+    onDragStart: handleStart,
+    onDragCancel: handleCancel,
+    onDragEnd: handleEnd,
     touchSensor: SidebarTouchSensor,
-    axis,
-    measuring,
   });
 }

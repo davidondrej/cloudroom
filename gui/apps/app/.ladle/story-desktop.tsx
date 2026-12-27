@@ -6,7 +6,7 @@ import type {
   RoomDesktopInfo,
 } from "@cloudroom/desktop-contract";
 
-const STORY_DESKTOP_INFO: RoomDesktopInfo = {
+const DESKTOP_STUB: RoomDesktopInfo = {
   lastCheckedAt: null,
   latestVersion: null,
   pendingVersion: null,
@@ -16,75 +16,65 @@ const STORY_DESKTOP_INFO: RoomDesktopInfo = {
   version: "0.0.0-story",
 };
 
-function createStoryDesktopBrowserApi(
-  initialState: RoomDesktopBrowserState | null,
+const noop = () => {};
+const unsub = () => noop;
+
+function stubBrowserApi(
+  state: RoomDesktopBrowserState | null,
 ): RoomDesktopBrowserApi {
   return {
-    attach() {},
-    detach() {},
-    navigate() {},
-    goBack() {},
-    goForward() {},
-    reload() {},
-    stop() {},
-    setBounds() {},
-    setVisible() {},
+    attach: noop,
+    detach: noop,
+    navigate: noop,
+    goBack: noop,
+    goForward: noop,
+    reload: noop,
+    stop: noop,
+    setBounds: noop,
+    setVisible: noop,
+    onOpenTab: unsub,
     onState(listener) {
-      let subscribed = true;
-      if (initialState !== null) {
+      let active = true;
+      if (state !== null) {
         queueMicrotask(() => {
-          if (subscribed) listener(initialState);
+          if (active) listener(state);
         });
       }
       return () => {
-        subscribed = false;
+        active = false;
       };
     },
-    onOpenTab() {
-      return () => {};
-    },
   };
 }
 
-function createStoryDesktopApi(
-  browserState: RoomDesktopBrowserState | null,
-): RoomDesktopApi {
+function stubDesktopApi(state: RoomDesktopBrowserState | null): RoomDesktopApi {
   return {
-    ...STORY_DESKTOP_INFO,
-    browser: createStoryDesktopBrowserApi(browserState),
-    async checkForUpdates() {
-      return STORY_DESKTOP_INFO;
-    },
-    async getInfo() {
-      return STORY_DESKTOP_INFO;
-    },
-    async installUpdate() {},
-    onChange() {
-      return () => {};
-    },
-    setTheme() {},
-    openExternalUrl() {},
+    ...DESKTOP_STUB,
+    browser: stubBrowserApi(state),
+    checkForUpdates: async () => DESKTOP_STUB,
+    getInfo: async () => DESKTOP_STUB,
+    installUpdate: async () => {},
+    onChange: unsub,
+    setTheme: noop,
+    openExternalUrl: noop,
   };
-}
-
-interface WithDesktopBrowserProps {
-  browserState?: RoomDesktopBrowserState | null;
-  children: ReactNode;
 }
 
 export function WithDesktopBrowser({
   browserState = null,
   children,
-}: WithDesktopBrowserProps) {
+}: {
+  browserState?: RoomDesktopBrowserState | null;
+  children: ReactNode;
+}) {
   if (typeof window !== "undefined" && window.roomDesktop === undefined) {
-    window.roomDesktop = createStoryDesktopApi(browserState);
+    window.roomDesktop = stubDesktopApi(browserState);
   }
-  useEffect(() => {
-    return () => {
-      if (typeof window !== "undefined") {
-        delete window.roomDesktop;
-      }
-    };
-  }, []);
+  useEffect(
+    () => () => {
+      if (typeof window !== "undefined") delete window.roomDesktop;
+    },
+    [],
+  );
   return <>{children}</>;
 }

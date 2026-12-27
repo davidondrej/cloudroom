@@ -66,3 +66,25 @@ it("keeps navigation open and restores the trigger after keyboard dismissal", ()
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(trigger);
 });
+
+it("zooms the image with Cmd/Ctrl +, −, 0 and leaves app zoom alone when it can't", () => {
+  render(<Preview />);
+  fireEvent.click(screen.getByRole("button", { name: "Open image" }));
+  const image = screen.getByRole("img", { name: "Image 0" });
+  const setImage = (complete: boolean, naturalWidth: number) => {
+    Object.defineProperty(image, "complete", { configurable: true, value: complete });
+    Object.defineProperty(image, "naturalWidth", { configurable: true, value: naturalWidth });
+  };
+  setImage(false, 0); // still loading
+  expect(fireEvent.keyDown(window, { key: "=", metaKey: true })).toBe(true);
+  setImage(true, 0); // failed to load
+  expect(fireEvent.keyDown(window, { key: "=", metaKey: true })).toBe(true);
+  expect(image.style.transform).toBe("");
+  setImage(true, 1200);
+  expect(fireEvent.keyDown(window, { key: "-", metaKey: true })).toBe(true);
+  expect(fireEvent.keyDown(window, { key: "=", metaKey: true })).toBe(false);
+  expect(image.style.transform).toContain("scale(1.5)");
+  expect(fireEvent.keyDown(window, { key: "0", ctrlKey: true })).toBe(false);
+  expect(image.style.transform).toBe("");
+  expect(fireEvent.keyDown(window, { key: "0", ctrlKey: true })).toBe(true);
+});

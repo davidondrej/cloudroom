@@ -3,8 +3,9 @@ Schedule flags:
 ```text
 --cron <expr>                  Recurring 5-field cron expression
 --timezone <tz>                IANA timezone for --cron
+--every <duration>             Local recurring interval (5s-24h, e.g. 5s, 30s, 5m; under 60s requires script mode)
 --at <datetime>                One-shot run time, preferably ISO 8601
---in <duration>                One-shot delay, e.g. 30s, 5m, 2h, 1d
+--in <duration>                One-shot delay, e.g. 5m, 2h, 24h
 ```
 
 Agent mode flags:
@@ -12,8 +13,10 @@ Agent mode flags:
 ```text
 --prompt <prompt>              Prompt to run when due
 --provider <id>                Provider ID
---model <model>                Model ID
---reasoning <level>            none, low, medium, high, xhigh, ultracode, max, or ultra
+--model <model>                Model ID, or its family alone (astra, opus): a loop runs the newest of its family
+--pin-model                    Keep the exact model (--no-pin-model follows again)
+--fallback off                 At its agent's plan limit, wait for the reset instead of running on a fallback agent
+--reasoning <level>            none, low, medium, high, xhigh, ultracode, max, ultra, or persistent
 --agent <provider,model[,level]> Repeat 2-8 times: agents that take turns, one per run, in
                                order; one that can't run is skipped. Replaces the three above
 --service-tier <tier>          default or fast (update also accepts none to clear)
@@ -42,6 +45,6 @@ Script mode flags:
 --script-file <path>           Copy script content from a file on a host
 --host <name-or-id>            Host that owns --script-file (default: thread host or server)
 --interpreter <name>           bash, sh, node, or python3
---timeout <ms>                 Timeout in milliseconds, default 120000, max 900000
+--timeout <duration>           Like 30s or 5m, or plain milliseconds; 1s to 15m, default 2m
 --env-json <json>              Script variables as a string-to-string JSON object
 ```

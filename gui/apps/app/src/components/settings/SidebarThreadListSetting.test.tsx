@@ -6,12 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { threadListProviderAtom } from "@/components/sidebar/threadListProvider";
 import {
   AUTOMATIC_REPLACEMENT_PROVIDER,
   BUILT_IN_REPLACEMENT_PROVIDER,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 import { SidebarThreadListSetting } from "./SidebarThreadListSetting";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 

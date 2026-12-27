@@ -6,10 +6,16 @@ import { registerThreadDataRoutes } from "./data.js";
 import { registerThreadInteractionRoutes } from "./interactions.js";
 import { registerThreadTabRoutes } from "./tabs.js";
 
+const THREAD_ROUTE_REGISTRARS = [
+  registerThreadBaseRoutes,
+  registerThreadActionRoutes,
+  registerThreadDataRoutes,
+  registerThreadInteractionRoutes,
+  registerThreadTabRoutes,
+] as const;
+
 export function registerThreadRoutes(app: Hono, deps: AppDeps): void {
-  registerThreadBaseRoutes(app, deps);
-  registerThreadActionRoutes(app, deps);
-  registerThreadDataRoutes(app, deps);
-  registerThreadInteractionRoutes(app, deps);
-  registerThreadTabRoutes(app, deps);
+  for (const register of THREAD_ROUTE_REGISTRARS) {
+    register(app, deps);
+  }
 }

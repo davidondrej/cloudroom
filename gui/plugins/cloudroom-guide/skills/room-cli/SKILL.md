@@ -32,7 +32,9 @@ room-cli thread log THREAD      # what it did
 room-cli thread output THREAD   # its last reply
 ```
 
-Keep `thread list` small. Filter first: `--project`, `--status`, `--provider`, `--machine local|cloud`, `--pinned`. The table shows the 50 most recently updated threads; `--limit N` or `--all` changes that. `--json` prints every match as full records, about 1.5 KB per thread: pipe it to `jq`, never read it. To read JSON, pick keys with `--fields id,title,status`.
+Keep `thread list` small. Filter first: `--project`, `--status`, `--provider`, `--machine local|cloud`, `--pinned`. The table shows the 50 most recently updated threads and `--json` shows 1000; `--limit N` or `--all` changes either. `--json` prints full records, about 1.5 KB per thread: pipe it to `jq`, never read it. To read JSON, pick keys with `--fields id,title,status`.
+
+Side chats are hidden forks, not children: `--parent-thread` never finds them. `room-cli thread list --source-thread "$ROOM_THREAD_ID"` lists this thread's side chats and forks; read one with `room-cli thread output ID`.
 
 "Open" or "active" threads means threads with `archivedAt: null`. An archived thread is never open or active, whatever its `status` says. `thread list` shows open threads only; `--archived` shows only archived ones, and `--include-archived` shows both.
 
@@ -54,17 +56,22 @@ room-cli thread tell THREAD "Continue with this task"
 room-cli thread tell THREAD --message-file notes.md   # a long message
 room-cli thread tell --parent "Done: see my branch"   # the thread that started this one
 room-cli thread stop THREAD
-room-cli thread queue list THREAD                     # messages still waiting (app CLI only)
+room-cli thread queue list THREAD                     # messages still waiting
+room-cli thread queue delete THREAD MESSAGE_ID        # drop one queued message
+room-cli thread queue clear THREAD                    # drop all queued messages
 ```
 
 A Local message steers the running turn. A Cloud message queues. `thread wait --status idle` only checks a status. Queued work may still be waiting. Check the queue and correlate the requested task with its actual output; after compaction, verify a follow-up completes, and after an attachment upload, verify the agent can read its content.
 
-`thread queue` runs only in the Cloudroom app's `room-cli`. Inside a Cloud thread it exits 2. There, check a child instead:
+Inside a Cloud thread, `thread queue list|delete|clear` works on this thread, its subagents, and other Local/Cloud threads allowed by Settings → Cloud → Thread access (`create`, `update`, `send`, and `reorder` remain app-only and exit 2). Unchanged `thread output` alone is no reason to resend: an active child may still get it. Cloudroom messages you when the child finishes. Resend only once it is idle and its reply shows the task was never done.
 
-- `room-cli thread show CHILD`: `status: active` means it is still working.
-- `room-cli thread output CHILD` or `thread log CHILD`: what it did.
+### Check many files without reading them
 
-These can't confirm whether your message is waiting, was received, or was lost. Unchanged output is no reason to resend: an active child may still get it. Cloudroom messages you when the child finishes. Resend only once it is idle and its reply shows the task was never done.
+```sh
+room-cli decide contracts/ --ask "Is a signature missing? Yes if any signature line is empty."
+```
+
+A small model reads each PDF, image, audio or text file. You get the answer, how sure it is, and the path. Say what counts as yes. End with a list to sort files instead: `"What is it? [invoice, contract, other]"`. Repeat `--ask` to ask more at once. Read the `unsure` files yourself. It spends Cloud Credits, about 1 per 4-page PDF. The files go to Google or Perplexity, which keep nothing.
 
 ### Unblock a thread that needs input
 
@@ -96,6 +103,7 @@ A loop runs a prompt or script on a schedule, Local or Cloud: `room-cli loop --h
 ```sh
 room-cli thread update THREAD --title "New title"
 room-cli thread move THREAD --project PROJECT
+room-cli thread teleport --self [--to local|cloud]
 room-cli thread archive THREAD_A THREAD_B
 ```
 
@@ -120,7 +128,7 @@ Use `room-cli --help`, `room-cli GROUP --help`, or `room-cli guide CHAPTER` for 
 
 - [Command index](references/command-index.md): all core command paths.
 - [Thread creation](references/thread-creation.md): projects, machines, Local launches and forks.
-- [Thread operation](references/thread-operation.md): inspection, messaging, queues, files, terminals.
+- [Thread operation](references/thread-operation.md): inspection, messaging, queues, files, terminals, jobs that must survive a Linux daemon restart.
 - [Failure recovery](references/failure-recovery.md): failed/stopped Local threads and provider controls.
 - [Configuration](references/configuration.md) and [app settings](references/app-settings.md): settings and environment setup.
 - [Plugins](references/plugins.md): plugin management; each plugin owns its command instructions.

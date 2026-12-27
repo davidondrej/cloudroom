@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const usagePlanSchema = z.object({
@@ -144,7 +144,11 @@ export const accountViewsSchema = z.array(
     id: z.string(),
     name: z.string().nullish(),
     needsSignIn: z.boolean().optional(),
+    limitedLogin: z.boolean().optional(),
+    remoteReady: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
+    // Why the last usage read failed; its bars, if any, stay from before.
+    error: z.string().nullish(),
     email: z.string().nullable(),
     plan: z.string().nullable(),
     inUse: z.boolean(),
@@ -154,6 +158,7 @@ export const accountViewsSchema = z.array(
         label: z.string(),
         usedPercent: z.number(),
         resetsAt: z.number().nullable(),
+        checkedAt: z.number().nullish(),
       }),
     ),
   }),

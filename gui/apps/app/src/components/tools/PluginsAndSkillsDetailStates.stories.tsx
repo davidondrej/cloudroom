@@ -13,7 +13,7 @@ import {
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { AddPluginDialog } from "@/components/plugin/management/AddPluginDialog";
 import { PluginDetailReleaseControl } from "@/components/plugin/management/PluginUpdatesCard";
-import { AutomationLifecycleControl } from "bb-plugin-automations/detail-view";
+import { AutomationLifecycleControl } from "room-plugin-automations/detail-view";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { pluginSourceQueryKey } from "@/hooks/queries/query-keys";
 import {
@@ -23,13 +23,12 @@ import {
 import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   CatalogPluginDetail,
   CatalogPluginDetailBanner,
   PluginDetail,
   PluginDetailBanners,
-  PluginProvenancePill,
 } from "@/components/tools/PluginDetail";
 import {
   ProviderLogo,
@@ -79,11 +78,11 @@ function PluginStoryQueryBoundary({ children }: { children: ReactNode }) {
       "enterprise-issue-tracker-synchronization",
     ]) {
       client.setQueryData(pluginSourceQueryKey(pluginId), {
-        requested: `npm:@bb-plugins/${pluginId}`,
+        requested: `npm:@cloudroom-plugins/${pluginId}`,
         resolved: "1.4.0",
         integrity: null,
         registry: "npm",
-        engines: { bb: null, bbPluginSdk: null },
+        engines: { room: null, roomPluginSdk: null },
         installedAt: new Date(2026, 6, 8).getTime(),
         history: [],
       });
@@ -501,7 +500,7 @@ const BUNDLED_PLUGIN: PluginListItem = {
 
 const UNINSTALLED_CATALOG_PLUGIN = {
   entryId: "github",
-  marketplace: "bb-official",
+  marketplace: "room-official",
   pluginId: "github",
   displayName: "GitHub",
   description: "Browse GitHub issues and pull requests without leaving bb.",
@@ -514,7 +513,7 @@ const UNINSTALLED_CATALOG_PLUGIN = {
   source: "builtin:github",
   repositoryUrl: null,
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -582,27 +581,17 @@ function FailedReleaseLifecycle() {
   return <Plugin plugin={plugin} />;
 }
 
-function Plugin({
-  plugin,
-  isLoading = false,
-}: {
-  plugin: PluginListItem | null;
-  isLoading?: boolean;
-}) {
+function Plugin({ plugin }: { plugin: PluginListItem }) {
   return (
     <div className="flex min-w-0 flex-col">
-      {plugin === null ? null : (
-        <div className="-mx-4 md:-mx-5">
-          <PluginDetailBanners plugin={plugin} />
-        </div>
-      )}
+      <div className="-mx-4 md:-mx-5">
+        <PluginDetailBanners plugin={plugin} />
+      </div>
       <div className="pt-3 md:pt-4">
         <PluginDetail
-          isLoading={isLoading}
           plugin={plugin}
           pending={false}
           openSourceDisabled
-          onToggle={noop}
           onEdit={noop}
           onOpenSource={noop}
           onDelete={noop}
@@ -635,17 +624,7 @@ function CatalogPlugin({
       </div>
       <AddPluginDialog
         open={installOpen}
-        initial={{
-          entryId: entry.entryId,
-          pluginId: entry.pluginId,
-          marketplace: "bb-official",
-          publisherLabel: "Cloudroom Official",
-          displayName: entry.displayName,
-          icon: entry.icon,
-          iconUrl: entry.iconUrl,
-          iconTinted: entry.iconTinted,
-          source: entry.source,
-        }}
+        initial={entry}
         onOpenChange={setInstallOpen}
       />
     </>
@@ -807,7 +786,11 @@ export function PluginDetailStates() {
         </State>
 
         <State name="Route loading" note="Before the plugin list resolves.">
-          <Plugin plugin={null} isLoading />
+          <ResourceListState
+            state="loading"
+            message="Loading plugin"
+            layout="detail"
+          />
         </State>
 
         <State
@@ -1174,12 +1157,16 @@ export function ResourceControlStates() {
         >
           <ControlRow
             state="Plugin · Cloudroom Official catalog"
-            control={<PluginProvenancePill plugin={CATALOG_PLUGIN} />}
+            control={
+              <ProvenancePill label={CATALOG_PLUGIN.publisherLabel ?? ""} />
+            }
             meaning="Published by bb and installed from the catalog."
           />
           <ControlRow
             state="Plugin · Cloudroom Official built-in"
-            control={<PluginProvenancePill plugin={BUNDLED_PLUGIN} />}
+            control={
+              <ProvenancePill label={BUNDLED_PLUGIN.publisherLabel ?? ""} />
+            }
             meaning="Ships with Cloudroom. The same badge communicates publisher; lifecycle differences remain in metadata and actions."
           />
           <ControlRow

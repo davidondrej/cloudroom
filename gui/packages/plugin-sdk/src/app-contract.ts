@@ -23,7 +23,7 @@ import type {
   CreateThreadEnvironmentArgs,
 } from "@cloudroom/server-contract";
 import type {
-  BbSdkAreas,
+  RoomSdkAreas,
   PluginThreadMetadataListArgs,
   PluginThreadMetadataListResult,
   ThreadPluginMetadataArgs,
@@ -38,10 +38,10 @@ import type {
 } from "./rpc-contract.js";
 
 /**
- * The `@get-bb/plugin-sdk/app` contract (plugin design §5.2) — pure types with no
+ * The `@cloudroom/plugin-sdk/app` contract (plugin design §5.2) — pure types with no
  * side effects. The BB app imports these to keep its real implementation in
  * sync (`satisfies PluginSdkApp`). Plugin authors import the same shapes through
- * `@get-bb/plugin-sdk/app`.
+ * `@cloudroom/plugin-sdk/app`.
  *
  * Per-slot props are versioned contracts: additive-only within an SDK major.
  */
@@ -175,6 +175,31 @@ export interface ExperimentalVoiceInputTextareaProps extends Omit<
    * cancelled, and false on unmount. Hold submission while it is true.
    */
   onVoiceInputActiveChange?(active: boolean): void;
+}
+
+/** What {@link PluginSdkApp.experimental_useThreadVoice} returns. */
+export interface ExperimentalThreadVoice {
+  /** False until the thread is loaded, and where this browser can't record. */
+  canStart: boolean;
+  /** `starting`: the mic is opening. `sending`: it becomes text and goes to the thread. */
+  state: "idle" | "starting" | "recording" | "sending";
+  /**
+   * The words heard so far, kept until the next recording. `changing` ones may
+   * still change. Null where live words are off: then the text only exists
+   * after `send`.
+   */
+  words: { settled: string; changing: string } | null;
+  /** The app's moving waveform. It fills its parent. */
+  waveform: ReactNode;
+  /** A voice message in this thread that didn't go out. The thread shows it too, with Try again. */
+  unsent: "retrying" | "failed" | null;
+  /** When the last one was sent or queued, in epoch ms. */
+  sentAt: number | null;
+  start(): void;
+  /** Stops recording, then sends the text to the thread, or queues it while the thread is busy. */
+  send(): void;
+  /** Throws the recording away. */
+  cancel(): void;
 }
 
 /**
@@ -1338,7 +1363,7 @@ export type ExperimentalSaveFileOutcome = "started" | "failed";
  * narrowing the backend `bb.sdk` applies.
  */
 export type PluginBoundThreadsArea = Omit<
-  BbSdkAreas["threads"],
+  RoomSdkAreas["threads"],
   | "getPluginMetadata"
   | "updatePluginMetadata"
   | "experimental_listPluginMetadata"
@@ -1366,9 +1391,12 @@ export type PluginBoundThreadsArea = Omit<
  * the app origin, so every call runs with the user's own authority; there
  * is no narrower plugin scope.
  */
-export type PluginBrowserBbSdk = Omit<BbSdkAreas, "threads"> & {
+export type PluginBrowserRoomSdk = Omit<RoomSdkAreas, "threads"> & {
   threads: PluginBoundThreadsArea;
 };
+
+/** @deprecated Use {@link PluginBrowserRoomSdk}. Kept for BB-compatible plugins. */
+export type PluginBrowserBbSdk = PluginBrowserRoomSdk;
 
 /** Props for {@link PluginSdkApp.ThreadTitle}. */
 export interface PluginThreadTitleProps {
@@ -1700,7 +1728,8 @@ export interface PluginThreadActionRegistration<Data = undefined> {
    * separator between groups, then by `order` within a group (unset sorts
    * last), then by registration order. bb's groups are
    * {@link PluginSdkApp.experimental_THREAD_ACTION_GROUPS}; any other string
-   * is a group of its own, placed where it sorts.
+   * is a group of its own, placed where it sorts. Cloudroom sorts the same way,
+   * in one section for all plugins, before its own Archive and Delete.
    */
   group: string;
   order?: number;
@@ -2633,7 +2662,9 @@ export type PluginAppSetup = (app: PluginAppBuilder) => void;
  */
 export interface PluginAppDefinition {
   /** Brand the host checks before interpreting a bundle's default export. */
-  readonly __bbPluginApp: true;
+  readonly __roomPluginApp?: true;
+  /** Legacy brand accepted for BB-compatible plugins. */
+  readonly __bbPluginApp?: true;
   readonly setup: PluginAppSetup;
 }
 
@@ -3679,19 +3710,25 @@ export interface ExperimentalAppPanel {
 }
 
 /** Current app selection, derived from the route. */
-export interface BbContext {
+export interface RoomContext {
   projectId: string | null;
   threadId: string | null;
 }
 
-export interface BbNavigate {
+/** @deprecated Use {@link RoomContext}. Kept for BB-compatible plugins. */
+export type BbContext = RoomContext;
+
+export interface RoomNavigate {
   /**
    * Open a thread. `split: true` applies bb's split placement rules (a right
    * split by default, focus when already open, replace at the pane cap) and
    * falls back to plain navigation where splits are off. Opening also expands
    * the thread's conversation if the side panel had collapsed it.
    */
-  toThread(threadId: string, options?: { split?: boolean }): void;
+  toThread(
+    threadId: string,
+    options?: { split?: boolean; replace?: boolean },
+  ): void;
   toProject(projectId: string): void;
   /**
    * Navigate to one of this plugin's own nav panels by its `path`.
@@ -3762,9 +3799,12 @@ export interface BbNavigate {
   experimental_openTerminal(options: { terminalId: string }): Promise<boolean>;
 }
 
+/** @deprecated Use {@link RoomNavigate}. Kept for BB-compatible plugins. */
+export type BbNavigate = RoomNavigate;
+
 // ---------------------------------------------------------------------------
 // The whole runtime surface. Declaration-versus-runtime parity is tested
-// against the actual `@get-bb/plugin-sdk/app` module namespace.
+// against the actual `@cloudroom/plugin-sdk/app` module namespace.
 //
 // Components are deliberately NOT part of this surface (removed 2026-07-03,
 // plugin design §5.5): plugins vendor shadcn-style component source from the
@@ -3778,7 +3818,7 @@ export interface BbNavigate {
 // ---------------------------------------------------------------------------
 
 /**
- * Everything `@get-bb/plugin-sdk/app` resolves to at runtime. The BB app builds
+ * Everything `@cloudroom/plugin-sdk/app` resolves to at runtime. The BB app builds
  * the real implementation and `satisfies` this interface; `bb plugin build`
  * shims the specifier to that object on `globalThis.__bbPluginRuntime`.
  */
@@ -3805,24 +3845,28 @@ export interface PluginSdkApp {
    */
   useRealtimeConnectionState(): PluginRealtimeConnectionState;
   useSettings(): PluginSettingsState;
-  useBbContext(): BbContext;
+  useRoomContext(): RoomContext;
+  /** @deprecated Use {@link useRoomContext}. Kept for BB-compatible plugins. */
+  useBbContext(): RoomContext;
   /**
    * The id of the plugin that owns the calling component: the same id
-   * `bb.pluginId` reports on the server, derived from the package name. Key
-   * state the plugin keeps outside bb's per-plugin storage with it, such as
+   * `room.pluginId` reports on the server, derived from the package name. Key
+   * state the plugin keeps outside Cloudroom's per-plugin storage with it, such as
    * localStorage entries and log prefixes, so a copy of the plugin published
    * under another name does not collide with the original. Experimental: see
    * docs/api_to_audit.md.
    */
   experimental_usePluginId(): string;
   /**
-   * The answer shortcuts bb binds while a pending interaction is open. Inside
+   * The answer shortcuts Cloudroom binds while a pending interaction is open. Inside
    * a `pendingInteraction` component the form shows each option's shortcut and
    * registers a handler that chooses the option; outside one, the map is empty
    * and handlers never run. Experimental: see docs/api_to_audit.md.
    */
   experimental_useQuestionFormHost(): ExperimentalQuestionFormHost;
-  useBbNavigate(): BbNavigate;
+  useRoomNavigate(): RoomNavigate;
+  /** @deprecated Use {@link useRoomNavigate}. Kept for BB-compatible plugins. */
+  useBbNavigate(): RoomNavigate;
   /** Select one of this plugin's eligible fixed tabs on the current surface. */
   experimental_useAppPanel(): ExperimentalAppPanel;
   /** Read or clear the owning tab's validated, session-scoped target. */
@@ -3895,7 +3939,9 @@ export interface PluginSdkApp {
    * then plugins' in registration order. Registrations' `useData` hooks run
    * once for the app, so calling this per sidebar row costs one store
    * subscription and a pure `item` call per registration. Pass `keys` for a
-   * row's quick actions. Experimental: see docs/api_to_audit.md.
+   * row's quick actions. In Cloudroom, only what plugins add: its own actions
+   * are in `experimental_ThreadActionsMenu`. Experimental: see
+   * docs/api_to_audit.md.
    */
   experimental_useThreadActions(
     thread: PluginThreadActionTarget,
@@ -3904,7 +3950,7 @@ export interface PluginSdkApp {
   /**
    * Every registered thread action with its static title and icon, in menu
    * order and independent of any thread: what a quick-action picker lists.
-   * Experimental: see docs/api_to_audit.md.
+   * In Cloudroom, only what plugins add. Experimental: see docs/api_to_audit.md.
    */
   experimental_useThreadActionRegistrations(): readonly PluginThreadActionRegistrationInfo[];
   /**
@@ -4041,7 +4087,7 @@ export interface PluginSdkApp {
    * The client is stable for the plugin's lifetime, so it is safe in effect
    * and callback dependency lists.
    */
-  useSdk(): PluginBrowserBbSdk;
+  useSdk(): PluginBrowserRoomSdk;
   /**
    * The provider directory (see {@link PluginProvidersState}). Reads the
    * host's own cached provider roster, so a plugin that shows a thread's
@@ -4061,7 +4107,7 @@ export interface PluginSdkApp {
    * The client is stable for the plugin's lifetime, so it is safe in effect
    * and callback dependency lists.
    */
-  useSdk(): PluginBrowserBbSdk;
+  useSdk(): PluginBrowserRoomSdk;
   /**
    * The active code theme as a VS Code theme file (see
    * {@link PluginCodeThemeState}), for a plugin that renders code with an
@@ -4128,6 +4174,15 @@ export interface PluginSdkApp {
    * Experimental: see docs/api_to_audit.md.
    */
   experimental_VoiceInputTextarea: ComponentType<ExperimentalVoiceInputTextareaProps>;
+  /**
+   * Talk to a thread from outside its message box (see
+   * {@link ExperimentalThreadVoice}): the box's own recorder, live words, and
+   * retries. The plugin draws the controls. Experimental: see
+   * docs/api_to_audit.md.
+   */
+  experimental_useThreadVoice(args: {
+    threadId: string;
+  }): ExperimentalThreadVoice;
   /**
    * BB's controlled provider/model/reasoning picker. Provider changes emit
    * only after the new provider's verified defaults and capabilities resolve,

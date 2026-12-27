@@ -297,6 +297,11 @@ export function makeMultiUserQuestionPayload(): ProviderPendingInteraction["payl
 
 export function makePermissionGrantApprovalPayload(
   itemId: string,
+  availableDecisions: ("allow_once" | "allow_for_session" | "deny")[] = [
+    "allow_once",
+    "allow_for_session",
+    "deny",
+  ],
 ): ProviderPendingInteraction["payload"] {
   return {
     kind: "approval",
@@ -313,6 +318,6 @@ export function makePermissionGrantApprovalPayload(
       },
     },
     reason: "Grant workspace access",
-    availableDecisions: ["allow_once", "allow_for_session", "deny"],
+    availableDecisions,
   };
 }

@@ -1,5 +1,5 @@
 import { threadListProviderAtom } from "@/components/sidebar/threadListProvider";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { ReplacementProviderSetting } from "./ReplacementProviderSetting";
 
 export function SidebarThreadListSetting() {

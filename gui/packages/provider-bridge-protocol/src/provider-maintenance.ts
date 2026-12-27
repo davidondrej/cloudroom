@@ -1,9 +1,12 @@
 import { z } from "zod";
 
+const nonEmptyText = () => z.string().min(1);
+const nullableNonEmptyText = () => nonEmptyText().nullable();
+
 export const providerMaintenanceParamsSchema = z
   .object({
-    providerId: z.string().min(1),
-    cwd: z.string().min(1).optional(),
+    providerId: nonEmptyText(),
+    cwd: nonEmptyText().optional(),
     providerOptions: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
@@ -13,6 +16,7 @@ export type ProviderMaintenanceParams = z.infer<
 >;
 
 export const providerInstallationRequirementSchema = z.enum(["thread_rewind"]);
+
 export type ProviderInstallationRequirement = z.infer<
   typeof providerInstallationRequirementSchema
 >;
@@ -21,9 +25,15 @@ export const providerInstallationStatusParamsSchema =
   providerMaintenanceParamsSchema.extend({
     requirement: providerInstallationRequirementSchema.optional(),
   });
+
 export type ProviderInstallationStatusParams = z.infer<
   typeof providerInstallationStatusParamsSchema
 >;
+
+const loginOptionSchema = z.object({
+  label: nonEmptyText(),
+  command: nonEmptyText(),
+});
 
 export const providerHealthSchema = z
   .object({
@@ -35,60 +45,66 @@ export const providerHealthSchema = z
       "unsupported_version",
       "unknown",
     ]),
-    statusMessage: z.string().min(1).nullable(),
+    statusMessage: nullableNonEmptyText(),
     accountEmail: z.string().nullable(),
-    planLabel: z.string().min(1).nullable(),
-    installedVersion: z.string().min(1).nullable(),
-    minimumSupportedVersion: z.string().min(1).nullable(),
+    planLabel: nullableNonEmptyText(),
+    installedVersion: nullableNonEmptyText(),
+    modelCount: z.number().int().nonnegative().optional(),
+    localOnly: z.boolean().optional(),
+    minimumSupportedVersion: nullableNonEmptyText(),
     canInstall: z.boolean(),
     canUpdate: z.boolean(),
-    loginCommand: z.string().min(1).nullable(),
+    loginCommand: nullableNonEmptyText(),
+    loginOptions: z.array(loginOptionSchema).optional(),
   })
   .passthrough();
 
 export type ProviderHealth = z.infer<typeof providerHealthSchema>;
 
+const usageWindowCostSchema = z.object({
+  usedUsdCents: z.number().int().nonnegative(),
+  limitUsdCents: z.number().int().positive(),
+});
+
 export const providerUsageWindowSchema = z
   .object({
-    label: z.string().min(1),
+    label: nonEmptyText(),
     usedPercent: z.number().min(0).max(100),
-    resetsAt: z.string().min(1).nullable(),
-    cost: z
-      .object({
-        usedUsdCents: z.number().int().nonnegative(),
-        limitUsdCents: z.number().int().positive(),
-      })
-      .optional(),
+    resetsAt: nullableNonEmptyText(),
+    cost: usageWindowCostSchema.optional(),
   })
   .passthrough();
 
 export type ProviderUsageWindow = z.infer<typeof providerUsageWindowSchema>;
 
-/** Set while requests bill paid usage credits at API prices instead of the plan. `detail` is spend or balance text. */
+/** Present when requests draw from paid usage credits instead of a flat plan; `detail` describes spend or balance. */
 export const providerUsageCreditsSchema = z.object({
-  detail: z.string().min(1).nullable(),
+  detail: nullableNonEmptyText(),
 });
 
 export type ProviderUsageCredits = z.infer<typeof providerUsageCreditsSchema>;
+
+const usageStatusOnlyVariant = <TStatus extends string>(status: TStatus) =>
+  z.object({ status: z.literal(status) }).passthrough();
 
 export const providerUsageSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
       accountEmail: z.string().email().nullable(),
-      planLabel: z.string().min(1).nullable(),
+      planLabel: nullableNonEmptyText(),
       windows: z.array(providerUsageWindowSchema),
       credits: providerUsageCreditsSchema.nullable().optional(),
     })
     .passthrough(),
-  z.object({ status: z.literal("not_installed") }).passthrough(),
-  z.object({ status: z.literal("unauthenticated") }).passthrough(),
-  z.object({ status: z.literal("expired") }).passthrough(),
+  usageStatusOnlyVariant("not_installed"),
+  usageStatusOnlyVariant("unauthenticated"),
+  usageStatusOnlyVariant("expired"),
   z
     .object({
       status: z.literal("error"),
-      message: z.string().min(1),
-      planLabel: z.string().min(1).nullable().default(null),
+      message: nonEmptyText(),
+      planLabel: nullableNonEmptyText().default(null),
       accountEmail: z.string().nullable().default(null),
     })
     .passthrough(),
@@ -124,6 +140,7 @@ export const providerInstallationActionKindSchema = z.enum([
   "install",
   "update",
 ]);
+
 export type ProviderInstallationActionKind = z.infer<
   typeof providerInstallationActionKindSchema
 >;
@@ -132,9 +149,10 @@ export const providerInstallationActionSchema = z
   .object({
     kind: providerInstallationActionKindSchema,
     label: z.enum(["Install", "Update"]),
-    command: z.string().min(1),
+    command: nonEmptyText(),
   })
   .passthrough();
+
 export type ProviderInstallationAction = z.infer<
   typeof providerInstallationActionSchema
 >;
@@ -144,26 +162,28 @@ export const providerInstallationSourceSchema = z.enum([
   "npmGlobal",
   "external",
 ]);
+
 export type ProviderInstallationSource = z.infer<
   typeof providerInstallationSourceSchema
 >;
 
 export const providerInstallationStatusSchema = z
   .object({
-    executableName: z.string().min(1),
-    executablePath: z.string().min(1).nullable(),
+    executableName: nonEmptyText(),
+    executablePath: nullableNonEmptyText(),
     installed: z.boolean(),
     installSource: providerInstallationSourceSchema,
-    currentVersion: z.string().min(1).nullable(),
-    latestVersion: z.string().min(1).nullable(),
-    minimumSupportedVersion: z.string().min(1).nullable(),
-    npmPackageName: z.string().min(1).nullable(),
-    npmGlobalPackageVersion: z.string().min(1).nullable(),
+    currentVersion: nullableNonEmptyText(),
+    latestVersion: nullableNonEmptyText(),
+    minimumSupportedVersion: nullableNonEmptyText(),
+    npmPackageName: nullableNonEmptyText(),
+    npmGlobalPackageVersion: nullableNonEmptyText(),
     installAction: providerInstallationActionSchema.nullable(),
     needsUpdate: z.boolean(),
     versionUnsupported: z.boolean(),
   })
   .passthrough();
+
 export type ProviderInstallationStatus = z.infer<
   typeof providerInstallationStatusSchema
 >;
@@ -172,17 +192,19 @@ export const providerInstallationRunParamsSchema =
   providerMaintenanceParamsSchema.extend({
     action: providerInstallationActionKindSchema,
   });
+
 export type ProviderInstallationRunParams = z.infer<
   typeof providerInstallationRunParamsSchema
 >;
 
 export const providerInstallationCommandSchema = z
   .object({
-    command: z.string().min(1),
+    command: nonEmptyText(),
     args: z.array(z.string()).max(64),
-    displayCommand: z.string().min(1),
+    displayCommand: nonEmptyText(),
   })
   .passthrough();
+
 export type ProviderInstallationCommand = z.infer<
   typeof providerInstallationCommandSchema
 >;
@@ -194,17 +216,18 @@ export const providerInstallationVerificationSchema = z.discriminatedUnion(
     z
       .object({
         kind: z.literal("version_changed"),
-        previousVersion: z.string().min(1),
+        previousVersion: nonEmptyText(),
       })
       .passthrough(),
     z
       .object({
         kind: z.literal("version_at_least"),
-        version: z.string().min(1),
+        version: nonEmptyText(),
       })
       .passthrough(),
   ],
 );
+
 export type ProviderInstallationVerification = z.infer<
   typeof providerInstallationVerificationSchema
 >;
@@ -215,7 +238,7 @@ export const providerInstallationRunResultSchema = z.discriminatedUnion(
     z
       .object({
         available: z.literal(false),
-        message: z.string().min(1),
+        message: nonEmptyText(),
       })
       .passthrough(),
     z
@@ -223,12 +246,13 @@ export const providerInstallationRunResultSchema = z.discriminatedUnion(
         available: z.literal(true),
         command: providerInstallationCommandSchema,
         verification: providerInstallationVerificationSchema,
-        /** Runs only when `command` fails or doesn't verify, e.g. a vendor's own installer. */
+        /** Secondary installer command tried only when the primary command fails or verification does not pass. */
         fallback: providerInstallationCommandSchema.optional(),
       })
       .passthrough(),
   ],
 );
+
 export type ProviderInstallationRunResult = z.infer<
   typeof providerInstallationRunResultSchema
 >;

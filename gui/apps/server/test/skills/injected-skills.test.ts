@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import {
   chmod,
   mkdir,
@@ -11,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveBuiltinSkillsRootPath } from "../../src/services/skills/builtin-skills-copy.js";
 import {
   hashSkillTreeEntries,
@@ -168,6 +169,39 @@ describe("injected skill source discovery", () => {
     expect(readSkillTreeManifest(secondRoot).treeHash).not.toBe(baseline);
   });
 
+  it("rereads a skill tree only after its files change, never while just written", async () => {
+    const skillsRoot = await makeTempDir();
+    const skillRoot = await writeSkill({ rootPath: skillsRoot, name: "scan" });
+    const scriptPath = path.join(skillRoot, "scan.py");
+    await writeFile(scriptPath, "print('a')\n");
+    const { logger } = createCapturingLogger();
+    const treeHash = () => {
+      const [source] = resolveInjectedSkillSources(logger, {
+        userSkillsRootPath: skillsRoot,
+      });
+      return source?.kind === "tree" ? source.treeHash : undefined;
+    };
+    const reads = vi.spyOn(fs, "readFileSync");
+    const scriptReads = () =>
+      reads.mock.calls.filter(([file]) => file === scriptPath).length;
+    try {
+      treeHash();
+      treeHash();
+      expect(scriptReads()).toBe(2);
+
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      const settled = treeHash();
+      expect(treeHash()).toBe(settled);
+      expect(scriptReads()).toBe(3);
+
+      await writeFile(scriptPath, "print('changed')\n");
+      expect(treeHash()).toBe(readSkillTreeManifest(skillRoot).treeHash);
+      expect(treeHash()).not.toBe(settled);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("hashes Unicode paths in locale-independent code-point order", () => {
     const entries = ["ä", "z", "A", "a"].map((entryPath) => ({
       path: entryPath,
@@ -176,7 +210,7 @@ describe("injected skill source discovery", () => {
     }));
 
     const expected = createHash("sha256");
-    expected.update("bb-skill-tree-v1");
+    expected.update("room-skill-tree-v1");
     for (const entry of [...entries].sort((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     )) {
@@ -297,6 +331,59 @@ describe("injected skill source discovery", () => {
     expect(warnings[0]?.context).toMatchObject({
       reason: "Skill directory is a symlink",
       sourceType: "data-dir",
+    });
+  });
+
+  it("keeps small dependencies, drops them only from a too-big tree, and skips a skill still too big", async () => {
+    const skillsRoot = await makeTempDir();
+    // Sparse files: the walk only stats them, so the test stays fast.
+    const writeFiles = async (root: string, files: Record<string, number>) => {
+      for (const [file, size] of Object.entries(files)) {
+        await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+        await writeFile(path.join(root, file), "x");
+        fs.truncateSync(path.join(root, file), size);
+      }
+    };
+    const smallRoot = await writeSkill({ rootPath: skillsRoot, name: "small" });
+    await writeFiles(smallRoot, {
+      "scripts/run.js": 1,
+      "scripts/node_modules/pkg/index.js": 1,
+      "scripts/__pycache__/run.pyc": 1,
+      ".git/HEAD": 1,
+    });
+    const bigDepsRoot = await writeSkill({
+      rootPath: skillsRoot,
+      name: "deps",
+    });
+    await writeFiles(bigDepsRoot, {
+      "scripts/run.js": 1,
+      "scripts/node_modules/pkg/big.bin": 10 * 1024 * 1024,
+    });
+    const bigRoot = await writeSkill({ rootPath: skillsRoot, name: "big" });
+    await writeFiles(bigRoot, { "data.bin": 10 * 1024 * 1024 });
+    const { logger, warnings } = createCapturingLogger();
+    const paths = (root: string) =>
+      readSkillTreeManifest(root).entries.map((entry) => entry.path);
+
+    expect(paths(smallRoot)).toEqual([
+      "SKILL.md",
+      "scripts/__pycache__/run.pyc",
+      "scripts/node_modules/pkg/index.js",
+      "scripts/run.js",
+    ]);
+    expect(paths(bigDepsRoot)).toEqual(["SKILL.md", "scripts/run.js"]);
+    expect(
+      resolveInjectedSkillSources(logger, {
+        userSkillsRootPath: skillsRoot,
+      }).map((source) => source.name),
+    ).toEqual(["deps", "small"]);
+    expect(warnings[0]?.context).toMatchObject({
+      candidatePath: bigRoot,
+      reason: expect.stringMatching(
+        new RegExp(
+          `^Skill tree has at least 1048\\d{4} bytes, over the 10485760 byte limit: ${bigRoot.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&")}$`,
+        ),
+      ),
     });
   });
 

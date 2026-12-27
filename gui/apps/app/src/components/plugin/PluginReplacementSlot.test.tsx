@@ -3,7 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { PluginReplacementSlot } from "./PluginReplacementSlot";
 

@@ -1,7 +1,7 @@
 # @get-bb/plugin-sdk
 
 The typed facade BB plugin authors compile against. The root preserves the
-complete `BbPluginApi` and `BbSdk` contract; `./app` is the frontend runtime
+complete `BbPluginApi` and `RoomSdk` contract; `./app` is the frontend runtime
 that `bb plugin build` replaces with BB's shared implementation.
 
 The authoritative contracts are the exported declarations in

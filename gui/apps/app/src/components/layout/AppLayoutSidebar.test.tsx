@@ -8,7 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { useEffect, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
   SidebarProvider,
@@ -63,6 +63,13 @@ const MOBILE_TOGGLE_SETTLE_MS = 220;
 function settleMobileToggle() {
   act(() => {
     vi.advanceTimersByTime(MOBILE_TOGGLE_SETTLE_MS);
+  });
+}
+
+async function flushLazy() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
   });
 }
 
@@ -124,6 +131,13 @@ function SidebarModeHarness({
   );
 }
 
+beforeAll(async () => {
+  await Promise.all([
+    import("@/components/sidebar/AppSidebar"),
+    import("@/components/settings/SettingsSidebar"),
+  ]);
+});
+
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
@@ -131,7 +145,7 @@ afterEach(() => {
 });
 
 describe("AppLayoutSidebar mobile mode transitions", () => {
-  it("keeps one drawer panel and the app sidebar mounted across resource round trips", () => {
+  it("keeps one drawer panel and the app sidebar mounted across resource round trips", async () => {
     vi.useFakeTimers();
     render(
       <CompactViewportOverrideProvider isCompactViewport>
@@ -143,6 +157,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
     settleMobileToggle();
+    await flushLazy();
 
     const panel = getMobilePanel();
     expect(panel.dataset.state).toBe("open");
@@ -160,6 +175,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     expect(getShelfRevealTranslate()).toBe("0px");
 
     settleMobileToggle();
+    await flushLazy();
 
     expect(getMobilePanel()).toBe(panel);
     expect(panel.dataset.state).toBe("closed");
@@ -181,6 +197,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     expect(getShelfRevealTranslate()).toBe("0px");
 
     settleMobileToggle();
+    await flushLazy();
 
     expect(getMobilePanel()).toBe(panel);
     expect(screen.queryByTestId("settings-sidebar-body")).toBeNull();
@@ -188,7 +205,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     expect(mountCounts.appSidebar).toBe(1);
   });
 
-  it("swaps bodies immediately when navigation does not close the drawer", () => {
+  it("swaps bodies immediately when navigation does not close the drawer", async () => {
     vi.useFakeTimers();
     render(
       <CompactViewportOverrideProvider isCompactViewport>
@@ -200,6 +217,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
     settleMobileToggle();
+    await flushLazy();
 
     const panel = getMobilePanel();
     expect(panel.dataset.state).toBe("open");
@@ -208,6 +226,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Change route without closing" }),
     );
+    await flushLazy();
 
     expect(getMobilePanel()).toBe(panel);
     expect(panel.dataset.state).toBe("open");
@@ -215,7 +234,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     expect(screen.getByTestId("settings-sidebar-body")).toBeTruthy();
   });
 
-  it("keeps separate sidebar shells per mode on wide viewports", () => {
+  it("keeps separate sidebar shells per mode on wide viewports", async () => {
     render(
       <CompactViewportOverrideProvider isCompactViewport={false}>
         <SidebarProvider>
@@ -223,6 +242,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
         </SidebarProvider>
       </CompactViewportOverrideProvider>,
     );
+    await flushLazy();
 
     expect(screen.getByText("App sidebar")).toBeTruthy();
     expect(screen.queryByTestId("app-sidebar-body")).toBeNull();
@@ -230,6 +250,7 @@ describe("AppLayoutSidebar mobile mode transitions", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Change route without closing" }),
     );
+    await flushLazy();
 
     expect(screen.getByText("Settings sidebar")).toBeTruthy();
     expect(screen.queryByText("App sidebar")).toBeNull();

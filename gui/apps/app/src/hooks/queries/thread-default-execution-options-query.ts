@@ -1,67 +1,66 @@
-import { useQuery } from "@tanstack/react-query";
 import type { ResolvedThreadExecutionOptions } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   readCachedThreadExecutionOptions,
   threadExecutionOptionsCacheKey,
   writeCachedThreadExecutionOptions,
-} from "@/lib/thread-execution-options-cache";
-import { useThreadDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
+} from "@/lib/settings/caches";
 import { requireThreadId } from "./query-helpers";
 import { threadDefaultExecutionOptionsQueryKey } from "./query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "./query-policies";
+import { useSubscribedThreadQuery } from "./thread-timeline-queries";
 
 export {
   allThreadDefaultExecutionOptionsQueryKeyPrefix,
   threadDefaultExecutionOptionsQueryKey,
 } from "./query-keys";
 
-interface ThreadDefaultExecutionOptionsQueryOptions {
+interface ExecutionDefaultsOptions {
   enabled?: boolean;
   refetchOnMount?: boolean | "always";
   staleTime?: number;
 }
 
-async function fetchThreadDefaultExecutionOptions(
-  threadId: string,
-  signal?: AbortSignal,
+async function fetchAndCacheExecutionDefaults(
+  rawThreadId: string,
+  signal: AbortSignal,
 ): Promise<ResolvedThreadExecutionOptions | null> {
-  const options = await sdk.threads.defaultExecutionOptions({
-    threadId,
+  const threadId = requireThreadId(
+    rawThreadId,
+    "useThreadDefaultExecutionOptions",
+  );
+  const resolved = await sdk.threads.defaultExecutionOptions({
     signal,
+    threadId,
   });
-  if (options !== null && !signal?.aborted) {
+  if (resolved && !signal.aborted) {
     writeCachedThreadExecutionOptions(
       threadExecutionOptionsCacheKey(threadId),
-      options,
+      resolved,
     );
   }
-  return options;
+  return resolved;
 }
 
 export function useThreadDefaultExecutionOptions(
-  id: string,
-  options?: ThreadDefaultExecutionOptionsQueryOptions,
+  threadId: string,
+  options?: ExecutionDefaultsOptions,
 ) {
-  const enabled = (options?.enabled ?? true) && Boolean(id);
-  useThreadDetailRealtimeSubscription(id, { enabled });
-
-  return useQuery<ResolvedThreadExecutionOptions | null>({
-    queryKey: threadDefaultExecutionOptionsQueryKey(id),
-    queryFn: ({ signal }) =>
-      fetchThreadDefaultExecutionOptions(
-        requireThreadId(id, "useThreadDefaultExecutionOptions"),
-        signal,
-      ),
-    enabled,
-    refetchOnMount: options?.refetchOnMount ?? true,
-    ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
-    staleTime: options?.staleTime,
-    placeholderData: () =>
-      id
-        ? (readCachedThreadExecutionOptions(
-            threadExecutionOptionsCacheKey(id),
-          ) ?? undefined)
-        : undefined,
-  });
+  return useSubscribedThreadQuery<ResolvedThreadExecutionOptions | null>(
+    threadId,
+    options?.enabled ?? true,
+    {
+      ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
+      placeholderData: () =>
+        threadId
+          ? (readCachedThreadExecutionOptions(
+              threadExecutionOptionsCacheKey(threadId),
+            ) ?? undefined)
+          : undefined,
+      queryFn: ({ signal }) => fetchAndCacheExecutionDefaults(threadId, signal),
+      queryKey: threadDefaultExecutionOptionsQueryKey(threadId),
+      refetchOnMount: options?.refetchOnMount ?? true,
+      staleTime: options?.staleTime,
+    },
+  );
 }

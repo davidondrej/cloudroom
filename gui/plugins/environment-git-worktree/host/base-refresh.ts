@@ -1,10 +1,10 @@
-import { runGit } from "bb-environment-provider-host/git";
+import { runGit } from "room-environment-provider-host/git";
 import {
   emitOutput,
   emitStep,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fetchRemoteBaseBranch, resolveRemoteBaseBranch } from "./worktree.js";
@@ -12,19 +12,13 @@ import { fetchRemoteBaseBranch, resolveRemoteBaseBranch } from "./worktree.js";
 // The composer fetches when it opens, and people type for longer than 30s,
 // so a shorter window would rarely skip. A worktree may start this far behind.
 const FRESH_MS = 5 * 60_000;
-const WAIT_MS = 2_000;
+// Normal GitHub fetches settle within ~1.2s; slow or contended ones finish
+// in the background without stalling worktree creation.
+const WAIT_MS = 1_200;
 // A fetch still running after this stops counting as running, even if git
 // never exits, so it can't hold the worker forever.
 const GIVE_UP_MS = 90_000;
 const SLOW = Symbol("slow");
-// A fetch that may finish in the background must never ask for a login. The
-// app's own background fetch uses the same settings.
-const NO_PROMPT = {
-  GIT_ASKPASS: "false",
-  SSH_ASKPASS: "false",
-  SSH_ASKPASS_REQUIRE: "never",
-  GCM_INTERACTIVE: "never",
-};
 
 /** Lets work outlive the host call that started it. */
 export interface BackgroundWork {
@@ -162,7 +156,7 @@ async function waitForFetch(
 
 /**
  * Brings `origin/<branch>` up to date without making a create wait on the
- * network: skips a recent fetch, waits at most 2s for a new one (which then
+ * network: skips a recent fetch, waits at most 1.2s for a new one (which then
  * finishes in the background), and starts from the last fetched copy when the
  * remote can't be reached. Waits in full only when there is no copy yet.
  */
@@ -212,10 +206,8 @@ export async function refreshRemoteBase(args: {
         baseBranch,
         onProgress: undefined,
         signal: background.signal,
-        env:
-          cached === null
-            ? background.env
-            : { ...background.env, ...NO_PROMPT },
+        env: background.env,
+        noPrompt: cached !== null,
         // The app's own fetch may have finished while this one waited for
         // the lock; then there's nothing left to fetch.
         skipIf: async () =>

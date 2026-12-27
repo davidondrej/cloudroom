@@ -25,9 +25,14 @@ import {
   experimental_defineHostEntry,
   type ExperimentalHostRpcContext,
   type ExperimentalHostWorkerLease,
-} from "@get-bb/plugin-sdk/host";
-import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
-import { DRIVER, SESSION_TOOLS, assetFor } from "./driver.js";
+} from "@cloudroom/plugin-sdk/host";
+import { z } from "zod";
+import { APP_CONTROL_STEPS, hostContract, type AppIdentity, type HostStatus } from "./contract.js";
+import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
+import { DRIVER, SESSION_TOOLS, assetFor, parseDriverJson, withoutFilteredSince } from "./driver.js";
+import { createWindowsHostEntry } from "./host-windows.js";
+import { notePixelClicks, pixelApps, withScreenText } from "./screen-text.js";
+import { endRead } from "./steps.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -219,11 +224,20 @@ export async function install(dir: string, signal: AbortSignal, delays = [2_000,
   }
 }
 
-async function osascript(script: string, env?: NodeJS.ProcessEnv) {
-  const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
-    timeout: 15_000,
-    env,
-  });
+async function osascript(
+  script: string,
+  env?: NodeJS.ProcessEnv,
+  options?: { timeout?: number; signal?: AbortSignal },
+) {
+  const { stdout } = await run(
+    "/usr/bin/osascript",
+    ["-l", "JavaScript", "-e", script],
+    {
+      timeout: options?.timeout ?? 15_000,
+      env,
+      signal: options?.signal,
+    },
+  );
   return stdout.trim();
 }
 
@@ -255,6 +269,26 @@ async function resolveApp(ref: string): Promise<AppIdentity | null> {
   return app.key ? { key: app.key, name: app.name || app.key } : null;
 }
 
+// The app's own icon as an 88px PNG data URL, for the approval card. Null when macOS doesn't know the app.
+async function appIcon(key: string): Promise<string | null> {
+  const png = await osascript(
+    `ObjC.import("AppKit");
+(() => {
+  const ws = $.NSWorkspace.sharedWorkspace, url = ws.URLForApplicationWithBundleIdentifier(${JSON.stringify(key)});
+  if (!url || url.isNil()) return "";
+  const px = 88, rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, px, px, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  ws.iconForFile(url.path).drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, px, px), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1);
+  $.NSGraphicsContext.restoreGraphicsState;
+  return rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).base64EncodedStringWithOptions(0).js;
+})()`,
+    undefined,
+    { timeout: 5_000 },
+  );
+  return png ? `data:image/png;base64,${png}` : null;
+}
+
 // A name the driver can't find (#975) goes to it as the bundle ID macOS knows. Paths stay (#914).
 async function withBundleId(args: Record<string, unknown>) {
   const name = args.name;
@@ -275,15 +309,23 @@ function launchScript(app: string, byName: boolean) {
   return `ObjC.import("AppKit");
 (() => {
   const ws = $.NSWorkspace.sharedWorkspace, ref = ${JSON.stringify(app)};
-  const file = ref.endsWith(".app") ? ref : ref + ".app";
+  const trimmed = ref.replace(/\\/+$/, "");
+  const file = trimmed.endsWith(".app") ? trimmed : trimmed + ".app";
   const roots = ${JSON.stringify(APP_ROOTS)};
-  const path = ${byName} ? roots.map((root) => root + "/" + file).find((p) => $.NSFileManager.defaultManager.fileExistsAtPath(p)) : undefined;
-  const bundle = path ? $.NSBundle.bundleWithPath(path) : null;
-  const bid = !bundle ? ref : bundle.isNil() || bundle.bundleIdentifier.isNil() ? "" : bundle.bundleIdentifier.js;
-  const url = path ? $.NSURL.fileURLWithPath(path) : ws.URLForApplicationWithBundleIdentifier(ref);
-  if (!bid || url.isNil() || bid === "com.trycua.driver" || bid === "com.trycua.driver.local") return "skip";
+  const hasSlash = ${byName} && trimmed.includes("/");
+  const path = hasSlash
+    ? (trimmed.startsWith("/") && trimmed.endsWith(".app") && $.NSFileManager.defaultManager.fileExistsAtPath(trimmed) ? trimmed : undefined)
+    : ${byName}
+      ? roots.map((root) => root + "/" + file).find((p) => $.NSFileManager.defaultManager.fileExistsAtPath(p))
+      : undefined;
+  const url = path ? $.NSURL.fileURLWithPath(path) : hasSlash ? null : ws.URLForApplicationWithBundleIdentifier(ref);
+  const bundle = url && !url.isNil() ? $.NSBundle.bundleWithURL(url) : null;
+  const bid = bundle && !bundle.isNil() && bundle.bundleIdentifier && !bundle.bundleIdentifier.isNil() ? bundle.bundleIdentifier.js : "";
+  if (!url || url.isNil() || !bid) return "not_found";
+  if (bid === "com.trycua.driver" || bid === "com.trycua.driver.local") return "protected";
   const live = () => {
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bid);
+    if (!apps || apps.isNil()) return false;
     for (let i = 0; i < apps.count; i++) if (!apps.objectAtIndex(i).isTerminated) return true;
     return false;
   };
@@ -307,55 +349,170 @@ function launchScript(app: string, byName: boolean) {
     if (prior && idOf(frontApp()) === bid) prior.activateWithOptions(0);
     if (!up && live()) up = Date.now();
   }
-  return up ? "launched" : "timeout";
+  return up && live() ? "launched" : up ? "exited" : "timeout";
 })()`;
 }
 
-// An app the driver cold-starts inherits the driver's private HOME (#942), so the host starts
-// it first the driver's way, but with the user's own HOME; the driver's launch_app then finds
-// it running. Inspector ports, new instances and extra arguments need the driver's own launch,
-// so those keep the private HOME. Never pass process.env: it has ELECTRON_RUN_AS_NODE, which
-// breaks Electron apps.
-async function openWithUserHome(args: Record<string, unknown>) {
+type PrelaunchResult = { ok: true } | { ok: false; message: string };
+
+function prelaunchErrorDetail(error: unknown, signal?: AbortSignal) {
+  if (signal?.aborted) return "cancelled";
+  const err = error as {
+    killed?: boolean;
+    stderr?: string;
+    message?: string;
+    code?: unknown;
+  };
+  if (err.killed) return "launcher timed out";
+  const stderr = err.stderr?.trim();
+  if (stderr) return stderr;
+  if (
+    error instanceof Error &&
+    !error.message.includes("osascript -l JavaScript")
+  )
+    return error.message;
+  return typeof err.code === "number"
+    ? `launcher exited with code ${err.code}`
+    : "launcher failed";
+}
+
+// The host starts a closed app first the driver's way, but with the user's own HOME, and
+// confirms it is running; the driver's launch_app then attaches (#942). If prelaunch fails or
+// cannot confirm the app is running, return an error instead of an unconfirmed driver launch
+// (#2745). Inspector ports, new instances and extra arguments need the driver's own launch.
+// Before Cua 0.73.1 that launch gave apps the driver's private HOME; since 0.73.1 it builds
+// their environment from the user's account record (HOME, USER, SHELL), a fixed system PATH,
+// and macOS's per-user TMPDIR, never the driver's own environment.
+// Never pass process.env: it has ELECTRON_RUN_AS_NODE, which breaks Electron apps.
+async function openWithUserHome(
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<PrelaunchResult> {
   const byName = typeof args.bundle_id !== "string";
   const app = byName ? args.name : args.bundle_id;
   const extra = args.additional_arguments;
+  const hasInspectorPort =
+    typeof args.webkit_inspector_port === "number" &&
+    Number.isInteger(args.webkit_inspector_port) &&
+    args.webkit_inspector_port >= 0;
   if (
     process.platform !== "darwin" ||
     typeof app !== "string" ||
     !app ||
-    args.webkit_inspector_port != null ||
+    hasInspectorPort ||
     args.creates_new_application_instance === true ||
-    (Array.isArray(extra) && extra.length > 0)
+    (Array.isArray(extra) && extra.some((arg) => typeof arg === "string"))
   )
-    return;
-  await osascript(launchScript(app, byName), driverEnv(homedir()));
+    return { ok: true };
+  let outcome: string;
+  try {
+    outcome = await osascript(launchScript(app, byName), driverEnv(homedir()), {
+      timeout: 20_000,
+      signal,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      message: `Could not confirm "${app}" started with your home folder (${prelaunchErrorDetail(error, signal)}).`,
+    };
+  }
+  if (outcome === "running" || outcome === "launched") return { ok: true };
+  if (outcome === "timeout") {
+    return {
+      ok: false,
+      message: `Timed out waiting for "${app}" to start with your home folder.`,
+    };
+  }
+  if (outcome === "exited") {
+    return {
+      ok: false,
+      message: `"${app}" exited before startup could be confirmed with your home folder.`,
+    };
+  }
+  if (outcome === "protected") {
+    return {
+      ok: false,
+      message: `launch_app cannot launch "${app}" because it is a protected Cua Driver bundle.`,
+    };
+  }
+  if (outcome === "not_found" || outcome === "skip") {
+    return {
+      ok: false,
+      message: `Could not locate "${app}" to start it with your home folder.`,
+    };
+  }
+  return {
+    ok: false,
+    message: `Could not confirm "${app}" started with your home folder (unexpected prelaunch result: ${JSON.stringify(outcome)}).`,
+  };
 }
 
-async function readPermissions(): Promise<HostStatus["permissions"]> {
+// Since macOS 27.3, AXIsProcessTrusted() is true once the user allows even one app. With `targetApp`, also ask about
+// all apps ("*"), then that one, where the prompt option lets macOS ask for an app set to Ask First. Older macOS
+// ignores the target key and answers like AXIsProcessTrusted().
+async function readPermissions(targetApp?: string): Promise<HostStatus["permissions"]> {
   if (process.platform !== "darwin") return { accessibility: null, screenRecording: null };
+  const allowed = targetApp
+    ? ` && ($.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionTargetBundleIdentifier: "*"})) || $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true, AXTrustedCheckOptionTargetBundleIdentifier: ${JSON.stringify(targetApp)}})))`
+    : "";
   const result = JSON.parse(
     await osascript(
-      'ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted(), screenRecording: $.CGPreflightScreenCaptureAccess()})',
+      `ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted()${allowed}, screenRecording: $.CGPreflightScreenCaptureAccess()})`,
     ),
   ) as HostStatus["permissions"];
   return result;
 }
 
-async function saveImages(stdout: string, shotsDir: string) {
-  if (!stdout.includes("_b64")) return stdout;
+// Cua takes "true", " FALSE " and "0" as the boolean or integer its schema wants (coerce_string_scalars).
+const scalar = (value: unknown) => {
+  const text = typeof value === "string" ? value.trim() : null;
+  if (text === null) return value;
+  if (/^(true|false)$/i.test(text)) return text.toLowerCase() === "true";
+  return /^[+-]?\d+$/.test(text) ? Number(text) : value;
+};
+
+// Cua 0.79 sends an inline image through an 8 MiB slot, so a big screenshot failed with "Frame unavailable": a desktop
+// capture (full size by default on Linux and Windows), or a read with max_image_dimension 0. run_steps had acted by then
+// and lost its whole report. The driver writes each screenshot to a file instead, as Core does in Cloud.
+export async function shotToFile(tool: string, args: Record<string, unknown>, shotsDir: string) {
+  const steps = tool === "run_steps";
+  const target =
+    tool === "get_window_state" || tool === "get_desktop_state"
+      ? args
+      : steps && args.observe && typeof args.observe === "object"
+        ? (args.observe as Record<string, unknown>)
+        : null;
+  if (!target) return;
+  // run_steps reads its end read from a final get_window_state, screenshot or zoom step too. Ours wins over it.
+  const read = steps ? endRead(args) : target;
+  // The agent's own file gets every screenshot of this read, run_steps' recovery one too, so none comes inline.
+  if (read.screenshot_out_file) return;
+  if ((scalar(read.include_screenshot) ?? !steps) !== true) {
+    // A file forces a capture, so a read without one stays without one. But after a failed pixel step, run_steps' end
+    // read takes one anyway, inline, at the size given or the platform's default (1568 px with no pixel cap on
+    // Windows): keep its long edge where any image fits in 8 MiB (1366² pixels at 4 bytes).
+    // Cua takes a u32. Rewriting an overflowing string can turn a rejected batch into one that runs.
+    const edge = scalar(read.max_image_dimension);
+    const big = edge === undefined || edge === 0 ||
+      (typeof edge === "number" && Number.isInteger(edge) && edge > 1366 && edge <= 0xffff_ffff);
+    if (steps && big) target.max_image_dimension = 1366;
+    return;
+  }
+  await mkdir(shotsDir, { recursive: true, mode: 0o700 });
+  const ext = read.screenshot_format === "jpeg" ? "jpg" : "png";
+  target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
+}
+
+export async function saveImages(stdout: string, shotsDir: string) {
+  if (!stdout.includes("_b64") && !stdout.includes("screenshot_file_path")) return stdout;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(
-      stdout.replace(
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
-        (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      ),
-    );
+    parsed = parseDriverJson(stdout);
   } catch {
     return stdout;
   }
   const writes: { file: string; data: Buffer }[] = [];
+  let renamed = false;
   const visit = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(visit);
     if (!value || typeof value !== "object") return value;
@@ -363,15 +520,23 @@ async function saveImages(stdout: string, shotsDir: string) {
     for (const [key, entry] of Object.entries(value)) {
       const match = /^(.*)_(png|jpeg|jpg)_b64$/.exec(key);
       if (match && typeof entry === "string") {
-        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${match[2] === "png" ? "png" : "jpg"}`);
-        writes.push({ file, data: Buffer.from(entry, "base64") });
+        const data = Buffer.from(entry, "base64");
+        // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+        const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+        const ext = jpeg ? "jpg" : match[2] === "png" ? "png" : "jpg";
+        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
+        writes.push({ file, data });
         out[`${match[1]}_file`] = file;
+      } else if (key === "screenshot_file_path" && typeof entry === "string") {
+        // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
+        out.screenshot_file = entry.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+        renamed = true;
       } else out[key] = visit(entry);
     }
     return out;
   };
   const result = visit(parsed);
-  if (writes.length === 0) return stdout;
+  if (writes.length === 0) return renamed ? JSON.stringify(result, null, 2) : stdout;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   await Promise.all(writes.map(({ file, data }) => writeFile(file, data, { mode: 0o600 })));
   return JSON.stringify(result, null, 2);
@@ -388,6 +553,436 @@ async function reapOrphans() {
   }
 }
 
+type DriverCallResult = {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+};
+
+// Cua Driver's exact bring_to_front checks WindowServer visibility and AX focus, not macOS Space
+// membership (#1625), and marks a call unverified whenever any same-app layer-0 window sits above
+// the target, even an untitled 41 px Chrome helper (#1506). Reconcile exact bring_to_front results
+// with an immediate list_windows read inside the same host call:
+// - Never report activation when list_windows shows the target on another Space (on_current_space:
+//   false) or off screen; return a recoverable off-Space or unverified failure instead.
+// - When unverified only because untitled <100 px layer-0 helpers of the same app sit above a
+//   focused, on-screen target on the current Space, report it as activated.
+// Like the driver's own verified result, this is a snapshot: another app's window may sit above
+// the target, and focus or the active Space can change after the check.
+const exactBringToFrontSchema = z
+  .object({
+    status: z.string().optional(),
+    code: z.enum([
+      "bring_to_front_exact_window_verified",
+      "bring_to_front_exact_window_unverified",
+    ]),
+    pid: z.number(),
+    window_id: z.number(),
+    exact_window_effect: z.record(z.string(), z.unknown()).optional(),
+    observed: z.record(z.string(), z.unknown()).optional(),
+  })
+  .passthrough();
+const focusedWindowSchema = z
+  .object({
+    code: z.literal("bring_to_front_exact_window_unverified"),
+    pid: z.number(),
+    window_id: z.number(),
+    process_activated: z.literal(true),
+    exact_window_effect: z
+      .object({
+        focused: z.literal(true),
+        target_visible_ordinary: z.literal(true),
+      })
+      .passthrough(),
+    observed: z
+      .object({
+        front_process_matches_target: z.literal(true),
+        focused_window_id: z.number(),
+        process_front_window_on_display: z.number(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+const listedWindowsSchema = z.object({
+  current_space_id: z.number().nullable().optional(),
+  windows: z.array(
+    z.object({
+      window_id: z.number(),
+      pid: z.number(),
+      title: z.string(),
+      layer: z.number().optional(),
+      z_index: z.number().nullable().optional(),
+      is_on_screen: z.boolean().optional(),
+      on_current_space: z.boolean().nullable().optional(),
+      current_space_id: z.number().nullable().optional(),
+      space_ids: z.array(z.number()).nullable().optional(),
+      bounds: z.object({ width: z.number(), height: z.number() }),
+    }),
+  ),
+});
+
+function clearOnScreenEffects(effect: Record<string, unknown> | undefined) {
+  return {
+    target_visible_ordinary: false,
+    ...(effect && "front_in_process_on_display" in effect
+      ? { front_in_process_on_display: false }
+      : {}),
+    ...(effect && "frontmost_ordinary" in effect
+      ? { frontmost_ordinary: false }
+      : {}),
+    ...(effect && "unobstructed" in effect ? { unobstructed: false } : {}),
+  };
+}
+
+export async function reconcileBringToFront(
+  tool: string,
+  input: Record<string, unknown>,
+  result: DriverCallResult,
+  listWindows: (pid: number) => Promise<DriverCallResult>,
+): Promise<DriverCallResult> {
+  if (tool !== "bring_to_front" || typeof input.window_id !== "number") {
+    return result;
+  }
+  try {
+    const parsed = exactBringToFrontSchema.parse(JSON.parse(result.stdout));
+    if (parsed.pid !== input.pid || parsed.window_id !== input.window_id) {
+      return result;
+    }
+    const verified = parsed.code === "bring_to_front_exact_window_verified";
+    if (verified !== (result.exitCode === 0)) return result;
+    const listed = await listWindows(parsed.pid);
+    if (listed.exitCode !== 0) return result;
+    const { windows, current_space_id } = listedWindowsSchema.parse(
+      JSON.parse(listed.stdout),
+    );
+    const target = windows.find(
+      (w) => w.window_id === parsed.window_id && w.pid === parsed.pid,
+    );
+    if (target?.on_current_space === false) {
+      const offSpace = {
+        ...parsed,
+        status: parsed.status === "failed" ? "failed" : "partial",
+        activated: false,
+        code: "bring_to_front_window_off_space",
+        exact_window_effect: {
+          ...parsed.exact_window_effect,
+          ...(target.is_on_screen === false
+            ? clearOnScreenEffects(parsed.exact_window_effect)
+            : {}),
+          verified: false,
+          on_current_space: false,
+        },
+        observed: {
+          ...parsed.observed,
+          on_current_space: false,
+          ...(target.is_on_screen !== undefined
+            ? { is_on_screen: target.is_on_screen }
+            : {}),
+          current_space_id: target.current_space_id ?? current_space_id ?? null,
+          space_ids: target.space_ids ?? null,
+        },
+        message:
+          "bring_to_front: target window is still on another macOS Space (on_current_space=false), so foreground activation is not verified and foreground input may fail or end incomplete. Stay in the background, use browser-harness for Chromium browsers, or ask the user to move the window to the current Space.",
+      };
+      return {
+        ...result,
+        exitCode: 1,
+        stdout: `${JSON.stringify(offSpace, null, 2)}\n`,
+      };
+    }
+    if (verified) {
+      if (target?.is_on_screen !== false) return result;
+      const offScreen = {
+        ...parsed,
+        status: "partial",
+        activated: false,
+        code: "bring_to_front_exact_window_unverified",
+        exact_window_effect: {
+          ...parsed.exact_window_effect,
+          ...clearOnScreenEffects(parsed.exact_window_effect),
+          verified: false,
+        },
+        observed: { ...parsed.observed, is_on_screen: false },
+        message:
+          "bring_to_front: target window is not on screen immediately after activation, so foreground activation is not verified.",
+      };
+      return {
+        ...result,
+        exitCode: 1,
+        stdout: `${JSON.stringify(offScreen, null, 2)}\n`,
+      };
+    }
+    const focused = focusedWindowSchema.parse(parsed);
+    if (focused.observed.focused_window_id !== input.window_id) return result;
+    if (
+      target?.is_on_screen !== true ||
+      (target.layer ?? 0) !== 0 ||
+      typeof target.z_index !== "number"
+    ) {
+      return result;
+    }
+    const targetZ = target.z_index;
+    const above = windows.filter(
+      (w) =>
+        w.pid === focused.pid &&
+        w.is_on_screen !== false &&
+        (w.layer ?? 0) === 0 &&
+        typeof w.z_index === "number" &&
+        w.z_index > targetZ,
+    );
+    const helper = (w: (typeof windows)[number]) =>
+      !w.title &&
+      Math.min(w.bounds.width, w.bounds.height) < 100 &&
+      w.on_current_space !== false;
+    if (
+      !above.some(
+        (w) => w.window_id === focused.observed.process_front_window_on_display,
+      ) ||
+      !above.every(helper)
+    ) {
+      return result;
+    }
+    const accepted = {
+      ...focused,
+      status: "activated",
+      activated: true,
+      code: "bring_to_front_exact_window_focused",
+    };
+    return {
+      ...result,
+      exitCode: 0,
+      stdout: `${JSON.stringify(accepted, null, 2)}\n`,
+    };
+  } catch {
+    return result;
+  }
+}
+
+// AppKit and SwiftUI sheet buttons can return an AX error from a press that already closed the
+// sheet. Cua Driver 0.59.5 reads back only toggles and Finder's AXOpen, so it reports a plain
+// failure that invites a second Remove (#1633). The host remembers, per window, the last snapshot
+// that showed an AXSheet and which of its rows sat under the sheet: from a full tree or an
+// elements read with an indexed sheet, kept through later `since` diffs. Only a press on one of
+// those rows gets the check; a main-window row of that snapshot can be pressed once the sheet
+// closed some other way.
+// When it fails with an error the driver itself counts as "may have acted"
+// (press_error_may_have_acted), one tree-only read of the same window decides: sheet or window
+// gone means "pressed, the sheet closed; confirm the result" (effect unverifiable). Anything else
+// stays the driver's failure, and the press is never repeated.
+const MAY_HAVE_ACTED = new Set([-25200, -25205, -25206]);
+const PRESS_FAILED =
+  /^AX action failed: AXUIElementPerformAction\((AXPress|AXConfirm|AXCancel)\) returned (-\d+)(?:\n|$)/;
+const TREE_ROW = /^((?: {2})*)- (?:\[(\d+)\] )?(\S+)/;
+const DIFF_SHEET = /^([-+~]) (?:\[\d+\] )?AXSheet\b/;
+const DIFF_ROW = /^([-+~]) \[(\d+)\] /;
+
+// `rows` are the element indices under an AXSheet in that snapshot. `depth` is the deepest
+// AXSheet row's tree depth.
+export type SheetWindow = {
+  pid: number;
+  windowId: number;
+  snapshotId: string;
+  depth: number;
+  rows: number[];
+};
+
+const rowSchema = z
+  .object({
+    role: z.string(),
+    depth: z.number().optional(),
+    element_index: z.number().optional(),
+    parent_index: z.number().optional(),
+  })
+  .passthrough();
+const windowStateSchema = z
+  .object({
+    pid: z.number(),
+    window_id: z.number(),
+    snapshot_id: z.string().optional(),
+    since: z.string().optional(),
+    truncated: z.boolean().optional(),
+    degraded: z.boolean().optional(),
+    code: z.string().optional(),
+    tree_markdown: z.string().optional(),
+    tree_diff: z.string().optional(),
+    elements: z.array(rowSchema).optional(),
+  })
+  .passthrough();
+
+type Row = { depth?: number; index?: number; role: string };
+
+function treeRows(tree: string): Row[] {
+  return tree.split("\n").flatMap((line) => {
+    const match = TREE_ROW.exec(line);
+    if (!match) return [];
+    const index = match[2] === undefined ? undefined : Number(match[2]);
+    return [{ depth: match[1]!.length / 2, index, role: match[3]! }];
+  });
+}
+
+// The driver walks depth first, so a sheet's rows follow it until the next row at its depth or above.
+function sheetRows(tree: Row[]) {
+  const rows: number[] = [];
+  let depth: number | undefined;
+  let open: number | undefined;
+  for (const row of tree) {
+    if (open !== undefined && (row.depth ?? -1) <= open) open = undefined;
+    if (row.role === "AXSheet" && row.depth !== undefined) {
+      depth = Math.max(depth ?? 0, row.depth);
+      open ??= row.depth;
+    } else if (open !== undefined && row.index !== undefined) rows.push(row.index);
+  }
+  return { rows, depth };
+}
+
+// `elements` holds only indexed rows, so depth can't say where a sheet ends. A row counts only if
+// its parent_index chain reaches the AXSheet's own index; a parent the read lacks proves nothing.
+function sheetElements(elements: z.infer<typeof rowSchema>[]) {
+  const byIndex = new Map(elements.map((row) => [row.element_index, row]));
+  const up = (row: z.infer<typeof rowSchema>) =>
+    row.parent_index === undefined ? undefined : byIndex.get(row.parent_index);
+  let depth: number | undefined;
+  const rows = elements.flatMap((row) => {
+    if (row.role === "AXSheet") {
+      if (row.depth !== undefined) depth = Math.max(depth ?? 0, row.depth);
+      return [];
+    }
+    let parent = up(row);
+    for (let hops = 0; parent && hops < elements.length; hops++) {
+      if (parent.role === "AXSheet") return row.element_index ?? [];
+      parent = up(parent);
+    }
+    return [];
+  });
+  return { rows, depth };
+}
+
+// Update `sheets` from an agent's read of one window: get_window_state, or the end read of run_steps.
+export function noteSheetWindow(
+  sheets: Map<string, SheetWindow>,
+  stdout: string,
+) {
+  if (sheets.size === 0 && !stdout.includes("AXSheet")) return;
+  try {
+    const read = parseDriverJson(stdout) as { observation?: { state?: unknown } };
+    const state = windowStateSchema.parse(read.observation?.state ?? read);
+    if (!state.snapshot_id) return;
+    const key = `${state.pid}:${state.window_id}`;
+    const prev = sheets.get(key);
+    let depth: number | undefined;
+    let rows: number[] = [];
+    // A query that matched nothing returns an empty tree, which shows no sheet either.
+    if (state.tree_markdown !== undefined) {
+      ({ rows, depth } = sheetRows(treeRows(state.tree_markdown)));
+    } else if (state.tree_diff !== undefined) {
+      // Diff rows have no indentation and Cua lists every added row together, so a diff can't
+      // show which rows sit under a sheet, even one it opens: it only keeps its base's sheet rows.
+      // Rows the diff doesn't list keep their index unless a reindexed: line moves them.
+      const lines = state.tree_diff.split("\n");
+      const closed = lines.some((line) => DIFF_SHEET.exec(line)?.[1] === "-");
+      const listed = lines.flatMap((line) => DIFF_ROW.exec(line)?.[2] ?? []);
+      if (
+        prev !== undefined &&
+        prev.snapshotId === state.since &&
+        !closed &&
+        !/^reindexed:/m.test(state.tree_diff)
+      ) {
+        depth = prev.depth;
+        rows = prev.rows.filter((row) => !listed.includes(String(row)));
+      }
+    } else if (state.elements) {
+      if (prev?.snapshotId === state.snapshot_id) return;
+      // An unindexed sheet sits in `observations`, which can't say what's under it, so the read
+      // fails closed.
+      ({ rows, depth } = sheetElements(state.elements));
+    } else return;
+    sheets.delete(key);
+    if (depth === undefined || !rows.length) return;
+    sheets.set(key, {
+      pid: state.pid,
+      windowId: state.window_id,
+      snapshotId: state.snapshot_id,
+      depth,
+      rows,
+    });
+    if (sheets.size > 32) sheets.delete(sheets.keys().next().value!);
+  } catch {}
+}
+
+export async function reconcileSheetPress(
+  tool: string,
+  input: Record<string, unknown>,
+  result: DriverCallResult,
+  sheets: Map<string, SheetWindow>,
+  readWindow: (args: Record<string, unknown>) => Promise<DriverCallResult>,
+): Promise<DriverCallResult> {
+  if (tool !== "click" || result.exitCode === 0) return result;
+  const failed = PRESS_FAILED.exec(result.stdout.trim());
+  if (!failed || !MAY_HAVE_ACTED.has(Number(failed[2]))) return result;
+  const token =
+    typeof input.element_token === "string" ? /^(.+):(\d+)$/.exec(input.element_token) : null;
+  const sheet = [...sheets.values()].find((entry) => entry.snapshotId === token?.[1]);
+  if (
+    !sheet ||
+    !sheet.rows.includes(Number(token?.[2])) ||
+    input.pid !== sheet.pid ||
+    (input.window_id !== undefined && input.window_id !== sheet.windowId)
+  ) {
+    return result;
+  }
+  try {
+    // No session label: a read from another session leaves the agent's snapshot tokens valid.
+    // full_output skips Cua's since-history store, so this read never becomes the agent's
+    // since:"latest" baseline. full_output also walks every app menu, so max_depth stops at the
+    // sheet.
+    const fresh = await readWindow({
+      pid: sheet.pid,
+      window_id: sheet.windowId,
+      include_screenshot: false,
+      full_output: true,
+      max_elements: 250,
+      max_depth: Math.max(1, sheet.depth),
+    });
+    const state = windowStateSchema.parse(parseDriverJson(fresh.stdout));
+    if (state.pid !== sheet.pid || state.window_id !== sheet.windowId)
+      return result;
+    const windowGone =
+      fresh.exitCode !== 0 && state.code === "window_id_not_found";
+    const rows =
+      fresh.exitCode === 0 &&
+      state.truncated === false &&
+      state.degraded !== true
+        ? treeRows(state.tree_markdown ?? "")
+        : [];
+    const sheetGone =
+      rows.some((row) => row.depth === 0 && row.role === "AXWindow") &&
+      !rows.some((row) => row.role === "AXSheet");
+    if (!windowGone && !sheetGone) return result;
+    // The sheet is gone, so no token from its snapshot is in a sheet any more.
+    const key = `${sheet.pid}:${sheet.windowId}`;
+    if (sheets.get(key) === sheet) sheets.delete(key);
+    const closed = {
+      effect: "unverifiable",
+      code: "ax_press_error_sheet_closed",
+      ax_action: failed[1],
+      ax_error: Number(failed[2]),
+      pid: sheet.pid,
+      window_id: sheet.windowId,
+      summary: `Pressed ${input.element_token}, and the sheet closed, though the app returned AX error ${failed[2]}. Confirm the result with a fresh get_window_state before acting again. Don't press again.`,
+      driver_error: failed[0].trim(),
+    };
+    // The driver's error stays in driver_error; Node's "Command failed" stderr would contradict exit 0.
+    return {
+      ...result,
+      exitCode: 0,
+      stdout: `${JSON.stringify(closed, null, 2)}\n`,
+      stderr: "",
+    };
+  } catch {
+    return result;
+  }
+}
+
 export function createHostEntry() {
   let daemon: ChildProcess | null = null;
   let socket: string | null = null;
@@ -401,6 +996,8 @@ export function createHostEntry() {
   const sessions = new Set<string>();
   // Sessions ended at a turn's end while another thread kept the driver running.
   const ended = new Set<string>();
+  // Windows whose last read showed an AXSheet (#1633). Snapshot IDs restart with the driver.
+  const sheets = new Map<string, SheetWindow>();
 
   const dir = () => join(paths!.dataDir, "cua-driver", DRIVER.version);
   const binary = () => join(dir(), "cua-driver");
@@ -427,10 +1024,25 @@ export function createHostEntry() {
     return `GNOME on Wayland hides app windows until the "cua WinRects" GNOME extension is on. With the user's OK, run ${join(helper, "install.sh")} (no sudo needed), then ask them to log out and back in once.`;
   }
 
-  async function status(): Promise<HostStatus> {
+  function selfBundleId(): string | null {
+    if (process.platform !== "darwin") return null;
+    const id = process.env.__CFBundleIdentifier?.trim();
+    if (!id || id.toLowerCase() === "com.github.electron") return "dev.cloudroom.gui";
+    return id;
+  }
+
+  async function status(includeBrowser = false, targetApp?: string): Promise<HostStatus> {
     const reason = unsupported();
     // One install snapshot for both fields, so the hint never contradicts `installed`.
     const installed = paths !== null && (await exists(join(dir(), "verified.json")));
+    const [permissions, browserControl, hint, macosVersion] = await Promise.all([
+      readPermissions(targetApp).catch(() => ({ accessibility: null, screenRecording: null })),
+      includeBrowser ? inspectBrowserControl().catch(() => undefined) : Promise.resolve(undefined),
+      waylandHint(installed),
+      process.platform === "darwin"
+        ? run("/usr/bin/sw_vers", ["-productVersion"]).then(({ stdout }) => stdout.trim() || null, () => null)
+        : null,
+    ]);
     return {
       platform: process.platform,
       supported: reason === null,
@@ -438,8 +1050,11 @@ export function createHostEntry() {
       version: DRIVER.version,
       installed,
       running: daemon !== null && daemon.exitCode === null,
-      permissions: await readPermissions().catch(() => ({ accessibility: null, screenRecording: null })),
-      hint: await waylandHint(installed),
+      permissions,
+      ...(browserControl ? { browserControl } : {}),
+      hint,
+      selfBundleId: selfBundleId(),
+      macosVersion,
     };
   }
 
@@ -474,6 +1089,8 @@ export function createHostEntry() {
     }, 3_000).unref();
     sessions.clear();
     ended.clear();
+    sheets.clear();
+    pixelApps.clear();
     daemon = null;
     socket = null;
     void lease?.dispose();
@@ -542,9 +1159,9 @@ export function createHostEntry() {
   return experimental_defineHostEntry({
     contract: hostContract,
     handlers: {
-      async status(_input, context) {
+      async status(input, context) {
         paths = context.experimental_paths;
-        return status();
+        return status(input.includeBrowser === true, input.targetApp);
       },
       async prepare(_input, context) {
         paths = context.experimental_paths;
@@ -564,31 +1181,76 @@ export function createHostEntry() {
           const env = driverEnv(home());
           await run(binary(), argv, { env, timeout: 10_000 }).catch(() => {});
         }
-        const args: Record<string, unknown> = { ...input.args };
-        if (SESSION_TOOLS.has(input.tool) && args.session === undefined) args.session = input.session;
-        // On failure the driver launches the app as before.
+        const args = withoutFilteredSince(input.tool, { ...input.args });
+        delete args.session;
+        if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
+        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
+        const mac = process.platform === "darwin";
+        if (mac) notePixelClicks(input.tool, args);
+        if (!input.inline) await shotToFile(input.tool, args, shotsDir);
         if (input.tool === "launch_app") {
           await withBundleId(args).catch(() => {});
-          await openWithUserHome(args).catch(() => {});
+          const prelaunch = await openWithUserHome(args, context.signal);
+          if (!prelaunch.ok) {
+            lastUsed = Date.now();
+            const exits = driverExits;
+            driverExits = 0;
+            return {
+              exitCode: 1,
+              stdout: `${JSON.stringify({ error: "launch_failed", message: prelaunch.message })}\n`,
+              stderr: "",
+              driverExits: exits,
+            };
+          }
         }
-        const result = await run(binary(), ["call", "--socket", path, input.tool, JSON.stringify(args)], {
-          env: driverEnv(home()),
-          timeout: 120_000,
-          maxBuffer: 32 * 1024 * 1024,
-          signal: context.signal,
-        }).then(
-          ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
-          (error: { code?: unknown; stdout?: string; stderr?: string; message: string }) => ({
-            exitCode: typeof error.code === "number" ? error.code : 1,
-            stdout: error.stdout ?? "",
-            stderr: error.stderr || error.message,
-          }),
+        const runTool = (
+          tool: string,
+          toolArgs: Record<string, unknown>,
+          timeout: number,
+        ) =>
+          run(
+            binary(),
+            ["call", "--socket", path, tool, JSON.stringify(toolArgs)],
+            {
+              env: driverEnv(home()),
+              timeout,
+              maxBuffer: 32 * 1024 * 1024,
+              signal: context.signal,
+            },
+          ).then(
+            ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
+            (error: {
+              code?: unknown;
+              stdout?: string;
+              stderr?: string;
+              message: string;
+            }) => ({
+              exitCode: typeof error.code === "number" ? error.code : 1,
+              stdout: error.stdout ?? "",
+              stderr: error.stderr || error.message,
+            }),
+          );
+        const raw = await runTool(input.tool, args, 120_000);
+        if (input.tool === "get_window_state" || input.tool === "run_steps")
+          noteSheetWindow(sheets, raw.stdout);
+        const fronted = await reconcileBringToFront(
+          input.tool,
+          args,
+          raw,
+          (pid) => runTool("list_windows", { pid }, 30_000),
+        );
+        const result = await reconcileSheetPress(
+          input.tool,
+          args,
+          fronted,
+          sheets,
+          (state) => runTool("get_window_state", state, 10_000),
         );
         lastUsed = Date.now();
         const exits = driverExits;
         driverExits = 0;
-        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
-        const stdout = input.inline ? result.stdout : await saveImages(result.stdout, shotsDir);
+        const reply = mac ? await withScreenText(result.stdout, args) : result.stdout;
+        const stdout = input.inline ? reply : await saveImages(reply, shotsDir);
         return { ...result, stdout, driverExits: exits };
       },
       async release({ session }) {
@@ -632,17 +1294,43 @@ export function createHostEntry() {
         if (process.platform !== "darwin") return { key: name, name };
         return resolveApp(name).catch(() => ({ key: name, name }));
       },
+      async appIcon({ key }) {
+        if (process.platform !== "darwin") return null;
+        return appIcon(key).catch(() => null);
+      },
       async requestPermission({ kind }, context) {
         paths = context.experimental_paths;
         if (process.platform !== "darwin") return status();
+        if (kind === "fullDiskAccess") {
+          await run("/usr/bin/open", [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+          ]).catch(() => {});
+          return status(true);
+        }
         if (kind === "accessibility")
           await osascript('ObjC.import("ApplicationServices"); $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
         else
           await osascript('ObjC.bindFunction("CGRequestScreenCaptureAccess", ["bool", []]); $.CGRequestScreenCaptureAccess()');
+        // From macOS 27.3 the request shows no prompt, but lists Cloudroom under + as recently requested, and
+        // Privacy_Accessibility opens System & App Protection Override.
         const pane = kind === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
         await run("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`]).catch(() => {});
         stopDaemon();
-        return status();
+        const next = await status();
+        if (next.permissions.accessibility !== false) return next;
+        return {
+          ...next,
+          // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
+          hint: `macOS still doesn't let Cloudroom control apps. Walk the user through this, and recheck with the same computer-use status command you used for setup before you retry.\n${APP_CONTROL_STEPS}`,
+        };
+      },
+      async openBrowserInspect(_input, context) {
+        paths = context.experimental_paths;
+        const current = await status(true);
+        if (current.browserControl) {
+          await openBrowserInspectPage(current.browserControl).catch(() => {});
+        }
+        return current;
       },
       async restart(_input, context) {
         paths = context.experimental_paths;
@@ -657,4 +1345,6 @@ export function createHostEntry() {
   });
 }
 
-export default createHostEntry();
+export default process.platform === "win32"
+  ? createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersions })
+  : createHostEntry();

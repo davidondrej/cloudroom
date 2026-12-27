@@ -1,3 +1,4 @@
+import type { AvailableModel } from "@cloudroom/domain";
 import type { PickerOption } from "./OptionPicker";
 
 export interface ProviderPickerOption extends PickerOption<string> {
@@ -6,6 +7,8 @@ export interface ProviderPickerOption extends PickerOption<string> {
   installUrl?: string;
   signInCommand?: string;
   signInHint?: string;
+  cloudSignIn?: boolean;
+  cloudFallbackModels?: AvailableModel[];
 }
 
 export function stripModelBrandPrefix(

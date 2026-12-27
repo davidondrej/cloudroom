@@ -1,5 +1,4 @@
 import {
-  applyThreadLifecycleEvent,
   applyThreadLifecycleEventInTransaction,
   type ApplyThreadLifecycleEventArgs,
   type ApplyThreadLifecycleEventOutcome,
@@ -58,7 +57,23 @@ function forgetReportedFailure(
   outcome: ApplyThreadLifecycleEventOutcome,
 ): void {
   if (outcome.applied) reportedFailureThreadIds.delete(args.threadId);
+  // Leaving `stopping` any way ends tracking its unconfirmed stop (#2690).
+  if (outcome.applied && outcome.thread.status !== "stopping") {
+    unconfirmedThreadStops.delete(args.threadId);
+  }
 }
+
+/**
+ * Stopping threads whose stop the host never confirmed, mapped to the
+ * confirming stop still running, `"immediate"` if a prior stop reached the host
+ * and failed, or `"offline"` if the host was unreachable. Such a thread keeps
+ * its runtime: a later Stop asks the host again instead of settling it idle (#917).
+ * Leaving `stopping`, archive and delete forget it (#2690).
+ */
+export const unconfirmedThreadStops = new Map<
+  string,
+  Promise<void> | "immediate" | "offline"
+>();
 
 interface ApplyLoggedThreadLifecycleEventDeps {
   db: DbConnection;
@@ -69,6 +84,8 @@ interface ApplyLoggedThreadLifecycleEventDeps {
 
 interface ApplyLoggedThreadLifecycleEventTransactionDeps {
   db: DbTransaction;
+  /** Needed by a caller whose event can stop or fail the thread. */
+  hub?: Pick<NotificationHub, "notifyThread">;
   logger: ServerLogger;
 }
 
@@ -95,7 +112,10 @@ export function applyLoggedThreadLifecycleEvent(
   deps: ApplyLoggedThreadLifecycleEventDeps,
   args: ApplyThreadLifecycleEventArgs,
 ): ApplyThreadLifecycleEventOutcome {
-  const outcome = applyThreadLifecycleEvent(deps.db, args);
+  const outcome = deps.db.transaction(
+    (tx) => applyThreadLifecycleEventInTransaction(tx, args),
+    { behavior: "immediate" },
+  );
   if (outcome.applied) {
     deps.hub.notifyThread(
       args.threadId,

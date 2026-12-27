@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp } from "@cloudroom/plugin-sdk/app";
 
 // A year of active minutes per day, drawn like GitHub's contribution graph. Settings → General shows it at the top.
 const WEEKS = 53;

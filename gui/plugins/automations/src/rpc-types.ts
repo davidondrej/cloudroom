@@ -8,6 +8,8 @@ import {
   AUTOMATION_SCRIPT_MAX_LENGTH,
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
+  INTERVAL_SECONDS_MAX,
+  INTERVAL_SECONDS_MIN,
   SCHEDULE_CRON_MAX_LENGTH,
   SCHEDULE_TIMEZONE_MAX_LENGTH,
 } from "./limits.js";
@@ -16,6 +18,8 @@ export {
   AUTOMATION_RUNS_LIMIT_MAX,
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
+  INTERVAL_SECONDS_MAX,
+  INTERVAL_SECONDS_MIN,
 } from "./limits.js";
 
 export const permissionModeSchema = z.enum(["accept-edits", "auto", "full"]);
@@ -29,6 +33,7 @@ export const reasoningLevelSchema = z.enum([
   "ultracode",
   "max",
   "ultra",
+  "persistent",
 ]);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
 export const serviceTierSchema = z.enum(["default", "fast", "ultrafast"]);
@@ -107,6 +112,31 @@ export const automationRunStatusSchema = z.enum([
   "skipped",
 ]);
 export type AutomationRunStatus = z.infer<typeof automationRunStatusSchema>;
+// "reported": its agent ran `room-cli loop report --outcome failed` (#4299).
+export const automationFailureKindSchema = z.enum([
+  "refused",
+  "unavailable",
+  "reported",
+]);
+export type AutomationFailureKind = z.infer<typeof automationFailureKindSchema>;
+export const automationPauseReasonSchema = z.enum([
+  "failures",
+  "sign_in",
+  "archived",
+  "outage",
+  "project_deleted",
+  "thread_deleted",
+]);
+export type AutomationPauseReason = z.infer<typeof automationPauseReasonSchema>;
+export const automationPauseSchema = z
+  .object({
+    reason: automationPauseReasonSchema,
+    failures: z.number().int().min(0).optional(),
+    providerId: z.string().min(1).optional(),
+    retryAt: z.number().int().nullable().optional(),
+  })
+  .strict();
+export type AutomationPause = z.infer<typeof automationPauseSchema>;
 export const automationRunTriggerSchema = z.enum([
   "schedule",
   "manual",
@@ -130,6 +160,16 @@ const automationScheduleTriggerSchema = z
     timezone: z.string().min(1).max(SCHEDULE_TIMEZONE_MAX_LENGTH),
   })
   .strict();
+const automationIntervalTriggerSchema = z
+  .object({
+    triggerType: z.literal("interval"),
+    intervalSeconds: z
+      .number()
+      .int()
+      .min(INTERVAL_SECONDS_MIN)
+      .max(INTERVAL_SECONDS_MAX),
+  })
+  .strict();
 const automationOnceTriggerSchema = z
   .object({
     triggerType: z.literal("once"),
@@ -142,6 +182,7 @@ const automationWebhookTriggerSchema = z
   .strict();
 export const automationTriggerSchema = z.discriminatedUnion("triggerType", [
   automationScheduleTriggerSchema,
+  automationIntervalTriggerSchema,
   automationOnceTriggerSchema,
   automationWebhookTriggerSchema,
 ]);
@@ -159,6 +200,40 @@ export const loopAgentSchema = z
 export const MAX_LOOP_AGENTS = 8;
 export type LoopAgentInput = z.infer<typeof loopAgentSchema>;
 
+/** Opt-in git change gate (--if-changed, ADR 20261203-111112). */
+const SAFE_GIT_BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const GIT_SHA_RE = /^[a-f0-9]{40}$/i;
+export const loopIfChangedSchema = z
+  .object({
+    branch: z
+      .string()
+      .min(1)
+      .max(200)
+      .refine(
+        (b) =>
+          SAFE_GIT_BRANCH_RE.test(b) &&
+          !b.startsWith("-") &&
+          !b.includes("..") &&
+          !b.endsWith("/") &&
+          !b.endsWith(".lock"),
+        "Invalid git branch name",
+      )
+      .optional(),
+    lastSha: z.string().regex(GIT_SHA_RE, "Invalid git commit SHA").optional(),
+  })
+  .strict();
+export type LoopIfChanged = z.infer<typeof loopIfChangedSchema>;
+
+/** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
+export const loopBackoffSchema = z
+  .object({
+    maxMs: z.number().int().positive(),
+    streak: z.number().int().min(0).optional(),
+    lastRun: z.string().min(1).optional(),
+  })
+  .strict();
+export type LoopBackoff = z.infer<typeof loopBackoffSchema>;
+
 const automationAgentExecutionSchema = z
   .object({
     mode: z.literal("agent"),
@@ -172,6 +247,16 @@ const automationAgentExecutionSchema = z
     targetThreadId: z.string().min(1).optional(),
     /** Two or more agents that take turns; providerId, model and reasoningLevel above are the first's. */
     agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
+    /** Keeps the exact model. Without it each run takes the newest of its family (ADR 20261214-222358). */
+    pinModel: z.literal(true).optional(),
+    /** Keeps at most one pinned thread for this fresh-thread loop (--single-pin). */
+    singlePin: z.literal(true).optional(),
+    /** Off: at its agent's plan limit this loop waits instead of falling back (docs/scopes/loop-fallback.md). */
+    fallback: z.literal(false).optional(),
+    /** While a fallback agent has the loop's own thread: that agent's provider, and the agent the thread goes back to. */
+    moved: z.object({ to: z.string(), from: loopAgentSchema }).strict().optional(),
+    ifChanged: loopIfChangedSchema.optional(),
+    backoff: loopBackoffSchema.optional(),
   })
   .strict();
 
@@ -208,32 +293,23 @@ export const repairableAutomationExecutionSchema = z.union([
   legacyEmptyPromptAgentExecutionSchema,
 ]);
 
-function requireExactlyOneScriptSource(
+function requireCreateScriptSource(
   exec: z.infer<typeof automationExecutionSchema>,
   ctx: z.RefinementCtx,
 ): void {
-  if (
-    exec.mode === "script" &&
-    (exec.script != null) === (exec.scriptFile != null)
-  ) {
+  if (exec.mode === "script" && exec.script === undefined) {
     ctx.addIssue({
       code: "custom",
-      message: "provide exactly one of script | scriptFile",
+      message: "script content is required",
       path: ["script"],
     });
   }
 }
 
-const automationExecutionRequestSchema = automationExecutionSchema.superRefine(
-  requireExactlyOneScriptSource,
-);
+const automationCreateExecutionRequestSchema =
+  automationExecutionSchema.superRefine(requireCreateScriptSource);
 
-const automationResponseExecutionSchema = z.discriminatedUnion("mode", [
-  automationAgentExecutionSchema,
-  automationScriptExecutionSchema
-    .extend({ storedScriptPath: z.string().min(1).optional() })
-    .strict(),
-]);
+const automationResponseExecutionSchema = automationExecutionSchema;
 
 const agentExecutionTargetSchema = z.discriminatedUnion("type", [
   z
@@ -261,6 +337,11 @@ const agentExecutionUpdateSchema = z
     target: agentExecutionTargetSchema.optional(),
     /** A new list of agents that take turns; one agent ends the turns, and so does changing the agent alone. */
     agents: z.array(loopAgentSchema).min(1).max(MAX_LOOP_AGENTS).optional(),
+    pinModel: z.boolean().optional(),
+    singlePin: z.boolean().optional(),
+    fallback: z.boolean().optional(),
+    ifChanged: loopIfChangedSchema.nullable().optional(),
+    backoff: loopBackoffSchema.nullable().optional(),
   })
   .strict()
   .refine(
@@ -272,7 +353,12 @@ const agentExecutionUpdateSchema = z
       value.reasoningLevel !== undefined ||
       value.serviceTier !== undefined ||
       value.permissionMode !== undefined ||
-      value.target !== undefined,
+      value.target !== undefined ||
+      value.pinModel !== undefined ||
+      value.singlePin !== undefined ||
+      value.fallback !== undefined ||
+      value.ifChanged !== undefined ||
+      value.backoff !== undefined,
     { message: "at least one agent execution field is required" },
   );
 export type AgentExecutionUpdate = z.infer<typeof agentExecutionUpdateSchema>;
@@ -299,6 +385,9 @@ export const automationResponseSchema = z
     lastRunStatus: automationRunStatusSchema.nullable(),
     lastRunThreadId: z.string().min(1).nullable(),
     lastError: z.string().nullable(),
+    pause: automationPauseSchema.nullable().optional(),
+    /** Why a due loop hasn't started yet (#4321): the scheduler's last sweep, never stored. */
+    waitingReason: z.string().optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
     /** A webhook loop's secret URL, only when it is created or replaced: the website keeps just its hash. */
@@ -374,7 +463,7 @@ export const createAutomationInputSchema = z
     name: z.string().min(1).max(AUTOMATION_NAME_MAX_LENGTH),
     enabled: z.boolean().default(true),
     trigger: automationTriggerSchema,
-    execution: automationExecutionRequestSchema,
+    execution: automationCreateExecutionRequestSchema,
     origin: automationOriginSchema,
     createdByThreadId: z.string().min(1).optional(),
     priority: loopPrioritySchema.optional(),
@@ -391,7 +480,7 @@ export const updateAutomationInputSchema = z
     automationId: z.string().min(1),
     name: z.string().min(1).max(AUTOMATION_NAME_MAX_LENGTH).optional(),
     trigger: automationTriggerSchema.optional(),
-    execution: automationExecutionRequestSchema.optional(),
+    execution: automationExecutionSchema.optional(),
     agent: agentExecutionUpdateSchema.optional(),
     priority: loopPrioritySchema.optional(),
   })

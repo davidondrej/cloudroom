@@ -1,27 +1,22 @@
-import type { ThreadRoutePathArgs } from "@/lib/route-paths";
-import type { ThreadOpenSplit, ThreadPaneAction } from "@cloudroom/server-contract";
+import type { ThreadRoutePathArgs } from "@cloudroom/client-core";
+import type { ThreadPaneAction } from "@cloudroom/server-contract";
 import {
   countPanes,
   findPane,
   findPaneByContent,
   findPaneByThread,
-  MAX_PANES,
   replacePaneContent,
   setFocus,
-  splitPane,
-} from "@/lib/split-layout";
-import { decideThreadDrop, type SplitZone } from "@/lib/split-drag";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { matchPath } from "react-router";
 import {
   APP_ROOT_ROUTE_PATH,
-  getPluginDetailRoutePath,
   getPluginPanelRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
-  PLUGIN_DETAIL_ROUTE_PATH,
   PLUGIN_PANEL_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const FIRST_PANE_ID = "pane-1";
 const SPLITTABLE_THREAD_ROUTE_PATH = "/projects/:projectId/threads/:threadId";
@@ -61,9 +56,6 @@ export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "new-thread") {
     return getRootComposeRoutePath();
   }
-  if (content.kind === "plugin-detail") {
-    return getPluginDetailRoutePath({ pluginId: content.pluginId });
-  }
   return getPluginPanelRoutePath({
     pluginId: content.pluginId,
     path: content.panelPath,
@@ -85,10 +77,6 @@ export function paneContentForPathname(pathname: string): PaneContent | null {
       projectId: thread.params.projectId,
       threadId: thread.params.threadId,
     };
-  }
-  const detail = matchPath(PLUGIN_DETAIL_ROUTE_PATH, pathname);
-  if (detail?.params.pluginId) {
-    return { kind: "plugin-detail", pluginId: detail.params.pluginId };
   }
   const panel = matchPath(PLUGIN_PANEL_ROUTE_PATH, pathname);
   if (panel?.params.pluginId && panel.params.panelPath) {
@@ -130,35 +118,6 @@ export function reconcileLayoutForContent(
 export function focusedPaneRoute(layout: SplitLayout): string | null {
   const focused = findPane(layout.root, layout.focusedPaneId);
   return focused === null ? null : paneContentRoute(focused.content);
-}
-
-function threadOpenSplitZone(split: ThreadOpenSplit): SplitZone {
-  return split === "replace" ? "center" : split === "down" ? "bottom" : split;
-}
-
-export function applyThreadOpenToLayout(
-  layout: SplitLayout | null,
-  thread: ThreadRoutePathArgs,
-  split: ThreadOpenSplit,
-): SplitLayout {
-  if (layout === null) {
-    return createSinglePaneLayout(thread);
-  }
-  const existing = findPaneByThread(layout.root, thread.threadId);
-  const decision = decideThreadDrop({
-    zone: threadOpenSplitZone(split),
-    threadAlreadyOpen: existing !== null,
-    atMaxPanes: countPanes(layout.root) >= MAX_PANES,
-  });
-  if (existing !== null) {
-    return layout.focusedPaneId === existing.paneId
-      ? layout
-      : setFocus(layout, existing.paneId);
-  }
-  const content = threadPaneContent(thread);
-  return decision.zone === "center"
-    ? replacePaneContent(layout, layout.focusedPaneId, content)
-    : splitPane(layout, layout.focusedPaneId, decision.zone, content);
 }
 
 interface ThreadPaneActionLayoutResult {

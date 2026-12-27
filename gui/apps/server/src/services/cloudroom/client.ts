@@ -1,2 +1,2 @@
-// Core owns this client (core/integrations/bb/client.ts). Edit it there.
-export * from "../../../../../../core/integrations/bb/client.js";
+// Core owns this client (core/integrations/client/client.ts). Edit it there.
+export * from "../../../../../../core/integrations/client/client.js";

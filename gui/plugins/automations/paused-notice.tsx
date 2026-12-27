@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { SyntheticEvent } from "react";
 import {
   experimental_useSidebarThreadIds,
-  useBbNavigate,
-} from "@get-bb/plugin-sdk/app";
+  useRoomNavigate,
+} from "@cloudroom/plugin-sdk/app";
 import {
   HoverCard,
   HoverCardContent,
@@ -49,16 +49,16 @@ export function useReconnectState(provider: CloudLoginProvider | null): Reconnec
   return state;
 }
 
-/** Runs `then` a few seconds after an agent works in Cloud again: the website retries its paused loops meanwhile. */
-export function useCloudLoginFixed(then: () => void): void {
+/** Loop lists wait for Cloud to retry paused loops. Login previews can refresh immediately. */
+export function useCloudLoginFixed(then: () => void, delay = 5_000): void {
   const latest = useRef(then);
   latest.current = then;
   useEffect(() => {
     let timer = 0;
-    const fixed = () => { window.clearTimeout(timer); timer = window.setTimeout(() => latest.current(), 5_000); };
+    const fixed = () => { window.clearTimeout(timer); timer = window.setTimeout(() => latest.current(), delay); };
     window.addEventListener("cloudroom:cloud-login-fixed", fixed);
     return () => { window.clearTimeout(timer); window.removeEventListener("cloudroom:cloud-login-fixed", fixed); };
-  }, []);
+  }, [delay]);
 }
 
 /** Runs `then` when the app's pop-up after buying a plan saw the new plan or turned Cloud loops on
@@ -103,8 +103,8 @@ const resume = (loop: PausedLoop) =>
 
 const stop = (event: SyntheticEvent) => event.stopPropagation();
 
-// The app's loop icon on the threads loops started or wake (#1136, gui/apps/app/src/lib/loop-threads.ts). Each label
-// sends its own set, and null when it goes, so a copy that remounts never clears another's icons.
+// The purpose cards' loop line on threads loops started or wake (#1136, gui/apps/app/src/lib/loop-threads.ts). Each label
+// sends its own set, and null when it goes, so a copy that remounts never clears another's loop names.
 const sendLoopThreads = (
   owner: string,
   threads: Record<string, string> | null,
@@ -118,18 +118,18 @@ export const loginOf = (loop: Pick<PausedLoop, "kind" | "reason">) =>
   loop.kind === "cloud" ? cloudLoginProvider(loop.reason) : null;
 
 export function PausedLoopsLabel() {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [loops, setLoops] = useState<PausedLoop[]>([]);
   const [done, setDone] = useState<Record<string, string>>({});
   const [offset, setOffset] = useState(14);
   const label = useRef<HTMLSpanElement>(null);
   // Only the newest answer counts: one that started before a Resume may arrive after it. Icons count separately, so
-  // an icons-only read never drops the paused list (#1136).
+  // a names-only read never drops the paused list (#1136).
   const latest = useRef(0);
   const latestIcons = useRef(0);
-  // This mount's ID for its loop icons; null once Loops is turned off or hidden, so a late answer can't bring them back.
+  // This mount's ID for its loop names; null once Loops is turned off or hidden, so a late answer can't bring them back.
   const owner = useRef<string | null>(null);
-  // The open threads the sidebar already shows: the read looks up only these for loop icons, not all run history.
+  // The open threads the sidebar already shows: the read looks up only these for loop names, not all run history.
   // From the app's cache, so showing Loops again costs no request (not even hosts).
   const shown = [...experimental_useSidebarThreadIds()].sort().join(" ");
   const threads = useRef(shown);
@@ -171,8 +171,8 @@ export function PausedLoopsLabel() {
       sendLoopThreads(id, null);
     };
   }, []);
-  // A thread opened or closed (or the sidebar loaded after the first read): only the icons, so a new loop thread gets
-  // its icon at once without reading the paused loops again.
+  // A thread opened or closed (or the sidebar loaded after the first read): only the loop names, so a new loop thread gets
+  // its names at once without reading the paused loops again.
   useEffect(() => {
     if (threads.current === shown) return;
     threads.current = shown;
@@ -243,7 +243,7 @@ export function PausedLoopsLabel() {
                 disabled={done[loop.key] === "resuming"}
                 title={done[loop.key] && done[loop.key] !== "resuming" ? done[loop.key] : undefined}
                 onClick={() => run([loop])}
-                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-primary/35 px-2 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:opacity-50"
+                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-foreground/15 px-2 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:opacity-50"
               >
                 <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
                 {done[loop.key] && done[loop.key] !== "resuming" ? "Retry" : "Resume"}
@@ -284,7 +284,7 @@ function ReconnectButton({ provider, reason }: { provider: CloudLoginProvider; r
       disabled={state.waiting}
       title={state.error ?? reason}
       onClick={() => reconnect(provider)}
-      className={`flex h-[22px] shrink-0 items-center rounded-md border px-2 text-xs font-medium hover:bg-primary/15 disabled:opacity-50 ${state.error ? "border-destructive/50 text-destructive-text" : "border-primary/35 text-primary hover:border-primary/70"}`}
+      className={`flex h-[22px] shrink-0 items-center rounded-md border px-2 text-xs font-medium hover:bg-primary/15 disabled:opacity-50 ${state.error ? "border-destructive/50 text-destructive-text" : "border-foreground/15 text-primary hover:border-foreground/40"}`}
     >
       {state.waiting ? "Waiting…" : state.error ? "Retry" : "Reconnect"}
     </button>

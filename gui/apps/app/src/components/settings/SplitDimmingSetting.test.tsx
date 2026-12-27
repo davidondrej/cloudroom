@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   DIM_INACTIVE_SPLITS_STORAGE_KEY,
   dimInactiveSplitsAtom,
-} from "@/lib/split-layout/atoms";
+} from "@/lib/split/state";
 import {
   SPLIT_DIMMING_SETTING_LABEL,
   SplitDimmingSetting,

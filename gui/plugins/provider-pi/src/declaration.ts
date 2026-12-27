@@ -1,4 +1,4 @@
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
+import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
 import { PI_NATIVE_ROOTS_DECLARATION } from "./native-roots.js";
 
 export function piProviderDeclaration(): PluginProviderDeclaration {
@@ -15,7 +15,15 @@ export function piProviderDeclaration(): PluginProviderDeclaration {
     },
     experimental_modelDiscoveryRestart: true,
     maintenance: { health: true, usage: false, installation: true },
-    env: { passthrough: ["BB_PI_BRIDGE_COMMAND", "BB_PI_BRIDGE_ARGS"] },
+    env: {
+      passthrough: [
+        "ROOM_PI_BRIDGE_COMMAND",
+        "ROOM_PI_BRIDGE_ARGS",
+        "ROOM_BUNDLED_PI_CLI",
+        "BB_PI_BRIDGE_COMMAND",
+        "BB_PI_BRIDGE_ARGS",
+      ],
+    },
     capabilities: {
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,

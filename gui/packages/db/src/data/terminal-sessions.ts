@@ -1,13 +1,20 @@
-import { and, asc, eq, inArray, isNull, type SQL } from "drizzle-orm";
+import { asc, eq, inArray, isNull, type SQL } from "drizzle-orm";
 import type {
   TerminalSessionCloseReason,
   TerminalSessionStatus,
 } from "@cloudroom/domain";
-import type { DbConnection, DbTransaction } from "../connection.js";
+import type { DbQueryConnection } from "../connection.js";
 import { createTerminalSessionId } from "../ids.js";
 import { terminalSessions } from "../schema.js";
-
-type TerminalSessionConnection = DbConnection | DbTransaction;
+import {
+  allOf,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  updateManyRowsReturning,
+  updateOneRow,
+  type FilterPart,
+} from "./table-ops.js";
 
 export type TerminalSessionRow = typeof terminalSessions.$inferSelect;
 
@@ -24,11 +31,11 @@ export interface CreateTerminalSessionInput {
   title: string;
 }
 
-interface TerminalStatusScope {
+interface StatusFilter {
   statuses?: readonly TerminalSessionStatus[];
 }
 
-export type TerminalSessionScope = TerminalStatusScope &
+export type TerminalSessionScope = StatusFilter &
   (
     | { kind: "all" }
     | { daemonSessionId: string; kind: "daemon"; terminalId?: string }
@@ -43,7 +50,7 @@ export type TerminalSessionScope = TerminalStatusScope &
       }
   );
 
-export type TerminalSessionSingleScope = TerminalStatusScope &
+export type TerminalSessionSingleScope = StatusFilter &
   (
     | { daemonSessionId: string; kind: "daemon"; terminalId: string }
     | { kind: "terminal"; terminalId: string }
@@ -91,182 +98,160 @@ export interface UpdateTerminalSessionsArgs {
   update: TerminalSessionMutation;
 }
 
-const NON_TERMINAL_SESSION_STATUSES: TerminalSessionStatus[] = [
+const LIVE_STATUSES: TerminalSessionStatus[] = [
   "starting",
   "running",
   "disconnected",
 ];
 
-function terminalScope(
+function scopePredicate(
   scope: TerminalSessionScope,
-  ...where: (SQL | undefined)[]
+  extra?: SQL,
 ): SQL | undefined {
-  let scoped: SQL | undefined;
-  switch (scope.kind) {
-    case "all":
-      break;
-    case "daemon":
-      scoped = and(
-        eq(terminalSessions.daemonSessionId, scope.daemonSessionId),
-        scope.terminalId
-          ? eq(terminalSessions.id, scope.terminalId)
-          : undefined,
-      );
-      break;
-    case "environment":
-      scoped = eq(terminalSessions.environmentId, scope.environmentId);
-      break;
-    case "host":
-      scoped = eq(terminalSessions.hostId, scope.hostId);
-      break;
-    case "terminal":
-      scoped = eq(terminalSessions.id, scope.terminalId);
-      break;
-    case "thread":
-      scoped = and(
-        eq(terminalSessions.threadId, scope.threadId),
-        scope.terminalId
-          ? eq(terminalSessions.id, scope.terminalId)
-          : undefined,
-      );
-      break;
-    case "threadless-environment":
-      scoped = and(
-        eq(terminalSessions.environmentId, scope.environmentId),
-        isNull(terminalSessions.threadId),
-        scope.terminalId
-          ? eq(terminalSessions.id, scope.terminalId)
-          : undefined,
-      );
-      break;
+  const filters: FilterPart[] = [];
+  if (scope.kind === "daemon") {
+    filters.push(
+      eq(terminalSessions.daemonSessionId, scope.daemonSessionId),
+      scope.terminalId ? eq(terminalSessions.id, scope.terminalId) : undefined,
+    );
+  } else if (scope.kind === "environment") {
+    filters.push(eq(terminalSessions.environmentId, scope.environmentId));
+  } else if (scope.kind === "host") {
+    filters.push(eq(terminalSessions.hostId, scope.hostId));
+  } else if (scope.kind === "terminal") {
+    filters.push(eq(terminalSessions.id, scope.terminalId));
+  } else if (scope.kind === "thread") {
+    filters.push(
+      eq(terminalSessions.threadId, scope.threadId),
+      scope.terminalId ? eq(terminalSessions.id, scope.terminalId) : undefined,
+    );
+  } else if (scope.kind === "threadless-environment") {
+    filters.push(
+      eq(terminalSessions.environmentId, scope.environmentId),
+      isNull(terminalSessions.threadId),
+      scope.terminalId ? eq(terminalSessions.id, scope.terminalId) : undefined,
+    );
   }
-  return and(
-    scoped,
-    scope.statuses
-      ? inArray(terminalSessions.status, [...scope.statuses])
-      : undefined,
-    ...where,
-  );
+
+  if (scope.statuses) {
+    filters.push(inArray(terminalSessions.status, [...scope.statuses]));
+  }
+  filters.push(extra);
+  return allOf(...filters);
 }
 
-function mutationValues(
-  update: TerminalSessionMutation,
-  now: number,
+function mutationPatch(
+  mutation: TerminalSessionMutation,
+  updatedAt: number,
 ): Partial<typeof terminalSessions.$inferInsert> {
-  switch (update.kind) {
+  switch (mutation.kind) {
     case "disconnect":
-      return { daemonSessionId: null, status: "disconnected", updatedAt: now };
+      return { daemonSessionId: null, status: "disconnected", updatedAt };
     case "exit":
       return {
-        closeReason: update.closeReason,
+        closeReason: mutation.closeReason,
         daemonSessionId: null,
-        ...(update.exitCode === undefined ? {} : { exitCode: update.exitCode }),
         status: "exited",
-        updatedAt: now,
+        updatedAt,
+        ...(mutation.exitCode !== undefined
+          ? { exitCode: mutation.exitCode }
+          : {}),
       };
     case "running":
       return {
         closeReason: null,
-        cols: update.cols,
-        daemonSessionId: update.daemonSessionId,
+        cols: mutation.cols,
+        daemonSessionId: mutation.daemonSessionId,
         exitCode: null,
-        initialCwd: update.initialCwd,
-        rows: update.rows,
+        initialCwd: mutation.initialCwd,
+        rows: mutation.rows,
         status: "running",
-        title: update.title,
-        updatedAt: now,
+        title: mutation.title,
+        updatedAt,
       };
     case "size":
-      return { cols: update.cols, rows: update.rows, updatedAt: now };
+      return { cols: mutation.cols, rows: mutation.rows, updatedAt };
     case "title":
-      return { title: update.title, updatedAt: now };
+      return { title: mutation.title, updatedAt };
     case "user-input":
-      return { lastUserInputAt: now, updatedAt: now };
+      return { lastUserInputAt: updatedAt, updatedAt };
   }
 }
 
-function mutationWhere(update: TerminalSessionMutation): SQL | undefined {
-  return update.kind === "user-input"
+function mutationExtraFilter(
+  mutation: TerminalSessionMutation,
+): SQL | undefined {
+  return mutation.kind === "user-input"
     ? isNull(terminalSessions.lastUserInputAt)
     : undefined;
 }
 
 export function createTerminalSession(
-  db: TerminalSessionConnection,
+  db: DbQueryConnection,
   input: CreateTerminalSessionInput,
 ): TerminalSessionRow {
   const now = input.now ?? Date.now();
-  return db
-    .insert(terminalSessions)
-    .values({
-      id: createTerminalSessionId(),
-      threadId: input.threadId,
-      environmentId: input.environmentId,
-      hostId: input.hostId,
-      daemonSessionId: input.daemonSessionId,
-      title: input.title,
-      initialCwd: input.initialCwd,
-      cols: input.cols,
-      rows: input.rows,
-      status: input.status,
-      exitCode: null,
-      closeReason: null,
-      createdAt: now,
-      updatedAt: now,
-      lastUserInputAt: null,
-    })
-    .returning()
-    .get();
+  return insertOneRow(db, terminalSessions, {
+    id: createTerminalSessionId(),
+    threadId: input.threadId,
+    environmentId: input.environmentId,
+    hostId: input.hostId,
+    daemonSessionId: input.daemonSessionId,
+    title: input.title,
+    initialCwd: input.initialCwd,
+    cols: input.cols,
+    rows: input.rows,
+    status: input.status,
+    exitCode: null,
+    closeReason: null,
+    createdAt: now,
+    updatedAt: now,
+    lastUserInputAt: null,
+  });
 }
 
 export function listTerminalSessions(
-  db: TerminalSessionConnection,
+  db: DbQueryConnection,
   args: ListTerminalSessionsArgs,
 ): TerminalSessionRow[] {
-  return db
-    .select()
-    .from(terminalSessions)
-    .where(
-      terminalScope(
-        args.scope,
-        args.visible
-          ? inArray(terminalSessions.status, NON_TERMINAL_SESSION_STATUSES)
-          : undefined,
-      ),
-    )
-    .orderBy(asc(terminalSessions.createdAt), asc(terminalSessions.id))
-    .all();
+  const visibleOnly = args.visible
+    ? inArray(terminalSessions.status, LIVE_STATUSES)
+    : undefined;
+  return findManyRows(db, terminalSessions, {
+    where: scopePredicate(args.scope, visibleOnly),
+    orderBy: [asc(terminalSessions.createdAt), asc(terminalSessions.id)],
+  });
 }
 
 export function getTerminalSession(
-  db: TerminalSessionConnection,
+  db: DbQueryConnection,
   scope: TerminalSessionSingleScope,
 ): TerminalSessionRow | null {
-  return db.select().from(terminalSessions).where(terminalScope(scope)).get() ?? null;
+  return findOneRow(db, terminalSessions, scopePredicate(scope));
 }
 
 export function updateTerminalSession(
-  db: TerminalSessionConnection,
+  db: DbQueryConnection,
   args: UpdateTerminalSessionArgs,
 ): TerminalSessionRow | null {
-  return (
-    db
-      .update(terminalSessions)
-      .set(mutationValues(args.update, args.now ?? Date.now()))
-      .where(terminalScope(args.scope, mutationWhere(args.update)))
-      .returning()
-      .get() ?? null
+  const now = args.now ?? Date.now();
+  return updateOneRow(
+    db,
+    terminalSessions,
+    scopePredicate(args.scope, mutationExtraFilter(args.update)),
+    mutationPatch(args.update, now),
   );
 }
 
 export function updateTerminalSessions(
-  db: TerminalSessionConnection,
+  db: DbQueryConnection,
   args: UpdateTerminalSessionsArgs,
 ): TerminalSessionRow[] {
-  return db
-    .update(terminalSessions)
-    .set(mutationValues(args.update, args.now ?? Date.now()))
-    .where(terminalScope(args.scope, mutationWhere(args.update)))
-    .returning()
-    .all();
+  const now = args.now ?? Date.now();
+  return updateManyRowsReturning(
+    db,
+    terminalSessions,
+    scopePredicate(args.scope, mutationExtraFilter(args.update)),
+    mutationPatch(args.update, now),
+  );
 }

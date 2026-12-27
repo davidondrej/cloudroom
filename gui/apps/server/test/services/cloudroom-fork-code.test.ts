@@ -79,6 +79,20 @@ linux("mirrors the parent's files into a child with no Git repository, and an em
   expect(existsSync(join(child, "a.ts")) && existsSync(join(child, "node_modules/x.js"))).toBe(true);
 });
 
+linux("a parent's copied .env files land in a child untracked, and a commit that adds one is refused (#2824)", async () => {
+  const commit = (path: string) => spawnSync("bash", ["-c", "git add -A && git -c user.name=t -c user.email=t@t commit -qm leak"], { cwd: path, encoding: "utf8" });
+  const parent = clone({ "README.md": "r" }, "parent");
+  writeFileSync(join(parent, ".env.local"), "S=1");
+  const child = folder("child", {});
+  expect(await copy(parent, child, "t11")).toBeNull();
+  expect(git(child, "status", "--porcelain")).toBe("?? .env.local\n");
+  expect(commit(child).stderr).toContain(".env.local is a .env file Cloudroom copied here");
+  // A parent with no Git history lands its files on the child's clone the same way.
+  const cloned = clone({ "README.md": "r" }, "cloned");
+  expect(await copy(folder("flat", { ".env": "S=2", "a.ts": "a" }), cloned, "t12")).toBeNull();
+  expect(commit(cloned).stderr).toContain(".env is a .env file Cloudroom copied here");
+});
+
 linux("keeps a repo the agent cloned into a child with no Git before the parent's files landed (#588)", async () => {
   const child = folder("child", { "stale.ts": "s" });
   const repo = clone({ "README.md": "r", "src/a.ts": "a" }, "child/repo");
@@ -110,6 +124,30 @@ linux("never writes through a clone's symlink into .git", async () => {
   expect(readFileSync(join(child, ".git/config"), "utf8")).toBe(config);
   expect(lstatSync(join(child, "alias")).isDirectory()).toBe(true);
   expect(readFileSync(join(child, "alias/config"), "utf8")).toBe("x");
+});
+
+linux("a fork stops before staging files if Git cannot list submodules", async () => {
+  const parent = clone({ "a.txt": "a" }, "parent");
+  const home = join(root, "parent-home");
+  const gitStub = `git() {
+    if [ "$1" = ls-files ]; then return 1; fi
+    if [ "$1" = add ]; then touch "$HOME/staged"; fi
+    command git "$@"
+  }
+  `;
+  await expect(sourceCode(sandbox(home, parent, undefined, gitStub), parent, "child_list")).rejects.toThrow();
+  expect(existsSync(join(home, "staged"))).toBe(false);
+});
+
+linux("packing a tracked file replaced by a nested repo never starts Git inside it", async () => {
+  const parent = clone({ lib: "old" }, "parent");
+  rmSync(join(parent, "lib"));
+  clone({ "index.ts": "new" }, "parent/lib");
+  const home = join(root, "parent-home");
+  const vm = sandbox(home, parent, undefined, 'export GIT_TRACE2_EVENT="$HOME/git.json"\n');
+  expect(await sourceCode(vm, parent, "child_nested")).not.toBeNull();
+  const trace = readFileSync(join(home, "git.json"), "utf8");
+  expect(trace.split("\n").filter((line) => line.includes('"cd":"lib"'))).toEqual([]);
 });
 
 linux("a failed pack leaves no archive on the parent's disk, and clears day-old ones a cut-off transfer left", async () => {
@@ -350,9 +388,11 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
           command: "start",
           state: "completed",
           input: {},
-          workspace: { id: "ws-1", path: "/code/ws-1" },
+          // An older source thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
+          ...(sessionId === "cr_source" ? {} : { workspace: { id: "ws-1", path: "/code/ws-1" } }),
         },
       },
+      ...(sessionId === "cr_source" ? { workspace: { id: "legacy", path: "/code/old" } } : {}),
     } as never));
     vi.spyOn(CloudroomClient.prototype, "close").mockResolvedValue({
       receipt: { request_id: "close", command: "close", state: "accepted", input: {} },
@@ -409,7 +449,7 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
     expect(startSpy.mock.calls[0]?.[2]).toMatchObject({
       model: "gpt-5.4",
       reasoning: "high",
-      workspace: "ws-1",
+      workspace: "root",
     });
     expect(startSpy.mock.calls[0]?.[2]?.fork).toBeUndefined();
     expect(promptSpy.mock.calls[0]?.[2]).toContain("Quoted line");
@@ -424,7 +464,15 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
     harness.db.update(cloudroomThreads).set({ coreUrl: `sandbox:${source.id}`, cursor: 0 }).where(eq(cloudroomThreads.threadId, side.id)).run();
     const closeSpy = vi.spyOn(CloudroomClient.prototype, "close");
     vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url: "https://core.invalid", token: "x".repeat(40), gate: null } as never);
-    vi.spyOn(service.sandboxes, "automations").mockResolvedValue({ automations: [] } as never);
+    // Core's resume loop after a Cursor plan limit doesn't block the switch; it's deleted after (#2364).
+    const resumeLoop = { id: "loop-1", name: `Resume after Cursor plan limit · ${oldSessionId}`, session_id: oldSessionId, enabled: true };
+    let deleted: (id: unknown) => void = () => {};
+    const loopDeleted = new Promise<unknown>((resolve) => (deleted = resolve));
+    vi.spyOn(service.sandboxes, "automations").mockImplementation(async (body) => {
+      if (body.action === "list") return { automations: [resumeLoop] } as never;
+      if (body.action === "delete") deleted(body.id);
+      return {} as never;
+    });
     const midSwitch = await harness.app.request(`/api/v1/threads/${side.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -437,6 +485,7 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
     expect(startSpy.mock.calls[1]?.[1]).toBe("claude-code");
     expect(startSpy.mock.calls[1]?.[2]).toMatchObject({ model: "claude-opus-4-6", workspace: "ws-1" });
     expect(closeSpy).toHaveBeenCalledWith(oldSessionId, expect.any(String));
+    await expect(loopDeleted).resolves.toBe("loop-1");
     expect(sessionSpy).toHaveBeenCalled();
     service.stop();
   } finally {

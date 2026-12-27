@@ -20,7 +20,7 @@ Spawning:
     --parent-self                  Parent to the current Local thread (ROOM_THREAD_ID)
     --provider <id>                Provider override
     --model <model>                Model override
-    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max (provider-dependent)
+    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)
     --environment <id-or-path>     Attach to an existing environment (ID or workspace path)
     --new-environment <kind>       Create a fresh personal workspace or managed worktree
     --base-branch <branch>         Exact Git ref for a new managed worktree
@@ -73,6 +73,7 @@ Spawning:
   the same workspace sandbox with provider-native automatic review. full is the
   explicit sandbox and approval bypass. Plan mode is separate from permissions.
   Subagents inherit the parent's permission mode by default, and the parent's mode is a hard ceiling: a child's requested mode can lower it but never exceed it, so a sandboxed parent cannot spawn a full-access child.
+  A machine's permission limit caps it too. A Local spawn warns when either lowers --permission-mode; its --json and thread show --json carry execution (model, reasoningLevel, permissionMode, serviceTier). A scheduled or held spawn (status pending) has no execution yet.
   Parenting is opt-in. Inside a thread, pass --parent-self to parent the new thread to the current thread.
   Hidden threads are for plugin/background workers. They remain addressable by
   ID while staying out of sidebar organization and unread/pending favicon
@@ -80,8 +81,10 @@ Spawning:
   --include-hidden is passed; direct-ID operations remain available.
   A new child thread inherits the visibility of its parent, so the subagents of
   a hidden thread stay hidden too. Pass --visibility to override the inherited
-  value. A hidden child still reports its turns and blockers to its parent
-  thread; only source-derived forks stay silent.
+  value. A child reports its turns and blockers to its parent thread, except a
+  hidden child of a visible Local parent: it reports only blockers, so read its
+  result with room-cli thread output <id>. A Cloud parent hears every turn.
+  Source-derived forks stay silent.
   A machine selector accepts an exact ID or an unambiguous name. It works with
   an unmanaged --environment path, --new-environment worktree, or the personal
   workspace. It cannot be combined with an existing environment ID because that
@@ -165,26 +168,30 @@ Listing:
     --pinned                               Show only pinned threads
     --sort <updated|created>               Newest first by last update (default) or creation
     --limit <count>                        Maximum threads to print
-    --all                                  Print every thread in the table, not just 50
+    --all                                  Print every thread, not just 50 (1000 for --json)
     --fields <keys>                        Print only these comma-separated JSON keys, one thread per line
     --environment <id>                     Filter by environment
     --parent-thread <id>                   Filter by parent thread
+    --source-thread <id>                   Show threads forked from this thread, hidden side chats included
     --archived                             Show only archived threads
     --include-archived                     Include archived threads with open ones
     --section <id>                         Filter by section
     --unsectioned                          Show only threads outside sections
     --include-hidden                       Include hidden threads
 
-  The table prints ID, Title, Project, Status, and Updated (time since the
-  last change). Title uses the thread title, then the fallback title from
+  The table prints ID, Title, Project, Status, Updated (time since the
+  last change), Activity (time since the last event), and Model (the model
+  and effort of the next turn, else the last one; JSON keys `model` and
+  `reasoningLevel`). Title uses the thread title, then the fallback title from
   the first prompt, then "-". Long titles are cut at 60 characters. Project
   shows the project name; the personal project shows "-".
   An archived thread is never open, whatever its status says.
 
-  The table shows the first 50 threads and says when more exist. Filter
-  first, then read the table. --json prints every match as full records,
-  about 1.5 KB per thread: pipe it to a script, don't read it. To read JSON,
-  pick keys: `room-cli thread list --status active --fields id,title,status`.
+  The table shows the first 50 threads and --json shows the first 1000; both
+  say when more exist (pass --limit or --all to change). Filter first, then
+  read the table. --json prints full records, about 1.5 KB per thread: pipe it
+  to a script, don't read it. To read JSON, pick keys:
+  `room-cli thread list --status active --fields id,title,status`.
 
   room-cli thread search <query> [--limit <1-50>]
                                              Search threads and messages
@@ -218,6 +225,8 @@ Inspecting:
   room-cli thread context [id]                   Show recorded context usage and available breakdown (--self, --json)
   room-cli thread show [id]                      Show thread details and pull request status
     --self                                 Target current thread
+    --request-id <id> --project <id>       Instead of a thread: what a spawn with this request ID made
+                                           (created, creating, deleted, or none), without spawning
     --work-status                          Include git working-tree status
     --git-diff                             Include git diff
     --no-pr                                Skip the GitHub pull request lookup
@@ -227,6 +236,16 @@ Inspecting:
     --diff-merge-base <branch>             Override merge-base branch for diff
 
   Shows pull request status for the attached environment branch when available.
+
+  room-cli usage [thread-id]                     Show account Cloud Credits (--days, --threads, or one thread's 7-day hours; --json)
+
+  Cloud Credits terms:
+  - Idle burn (`room-cli usage`; per thread in `usage --threads --json`): estimated
+    sandbox CPU credits spent while no agent turn was working (leftover background
+    jobs, strays, or services); already included in sandbox totals, not added on top.
+  - No command running (`room-cli thread show --credits`): credits from CPU minutes
+    that did not overlap any recorded shell command span (agent thinking, non-shell
+    tools, or background jobs running after their turn ended).
 
   room-cli thread log [id]                       Show thread event log
     --self                                 Target current thread
@@ -253,30 +272,16 @@ Inspecting:
                                          is done, failed, or needs input; prints one line per child.
                                          Times out after 9 minutes (exit 2): run it again to keep waiting
 
-Opening threads and files in the app:
+Opening threads in the app:
 
   In chat, reference a thread as @thread:thr_abc123, substituting its actual ID.
   Cloudroom renders the correct project-aware link; do not construct thread URLs manually.
 
-  room-cli thread open <path>                    Open a file in the current Cloudroom thread panel
-  room-cli thread open <thread-id> [path]        Open a thread, optionally with a panel file
-    --line <number>                        Line number to focus
-    --split <placement>                    right, down, left, top, or replace
   room-cli thread pane <action> [thread-id]      Maximize, restore, toggle, spotlight, or clear spotlight
 
-  Inside a Cloudroom thread, ROOM_THREAD_ID selects the current thread automatically and
-  the thread ID argument is omitted for file-only opens. Pass an explicit thread
-  ID with --split to open another thread. Outside a Cloudroom thread, pass the thread ID
-  as the first argument. A thread already open in a pane is focused instead of
-  duplicated. Edge placement creates panes through the eighth pane; at eight
-  panes, it replaces the focused pane.
   Pane actions broadcast to connected Cloudroom app windows and affect the matching
   already-open pane without changing its split tree. Spotlight focuses that
   pane and dims the others; clear-spotlight focuses it and removes split dimming.
-  Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace. Absolute paths under ROOM_THREAD_STORAGE open as
-  thread-storage files for the current thread. Use this for Markdown or HTML
-  artifacts you create for the user so they open in the Cloudroom IDE.
 
 Messaging:
 
@@ -301,9 +306,7 @@ Messaging:
   Tell queues Cloud messages automatically. For Local threads it steers into the active
   turn. Use --mode queue for non-urgent follow-ups that can wait until the agent
   is free; --mode auto steers a live turn and starts a new one on an idle
-  thread. Input sent while a turn is starting stays in the queue with
-  `waitingOn: turn-starting`; `turn/started` wakes it and steers it into that
-  turn. A target that is awaiting user interaction (an open question or
+  thread. A target that is awaiting user interaction (an open question or
   approval) cannot take a prompt; tell then adds the message to the thread's
   queue and dispatches it once the interaction settles. That outcome is not a
   failure, so do not resend. If a Stop cancels the interaction, the message
@@ -323,6 +326,9 @@ Messaging:
   Code and Codex threads). Plain "/plan ..." text is not recognized; it reaches
   the provider as literal text. Approve or deny the proposed plan with
   `room-cli thread interactions`; `room-cli thread cancel-plan` leaves Plan mode early.
+  Codex stays in Plan mode across messages, even after a Stop, until
+  `room-cli thread cancel-plan` (Exit plan mode); then send a normal message to
+  approve and implement.
   SDK callers build the same input with
   `createBuiltinPlanCommandTextInput(text)` from `@cloudroom/sdk` and pass it as
   `input` to `threads.spawn` or `threads.send`.
@@ -395,8 +401,8 @@ Interactions:
                                            Allow a command, file-change, plan, or tool-use approval
   room-cli thread interactions deny <interaction-id> [id]
                                            Deny an approval
-  room-cli thread interactions grant <interaction-id> [id] --scope turn|session
-                                           Grant a permission interaction
+  room-cli thread interactions grant <interaction-id> [id] [--scope turn|session]
+                                           Grant a permission interaction (default: session if offered, else turn)
   room-cli thread interactions answer <interaction-id> [id] --choice <questionId=value> --text <questionId=text>
                                            Answer a provider's user question
   room-cli thread interactions respond <interaction-id> [id] --value '<json>'
@@ -411,12 +417,13 @@ Interactions:
 Queued messages:
 
   room-cli thread queue list [<thread-id>] [--wait-holder plugin:<plugin-id>]
-  room-cli thread queue create <thread-id> <message>
+  room-cli thread queue create <thread-id> <message> [--hard]
   room-cli thread queue update <thread-id> <message-id> <message> [--file <path>] [--image <path>]
   room-cli thread queue send <thread-id> <message-id> [--mode auto|steer]
   room-cli thread queue reorder <thread-id> <message-id> [--after <id>] [--before <id>]
   room-cli thread queue delete <thread-id> <message-id>
 
+  On Local and Cloud threads, `--hard` waits for child threads and their completion messages.
   The `Sender` column identifies agent threads and system notices; user messages
   leave it blank. The SDK and `--json` include `initiator` and `senderThreadId`.
 
@@ -454,6 +461,7 @@ Lifecycle:
     --turn <requestId>                     Retry this turn request id specifically; fails when it is not the thread's failed turn
     --send-at <when>                       Dispatch at an ISO 8601 timestamp or a duration from now (30s, 10m, 2h, 7d)
     --reason <text>                        Why it is being retried, shown on the queued row
+    --fresh-session                        Run it in a new session that keeps the transcript but drops earlier tool output
 
   Retry re-submits the failed turn by reference: no duplicated user message in
   the timeline, and an attempt number that increments (2 is the first retry).
@@ -466,6 +474,11 @@ Lifecycle:
   (until the server restarts), as does retrying a thread that has not
   failed or a turn that already has a retry queued. Without --send-at the retry
   is attempted now, and may still queue behind a busy thread or a plugin.
+  --fresh-session recovers a Local Codex thread whose latest failure is a lost
+  session (`no rollout found for thread id`), like the app's "Start fresh with
+  the history": the new session gets the transcript, not earlier tool output.
+  The server refuses it for any other thread or failure. It runs now, so it
+  can't be combined with --send-at; its reason defaults to "Start fresh".
   Local threads only. On a Cloud thread, retry a rejected start with
   `room-cli cloud retry-start <id>`; otherwise check `thread show` and
   `thread output` first, and send a follow-up only if work is really unfinished.

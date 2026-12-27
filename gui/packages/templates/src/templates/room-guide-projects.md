@@ -28,8 +28,10 @@ A project maps to a code repository. All threads belong to a project.
     Accepts proj_personal to inspect Personal.
   room-cli project update <id>                  Update a project
     --name <name>                         New name
+    --git-remote-url <url>                Git remote for a project with none
 
-  room-cli project hide <id>                    Hide from sidebar, archive threads
+  room-cli project hide <id>                    Hide from sidebar; threads and
+                                                loops keep running
   room-cli project unhide <id>                  Show a hidden project again
   room-cli project list --hidden                List hidden projects
   room-cli project delete <id>                  Delete project and all threads,
@@ -38,7 +40,8 @@ A project maps to a code repository. All threads belong to a project.
 
 Discovery:
 
-  room-cli project branches <id> --host <id>   List branches for a machine source
+  room-cli project branches <id> --machine <id-or-name>
+                                          List branches for a machine source
   room-cli project paths <id>                   Search workspace paths
   room-cli project files <id>                   List workspace files
   room-cli project content <id> <path>          Read file content (binary is base64)

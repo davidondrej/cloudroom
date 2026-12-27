@@ -28,22 +28,22 @@ import { z } from "zod";
 
 const execFile = promisify(execFileCallback);
 
-export const STANDALONE_INSTANCE_ENV = "BB_STANDALONE_INSTANCE";
-export const STANDALONE_PARENT_PID_ENV = "BB_STANDALONE_PARENT_PID";
-export const STANDALONE_OPENAI_API_KEY_ENV = "BB_QA_OPENAI_API_KEY";
+export const STANDALONE_INSTANCE_ENV = "ROOM_STANDALONE_INSTANCE";
+export const STANDALONE_PARENT_PID_ENV = "ROOM_STANDALONE_PARENT_PID";
+export const STANDALONE_OPENAI_API_KEY_ENV = "ROOM_QA_OPENAI_API_KEY";
 const STANDALONE_TMP_PREFIX = "bb-standalone-";
 const PROCESS_SCAN_MAX_BUFFER = 10 * 1024 * 1024;
 
 type EnvironmentMap = Record<string, string>;
 const STANDALONE_THREAD_CONTEXT_ENV = [
-  "BB_THREAD_ID",
-  "BB_ENVIRONMENT_ID",
-  "BB_THREAD_STORAGE",
+  "ROOM_THREAD_ID",
+  "ROOM_ENVIRONMENT_ID",
+  "ROOM_THREAD_STORAGE",
 ];
-const RESTART_DAEMON_ENTRYPOINT_ENV = "BB_RESTART_DAEMON_ENTRYPOINT";
-const RESTART_DAEMON_CWD_ENV = "BB_RESTART_DAEMON_CWD";
-const RESTART_DAEMON_LOG_PATH_ENV = "BB_RESTART_DAEMON_LOG_PATH";
-const RESTART_DAEMON_PID_PATH_ENV = "BB_RESTART_DAEMON_PID_PATH";
+const RESTART_DAEMON_ENTRYPOINT_ENV = "ROOM_RESTART_DAEMON_ENTRYPOINT";
+const RESTART_DAEMON_CWD_ENV = "ROOM_RESTART_DAEMON_CWD";
+const RESTART_DAEMON_LOG_PATH_ENV = "ROOM_RESTART_DAEMON_LOG_PATH";
+const RESTART_DAEMON_PID_PATH_ENV = "ROOM_RESTART_DAEMON_PID_PATH";
 const DETACHED_DAEMON_LAUNCHER_SCRIPT = [
   'const { spawn } = require("node:child_process");',
   'const { closeSync, openSync, writeFileSync } = require("node:fs");',
@@ -461,11 +461,11 @@ export async function startQaServer(
 
   const serverEnv: NodeJS.ProcessEnv = {
     ...(args.env ?? process.env),
-    BB_DATA_DIR: args.dataDir,
-    BB_SERVER_PORT: String(args.port),
+    ROOM_DATA_DIR: args.dataDir,
+    ROOM_SERVER_PORT: String(args.port),
   };
-  delete serverEnv.BB_APP_URL;
-  delete serverEnv.BB_EXTERNAL_URL;
+  delete serverEnv.ROOM_APP_URL;
+  delete serverEnv.ROOM_EXTERNAL_URL;
 
   const serverProcess = spawnLoggedProcess({
     command: process.execPath,
@@ -730,11 +730,11 @@ export function buildDaemonRestartCommand(
     `OPENAI_API_KEY="$${STANDALONE_OPENAI_API_KEY_ENV}"; export OPENAI_API_KEY ;; ` +
     "*) unset OPENAI_API_KEY ;; esac";
   const daemonEnv = [
-    `BB_DATA_DIR=${shellSingleQuote(args.dataDir)}`,
-    `BB_HOST_DAEMON_PORT=${shellSingleQuote(String(args.daemonPort))}`,
-    `BB_SERVER_URL=${shellSingleQuote(args.serverUrl)}`,
+    `ROOM_DATA_DIR=${shellSingleQuote(args.dataDir)}`,
+    `ROOM_HOST_DAEMON_PORT=${shellSingleQuote(String(args.daemonPort))}`,
+    `ROOM_SERVER_URL=${shellSingleQuote(args.serverUrl)}`,
     `${STANDALONE_INSTANCE_ENV}=${shellSingleQuote(args.instanceId)}`,
-    `BB_STANDALONE_PARENT_PID=${shellSingleQuote(String(args.parentPid))}`,
+    `ROOM_STANDALONE_PARENT_PID=${shellSingleQuote(String(args.parentPid))}`,
   ].join(" ");
   const launcherEnv = [
     `${RESTART_DAEMON_ENTRYPOINT_ENV}=${shellSingleQuote(args.entrypoint)}`,

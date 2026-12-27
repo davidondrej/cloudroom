@@ -1,13 +1,15 @@
-import { memo } from "react";
 import type { ProjectResponse } from "@cloudroom/server-contract";
-import { ProjectRow } from "./ProjectRow";
-import type { ProjectRowProps, ProjectThreadListState } from "./ProjectRow";
+import { memo } from "react";
+import {
+  ProjectRow,
+  type ProjectRowProps,
+  type ProjectThreadListState,
+} from "./ProjectRow";
 import { useSidebarSortable } from "./sortableMotion";
 
 export interface ProjectListRowModel {
   project: ProjectResponse;
   threadListState: ProjectThreadListState;
-  isActive: boolean;
   isLocalPathInvalid: boolean;
 }
 
@@ -16,24 +18,22 @@ interface SortableProjectRowProps extends ProjectRowProps {
   sortableId: string;
 }
 
-export const SortableProjectRow = memo(function SortableProjectRow({
-  project,
-  reorderDisabled,
-  sortableId,
-  ...props
-}: SortableProjectRowProps) {
-  const { dragBindings, setNodeRef, style } = useSidebarSortable({
+export const SortableProjectRow = memo(function SortableProjectRow(
+  props: SortableProjectRowProps,
+) {
+  const { project, reorderDisabled, sortableId, ...rowProps } = props;
+  const sortable = useSidebarSortable({
     id: sortableId,
     disabled: reorderDisabled,
   });
 
   return (
     <ProjectRow
-      {...props}
+      {...rowProps}
       project={project}
-      projectDragBindings={dragBindings}
-      projectRowRef={setNodeRef}
-      projectRowStyle={style}
+      projectDragBindings={sortable.dragBindings}
+      projectRowRef={sortable.setNodeRef}
+      projectRowStyle={sortable.style}
     />
   );
 });

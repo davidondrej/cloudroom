@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { useAtomValue } from "jotai";
-import { Panel } from "react-resizable-panels";
+import { Panel } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { secondaryPanelWidthPercentAtom } from "@/components/right-panel/store/panel-prefs";

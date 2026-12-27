@@ -7,7 +7,7 @@
   },
   "afterPack": "scripts/prepare-native-modules.cjs",
   "asar": true,
-  "asarUnpack": ["dist/launcher-bridge.mjs", "node_modules/**", "!node_modules/npm/**", "!node_modules/bb-app/node_modules/npm/**", "!node_modules/bb-app/app/dist/**"],
+  "asarUnpack": ["dist/launcher-bridge.mjs", "node_modules/**", "!node_modules/npm/**", "!node_modules/room-runtime/node_modules/npm/**", "!node_modules/room-runtime/app/dist/**"],
   "directories": {
     "buildResources": "assets",
     "output": "release.noindex"
@@ -18,19 +18,17 @@
     "node_modules/**",
     "package.json",
     "!**/*.map",
-    "!node_modules/date-fns/fp{,/**/*}",
-    "!node_modules/date-fns/locale/!(_lib|en-US|en-US.cjs){,/**/*}",
-    "!node_modules/date-fns/**/*.{js,d.ts,d.cts}",
-    "!node_modules/bb-app/app/dist/**/*.gz",
-    "!node_modules/bb-app/server/dist/drizzle/meta/*_snapshot.json",
+    "!node_modules/room-runtime/{src,scripts,test,tsconfig.json,vitest.config.ts}{,/**/*}",
+    "!node_modules/room-runtime/app/dist/**/*.gz",
+    "!node_modules/room-runtime/server/dist/drizzle/meta/*_snapshot.json",
     "!node_modules/npm/{docs,man}{,/**/*}",
     {
-      "from": "node_modules/bb-app/server/dist/app-scaffold-template",
-      "to": "node_modules/bb-app/server/dist/app-scaffold-template",
+      "from": "node_modules/room-runtime/server/dist/app-scaffold-template",
+      "to": "node_modules/room-runtime/server/dist/app-scaffold-template",
       "filter": ["**/*"]
     },
     {
-      "from": "node_modules/bb-app/node_modules/npm/node_modules",
+      "from": "node_modules/room-runtime/node_modules/npm/node_modules",
       "to": "node_modules/npm/node_modules",
       "filter": ["**/*"]
     }
@@ -47,23 +45,31 @@
     "entitlements": "build/entitlements.mac.plist",
     "entitlementsInherit": "build/entitlements.mac.inherit.plist",
     "gatekeeperAssess": false,
+    "signIgnore": ["\\.pyc$"],
     "hardenedRuntime": true,
     "icon": "assets/icon.icns",
     "identity": null,
     "notarize": false,
     "extendInfo": {
       "CFBundleAlternateNames": ["Room"],
+      "NSAppleEventsUsageDescription": "Cloudroom agents control other apps when you ask them to.",
       "NSDesktopFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
       "NSDocumentsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
-      "NSDownloadsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on."
+      "NSDownloadsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
+      "NSLocalNetworkUsageDescription": "Cloudroom agents connect to devices on your local network when you ask them to."
     },
     "extraResources": [
       {
         "from": ".bundled-runtimes/python",
-        "to": "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
-        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python"
       },
-      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/bb-app/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" },
+      {
+        "from": ".bundled-runtimes/pi/node_modules",
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi/node_modules",
+        "filter": ["**/*"]
+      },
       { "from": ".bundled-runtimes/git", "to": "git" }
     ],
     "target": [
@@ -83,7 +89,13 @@
     "icon": "assets/icon.png",
     "syncDesktopName": true,
     "extraResources": [
-      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/bb-app/server/dist/assets/cloudroom-core" }
+      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" },
+      {
+        "from": ".bundled-runtimes/pi/node_modules",
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi/node_modules",
+        "filter": ["**/*"]
+      }
     ],
     "target": [{ "target": "AppImage", "arch": ["x64"] }]
   },
@@ -93,10 +105,16 @@
     "extraResources": [
       {
         "from": ".bundled-runtimes/python",
-        "to": "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
         "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc", "!{include,tcl}/**"]
       },
-      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/bb-app/server/dist/assets/cloudroom-core" }
+      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" },
+      {
+        "from": ".bundled-runtimes/pi/node_modules",
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi/node_modules",
+        "filter": ["**/*"]
+      }
     ],
     "target": [{ "target": "nsis", "arch": ["x64"] }]
   },

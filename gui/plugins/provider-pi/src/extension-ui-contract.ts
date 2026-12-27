@@ -1,49 +1,60 @@
 import { z } from "zod";
 
 export const PI_PLUGIN_ID = "provider-pi";
-
 export const PI_EXTENSION_UI_KIND = `${PI_PLUGIN_ID}/extension-ui`;
-
 export const PI_EXTENSION_UI_RENDERER_ID = "extension-ui";
-
-const PLUGIN_TITLE_MAX = 200;
-
-const dialogMethodSchema = z.enum(["select", "confirm", "input", "editor"]);
-
-const boundedText = (max: number) => z.string().max(max);
-
 export const PI_EXTENSION_UI_MAX_OPTIONS = 64;
 
-const baseExtensionUiRequestSchema = z.object({
-  id: z.union([z.string(), z.number()]),
-  method: dialogMethodSchema,
-  title: boundedText(PLUGIN_TITLE_MAX).refine(
-    (value) => value.trim().length > 0,
-    "Extension UI title cannot be blank",
-  ),
-  options: z.array(boundedText(512)).max(PI_EXTENSION_UI_MAX_OPTIONS).optional(),
-  message: boundedText(8192).optional(),
-  placeholder: boundedText(1024).optional(),
-  prefill: boundedText(65536).optional(),
-  timeout: z.number().int().positive().optional(),
-});
+const UI_LIMITS = {
+  title: 200,
+  option: 512,
+  placeholder: 1_024,
+  message: 8_192,
+  prefill: 65_536,
+} as const;
 
-export const piExtensionUiRequestSchema = baseExtensionUiRequestSchema.refine(
-  (request) => request.method !== "select" || (request.options?.length ?? 0) > 0,
-  { message: "select requests require a non-empty options list" },
-);
+const uiDialogMethodSchema = z.enum(["select", "confirm", "input", "editor"]);
+
+const sharedUiFields = {
+  method: uiDialogMethodSchema,
+  options: z
+    .array(z.string().max(UI_LIMITS.option))
+    .max(PI_EXTENSION_UI_MAX_OPTIONS)
+    .optional(),
+  message: z.string().max(UI_LIMITS.message).optional(),
+  placeholder: z.string().max(UI_LIMITS.placeholder).optional(),
+  prefill: z.string().max(UI_LIMITS.prefill).optional(),
+};
+
+export const piExtensionUiRequestSchema = z
+  .object({
+    id: z.union([z.string().min(1), z.number()]),
+    title: z
+      .string()
+      .max(UI_LIMITS.title)
+      .refine((text) => text.trim().length > 0, {
+        message: "Extension UI title cannot be blank",
+      }),
+    timeout: z.number().int().positive().optional(),
+    ...sharedUiFields,
+  })
+  .superRefine((dialog, ctx) => {
+    if (
+      dialog.method === "select" &&
+      (!dialog.options || dialog.options.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "select requests require a non-empty options list",
+      });
+    }
+  });
 
 export type PiExtensionUiRequest = z.infer<typeof piExtensionUiRequestSchema>;
 
 export const piExtensionUiPayloadDataSchema = z.object({
   requestId: z.string().min(1),
-  ...baseExtensionUiRequestSchema.pick({
-    method: true,
-    options: true,
-    message: true,
-    placeholder: true,
-    prefill: true,
-  }).shape,
+  ...sharedUiFields,
 });
 
 export type PiExtensionUiPayloadData = z.infer<
@@ -80,27 +91,28 @@ export interface InteractionUiRequest {
   };
 }
 
-export type RuntimeInteractionUiResponse = {
+export interface RuntimeInteractionUiResponse {
   id: string | number;
   result?: unknown;
   error?: { message?: string };
-};
+}
+
+const CANCELLED: PiExtensionUiResponseFields = { cancelled: true };
 
 export function resolveExtensionUiResponseFields(
   request: PiExtensionUiRequest,
-  result: PiExtensionUiResolution,
+  resolution: PiExtensionUiResolution,
 ): PiExtensionUiResponseFields {
-  const { value } = result;
-  if (request.method === "confirm") {
-    return typeof value === "boolean"
-      ? { confirmed: value }
-      : { cancelled: true };
+  const answer = resolution.value;
+  switch (request.method) {
+    case "confirm":
+      return typeof answer === "boolean" ? { confirmed: answer } : CANCELLED;
+    case "select":
+      return typeof answer === "string" && request.options?.includes(answer)
+        ? { value: answer }
+        : CANCELLED;
+    case "input":
+    case "editor":
+      return typeof answer === "string" ? { value: answer } : CANCELLED;
   }
-  if (typeof value !== "string") {
-    return { cancelled: true };
-  }
-  if (request.method === "select" && !request.options?.includes(value)) {
-    return { cancelled: true };
-  }
-  return { value };
 }

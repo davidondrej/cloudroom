@@ -33,7 +33,7 @@ describe("plugin server build", () => {
   });
 
   it("keeps both the current and the pre-rename SDK specifier external", () => {
-    expect(PLUGIN_SERVER_EXTERNALS).toContain("@get-bb/plugin-sdk");
+    expect(PLUGIN_SERVER_EXTERNALS).toContain("@cloudroom/plugin-sdk");
     expect(PLUGIN_SERVER_EXTERNALS).toContain("@bb/plugin-sdk");
   });
 
@@ -57,9 +57,9 @@ describe("plugin server build", () => {
     await writeFile(
       join(dir, "server.ts"),
       [
-        'import type { BbPluginApi } from "@bb/plugin-sdk";',
+        'import type { RoomPluginApi } from "@bb/plugin-sdk";',
         'import { defineRpcContract } from "@bb/plugin-sdk";',
-        "export default function plugin(bb: BbPluginApi) {",
+        "export default function plugin(bb: RoomPluginApi) {",
         "  void defineRpcContract;",
         "  void bb;",
         "}",
@@ -132,10 +132,10 @@ describe("plugin server build", () => {
       },
     };
     const serverSource = [
-      'import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";',
-      'import { experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";',
+      'import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";',
+      'import { experimental_nativeRootsHostContract } from "@cloudroom/plugin-sdk/host";',
       "export const contract = defineRpcContract(experimental_nativeRootsHostContract);",
-      "export default function plugin(bb: BbPluginApi) {",
+      "export default function plugin(bb: RoomPluginApi) {",
       "  void bb;",
       "}",
       "",
@@ -150,10 +150,10 @@ describe("plugin server build", () => {
       const dir = await mkdtemp(join(tmpdir(), "bb-plugin-server-subpath-"));
       tempDirs.push(dir);
       await writeFixture(dir);
-      await mkdir(join(dir, "node_modules", "@get-bb"), { recursive: true });
+      await mkdir(join(dir, "node_modules", "@cloudroom"), { recursive: true });
       await symlink(
         resolve(import.meta.dirname, "../../plugin-sdk"),
-        join(dir, "node_modules", "@get-bb", "plugin-sdk"),
+        join(dir, "node_modules", "@cloudroom", "plugin-sdk"),
         "dir",
       );
 
@@ -164,8 +164,8 @@ describe("plugin server build", () => {
       );
 
       const bundle = await readFile(jsPath, "utf8");
-      expect(bundle).toContain('from "@get-bb/plugin-sdk"');
-      expect(bundle).not.toContain('"@get-bb/plugin-sdk/host"');
+      expect(bundle).toContain('from "@cloudroom/plugin-sdk"');
+      expect(bundle).not.toContain('"@cloudroom/plugin-sdk/host"');
       expect(bundle).toContain("resolveNativeRoots");
     });
 
@@ -177,7 +177,7 @@ describe("plugin server build", () => {
       await expect(
         buildPluginServer(dir, "0.0.0-test", await testToolchain()),
       ).rejects.toThrow(
-        '"@get-bb/plugin-sdk/host" is not installed for this plugin (no node_modules/@get-bb/plugin-sdk); a server entry\'s "@get-bb/plugin-sdk/host" import is bundled from the plugin\'s own SDK install (bb serves only the bare "@get-bb/plugin-sdk" at load time), so the plugin needs the SDK as a dependency',
+        '"@cloudroom/plugin-sdk/host" is not installed for this plugin (no node_modules/@cloudroom/plugin-sdk); a server entry\'s "@cloudroom/plugin-sdk/host" import is bundled from the plugin\'s own SDK install (Cloudroom serves only the bare "@cloudroom/plugin-sdk" at load time), so the plugin needs the SDK as a dependency',
       );
     });
 
@@ -187,12 +187,12 @@ describe("plugin server build", () => {
       );
       tempDirs.push(dir);
       await writeFixture(dir);
-      const sdkDir = join(dir, "node_modules", "@get-bb", "plugin-sdk");
+      const sdkDir = join(dir, "node_modules", "@cloudroom", "plugin-sdk");
       await mkdir(sdkDir, { recursive: true });
       await writeFile(
         join(sdkDir, "package.json"),
         JSON.stringify({
-          name: "@get-bb/plugin-sdk",
+          name: "@cloudroom/plugin-sdk",
           version: "0.0.0-test",
           type: "module",
           exports: {
@@ -205,7 +205,7 @@ describe("plugin server build", () => {
       await expect(
         buildPluginServer(dir, "0.0.0-test", await testToolchain()),
       ).rejects.toThrow(
-        `"@get-bb/plugin-sdk/host" is installed for this plugin but its dist is not built: run the SDK build (${join(await realpath(sdkDir), "dist", "host.js")} is missing)`,
+        `"@cloudroom/plugin-sdk/host" is installed for this plugin but its dist is not built: run the SDK build (${join(await realpath(sdkDir), "dist", "host.js")} is missing)`,
       );
     });
   });

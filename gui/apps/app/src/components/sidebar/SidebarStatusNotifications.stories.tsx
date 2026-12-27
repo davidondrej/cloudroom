@@ -184,7 +184,6 @@ function ProjectListStage({
   const rowModels: ProjectListRowModel[] = rows.map((row) => ({
     project: row.project ?? makeProject(),
     threadListState: row.threadListState,
-    isActive: false,
     isLocalPathInvalid: false,
   }));
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(
@@ -214,7 +213,6 @@ function ProjectListStage({
               project={row.project}
               threadListState={row.threadListState}
               progressiveDisclosureEnabled
-              isActive={row.isActive}
               isLocalPathInvalid={row.isLocalPathInvalid}
               isCollapsed={collapsedProjectIds.has(row.project.id)}
               collapsedThreadIds={collapsedThreadIds}

@@ -28,7 +28,7 @@ const {
   experimental_useAppPanel,
   experimental_useFixedTabTarget,
   ThreadChat,
-  useBbNavigate,
+  useRoomNavigate,
   useComposer,
   useComposers,
   useComposerView,
@@ -286,7 +286,7 @@ function RealtimeConnectionProbe() {
 }
 
 function UrlNavigationProbe() {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   return (
     <div>
       <UrlLink href="https://example.com/from-link">Open link</UrlLink>
@@ -317,7 +317,7 @@ const fileIntent = {
 };
 
 function FileNavigationProbe() {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   return (
     <div>
       <FileLink {...fileIntent}>Open file</FileLink>

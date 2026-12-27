@@ -1,6 +1,6 @@
 import type { Thread } from "@cloudroom/domain";
-import type { AppCreateThreadRequest } from "../api-types.js";
-import type { FollowUpExecutionSelection } from "./threadDetailPromptSubmission.js";
+import type { AppCreateThreadRequest } from "../thread/types.js";
+import type { FollowUpExecutionSelection } from "./follow-up.js";
 
 const CONTINUE_PREFIX = "Continue from ";
 const CONTINUE_REST =

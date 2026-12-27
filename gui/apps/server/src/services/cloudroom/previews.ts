@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { appendFile, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { getPluginSettingsValues } from "@cloudroom/db";
+import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -13,8 +15,9 @@ import { CLOUDROOM_CORE_PATH, CLOUDROOM_PYTHON_PATH, CLOUDROOM_PREVIEW_SCRIPT_PA
 
 export const macAccessLevels = ["off", "read-only", "ask", "full"] as const;
 export type MacAccessLevel = typeof macAccessLevels[number];
-/** Read-only and Ask run commands in a macOS sandbox, so other systems offer only Off and Full. */
-export const supportedMacAccessLevels: readonly MacAccessLevel[] = process.platform === "darwin" ? macAccessLevels : ["off", "full"];
+/** Read-only and Ask run in a macOS sandbox or Windows restricted token, so Linux offers only Off and Full. */
+export const supportedMacAccessLevels: readonly MacAccessLevel[] =
+  process.platform === "darwin" || process.platform === "win32" ? macAccessLevels : ["off", "full"];
 
 type Deps = Pick<AppDeps, "config">;
 const folder = (deps: Deps) => join(deps.config.dataDir, "cloudroom-preview");
@@ -39,9 +42,19 @@ export async function noteWake(deps: Deps, thread: string): Promise<void> {
   await checkPreviewsNow(deps);
 }
 
+/** The threads whose sandboxes this app's helper pairs with: Dev's `own-threads`, which its helper rereads each check,
+ *  or null for all of them. */
+export async function helperThreads(deps: Deps): Promise<Set<string> | null> {
+  if (!devBuild(deps)) return null;
+  return new Set((await readFile(join(folder(deps), "own-threads"), "utf8").catch(() => "")).split(/\s+/).filter(Boolean));
+}
+
+/** The helper's own settings, or null before setup: its device, and the code all this computer's installations share. */
+export const helperConfig = (deps: Deps): Promise<{ device?: string; computer?: string } | null> => readFile(join(folder(deps), "config.json"), "utf8").then(text => JSON.parse(text), () => null);
+
 /** This Mac's helper device, the one that takes Mac jobs from cloud sandboxes, or null before setup. */
 export async function helperDevice(deps: Deps): Promise<string | null> {
-  const config = await readFile(join(folder(deps), "config.json"), "utf8").then(text => JSON.parse(text), () => null);
+  const config = await helperConfig(deps);
   return typeof config?.device === "string" && /^[0-9a-f]{32}$/.test(config.device) ? config.device : null;
 }
 
@@ -49,6 +62,11 @@ export async function checkPreviewsNow(deps: Deps): Promise<void> {
   await writeFile(join(folder(deps), "woke"), "").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
+}
+/** Remote access off means no relay connection at all (privacy policy), so without this file the helper opens none either. */
+export async function syncRelayLine(deps: Pick<AppDeps, "config" | "db">): Promise<void> {
+  const file = join(folder(deps), "relay");
+  await (getPluginSettingsValues(deps.db, "connect").enabled === "false" ? rm(file, { force: true }) : writeFile(file, "", { flag: "wx" })).catch(() => {});
 }
 const statusSchema = z.object({ state: z.enum(["connected", "offline"]), count: z.number().int().nonnegative().optional(), message: z.string().max(512).optional(), detail: z.string().max(512).optional(), checkedAt: z.number() });
 
@@ -74,7 +92,7 @@ export async function macAccess(deps: Deps): Promise<MacAccessLevel | null> {
   } catch { return "off"; }
 }
 export async function setMacAccess(deps: Deps, level: MacAccessLevel): Promise<void> {
-  if (!supportedMacAccessLevels.includes(level)) throw new ApiError(400, "mac_access_unsupported", "Read and Ask need macOS. Pick Off or Full.");
+  if (!supportedMacAccessLevels.includes(level)) throw new ApiError(400, "mac_access_unsupported", "Read and Ask need macOS or Windows. Pick Off or Full.");
   // Written whole, so the helper, which rereads it before each Mac job, never sees half a file.
   const file = macAccessFile(deps), temp = `${file}.${randomUUID()}.tmp`;
   await writeFile(temp, JSON.stringify({ level }), { mode: 0o600 });
@@ -114,18 +132,46 @@ const roomCliFolder = () => (process.platform === "win32" && process.env.ROOM_CL
 // The server's own credentials never reach the preview helper (which stays resident on Windows).
 function helperEnv(deps: Deps): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CLOUDROOM_SERVER_URL: `http://127.0.0.1:${deps.config.serverPort}`, ...roomCliFolder() };
-  delete env.BB_SERVER_HEADERS;
-  delete env.BB_CONNECT_MACHINE_CREDENTIAL;
+  delete env.ROOM_SERVER_HEADERS;
+  delete env.ROOM_CONNECT_MACHINE_CREDENTIAL;
   return env;
+}
+
+// Shared by this user's installations, outside their separate app data and the roaming Windows profile.
+function pickerCache(): string {
+  const home = userInfo().homedir;
+  if (process.platform === "darwin") return join(home, "Library", "Caches", "dev.cloudroom.gui");
+  if (process.platform === "win32") return join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "Cloudroom", "Cache");
+  return join(home, ".cache", "cloudroom");
+}
+
+/** Only an account-specific code reaches the helper. An unreadable or damaged cache leaves installations separate. */
+export async function pickerId(account: string | undefined, access: MacAccessLevel, cache?: string): Promise<string | null> {
+  if (!account || access === "off") return null;
+  try {
+    const seed = await readOrCreateSecretFile({ dataDir: cache ?? pickerCache(), fileName: "computer-picker", bytes: 32, encoding: "hex" });
+    if (!/^[0-9a-f]{64}$/.test(seed) || /^0+$/.test(seed)) return null;
+    return createHmac("sha256", Buffer.from(seed, "hex")).update(account).digest("hex");
+  } catch {
+    return null;
+  }
 }
 
 // Mac jobs point a nested room-cli at this server, the one that owns the helper, not whichever the CLI finds (#1243, #1290).
 // An environment variable, as for CLOUDROOM_SHELL_PATH, so an older helper ignores it instead of failing on a new flag.
-export async function setupPreviews(deps: Deps): Promise<void> {
+export async function setupPreviews(deps: Deps, account: string | undefined): Promise<void> {
   const launcher = process.platform === "darwin" && process.versions.electron ? ["--launcher", process.execPath] : [];
+  const access = await macAccess(deps) ?? "off";
+  const computer = await pickerId(account, access);
   const restart = restartedThisLaunch ? [] : ["--restart"];
   try {
-    await promisify(execFile)(...helper(deps, ["configure", folder(deps), "--connection", join(deps.config.dataDir, "cloudroom.json"), "--mac-access", await macAccess(deps) ?? "off", ...launcher, ...restart, ...(devBuild(deps) ? ["--own-threads"] : [])]), { timeout: 30_000, maxBuffer: 64 * 1024, windowsHide: true, env: helperEnv(deps) });
+    const args = [
+      "configure", folder(deps), "--connection", join(deps.config.dataDir, "cloudroom.json"),
+      "--mac-access", access, ...launcher, ...restart,
+    ];
+    if (computer) args.push("--computer", computer);
+    if (devBuild(deps)) args.push("--own-threads");
+    await promisify(execFile)(...helper(deps, args), { timeout: 30_000, maxBuffer: 64 * 1024, windowsHide: true, env: helperEnv(deps) });
     restartedThisLaunch = true;
   } catch (error) {
     // The helper's own reason, such as launchctl's, so Settings and the API say why (#109).
@@ -147,8 +193,8 @@ export function windowsPreviewRepair(reason: string, dir: string, user: string):
   return `Windows won't let Cloudroom open its preview files, probably because Cloudroom or its installer ran as administrator. Open PowerShell as administrator, run icacls ${literal(dir)} /grant ${literal(`${user}:(OI)(CI)F`)} /C /L and restart Cloudroom.`;
 }
 
-/** The helper rewrites status.json at least every 30 s while it runs. */
-export const helperRunning = (deps: Deps) => stat(join(folder(deps), "status.json")).then(info => Date.now() - info.mtimeMs < 90_000, () => false);
+/** The helper rewrites status.json at least every 30 s while it runs. `since`: a write before then, say a failed restart's, is a stopped helper's. */
+export const helperRunning = (deps: Deps, since = 0) => stat(join(folder(deps), "status.json")).then(info => Date.now() - info.mtimeMs < 90_000 && info.mtimeMs > since, () => false);
 
 export async function stopPreviews(deps: Deps): Promise<void> {
   if (!await readFile(join(folder(deps), "config.json")).then(() => true, () => false)) return;

@@ -7,6 +7,7 @@ import type { DbConnection, DbTransaction, EnvironmentRow } from "@cloudroom/db"
 import type {
   ClientTurnRequestId,
   PromptInput,
+  PromptMode,
   ResolvedThreadExecutionOptions,
   Thread,
   ThreadTurnInitiator,
@@ -14,6 +15,7 @@ import type {
 } from "@cloudroom/domain";
 import {
   flattenPromptInputGroups,
+  directorSenderNote,
   isStandaloneBuiltinClearCommand,
 } from "@cloudroom/domain";
 import type { SendMessageRequest } from "@cloudroom/server-contract";
@@ -51,6 +53,7 @@ import {
   resolveThreadRuntimeState,
 } from "./thread-runtime-display.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStamp } from "../providers/provider-plan-command.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
@@ -64,7 +67,10 @@ import {
   throwThreadNotWritable,
 } from "../lib/lifecycle-api-errors.js";
 import { validatePromptAttachmentReferences } from "../projects/attachments.js";
-import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import {
+  resolvePluginCommandInputs,
+  resolvePluginMentionContextInputs,
+} from "../plugins/plugin-mentions.js";
 import { clearThreadContext } from "./thread-context-clear.js";
 import { withThreadSendGuard } from "./thread-context-mutation-guard.js";
 import { pendingImport } from "./thread-fork-history.js";
@@ -82,7 +88,7 @@ import {
   worktreeRebuiltNote,
   worktreeRebuiltNoteSent,
 } from "../environments/environment-engine.js";
-import type { TelemetryEvent } from "../system/telemetry.js";
+import { currentAppSurface, type TelemetryEvent } from "../system/telemetry.js";
 
 type SendThreadMessageMode = SendMessageRequest["mode"];
 type TextPromptInput = Extract<PromptInput, { type: "text" }>;
@@ -111,6 +117,8 @@ interface SendThreadMessageArgs {
   /** Hears once whether the host started the new turn (null) or refused it. */
   onStartSettled?: (error: Error | null) => void;
   payload: SendThreadMessagePayload;
+  /** Pre-resolved execution tuple from the dispatch checkpoint, keeping caller `payload` sources intact. */
+  resolvedExecution?: ResolvedThreadExecutionOptions;
   thread: Thread;
   trigger: SendThreadMessageTrigger;
 }
@@ -121,12 +129,14 @@ interface ResolveMessageSenderArgs {
 }
 
 interface FormatAgentThreadInputArgs {
+  db: DbConnection;
   input: PromptInput[];
   senderThreadId: string;
 }
 
 interface BuildAgentThreadMessageTextArgs {
   messageText: string;
+  senderNote: string;
   senderThreadId: string;
 }
 
@@ -165,6 +175,8 @@ interface AppendAndQueueSendThreadMessageArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** The mode the turn's command was sent in, for Codex's Plan mode (#3077). */
+  promptMode?: PromptMode;
   queueInTransaction: SendThreadMessageQueueRequest;
   requestId: ClientTurnRequestId;
   senderThreadId: string | null;
@@ -318,6 +330,7 @@ function buildAgentThreadMessageText(
 ): string {
   return renderTemplate("agentThreadMessage", {
     messageText: args.messageText,
+    senderNote: args.senderNote,
     senderThreadId: args.senderThreadId,
   });
 }
@@ -325,12 +338,15 @@ function buildAgentThreadMessageText(
 export function formatAgentThreadInput(
   args: FormatAgentThreadInputArgs,
 ): PromptInput[] {
+  // Only the server names the Director, so no agent's text can claim to be it (docs/scopes/director.md).
+  const senderNote = directorSenderNote(getThread(args.db, args.senderThreadId));
   const firstTextIndex = args.input.findIndex((item) => item.type === "text");
   if (firstTextIndex === -1) {
     const textItem: TextPromptInput = {
       type: "text",
       text: buildAgentThreadMessageText({
         messageText: "",
+        senderNote,
         senderThreadId: args.senderThreadId,
       }),
       mentions: [],
@@ -346,6 +362,7 @@ export function formatAgentThreadInput(
       ...item,
       text: buildAgentThreadMessageText({
         messageText: item.text,
+        senderNote,
         senderThreadId: args.senderThreadId,
       }),
     };
@@ -361,27 +378,22 @@ export function appendPluginMentionContext(
 export async function appendPluginMentionContext(
   prompt: PromptWithGroups,
 ): Promise<PromptWithGroups> {
-  const pluginMentionContext = await resolvePluginMentionContextInputs(
-    prompt.input,
-  );
-  if (pluginMentionContext.length === 0) {
-    return prompt;
-  }
-  const inputGroups = prompt.inputGroups;
+  // A plugin command's rules lead the message; mention context follows it.
+  const [rules, context] = await Promise.all([
+    resolvePluginCommandInputs(prompt.input),
+    resolvePluginMentionContextInputs(prompt.input),
+  ]);
+  if (rules.length + context.length === 0) return prompt;
+  const groups = prompt.inputGroups;
   return {
-    input: [...prompt.input, ...pluginMentionContext],
-    ...(inputGroups !== undefined
+    input: [...rules, ...prompt.input, ...context],
+    ...(groups !== undefined
       ? {
-          inputGroups:
-            inputGroups.length > 0
-              ? [
-                  ...inputGroups.slice(0, -1),
-                  [
-                    ...inputGroups[inputGroups.length - 1]!,
-                    ...pluginMentionContext,
-                  ],
-                ]
-              : inputGroups,
+          inputGroups: groups.map((group, index) => [
+            ...(index === 0 ? rules : []),
+            ...group,
+            ...(index === groups.length - 1 ? context : []),
+          ]),
         }
       : {}),
   };
@@ -398,8 +410,13 @@ export function captureUserMessageSentTelemetry(
     execution?: UserMessageSentProperties["execution"];
     isChildThread: boolean;
     messageSource: UserMessageSentProperties["message_source"];
+    model?: string | null | undefined;
+    permissionMode?: string | null | undefined;
     providerId: string;
+    reasoningLevel?: string | null | undefined;
     sentAt?: number;
+    serviceTier?: string | null | undefined;
+    startedBy?: UserMessageSentProperties["started_by"];
     threadId: string;
   },
 ): void {
@@ -413,6 +430,8 @@ export function captureUserMessageSentTelemetry(
     messageSource: args.messageSource,
     provider: args.providerId,
   }, args.sentAt);
+  const surface = currentAppSurface();
+  const startedBy = args.startedBy ?? (surface === "api" ? "script" : surface ? "person" : undefined);
   deps.telemetry.capture({
     name: "user_message_sent",
     properties: {
@@ -420,6 +439,11 @@ export function captureUserMessageSentTelemetry(
       is_child_thread: args.isChildThread,
       message_source: args.messageSource,
       provider: args.providerId,
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.reasoningLevel ? { reasoning_level: args.reasoningLevel } : {}),
+      ...(args.serviceTier ? { service_tier: args.serviceTier } : {}),
+      ...(args.permissionMode ? { permission_mode: args.permissionMode } : {}),
+      ...(startedBy ? { started_by: startedBy } : {}),
       ...firstAgentTag(deps.db, args.threadId),
     },
   });
@@ -435,6 +459,7 @@ function appendAndQueueSendThreadMessageInTransaction({
   initiator,
   input,
   inputGroups,
+  promptMode,
   queueInTransaction,
   requestId,
   senderThreadId,
@@ -456,6 +481,7 @@ function appendAndQueueSendThreadMessageInTransaction({
             ...(queueDelivered ? { queueDelivered } : {}),
             input,
             ...(inputGroups !== undefined ? { inputGroups } : {}),
+            ...planStamp(thread.providerId, promptMode),
             execution,
             initiator,
             senderThreadId,
@@ -493,6 +519,7 @@ function appendAndQueueSendThreadMessageInTransaction({
 import { cloudroom } from "../cloudroom/commands.js";
 import { noteUserPrompt } from "../cloudroom/star-prompt.js";
 import { teleportBlocked } from "../cloudroom/store.js";
+import { releaseMovedOnChildNotices } from "./queued-message-dispatch.js";
 
 export async function sendThreadMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
@@ -512,8 +539,12 @@ export async function sendThreadMessage(
     });
     return;
   }
-  return withThreadSendGuard(args.thread.id, () =>
+  await withThreadSendGuard(args.thread.id, () =>
     sendThreadMessageWithoutContextClear(deps, args),
+  );
+  // A child given new input moved on: its parent hears a held report now (#2671).
+  void releaseMovedOnChildNotices(deps, args.thread.parentThreadId).catch(
+    () => undefined,
   );
 }
 
@@ -542,6 +573,7 @@ async function sendThreadMessageWithoutContextClear(
     ? payload.inputGroups.map((inputGroup) =>
         senderThreadId
           ? formatAgentThreadInput({
+              db: deps.db,
               input: inputGroup,
               senderThreadId,
             })
@@ -553,6 +585,7 @@ async function sendThreadMessageWithoutContextClear(
       ? flattenPromptInputGroups(inputGroups)
       : senderThreadId
         ? formatAgentThreadInput({
+            db: deps.db,
             input: payload.input,
             senderThreadId,
           })
@@ -616,24 +649,15 @@ async function sendThreadMessageWithoutContextClear(
   // sent to it, directly or from the queue, starts its agent.
   const startsImport =
     input.length > 0 && !countedImports.has(thread.id) && pendingImport(deps.db, thread.id) !== null;
-  const captureSent = () => {
-    const isChildThread = thread.parentThreadId !== null;
-    if (startsImport && !countedImports.has(thread.id)) {
-      countedImports.add(thread.id);
-      deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
-    }
-    if (!shouldCaptureUserMessageSent) return;
-    captureUserMessageSentTelemetry(deps, {
-      isChildThread,
-      messageSource: "thread_send",
-      providerId: thread.providerId,
-      threadId: thread.id,
-    });
-  };
   const expectedSteerTurnId =
     mode === "auto" || mode === "steer"
       ? getActiveTurnId(deps, thread.id)
       : null;
+  const execution =
+    args.resolvedExecution ??
+    (await buildExecutionOptions(deps, payload, {
+      threadId: thread.id,
+    }));
   // A retry's model is provenance — the failed attempt's tuple, replayed —
   // not a fresh model choice, so it must not rewrite the thread's sticky
   // override the way an explicit user send's model does.
@@ -648,6 +672,7 @@ async function sendThreadMessageWithoutContextClear(
         payload.executionInputSources === undefined
           ? "explicit"
           : payload.executionInputSources.model,
+      resolvedModel: execution.model,
       reasoningLevel: payload.reasoningLevel,
       reasoningLevelSource:
         payload.executionInputSources === undefined
@@ -656,9 +681,24 @@ async function sendThreadMessageWithoutContextClear(
       thread,
     });
   }
-  const execution = await buildExecutionOptions(deps, payload, {
-    threadId: thread.id,
-  });
+  const captureSent = () => {
+    const isChildThread = thread.parentThreadId !== null;
+    if (startsImport && !countedImports.has(thread.id)) {
+      countedImports.add(thread.id);
+      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
+    }
+    if (!shouldCaptureUserMessageSent) return;
+    captureUserMessageSentTelemetry(deps, {
+      isChildThread,
+      messageSource: "thread_send",
+      model: execution.model,
+      permissionMode: execution.permissionMode,
+      providerId: thread.providerId,
+      reasoningLevel: execution.reasoningLevel,
+      serviceTier: execution.serviceTier,
+      threadId: thread.id,
+    });
+  };
   // No hook pass here. User messages are decided ONCE, at the dispatch
   // checkpoint in `attemptDispatch`, before they reach this function. The two
   // other callers bypass the checkpoint deliberately: a manual compaction turn
@@ -681,6 +721,7 @@ async function sendThreadMessageWithoutContextClear(
     return;
   }
   const readyEnvironment = requireReadyThreadEnvironment(
+    deps,
     getEnvironment(deps.db, environment.id) ?? environment,
   );
   let target: TurnRequestTarget;
@@ -756,6 +797,7 @@ async function sendThreadMessageWithoutContextClear(
       initiator,
       input,
       inputGroups,
+      promptMode: command.command.options.promptMode,
       queueInTransaction: ({ tx }) => {
         const dispatchKind = command.mode;
         const currentThread = getThread(tx, thread.id);
@@ -824,6 +866,9 @@ async function sendThreadMessageWithoutContextClear(
     target: {
       mode,
       expectedTurnId: expectedSteerTurnId,
+      ...(payload.fromComposer === true && !payload.senderThreadId
+        ? { interrupt: true }
+        : {}),
     },
     environment: {
       id: readyEnvironment.id,
@@ -846,6 +891,7 @@ async function sendThreadMessageWithoutContextClear(
     initiator,
     input,
     inputGroups,
+    promptMode: command.options.promptMode,
     queueInTransaction: () => {
       return { activeThread: null };
     },

@@ -11,6 +11,7 @@ import {
   getThread,
   isOrdinaryTurnEndQueuedMessage,
   isThreadQueueAutoSendPaused,
+  listActiveBackgroundTaskCountsByThreadIds,
   listQueuedThreadMessages,
   releaseQueuedMessageClaim,
   releaseStaleQueuedMessageClaims,
@@ -18,6 +19,7 @@ import {
   threadHasProviderSession,
   events,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
+  listStoredTurnRejectedRowsByClientRequestIds,
   type ClaimedQueuedThreadMessageRow,
   type DbConnection,
   type DbQueryConnection,
@@ -25,10 +27,14 @@ import {
   type QueuedThreadMessageEligibility,
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
-import { and, eq, sql } from "drizzle-orm";
-import { queuedMessageSystemNoticeSchema } from "@cloudroom/domain";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import {
+  queuedMessageSystemNoticeSchema,
+  type QueuedMessageSystemNotice,
+} from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
+  PromptInput,
   QueuedMessageWaitingOn,
   Thread,
   ThreadQueuedMessage,
@@ -42,6 +48,7 @@ import type {
   AppDeps,
   LoggedPendingInteractionWorkSessionDeps,
 } from "../../types.js";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import {
   isCommandTimeoutError,
@@ -52,16 +59,21 @@ import {
   toThreadQueuedMessage,
 } from "./thread-queued-messages.js";
 import { buildExecutionOptions } from "./thread-commands.js";
+import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import {
-  getActiveTurnId,
   getLastProviderThreadId,
   isManualCompactionActive,
+  switchedProviderSince,
 } from "./thread-events.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { maybeReturnNeverStopBridge } from "./never-stop.js";
 import {
   deliverQueuedParentNotice,
   isChildInteractionSettled,
+  isHeardChildTell,
+  isStaleChildReport,
 } from "./child-thread-notifications.js";
+import { isUndoneQueuedOwnershipNotice } from "./thread-ownership.js";
 import {
   createQueuedMessageClaimLostError,
   createQueuedMessageNotDeliveredError,
@@ -69,9 +81,15 @@ import {
   isQueuedMessageNotDeliveredError,
   QUEUED_MESSAGE_CLAIM_LOST_CODE,
   settleQueueRowDispatched,
+  waitsBehindHardQueue,
+  waitsForScheduledStart,
 } from "./queue-waits.js";
-import { recordQueuedMessageDrainFailure } from "./queue-drain-failure.js";
+import {
+  recordQueuedMessageDrainFailure,
+  tellSendersOfArchivedThreadQueue,
+} from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
+import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import {
   captureUserMessageSentTelemetry,
   ensureThreadQueueIsWritable,
@@ -86,7 +104,11 @@ import { validatePromptAttachmentReferences } from "../projects/attachments.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import { isHardQueueHeld } from "./thread-parent.js";
 import { hasLiveThreadStopInFlight } from "./thread-lifecycle.js";
-import { ThreadContextClearInProgressError } from "./thread-context-mutation-guard.js";
+import {
+  ThreadCompactionInProgressError,
+  ThreadContextClearInProgressError,
+} from "./thread-context-mutation-guard.js";
+import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 
 interface SendQueuedMessageArgs {
   claimPolicy: QueuedThreadMessageClaimPolicy;
@@ -114,7 +136,6 @@ export function createAutomaticQueuedMessageEligibility(
   deps: Pick<AppDeps, "db" | "hub">,
   args: { now: number; thread: Thread },
 ): QueuedThreadMessageEligibility {
-  const activeTurnId = getActiveTurnId(deps, args.thread.id);
   const stopInFlight = hasLiveThreadStopInFlight(args.thread.id);
   let retryQueued: boolean | undefined;
   let releaseSpent: boolean | undefined;
@@ -144,14 +165,35 @@ export function createAutomaticQueuedMessageEligibility(
     return !retryQueued;
   };
   let hardQueueHeld: boolean | undefined;
-  return (row) => {
+  let workflowHeld: boolean | undefined;
+  const checkHardQueueHeld = () =>
+    (hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread));
+  return (row, queue) => {
     if (row.failureReason !== null) return false;
+    // A claim by ID lists no queue: its dispatch checks this instead.
+    if (
+      queue !== undefined &&
+      waitsForScheduledStart(args.thread, row.id, row.fromComposer, queue)
+    ) {
+      return false;
+    }
+    if (
+      queue !== undefined &&
+      waitsBehindHardQueue(row, queue, checkHardQueueHeld)
+    ) {
+      return false;
+    }
     const failedAndReleasable = isFailedAndReleasable(row);
-    if (row.hardQueue) {
-      hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread);
-      if (hardQueueHeld) return false;
+    if (row.hardQueue && checkHardQueueHeld()) {
+      return false;
     }
     const waitingOn = parseStoredQueuedThreadMessageWaitingOn(row);
+    // A host-offline notice still goes, so delivery's workflow hold turns it
+    // into a thread-busy one the workflow's end releases (#4543).
+    if (row.systemNotice !== null && waitingOn?.kind !== "host-offline") {
+      workflowHeld ??= isNoticeHeldByWorkflow(deps.db, args.thread);
+      if (workflowHeld) return false;
+    }
     switch (waitingOn?.kind) {
       case undefined:
         return args.thread.status !== "error" || failedAndReleasable;
@@ -166,12 +208,6 @@ export function createAutomaticQueuedMessageEligibility(
           (args.thread.status === "idle" ||
             args.thread.status === "pending" ||
             failedAndReleasable)
-        );
-      case "turn-starting":
-        return (
-          (!stopInFlight &&
-            (args.thread.status === "idle" || failedAndReleasable)) ||
-          (args.thread.status === "active" && activeTurnId !== null)
         );
       case "host-offline": {
         const environment =
@@ -235,7 +271,18 @@ export async function createQueuedMessageForThread(
     const sentAt = Date.now();
     const queued = await cloudroom(deps).queueMessage(thread, { ...payload, mode: "queue-if-active" });
     if (!payload.senderThreadId && payload.input.length > 0) {
-      captureUserMessageSentTelemetry(deps, { execution: cloudExecution(deps, thread.id), isChildThread: thread.parentThreadId !== null, messageSource: "queued_message", providerId: thread.providerId, sentAt, threadId: thread.id });
+      captureUserMessageSentTelemetry(deps, {
+        execution: cloudExecution(deps, thread.id),
+        isChildThread: thread.parentThreadId !== null,
+        messageSource: "queued_message",
+        model: payload.model,
+        permissionMode: payload.permissionMode,
+        providerId: thread.providerId,
+        reasoningLevel: payload.reasoningLevel,
+        sentAt,
+        serviceTier: payload.serviceTier,
+        threadId: thread.id,
+      });
     }
     return queued;
   }
@@ -245,9 +292,11 @@ export async function createQueuedMessageForThread(
     input: payload.input,
     projectId: thread.projectId,
   });
-  const execution = await buildExecutionOptions(deps, payload, {
-    threadId: thread.id,
-  });
+  const execution = await buildExecutionOptions(
+    deps,
+    await requireOfferedMessageModel(deps, thread, payload),
+    { threadId: thread.id },
+  );
   const senderThreadId = resolveMessageSenderThreadId(deps, {
     senderThreadId: payload.senderThreadId,
     targetThread: thread,
@@ -297,7 +346,11 @@ export async function createQueuedMessageForThread(
     captureUserMessageSentTelemetry(deps, {
       isChildThread: thread.parentThreadId !== null,
       messageSource: "queued_message",
+      model: execution.model,
+      permissionMode: execution.permissionMode,
       providerId: thread.providerId,
+      reasoningLevel: execution.reasoningLevel,
+      serviceTier: execution.serviceTier,
       threadId: thread.id,
     });
   }
@@ -334,19 +387,77 @@ function respectsManualStopPause(
   );
 }
 
+/** How long another thread's message waits in a Local queue before its turn says when it was sent, as in Core. */
+const LATE_TELL_MS = 10 * 60_000;
+
+/**
+ * Core's note on when a text-only message from another thread was sent, once it waited 10+ min (#2633, #4421). Only
+ * the agent gets it, after the dispatch policy approved the message as queued. A row changed since it was queued
+ * (requeued, so maybe scheduled, edited, or released) gets none, nor do Pi, files, skills, slash commands, scheduled
+ * sends, retries, input with agent-only context, and prompts over 64 KiB.
+ */
+function sentTimeNote(
+  claimed: ClaimedQueuedThreadMessageRow,
+  queuedMessage: ThreadQueuedMessage,
+  providerId: string,
+  now: number,
+): PromptInput | undefined {
+  const input = queuedMessage.content;
+  const waited = now - queuedMessage.createdAt;
+  const textOnly =
+    input.length > 0 &&
+    input.every(
+      (part) =>
+        part.type === "text" &&
+        part.visibility === undefined &&
+        part.mentions.length === 0,
+    );
+  const first = input[0];
+  if (
+    claimed.changedSinceQueued !== false ||
+    queuedMessage.initiator !== "agent" ||
+    queuedMessage.payload.kind !== "inline" ||
+    queuedMessage.sendAt !== null ||
+    providerId === "pi" ||
+    waited < LATE_TELL_MS ||
+    !textOnly ||
+    (first?.type === "text" && first.text.trimStart().startsWith("/")) ||
+    Buffer.byteLength(JSON.stringify(input)) > 64 * 1024
+  ) {
+    return undefined;
+  }
+  const minutes = Math.floor(waited / 60_000);
+  const ago =
+    minutes < 60
+      ? `${minutes} min`
+      : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  const clock = new Date(queuedMessage.createdAt).toISOString().slice(11, 16);
+  const text = `[Cloudroom] This message was sent at ${clock} UTC, ${ago} ago, and waited until now. Newer messages may replace it.`;
+  return { type: "text", text, mentions: [], visibility: "agent-only" };
+}
+
 function sendQueuedMessagePayload(
   queuedMessage: ThreadQueuedMessage,
   mode: SendMessageRequest["mode"],
   senderThreadId: string | null,
+  switchedSince: boolean,
+  sendNow: boolean,
 ): SendMessageRequest {
   return {
     input: queuedMessage.content,
     mode,
-    model: queuedMessage.model,
+    // Queued before a switch to another agent, its model and effort are the old agent's: the thread's current ones
+    // resolve instead, as for a new message (#4018).
+    ...(switchedSince
+      ? {}
+      : {
+          model: queuedMessage.model,
+          reasoningLevel: queuedMessage.reasoningLevel,
+          serviceTier: queuedMessage.serviceTier,
+        }),
     permissionMode: queuedMessage.permissionMode,
-    reasoningLevel: queuedMessage.reasoningLevel,
-    serviceTier: queuedMessage.serviceTier,
     ...(senderThreadId !== null ? { senderThreadId } : {}),
+    ...(sendNow ? { fromComposer: true as const } : {}),
   };
 }
 
@@ -437,22 +548,31 @@ async function sendClaimedQueuedMessage(
 
 /**
  * Drops a claimed child needs-attention notice whose interaction settled
- * while it waited, so the automatic drain doesn't wake the parent for nothing.
+ * while it waited, an ownership notice whose change was undone (#2281), a
+ * report whose tell the parent took in a turn that completed (#2671), or a
+ * stale report (F#5952), so the automatic drain doesn't wake the parent for
+ * nothing.
  * The caller moves on to the next row itself, which keeps the order (#2452).
  */
 function dropSettledChildNotice(
   deps: LoggedPendingInteractionWorkSessionDeps,
   claimed: ClaimedQueuedThreadMessageRow,
 ): boolean {
-  let interactionId: string | undefined;
+  let notice: QueuedMessageSystemNotice;
   try {
-    interactionId = queuedMessageSystemNoticeSchema.parse(
+    notice = queuedMessageSystemNoticeSchema.parse(
       JSON.parse(claimed.systemNotice ?? "null"),
-    ).interactionId;
+    );
   } catch {
     return false; // Ordinary rows and unreadable notices go the usual way.
   }
-  if (!isChildInteractionSettled(deps.db, interactionId)) return false;
+  if (
+    !isChildInteractionSettled(deps.db, notice.interactionId) &&
+    !isUndoneQueuedOwnershipNotice(claimed, notice) &&
+    !isHeardChildTell(deps.db, claimed.threadId, notice.toldRequest) &&
+    !isStaleChildReport(deps.db, claimed, notice)
+  )
+    return false;
   const dropped = deps.db.transaction(
     (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
     { behavior: "immediate" },
@@ -533,23 +653,69 @@ async function sendClaimedQueuedMessageForThread(
     return notice;
   }
   const queuedMessage = toThreadQueuedMessage(args.queuedMessage);
+  const claimed = args.queuedMessage;
+  let thread = args.thread;
+  let switchedSince = switchedProviderSince(deps, claimed.threadId, {
+    at: claimed.createdAt,
+  });
+  // A retry queued before the switch only re-runs the old agent's turn, so it drops, as the switch's own cancel does
+  // (#4018). Send now keeps it, on the thread's current settings.
+  if (
+    switchedSince &&
+    queuedMessage.payload.kind === "retry" &&
+    !args.sendNow
+  ) {
+    const dropped = deps.db.transaction(
+      (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
+      { behavior: "immediate" },
+    );
+    if (dropped) {
+      deps.hub.notifyThread(claimed.threadId, ["queue-changed"]);
+      emitPluginMessageCancelled(queuedMessage);
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: claimed.threadId,
+      });
+    }
+    return queuedMessage;
+  }
+  if (queuedMessage.payload.kind !== "retry") {
+    const returned = await maybeReturnNeverStopBridge(deps, thread, {
+      input: queuedMessage.content,
+    });
+    if (returned.returned) {
+      thread = returned.thread;
+      switchedSince = true;
+    }
+  }
   // A concurrent send must not turn an automatic new turn into a steer.
+  // An explicit Send now on an active thread steers immediately.
   const mode =
-    args.mode === "auto" && !args.sendNow && args.thread.status !== "active"
+    args.mode === "auto" && !args.sendNow && thread.status !== "active"
       ? "queue-if-active"
-      : args.mode;
+      : args.mode === "auto" && args.sendNow && thread.status === "active"
+        ? "steer-if-active"
+        : args.mode;
   const outcome = await attemptDispatch(deps, {
-    thread: args.thread,
+    thread,
     payload: sendQueuedMessagePayload(
       queuedMessage,
       mode,
-      args.queuedMessage.senderThreadId,
+      claimed.senderThreadId,
+      switchedSince,
+      args.sendNow,
     ),
     source: {
       kind: "drain",
       claimed: args.queuedMessage,
       respectManualStopPause: respectsManualStopPause(args),
       sendNow: args.sendNow,
+      sentTimeNote: sentTimeNote(
+        claimed,
+        queuedMessage,
+        thread.providerId,
+        Date.now(),
+      ),
     },
     queuePayload: queuedMessage.payload,
     pluginSubmission: null,
@@ -577,10 +743,9 @@ async function sendClaimedQueuedMessageForThread(
     // The row is back on the queue with its new reason; say so rather than
     // returning a success the caller would read as "it went".
     //
-    // `stopping` is the one core wait Send-now does clear, because pressing it
-    // is what clears it: the row leaves the manual-stop pause behind and
-    // dispatches when the stop lands. Refusing would leave the user no way to
-    // express that intent until the stop finished.
+    // `stopping` is the core wait Send-now accepts, because pressing it
+    // records that intent: leaving the manual-stop pause to run once the stop
+    // lands.
     throw new ApiError(
       409,
       "queued_message_still_waiting",
@@ -590,8 +755,8 @@ async function sendClaimedQueuedMessageForThread(
   return queuedMessage;
 }
 
-/** The user-facing half of a core wait, for a refused "Send now". */
-function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): string {
+/** The user-facing half of a core wait, for a refused "Send now" or a Cloud agent's queued tell. */
+export function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): string {
   switch (waitingOn?.kind) {
     case "provisioning":
       return "the thread's workspace is still being prepared";
@@ -599,8 +764,6 @@ function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): string {
       return `the "${waitingOn.hostName}" host is not ready`;
     case "interaction":
       return "the thread is waiting for you to answer a pending interaction";
-    case "turn-starting":
-      return "the current turn is still starting";
     case "stopping":
       return "the thread is still stopping";
     case "repeated-message":
@@ -619,6 +782,18 @@ export async function sendQueuedMessage(
   args: SendQueuedMessageArgs,
 ): Promise<ThreadQueuedMessage> {
   const sendNow = args.claimPolicy.kind === "explicit-send";
+  // Send now hears it even while a compaction would hold the row (#2876).
+  // An unknown message still gets its 404 from the claim below.
+  const owner =
+    sendNow &&
+    getQueuedThreadMessage(deps.db, args.queuedMessageId)?.threadId ===
+      args.threadId
+      ? getThread(deps.db, args.threadId)
+      : null;
+  const environment = owner?.environmentId
+    ? getEnvironment(deps.db, owner.environmentId)
+    : null;
+  if (environment) assertWorktreeCheckout(deps, environment);
   const queuedMessage = claimQueuedThreadMessageForSend(deps, args);
   if (queuedMessage === null) {
     const existing = getQueuedThreadMessage(deps.db, args.queuedMessageId);
@@ -655,13 +830,13 @@ export async function sendQueuedMessage(
     );
   } catch (error) {
     releaseClaim(deps, queuedMessage);
+    const wait = parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind;
     if (
       isQueuedMessageAutoSendPausedError(error) &&
-      parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind ===
-        "host-offline"
+      wait === "host-offline"
     ) {
-      // The host is back and Stop holds the report now: it waits on the
-      // thread, not on a reconnect that already happened (#917).
+      // The host is back, and Stop holds the report now:
+      // it waits on the thread, not on what already happened (#917, #2253).
       setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
         id: queuedMessage.id,
         threadId: queuedMessage.threadId,
@@ -671,7 +846,8 @@ export async function sendQueuedMessage(
     }
     if (
       isQueuedMessageAutoSendPausedError(error) ||
-      error instanceof ThreadContextClearInProgressError
+      error instanceof ThreadContextClearInProgressError ||
+      error instanceof ThreadCompactionInProgressError
     ) {
       return toThreadQueuedMessage(queuedMessage);
     }
@@ -698,9 +874,11 @@ export async function sendQueuedMessageNow(
       threadId: args.threadId,
     });
   } catch (error) {
-    // The drain may have delivered it first; the sender must not resend (#1954).
-    if (wasQueuedMessageDrainAccepted(deps.db, args)) {
-      return { delivery: "sent" };
+    // The drain may have dispatched it first; the sender must not resend (#1954).
+    const drained = drainedQueuedMessageStatus(deps.db, args);
+    if (drained === "sent") return { delivery: "sent" };
+    if (drained === "awaiting" && error instanceof ApiError && error.status === 404) {
+      throw queuedMessageAwaitingAcknowledgementError();
     }
     throw error;
   }
@@ -717,17 +895,24 @@ export async function sendQueuedMessageNow(
 }
 
 /**
- * The drain sent this row on this thread, and the provider accepted it.
- * Forks copy acceptances without a provider thread, so those never count.
+ * What became of a row the drain consumed on this thread: "sent" once the
+ * provider accepted it, "awaiting" while its request is surely still pending
+ * (#2816), else null as before. A start's failure is not tied to its request,
+ * and a timeout settles none, so pending ends at any later thread error or
+ * Stop, or after the command timeout. Forks copy only accepted requests, without a
+ * provider thread, so a copy is neither.
  */
-export function wasQueuedMessageDrainAccepted(
+export function drainedQueuedMessageStatus(
   db: DbConnection,
   args: { queuedMessageId: string; threadId: string },
-): boolean {
-  if (getQueuedThreadMessage(db, args.queuedMessageId) !== null) return false;
-  const requestIds = db
+): "sent" | "awaiting" | null {
+  if (getQueuedThreadMessage(db, args.queuedMessageId) !== null) return null;
+  const requests = db
     .select({
+      createdAt: events.createdAt,
       id: sql<ClientTurnRequestId>`json_extract(${events.data}, '$.requestId')`,
+      sequence: events.sequence,
+      target: sql<string | null>`json_extract(${events.data}, '$.target.kind')`,
     })
     .from(events)
     .where(
@@ -737,32 +922,76 @@ export function wasQueuedMessageDrainAccepted(
         sql`json_extract(${events.data}, '$.queuedMessageId') = ${args.queuedMessageId}`,
       ),
     )
-    .all()
-    .map((row) => row.id);
-  return listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
+    .all();
+  const query = (clientRequestIds: ClientTurnRequestId[]) => ({
     threadId: args.threadId,
-    clientRequestIds: requestIds,
+    clientRequestIds,
     afterSequence: 0,
-  }).some((row) => row.providerThreadId !== null);
+  });
+  const accepted = (ids: ClientTurnRequestId[]) =>
+    listStoredTurnInputAcceptedRowsByClientRequestIds(db, query(ids));
+  if (accepted(requests.map((row) => row.id)).some((row) => row.providerThreadId !== null)) {
+    return "sent";
+  }
+  const cutoff = Date.now() - COMMAND_TIMEOUT_MS;
+  const pending = requests.some(
+    (row) =>
+      row.target !== "thread-start" &&
+      row.createdAt > cutoff &&
+      accepted([row.id]).length === 0 &&
+      listStoredTurnRejectedRowsByClientRequestIds(db, query([row.id])).length === 0 &&
+      db
+        .select({ id: events.id })
+        .from(events)
+        .where(
+          and(
+            eq(events.threadId, args.threadId),
+            inArray(events.type, ["system/error", "system/thread/interrupted"]),
+            gt(events.sequence, row.sequence),
+          ),
+        )
+        .get() === undefined,
+  );
+  return pending ? "awaiting" : null;
+}
+
+export function queuedMessageAwaitingAcknowledgementError(): ApiError {
+  return new ApiError(
+    409,
+    "queued_message_awaiting_acknowledgement",
+    "Queued message was sent and is waiting for the agent to confirm it. Don't send it again.",
+  );
 }
 
 export async function sendNextQueuedMessageIfPresent(
   deps: LoggedPendingInteractionWorkSessionDeps,
-  args: { threadId: string },
+  /** `notices`: only the oldest notice, as a fresh one's wake (#2253). */
+  args: { threadId: string; notices?: boolean },
 ): Promise<boolean> {
   const initialThread = getThread(deps.db, args.threadId);
   if (!isQueuedMessageAutoSendCandidate(initialThread)) {
     return false;
   }
 
+  // A notice's wake doesn't wake a thread its workflow holds (#4543).
+  if (args.notices && isNoticeHeldByWorkflow(deps.db, initialThread)) {
+    return false;
+  }
   const nextQueuedMessage = claimNextQueuedThreadMessage(
     deps.db,
     deps.hub,
     args.threadId,
-    createAutomaticQueuedMessageEligibility(deps, {
-      now: Date.now(),
-      thread: initialThread,
-    }),
+    args.notices
+      ? (row) =>
+          row.systemNotice !== null &&
+          row.failureReason === null &&
+          isNoticeWakeWait(parseStoredQueuedThreadMessageWaitingOn(row)?.kind) &&
+          isNoticeWakeStatus(initialThread.status) &&
+          !hasLiveThreadStopInFlight(initialThread.id)
+      : createAutomaticQueuedMessageEligibility(deps, {
+          now: Date.now(),
+          thread: initialThread,
+        }),
   );
   if (!nextQueuedMessage) {
     return false;
@@ -792,12 +1021,14 @@ export async function sendNextQueuedMessageIfPresent(
   } catch (error) {
     releaseClaim(deps, nextQueuedMessage);
     const currentThread = getThread(deps.db, args.threadId);
+    if (currentThread?.archivedAt) tellSendersOfArchivedThreadQueue(deps, currentThread);
     if (
       !isQueuedMessageAutoSendCandidate(currentThread) ||
       isQueuedMessageClaimLostError(error) ||
       isQueuedMessageNotDeliveredError(error) ||
       isQueuedMessageAutoSendPausedError(error) ||
-      error instanceof ThreadContextClearInProgressError
+      error instanceof ThreadContextClearInProgressError ||
+      error instanceof ThreadCompactionInProgressError
     ) {
       deps.logger.debug(
         {
@@ -823,7 +1054,111 @@ export async function sendNextQueuedMessageIfPresent(
     }
     throw error;
   }
+  if (nextQueuedMessage.systemNotice !== null && thread.status !== "active") {
+    await joinNoticesToStartedTurn(deps, nextQueuedMessage);
+  }
   return true;
+}
+
+/**
+ * A parent a fresh notice's wake may start a turn on. A starting or pending
+ * one refuses the turn, which would fail the older notice for good.
+ */
+export function isNoticeWakeStatus(status: Thread["status"]): boolean {
+  return status === "idle" || status === "error";
+}
+
+/**
+ * A notice that would start a turn waits while the thread's workflow runs,
+ * since a new turn can end one that polls its child (#4543). Background
+ * commands and agents, such as a dev server, hold nothing.
+ */
+export function isNoticeHeldByWorkflow(
+  db: DbQueryConnection,
+  thread: Pick<Thread, "id" | "status">,
+): boolean {
+  return (
+    thread.status !== "active" &&
+    listActiveBackgroundTaskCountsByThreadIds(db, {
+      threadIds: [thread.id],
+    }).some((row) => row.activeWorkflowCount > 0)
+  );
+}
+
+/** Waits a fresh notice's wake may clear; others belong to their own drain. */
+function isNoticeWakeWait(kind: string | undefined): boolean {
+  return kind === undefined || kind === "thread-busy" || kind === "stopping";
+}
+
+/**
+ * A notice that started a turn immediately takes consecutive notices queued
+ * right behind it, up to the next other message, into that turn in order
+ * (#851, #2253). The host-daemon's per-thread lane serializes them behind the
+ * turn start.
+ */
+async function joinNoticesToStartedTurn(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  sent: QueuedThreadMessageRow,
+): Promise<void> {
+  if (getThread(deps.db, sent.threadId)?.status !== "active") return;
+  const wait = (row: QueuedThreadMessageRow) =>
+    parseStoredQueuedThreadMessageWaitingOn(row)?.kind;
+  const rows = listQueuedThreadMessages(deps.db, sent.threadId).filter(
+    (row) => row.sortKey > sent.sortKey,
+  );
+  const end = rows.findIndex((row) => row.systemNotice === null);
+  const joining = rows
+    .slice(0, end === -1 ? rows.length : end)
+    .filter((row) => {
+      const kind = wait(row);
+      return row.failureReason === null && isNoticeWakeWait(kind);
+    });
+  for (const row of joining) {
+    const currentThread = getThread(deps.db, sent.threadId);
+    if (currentThread?.status !== "active") return;
+    if (getQueuedThreadMessage(deps.db, row.id) === null) continue;
+    try {
+      await sendQueuedMessage(deps, {
+        claimPolicy: {
+          kind: "automatic",
+          isEligible: (candidate) =>
+            candidate.id === row.id &&
+            candidate.systemNotice !== null &&
+            candidate.failureReason === null &&
+            isNoticeWakeWait(
+              parseStoredQueuedThreadMessageWaitingOn(candidate)?.kind,
+            ) &&
+            !hasLiveThreadStopInFlight(sent.threadId),
+        },
+        mode: "auto",
+        queuedMessageId: row.id,
+        threadId: row.threadId,
+      });
+    } catch (error) {
+      if (isQueuedMessageNotDeliveredError(error)) {
+        return;
+      }
+      if (!isCommandTimeoutError(error)) {
+        recordQueuedMessageDrainFailure(deps, {
+          error,
+          row,
+          thread: currentThread,
+        });
+      }
+      deps.logger.warn(
+        {
+          queuedMessageId: row.id,
+          threadId: row.threadId,
+          ...runtimeErrorLogFields(deps.config, error),
+        },
+        "Queued notice join dispatch failed",
+      );
+      return;
+    }
+    if (getQueuedThreadMessage(deps.db, row.id) !== null) {
+      return;
+    }
+  }
 }
 
 export function releaseStaleQueuedMessageDispatchClaims(

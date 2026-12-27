@@ -14,6 +14,7 @@ import {
   supportsProcessGroups,
   normalizeWindowsEnv,
   type ProcessStopResult,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import {
   findGitBashProcessGroup,
@@ -22,15 +23,15 @@ import {
 import fs from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
-import { WorkspaceError } from "bb-environment-provider-host/git";
-import { createTerminalOutputLineReader } from "bb-environment-provider-host/terminal-output";
+import { WorkspaceError } from "room-environment-provider-host/git";
+import { createTerminalOutputLineReader } from "room-environment-provider-host/terminal-output";
 import {
   createProvisionCancelledError,
   emitOutput,
   emitStep,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 
 export interface RunSetupScriptArgs {
   workspacePath: string;
@@ -277,7 +278,7 @@ async function runPrivateScriptCopy(
   const env = operationEnvironment(
     args.contributedEnv ?? [],
     {
-      ...(args.env ?? process.env),
+      ...withoutSecureTransportCurl(args.env ?? process.env),
       ...(args.shellPath !== undefined ? { PATH: args.shellPath } : {}),
     },
     true,

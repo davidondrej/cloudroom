@@ -9,15 +9,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { ProjectSource } from "@cloudroom/domain";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   ProjectMachineSetupDialog,
   type ProjectMachineSetupDialogTarget,
 } from "./ProjectMachineSetupDialog";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: {
       cloneDefaultPath: vi.fn(),
@@ -137,7 +137,7 @@ describe("ProjectMachineSetupDialog", () => {
     const gitStderr =
       "git clone failed: fatal: could not read Username for 'https://github.com'";
     vi.mocked(sdk.projects.sources.add).mockRejectedValue(
-      new BbHttpError({
+      new RoomHttpError({
         status: 502,
         code: "git_command_failed",
         message: gitStderr,
@@ -159,7 +159,7 @@ describe("ProjectMachineSetupDialog", () => {
       path: DEFAULT_CLONE_PATH,
     });
     vi.mocked(sdk.projects.sources.add).mockRejectedValue(
-      new BbHttpError({
+      new RoomHttpError({
         status: 409,
         code: "target_not_empty",
         message: "Target directory is not empty",
@@ -231,5 +231,86 @@ describe("ProjectMachineSetupDialog", () => {
     expect(
       screen.getByRole("button", { name: "Use folder & continue" }),
     ).toBeTruthy();
+  });
+
+  it("keeps the missing-folder validation error visible after submit", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.hosts.directory).mockResolvedValue({
+      directory: "/Users/me/code/gone",
+      parent: "/Users/me/code",
+      entries: [],
+      roots: ["/"],
+    });
+    vi.mocked(sdk.hosts.pathsExist).mockResolvedValue({
+      existence: { "/Users/me/code/gone": false },
+    });
+    renderDialog(gitTarget);
+
+    fireEvent.click(screen.getByText("Use an existing folder on Mac Studio"));
+    await screen.findByText("This folder is empty.");
+    await waitFor(() =>
+      expect(sdk.hosts.pathsExist).toHaveBeenCalledWith(
+        expect.objectContaining({ paths: ["/Users/me/code/gone"] }),
+      ),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Use folder & continue" }),
+    );
+    expect(
+      await screen.findByText("That folder no longer exists on Mac Studio."),
+    ).toBeTruthy();
+    expect(sdk.projects.sources.add).not.toHaveBeenCalled();
+  });
+
+  it("allows spaces inside the clone destination input and applies an uncommitted draft on submit", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.projects.sources.add).mockResolvedValue(createdSource);
+    renderDialog(gitTarget);
+    await screen.findByText(DEFAULT_CLONE_PATH);
+
+    fireEvent.click(screen.getByRole("button", { name: "change" }));
+    const input = screen.getByLabelText("Clone destination");
+    const spaceEvent = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+
+    fireEvent.change(input, {
+      target: { value: "/Users/me/My Projects/bb" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Clone & continue" }));
+
+    await waitFor(() => expect(sdk.projects.sources.add).toHaveBeenCalled());
+    expect(sdk.projects.sources.add).toHaveBeenCalledWith({
+      projectId: "proj_test",
+      type: "clone",
+      hostId: "host_studio",
+      targetPath: "/Users/me/My Projects/bb",
+    });
+  });
+
+  it("blocks Escape dismissal while a clone mutation is in flight", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.projects.sources.add).mockImplementation(
+      () => new Promise(() => {}),
+    );
+    const { onOpenChange } = renderDialog(gitTarget);
+    await screen.findByText(DEFAULT_CLONE_PATH);
+
+    fireEvent.click(screen.getByRole("button", { name: "Clone & continue" }));
+    await screen.findByText(/Cloning onto Mac Studio/u);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 });

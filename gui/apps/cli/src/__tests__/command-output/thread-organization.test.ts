@@ -117,6 +117,38 @@ describe("room-cli thread organization commands", () => {
     expect(output).toContain("System");
   });
 
+  it("clears the queue from the tail so cancelling the head cannot start a follow-up", async () => {
+    const ids = ["hard", "first", "second"];
+    const cancelled: string[] = [];
+    stubServerApi({
+      "v1.threads.:id.queued-messages.$get": async () =>
+        ids.map((id) => queuedMessage({ id, hardQueue: id === "hard" })),
+      "v1.threads.:id.queued-messages.:queuedMessageId.$delete": async (
+        { param }: { param: { queuedMessageId: string } },
+      ) => {
+        cancelled.push(param.queuedMessageId);
+        return { ok: true };
+      },
+    });
+
+    await runCommand(["thread", "queue", "clear", "thread-1", "--json"], register);
+    expect(cancelled).toEqual(["second", "first", "hard"]);
+    expect(console.log).toHaveBeenCalledWith(
+      JSON.stringify({ threadId: "thread-1", deleted: ids, count: 3 }, null, 2),
+    );
+  });
+
+  it.each([{}, { id: "" }])("refuses an invalid queue row %j before any delete", async (row) => {
+    const remove = vi.fn(async () => ({ ok: true }));
+    stubServerApi({
+      "v1.threads.:id.queued-messages.$get": async () => [{ id: "one" }, row, { id: "two" }],
+      "v1.threads.:id.queued-messages.:queuedMessageId.$delete": remove,
+    });
+
+    await expect(runCommand(["thread", "queue", "clear", "thread-1"], register)).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it("updates a queued message in place", async () => {
     const list = vi.fn(async () => [
       { id: "queued-1", updatedAt: 42 },

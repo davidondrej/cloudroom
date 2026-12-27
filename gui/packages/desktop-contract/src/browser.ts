@@ -321,6 +321,8 @@ export interface RoomDesktopBrowserApi {
   onSnapshot?(
     listener: RoomDesktopBrowserSnapshotHandler,
   ): RoomDesktopBrowserUnsubscribe;
+  /** The page on screen as a picture (a data URL), to show in its place under a card or dialog. Null when it isn't on screen. */
+  captureStill?(tabId: string): Promise<string | null>;
   findInPage?(request: RoomDesktopBrowserFindInPageRequest): void;
   stopFindInPage?(request: RoomDesktopBrowserStopFindInPageRequest): void;
   onFindResult?(

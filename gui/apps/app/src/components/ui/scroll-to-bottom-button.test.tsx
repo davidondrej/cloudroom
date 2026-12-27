@@ -20,7 +20,7 @@ describe("surfaces that stay over the timeline do not blur their backdrop", () =
     const button = view.getByRole("button", { name: "Scroll to latest event" });
     expect(button.className).not.toContain("backdrop-blur");
     expect(button.className).not.toContain("invisible");
-    expect(button.querySelector(".animate-shine-icon")).not.toBeNull();
+    expect(button.querySelector(".shine")).not.toBeNull();
   });
 
   it("stops the shimmer and hides the button while it is not shown", () => {
@@ -32,7 +32,7 @@ describe("surfaces that stay over the timeline do not blur their backdrop", () =
       hidden: true,
     });
     expect(button.className).toContain("invisible");
-    expect(button.querySelector(".animate-shine-icon")).toBeNull();
+    expect(button.querySelector(".shine")).toBeNull();
   });
 
   it("keeps the shared page-header surface free of blur", () => {

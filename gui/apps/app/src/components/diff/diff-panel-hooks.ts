@@ -10,8 +10,8 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   describeLifecycleError,
   parseLifecycleError,
-} from "@/lib/lifecycle-errors";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { useUpdateEnvironment } from "@/hooks/mutations/environment-mutations";
 import {
   useEnvironmentMergeBaseBranches,
@@ -221,6 +221,7 @@ export function useGitDiffPanel({
   activeSecondaryTab,
   clearActiveFileTabs,
   defaultMergeBaseBranch,
+  enabled = true,
   environmentId,
   mergeBaseBranchOptionsEnabled = false,
   setThreadSecondaryPanel,
@@ -229,6 +230,7 @@ export function useGitDiffPanel({
   activeSecondaryTab: SecondaryFixedPanelTab | null;
   clearActiveFileTabs: () => void;
   defaultMergeBaseBranch?: string;
+  enabled?: boolean;
   environmentId?: string;
   mergeBaseBranchOptionsEnabled?: boolean;
   setThreadSecondaryPanel: (panel: ThreadSecondaryPanel | null) => void;
@@ -273,6 +275,7 @@ export function useGitDiffPanel({
   const { data: branches, isFetching: isLoadingMergeBaseBranchOptions } =
     useEnvironmentMergeBaseBranches(environmentId ?? "", {
       enabled:
+        enabled &&
         Boolean(environmentId) &&
         (mergeBaseBranchOptionsEnabled ||
           activeSecondaryTab?.kind === "git-diff"),

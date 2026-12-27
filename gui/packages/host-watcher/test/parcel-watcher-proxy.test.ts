@@ -17,6 +17,7 @@ import {
 } from "../src/parcel-watcher-backend.js";
 import * as pathExistsModule from "../src/path-exists.js";
 import { RootSubscription } from "../src/root-subscription.js";
+import { WATCH_LIMIT_RETRY_DELAY_MS } from "../src/watch-error.js";
 import { RESCAN_REQUIRED_MESSAGE } from "../src/watch-recovery.js";
 
 async function flush(times = 5): Promise<void> {
@@ -621,7 +622,7 @@ describe("createParcelWatcherProxy", () => {
     current().parcel.nextSubscribeFailure = "cannot watch /root";
     await flush(20);
 
-    expect(errors).toEqual([RESCAN_REQUIRED_MESSAGE]);
+    expect(errors).toEqual([`${RESCAN_REQUIRED_MESSAGE}: cannot watch /root`]);
     expect(current().parcel.activeDirs()).toEqual([]);
     proxy.dispose();
   });
@@ -654,6 +655,57 @@ describe("createParcelWatcherProxy", () => {
     expect(children).toHaveLength(2);
     expect(current().parcel.activeDirs()).toEqual(["/root"]);
     proxy.dispose();
+  });
+
+  it("survives Windows blocking the watcher child and says why (#1583)", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const children: FakeChild[] = [];
+      const logs: string[] = [];
+      let blocked = false;
+      const proxy = createParcelWatcherProxy({
+        spawnChannel: () => {
+          if (blocked) {
+            // What fork() throws on Windows when it won't start Cloudroom.exe.
+            throw Object.assign(new Error("spawn EPERM"), {
+              code: "EPERM",
+              syscall: "spawn",
+            });
+          }
+          children.push(new FakeChild(() => Promise.resolve([])));
+          return children.at(-1)!.channel;
+        },
+        baseRestartDelayMs: 1_000,
+        log: (_level, message, fields) =>
+          logs.push(`${message} ${fields?.err}`),
+      });
+      const events: string[] = [];
+      await proxy.subscribe("/a", (_error, batch) => {
+        events.push(...batch.map((event) => event.path));
+      });
+
+      blocked = true;
+      children[0]!.exit();
+      const failed = expect(proxy.subscribe("/b", () => {})).rejects.toThrow(
+        "Windows blocked Cloudroom from starting its file watcher (spawn EPERM). Smart App Control",
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+      expect(logs).toContain(
+        "Watcher child failed to start; respawning Windows blocked Cloudroom from starting its file watcher (spawn EPERM). Smart App Control or an IT policy can block Cloudroom.exe. File changes won't show until Windows allows it.",
+      );
+
+      blocked = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(children).toHaveLength(2);
+      children[1]!.parcel.emit("/a", [{ path: "/a/new.txt", type: "create" }]);
+      expect(events).toContain("/a/new.txt");
+      proxy.dispose();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   it("rejects pending subscribes when the proxy is disposed", async () => {
@@ -755,24 +807,29 @@ describe("createParcelWatcherProxy", () => {
     }
   });
 
-  it("backs off a root whose subscribe keeps hitting the inotify watch limit", async () => {
+  it("waits 30 minutes before crawling a root that hit the inotify watch limit again", async () => {
     vi.useFakeTimers();
     vi.spyOn(pathExistsModule, "pathExists").mockResolvedValue(true);
     const failure =
       "inotify_add_watch on '/huge/node_modules/pkg' failed: No space left on device";
+    let limitReached = true;
     const { proxy, children } = createHarness({
       configureChild: (child) => {
-        child.parcel.failAllSubscribesWith = failure;
+        child.parcel.failAllSubscribesWith = limitReached ? failure : null;
       },
     });
     setParcelWatcherBackend(proxy);
     const watchErrors: string[] = [];
     let droppedEvents = 0;
+    let ready = 0;
     const subscription = new RootSubscription({
       rootPath: "/huge",
       retryDelayMs: 250,
       maxRetryDelayMs: 30_000,
       onEvents: () => {},
+      onReady: () => {
+        ready += 1;
+      },
       onDroppedEvents: () => {
         droppedEvents += 1;
       },
@@ -780,20 +837,73 @@ describe("createParcelWatcherProxy", () => {
         watchErrors.push(message);
       },
     });
+    const attempts = () =>
+      children.reduce(
+        (total, child) => total + child.parcel.subscribeAttempts.length,
+        0,
+      );
     try {
       subscription.start();
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(WATCH_LIMIT_RETRY_DELAY_MS - 1_000);
+      expect(attempts()).toBe(1);
+
+      limitReached = false;
+      for (const child of children) {
+        child.parcel.failAllSubscribesWith = null;
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(attempts()).toBe(2);
+      expect(ready).toBe(1);
+      expect(droppedEvents).toBe(0);
+      expect(watchErrors).toEqual([
+        `${failure} (inotify watch limit reached; see fs.inotify.max_user_watches; retrying in 30 minutes)`,
+      ]);
+    } finally {
+      disposeParcelWatcherBackend();
+      await subscription.dispose();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits 30 minutes when a replay hits the inotify watch limit", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(pathExistsModule, "pathExists").mockResolvedValue(true);
+    const failure =
+      "inotify_add_watch on '/huge/pkg' failed: No space left on device";
+    let limitReached = false;
+    const { proxy, children, current } = createHarness({
+      configureChild: (child) => {
+        child.parcel.failAllSubscribesWith = limitReached ? failure : null;
+      },
+    });
+    setParcelWatcherBackend(proxy);
+    const watchErrors: string[] = [];
+    const subscription = new RootSubscription({
+      rootPath: "/huge",
+      retryDelayMs: 250,
+      maxRetryDelayMs: 30_000,
+      onEvents: () => {},
+      onDroppedEvents: () => {},
+      onWatchError: (message) => {
+        watchErrors.push(message);
+      },
+    });
+    try {
+      subscription.start();
+      await vi.advanceTimersByTimeAsync(0);
+      limitReached = true;
+      current().exit();
+      await vi.advanceTimersByTimeAsync(WATCH_LIMIT_RETRY_DELAY_MS - 1_000);
 
       const attempts = children.reduce(
         (total, child) => total + child.parcel.subscribeAttempts.length,
         0,
       );
-      expect(attempts).toBeGreaterThanOrEqual(3);
-      expect(attempts).toBeLessThanOrEqual(10);
-      expect(children.length).toBeLessThanOrEqual(attempts + 1);
-      expect(droppedEvents).toBe(0);
+      expect(attempts).toBe(2);
       expect(watchErrors).toEqual([
-        `${failure} (inotify watch limit reached; see fs.inotify.max_user_watches)`,
+        `${RESCAN_REQUIRED_MESSAGE}: ${failure} (inotify watch limit reached; see fs.inotify.max_user_watches; retrying in 30 minutes)`,
       ]);
     } finally {
       disposeParcelWatcherBackend();
@@ -828,7 +938,7 @@ describe("createParcelWatcherProxy", () => {
   });
 });
 
-if (process.env.BB_WATCHER_RECOVERY_BENCHMARK === "1") {
+if (process.env.ROOM_WATCHER_RECOVERY_BENCHMARK === "1") {
   describe("watcher recovery count harness", () => {
     it("reports two-subscription and fan-out recovery work", async () => {
       const result = {

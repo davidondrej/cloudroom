@@ -33,9 +33,14 @@ export function registerInternalPluginHostArtifactRoutes(
       path: artifact.path,
       byteLength: artifact.byteLength,
       digest,
+      bytes: artifact.bytes,
     });
     if (response === null) {
-      throw notFound;
+      throw new ApiError(
+        404,
+        "plugin_host_artifact_not_found",
+        `Host artifact for plugin "${pluginId}" changed or went missing on disk since it loaded; restart Cloudroom`,
+      );
     }
     return response;
   });

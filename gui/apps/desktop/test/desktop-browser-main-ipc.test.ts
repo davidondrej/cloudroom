@@ -127,6 +127,10 @@ class RecordingDesktopBrowserViewManager implements DesktopBrowserViewManager {
     throw new Error("profileSession is not used by IPC tests");
   }
 
+  async captureStill(): Promise<never> {
+    throw new Error("Not used by these IPC tests");
+  }
+
   public readonly attachCalls: AttachCall[] = [];
   public readonly beginWindowResizeCalls: WindowResizeCall[] = [];
   public readonly destroyAllCalls: string[] = [];

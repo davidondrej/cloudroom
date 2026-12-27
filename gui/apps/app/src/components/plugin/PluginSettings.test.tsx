@@ -15,7 +15,7 @@ import { systemMachineProvidersQueryKey } from "@/hooks/queries/query-keys";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginSettingsDetail,
   PluginSettingsForm,
@@ -261,6 +261,52 @@ describe("PluginSettingsForm", () => {
     );
     expect(JSON.parse(String(requests.at(-1)?.init?.body))).toEqual({
       values: { retries: null },
+    });
+  });
+
+  it("shows select option labels and saves the option value", async () => {
+    const view = {
+      ok: true,
+      schema: {
+        mode: {
+          type: "select",
+          label: "Mode",
+          options: ["fast", "slow", "constructor"],
+          experimental_optionLabels: { fast: "Fast", slow: "Slow and careful" },
+        },
+      },
+      values: { mode: "fast" },
+    };
+    const requests: RecordedRequest[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        requests.push({ url, init });
+        return jsonOk(view);
+      }),
+    );
+
+    const { wrapper } = createQueryClientTestHarness();
+    render(<PluginSettingsForm pluginId="demo" />, { wrapper });
+
+    const trigger = await screen.findByRole("button", { name: "Mode" });
+    expect(trigger.textContent).toBe("Fast");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    await screen.findByRole("menuitem", { name: "Slow and careful" });
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Fast", "Slow and careful", "constructor"]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Slow and careful" }));
+    const put = await vi.waitFor(() => {
+      const request = requests.find(
+        (candidate) => candidate.init?.method === "PUT",
+      );
+      expect(request).toBeDefined();
+      return request;
+    });
+    expect(JSON.parse(String(put?.init?.body))).toEqual({
+      values: { mode: "slow" },
     });
   });
 
@@ -587,6 +633,47 @@ describe("PluginSettingsForm", () => {
     expect(screen.queryByRole("status")).toBeNull();
     expect(enabled.getAttribute("data-state")).toBe("unchecked");
   });
+
+  it("adopts an outside revert back to the pre-save value after saving", async () => {
+    let serverGreeting = "hello";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as {
+            values: { greeting?: string };
+          };
+          if (typeof body.values.greeting === "string") {
+            serverGreeting = body.values.greeting;
+          }
+        }
+        return jsonOk({
+          ...SETTINGS_VIEW,
+          values: { ...SETTINGS_VIEW.values, greeting: serverGreeting },
+        });
+      }),
+    );
+
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    render(<PluginSettingsForm pluginId="demo" />, { wrapper });
+
+    const greeting = (await screen.findByLabelText(
+      "Greeting",
+    )) as HTMLInputElement;
+    expect(greeting.value).toBe("hello");
+
+    fireEvent.change(greeting, { target: { value: "updated" } });
+    fireEvent.blur(greeting);
+    await vi.waitFor(() => expect(serverGreeting).toBe("updated"));
+    expect(greeting.value).toBe("updated");
+
+    // Simulate another client or agent reverting the setting back to "hello".
+    serverGreeting = "hello";
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await vi.waitFor(() => expect(greeting.value).toBe("hello"));
+  });
 });
 
 function rowPlugin(
@@ -682,7 +769,7 @@ describe("PluginSettingsPage", () => {
     ).toBeNull();
     expect(
       container.querySelectorAll("[data-resource-detail-section]"),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
 
     fireEvent.click(enable);
 
@@ -836,7 +923,7 @@ describe("PluginSettingsPage", () => {
     expect(screen.queryByRole("heading", { name: "Configuration" })).toBeNull();
     expect(
       container.querySelectorAll("[data-resource-detail-section]"),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
 
   it("keeps a section-only plugin in Configuration with a flat surface", async () => {
@@ -914,7 +1001,7 @@ describe("PluginSettingsPage", () => {
       "Settings are unavailable while the plugin is error.",
     );
     expect(hint.closest(".overflow-hidden")?.className).toContain(
-      "bg-surface-recessed/70",
+      "bg-surface-recessed",
     );
     expect(screen.queryByText("Custom connect settings")).toBeNull();
     expect(screen.getByRole("heading", { name: "Configuration" })).toBeTruthy();

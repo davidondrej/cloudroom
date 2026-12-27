@@ -3,7 +3,7 @@ import {
   browserPlatform,
   formatAppShortcut,
   formatAppShortcutAria,
-} from "@/lib/app-keybindings";
+} from "@/lib/settings/shortcuts";
 
 const MODIFIER_SUBMIT_SHORTCUT: AppShortcut = {
   key: "Enter",

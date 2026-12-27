@@ -1,15 +1,22 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
+import {
+  canReplay,
+  createCallerProofFetch,
+  isLocalCallerProofTarget,
+  LOOP_GRANT_ENV,
+  LOOP_GRANT_HEADER,
+} from "@cloudroom/config/caller-proof";
 import {
   HUMAN_CLICK_REQUIRED_CODE,
   HUMAN_CLICK_THREAD_HEADER,
   humanClickAction,
 } from "@cloudroom/config/human-click";
 import {
-  BbRequestTimeoutError,
+  RoomRequestTimeoutError,
   createNodeRoomSdk,
   createRequestTimeoutFetch,
-  type BbSdk,
+  linuxSandboxRefusedMessage,
+  type RoomSdk,
 } from "@cloudroom/sdk/node";
 import { subscribe } from "node:diagnostics_channel";
 import { writeFileSync } from "node:fs";
@@ -90,7 +97,7 @@ function noteLoopTransportFailure(
     if (
       (typeof code === "string" && NO_ANSWER_CODES.has(code)) ||
       name === "TimeoutError" ||
-      name === "BbRequestTimeoutError"
+      name === "RoomRequestTimeoutError"
     )
       noAnswer = true;
     pending.push(cause, ...(Array.isArray(errors) ? errors : []));
@@ -100,11 +107,78 @@ function noteLoopTransportFailure(
 
 export const CLI_READ_TIMEOUT_MS = 45_000;
 
+// A restarting server refuses connections for a few seconds (#4495). Refused means nothing was sent, so requests go
+// again until this long after the first refusal, before the CLI says Cloudroom is not running. An answer resets it.
+// One window for the whole process: a caller proof and its request don't each wait it out.
+const REFUSED_RETRY_MS = 5_000;
+let refusedSinceMs: number | null = null;
+
+/** Every connection attempt was refused: each leaf of the cause chain (AggregateError too) is ECONNREFUSED, the
+ *  rule plugin-cli-proxy's "Cloudroom is not running" uses. */
+function wasRefused(error: unknown): boolean {
+  const leafCodes: unknown[] = [];
+  const pending = [error];
+  const seen = new Set<unknown>();
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current !== "object" || current === null || seen.has(current)) {
+      leafCodes.push(undefined);
+      continue;
+    }
+    seen.add(current);
+    const { code, cause, errors } = current as {
+      code?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const kids = [
+      ...(cause === undefined || cause === null ? [] : [cause]),
+      ...(Array.isArray(errors) ? errors : []),
+    ];
+    if (kids.length === 0) leafCodes.push(code);
+    pending.push(...kids);
+  }
+  return (
+    leafCodes.length > 0 && leafCodes.every((code) => code === "ECONNREFUSED")
+  );
+}
+
+async function retryRefused(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  send: () => Promise<Response>,
+): Promise<Response> {
+  const signal =
+    init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  for (let delayMs = 250; ; delayMs = Math.min(delayMs * 2, 1_000)) {
+    try {
+      const response = await send();
+      refusedSinceMs = null;
+      return response;
+    } catch (error) {
+      // Claude Code's Linux sandbox refuses every connection, so waiting can't help there.
+      if (
+        !wasRefused(error) ||
+        !canReplay(input, init) ||
+        linuxSandboxRefusedMessage() !== undefined
+      )
+        throw error;
+      refusedSinceMs ??= Date.now();
+      if (Date.now() + delayMs > refusedSinceMs + REFUSED_RETRY_MS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // The caller gave up meanwhile: the answer is still that Cloudroom refused.
+      if (signal?.aborted) throw error;
+    }
+  }
+}
+
 const callerProofFetch = createCallerProofFetch((input, init) =>
-  fetch(input, init).catch((error: unknown) => {
-    noteLoopTransportFailure(input, error);
-    throw error;
-  }),
+  retryRefused(input, init, () => fetch(input, init)).catch(
+    (error: unknown) => {
+      noteLoopTransportFailure(input, error);
+      throw error;
+    },
+  ),
 );
 
 const HUMAN_CLICK_POLL_MS = 1_000;
@@ -180,6 +254,12 @@ async function waitForHumanClick(
       );
 }
 
+/** A sandboxed loop run's thread grant (#5023): only its `loop report` and own archive send it, to this computer only. */
+export function loopGrantFor(url: string): string | undefined {
+  const grant = process.env[LOOP_GRANT_ENV];
+  return grant && isLocalCallerProofTarget(url) ? grant : undefined;
+}
+
 export async function cliFetch(
   input: RequestInfo | URL,
   init?: CliRequestInit,
@@ -188,17 +268,27 @@ export async function cliFetch(
   const method =
     init?.method ?? (input instanceof Request ? input.method : "GET");
   const thread = process.env.ROOM_THREAD_ID;
-  if (thread && humanClickAction(method, url.pathname) !== null) {
+  // Archive reads it too: an agent's own archive lets its turn end first (#2880).
+  const asks =
+    humanClickAction(method, url.pathname) !== null ||
+    (method.toUpperCase() === "POST" && url.pathname.endsWith("/archive-all"));
+  if (thread && asks) {
     const headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
     headers.set(HUMAN_CLICK_THREAD_HEADER, thread);
+    const grant =
+      method.toUpperCase() === "POST" &&
+      url.pathname === `/api/v1/threads/${thread}/archive-all`
+        ? loopGrantFor(url.href)
+        : undefined;
+    if (grant) headers.set(LOOP_GRANT_HEADER, grant);
     init = { ...init, headers };
   }
   return waitForHumanClick(url, method, await callerProofFetch(input, init));
 }
 
-export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): BbSdk {
+export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
   if (timeoutMs === undefined) {
     return createNodeRoomSdk({ baseUrl, fetch: cliFetch });
   }
@@ -207,16 +297,21 @@ export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): BbSdk {
     baseUrl,
     fetch: async (input, init) => {
       try {
-        return await timeoutFetch(input, init);
+        return await retryRefused(input, init, () => timeoutFetch(input, init));
       } catch (error) {
         noteLoopTransportFailure(input, error);
-        if (error instanceof BbRequestTimeoutError) {
-          const proxy = await import("./plugin-cli-proxy.js");
-          error.message = proxy.describeUnreachableServer(
-            baseUrl,
-            error,
-            timeoutMs,
+        if (error instanceof RoomRequestTimeoutError) {
+          // Without the chunk (its release folder replaced, #3872) the timeout keeps its own message.
+          const proxy = await import("./plugin-cli-proxy.js").catch(
+            () => undefined,
           );
+          if (proxy) {
+            error.message = proxy.describeUnreachableServer(
+              baseUrl,
+              error,
+              timeoutMs,
+            );
+          }
         }
         throw error;
       }

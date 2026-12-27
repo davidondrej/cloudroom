@@ -12,64 +12,32 @@ import {
   threadQueryKey,
 } from "../queries/query-keys";
 
-type HostList = Host[];
-type HostListQueryData = HostList | undefined;
-
-interface UpsertHostListArgs {
-  host: Host;
-  hosts: HostListQueryData;
-}
-
-interface ThreadDetailBootstrapIngestionArgs {
-  queryClient: QueryClient;
-  thread: ThreadWithIncludesResponse;
-}
-
-function stripThreadIncludes(
-  thread: ThreadWithIncludesResponse,
-): ThreadResponse {
-  const { environment, host, ...threadResponse } = thread;
-  return threadResponse;
-}
-
-function upsertHostList({ host, hosts }: UpsertHostListArgs): HostList {
-  if (!hosts) {
-    return [host];
-  }
-
-  let found = false;
-  const nextHosts = hosts.map((candidate) => {
-    if (candidate.id !== host.id) {
-      return candidate;
-    }
-    found = true;
-    return host;
-  });
-
-  return found ? nextHosts : [...hosts, host];
+function upsertHostEntry(hosts: Host[] | undefined, host: Host): Host[] {
+  if (!hosts) return [host];
+  const idx = hosts.findIndex((item) => item.id === host.id);
+  if (idx === -1) return [...hosts, host];
+  const copy = hosts.slice();
+  copy[idx] = host;
+  return copy;
 }
 
 export function ingestThreadDetailBootstrap({
   queryClient,
   thread,
-}: ThreadDetailBootstrapIngestionArgs): void {
-  queryClient.setQueryData(
-    threadQueryKey(thread.id),
-    stripThreadIncludes(thread),
-  );
+}: {
+  queryClient: QueryClient;
+  thread: ThreadWithIncludesResponse;
+}): void {
+  const { environment, host, ...detail }: ThreadWithIncludesResponse = thread;
+  queryClient.setQueryData<ThreadResponse>(threadQueryKey(thread.id), detail);
 
-  if (thread.environment) {
-    queryClient.setQueryData(
-      environmentQueryKey(thread.environment.id),
-      thread.environment,
-    );
+  if (environment) {
+    queryClient.setQueryData(environmentQueryKey(environment.id), environment);
   }
-
-  if (thread.host) {
-    const host = thread.host;
+  if (host) {
     queryClient.setQueryData(hostQueryKey(host.id), host);
-    queryClient.setQueryData<HostList>(hostsQueryKey(), (hosts) =>
-      upsertHostList({ host, hosts }),
+    queryClient.setQueryData<Host[]>(hostsQueryKey(), (current) =>
+      upsertHostEntry(current, host),
     );
   }
 }
@@ -83,9 +51,9 @@ export function moveThreadDetailBootstrap({
   queryClient: QueryClient;
   threadId: string;
 }): void {
-  const queryKey = threadDetailBootstrapQueryKey(threadId);
-  queryClient.setQueryData<ThreadWithIncludesResponse>(queryKey, (thread) =>
-    thread ? { ...thread, projectId } : thread,
+  const key = threadDetailBootstrapQueryKey(threadId);
+  queryClient.setQueryData<ThreadWithIncludesResponse>(key, (existing) =>
+    existing ? { ...existing, projectId } : existing,
   );
-  void queryClient.invalidateQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey: key });
 }

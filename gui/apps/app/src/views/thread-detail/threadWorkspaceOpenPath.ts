@@ -1,11 +1,15 @@
-import type { Environment, WorkspaceFileStatus } from "@cloudroom/domain";
+import {
+  isEnvironmentParked,
+  type Environment,
+  type WorkspaceFileStatus,
+} from "@cloudroom/domain";
 import type { OpenInTargetContext } from "@cloudroom/host-daemon-contract";
 import type { WorkspaceChangedFilesSection } from "@/components/workspace/workspace-change-summary";
 import type {
   EnvironmentFilePreviewSource,
   WorkspaceFilePreviewStatusLabel,
 } from "@cloudroom/client-core";
-import { buildAbsoluteFilePath } from "@/lib/absolute-file-path";
+import { buildAbsoluteFilePath } from "@/lib/links/paths";
 
 interface ResolveThreadWorkspaceOpenPathArgs {
   canOpenWorkspace: boolean;
@@ -109,8 +113,8 @@ export function resolveThreadWorkspaceOpenPath(
   if (!args.canOpenWorkspace || !args.hasWorkspaceOpenTargets) {
     return null;
   }
-  // A parked worktree's folder is gone until the next message.
-  if (args.environment?.lifecycle.phase === "parked") return null;
+  // A parked worktree's folder is gone until it is rebuilt.
+  if (isEnvironmentParked(args.environment)) return null;
 
   return args.environment?.path ?? null;
 }

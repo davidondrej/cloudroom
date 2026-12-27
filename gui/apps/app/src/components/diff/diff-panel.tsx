@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useAtom } from "jotai";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@/lib/virtualizer";
 import type { DiffFileEntry, DiffPatchEntry } from "@cloudroom/server-contract";
 import type { WorkspaceDiffTarget } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -35,7 +35,8 @@ import {
   getNextCodeOverflowMode,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
-} from "@/lib/code-overflow-mode";
+} from "@/lib/diffs/worker-gate";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { DiffFileCard } from "./diff-card";
 import {
   diffFileCardStateAtomFamily,
@@ -88,6 +89,10 @@ export function DiffFilesPanel({
   scrollToPath?: string | null;
   target: WorkspaceDiffTarget;
 }) {
+  // The virtualizer is one mutable object, so the React Compiler must not
+  // memoize what this reads from it.
+  "use no memo";
+  useSlowRenderSpan("diff");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const {
     requestPaths,

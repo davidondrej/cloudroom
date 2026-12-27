@@ -30,7 +30,7 @@ describe("marketplace publisher labels", () => {
         catalogMarketplaceName: "bb-community",
         labels,
       }),
-    ).toBe("BB Marketplace");
+    ).toBe("BB Community");
     expect(
       pluginPublisherLabel({
         sourceKind: "npm",
@@ -56,6 +56,7 @@ describe("marketplace publisher labels", () => {
     ).toBe("acme");
     for (const displayName of [
       "Cloudroom Official",
+      "Cloudroom Community",
       "BB Official",
       "BB Community",
     ]) {
@@ -68,14 +69,14 @@ describe("marketplace publisher labels", () => {
         marketplaceName: "bb-community",
         displayName: "BB Community",
       }),
-    ).toBe("BB Marketplace");
+    ).toBe("BB Community");
     for (const marketplaceName of ["acme", "bb-community"]) {
       expect(
         marketplacePublisherLabel({
           marketplaceName,
           displayName: "BB Marketplace",
         }),
-      ).toBe(marketplaceName === "bb-community" ? "BB Marketplace" : "acme");
+      ).toBe(marketplaceName === "bb-community" ? "BB Community" : "acme");
     }
   });
 
@@ -99,7 +100,7 @@ describe("marketplace publisher labels", () => {
 
     expect(
       marketplacePublisherLabel({
-        marketplaceName: "bb-official",
+        marketplaceName: "room-official",
         displayName: "BB Official",
       }),
     ).toBe("Cloudroom Official");
@@ -114,6 +115,15 @@ describe("marketplace publisher labels", () => {
     ).toBe("Cloudroom Official");
     expect(
       pluginPublisherLabel({
+        sourceKind: "builtin",
+        provenance: "builtin",
+        catalogMarketplaceName: null,
+        labels,
+        officialBuiltin: false,
+      }),
+    ).toBeNull();
+    expect(
+      pluginPublisherLabel({
         sourceKind: "git",
         provenance: "direct",
         catalogMarketplaceName: null,
@@ -122,7 +132,7 @@ describe("marketplace publisher labels", () => {
     ).toBeNull();
   });
 
-  it("does not reuse Cloudroom Official for the marketplace BB curates", () => {
-    expect(BUNDLED_CURATED_MARKETPLACE.displayName).toBe("BB Marketplace");
+  it("does not reuse Cloudroom Official for the community marketplace", () => {
+    expect(BUNDLED_CURATED_MARKETPLACE.displayName).toBe("BB Community");
   });
 });

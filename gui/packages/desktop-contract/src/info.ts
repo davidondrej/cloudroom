@@ -43,7 +43,7 @@ export const roomDesktopVitalsSchema = z.object({
   // For the Cloud card's pictures (docs/scopes/laptop-hints.md). Each is sent only while its limit is hit.
   /** CPU use in percent over the last 5 minutes, oldest first. */
   cpu: z.array(z.number()).nullable().default(null),
-  /** macOS memory pressure (1 normal, 2 warning, 4 critical) over the last 5 minutes, oldest first. */
+  /** Memory pressure (1 normal, 2 warning, 4 critical) over the last 5 minutes, oldest first. */
   memory: z.array(z.number()).nullable().default(null),
   /** How hot, out of 4: 3 is macOS "serious", 4 is "critical". */
   heat: z.number().nullable().default(null),
@@ -57,15 +57,19 @@ export const roomDesktopInfoSchema = z.object({
   autoUpdateEnabled: z.boolean().optional(),
   computers: roomDesktopComputersSchema.optional(),
   downloadState: roomDesktopDownloadStateSchema.optional(),
-  /** The last Restart to update left this version installed. */
+  /** The last install (Restart to update, or ShipIt after a quit) left this version installed. */
   installFailed: z.boolean().optional(),
   /** Mac: opened from the disk image or Downloads, so it can't update itself until it's moved to Applications. */
   installNeedsMove: z.boolean().optional(),
   installNeedsPassword: z.boolean().optional(),
   lastCheckedAt: isoUtcDateTimeSchema.nullable(),
   latestVersion: z.string().min(1).nullable(),
+  /** Packaged desktop app only: whether Cloudroom opens automatically when signing in to this computer. */
+  openAtLogin: z.boolean().optional(),
   pendingVersion: z.string().min(1).nullable(),
   platform: roomDesktopVersionFeedPlatformSchema,
+  /** Recording app currently detected locally while Streamer mode is set to "While recording", or null. */
+  recordingApp: z.string().min(1).nullable().optional(),
   serverDaemonLogsAvailable: z.boolean().optional(),
   updateAvailable: z.boolean(),
   updateDownloaded: z.boolean(),
@@ -124,7 +128,12 @@ export interface RoomDesktopApi extends RoomDesktopInfo {
   onCloseWindowRequest?(
     listener: RoomDesktopCloseWindowRequestHandler,
   ): RoomDesktopInfoUnsubscribe;
-  openExternalUrl(url: string): void;
+  onAutoReloadCheck?(listener: () => boolean): RoomDesktopInfoUnsubscribe;
+  reportRendererFreezes?(freezeCount: number): void;
+  setRecordingDetect?(enabled: boolean): void;
+  setVoiceActive?(active: boolean): void;
+  /** Resolves false when the system browser didn't open, such as a removed default browser (#4251). Older desktop apps return nothing. */
+  openExternalUrl(url: string): Promise<boolean> | void;
   /** Opens one of your Macs in this window; null means this Mac. */
   openComputer?(handle: string | null): Promise<void>;
   /** "Use this Mac" while the Mac on screen can't be reached: shows this Mac, and the other Mac stays your pick. */
@@ -132,6 +141,8 @@ export interface RoomDesktopApi extends RoomDesktopInfo {
   /** Asks for a fresh list of your Macs (at most once a minute). The new list arrives through onChange. */
   refreshComputers?(): void;
   openServerDaemonLogs?(): Promise<void>;
+  /** Sets whether Cloudroom opens automatically when signing in to this computer. */
+  setOpenAtLogin?(enabled: boolean): Promise<boolean>;
   setTheme(theme: RoomDesktopTheme): void;
   setBadgeCount?(count: number): void;
   focusWindow?(): void;

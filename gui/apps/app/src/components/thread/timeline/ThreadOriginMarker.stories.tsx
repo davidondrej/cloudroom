@@ -65,7 +65,7 @@ const origins: { label: string; origin: ThreadOrigin }[] = [
     origin: {
       relationship: "fork",
       title:
-        "Investigate why cloud sandboxes sometimes wake up slowly after a long idle period on Upstash",
+        "Investigate why cloud sandboxes sometimes wake up slowly after a long idle period in prod",
       href,
     },
   },

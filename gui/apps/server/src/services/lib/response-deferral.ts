@@ -1,7 +1,7 @@
 import type { ServerLogger, ServerRuntimeConfig } from "../../types.js";
 import { runtimeErrorLogFields } from "./error-log-fields.js";
 
-interface DeferAfterResponseArgs {
+interface DeferredWorkArgs {
   config: Pick<ServerRuntimeConfig, "isDevelopment">;
   context?: Record<string, boolean | number | string | null | undefined>;
   logger: Pick<ServerLogger, "warn">;
@@ -9,16 +9,22 @@ interface DeferAfterResponseArgs {
   work: () => Promise<void>;
 }
 
-export function deferAfterResponse(args: DeferAfterResponseArgs): void {
+async function runDeferredWork(args: DeferredWorkArgs): Promise<void> {
+  try {
+    await args.work();
+  } catch (error) {
+    args.logger.warn(
+      {
+        ...args.context,
+        ...runtimeErrorLogFields(args.config, error),
+      },
+      `${args.name} failed`,
+    );
+  }
+}
+
+export function deferAfterResponse(args: DeferredWorkArgs): void {
   setImmediate(() => {
-    void args.work().catch((error) => {
-      args.logger.warn(
-        {
-          ...args.context,
-          ...runtimeErrorLogFields(args.config, error),
-        },
-        `${args.name} failed`,
-      );
-    });
+    void runDeferredWork(args);
   });
 }

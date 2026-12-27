@@ -1,9 +1,11 @@
-import { gitlabRepository } from "@cloudroom/domain";
+import { cliSelectsModel, gitlabRepository } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { AntigravityCloudLogin } from "@/components/AntigravityCloudLogin";
 import { antigravityCloudState, useAntigravityCloud } from "@/lib/antigravity-cloud";
 import { CONNECT_AGENT_IDS, ConnectAgentsButton } from "@/components/ConnectAgentsButton";
 import { PromptDraftContextsContext } from "@/components/promptbox/editor/prompt-context-chip";
 import {
+  useCloudEnvironments,
   useCloudroomConnection,
   cloudHarness,
   cloudCanRunHarness,
@@ -19,29 +21,37 @@ import {
   clearCloudroomRequestId,
 } from "@/hooks/queries/cloudroom-queries";
 import { CLOUD_LOCKED_REASON, showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { macIsOff } from "@/cloud/cloud-mode";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { dropFailedUploads } from "@/lib/stored-uploads";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { FailedMessageNotice } from "./banner/FailedMessageNotice";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
-import { CloudClaudeStrip, useCloudClaudeMissing } from "./banner/CloudClaudeStrip";
+import { UNCENSORED_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
+import {
+  CloudClaudeStrip,
+  CloudroomSignInStrip,
+  useClaudeSendGate,
+} from "./banner/CloudClaudeStrip";
+import { CloudCodexStrip, useCloudCodexMissing } from "./banner/CloudCodexStrip";
 import { CloudCapacityCard, CloudLimitCard, CloudQueueCard, FreePlanTip } from "@/components/CloudQueue";
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { TryCloudHint } from "@/components/promptbox/TryCloudHint";
 import { CloudBranchPicker } from "./CloudBranchPicker";
+import { limitPassed, tooBigReason, useTooBigFiles } from "./TooBigFiles";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
-  getPluginConfigurationRoutePath,
-  getSettingsRoutePath,
-} from "@/lib/route-paths";
-import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   findLocalPathProjectSourceForHost,
   PERSONAL_PROJECT_ID,
@@ -56,7 +66,7 @@ import {
 import type {
   NewThreadRequest,
   PluginEnvironmentProviderInputsChange,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type {
   CreateThreadRequest,
   CreateExecutionInputSources,
@@ -73,19 +83,24 @@ import {
 import { providerInputsControlRequired } from "@/components/pickers/environment-provider-inputs";
 import { useMachineProviderInputs } from "@/components/pickers/machine-provider-inputs";
 import { formatModelLoadErrorText } from "@/components/pickers/model-load-error-message";
+import { isLocalEngine } from "@/components/pickers/model-picker-option";
+import {
+  UncensoredGateDialog,
+  useUncensoredSubmitGate,
+} from "@/components/pickers/UncensoredGateDialog";
 import {
   NewThreadPromptBox,
   type NewThreadPromptBoxProps,
 } from "@/components/promptbox/NewThreadPromptBox";
-import { withAppPromptActions } from "@/components/promptbox/PromptBoxActionsMenu";
-import { buildProviderPromptActionProps } from "@cloudroom/client-core";
+import { useComposerTypeahead } from "@/components/thread/embedded-chat/useComposerTypeahead";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { type PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import type { ExperimentalComposerSubmitOptions } from "@get-bb/plugin-sdk";
+import type { ExperimentalComposerSubmitOptions } from "@cloudroom/plugin-sdk";
 import { newThreadEnvironmentArgsToSeed } from "@/components/plugin/new-thread-environment-seed";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
+import { shrinkBigImages } from "@/lib/composer/image-previews";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
@@ -102,23 +117,26 @@ import {
 } from "@/hooks/queries/project-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { useCommandSuggestions } from "@/hooks/useCommandSuggestions";
 import {
   usePromptDraftStorage,
   type PromptDraftScope,
 } from "@/hooks/usePromptDraftStorage";
-import { usePromptMentions } from "@/hooks/usePromptMentions";
 import { usePromptBoxMachinePreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import { agentExecutionTarget, saveNewThreadMachine, saveStartedMachine, startingExecutionTarget } from "@/hooks/useStartingMachine";
+import { agentExecutionTarget, saveNewThreadMachine, SELECT_CLOUD_EVENT, startingExecutionTarget } from "@/hooks/useStartingMachine";
 import { useCloudVps, vpsSummary } from "@/components/settings/VpsSettings";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
+import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 
 const CLOUD_TARGET_KEY = "cloudroom.cloudTarget";
-import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 import type { ExecutionPermissionConfig } from "@/components/promptbox/ExecutionControls";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { promptHistoryEntriesToDrafts } from "@/lib/prompt-history";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { useComposerTextEffects } from "@/lib/composer/registry";
+import {
+  getMutationErrorMessage,
+  getUploadErrorMessage,
+  isDefiniteRejection,
+} from "@/lib/display/errors";
+import { promptHistoryEntriesToDrafts } from "@/lib/composer/inputs";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
 import {
   arePromptDraftStatesEqual,
@@ -127,13 +145,13 @@ import {
   promptDraftToInput,
   type PromptDraftAttachment,
   type PromptDraftState,
-} from "@cloudroom/client-core";
-import {
+  getPluginConfigurationRoutePath,
+  getSettingsRoutePath,
   getProjectComposeRoutePath,
   getThreadRoutePath,
   isProjectlessProjectId,
-} from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+} from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import { reportCloudChoice, type CloudChoiceReason } from "@/lib/upgrade-prompt";
 import {
   buildReuseThreadOptions,
@@ -214,7 +232,7 @@ export interface NewThreadComposerState {
   pluginComposerHost: PluginComposerHost;
   textEffects: NewThreadPromptBoxProps["textEffects"];
   isSubmitting: boolean;
-  seedEnvironmentSelectionValue: (value: string) => void;
+  seedEnvironmentSelectionValue: (value: string | null) => void;
   setEnvironmentSelectionValue: (
     value: string,
     providerHostId?: string | null,
@@ -244,6 +262,9 @@ export interface NewThreadComposerSubmission extends NewThreadRequest {
   pluginSubmission?: CreateThreadRequest["pluginSubmission"];
   sendAt?: number;
   cloudTarget?: "vps" | "cloud";
+  cloudEnvironmentId?: string | null;
+  /** Start without `reasoningLevel`, so Pi uses the model's own effort (a self-hosted Core's own Pi model). */
+  modelDefaultReasoning?: true;
 }
 
 export interface NewThreadComposerProps {
@@ -549,6 +570,23 @@ export function useDraftPreservingOptionChange<T>(
   );
 }
 
+export function resolveNewThreadProjectId({
+  requestedProjectId,
+  projects,
+  isPlaceholderData = false,
+}: {
+  requestedProjectId: string | null | undefined;
+  projects: readonly { id: string }[] | undefined;
+  isPlaceholderData?: boolean;
+}): string {
+  const candidate = requestedProjectId ?? PERSONAL_PROJECT_ID;
+  if (isProjectlessProjectId(candidate)) return PERSONAL_PROJECT_ID;
+  const candidateKnown =
+    projects?.some((project) => project.id === candidate) ?? false;
+  if (!projects || (isPlaceholderData && !candidateKnown)) return candidate;
+  return candidateKnown ? candidate : PERSONAL_PROJECT_ID;
+}
+
 function resolvePanelThreadId(
   environmentId: string | null,
   reuseThreadOptions: ReturnType<typeof buildReuseThreadOptions>,
@@ -560,10 +598,19 @@ function resolvePanelThreadId(
   );
 }
 
-const SELECT_CLOUD_EVENT = "cloudroom:select-cloud";
-export function selectCloudForNewThreads() {
-  saveStartedMachine("cloud");
-  window.dispatchEvent(new Event(SELECT_CLOUD_EVENT));
+async function runWithBusyFlag<T>(
+  busyRef: { current: boolean },
+  setBusy: (busy: boolean) => void,
+  run: () => Promise<T>,
+): Promise<T> {
+  busyRef.current = true;
+  setBusy(true);
+  try {
+    return await run();
+  } finally {
+    busyRef.current = false;
+    setBusy(false);
+  }
 }
 
 export function NewThreadComposer({
@@ -578,8 +625,10 @@ export function NewThreadComposer({
   focusRequest,
   children,
 }: NewThreadComposerProps) {
+  const isPaneVisible = !(useOptionalPaneContext()?.isHidden ?? false);
   const navigate = useNavigate();
-  const cloudConnection = useCloudroomConnection();
+  const { key: visit } = useLocation();
+  const cloudConnection = useCloudroomConnection(isPaneVisible);
   const cloudLocked = useCloudLocked();
   const [storedExecutionTarget, setExecutionTarget] = useState<
     "local" | "cloud"
@@ -607,7 +656,7 @@ export function NewThreadComposer({
   const vps = useCloudVps();
   const vpsConnected = vps.data?.connected === true;
   const [cloudTarget, setCloudTarget] = useState<"vps" | "cloud" | null>(() => {
-    const saved = localStorage.getItem(CLOUD_TARGET_KEY);
+    const saved = withLocalStorage((s) => s.getItem(CLOUD_TARGET_KEY), null);
     return saved === "vps" || saved === "cloud" ? saved : null;
   });
   const wantedCloudTarget = !vpsConnected ? "cloud" : cloudTarget ?? (vps.data?.useForCloud ? "vps" : "cloud");
@@ -621,6 +670,8 @@ export function NewThreadComposer({
     projectId: string | null;
     branch: string | null;
   }>({ projectId: null, branch: null });
+  // Undefined until picked. Null is Default, picked over the environment the repo matches.
+  const [pickedCloudEnvironmentId, setPickedCloudEnvironmentId] = useState<string | null>();
   useEffect(() => {
     const selectCloud = () => {
       setExecutionTarget("cloud");
@@ -651,11 +702,15 @@ export function NewThreadComposer({
   const sidebarNavigationSettled =
     sidebarNavigationQuery.isError ||
     (sidebarNavigationQuery.isSuccess && replayKnowsCandidate);
-  const projectId = useMemo(() => {
-    if (isProjectlessProjectId(requestedCandidate)) return PERSONAL_PROJECT_ID;
-    if (!projects || !replayKnowsCandidate) return requestedCandidate;
-    return candidateKnown ? requestedCandidate : PERSONAL_PROJECT_ID;
-  }, [candidateKnown, projects, replayKnowsCandidate, requestedCandidate]);
+  const projectId = useMemo(
+    () =>
+      resolveNewThreadProjectId({
+        requestedProjectId,
+        projects,
+        isPlaceholderData: sidebarNavigationQuery.isPlaceholderData,
+      }),
+    [projects, requestedProjectId, sidebarNavigationQuery.isPlaceholderData],
+  );
   const isProjectless = isProjectlessProjectId(projectId);
   const currentProject = useMemo(() => {
     if (isProjectless) {
@@ -670,16 +725,17 @@ export function NewThreadComposer({
   );
   const projectOptions = useMemo(
     () =>
-      sidebarNavigationQuery.data?.projects.map(({ id, name, updatedAt, threads }) => ({
+      sidebarNavigationQuery.data?.projects.map(({ id, name, updatedAt, threads, gitRemoteUrl }) => ({
         id,
         name,
+        gitRemoteUrl,
         // Its newest thread: the picker lists recently used projects first.
         updatedAt: Math.max(updatedAt, ...threads.map((thread) => thread.updatedAt)),
       })) ?? [],
     [sidebarNavigationQuery.data],
   );
 
-  const hostsQuery = useHosts();
+  const hostsQuery = useHosts({ enabled: isPaneVisible });
   const availableHosts = useMemo(
     () => selectHosts(hostsQuery.data, "persistent"),
     [hostsQuery.data],
@@ -740,11 +796,21 @@ export function NewThreadComposer({
   // Uploaded folders have no remote branches in Cloud.
   const gitlabProject = Boolean(gitlabRepository(projectGitRemoteUrl));
   const cloudBranchPickerShown =
-    !isProjectless && (gitlabProject || /github\.com[/:]/.test(projectGitRemoteUrl ?? ""));
+    !isProjectless && (gitlabProject || parseGithubRemote(projectGitRemoteUrl) !== null);
   const cloudBaseBranch =
     cloudBranchPickerShown && cloudBranch.projectId === projectId
       ? cloudBranch.branch
       : null;
+  const { environments: cloudEnvironments, matched: matchedCloudEnvironment } =
+    useCloudEnvironments(parseGithubRemote(projectGitRemoteUrl), isPaneVisible && !cloudLocked);
+  const cloudEnvironment =
+    pickedCloudEnvironmentId === null
+      ? null
+      : (cloudEnvironments.find((item) => item.id === pickedCloudEnvironmentId) ??
+        matchedCloudEnvironment);
+  // The thread starts in the environment the button names, so Default is sent only over a match.
+  const cloudEnvironmentId =
+    cloudEnvironment?.id ?? (matchedCloudEnvironment ? "default" : null);
   const environmentProvidersByHostId = useMemo(
     () =>
       new Map(
@@ -782,7 +848,7 @@ export function NewThreadComposer({
     ],
   );
   const { providers: machineProviders } = useSystemMachineProviders();
-  const pluginList = usePluginList({ enabled: true });
+  const pluginList = usePluginList({ enabled: isPaneVisible });
 
   const composerSeedSignature = JSON.stringify([
     draftStorage,
@@ -795,12 +861,13 @@ export function NewThreadComposer({
     seed?.environment ?? null,
     seed?.executionTarget ?? null,
   ]);
+  const seedEnvironment = seed?.environment;
   const environmentSeed = useMemo(
     () =>
-      seed?.environment === undefined
+      seedEnvironment === undefined
         ? null
-        : newThreadEnvironmentArgsToSeed(seed.environment),
-    [seed?.environment],
+        : newThreadEnvironmentArgsToSeed(seedEnvironment),
+    [seedEnvironment],
   );
   const { value: storedMachineId, setValue: setStoredMachineId } =
     usePromptBoxMachinePreference(projectId);
@@ -813,7 +880,6 @@ export function NewThreadComposer({
     machine: EnvironmentMachineSelection;
   } | null>(null);
   if (activeComposerSeedSignature !== composerSeedSignature) {
-    const projectChanged = activeProjectId !== projectId;
     setActiveComposerSeedSignature(composerSeedSignature);
     setActiveProjectId(projectId);
     setBranchSeedOverridden(false);
@@ -821,7 +887,7 @@ export function NewThreadComposer({
     setPickedEnvironment(null);
     if (seed?.executionTarget) setExecutionTarget(seed.executionTarget);
     else if (seed?.environment !== undefined) setExecutionTarget("local");
-    else if (projectChanged && selectionScope === "new-thread") {
+    else if (selectionScope === "new-thread") {
       setExecutionTarget(startingExecutionTarget(true, projectId));
     }
     setCloudPicked(seed?.executionTarget === "cloud");
@@ -1001,6 +1067,7 @@ export function NewThreadComposer({
     { projectId },
     {
       enabled:
+        isPaneVisible &&
         currentProject !== undefined &&
         currentProject.defaultExecutionOptions === null,
     },
@@ -1025,14 +1092,15 @@ export function NewThreadComposer({
       seed?.reasoningLevel === undefined ||
       seed?.permissionMode === undefined);
   const creationOptions = useThreadCreationOptions({
-    cloud: !cloudLocked && storedExecutionTarget === "cloud",
+    cloud: !cloudLocked && (macIsOff() || storedExecutionTarget === "cloud"),
+    enabled: isPaneVisible,
     scope: selectionScope,
     preferenceProjectId: projectId,
     resetKey: `${projectId}\0${composerSeedSignature}`,
     resolveProviderRouting,
     initialProviderId: seed?.providerId ?? projectDefaults?.providerId,
     preferReadyProviderWhenUnset:
-      preferReadyProviderWhenUnset && projectDefaults === null,
+      preferReadyProviderWhenUnset && (projectDefaults === null || macIsOff()),
     initialModel: seed?.model ?? projectDefaults?.model,
     initialServiceTier: seed?.serviceTier ?? projectDefaults?.serviceTier,
     initialReasoningLevel:
@@ -1056,6 +1124,7 @@ export function NewThreadComposer({
     permissionMode,
     providerOptions,
     reasoningLevel,
+    reasoningLevelIsModelDefault,
     reasoningOptions,
     selectedModel,
     selectedProviderComposerActions,
@@ -1075,9 +1144,19 @@ export function NewThreadComposer({
     supportsUltraFast,
     clearReuseEnvironment,
   } = creationOptions;
-  const executionTarget = cloudLocked
-    ? "local"
-    : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
+  const {
+    checkBeforeSubmit: checkUncensoredBeforeSubmit,
+    gate: uncensoredGate,
+    setGate: setUncensoredGate,
+  } = useUncensoredSubmitGate(selectedProviderId);
+  const isLocalOnlyModel =
+    activeModel?.localOnly === true ||
+    isLocalEngine(activeModel?.routeProviderId ?? selectedModel ?? "");
+  const executionTarget = macIsOff()
+    ? "cloud"
+    : cloudLocked || isLocalOnlyModel
+      ? "local"
+      : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
   useEffect(() => {
     if (executionTarget !== "cloud" || !cloudConnection.data?.ready) return;
     const select = () => void fetchWithAppSurface("/api/v1/cloudroom/account/project", {
@@ -1087,7 +1166,7 @@ export function NewThreadComposer({
     const timer = setInterval(() => { if (document.visibilityState === "visible") select(); }, 5 * 60_000);
     return () => clearInterval(timer);
   }, [executionTarget, projectId, cloudConnection.data?.ready]);
-  const selectedThreadModel = activeModel?.model ?? selectedModel;
+  const selectedThreadModel = selectedModel;
   const cloudLevels = cloudReasoningLevels(cloudConnection.data, selectedProviderId, selectedThreadModel);
   const cloudFastSupported = executionTarget === "cloud" && cloudServiceTierSupported(cloudConnection.data, selectedProviderId);
   // Cloud runs Ultra Fast only when its Core lists it for the model; otherwise the thread starts at standard speed.
@@ -1105,19 +1184,48 @@ export function NewThreadComposer({
   const agyState = agyCloud ? antigravityCloudState(cloudConnection, agyLogin) : "ready";
   const agyNeedsLogin = agyState !== "ready";
   const cloudAgentMissing = cloudKnown && !cloudHarness(cloudConnection.data, selectedProviderId);
-  // Most first Cloud prompts that failed were Claude Code with no Claude login anywhere: the strip in the composer says so first.
-  const claudeMissing = useCloudClaudeMissing(executionTarget === "cloud" && !vps.isLoading && !vps.isError && !landsOnVps && !cloudQueue && !cloudAgentMissing && selectedProviderId === "claude-code");
+  // Block Claude sends before dispatch when Claude Code isn't installed or connected on the active target.
+  const cloudAuthCheckReady =
+    isPaneVisible &&
+    executionTarget === "cloud" &&
+    !vps.isLoading &&
+    !vps.isError &&
+    !landsOnVps &&
+    !cloudQueue &&
+    !cloudAgentMissing;
+  const claudeGateActive =
+    isPaneVisible &&
+    selectedProviderId === "claude-code" &&
+    (executionTarget === "cloud" ? cloudAuthCheckReady : true);
+  const claudeGate = useClaudeSendGate({
+    active: claudeGateActive,
+    target: executionTarget,
+    hostId:
+      executionTarget === "local" ? executionOptionsRouting.hostId : undefined,
+    environmentId:
+      executionTarget === "local"
+        ? executionOptionsRouting.environmentId
+        : undefined,
+  });
+  const claudeMissing = claudeGate.blocked;
+  const codexMissing = useCloudCodexMissing(cloudAuthCheckReady && selectedProviderId === "codex");
+  const cloudroomSignedOut =
+    isPaneVisible &&
+    selectedProviderId === "cloudroom-agent" &&
+    cloudLocked;
   const cloudChoiceReason: CloudChoiceReason | null = cloudLocked
     ? "signed_out"
     : storedExecutionTarget === "cloud" && executionTarget === "local"
       ? "agent_unsupported"
       : cloudAgentMissing
         ? "agent_not_in_cloud"
-        : claudeMissing
+        : executionTarget === "cloud" && claudeMissing
           ? "claude_not_connected"
-          : cloudQueue
-            ? cloudQueue.regionBlocked ? "region" : "queue"
-            : null;
+          : codexMissing
+            ? "codex_not_connected"
+            : cloudQueue
+              ? cloudQueue.regionBlocked ? "region" : "queue"
+              : null;
   const cloudChoiceAction = selectionScope !== "new-thread" || cloudChoiceReason === null
     ? null
     : executionTarget === "cloud"
@@ -1128,14 +1236,13 @@ export function NewThreadComposer({
   useEffect(() => {
     if (cloudChoiceAction) reportCloudChoice(cloudChoiceAction, cloudChoiceReason);
   }, [cloudChoiceAction, cloudChoiceReason]);
-  // Sandboxes upgrade to the Mac's harness version before the agent starts (ADR 0133), so a model the saved cloud
-  // catalog lacks, such as one released today, keeps the Mac's levels; Core still rejects an unsupported one.
-  const cloudFiltered = cloudKnown && cloudLevels.length > 0;
+  const cloudFiltered = cloudKnown && !cliSelectsModel(selectedProviderId) && cloudLevels.length > 0;
   const availableReasoningOptions = cloudFiltered ? reasoningOptions.filter((option) => cloudLevels.includes(option.value)) : reasoningOptions;
-  const cloudOpenCodeModelsRef =
-    executionTarget === "cloud" && selectedProviderId === "acp-opencode"
-      ? cloudOpenCodeCatalog(cloudConnection.data)
-      : null;
+  const isCloudOpenCode =
+    executionTarget === "cloud" && selectedProviderId === "acp-opencode";
+  const cloudOpenCodeModelsRef = isCloudOpenCode
+    ? cloudOpenCodeCatalog(cloudConnection.data)
+    : null;
   const partitionedCloudModels = useMemo(
     () =>
       partitionCloudOpenCodeModelOptions(
@@ -1147,8 +1254,11 @@ export function NewThreadComposer({
   const effectiveModelOptions = partitionedCloudModels?.primary ?? modelOptions;
   const effectiveMoreModelOptions = partitionedCloudModels?.more ?? moreModelOptions;
   const cloudOpenCodeIssue = useMemo(
-    () => cloudOpenCodeModelIssue(cloudOpenCodeModelsRef, selectedThreadModel),
-    [cloudOpenCodeModelsRef, selectedThreadModel],
+    () =>
+      isCloudOpenCode
+        ? cloudOpenCodeModelIssue(cloudOpenCodeModelsRef, selectedThreadModel, true)
+        : null,
+    [isCloudOpenCode, cloudOpenCodeModelsRef, selectedThreadModel],
   );
 
   const promptDraft = usePromptDraftStorage(draftStorage);
@@ -1232,9 +1342,9 @@ export function NewThreadComposer({
     ],
   );
   const seedEnvironmentSelectionValue = useCallback(
-    (value: string) => {
+    (value: string | null) => {
       setUserPickedEnvironment(null);
-      setCreationEnvironmentSelectionValue(value);
+      if (value !== null) setCreationEnvironmentSelectionValue(value);
     },
     [setCreationEnvironmentSelectionValue, setUserPickedEnvironment],
   );
@@ -1296,12 +1406,13 @@ export function NewThreadComposer({
         ) ?? false
     );
   const selectCloudTarget = useCallback(() => {
+    if (isLocalOnlyModel) return;
     if (cloudLocked) return showCloudSignIn();
     snapshotDraftBeforeOptionChange();
     setExecutionTarget("cloud");
     setCloudPicked(true);
     setUserPickedEnvironment({ target: "cloud" });
-  }, [cloudLocked, setUserPickedEnvironment, snapshotDraftBeforeOptionChange]);
+  }, [cloudLocked, isLocalOnlyModel, setUserPickedEnvironment, snapshotDraftBeforeOptionChange]);
   const handleSelectProvider = useCallback(
     (provider: SystemEnvironmentProvider, hostId: string | null) => {
       if (selectionScope === "new-thread" && executionTarget === "cloud") reportCloudChoice("picked_local", cloudChoiceReason);
@@ -1607,21 +1718,48 @@ export function NewThreadComposer({
   const isUploadingRef = useRef(false);
   const isCopyingAttachmentsRef = useRef(false);
   const isSubmittingRef = useRef(false);
+  // The prompt being sent. Leaving its page empties the box, so what is typed next never joins it, and sets this to null.
+  const sendingDraftRef = useRef<PromptDraftState | null>(null);
+  const clearSentDraft = promptDraft.clearIfCurrentMatches;
+  useLayoutEffect(
+    () => () => {
+      const sending = isSubmittingRef.current && sendingDraftRef.current;
+      if (sending && clearSentDraft(sending)) sendingDraftRef.current = null;
+    },
+    [clearSentDraft, visit],
+  );
   const uploadPromptAttachment = useUploadPromptAttachment();
   const uploadTargetKey = `${projectId}\0${promptDraft.storageKey}`;
   const currentUploadTargetRef = useRef(uploadTargetKey);
   useEffect(() => {
     currentUploadTargetRef.current = uploadTargetKey;
   }, [uploadTargetKey]);
+  const { offer: offerStorage, config: tooBig } = useTooBigFiles({
+    draft: promptDraft.storageKey,
+    projectId,
+    agent: selectedProviderId,
+    cloud: executionTarget === "cloud" && !landsOnVps,
+    add: promptDraft.addAttachment,
+  });
   const handleAttachFiles = useCallback(
-    async (files: File[]) => {
-      if (!projectId || files.length === 0 || isUploadingRef.current) return;
+    async (attached: File[]) => {
+      if (!projectId || attached.length === 0 || isUploadingRef.current) return;
       const capturedTarget = `${projectId}\0${promptDraft.storageKey}`;
-      setComposerError(null);
-      isUploadingRef.current = true;
-      setIsUploading(true);
-      try {
-        for (const file of files) {
+      const files = await runWithBusyFlag(isUploadingRef, setIsUploading, () =>
+        shrinkBigImages(attached),
+      );
+      if (currentUploadTargetRef.current !== capturedTarget) return;
+      const refused = files.flatMap((file) => {
+        const limit = limitPassed(file);
+        return limit === null || offerStorage?.(file)
+          ? []
+          : [`${file.name}: ${tooBigReason(limit, offerStorage)}`];
+      });
+      setComposerError(refused.length > 0 ? refused.join(". ") : null);
+      const fitting = files.filter((file) => limitPassed(file) === null);
+      if (fitting.length === 0) return;
+      await runWithBusyFlag(isUploadingRef, setIsUploading, async () => {
+        for (const file of fitting) {
           try {
             const uploaded = await uploadPromptAttachment.mutateAsync({
               projectId,
@@ -1632,21 +1770,15 @@ export function NewThreadComposer({
           } catch (error) {
             if (currentUploadTargetRef.current === capturedTarget) {
               setComposerError(
-                getMutationErrorMessage({
-                  error,
-                  fallbackMessage: "Attachment upload failed",
-                }),
+                getUploadErrorMessage(error, "Attachment upload failed"),
               );
             }
             break;
           }
         }
-      } finally {
-        isUploadingRef.current = false;
-        setIsUploading(false);
-      }
+      });
     },
-    [projectId, promptDraft, uploadPromptAttachment],
+    [offerStorage, projectId, promptDraft, setComposerError, setIsUploading, uploadPromptAttachment],
   );
   const handleProjectChange = useCallback(
     async (nextProjectId: string | null) => {
@@ -1662,36 +1794,42 @@ export function NewThreadComposer({
       const attachmentPaths = getProjectStoredPromptAttachmentPaths(
         promptDraft.getCurrent().attachments,
       );
-      isCopyingAttachmentsRef.current = true;
-      setIsCopyingAttachments(true);
-      try {
-        if (attachmentPaths.length > 0) {
-          setComposerError(null);
-          try {
-            await sdk.projects.attachments.copy({
-              projectId: nextValue,
-              sourceProjectId: projectId,
-              paths: attachmentPaths,
-            });
-          } catch (error) {
-            setComposerError(
-              getMutationErrorMessage({
-                error,
-                fallbackMessage:
-                  "Attachments could not be moved to the selected project",
-              }),
-            );
-            return;
+      await runWithBusyFlag(
+        isCopyingAttachmentsRef,
+        setIsCopyingAttachments,
+        async () => {
+          if (attachmentPaths.length > 0) {
+            setComposerError(null);
+            try {
+              await sdk.projects.attachments.copy({
+                projectId: nextValue,
+                sourceProjectId: projectId,
+                paths: attachmentPaths,
+              });
+            } catch (error) {
+              setComposerError(
+                getMutationErrorMessage({
+                  error,
+                  fallbackMessage:
+                    "Attachments could not be moved to the selected project",
+                }),
+              );
+              return;
+            }
           }
-        }
-        snapshotDraftBeforeOptionChange();
-        await onProjectChange(nextValue);
-      } finally {
-        isCopyingAttachmentsRef.current = false;
-        setIsCopyingAttachments(false);
-      }
+          snapshotDraftBeforeOptionChange();
+          await onProjectChange(nextValue);
+        },
+      );
     },
-    [onProjectChange, projectId, promptDraft, snapshotDraftBeforeOptionChange],
+    [
+      onProjectChange,
+      projectId,
+      promptDraft,
+      setComposerError,
+      setIsCopyingAttachments,
+      snapshotDraftBeforeOptionChange,
+    ],
   );
 
   const reuseEnvironmentId =
@@ -1703,14 +1841,6 @@ export function NewThreadComposer({
   const panelThreadId = resolvePanelThreadId(
     reuseEnvironmentId,
     reuseThreadOptions,
-  );
-  const promptMentions = usePromptMentions(
-    isProjectless ? undefined : projectId,
-    {
-      environmentId: reuseEnvironmentId,
-      hostId: projectHostId,
-      threadStorageThreadId: panelThreadId ?? undefined,
-    },
   );
   const defaultMentionLinkResolver = useCallback<PromptMentionLinkResolver>(
     (resource) => {
@@ -1731,34 +1861,21 @@ export function NewThreadComposer({
     },
     [navigate, projectId],
   );
-  const [commandQuery, setCommandQuery] = useState<string | null>(null);
-  const [hasComposerFocused, setHasComposerFocused] = useState(false);
-  const handleEditorFocus = useCallback(() => {
-    setHasComposerFocused(true);
-  }, []);
-  const providerPromptActions = useMemo(
-    () => buildProviderPromptActionProps(selectedProviderComposerActions),
-    [selectedProviderComposerActions],
-  );
-  const promptActions = useMemo(
-    () => withAppPromptActions(providerPromptActions.promptActions),
-    [providerPromptActions.promptActions],
-  );
-  const commandSuggestions = useCommandSuggestions({
+  const { typeaheadConfig, promptActions } = useComposerTypeahead({
     projectId,
+    hasMentionsProject: !isProjectless,
     providerId: selectedProviderId,
     commandScope: "new-thread",
-    skillsTrigger: providerPromptActions.skillsTrigger,
-    promptActions,
     environmentId: reuseEnvironmentId,
     hostId: projectHostId,
-    query: commandQuery,
-    composerFocused: hasComposerFocused,
+    threadStorageThreadId: panelThreadId ?? undefined,
+    selectedProviderComposerActions,
+    resolveMentionLink: defaultMentionLinkResolver,
   });
   const promptHistoryEnabled = usePromptHistoryEnabled();
   const { data: projectPromptHistory = [] } = useProjectPromptHistory(
     projectId,
-    { enabled: promptHistoryEnabled && sidebarNavigationSettled },
+    { enabled: isPaneVisible && promptHistoryEnabled && sidebarNavigationSettled },
   );
   const promptHistoryDrafts = useMemo(
     () => promptHistoryEntriesToDrafts(projectPromptHistory),
@@ -1896,7 +2013,10 @@ export function NewThreadComposer({
         ?? (agyState === "signed_out" ? "Connect Antigravity to send in Cloud"
         : agyState === "checking" ? "Checking Antigravity…"
         : agyState === "unavailable" ? "Couldn't check Antigravity"
-        : claudeMissing ? "Connect Claude Code to send in Cloud"
+        : claudeGate.reason ? claudeGate.reason
+        : claudeGate.checking ? "Checking Claude Code…"
+        : codexMissing ? "Connect Codex to send in Cloud"
+        : cloudroomSignedOut ? "Sign in to use Cloudroom Agent"
         : cloudQueue ? (cloudQueue.regionBlocked ? "Cloud isn't available in your region yet" : "You're in the cloud queue")
         // Until the project list loads, the pick may be a removed project, even one the saved copy of the list
         // still shows: it would fail as "Project not found", then quietly turn into no project (#1347).
@@ -1911,7 +2031,8 @@ export function NewThreadComposer({
             : promptInput.length === 0
               ? "Type a message first"
               : null))
-    : localSubmitDisabledReason;
+    : (claudeGate.reason ??
+        (cloudroomSignedOut ? "Sign in to use Cloudroom Agent" : localSubmitDisabledReason));
   const seededMachine =
     seed?.executionTarget !== undefined || seed?.environment !== undefined;
   // A Local pick counts only when Cloud could have taken the thread.
@@ -1953,7 +2074,7 @@ export function NewThreadComposer({
         reasoningLevel,
         permissionMode: executionTarget === "cloud" ? "full" : permissionMode,
         ...(executionTarget === "cloud"
-          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}) }
+          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(reasoningLevelIsModelDefault ? { modelDefaultReasoning: true as const } : {}), ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}), ...(cloudEnvironmentId ? { cloudEnvironmentId } : {}) }
           : supportsServiceTier && serviceTier
             ? { serviceTier }
             : {}),
@@ -1968,50 +2089,62 @@ export function NewThreadComposer({
           : { sendAt: submitOptions.sendAt }),
         ...(pluginSubmission === undefined ? {} : { pluginSubmission }),
       };
-      if (executionTarget === "cloud")
-        request.requestId = await cloudroomRequestId(
-          promptDraft.storageKey,
-          request,
-        );
+      const cloudRequest =
+        executionTarget === "cloud"
+          ? await cloudroomRequestId(promptDraft.storageKey, request)
+          : undefined;
+      if (cloudRequest) request.requestId = cloudRequest.requestId;
       const submittedPickRevision = pickRevisionRef.current;
-      isSubmittingRef.current = true;
-      setIsSubmitting(true);
+      const shouldPersistLocalProviderEnv =
+        pickedEnvironment?.target === "local" &&
+        parseEnvironmentValue(effectiveEnvironmentValue)?.type === "provider";
+      const nextStoredMachineId = providerHostId ?? "";
       setComposerError(null);
-      try {
-        await onSubmit(request);
-        promptDraft.clearIfCurrentMatches(submittedDraft);
-        if (executionTarget === "cloud")
-          clearCloudroomRequestId(promptDraft.storageKey);
-        clearReuseEnvironment();
-        if (selectionScope === "new-thread") {
-          saveNewThreadMachine(projectId, seededMachine, storedExecutionTarget, executionTarget, pickedLocal);
-        }
-        if (pickRevisionRef.current === submittedPickRevision) {
-          setUserPickedEnvironment(null);
-          if (selectionScope === "new-thread") {
-            if (
-              pickedEnvironment?.target === "local" &&
-              parseEnvironmentValue(effectiveEnvironmentValue)?.type === "provider"
-            ) {
-              setCreationEnvironmentSelectionValue(effectiveEnvironmentValue);
-              setStoredMachineId(providerHostId ?? "");
-            }
-            setExecutionTarget(startingExecutionTarget(true, projectId));
-            setCloudPicked(false);
+      await runWithBusyFlag(isSubmittingRef, setIsSubmitting, async () => {
+        try {
+          if (!(await checkUncensoredBeforeSubmit())) {
+            return;
           }
+          sendingDraftRef.current = submittedDraft;
+          await onSubmit(request);
+          promptDraft.clearIfCurrentMatches(submittedDraft);
+          dropFailedUploads(promptDraft.storageKey);
+          if (executionTarget === "cloud")
+            clearCloudroomRequestId(promptDraft.storageKey);
+          if (selectionScope === "new-thread") {
+            saveNewThreadMachine(projectId, seededMachine, storedExecutionTarget, executionTarget, pickedLocal);
+          }
+          if (pickRevisionRef.current === submittedPickRevision) {
+            clearReuseEnvironment();
+            setUserPickedEnvironment(null);
+            if (selectionScope === "new-thread") {
+              if (shouldPersistLocalProviderEnv) {
+                setCreationEnvironmentSelectionValue(effectiveEnvironmentValue);
+                setStoredMachineId(nextStoredMachineId);
+              }
+              setExecutionTarget(startingExecutionTarget(true, projectId));
+              setCloudPicked(false);
+            }
+          }
+        } catch (submitError) {
+          if (sendingDraftRef.current === null) {
+            // Back into an empty box; over a newer prompt it waits in the notice above.
+            promptDraft.restoreIfEmpty(submittedDraft);
+            promptDraft.restoreFailedSend(submittedDraft, {
+              cleared: true,
+              refused: isDefiniteRejection(submitError),
+              request: cloudRequest?.entry,
+            });
+          }
+          setComposerError(
+            getMutationErrorMessage({
+              error: submitError,
+              fallbackMessage: "Failed to create thread. Your prompt is saved.",
+            }),
+          );
+          throw submitError;
         }
-      } catch (submitError) {
-        setComposerError(
-          getMutationErrorMessage({
-            error: submitError,
-            fallbackMessage: "Failed to create thread. Your prompt is saved.",
-          }),
-        );
-        throw submitError;
-      } finally {
-        isSubmittingRef.current = false;
-        setIsSubmitting(false);
-      }
+      });
     },
     [
       clearReuseEnvironment,
@@ -2023,6 +2156,7 @@ export function NewThreadComposer({
       projectId,
       promptDraft,
       reasoningLevel,
+      reasoningLevelIsModelDefault,
       seededExecutionInputSources,
       selectionScope,
       submitDisabledReason,
@@ -2034,6 +2168,7 @@ export function NewThreadComposer({
       supportsServiceTier,
       cloudFastSupported,
       cloudBaseBranch,
+      cloudEnvironmentId,
       vpsConnected,
       wantedCloudTarget,
       seededMachine,
@@ -2042,9 +2177,12 @@ export function NewThreadComposer({
       pickedEnvironment,
       effectiveEnvironmentValue,
       providerHostId,
+      setComposerError,
       setCreationEnvironmentSelectionValue,
+      setIsSubmitting,
       setStoredMachineId,
       setUserPickedEnvironment,
+      checkUncensoredBeforeSubmit,
     ],
   );
 
@@ -2071,10 +2209,28 @@ export function NewThreadComposer({
     snapshotDraftBeforeOptionChange,
   );
   const codexOffered = providerOptions.some((option) => option.value === "codex");
+  const cloudroomOffered = providerOptions.some((option) => option.value === "cloudroom-agent");
+  const claudeOffered = providerOptions.some((option) => option.value === "claude-code");
+  // Not in plugins' own forms, nor where Uncensored can't run.
+  const offerDeepSeek =
+    selectionScope === "new-thread" &&
+    providerOptions.some((option) => option.value === UNCENSORED_AGENT_ID) &&
+    (!cloudKnown || cloudHarness(cloudConnection.data, UNCENSORED_AGENT_ID) !== undefined);
   const switchToCodex = useCallback(() => {
-    reportCloudChoice("switched_agent", "claude_not_connected");
+    if (executionTarget === "cloud") {
+      reportCloudChoice("switched_agent", "claude_not_connected");
+    }
     handleProviderChange("codex");
+  }, [executionTarget, handleProviderChange]);
+  const switchToCloudroom = useCallback(() => {
+    handleProviderChange("cloudroom-agent");
   }, [handleProviderChange]);
+  const switchToClaude = useCallback(() => {
+    if (codexMissing) {
+      reportCloudChoice("switched_agent", "codex_not_connected");
+    }
+    handleProviderChange("claude-code");
+  }, [codexMissing, handleProviderChange]);
   const handleModelChange = useDraftPreservingOptionChange(
     selectedModel,
     setSelectedModel,
@@ -2114,6 +2270,7 @@ export function NewThreadComposer({
       const disabledReason = options.blockedReason ?? submitDisabledReason;
       return (
         <PromptDraftContextsContext.Provider value={currentDraft.contexts}>
+        <FailedMessageNotice storageKey={promptDraft.storageKey} />
         <NewThreadPromptBox
           id={options.id}
           focusRequest={promptBoxFocusRequest}
@@ -2141,28 +2298,11 @@ export function NewThreadComposer({
             onSelectEntry: promptDraft.setDraft,
             resetKey: projectId,
           }}
-          typeahead={{
-            mention: {
-              triggers: promptMentions.triggers,
-              results: promptMentions.results,
-              isLoading: promptMentions.isLoading,
-              isError: promptMentions.isError,
-              onQueryChange: promptMentions.setQuery,
-              resolveLink:
-                options.resolveMentionLink ?? defaultMentionLinkResolver,
-            },
-            command: {
-              trigger: commandSuggestions.trigger,
-              suggestions: commandSuggestions.suggestions,
-              isLoading: commandSuggestions.isLoading,
-              isError: commandSuggestions.isError,
-              hasMore: commandSuggestions.hasMore,
-              isLoadingMore: commandSuggestions.isLoadingMore,
-              loadMore: commandSuggestions.loadMore,
-              onQueryChange: setCommandQuery,
-              onEditorFocus: handleEditorFocus,
-            },
-          }}
+          typeahead={
+            options.resolveMentionLink
+              ? { ...typeaheadConfig, resolveLink: options.resolveMentionLink }
+              : typeaheadConfig
+          }
           attachments={{
             items: promptDraft.attachments,
             projectId,
@@ -2170,17 +2310,23 @@ export function NewThreadComposer({
             onRemove: promptDraft.removeAttachment,
             isAttaching: isUploading || isCopyingAttachments,
             error: composerError,
+            tooBig,
           }}
           promptActions={promptActions}
           modeConfig={{
             environment: {
               cloud: {
                 selected: executionTarget === "cloud" && !landsOnVps,
-                unavailableReason: null,
+                unavailableReason: isLocalOnlyModel ? "This model requires a Local thread" : null,
                 ...(cloudLocked ? { note: CLOUD_LOCKED_REASON } : {}),
-                onSelect: () => {
+                // A fork stays in its source thread's environment, so it has none to pick.
+                ...(locks.baseBranch ? {} : { environments: cloudEnvironments, environment: cloudEnvironment }),
+                onSelect: (environmentId) => {
+                  if (isLocalOnlyModel) return;
                   selectCloudTarget();
                   if (!cloudLocked) {
+                    // Plain Cloud with no match to override stays unpicked, so the next project still gets its own.
+                    if (environmentId !== undefined) setPickedCloudEnvironmentId(environmentId ?? (matchedCloudEnvironment ? null : undefined));
                     if (vpsConnected) pickCloudTarget("cloud");
                     else setCloudTarget("cloud");
                   }
@@ -2195,6 +2341,7 @@ export function NewThreadComposer({
                           : `${vps.data.name?.split(".")[0] ?? "VPS"} · ${vpsSummary(vps.data)}`,
                         onSelect: () => {
                           selectCloudTarget();
+                          setPickedCloudEnvironmentId(undefined);
                           pickCloudTarget("vps");
                         },
                       },
@@ -2202,7 +2349,7 @@ export function NewThreadComposer({
                   : {}),
                 onAddMachine: () => navigate(getSettingsRoutePath("machines")),
               },
-              ...(executionTarget === "local" && !cloudLocked && !environmentLocked && cloudCanRunHarness(selectedProviderId)
+              ...(executionTarget === "local" && !cloudLocked && !isLocalOnlyModel && !environmentLocked && cloudCanRunHarness(selectedProviderId)
                 ? { hint: <TryCloudHint draftLength={promptDraft.text.trim().length} github={cloudBranchPickerShown} onUseCloud={selectCloudTarget} /> }
                 : {}),
               value: effectiveEnvironmentValue,
@@ -2345,7 +2492,35 @@ export function NewThreadComposer({
               ),
             header: claudeMissing ? (
               <>
-                <CloudClaudeStrip onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null} />
+                <CloudClaudeStrip
+                  target={executionTarget}
+                  hostId={
+                    executionTarget === "local"
+                      ? executionOptionsRouting.hostId
+                      : undefined
+                  }
+                  environmentId={
+                    executionTarget === "local"
+                      ? executionOptionsRouting.environmentId
+                      : undefined
+                  }
+                  needsInstall={claudeGate.needsInstall}
+                  onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null}
+                  onSwitchToCloudroom={cloudroomOffered && !locks.provider ? switchToCloudroom : null}
+                />
+                {options.header}
+              </>
+            ) : cloudroomSignedOut ? (
+              <>
+                <CloudroomSignInStrip
+                  onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null}
+                  onSwitchToClaude={claudeOffered && !locks.provider ? switchToClaude : null}
+                />
+                {options.header}
+              </>
+            ) : codexMissing ? (
+              <>
+                <CloudCodexStrip onSwitchToClaude={claudeOffered && !locks.provider ? switchToClaude : null} />
                 {options.header}
               </>
             ) : options.header,
@@ -2366,6 +2541,7 @@ export function NewThreadComposer({
           }}
           execution={{
             providerRouting: executionOptionsRouting,
+            hideLocalOnly: macIsOff(),
             provider: {
               options: providerOptions,
               selectedId: selectedProviderId,
@@ -2397,6 +2573,7 @@ export function NewThreadComposer({
             },
             selectModel: locks.provider ? undefined : handleSelectModel,
           }}
+          offerDeepSeek={offerDeepSeek}
         />
         </PromptDraftContextsContext.Provider>
       );
@@ -2405,18 +2582,17 @@ export function NewThreadComposer({
       executionTarget,
       selectCloudTarget,
       cloudLocked,
+      isLocalOnlyModel,
       activeModel,
       composerError,
-      commandSuggestions,
+      setComposerError,
       currentDraft,
       draftStorage,
-      defaultMentionLinkResolver,
       effectiveEnvironmentValue,
       environmentProviders,
       environmentProvidersByHostId,
       executionOptionsRouting,
       handleAttachFiles,
-      handleEditorFocus,
       handleModelChange,
       handleProjectChange,
       handleProviderChange,
@@ -2446,8 +2622,9 @@ export function NewThreadComposer({
       promptBoxFocusRequest,
       promptDraft,
       promptHistoryDrafts,
-      promptMentions,
       pluginComposerHost,
+      tooBig,
+      typeaheadConfig,
       providerOptions,
       reasoningLevel,
       availableReasoningOptions,
@@ -2464,8 +2641,16 @@ export function NewThreadComposer({
       submitDisabledReason,
       cloudBlockedReason, agyNeedsLogin, agyState,
       claudeMissing,
+      codexMissing,
+      claudeGate.needsInstall,
+      cloudroomSignedOut,
       codexOffered,
+      cloudroomOffered,
+      claudeOffered,
+      offerDeepSeek,
       switchToCodex,
+      switchToCloudroom,
+      switchToClaude,
       cloudQueue,
       cloudCapacity,
       cloudLimit,
@@ -2478,6 +2663,9 @@ export function NewThreadComposer({
       cloudBranchPickerShown,
       gitlabProject,
       cloudBaseBranch,
+      cloudEnvironment,
+      cloudEnvironments,
+      matchedCloudEnvironment,
       vps.data,
       vpsBusy,
       vpsConnected,
@@ -2493,45 +2681,54 @@ export function NewThreadComposer({
   );
 
   return (
-    <NewThreadComposerStateRenderer
-      render={children}
-      state={{
-        // The Claude strip in the prompt box already offers Connect.
-        connectionFooter: !claudeMissing && providerOptions.some((provider) => CONNECT_AGENT_IDS.includes(provider.value)) ? (
-          <ConnectAgentsButton
-            target={executionTarget}
-            hostId={executionOptionsRouting.hostId}
-            environmentId={executionOptionsRouting.environmentId}
-            primaryHostId={primaryHostId}
-            providerIds={providerOptions.map((provider) => provider.value)}
-            selectedProviderId={selectedProviderId}
-          />
-        ) : null,
-        projectId,
-        isProjectless,
-        projects,
-        sidebarNavigation: sidebarNavigationQuery.data,
-        sidebarNavigationError: sidebarNavigationQuery.isError,
-        currentProject,
-        projectSources,
-        connectedHostIds,
-        primaryHostId,
-        parsedEnvironment,
-        projectHostId,
-        panelThreadId,
-        selectedProviderId,
-        promptDraft,
-        focusPromptBox,
-        pluginComposerHost,
-        textEffects,
-        isSubmitting,
-        seedEnvironmentSelectionValue,
-        setEnvironmentSelectionValue: changeEnvironment,
-        setProviderModelReasoning,
-        setPermissionMode,
-        setServiceTier,
-        renderPromptBox,
-      }}
-    />
+    <>
+      <NewThreadComposerStateRenderer
+        render={children}
+        state={{
+          // The Claude strip in the prompt box already offers Connect.
+          connectionFooter: !claudeMissing && !codexMissing && providerOptions.some((provider) => CONNECT_AGENT_IDS.includes(provider.value)) ? (
+            <ConnectAgentsButton
+              target={executionTarget}
+              hostId={executionOptionsRouting.hostId}
+              environmentId={executionOptionsRouting.environmentId}
+              primaryHostId={primaryHostId}
+              providerIds={providerOptions.map((provider) => provider.value)}
+              selectedProviderId={selectedProviderId}
+            />
+          ) : null,
+          projectId,
+          isProjectless,
+          projects,
+          sidebarNavigation: sidebarNavigationQuery.data,
+          sidebarNavigationError: sidebarNavigationQuery.isError,
+          currentProject,
+          projectSources,
+          connectedHostIds,
+          primaryHostId,
+          parsedEnvironment,
+          projectHostId,
+          panelThreadId,
+          selectedProviderId,
+          promptDraft,
+          focusPromptBox,
+          pluginComposerHost,
+          textEffects,
+          isSubmitting,
+          seedEnvironmentSelectionValue,
+          setEnvironmentSelectionValue: changeEnvironment,
+          setProviderModelReasoning,
+          setPermissionMode,
+          setServiceTier,
+          renderPromptBox,
+        }}
+      />
+      <UncensoredGateDialog
+        gate={uncensoredGate}
+        inRouter
+        onClose={() => setUncensoredGate(null)}
+        onGateChange={setUncensoredGate}
+        onConfirmed={() => setUncensoredGate(null)}
+      />
+    </>
   );
 }

@@ -2,8 +2,8 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ProjectBranchesResponse } from "@cloudroom/server-contract";
-import { readProjectBranchOptions } from "@/lib/project-branch-options";
-import { sdk } from "@/lib/sdk";
+import { readProjectBranchOptions } from "@/lib/threads/branches";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { usePluginBranches } from "./usePluginBranchPickerState";
@@ -23,11 +23,11 @@ vi.mock("@/hooks/queries/sidebar-navigation-query", () => ({
   }),
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { projects: { branches: vi.fn() } },
 }));
 
-vi.mock("@/lib/project-branch-options", () => ({
+vi.mock("@/lib/threads/branches", () => ({
   readProjectBranchOptions: vi.fn(),
 }));
 

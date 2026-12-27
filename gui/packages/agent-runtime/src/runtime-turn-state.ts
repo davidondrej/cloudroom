@@ -1,102 +1,72 @@
-import type { ThreadEvent } from "@cloudroom/domain";
-import { requireThreadEventScopeTurnId } from "@cloudroom/domain";
-
-interface PendingActiveTurnWaiter {
-  resolve: (turnId: string | null) => void;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface WaitForActiveTurnStateArgs {
-  threadId: string;
-  timeoutMs: number;
-}
+import {
+  requireThreadEventScopeTurnId,
+  type ThreadEvent,
+} from "@cloudroom/domain";
+import { KeyedWaiterRegistry } from "./runtime/waiter-queue.js";
 
 export class RuntimeTurnState {
-  private readonly activeTurnIdByThreadId = new Map<string, string>();
-  private readonly activeTurnWaitersByThreadId = new Map<
-    string,
-    Set<PendingActiveTurnWaiter>
-  >();
+  private readonly activeTurns = new Map<string, string>();
+  private readonly waiters = new KeyedWaiterRegistry<string | null>();
 
   clear(): void {
-    this.activeTurnIdByThreadId.clear();
-    for (const threadId of [...this.activeTurnWaitersByThreadId.keys()]) {
-      this.resolveWaiters(threadId, null);
-    }
+    this.activeTurns.clear();
+    this.waiters.settleAll(null);
   }
 
   clearThread(threadId: string): void {
-    this.activeTurnIdByThreadId.delete(threadId);
-    this.resolveWaiters(threadId, null);
+    this.activeTurns.delete(threadId);
+    this.waiters.settleKey(threadId, () => null);
   }
 
   getActiveTurnId(threadId: string): string | null {
-    return this.activeTurnIdByThreadId.get(threadId) ?? null;
+    return this.activeTurns.get(threadId) ?? null;
   }
 
   getActiveThreadIds(): string[] {
-    return [...this.activeTurnIdByThreadId.keys()];
+    return Array.from(this.activeTurns.keys());
   }
 
-  waitForActiveTurn(args: WaitForActiveTurnStateArgs): Promise<string | null> {
-    const activeTurnId = this.activeTurnIdByThreadId.get(args.threadId);
-    if (activeTurnId !== undefined) {
-      return Promise.resolve(activeTurnId);
-    }
-
-    return new Promise((resolve) => {
-      const waiters =
-        this.activeTurnWaitersByThreadId.get(args.threadId) ??
-        new Set<PendingActiveTurnWaiter>();
-      this.activeTurnWaitersByThreadId.set(args.threadId, waiters);
-      const waiter: PendingActiveTurnWaiter = {
-        resolve,
-        timeout: setTimeout(() => {
-          waiters.delete(waiter);
-          if (waiters.size === 0) {
-            this.activeTurnWaitersByThreadId.delete(args.threadId);
-          }
-          resolve(null);
-        }, args.timeoutMs),
-      };
-      waiters.add(waiter);
-    });
+  waitForActiveTurn({
+    threadId,
+    timeoutMs,
+  }: {
+    threadId: string;
+    timeoutMs: number;
+  }): Promise<string | null> {
+    const current = this.activeTurns.get(threadId);
+    return current !== undefined
+      ? Promise.resolve(current)
+      : this.waiters.enqueue(threadId, timeoutMs, null, undefined);
   }
 
   observe(event: ThreadEvent): void {
-    if (event.type === "turn/started") {
-      if (event.parentToolCallId) {
+    switch (event.type) {
+      case "turn/started":
+        this.recordTurnStarted(event);
         return;
-      }
-      const turnId = requireThreadEventScopeTurnId({
-        type: event.type,
-        scope: event.scope,
-      });
-      this.activeTurnIdByThreadId.set(event.threadId, turnId);
-      this.resolveWaiters(event.threadId, turnId);
-      return;
-    }
-
-    if (event.type === "turn/completed") {
-      const turnId = requireThreadEventScopeTurnId({
-        type: event.type,
-        scope: event.scope,
-      });
-      if (this.activeTurnIdByThreadId.get(event.threadId) === turnId) {
-        this.activeTurnIdByThreadId.delete(event.threadId);
-      }
+      case "turn/completed":
+        this.recordTurnCompleted(event);
+        return;
+      default:
+        return;
     }
   }
 
-  private resolveWaiters(threadId: string, turnId: string | null): void {
-    const waiters = this.activeTurnWaitersByThreadId.get(threadId);
-    if (!waiters) {
-      return;
-    }
-    this.activeTurnWaitersByThreadId.delete(threadId);
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timeout);
-      waiter.resolve(turnId);
+  private recordTurnStarted(
+    event: Extract<ThreadEvent, { type: "turn/started" }>,
+  ): void {
+    if (event.parentToolCallId) return;
+    const turnId = requireThreadEventScopeTurnId(event);
+    this.activeTurns.set(event.threadId, turnId);
+    this.waiters.settleKey(event.threadId, () => turnId);
+  }
+
+  private recordTurnCompleted(
+    event: Extract<ThreadEvent, { type: "turn/completed" }>,
+  ): void {
+    const turnId = requireThreadEventScopeTurnId(event);
+    if (this.activeTurns.get(event.threadId) === turnId) {
+      this.activeTurns.delete(event.threadId);
     }
   }
 }

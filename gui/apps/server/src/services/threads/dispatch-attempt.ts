@@ -12,13 +12,16 @@ import {
   getEnvironment,
   getThread,
   isThreadQueueAutoSendPaused,
+  listQueuedThreadMessages,
   listRunningThreads,
   type ClaimedQueuedThreadMessageRow,
+  type DbQueryConnection,
   type DbTransaction,
   type QueuedThreadMessageRow,
   type RunningThreadRow,
 } from "@cloudroom/db";
 import {
+  isStandaloneBuiltinCompactCommand,
   promptInputSchema,
   type ClientTurnRequestId,
   type PromptInput,
@@ -37,12 +40,13 @@ import { startedOnBehalfOfSchema } from "@cloudroom/server-contract";
 import type {
   MessageDispatchHookContext,
   PluginDispatchEnvironmentIntent,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { requirePublicProject } from "../lib/entity-lookup.js";
 import { isHostUnavailableApiError } from "../hosts/online-rpc.js";
+import { isCommandTimeoutError } from "../lib/error-log-fields.js";
 import {
   goneThreadEnvironmentDetails,
   throwThreadNotWritable,
@@ -63,12 +67,15 @@ import {
   holdUnconfirmedQueuedMessage,
   recordQueuedMessageWait,
   settleQueueRowDispatched,
+  waitsBehindHardQueue,
+  waitsForScheduledStart,
   type QueuedDispatchMessage,
 } from "./queue-waits.js";
 import { applyLoggedThreadLifecycleEventInTransaction } from "./lifecycle-outcome.js";
 import { buildExecutionOptions } from "./thread-commands.js";
-import { getActiveTurnId, isManualCompactionActive } from "./thread-events.js";
+import { isManualCompactionActive } from "./thread-events.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
+import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 import {
   requestThreadProvision,
   scheduleThreadProvisioningAdvance,
@@ -87,7 +94,6 @@ import {
 } from "./thread-runtime-display.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import { isPreStartThreadStatus } from "./thread-status.js";
-import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
   ensureThreadIsWritable,
   resolveMessageSenderThreadId,
@@ -99,7 +105,7 @@ import { restoreInterruptedThreadStartupRequest } from "./thread-provisioning.js
 import { isHardQueueHeld } from "./thread-parent.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
 import { checkRepeatedMessage } from "./repeated-message-guard.js";
-import { failureHold } from "./turn-failed.js";
+import { failureHold, queuedRetryAction } from "./turn-failed.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 
@@ -229,6 +235,8 @@ export type DispatchAttemptSource =
        * and cannot interrupt an interaction the user has not answered.
        */
       sendNow: boolean;
+      /** Added only to what the agent gets, after the dispatch policy approved the message as queued (#4421). */
+      sentTimeNote?: PromptInput;
     };
 
 export interface DispatchAttemptArgs {
@@ -246,7 +254,9 @@ export interface DispatchAttemptArgs {
   /** Retry provenance, when this attempt re-submits a failed turn. */
   retryOf?: TurnRequestRetryMarker;
   /** Gets the turn request's ID when this dispatch creates one. */
-  beforeDispatch?: (requestId?: string) => void;
+  beforeDispatch?: (requestId?: string, status?: Thread["status"]) => void;
+  /** Throws instead of writing a queued row when the message can't start now. */
+  dropIfDeferred?: true;
   origin: ThreadCreateOrigin | null;
   originPluginId: string | null;
   startedOnBehalfOf: StartedOnBehalfOf | null;
@@ -302,12 +312,22 @@ export function resolveDispatchAttemptKind(
  * one that existed before the queue did.
  */
 import { requireNativeThread } from "../cloudroom/commands.js";
+import { isCodexPlanInput } from "../providers/provider-plan-command.js";
 
 export function attemptDispatch(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: DispatchAttemptArgs,
 ): Promise<DispatchAttemptOutcome> {
   requireNativeThread(args.thread);
+  // Compaction is its own turn: joined into a running one, such as a Goal's next turn, it arrives as text (#2640).
+  // So is a Codex /plan: a running Codex turn can't switch to Plan mode (#3077).
+  if (
+    args.payload.mode !== "start" &&
+    (isStandaloneBuiltinCompactCommand(args.payload.input) ||
+      isCodexPlanInput(args.thread.providerId, args.payload.input))
+  ) {
+    args = { ...args, payload: { ...args.payload, mode: "queue-if-active" } };
+  }
   return runDispatchAttempt(deps, args, {
     thread: false,
     host: false,
@@ -355,6 +375,43 @@ async function runDispatchAttempt(
   // recover from, rather than the 409 that used to make a stop a dead end for
   // everything the user lined up behind it.
   ensureThreadIsWritable(thread, true);
+  // A queued retry whose failed turn recovered or moved on doesn't run as a retry (#2636): words the agent never got
+  // go as an ordinary message, and the rest drops, as a retry asked for now is refused (`queuedRetryAction`). Every
+  // re-decision comes back here, so a thread that recovers while a hook decides is caught too. Send now keeps a
+  // retry a retry.
+  const decideRetry = (db: DbQueryConnection) =>
+    args.retryOf !== undefined &&
+    args.source.kind === "drain" &&
+    !args.source.sendNow
+      ? queuedRetryAction(db, {
+          thread,
+          originalRequestId: args.retryOf.requestId,
+          input: payload.input,
+        })
+      : "retry";
+  const retryAction = decideRetry(deps.db);
+  // For this attempt only: a re-decision gets `args` as they came, so it decides the retry again.
+  const retryOf = retryAction === "send" ? undefined : args.retryOf;
+  const queuePayload: QueuedMessagePayload =
+    retryAction === "send" ? { kind: "inline" } : args.queuePayload;
+  const dropRetry = (claimed: ClaimedQueuedThreadMessageRow): DispatchAttemptOutcome => {
+    const dropped = deps.db.transaction(
+      (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
+      { behavior: "immediate" },
+    );
+    if (dropped) {
+      deps.hub.notifyThread(thread.id, ["queue-changed"]);
+      emitPluginMessageCancelled(toThreadQueuedMessage(claimed));
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+    }
+    return { kind: "dispatched" };
+  };
+  if (retryAction === "drop" && args.source.kind === "drain") {
+    return dropRetry(args.source.claimed);
+  }
   if (args.trigger === "user" && args.source.kind === "inline") {
     // Reject what can never deliver while the sender is still listening; a
     // drain has nobody to tell, and its rows were validated when they were queued.
@@ -364,6 +421,13 @@ async function runDispatchAttempt(
       projectId: thread.projectId,
     });
   }
+  // A live caller hears now, not after a busy thread queued its message (#2876).
+  const inlineEnvironment =
+    args.source.kind === "inline" && thread.environmentId !== null
+      ? getEnvironment(deps.db, thread.environmentId)
+      : null;
+  if (inlineEnvironment !== null)
+    assertWorktreeCheckout(deps, inlineEnvironment);
   const senderThreadId = resolveMessageSenderThreadId(deps, {
     ...(payload.senderThreadId !== undefined
       ? { senderThreadId: payload.senderThreadId }
@@ -398,12 +462,11 @@ async function runDispatchAttempt(
     payload,
     args.executionDefaults ?? { threadId: thread.id },
   );
-  const resolvedPayload = resolveExecutionIntoPayload(payload, execution);
   const queuedMessage: QueuedDispatchMessage = {
     input: payload.input,
     execution,
     senderThreadId,
-    payload: args.queuePayload,
+    payload: queuePayload,
     systemNotice: null,
   };
 
@@ -411,6 +474,7 @@ async function runDispatchAttempt(
     waitingOn: QueuedMessageWaitingOn,
     sendAt: number | null,
   ): DispatchAttemptOutcome => {
+    if (args.dropIfDeferred) throw new Error("Dropped instead of queued");
     const entry = recordQueuedMessageWait(deps, {
       thread,
       message: queuedMessage,
@@ -604,25 +668,6 @@ async function runDispatchAttempt(
       continued.reattemptThread = currentThread;
       return;
     }
-    if (
-      currentThread.status === "active" &&
-      resolveDispatchAttemptKind(currentThread, payload.mode) === "join-turn" &&
-      getActiveTurnId(deps, thread.id) === null
-    ) {
-      const outcome = queueInputForStartingTurn(deps, {
-        claimed,
-        input: queuedMessage,
-        threadId: thread.id,
-      });
-      if (outcome.kind === "queued" || outcome.kind === "dispatched") {
-        continued.outcome = outcome;
-        return;
-      }
-      if (outcome.kind === "retry") {
-        continued.reattemptThread = outcome.thread;
-        return;
-      }
-    }
     if (!firstDispatch && isPreStartThreadStatus(thread.status)) {
       continued.outcome = waitOn({ kind: "provisioning" }, null);
       return;
@@ -639,8 +684,8 @@ async function runDispatchAttempt(
       !sendNow &&
       !firstDispatch &&
       attempt === "start-turn" &&
-      args.queuePayload.kind === "inline" &&
-      !args.queuePayload.fromComposer
+      queuePayload.kind === "inline" &&
+      !queuePayload.fromComposer
     ) {
       const repeat = checkRepeatedMessage(deps.db, {
         input: payload.input,
@@ -659,11 +704,46 @@ async function runDispatchAttempt(
       }
     }
 
+    // A scheduled first message starts the thread, even while a drain sends it (#4040).
+    if (
+      !sendNow &&
+      thread.status === "pending" &&
+      waitsForScheduledStart(
+        thread,
+        claimed?.id ?? null,
+        queuePayload.kind === "inline" && queuePayload.fromComposer === true,
+        listQueuedThreadMessages(deps.db, thread.id, { includeClaimed: true }),
+      )
+    ) {
+      continued.outcome = waitOn({ kind: "thread-busy" }, null);
+      return;
+    }
+
+    // Later user messages wait in FIFO order behind a held Hard Queue head; Send now and steer override.
+    if (
+      !sendNow &&
+      attempt === "start-turn" &&
+      waitsBehindHardQueue(
+        {
+          id: claimed?.id ?? null,
+          payloadKind: queuePayload.kind,
+          senderThreadId,
+          systemNotice: null,
+        },
+        listQueuedThreadMessages(deps.db, thread.id, { includeClaimed: true }),
+        () => isHardQueueHeld(deps.db, thread),
+      )
+    ) {
+      continued.outcome = waitOn({ kind: "thread-busy" }, null);
+      return;
+    }
+
     if (firstDispatch) {
       admitted.value = await admitPendingThread(deps, {
         claimed,
-        payload: resolvedPayload,
-        isRetry: args.retryOf !== undefined,
+        execution,
+        payload,
+        isRetry: retryOf !== undefined,
         respectManualStopPause,
         beforeDispatch: args.beforeDispatch,
         startContext: args.startContext ?? retryStartContext,
@@ -704,6 +784,9 @@ async function runDispatchAttempt(
       startedOnBehalfOf: args.startedOnBehalfOf,
       parentThreadId: thread.parentThreadId,
       senderThreadId,
+      fromComposer:
+        args.queuePayload.kind === "inline" &&
+        args.queuePayload.fromComposer === true,
       queuedMessage:
         claimed === null ? null : toThreadQueuedMessage(claimed),
       pluginSubmission: args.pluginSubmission,
@@ -778,11 +861,15 @@ async function runDispatchAttempt(
     return reattempt(afterWait);
   }
   let saving = false;
+  let dropAfterRollback = false;
   let savedRequestId: ClientTurnRequestId | undefined;
   try {
+    const note =
+      args.source.kind === "drain" ? args.source.sentTimeNote : undefined;
     await sendThreadMessage(deps, {
       environment,
-      payload: resolvedPayload,
+      payload: note ? { ...payload, input: [...payload.input, note] } : payload,
+      resolvedExecution: execution,
       thread,
       trigger: args.trigger,
       onStartSettled: (error) => {
@@ -796,18 +883,35 @@ async function runDispatchAttempt(
         ) {
           holdUnconfirmedQueuedMessage(deps, {
             claimed,
+            execution,
             requestId: savedRequestId,
-            retryOf: args.retryOf,
+            retryOf,
           });
         }
       },
-      ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
+      ...(retryOf !== undefined ? { retryOf } : {}),
       ...(claimed !== null && !sendNow ? { queueDelivered: claimed.id } : {}),
       beforeAppendInTransaction: ({ tx, requestId }) => {
         saving = true;
         savedRequestId = requestId;
-        args.beforeDispatch?.(requestId);
-        if (getThread(tx, thread.id)?.status !== thread.status) {
+        // Read once: a retry's own recheck of the thread gets it too.
+        const current = getThread(tx, thread.id);
+        const status = current?.status;
+        args.beforeDispatch?.(requestId, status);
+        // Pi can confirm delivery while the dispatch hooks are running.
+        if (status === thread.status && thread.providerId === "pi" && args.retryOf !== undefined) {
+          const action = decideRetry(tx);
+          if (action !== retryAction) {
+            dropAfterRollback = action === "drop";
+            throw new DispatchThreadStatusChangedError();
+          }
+        }
+        if (
+          status !== thread.status ||
+          (payload.mode !== "start" &&
+            current !== null &&
+            isManualCompactionActive({ db: tx }, current))
+        ) {
           throw new DispatchThreadStatusChangedError();
         }
         if (claimed !== null) {
@@ -822,13 +926,25 @@ async function runDispatchAttempt(
   } catch (error) {
     // The host dropped during the send's host reads, before anything was
     // saved (#1283). Decide once more: a host still away queues the message
-    // for its reconnect, and one already back gets it now.
-    if (!saving && isHostUnavailableApiError(error)) {
-      if (!reattempted.host) {
+    // for its reconnect, and one already back gets it now. A host that only
+    // timed out is still there, so reading it again would just wait again.
+    const timedOut = !saving && isCommandTimeoutError(error);
+    if (timedOut || (!saving && isHostUnavailableApiError(error))) {
+      if (!timedOut && !reattempted.host) {
         return reattempt(getThread(deps.db, thread.id), "host");
       }
       // A drain keeps its row, so only a listening sender hears "not queued".
       if (args.source.kind !== "inline") throw error;
+      // A running agent gets it after its turn, like any message queued
+      // behind it: nothing was saved or sent, so it sends once (#3493). An
+      // archived, deleted or teleported thread refuses it as a re-decision does.
+      const current = getThread(deps.db, thread.id);
+      if (current?.status === "active" && payload.mode !== "start") {
+        ensureLocalDispatchAllowed(deps, thread.id);
+        ensureThreadIsWritable(current, true);
+        return waitOn({ kind: "thread-busy" }, null);
+      }
+      if (timedOut) throw error;
       const host =
         dispatchEnvironmentAndHost(deps, thread.environmentId).host?.name ??
         "the host";
@@ -842,6 +958,7 @@ async function runDispatchAttempt(
     if (!(error instanceof DispatchThreadStatusChangedError)) {
       throw error;
     }
+    if (claimed && dropAfterRollback) return dropRetry(claimed);
     return reattempt(getThread(deps.db, thread.id));
   }
   if (claimed !== null) {
@@ -896,6 +1013,7 @@ function consumeClaimedRow(
 
 interface AdmitPendingThreadArgs {
   claimed: ClaimedQueuedThreadMessageRow | null;
+  execution: ResolvedThreadExecutionOptions;
   isRetry: boolean;
   payload: SendMessageRequest & { inputGroups?: PromptInput[][] };
   respectManualStopPause: boolean;
@@ -953,9 +1071,7 @@ async function admitPendingThread(
       `Thread ${args.thread.id} is pending but has no start context to dispatch`,
     );
   }
-  const execution = await buildExecutionOptions(deps, args.payload, {
-    threadId: args.thread.id,
-  });
+  const { execution } = args;
   let startingThread: Thread;
   let cancelledRetries: QueuedThreadMessageRow[];
   const notifications = new NotificationBuffer();
@@ -1074,30 +1190,4 @@ async function launchAdmittedThread(
     settleQueueRowDispatched({ row: claimedRow });
   }
   scheduleThreadProvisioningAdvance(deps, startingThread.id);
-}
-
-/**
- * Writes the resolved execution tuple back onto the request the executor will
- * run, as EXPLICIT fields rather than leaving it to be re-derived, so the
- * executor's own `buildExecutionOptions` is idempotent — the same trick the
- * queue drain has always used to replay a frozen tuple.
- */
-function resolveExecutionIntoPayload(
-  payload: SendMessageRequest & { inputGroups?: PromptInput[][] },
-  execution: ResolvedThreadExecutionOptions,
-): SendMessageRequest & { inputGroups?: PromptInput[][] } {
-  return {
-    ...payload,
-    model: execution.model,
-    reasoningLevel: execution.reasoningLevel,
-    serviceTier: execution.serviceTier,
-    permissionMode: execution.permissionMode,
-    executionInputSources: {
-      ...(payload.executionInputSources ?? {}),
-      model: "explicit",
-      reasoningLevel: "explicit",
-      serviceTier: "explicit",
-      permissionMode: "explicit",
-    },
-  };
 }

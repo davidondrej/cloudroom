@@ -1,15 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  createBuiltinPlanCommandTextInput,
-  permissionModeInputSchema,
-  permissionModeSchema,
-  promptInputHasCommandMention,
-  promptMentionCommandTriggerSchema,
-  promptMentionCommandTriggerValues,
-  promptMentionResourceSchema,
-  removeCommandMentionsFromPromptInput,
-  runtimePermissionPolicySchema,
-} from "../src/shared-types.js";
+import { createBuiltinPlanCommandTextInput, permissionModeInputSchema, permissionModeSchema, promptInputHasCommandMention, promptMentionCommandTriggerSchema, promptMentionCommandTriggerValues, promptMentionResourceSchema, removeCommandMentionsFromPromptInput, runtimePermissionPolicySchema } from "../src/prompts.js";
 
 describe("permission modes", () => {
   it("exposes only the three current public presets", () => {

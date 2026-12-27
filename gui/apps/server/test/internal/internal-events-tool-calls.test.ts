@@ -35,6 +35,7 @@ import {
   seedEvent,
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
   seedThreadFixture,
@@ -123,7 +124,13 @@ describe("internal event and tool-call routes", () => {
       });
       setPluginAgentContributions({
         listSkillRootContributions: () => [],
-        listAgentTools: () => [],
+        listAgentTools: () => [
+          {
+            pluginId: "fixture",
+            tool: { name: record.name, description: "Wait", inputSchema: {} },
+            instructions: null,
+          },
+        ],
         listInstructionContributions: () => [],
         findAgentTool: (name) =>
           name === record.name ? { pluginId: "fixture", record } : undefined,
@@ -135,6 +142,7 @@ describe("internal event and tool-call routes", () => {
         const { host, session } = seedHostSession(harness.deps, {
           id: "host-streaming-tool-call",
         });
+        seedPrimaryHost(harness.deps, host.id);
         const { project } = seedProjectWithSource(harness.deps, {
           hostId: host.id,
         });
@@ -361,6 +369,109 @@ describe("internal event and tool-call routes", () => {
           .where(eq(events.threadId, thread.id))
           .all(),
       ).toHaveLength(2);
+    });
+  });
+
+  // ADR 20261128-121637: the runtime's 10-minute silence warning (#977) reaches a child's parent once, batched.
+  it("tells a silent child's parent, and stops nothing", async () => {
+    await withTestHarness(async (harness) => {
+      const {
+        session,
+        project,
+        environment,
+        thread: parent,
+      } = seedThreadFixture(harness);
+      const child = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        parentThreadId: parent.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        threadId: parent.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-parent",
+        inputText: "Manage things",
+        model: "fake-model",
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout"], shouldAdvanceTime: true });
+      try {
+        const response = await postEventBatch({
+          harness,
+          sessionId: session.id,
+          events: [
+            {
+              threadId: child.id,
+              event: {
+                type: "system/error",
+                threadId: child.id,
+                scope: threadScope(),
+                code: "provider_turn_silent",
+                message: "The provider has sent nothing for 10 minutes.",
+              },
+            },
+          ],
+        });
+        expect(response.status).toBe(200);
+        await vi.advanceTimersByTimeAsync(30_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      const notices = () =>
+        [
+          ...harness.db
+            .select()
+            .from(events)
+            .where(eq(events.threadId, parent.id))
+            .all(),
+          ...listQueuedThreadMessages(harness.db, parent.id),
+        ]
+          .map((row) => JSON.stringify(row))
+          .filter((text) =>
+            text.includes("has sent nothing for 10 minutes and may be stuck"),
+          );
+      await expect.poll(notices, { timeout: 10_000 }).toHaveLength(1);
+      expect(getThread(harness.db, child.id)?.status).toBe("active");
+    });
+  }, 20_000);
+
+  it("drops an archived thread's stall warnings (#4186)", async () => {
+    await withTestHarness(async (harness) => {
+      const { session, thread } = seedThreadFixture(harness, {
+        thread: { status: "stopping" },
+      });
+      const post = () =>
+        postEventBatch({
+          harness,
+          sessionId: session.id,
+          events: ["provider_turn_silent", "provider_turn_start_timeout"].map(
+            (code) => ({
+              threadId: thread.id,
+              event: {
+                type: "system/error",
+                threadId: thread.id,
+                scope: threadScope(),
+                code,
+                message: "It may be stalled.",
+              },
+            }),
+          ),
+        });
+      const stored = () =>
+        harness.db
+          .select()
+          .from(events)
+          .where(eq(events.threadId, thread.id))
+          .all();
+      expect((await post()).status).toBe(200);
+      expect(stored()).toHaveLength(2);
+      harness.db
+        .update(threads)
+        .set({ archivedAt: Date.now() })
+        .where(eq(threads.id, thread.id))
+        .run();
+      expect((await post()).status).toBe(200);
+      expect(stored()).toHaveLength(2);
     });
   });
 
@@ -1596,7 +1707,7 @@ describe("internal event and tool-call routes", () => {
           {
             type: "inputText",
             text: expect.stringContaining(
-              "bb-managed workspace owned by another project",
+              "Cloudroom-managed workspace owned by another project",
             ),
           },
         ],

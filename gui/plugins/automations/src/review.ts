@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   addReviewThread,
@@ -15,7 +15,7 @@ import {
   type ReviewResponse,
 } from "./rpc-types.js";
 import { errorMessage } from "./run.js";
-import { listLiveProjects } from "./sweep.js";
+import { listLiveProjects } from "./scheduler.js";
 
 export const REVIEW_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const REVIEW_LIMIT = 300;
@@ -40,10 +40,10 @@ const reviewThreadSchema = z
   .passthrough();
 type ReviewThread = z.infer<typeof reviewThreadSchema>;
 
-type ReviewApi = Pick<BbPluginApi, "log"> & {
+type ReviewApi = Pick<RoomPluginApi, "log"> & {
   sdk: {
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get">;
-    cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">;
+    threads: Pick<RoomPluginApi["sdk"]["threads"], "get">;
+    cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">;
     projects: {
       list(input: {
         includePersonal?: boolean;
@@ -280,6 +280,7 @@ export async function buildReview(
     }
     const thread = run.threadId ? (threads.get(run.threadId) ?? null) : null;
     const own = thread !== null && run.targetThreadId === null;
+    const out = run.output?.trim();
     items.push({
       id: `run:${run.id}`,
       at: run.startedAt,
@@ -295,7 +296,11 @@ export async function buildReview(
           status: own ? threadReviewStatus(thread, now) : runReviewStatus(run),
           report: own
             ? (clip(thread.purpose?.text) ?? clip(run.error))
-            : clip([run.error, run.output?.trim()].filter(Boolean).join("\n")),
+            : clip(
+                run.error && out && run.error.includes(out)
+                  ? run.error
+                  : [run.error, out].filter(Boolean).join("\n"),
+              ),
         },
         reports.runs.get(run.id),
       ),
@@ -332,7 +337,7 @@ export function recordCloudRun(db: Db, raw: unknown): boolean {
 }
 
 export async function backfillCloudRuns(
-  room: { sdk: { threads: Pick<BbPluginApi["sdk"]["threads"], "list"> } },
+  room: { sdk: { threads: Pick<RoomPluginApi["sdk"]["threads"], "list"> } },
   db: Db,
   now = Date.now(),
 ): Promise<void> {

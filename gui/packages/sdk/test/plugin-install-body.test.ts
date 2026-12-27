@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createRoomSdk } from "../src/core.js";
-import type { FetchImplementation } from "../src/response.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import type { FetchImplementation } from "../src/http.js";
+import { createHttpTransport } from "../src/http.js";
 
 const legacyPluginInstallRequestSchema = z
   .object({ source: z.string().min(1) })
@@ -73,6 +73,7 @@ describe("issue #1662: plugin install against a pre-0.38.0 server", () => {
       sdk.plugins.install({ source: "path:/tmp/my-plugin" }),
     ).resolves.toEqual({
       ...legacyInstalledPlugin,
+      alwaysEnabled: false,
       publisherLabel: null,
       screenshots: [],
       collections: [],

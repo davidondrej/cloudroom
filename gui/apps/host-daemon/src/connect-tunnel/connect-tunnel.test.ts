@@ -96,7 +96,7 @@ function labelFetch(
   return async (input, init) => {
     requests.push({
       body: JSON.parse(String(init?.body ?? "null")),
-      credential: new Headers(init?.headers).get("x-bb-connect-machine"),
+      credential: new Headers(init?.headers).get("x-room-connect-machine"),
       url: input.toString(),
     });
     return Response.json({ label });

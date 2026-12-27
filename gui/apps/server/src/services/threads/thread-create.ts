@@ -1,16 +1,22 @@
 import {
   CLOUD_NATIVE_FORK_PROVIDERS,
+  followModel,
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
+  unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
+import { rememberFirstAgent } from "../system/first-agent.js";
+import { noteMessageSent } from "../system/first-response-telemetry.js";
+import type { TelemetryExecution } from "../system/telemetry.js";
 import { prepareLocalFork, prepareLocalForkCode } from "../cloudroom/teleport-local.js";
 import { forkModel, textForkSequence, prepareLocalForkWorktree } from "../cloudroom/fork.js";
 import { messagesSeed } from "./thread-harness-switch.js";
 import { ensureProjectCheckoutForThread } from "../projects/project-source-setup.js";
 import { assertEnvironmentPathAvailable } from "../environments/path-admission.js";
 import { eq } from "drizzle-orm";
+import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
   cloudroomThreads,
   deleteThread,
@@ -64,9 +70,12 @@ import { setThreadStartupContext } from "@cloudroom/db";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
 import {
   createThreadRecord,
+  forgetSpawnModelRequest,
   getThreadSafe,
+  hasRecordedSpawnModelRequest,
+  isBareFamilyModel,
+  rememberSpawnModelRequest,
   requestConflict,
-  requestThreadId,
   requirePublicProjectForThreadCreate,
   savedSpawnIntent,
   spawnConflicts,
@@ -96,10 +105,13 @@ import {
 import { deriveTitleFallback } from "./title-generation.js";
 import type { ThreadProvisionEnvironmentIntent } from "./thread-startup-store.js";
 import {
-  projectCheckoutPathOnHost,
   providerSetupError,
   resolveSystemProviderModels,
 } from "../system/execution-options.js";
+import {
+  createCheckoutInspectionCache,
+  getCachedProjectSourceByHost,
+} from "../environments/provider-availability.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
 import {
   getEnvironmentProvider,
@@ -717,17 +729,28 @@ function resolveCreateThreadPluginMetadata(
   };
 }
 
+/** A new Cloud thread also says where it runs, for the spawn response only (#3106). */
+export type CreatedThread = Thread & { cloudDestination?: "sandbox" | "vm" };
+
 const createsInFlight = new Map<
   string,
-  { intent: SpawnIntent; created: Promise<Thread> }
+  { intent: SpawnIntent; created: Promise<CreatedThread> }
 >();
+
+/** The first agent is no thread or prompt of the user's, but its reply still gets timed (`first_response`), and its
+ *  ID is remembered so that reply, a failure, and the user's follow-ups carry `first_agent`. */
+function trackFirstAgent(deps: ThreadCreateDeps, thread: Thread, execution: TelemetryExecution): Thread {
+  rememberFirstAgent(deps.db, thread.id);
+  noteMessageSent(thread.id, { execution, isChildThread: false, messageSource: "thread_create", provider: thread.providerId });
+  return thread;
+}
 
 /** A retry sent while the first request with its request ID still runs waits
  *  for that request instead of racing it (#860). */
 export async function createThreadOnce(
   deps: ThreadCreateDeps,
   request: ThreadCreateServiceRequestInput,
-): Promise<Thread> {
+): Promise<CreatedThread> {
   if (request.requestId === undefined)
     return createThreadFromRequest(deps, request);
   const key = `${request.projectId}:${request.requestId}`;
@@ -748,6 +771,32 @@ export async function createThreadOnce(
   return created;
 }
 
+/** What a spawn's request ID made in a project, read-only (#3556): where a retry finds its thread (a Local thread's
+ *  ID, a Cloud start's saved request ID), and whether a create with it still runs here. */
+export function findThreadByRequestId(
+  deps: Pick<ThreadCreateDeps, "db">,
+  projectId: string,
+  requestId: string,
+): {
+  state: "created" | "creating" | "deleted" | "none";
+  thread: Thread | null;
+} {
+  const cloud = deps.db
+    .select({ threadId: cloudroomThreads.threadId })
+    .from(cloudroomThreads)
+    .where(eq(cloudroomThreads.startRequestId, requestId))
+    .get();
+  const thread =
+    [
+      getThread(deps.db, requestThreadId(projectId, requestId)),
+      cloud ? getThread(deps.db, cloud.threadId) : null,
+    ].find((found) => found?.projectId === projectId) ?? null;
+  if (createsInFlight.has(`${projectId}:${requestId}`))
+    return { state: "creating", thread };
+  if (thread === null) return { state: "none", thread };
+  return { state: thread.deletedAt === null ? "created" : "deleted", thread };
+}
+
 export async function createThreadFromRequest(
   deps: ThreadCreateDeps,
   rawRequestInput: ThreadCreateServiceRequestInput,
@@ -759,7 +808,7 @@ export async function createThreadFromRequest(
     importedText?: ImportedText;
     forkPoint?: ThreadForkPoint;
   } = {},
-): Promise<Thread> {
+): Promise<CreatedThread> {
   const project = requirePublicProjectForThreadCreate(
     deps,
     rawRequestInput.projectId,
@@ -784,6 +833,7 @@ export async function createThreadFromRequest(
       requested.status === "pending" &&
       requested.startupContext === null
     ) {
+      forgetSpawnModelRequest(requested.id);
       emitPluginThreadDeleted({ ...requested, deletedAt: Date.now() });
       deleteThread(deps.db, deps.hub, requested.id);
     } else {
@@ -791,6 +841,11 @@ export async function createThreadFromRequest(
         spawnConflicts(
           spawnIntent(rawRequestInput),
           savedSpawnIntent(deps, requested),
+          {
+            allowRestartedFamilyMatch: !hasRecordedSpawnModelRequest(
+              requested.id,
+            ),
+          },
         )
       )
         throw requestConflict();
@@ -799,10 +854,105 @@ export async function createThreadFromRequest(
   }
   const sourceId = rawRequestInput.sourceThreadId ?? rawRequestInput.parentThreadId;
   const source = sourceId ? getThread(deps.db, sourceId) : null;
+  // Imported chats are old work: they start nothing and keep the model they ran.
+  const importsChat =
+    options.importedFork !== undefined ||
+    (options.importedText !== undefined &&
+      rawRequestInput.originKind !== "fork");
+  // A model the provider doesn't offer fails every turn, so a create refuses it before anything is saved (#3815).
+  // Plugin runs (loops, workflows, tasks) start the models their config stored, and a fork that keeps its source's
+  // model carries what already ran, so neither is checked.
+  let modelCheckedKey: string | null = null;
+  let resolvedBareModel: string | null = null;
+  let requestedBareFamily: string | null = null;
+  const checkModel = async (
+    hostId: string | null,
+    cwd: string | undefined,
+    // The create's own resolution; only the fork's snapshot step reads it here.
+    resolved?: { providerId: string; requestedModel: string | null },
+  ) => {
+    if (importsChat || rawRequestInput.origin === "plugin" || hostId === null)
+      return;
+    const { providerId, requestedModel } =
+      resolved ??
+      resolveProjectExecutionDefaultsForCreate(deps, rawRequestInput);
+    const checkKey = `${hostId}:${providerId}`;
+    if (checkKey === modelCheckedKey) return;
+    modelCheckedKey = checkKey;
+    if (
+      requestedModel === null ||
+      (rawRequestInput.sourceThreadId !== undefined &&
+        source !== null &&
+        requestedModel === forkModel(deps, source.id))
+    )
+      return;
+    if (isBareFamilyModel(providerId, requestedModel)) {
+      const catalog = await resolveSystemProviderModels(deps, {
+        ...(cwd !== undefined ? { cwd } : {}),
+        hostId,
+        providerId,
+        requiredModel: requestedModel,
+      });
+      if (catalog.modelLoadError !== null) {
+        const setup = providerSetupError(deps, catalog.modelLoadError);
+        if (setup !== null) throw setup;
+        throw new ApiError(
+          503,
+          "model_catalog_unavailable",
+          `Unable to load ${providerId} models to resolve "${requestedModel}". Try again once the host is connected and the provider is ready.`,
+          { details: catalog.modelLoadError, retryable: true },
+        );
+      }
+      const offered = catalog.models.map((entry) => entry.model);
+      const next = followModel(requestedModel, offered);
+      if (next !== requestedModel) {
+        resolvedBareModel = next;
+        requestedBareFamily = requestedModel;
+        return;
+      }
+      if (offered.every((id) => id === "acp-default")) {
+        throw new ApiError(
+          503,
+          "model_catalog_unavailable",
+          `Unable to load ${providerId} models to resolve "${requestedModel}". Try again once the host is connected and the provider is ready.`,
+          true,
+        );
+      }
+      const unoffered = await unofferedModelMessage(
+        providerId,
+        requestedModel,
+        async () => catalog,
+      );
+      if (unoffered !== null)
+        throw new ApiError(400, "invalid_request", unoffered);
+      return;
+    }
+    const unoffered = await unofferedModelMessage(
+      providerId,
+      requestedModel,
+      () =>
+        resolveSystemProviderModels(deps, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          hostId,
+          providerId,
+          requiredModel: requestedModel,
+        }),
+    );
+    if (unoffered !== null)
+      throw new ApiError(400, "invalid_request", unoffered);
+  };
   // Every Local fork (fork button, plugin, CLI) passes here, so a new worktree always gets the source's code. Once: a
   // text fork's recursion (importedText) already carries the prepared environment.
   if (source !== null && !isCloudThread(source) && rawRequestInput.originKind === "fork" && rawRequestInput.sourceThreadId && rawRequestInput.executionTarget !== "cloud" && !options.freshFork && !options.importedText) {
-    const prepared = await prepareLocalForkWorktree(deps as AppDeps, source, rawRequestInput.projectId, rawRequestInput.environment, rawRequestInput.origin);
+    // Its model is checked before the source's uncommitted work is snapshotted to a branch.
+    const prepared = await prepareLocalForkWorktree(
+      deps as AppDeps,
+      source,
+      rawRequestInput.projectId,
+      rawRequestInput.environment,
+      rawRequestInput.origin,
+      (folder) => checkModel(folder.hostId, folder.path),
+    );
     const note = prepared.note && rawRequestInput.input.length > 0 && options.providerInput === undefined ? [prepared.note] : [];
     rawRequestInput = { ...rawRequestInput, environment: prepared.environment, input: [...note, ...rawRequestInput.input] };
   }
@@ -839,7 +989,7 @@ export async function createThreadFromRequest(
     if (toCloud) {
       const { sourceSeqEnd: _sourceSeqEnd, ...cloudRequest } = rawRequestInput;
       const thread = await cloudroom(deps).create({ ...cloudRequest, providerId, ...(model ? { model } : {}), origin: rawRequestInput.origin ?? "sdk", originKind: "fork", environment: { type: "project-default" }, input: [...seed, ...rawRequestInput.input] }, false, { sourceThreadId: source.id, endSequence });
-      deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
+      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
       return thread;
     }
     const code = isCloudThread(source) ? await prepareLocalForkCode(deps as AppDeps, source, null, rawRequestInput.environment) : null;
@@ -868,13 +1018,30 @@ export async function createThreadFromRequest(
     throw new ApiError(409, "cloudroom_unsupported", "Only forks and child threads can start from a Cloud thread; native fallback is blocked.");
   }
   if (rawRequestInput.executionTarget === "cloud" || cloudChild || cloudFork) {
-    const thread = await cloudroom(deps).create({ ...(await withCloudDefaultReasoningLevel(deps, rawRequestInput)), origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
+    const cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    const thread = await cloudroom(deps).create({ ...cloudRequest, origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
+    if (rawRequestInput.origin === "setup") {
+      return { ...trackFirstAgent(deps, thread, execution), cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
+    }
     const isChildThread = thread.parentThreadId !== null;
-    deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
-    if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
-    return thread;
+    if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
+    if (rawRequestInput.input.length > 0) {
+      captureUserMessageSentTelemetry(deps, {
+        execution,
+        isChildThread,
+        messageSource: "thread_create",
+        model: cloudRequest.model,
+        permissionMode: cloudRequest.permissionMode,
+        providerId: thread.providerId,
+        reasoningLevel: cloudRequest.reasoningLevel,
+        serviceTier: cloudRequest.serviceTier,
+        ...(rawRequestInput.origin === "plugin" ? { startedBy: "system" as const } : {}),
+        threadId: thread.id,
+      });
+    }
+    return { ...thread, cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
   }
   if (rawRequestInput.origin === "plugin") {
     if (rawRequestInput.originPluginId === undefined) {
@@ -1031,7 +1198,22 @@ export async function createThreadFromRequest(
     sourceThreadId: _requestedSourceThreadId,
     ...requestRest
   } = requestInput;
+  const checkoutInspectionCache = createCheckoutInspectionCache();
+  // A create refused for a machine that isn't connected sent and made nothing,
+  // so it may be rerun whole. A fork snapshotted its source first (#2733).
+  const hostRefusal = { rerun: originKind === null, step: "thread create" };
+  const readyCreateHost = (hostId: string) =>
+    ensureHostSessionReadyForWork(deps, { hostId, refusal: hostRefusal });
+  let readyHostId: string | null = null;
   const requestedEnvironment = await resolveCreateThreadEnvironment(deps, {
+    checkoutInspectionCache,
+    hostRefusal,
+    readyHost: async (hostId) => {
+      // A fork to the wrong host fails before that host is woken.
+      assertForkSourceHost(deps, { childHostId: hostId, originKind, sourceThread });
+      await readyCreateHost(hostId);
+      readyHostId = hostId;
+    },
     parentThread:
       forkSourceEnvironmentId !== undefined || options.forkPoint !== undefined || options.importedText !== undefined
         ? null
@@ -1071,6 +1253,7 @@ export async function createThreadFromRequest(
       ? null
       : resolveStableThreadRequestEnvironment(deps, {
           allowUnmanagedPersonalProjectReuseEnvironmentId,
+          checkoutInspectionCache,
           environment: requestedEnvironment,
           projectId: request.projectId,
         });
@@ -1087,33 +1270,54 @@ export async function createThreadFromRequest(
     originKind: request.originKind ?? null,
     sourceThread,
   });
-  if (childHostId !== null) {
-    await ensureHostSessionReadyForWork(deps, { hostId: childHostId });
+  if (childHostId !== null && childHostId !== readyHostId) {
+    await readyCreateHost(childHostId);
   }
-  const modelCatalogCwd =
-    resolvedEnvironment !== null
-      ? modelCatalogCwdForResolvedEnvironment(resolvedEnvironment)
-      : request.environment.type === "provider" &&
-          request.environment.machine?.type === "existing"
-        ? projectCheckoutPathOnHost(
-            deps,
-            request.projectId,
-            request.environment.machine.hostId,
-          )
-        : undefined;
-  const resolvedExecutionDefaults = await resolveCatalogExecutionDefaults(
-    deps,
-    {
-      ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
-      executionDefaults,
-      hostId: childHostId,
-      providerId,
-      providerFallbackCandidates,
-      remembersStart: shouldRememberProjectExecutionDefaults(request),
-      requestedModel,
-      requestedReasoningLevel,
-    },
-  );
+  let modelCatalogCwd: string | undefined;
+  if (resolvedEnvironment !== null) {
+    modelCatalogCwd = modelCatalogCwdForResolvedEnvironment(resolvedEnvironment);
+  } else if (
+    request.environment.type === "provider" &&
+    request.environment.machine?.type === "existing"
+  ) {
+    const source = getCachedProjectSourceByHost(deps.db, {
+      cache: checkoutInspectionCache,
+      hostId: request.environment.machine.hostId,
+      projectId: request.projectId,
+    });
+    modelCatalogCwd = source?.type === "local_path" ? source.path : undefined;
+  }
+  await checkModel(childHostId, modelCatalogCwd, {
+    providerId,
+    requestedModel,
+  });
+  const effectiveRequestedModel = resolvedBareModel ?? requestedModel;
+  if (resolvedBareModel !== null) {
+    request.model = resolvedBareModel;
+  }
+  // Imported chats carry their own turn history and start no CLI, so skip live model/list.
+  const importedHistory =
+    options.importedFork?.history ?? options.importedText?.history;
+  const skipCatalogDefaults =
+    importsChat &&
+    (effectiveRequestedModel !== null ||
+      executionDefaults !== null ||
+      (importedHistory?.kind === "rows" &&
+        importedHistory.rows.some(
+          (row) => row.type === "client/turn/requested",
+        )));
+  const resolvedExecutionDefaults = skipCatalogDefaults
+    ? executionDefaults
+    : await resolveCatalogExecutionDefaults(deps, {
+        ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
+        executionDefaults,
+        hostId: childHostId,
+        providerId,
+        providerFallbackCandidates,
+        remembersStart: shouldRememberProjectExecutionDefaults(request),
+        requestedModel: effectiveRequestedModel,
+        requestedReasoningLevel,
+      });
   if (
     resolvedExecutionDefaults !== null &&
     resolvedExecutionDefaults.providerId !== request.providerId
@@ -1133,6 +1337,7 @@ export async function createThreadFromRequest(
       ...(allowUnmanagedPersonalProjectReuseEnvironmentId !== undefined
         ? { allowUnmanagedPersonalProjectReuseEnvironmentId }
         : {}),
+      checkoutInspectionCache,
       projectId: request.projectId,
       requestedEnvironment: request.environment,
     });
@@ -1157,9 +1362,7 @@ export async function createThreadFromRequest(
   }
 
   const createArgs = {
-    deferFork:
-      options.importedFork !== undefined ||
-      (options.importedText !== undefined && request.originKind !== "fork"),
+    deferFork: importsChat,
     environmentId,
     environmentIntent,
     executionDefaults: resolvedExecutionDefaults,
@@ -1176,16 +1379,24 @@ export async function createThreadFromRequest(
     ...createArgs,
     sendAt: request.sendAt,
   });
-  // Imported chats are old work, not new agents: they would inflate the site's agent counter.
+  if (request.requestId !== undefined) {
+    rememberSpawnModelRequest(thread.id, requestedBareFamily);
+  }
+  // Imported chats are old work, and hidden threads are background workers, not visible agents.
   if (createArgs.deferFork) return thread;
-  deps.telemetry.capture({
-    name: "thread_created",
-    properties: {
-      execution: "local",
-      is_child_thread: parentThread !== null,
-      provider: request.providerId,
-    },
-  });
+  // The first agent (ADR 20261203-150007) is started by Cloudroom, not the user: no thread, prompt, or active day is
+  // counted, so "sent a first prompt" keeps meaning a prompt the user typed. Setup reports it as a `setup_step`.
+  if (request.origin === "setup") return trackFirstAgent(deps, thread, "local");
+  if (thread.visibility === "visible") {
+    deps.telemetry.capture({
+      name: "thread_created",
+      properties: {
+        execution: "local",
+        is_child_thread: parentThread !== null,
+        provider: request.providerId,
+      },
+    });
+  }
   if (
     (request.startedOnBehalfOf?.initiator ?? "user") === "user" &&
     request.input.length > 0
@@ -1193,7 +1404,12 @@ export async function createThreadFromRequest(
     captureUserMessageSentTelemetry(deps, {
       isChildThread: parentThread !== null,
       messageSource: "thread_create",
+      model: resolvedExecutionDefaults?.model ?? request.model,
+      permissionMode: request.permissionMode,
       providerId: request.providerId,
+      reasoningLevel: resolvedExecutionDefaults?.reasoningLevel ?? request.reasoningLevel,
+      serviceTier: request.serviceTier,
+      ...(request.origin === "plugin" ? { startedBy: "system" as const } : {}),
       // A scheduled first message is timed from when it is due, not from the click.
       ...(request.sendAt !== undefined && request.sendAt !== null && request.sendAt > Date.now() ? { sentAt: request.sendAt } : {}),
       threadId: thread.id,

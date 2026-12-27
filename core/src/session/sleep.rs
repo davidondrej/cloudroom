@@ -3,6 +3,10 @@ use super::*;
 
 /// ADR 0031: stop the harness after 30 minutes without active work.
 const IDLE_SLEEP_MS: u64 = 30 * 60 * 1000;
+/// Agents loaded side by side (a self-hosted Core, side chats, a parent beside shared children) share one machine's
+/// memory, so an idle one frees its agent after 10 minutes (#607). Most prompt caches are gone by then; resuming takes
+/// about a second. Alone, 30 minutes stays: that stop frees memory nobody needs, and costs Claude Code's 1-hour cache.
+const CROWDED_IDLE_SLEEP_MS: u64 = 10 * 60 * 1000;
 /// A child in its parent's sandbox shares its memory, so a finished one frees its agent soon (#339).
 /// Its reply is already saved for the parent; its next message resumes it.
 const SHARED_IDLE_SLEEP_MS: u64 = 30 * 1000;
@@ -11,6 +15,27 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// suites and builds, and half the website's 2-hour cap on background work. A lost clearing list costs at most this;
 /// a longer job that the process count also misses then sleeps as before.
 const BASH_TRUST_MS: u64 = 60 * 60 * 1000;
+/// A leftover flag stops holding a resting session's sandbox awake this long after its last activity, and after Core
+/// started (#5304): the website's two hours for a working agent with no output.
+const LEFTOVER_MS: u64 = 2 * 60 * 60 * 1000;
+/// How long after the user's setup script began a sandbox's first agent still waits for it (#2628).
+const SETUP_WAIT: Duration = Duration::from_secs(600);
+
+pub(super) fn tasks_note(tasks: &[String], stopped: bool) -> Option<String> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let ended = if stopped {
+        "may have stopped"
+    } else {
+        "may have stopped (their state is unknown)"
+    };
+    Some(format!(
+        "Your Claude Code process was restarted. These background tasks (shell commands or Monitors) it last listed \
+         as running {ended}: {}. Check whether each is still running before you start it again.",
+        tasks.join(", ")
+    ))
+}
 
 /// The running harness and its workload size when it became ready.
 #[derive(Clone, Copy)]
@@ -38,6 +63,27 @@ impl Session {
         }
     }
 
+    /// Once Core asked the process to stop (a release, a credits stop, Core's own shutdown), Claude kills its tasks one
+    /// by one and lists the rest each time; keep them all, since they end with the process.
+    pub(super) fn list_tasks(&mut self, tasks: Vec<String>, closing: bool) {
+        if !(self.releasing || closing) {
+            self.background_tasks = tasks;
+            return;
+        }
+        for task in tasks {
+            if !self.background_tasks.contains(&task) {
+                self.background_tasks.push(task);
+            }
+        }
+    }
+
+    /// The tasks Claude listed usually end with its process, and a resumed Claude can't tell (#2268). Taken once, for
+    /// the note the next Claude starts with. `stopped`: Core confirmed the process's workload stopped, which without
+    /// cgroups can still miss a command running as another user, so the note never says a task ended for sure.
+    pub(super) fn ended_tasks_note(&mut self, stopped: bool) -> Option<String> {
+        tasks_note(&std::mem::take(&mut self.background_tasks), stopped)
+    }
+
     fn listed_bash(&self, now: u64) -> bool {
         let at = self.awake.and_then(|awake| awake.bash);
         at.is_some_and(|at| now.saturating_sub(at) < BASH_TRUST_MS)
@@ -60,6 +106,33 @@ impl Session {
 
     pub(super) fn has_work(&self) -> bool {
         !self.queue.is_empty() && !self.queue_paused
+    }
+
+    /// What makes a drain refuse a sleep (`session_busy`). Closed sessions keep their close request forever, but
+    /// nothing of theirs is running. A low-disk pause may never lift on its own, so it must not keep the machine awake.
+    /// A resting session with no queued work held only by a leftover (a close that never finished, an interrupt that
+    /// never settled, a dead turn's request) no longer holds it once its own last activity and Core's `awake` time
+    /// are both past `LEFTOVER_MS` (#5304). A compaction can run on a live agent at rest and a rewind settles on its
+    /// own, so both hold. So does a failed or lost agent whose process was never cleaned up: it would survive a
+    /// memory snapshot and keep the next Core from starting.
+    pub(super) fn holds_drain(&self, now: u64, awake: u64) -> bool {
+        if self.state == SessionState::Closed || self.storage_paused {
+            return false;
+        }
+        let held = self.busy()
+            || self.compacting
+            || self.rewind_request.is_some()
+            || self.close_request.is_some()
+            || self.interrupt_pending();
+        let gone = self.harness_pid.is_none() && self.handle.is_none() && self.leftover.is_none();
+        let resting = match self.state {
+            SessionState::Idle => true,
+            SessionState::Failed | SessionState::ProcessLost => gone,
+            _ => false,
+        };
+        let old = (self.last_activity).is_some_and(|at| now.saturating_sub(at) > LEFTOVER_MS);
+        let settles = self.compacting || self.rewind_request.is_some();
+        held && !(resting && self.queue.is_empty() && !settles && old && awake > LEFTOVER_MS)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -90,8 +163,17 @@ impl Session {
                     .is_some_and(|(now, baseline)| now > baseline))
     }
 
+    /// Harness-tracked background tasks the agent expects a callback from (distinct from detached dev servers).
+    pub(super) fn has_awaited_background_jobs(&self) -> bool {
+        let (Some(handle), Some(awake)) = (&self.handle, self.awake) else {
+            return false;
+        };
+        awake.pid == handle.pid()
+            && (self.listed_bash(now_ms()) || !self.background_tasks.is_empty())
+    }
+
     /// Started in its parent's sandbox: still true once detached, as when its archived parent kept it open (#603).
-    fn shared_child(&self) -> bool {
+    pub(super) fn shared_child(&self) -> bool {
         self.parent_session.is_some()
             || self
                 .receipts
@@ -99,9 +181,11 @@ impl Session {
                 .any(|r| r.command == "start" && r.input["parent_session"].is_string())
     }
 
-    fn idle_limit(&self) -> u64 {
+    fn idle_limit(&self, crowded: bool) -> u64 {
         if self.shared_child() {
             SHARED_IDLE_SLEEP_MS
+        } else if crowded {
+            CROWDED_IDLE_SLEEP_MS
         } else {
             IDLE_SLEEP_MS
         }
@@ -118,7 +202,7 @@ impl Session {
             || (self.state != SessionState::Sleeping
                 && self
                     .last_activity
-                    .is_none_or(|at| now.saturating_sub(at) < self.idle_limit()))
+                    .is_none_or(|at| now.saturating_sub(at) < self.idle_limit(false)))
     }
 }
 
@@ -234,27 +318,32 @@ impl Manager {
         local.resume_browser(in_turn);
     }
 
+    /// The website archives the sandbox, and stops it even while an agent waits to start: that agent's first prompt
+    /// ends as a Stop ends it, so a restore never runs it (#2628). Its other prompts stay, as when a turn is cut off.
+    pub fn archive_unstarted(&self) {
+        let mut local = self.local.lock().unwrap();
+        let ids: Vec<_> = (local.sessions.values())
+            .filter_map(|s| Some((s.session_id.clone(), s.unstarted_first()?)))
+            .collect();
+        for (id, first) in ids {
+            let _ = local.finish_receipt(&id, &first, "interrupted");
+        }
+    }
+
     /// Before a sandbox stops, refuse new work, but only when nothing is running.
     /// `hold: false` releases the drain, for example when the stop is cancelled.
     pub fn drain(&self, hold: bool) -> Value {
         let mut local = self.local.lock().unwrap();
         if !hold {
             local.draining = false;
+            // The stop was called off: a running Claude keeps the tasks the drain's note named (#2268).
+            for s in (local.sessions.values()).filter(|s| s.ready && s.handle.is_some()) {
+                prompt::set_ended_tasks(&self.config.state_dir, &s.session_id, None);
+            }
             return json!({"drained": false});
         }
-        // Closed sessions keep their close request forever, but nothing of theirs is running.
-        // A low-disk pause may never lift on its own, so it must not keep the machine awake.
-        let busy = local
-            .sessions
-            .values()
-            .filter(|s| s.state != SessionState::Closed && !s.storage_paused)
-            .find(|s| {
-                s.busy()
-                    || s.compacting
-                    || s.rewind_request.is_some()
-                    || s.close_request.is_some()
-                    || s.interrupt_pending()
-            });
+        let (now, awake) = (now_ms(), elapsed_ms(self.started));
+        let busy = (local.sessions.values()).find(|s| s.holds_drain(now, awake));
         if let Some(session) = busy {
             return json!({"drained":false,"reason":"session_busy","session_id":session.session_id});
         }
@@ -272,6 +361,10 @@ impl Manager {
         if self.mac.waiting() > 0 {
             return json!({"drained":false,"reason":"mac_command"});
         }
+        // A `/v1/vm/run` command (the Compute API's exec, `room-cli vm run`) ends with the stop: wait for it.
+        if self.mac.vm_running() > 0 {
+            return json!({"drained":false,"reason":"vm_command"});
+        }
         // ADR 0031: background jobs keep the sandbox awake. The website stops it two hours after the last activity.
         if local.agent_counts().background > 0 {
             return json!({"drained":false,"reason":"background_jobs"});
@@ -286,18 +379,59 @@ impl Manager {
             return json!({"drained":false,"reason":"report_held"});
         }
         local.draining = true;
+        // Only `local_bash` keeps the sandbox awake, so other Monitors may still be listed: they stop with it (#2268).
+        for s in (local.sessions.values()).filter(|s| s.handle.is_some()) {
+            if let Some(note) = tasks_note(&s.background_tasks, true) {
+                prompt::set_ended_tasks(&self.config.state_dir, &s.session_id, Some(&note));
+            }
+        }
         // The sandbox stops next, so its next start replays almost nothing.
         local.save_snapshot();
         // Saved with the website's sleep event, to tell busy sandboxes from idle ones: counts only, never content.
         let (mut prompts, mut failed) = (0u64, 0u64);
-        for receipt in local.sessions.values().flat_map(|s| s.receipts.values()) {
-            if receipt.command != "prompt" {
-                continue;
-            }
-            match receipt.state.as_str() {
-                "completed" | "interrupted" => prompts += 1,
-                "failed" | "unknown_after_restart" => (prompts, failed) = (prompts + 1, failed + 1),
-                _ => {}
+        for session in local.sessions.values() {
+            for receipt in session.receipts.values() {
+                if !session.storage_paused
+                    && session.state != SessionState::Closed
+                    && !matches!(
+                        receipt.state.as_str(),
+                        "completed"
+                            | "interrupted"
+                            | "failed"
+                            | "unknown"
+                            | "unknown_after_restart"
+                            | "cancelled"
+                    )
+                {
+                    let was_queued =
+                        receipt.command == "prompt" && session.queue.contains(&receipt.request_id);
+                    if !was_queued {
+                        let was_cancelled = session
+                            .prompts
+                            .get(&receipt.request_id)
+                            .is_some_and(|p| p.cancelled);
+                        eprintln!(
+                            "drain_open_receipts session={} command={} state={} cancelled={}",
+                            session.session_id, receipt.command, receipt.state, was_cancelled
+                        );
+                        self.observability.record(Signal::DrainOpenReceipts {
+                            session_id: session.session_id.clone(),
+                            command: receipt.command.clone(),
+                            state: receipt.state.clone(),
+                            was_cancelled,
+                        });
+                    }
+                }
+                if receipt.command != "prompt" {
+                    continue;
+                }
+                match receipt.state.as_str() {
+                    "completed" | "interrupted" => prompts += 1,
+                    "failed" | "unknown_after_restart" => {
+                        (prompts, failed) = (prompts + 1, failed + 1)
+                    }
+                    _ => {}
+                }
             }
         }
         json!({
@@ -366,6 +500,7 @@ impl Manager {
                     .filter(|s| s.handle.is_some())
                     .map(|s| s.session_id.clone())
                     .collect();
+                let crowded = ids.len() > 1;
                 for id in ids {
                     let session = local.sessions.get_mut(&id).unwrap();
                     let pid = session.handle.as_ref().map(|h| h.pid());
@@ -373,13 +508,23 @@ impl Manager {
                         session.awaken();
                         continue;
                     }
-                    let due =
-                        session.sleep_pending() || session.idle_ms(now) >= session.idle_limit();
+                    let due = session.sleep_pending()
+                        || session.idle_ms(now) >= session.idle_limit(crowded);
                     if due && local.can_sleep(&id) {
                         manager.release(&mut local, &id);
                     }
                 }
                 local.check_browser(|| manager.terminals.running());
+                let silent = super::children::silent_children(&mut local, now);
+                drop(local);
+                for (child, key, text) in silent {
+                    tokio::spawn(super::children::tell_silent(
+                        manager.clone(),
+                        child,
+                        key,
+                        text,
+                    ));
+                }
             }
         });
     }
@@ -481,7 +626,7 @@ impl Manager {
         let pending: Vec<_> = local.sessions[id]
             .receipts
             .values()
-            .filter(|r| r.command == "sleep" && r.state == "accepted")
+            .filter(|r| matches!(r.command.as_str(), "sleep" | "clear") && r.state == "accepted")
             .map(|r| r.request_id.clone())
             .collect();
         for request in pending {
@@ -498,6 +643,105 @@ impl Manager {
             self.schedule_resume(local, id, false)?;
         }
         Ok(())
+    }
+
+    /// Pre-warms a sleeping session when a user opens its thread, without unpausing `queue_paused`.
+    pub fn wake_session(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let mut local = self.local.lock().unwrap();
+        let s = local.sessions.get(id).ok_or(Error::NotFound)?;
+        if self.is_stopping()
+            || local.draining
+            || self.storage.blocks()
+            || s.state != SessionState::Sleeping
+            || s.handle.is_some()
+            || !s.can_resume()
+            || self.recovery_check(s)["status"] != "ready"
+        {
+            return Ok(false);
+        }
+        self.schedule_resume(&mut local, id, false)?;
+        Ok(true)
+    }
+
+    /// A sandbox's first agent starts once the user's setup script ran, so it gets the tools, logins and MCP servers
+    /// that installed (#2628). Meanwhile its folder exists and the thread waits as while it starts: prompts queue, a
+    /// Goal is answered `session_waking` and tried again, and a Stop (which ends the first prompt) or close ends the
+    /// wait. It waits at most until 10 minutes after the script began. A failed setup, or one still running, leaves a
+    /// note for this thread's next prompt. Later agents, side chats, subagents sharing the sandbox, forks and Teleport
+    /// imports (which resume) start at once, and so does Antigravity: the app fails its start when it isn't ready
+    /// within 2 minutes (gui delivery.ts).
+    pub(super) async fn wait_for_setup(&self, id: &str) {
+        let path = match self.config.storage {
+            Some(_) => "/var/lib/cloudroom-setup/status".into(),
+            // Unprotected tests keep it in their state folder, as they keep `/code` (workspace/mod.rs).
+            None => self.config.state_dir.join("setup-status"),
+        };
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        // A side chat or a subagent in this sandbox starts at once, and its agent doesn't end the thread's wait.
+        let shares = |s: &Session| {
+            s.parent_session.is_some()
+                || (s.receipts.values())
+                    .any(|r| r.command == "start" && r.input["fork"].is_object())
+        };
+        let workspace = {
+            let local = self.local.lock().unwrap();
+            let s = &local.sessions[id];
+            if s.harness == runtime::Kind::Antigravity
+                || shares(s)
+                || (local.sessions.values()).any(|s| !shares(s) && s.native_id.is_some())
+            {
+                return;
+            }
+            s.workspace.clone()
+        };
+        let mut status = read();
+        if status.starts_with("running") {
+            // The app checks the folder meanwhile. A failure here fails the start below, which says why.
+            if let Some(workspace) = &workspace {
+                let _ = self.workspaces.ensure_directory(workspace).await;
+            }
+            let began = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let left = began.and_then(|b| (b + SETUP_WAIT).elapsed().err());
+            let until = Instant::now()
+                + left
+                    .map_or(Duration::ZERO, |l| l.duration())
+                    .min(SETUP_WAIT);
+            loop {
+                {
+                    let local = self.local.lock().unwrap();
+                    let s = &local.sessions[id];
+                    if self.is_stopping() || s.close_request.is_some() {
+                        return;
+                    }
+                    if s.queue_paused {
+                        break;
+                    }
+                }
+                // Rewriting it (`echo >`, `ln -sfn`) briefly leaves none: only a written status ends the wait.
+                let now = read();
+                if !now.is_empty() {
+                    status = now;
+                }
+                if !status.starts_with("running") || Instant::now() >= until {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let note = if status.starts_with("running") {
+            "You started before the user's setup script finished. Check `/var/lib/cloudroom-setup/status` before you rely on what it installs.".to_owned()
+        } else if status.starts_with("failed") {
+            let status = status.lines().next().unwrap_or_default().trim();
+            format!(
+                "The user's setup script {status}\nRead `/var/lib/cloudroom-setup/setup.log` and tell the user."
+            )
+        } else {
+            return;
+        };
+        let note = format!(
+            "<cloudroom_custom_instructions>\n[Cloudroom] {note}\n</cloudroom_custom_instructions>"
+        );
+        prompt::append_session_note(&self.config.state_dir, id, &note);
     }
 }
 
@@ -569,5 +813,107 @@ mod tests {
         }
         session.background_bash(false);
         assert!(!session.listed_bash(at));
+    }
+
+    /// #5304: an unfinished close can block sleep even after the agent's exit and cleanup are confirmed.
+    #[test]
+    fn a_leftover_holds_a_drain_for_two_hours_and_work_always_does() {
+        let (now, past) = (10 * LEFTOVER_MS, LEFTOVER_MS + 1);
+        let leftover = Session {
+            session_id: "s".into(),
+            state: SessionState::ProcessLost,
+            close_request: Some("close_1".into()),
+            last_activity: Some(now - past),
+            ..Default::default()
+        };
+        assert!(
+            !leftover.holds_drain(now, past),
+            "two hours quiet, Core awake as long, no process left: it sleeps"
+        );
+        assert!(
+            leftover.holds_drain(now, LEFTOVER_MS),
+            "a fresh Core waits its own two hours"
+        );
+        let recent = Some(now - 60_000);
+        for held in [
+            Session {
+                last_activity: recent,
+                ..leftover.clone()
+            },
+            Session {
+                queue: vec!["p1".into()],
+                ..leftover.clone()
+            },
+            Session {
+                state: SessionState::Running,
+                ..leftover.clone()
+            },
+            Session {
+                state: SessionState::WaitingForFiles,
+                ..leftover.clone()
+            },
+            Session {
+                compacting: true,
+                ..leftover.clone()
+            },
+            Session {
+                rewind_request: Some("r1".into()),
+                ..leftover.clone()
+            },
+            // A lost agent whose process was never cleaned up would block the next Core's start.
+            Session {
+                harness_pid: Some(42),
+                ..leftover.clone()
+            },
+        ] {
+            assert!(held.holds_drain(now, past), "{:?}", held.state);
+        }
+        // A prompt accepted just before the drain: its record is new activity and queued work.
+        let dir = std::env::temp_dir().join(format!("cloudroom-5304-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let dead_turn = Session {
+            state: SessionState::Failed,
+            close_request: None,
+            current_request: Some("p0".into()),
+            ..leftover
+        };
+        local.sessions.insert("s".into(), dead_turn);
+        assert!(!local.sessions["s"].holds_drain(now, past));
+        let prompt = json!({"request_id":"p1","command":"prompt","input":{"text":"go on"},"state":"accepted"});
+        local.append("s", "receipt", prompt, None).unwrap();
+        assert!(local.sessions["s"].holds_drain(now_ms(), past));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_listed_when_claude_exits_are_named_once() {
+        let mut session = Session::default();
+        session.list_tasks(vec!["b1".into(), "m2".into()], false);
+        let note = session.ended_tasks_note(true).unwrap();
+        assert!(note.contains("may have stopped: b1, m2."), "{note}");
+        assert_eq!(session.ended_tasks_note(true), None);
+        session.list_tasks(vec!["b3".into()], false);
+        session.list_tasks(Vec::new(), false);
+        assert_eq!(session.ended_tasks_note(false), None);
+        // Stopping, Claude may clear its list first; the tasks still end with it, maybe unconfirmed.
+        session.list_tasks(vec!["b4".into(), "b5".into(), "m6".into()], false);
+        session.releasing = true;
+        session.list_tasks(vec!["b5".into(), "m6".into()], false);
+        session.list_tasks(vec!["m6".into()], false);
+        session.list_tasks(Vec::new(), false);
+        let note = session.ended_tasks_note(false).unwrap();
+        assert!(note.contains("unknown): b4, b5, m6."), "{note}");
+        // A shutdown Core asked for without a release, like a credits stop, keeps them too.
+        session.releasing = false;
+        session.list_tasks(vec!["b7".into(), "b8".into()], false);
+        session.list_tasks(vec!["b8".into()], true);
+        session.list_tasks(Vec::new(), true);
+        assert!(
+            session
+                .ended_tasks_note(true)
+                .unwrap()
+                .contains(": b7, b8.")
+        );
     }
 }

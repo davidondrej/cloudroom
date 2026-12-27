@@ -11,41 +11,42 @@ import { migrateLegacyDevData } from "../lib/legacy-dev-data-migration.js";
 import { runScriptProcess } from "../lib/process-helpers.js";
 import { repoRoot, runMainIfEntrypoint } from "../lib/script-entry.js";
 
-interface PortAvailabilityCheck {
-  label: string;
-  port: number;
-}
-
-interface DevCommand {
-  args: string[];
-  command: string;
-}
-
 export type DevLaunchMode = "vite" | "worktree" | "shared";
 
-const LOOPBACK_HOST = "127.0.0.1";
-
-export function createDevTurboCommand(shared = false): DevCommand {
+export function createDevTurboCommand(shared = false): {
+  command: string;
+  args: string[];
+} {
+  const filters = shared
+    ? ["--filter=@cloudroom/app"]
+    : [
+        "--filter=@cloudroom/app",
+        "--filter=@cloudroom/server",
+        "--filter=@cloudroom/host-daemon",
+      ];
   return {
+    command: "pnpm",
     args: [
       "exec",
       "turbo",
       "run",
       "dev",
-      "--filter=@cloudroom/app",
-      ...(shared ? [] : ["--filter=@cloudroom/server", "--filter=@cloudroom/host-daemon"]),
+      ...filters,
       "--ui",
       "tui",
       "--concurrency",
       "20",
       "--no-update-notifier",
     ],
-    command: "pnpm",
   };
 }
 
-export function createStartWorktreeCommand(dryRun = false): DevCommand {
+export function createStartWorktreeCommand(dryRun = false): {
+  command: string;
+  args: string[];
+} {
   return {
+    command: process.execPath,
     args: [
       "--conditions=source",
       "--import",
@@ -54,46 +55,49 @@ export function createStartWorktreeCommand(dryRun = false): DevCommand {
       "--worktree-runtime-policy",
       ...(dryRun ? ["--dryrun"] : []),
     ],
-    command: process.execPath,
   };
 }
 
-export function resolveDevLaunchMode(args: string[]): DevLaunchMode {
-  if (args.length === 0) {
-    return "vite";
-  }
-  if (args.length === 1 && args[0] === "--worktree") {
-    return "worktree";
-  }
-  if (args.length === 1 && args[0] === "--shared") {
-    return "shared";
-  }
+export function resolveDevLaunchMode(argv: string[]): DevLaunchMode {
+  if (argv.length === 0) return "vite";
+  if (argv.length === 1 && argv[0] === "--worktree") return "worktree";
+  if (argv.length === 1 && argv[0] === "--shared") return "shared";
   throw new Error(
-    `[dev] Unknown arguments: ${args.join(" ")}. Expected no arguments, --worktree, or --shared.`,
+    `[dev] Unknown arguments: ${argv.join(" ")}. Expected no arguments, --worktree, or --shared.`,
   );
 }
 
-export function toDevLaunchProcessEnv(args: {
+export function toDevLaunchProcessEnv(opts: {
   baseEnv: NodeJS.ProcessEnv;
   config: DevInstanceConfig;
   mode: DevLaunchMode;
 }): NodeJS.ProcessEnv {
-  const env = toDevProcessEnv({
-    baseEnv: args.baseEnv,
-    config: args.config,
-  });
-  if (args.mode !== "worktree") {
-    return env;
+  const env = toDevProcessEnv({ baseEnv: opts.baseEnv, config: opts.config });
+  if (opts.mode === "worktree") {
+    delete env.ROOM_DEV_APP_PORT;
+    env.ROOM_TELEMETRY = "false";
+    env.NODE_ENV = "production";
   }
-
-  delete env.BB_DEV_APP_PORT;
-  env.BB_TELEMETRY = "false";
-  env.NODE_ENV = "production";
   return env;
 }
 
-function formatConfig(config: DevInstanceConfig, mode: DevLaunchMode): string {
-  const prefix =
+function probePort(label: string, port: number): Promise<void> {
+  return new Promise((ok, fail) => {
+    const srv = createServer();
+    const onErr = (err: Error) =>
+      fail(
+        new Error(`[dev] ${label} port ${port} is unavailable: ${err.message}`),
+      );
+    srv.once("error", onErr);
+    srv.listen(port, "127.0.0.1", () => {
+      srv.off("error", onErr);
+      srv.close((err) => (err ? fail(err) : ok()));
+    });
+  });
+}
+
+function summarize(config: DevInstanceConfig, mode: DevLaunchMode): string {
+  const tag =
     mode === "shared"
       ? "[dev:shared — REAL HISTORY]"
       : mode === "worktree"
@@ -104,113 +108,70 @@ function formatConfig(config: DevInstanceConfig, mode: DevLaunchMode): string {
       ? config.serverUrl
       : `http://localhost:${config.ports.appPort}`;
   return [
-    `${prefix} Instance ${config.instanceId}`,
-    `${prefix} Data dir ${config.dataDir}`,
-    `${prefix} App ${appUrl}`,
-    `${prefix} Server ${config.serverUrl}`,
-    `${prefix} Host daemon http://127.0.0.1:${config.ports.hostDaemonPort}`,
+    `${tag} Instance ${config.instanceId}`,
+    `${tag} Data dir ${config.dataDir}`,
+    `${tag} App ${appUrl}`,
+    `${tag} Server ${config.serverUrl}`,
+    `${tag} Host daemon http://127.0.0.1:${config.ports.hostDaemonPort}`,
   ].join("\n");
 }
 
-function checkPortAvailable(check: PortAvailabilityCheck): Promise<void> {
-  return new Promise<void>((resolvePromise, rejectPromise) => {
-    const server = createServer();
-    const rejectWithPortError = (error: Error) => {
-      rejectPromise(
-        new Error(
-          `[dev] ${check.label} port ${check.port} is unavailable: ${error.message}`,
-        ),
-      );
-    };
-    server.once("error", rejectWithPortError);
-    server.listen(check.port, LOOPBACK_HOST, () => {
-      server.removeListener("error", rejectWithPortError);
-      server.close((error) => {
-        if (error) {
-          rejectPromise(error);
-          return;
-        }
-        resolvePromise();
-      });
-    });
-  });
-}
-
-async function assertPortsAvailable(
-  config: DevInstanceConfig,
-  mode: DevLaunchMode,
-): Promise<void> {
-  const checks: PortAvailabilityCheck[] =
-    mode === "shared"
-      ? []
-      : [
-          { label: "server", port: config.ports.serverPort },
-          { label: "host-daemon", port: config.ports.hostDaemonPort },
-        ];
-  if (mode !== "worktree") {
-    checks.unshift({ label: "app", port: config.ports.appPort });
-  }
-  await Promise.all(checks.map(checkPortAvailable));
-}
-
-async function resolveExistingRepoRoot(): Promise<string> {
-  await access(repoRoot);
-  return repoRoot;
-}
-
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const dryRun = args.includes("--dryrun");
-  const mode = resolveDevLaunchMode(args.filter((arg) => arg !== "--dryrun"));
+  const raw = process.argv.slice(2);
+  const dryRun = raw.includes("--dryrun");
+  const mode = resolveDevLaunchMode(raw.filter((a) => a !== "--dryrun"));
   if (dryRun && mode !== "worktree") {
     throw new Error(
       "--dryrun is supported by pnpm start and pnpm start:worktree.",
     );
   }
-  const resolvedRepoRoot = await resolveExistingRepoRoot();
-  const isolatedConfig = resolveCurrentDevInstanceConfig(resolvedRepoRoot);
+
+  await access(repoRoot);
+  const isolated = resolveCurrentDevInstanceConfig(repoRoot);
   const config =
-    mode === "shared"
-      ? resolveSharedDevInstanceConfig(isolatedConfig)
-      : isolatedConfig;
+    mode === "shared" ? resolveSharedDevInstanceConfig(isolated) : isolated;
+
   if (mode === "shared") {
-    const response = await fetch(`${config.serverUrl}/health`, {
-      signal: AbortSignal.timeout(3000),
+    const res = await fetch(`${config.serverUrl}/health`, {
+      signal: AbortSignal.timeout(3_000),
     });
-    if (!response.ok || (await response.json()).ok !== true) {
+    if (!res.ok || (await res.json()).ok !== true) {
       throw new Error(
         `Shared backend unavailable at ${config.serverUrl}. Start cloudroom-backend first.`,
       );
     }
-    await assertPortsAvailable(config, mode);
-    process.stdout.write(`${formatConfig(config, mode)}\n`);
+    await probePort("app", config.ports.appPort);
+    process.stdout.write(`${summarize(config, mode)}\n`);
   } else if (!dryRun) {
-    const migration = await migrateLegacyDevData({
+    const migrated = await migrateLegacyDevData({
       config,
       output: process.stdout,
     });
-    if (migration.skippedReason === "legacy-dev-process-running") {
+    if (migrated.skippedReason === "legacy-dev-process-running") {
       throw new Error(
         "[dev] Legacy ~/.gui-cloudroom-dev data was found, but an old dev server or host-daemon is still running. Stop the old dev process and rerun pnpm dev to migrate it.",
       );
     }
-    await assertPortsAvailable(config, mode);
-    process.stdout.write(`${formatConfig(config, mode)}\n`);
+    const checks: Array<[string, number]> = [
+      ...(mode === "vite"
+        ? ([["app", config.ports.appPort]] as Array<[string, number]>)
+        : []),
+      ["server", config.ports.serverPort],
+      ["host-daemon", config.ports.hostDaemonPort],
+    ];
+    await Promise.all(checks.map(([label, port]) => probePort(label, port)));
+    process.stdout.write(`${summarize(config, mode)}\n`);
   }
 
-  const command =
+  const cmd =
     mode === "worktree"
       ? createStartWorktreeCommand(dryRun)
       : createDevTurboCommand(mode === "shared");
   process.exitCode = await runScriptProcess({
-    args: command.args,
-    command: command.command,
+    command: cmd.command,
+    args: cmd.args,
     cwd: config.repoRoot,
-    env: toDevLaunchProcessEnv({
-      baseEnv: process.env,
-      config,
-      mode,
-    }),
+    env: toDevLaunchProcessEnv({ baseEnv: process.env, config, mode }),
     stdio: "inherit",
   });
 }

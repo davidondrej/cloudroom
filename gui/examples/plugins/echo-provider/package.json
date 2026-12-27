@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-echo-provider",
+  "name": "room-plugin-echo-provider",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.3"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Echo provider",
     "description": "The third-party canary: a complete agent provider that exercises every provider-plugin capability through the public SDK alone.",
     "branding": {
@@ -20,13 +20,13 @@
     "host": "./host.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "zod": "^4.3.6"
   },
   "devDependencies": {

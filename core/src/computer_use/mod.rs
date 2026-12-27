@@ -18,7 +18,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -34,8 +33,10 @@ const X_LOCK: &str = "/tmp/.X99-lock";
 const STATE: &str = "/tmp/cloudroom-computer-use";
 // Cua Driver colors a session ending in "-8" with its lime palette slot, our brand color.
 const SESSION: &str = "cloudroom-8";
-// Upstream tools that accept a `session` label. One label keeps screenshots valid across calls.
+// The GUI's SESSION_TOOLS (driver.ts): tools that act on or read this thread's screenshots, apps, cursor or
+// recording. One label keeps screenshots valid across calls, for zoom and parse_visual_regions too (#3799).
 const SESSION_TOOLS: &[&str] = &[
+    "bring_to_front",
     "browser_click",
     "browser_dialog",
     "browser_download",
@@ -57,6 +58,7 @@ const SESSION_TOOLS: &[&str] = &[
     "get_cursor_position",
     "get_desktop_state",
     "get_guide",
+    "get_recording_state",
     "get_screen_size",
     "get_session",
     "get_window_state",
@@ -64,10 +66,19 @@ const SESSION_TOOLS: &[&str] = &[
     "invoke_menu",
     "kill_app",
     "launch_app",
+    "mouse_button_down",
+    "mouse_button_up",
+    "mouse_drag",
     "move_cursor",
+    "page",
+    "parallel_mouse_drag",
+    "parse_visual_regions",
     "press_key",
     "right_click",
+    "run_script",
+    "run_steps",
     "scroll",
+    "set_agent_cursor_badge",
     "set_agent_cursor_enabled",
     "set_agent_cursor_motion",
     "set_agent_cursor_theme",
@@ -75,8 +86,10 @@ const SESSION_TOOLS: &[&str] = &[
     "set_window_frame",
     "start_recording",
     "start_session",
+    "stop_recording",
     "type_text",
     "verify_state",
+    "zoom",
 ];
 const BLOCKED_TOOLS: &[&str] = &["set_config", "install_extension", "check_for_update"];
 const USAGE: &str = "Usage: room-cli computer-use status | start | launch <command> [args...] | tools [<tool>] | call <tool> ['<json-args>']";
@@ -171,8 +184,43 @@ fn tail(path: &str) -> String {
     }
 }
 
+/// Whether a server holds `path`, without ever blocking (#3226): `Some(true)` when it accepted, `Some(false)` when its
+/// accept queue is full (busy but live, never replaced), `None` when nothing listens there.
+#[cfg(target_os = "linux")]
+fn probe(path: &str) -> Option<bool> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, address: *const u8, length: u32) -> i32;
+    }
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, and a sockaddr_un: a 2-byte family, then the path.
+    let (path, mut address) = (path.as_bytes(), [0u8; 110]);
+    if path.len() >= 108 {
+        return None;
+    }
+    address[..2].copy_from_slice(&1u16.to_ne_bytes());
+    address[2..2 + path.len()].copy_from_slice(path);
+    let fd = unsafe { socket(1, 1 | 0o4000 | 0o2000000, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let _close = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { connect(fd, address.as_ptr(), address.len() as u32) } == 0 {
+        return Some(true);
+    }
+    // EAGAIN or EINPROGRESS.
+    let code = std::io::Error::last_os_error().raw_os_error();
+    matches!(code, Some(11 | 115)).then_some(false)
+}
+#[cfg(not(target_os = "linux"))]
+fn probe(path: &str) -> Option<bool> {
+    std::os::unix::net::UnixStream::connect(path)
+        .ok()
+        .map(|_| true)
+}
+
 fn listening(path: &str) -> bool {
-    UnixStream::connect(path).is_ok()
+    probe(path).is_some()
 }
 
 /// Whether `pid_file` names a live process started as `program`. A resume keeps /tmp but not processes, so a saved
@@ -185,8 +233,9 @@ fn alive(pid_file: &str, program: &str) -> bool {
         .is_some_and(|cmdline| cmdline.split(|&byte| byte == 0).next() == Some(program.as_bytes()))
 }
 
-/// Starts the virtual screen, the accessibility bus and the driver, once.
-fn ensure_desktop() -> Result<String, Error> {
+/// Starts the virtual screen, the accessibility bus and the driver, once. Returns the driver's socket, and false when
+/// its accept queue is full.
+fn ensure_desktop() -> Result<(String, bool), Error> {
     if !Path::new(DRIVER).exists() {
         return Err("Computer use is not installed on this machine (no Cua Driver).".into());
     }
@@ -237,12 +286,30 @@ fn ensure_desktop() -> Result<String, Error> {
         std::fs::write(&atspi, pid.to_string())?;
     }
     let socket = format!("{STATE}/driver.sock");
-    if !listening(&socket) {
-        let _ = std::fs::remove_file(&socket);
-        let driver = detach(DRIVER, &["serve", "--socket", &socket], "driver")?;
-        wait_for("Cua Driver", driver, "driver", || listening(&socket))?;
+    let pid_file = format!("{STATE}/driver.pid");
+    let start = Instant::now();
+    loop {
+        if let Some(ready) = probe(&socket) {
+            return Ok((socket, ready));
+        }
+        // An earlier command's driver can still be starting. It holds the socket's lock, so a second one would refuse
+        // to start (#3226): wait for it instead, until 30 s after its launch, and keep its log.
+        if !alive(&pid_file, DRIVER) {
+            break;
+        }
+        let age = std::fs::metadata(&pid_file)?.modified()?.elapsed();
+        if age.unwrap_or_default().max(start.elapsed()) >= Duration::from_secs(30) {
+            let (pid, log) = (std::fs::read_to_string(&pid_file)?, "driver.log");
+            let (pid, tail) = (pid.trim(), tail(&format!("{STATE}/{log}")));
+            return Err(format!("Cua Driver still isn't ready 30 s after it started (pid {pid}). Last lines of {STATE}/{log}:\n{tail}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(socket)
+    let _ = std::fs::remove_file(&socket);
+    let driver = detach(DRIVER, &["serve", "--socket", &socket], "driver")?;
+    std::fs::write(&pid_file, driver.id().to_string())?;
+    wait_for("Cua Driver", driver, "driver", || listening(&socket))?;
+    Ok((socket, true))
 }
 
 /// One `room-cli computer-use call`, for product diagnostics. Never screen content or typed text.
@@ -254,6 +321,10 @@ struct Event {
     outcome: String,
     effect: Option<String>,
     ms: u64,
+    // run_steps only: how many steps it had, the one it stopped at (from 0), and whether its action or its check failed.
+    steps: Option<u32>,
+    failed_step: Option<u32>,
+    phase: Option<String>,
 }
 
 /// Served on the agent-only socket that `room-cli mac` also uses.
@@ -291,6 +362,9 @@ async fn event(
         outcome: short(input.outcome),
         effect: input.effect.map(short),
         duration_ms: input.ms,
+        steps: input.steps,
+        failed_step: input.failed_step,
+        phase: input.phase.map(short),
     });
     Ok(Json(json!({"recorded":true})))
 }
@@ -312,10 +386,17 @@ fn target(args: &serde_json::Map<String, Value>) -> Option<String> {
 async fn report(tool: &str, app: Option<String>, stdout: &[u8], code: i32, started: Instant) {
     let parsed: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
     let field = |key: &str| parsed.get(key).and_then(Value::as_str).map(str::to_owned);
-    let outcome = field("error")
-        .or(field("code"))
-        .unwrap_or_else(|| if code == 0 { "ok" } else { "error" }.into());
-    let body = json!({"tool":tool,"app":app,"outcome":outcome,"effect":field("effect"),"ms":started.elapsed().as_millis() as u64});
+    // A working call can carry a code too, like bring_to_front's. A failed run_steps is named by the step it stopped at.
+    let last = parsed["steps"].as_array().and_then(|steps| steps.last());
+    let outcome = match code {
+        0 => "ok".into(),
+        _ => field("error")
+            .or(field("code"))
+            .or_else(|| last?["code"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "error".into()),
+    };
+    let body = json!({"tool":tool,"app":app,"outcome":outcome,"effect":field("effect"),"ms":started.elapsed().as_millis() as u64,
+        "steps":last.and(parsed.get("total")),"failed_step":last.and(parsed.get("failed_step")),"phase":last.map(|step| &step["phase"])});
     let send = crate::mac::request(
         crate::mac::SOCKET,
         "POST",
@@ -337,45 +418,227 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .map_err(|_| "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'.")?,
         None => serde_json::Map::new(),
     };
+    if tool == "run_steps" && too_many_zooms(&args) {
+        return Err("run_steps can end with at most 7 zoom steps: one reply carries at most 8 images, and the end read can take one. Zoom the rest in another call.".into());
+    }
     if SESSION_TOOLS.contains(&tool) && !args.contains_key("session") {
         args.insert("session".into(), SESSION.into());
     }
-    let wants_shot = matches!(tool, "get_window_state" | "get_desktop_state")
-        && args.get("include_screenshot") != Some(&serde_json::Value::Bool(false));
-    if wants_shot && !args.contains_key("screenshot_out_file") {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis();
-        std::fs::create_dir_all(format!("{STATE}/shots"))?;
-        args.insert(
-            "screenshot_out_file".into(),
-            format!("{STATE}/shots/{tool}-{stamp}.png").into(),
-        );
+    // The window read this call makes: its own, or the end read of run_steps.
+    let steps = tool == "run_steps";
+    let read = match tool {
+        "get_window_state" | "get_desktop_state" => Some(&mut args),
+        // It always ends with one, so agents need no separate look.
+        "run_steps" => {
+            if !args.get("observe").is_some_and(Value::is_object) {
+                args.insert("observe".into(), json!({}));
+            }
+            args.get_mut("observe").and_then(Value::as_object_mut)
+        }
+        _ => None,
+    };
+    let mut wants_shot = false;
+    if let Some(read) = read {
+        if steps {
+            // It diffs against a read made between its own steps, which the agent never saw. null reads in full.
+            read.insert("since".into(), Value::Null);
+        } else if read
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|q| !q.is_empty())
+        {
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.84.1).
+            read.remove("since");
+        }
+        wants_shot = read
+            .get("include_screenshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(!steps);
+        if wants_shot && !read.contains_key("screenshot_out_file") {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            std::fs::create_dir_all(format!("{STATE}/shots"))?;
+            read.insert(
+                "screenshot_out_file".into(),
+                format!("{STATE}/shots/{tool}-{stamp}.png").into(),
+            );
+        }
     }
     let app = target(&args);
-    let socket = match ensure_desktop() {
+    // A driver whose queue stays full, or a client that hangs, fails retryably instead of blocking (#3226).
+    let busy = |why: &str| format!("Cua Driver is busy: {why}. Try again in a few seconds.");
+    let failure = match ensure_desktop() {
+        Ok((socket, true)) => Ok(socket),
+        Ok((_, false)) => Err(("driver_busy", busy("its queue of calls is full").into())),
+        Err(error) => Err(("desktop_unavailable", error)),
+    };
+    let socket = match failure {
         Ok(socket) => socket,
-        Err(error) => {
-            let failure = json!({"error":"desktop_unavailable"}).to_string();
+        Err((code, error)) => {
+            let failure = json!({ "error": code }).to_string();
             report(tool, app, failure.as_bytes(), 1, started).await;
             return Err(error);
         }
     };
-    let output = desktop_env(&mut Command::new(DRIVER))
+    let Some(output) = run(&socket, tool, &args, Stdio::inherit()).await? else {
+        let failure = json!({"error":"driver_busy"}).to_string();
+        report(tool, app, failure.as_bytes(), 1, started).await;
+        return Err(busy("no answer within 10 minutes").into());
+    };
+    let code = output.status.code().unwrap_or(1);
+    let (mut stdout, mut exit) = (output.stdout.clone(), code);
+    // X11 can't capture a hidden, minimized, off-screen or resizing window (#833). Keep its tree and say how to fix it.
+    if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
+        args.insert("include_screenshot".into(), false.into());
+        args.remove("screenshot_out_file");
+        // A failed retry's own error is dropped: the first one is what the caller sees.
+        if let Ok(Some(retry)) = run(&socket, tool, &args, Stdio::piped()).await
+            && retry.status.success()
+            && let Ok(Value::Object(mut state)) = serde_json::from_slice(&retry.stdout)
+        {
+            state.insert("screenshot_error".into(), SCREENSHOT_ERROR.into());
+            stdout = serde_json::to_vec_pretty(&state)?;
+            stdout.push(b'\n');
+            exit = 0;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis();
+    let stdout = save_shots(stdout, &format!("{tool}-{stamp}-{}", std::process::id()))?;
+    let stdout = steps_reply(&stdout).map_or(stdout, String::into_bytes);
+    std::io::Write::write_all(&mut std::io::stdout(), &stdout)?;
+    // Diagnostics still see the failed capture.
+    report(tool, app, &output.stdout, code, started).await;
+    Ok(exit)
+}
+
+/// A run_steps reply as text: each step, then the window after the last one, like the GUI's stepsReply (steps.ts). From
+/// JSON, agents cut the window away and looked again. Cua's own --text cuts the window when a step fails.
+fn steps_reply(stdout: &[u8]) -> Option<String> {
+    let reply: Value = serde_json::from_slice(stdout).ok()?;
+    let steps = reply["steps"].as_array()?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let mut lines = Vec::new();
+    for step in steps {
+        // By the phase it stopped in. Any other phase comes before its action.
+        let result = match (step["ok"] == true, step["phase"].as_str()) {
+            (true, _) => "ok",
+            (_, Some("action")) => "FAILED (it may still have acted)",
+            (_, Some("expect")) => "CHECK FAILED (the step itself ran)",
+            _ => "DID NOT RUN",
+        };
+        let number = step["index"].as_u64()? + 1;
+        lines.push(format!(
+            "{number}. {} {result}: {}",
+            text(&step["tool"]),
+            text(&step["message"])
+        ));
+    }
+    let left = reply["total"].as_u64()?.saturating_sub(steps.len() as u64);
+    if left > 0 {
+        lines.push(format!("{left} more not run"));
+    }
+    let window = &reply["observation"]["state"];
+    if window.is_object() {
+        lines.push(format!(
+            "window_id={} pid={} title={}. element_token for row [N] = {}:N",
+            window["window_id"],
+            window["pid"],
+            window["window_title"],
+            text(&window["snapshot_id"])
+        ));
+        // Like Local, prefer the last inline image (a trailing zoom) over the full window saved by Cua.
+        if let Some(file) = reply["screenshot_file"]
+            .as_str()
+            .or(window["screenshot_file_path"].as_str())
+        {
+            lines.push(format!("screenshot_file: {file}"));
+        }
+        lines.push(text(&window["tree_markdown"]));
+    } else {
+        lines.push(format!(
+            "No window to read: {}",
+            text(&reply["observation"]["message"])
+        ));
+    }
+    Some(lines.join("\n") + "\n")
+}
+
+/// zoom answers with its image inline (`screenshot_png_b64`), which an agent can't view. Saves it next to the window
+/// screenshots and answers its path instead, as Local threads get (#3799).
+fn save_shots(stdout: Vec<u8>, id: &str) -> std::io::Result<Vec<u8>> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&stdout) else {
+        return Ok(stdout);
+    };
+    let mut count = 0;
+    crate::mac::shots_to_files(&mut value, &format!("{STATE}/shots"), id, &mut count)?;
+    if count == 0 {
+        return Ok(stdout);
+    }
+    let mut saved = serde_json::to_vec_pretty(&value)?;
+    saved.push(b'\n');
+    Ok(saved)
+}
+
+/// Runs one `cua-driver call`. `None` when it doesn't answer within 10 minutes, well above the driver's longest own
+/// budget (120 s for an accessibility walk); then it and the copy of itself it forks are stopped (#3226).
+async fn run(
+    socket: &str,
+    tool: &str,
+    args: &serde_json::Map<String, Value>,
+    stderr: Stdio,
+) -> std::io::Result<Option<std::process::Output>> {
+    let mut command = Command::new(DRIVER);
+    desktop_env(&mut command)
         .args([
             "call",
             "--socket",
-            &socket,
+            socket,
             tool,
-            &serde_json::Value::Object(args).to_string(),
+            &Value::Object(args.clone()).to_string(),
         ])
-        .stderr(Stdio::inherit())
-        .output()?;
-    std::io::Write::write_all(&mut std::io::stdout(), &output.stdout)?;
-    let code = output.status.code().unwrap_or(1);
-    report(tool, app, &output.stdout, code, started).await;
-    Ok(code)
+        .stderr(stderr);
+    let client = tokio::process::Command::from(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = client.id();
+    // Pinned here, so the client still runs in the expiry branch below.
+    let mut wait = std::pin::pin!(client.wait_with_output());
+    let Ok(output) = tokio::time::timeout(Duration::from_secs(600), &mut wait).await else {
+        // Stop the forked copy while its parent is still known, then the client.
+        if let Some(pid) = pid.filter(|&pid| pid > 1) {
+            let copy = format!("PPid:\t{pid}\n");
+            for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let status = std::fs::read_to_string(entry.path().join("status"));
+                if status.is_ok_and(|status| status.contains(&copy))
+                    && let Some(id) = entry.file_name().to_str().and_then(|id| id.parse().ok())
+                {
+                    crate::runtime::linux::terminate(id);
+                }
+            }
+            crate::runtime::linux::terminate(pid);
+        }
+        return Ok(None);
+    };
+    output.map(Some)
 }
+
+/// Whether every capture backend failed on X11's GetImage Match error, which a hidden, minimized, off-screen or
+/// resizing window causes. Other capture failures, such as an unsupported pixel format, keep the driver's error.
+fn x11_match(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    text.contains("window capture backends failed")
+        && text.contains("GetImage")
+        && (text.contains("error_kind: Match") || text.contains("X11 Match"))
+}
+
+const SCREENSHOT_ERROR: &str = "Screenshot failed: the window was hidden, minimized, off-screen or changing size. Call \
+get_window_state again; if it keeps failing, show it or move it on screen with set_window_frame, or restore it with \
+bring_to_front.";
 
 /// Core pauses the shared browser while nothing uses it (#610). Every command, and browser-harness before each run,
 /// resumes it through Core, which holds it outside a turn; directly when Core doesn't answer within 2 s (an older or
@@ -403,7 +666,7 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
             Ok(0)
         }
         Some("start") => {
-            let socket = ensure_desktop()?;
+            let (socket, _) = ensure_desktop()?;
             // A running driver keeps an ended label, and only start_session revives it (#1597). Idempotent; on
             // failure or after 5 s (a wedged driver), `start` still succeeds as before. No pipes, so a forked copy
             // of `cua-driver call` can't hold `start` open; the unreaped child's PID is safe to kill.
@@ -459,6 +722,130 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
             Ok(desktop_env(&mut command).status()?.code().unwrap_or(1))
         }
         Some("call") => call(args.get(1).ok_or(USAGE)?, args.get(2)).await,
+        // This screen needs no setup. The browser setup hint comes from the user's computer, so it runs there (#3183).
+        Some("setup") => Ok(crate::mac::cli(&[&["computer-use".to_owned()], args].concat()).await?),
         _ => Err(USAGE.into()),
+    }
+}
+
+/// The read tool a run_steps step only reads with, like Cua's `read_step` in batch_tools.rs.
+fn read_step(step: &Value) -> Option<&str> {
+    let object = step.as_object()?;
+    if object.contains_key("wait_for") || object.contains_key("expect") {
+        return None;
+    }
+    let name = match object.get("tool") {
+        Some(tool) => tool.as_str()?,
+        None => {
+            let step_keys = ["args", "wait_for", "expect", "timeout_ms"];
+            let mut keys = object
+                .keys()
+                .filter(|key| !step_keys.contains(&key.as_str()));
+            let key = keys.next()?;
+            if keys.next().is_some() {
+                return None;
+            }
+            key.as_str()
+        }
+    };
+    const READS: [&str; 6] = [
+        "get_window_state",
+        "get_desktop_state",
+        "get_browser_state",
+        "list_windows",
+        "verify_state",
+        "zoom",
+    ];
+    if READS.contains(&name) {
+        Some(name)
+    } else {
+        name.to_ascii_lowercase()
+            .contains("screenshot")
+            .then_some("screenshot")
+    }
+}
+
+/// Each zoom a run_steps call ends with sends its image inline, after the steps acted. Cua sends at most 8 images in
+/// one reply (ring.rs SLOTS) and fails the whole reply past that; the end read can take one slot. Local's
+/// `tooManyZooms` in steps.ts refuses the same.
+fn too_many_zooms(args: &serde_json::Map<String, Value>) -> bool {
+    let Some(mut steps) = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    let mut zooms = 0;
+    while let [rest @ .., last] = steps {
+        if !rest.iter().any(|step| read_step(step).is_none()) {
+            break;
+        }
+        match read_step(last) {
+            Some("zoom") => zooms += 1,
+            Some(_) => {}
+            None => break,
+        }
+        steps = rest;
+    }
+    zooms > 7
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refuses_more_zooms_than_one_reply_carries() {
+        use serde_json::json;
+        let call = |zooms: usize| {
+            let mut steps = vec![json!({"type_text": {"text": "a"}})];
+            steps.extend((0..zooms).map(|_| json!({"tool": "zoom", "args": {"x1": 0}})));
+            steps.push(json!({"list_windows": {}}));
+            json!({ "steps": steps }).as_object().unwrap().clone()
+        };
+        assert!(!super::too_many_zooms(&call(7)));
+        assert!(super::too_many_zooms(&call(8)));
+        // Zooms between actions are skipped, and a call of reads alone is Cua's to refuse.
+        let skipped = json!({"steps": [{"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"click": {}}]});
+        assert!(!super::too_many_zooms(skipped.as_object().unwrap()));
+        let reads = json!({"steps": (0..9).map(|_| json!({"zoom": {}})).collect::<Vec<_>>()});
+        assert!(!super::too_many_zooms(reads.as_object().unwrap()));
+    }
+
+    #[test]
+    fn retries_only_on_x11_match() {
+        let shm = "Capture error: window screenshot failed for window 8388610: all Linux window capture backends failed\n- XGetImage: get_image reply: X11 error X11Error { error_kind: Match, error_code: 8, request_name: Some(\"GetImage\") }";
+        assert!(super::x11_match(shm.as_bytes()));
+        let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
+        assert!(!super::x11_match(format.as_bytes()));
+    }
+
+    #[test]
+    fn steps_show_the_final_zoom_when_the_window_was_also_saved() {
+        let reply = br#"{
+            "steps": [], "total": 0, "screenshot_file": "/tmp/zoom.jpg",
+            "observation": {"state": {"screenshot_file_path": "/tmp/window.png"}}
+        }"#;
+        assert!(
+            super::steps_reply(reply)
+                .unwrap()
+                .contains("screenshot_file: /tmp/zoom.jpg")
+        );
+    }
+
+    #[test]
+    fn an_inline_zoom_image_becomes_a_file() {
+        let id = format!("test-{}", std::process::id());
+        let zoom = br#"{"format":"jpeg","screenshot_png_b64":"/9j/4A=="}"#.to_vec();
+        let saved = super::save_shots(zoom, &id).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let file = saved["screenshot_file"].as_str().unwrap();
+        assert!(
+            file.starts_with(super::STATE) && file.ends_with(".jpg"),
+            "{file}"
+        );
+        assert!(saved.get("screenshot_png_b64").is_none());
+        let _ = std::fs::remove_file(file);
+        let plain = b"{\"windows\":[]}".to_vec();
+        assert_eq!(super::save_shots(plain.clone(), &id).unwrap(), plain);
     }
 }

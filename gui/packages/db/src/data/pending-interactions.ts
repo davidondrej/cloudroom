@@ -1,30 +1,40 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
-import type { SQL } from "drizzle-orm";
+import { desc, eq, inArray, type SQL } from "drizzle-orm";
 import type { PendingInteractionStatus } from "@cloudroom/domain";
 import type { DbConnection, DbTransaction } from "../connection.js";
 import { createPendingInteractionId } from "../ids.js";
 import { pendingInteractions } from "../schema.js";
+import { queryInSqliteVariableBatches } from "./sqlite-batches.js";
+import {
+  allOf,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  updateManyRowsReturning,
+  updateOneRow,
+} from "./table-ops.js";
 
-type PendingInteractionWriteConnection = DbConnection | DbTransaction;
-type PendingInteractionReadConnection = DbConnection | DbTransaction;
+type InteractionDb = DbConnection | DbTransaction;
+
+const OPEN_STATUSES: PendingInteractionStatus[] = ["pending", "resolving"];
+const MAX_INTERRUPT_BATCH_SIZE = 900;
 
 export type PendingInteractionRow = typeof pendingInteractions.$inferSelect;
 
-interface CreatePendingInteractionInputBase {
+interface PendingInteractionCommonInput {
   expiresAt?: number | null;
   payload: string;
   threadId: string;
 }
 
 export type CreatePendingInteractionInput =
-  | (CreatePendingInteractionInputBase & {
+  | (PendingInteractionCommonInput & {
       originKind?: "provider";
       providerId: string;
       providerRequestId: string;
       providerThreadId: string;
       turnId: string;
     })
-  | (CreatePendingInteractionInputBase & {
+  | (PendingInteractionCommonInput & {
       originKind: "plugin";
       pluginId: string;
       rendererId: string;
@@ -77,184 +87,179 @@ export interface InterruptPendingInteractionsForPluginArgs {
   statusReason: string;
 }
 
-const SQLITE_IN_CLAUSE_BATCH_SIZE = 900;
-
-function sliceInClauseBatches<T>(values: readonly T[]): T[][] {
-  const batches: T[][] = [];
-
-  for (
-    let offset = 0;
-    offset < values.length;
-    offset += SQLITE_IN_CLAUSE_BATCH_SIZE
-  ) {
-    batches.push(values.slice(offset, offset + SQLITE_IN_CLAUSE_BATCH_SIZE));
-  }
-
-  return batches;
-}
-
-function updatePendingInteractionTerminalState(
-  db: PendingInteractionWriteConnection,
+function finalizeInteraction(
+  db: InteractionDb,
   args: SetPendingInteractionTerminalStateArgs,
 ): PendingInteractionRow | null {
   const now = Date.now();
-
-  return (
-    db
-      .update(pendingInteractions)
-      .set({
-        status: args.status,
-        resolution: args.resolution,
-        statusReason: args.statusReason,
-        resolvedAt: args.resolvedAt ?? now,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(pendingInteractions.id, args.id),
-          args.allowedCurrentStatuses
-            ? inArray(pendingInteractions.status, [
-                ...args.allowedCurrentStatuses,
-              ])
-            : undefined,
-        ),
-      )
-      .returning()
-      .get() ?? null
+  return updateOneRow(
+    db,
+    pendingInteractions,
+    allOf(
+      eq(pendingInteractions.id, args.id),
+      args.allowedCurrentStatuses
+        ? inArray(pendingInteractions.status, [...args.allowedCurrentStatuses])
+        : undefined,
+    ),
+    {
+      status: args.status,
+      resolution: args.resolution,
+      statusReason: args.statusReason,
+      resolvedAt: args.resolvedAt ?? now,
+      updatedAt: now,
+    },
   );
+}
+
+function interruptThreadBatches(
+  db: InteractionDb,
+  args: {
+    extraFilters: SQL[];
+    resolvedAt?: number;
+    statusReason: string;
+    threadIds: readonly string[];
+  },
+): PendingInteractionRow[] {
+  const now = Date.now();
+  const patch = {
+    status: "interrupted" as const,
+    statusReason: args.statusReason,
+    resolvedAt: args.resolvedAt ?? now,
+    updatedAt: now,
+  };
+  return queryInSqliteVariableBatches({
+    values: args.threadIds,
+    dedupeKey: (id) => id,
+    fixedVariableCount: 6 + args.extraFilters.length,
+    variableCountPerValue: 1,
+    maximumValueCount: MAX_INTERRUPT_BATCH_SIZE,
+    queryBatch: (batch) =>
+      updateManyRowsReturning(
+        db,
+        pendingInteractions,
+        allOf(
+          ...args.extraFilters,
+          inArray(pendingInteractions.threadId, [...batch]),
+          inArray(pendingInteractions.status, OPEN_STATUSES),
+        ),
+        patch,
+      ),
+  });
 }
 
 export function createPendingInteraction(
-  db: PendingInteractionWriteConnection,
+  db: InteractionDb,
   input: CreatePendingInteractionInput,
 ): PendingInteractionRow {
   const now = Date.now();
+  const originFields =
+    input.originKind === "plugin"
+      ? {
+          originKind: "plugin" as const,
+          providerId: null,
+          providerThreadId: null,
+          providerRequestId: null,
+          pluginId: input.pluginId,
+          rendererId: input.rendererId,
+        }
+      : {
+          originKind: "provider" as const,
+          providerId: input.providerId,
+          providerThreadId: input.providerThreadId,
+          providerRequestId: input.providerRequestId,
+          pluginId: null,
+          rendererId: null,
+        };
 
-  return db
-    .insert(pendingInteractions)
-    .values({
-      id: createPendingInteractionId(),
-      threadId: input.threadId,
-      originKind: input.originKind ?? "provider",
-      turnId: input.turnId,
-      providerId: input.originKind !== "plugin" ? input.providerId : null,
-      providerThreadId:
-        input.originKind !== "plugin" ? input.providerThreadId : null,
-      providerRequestId:
-        input.originKind !== "plugin" ? input.providerRequestId : null,
-      pluginId: input.originKind === "plugin" ? input.pluginId : null,
-      rendererId: input.originKind === "plugin" ? input.rendererId : null,
-      status: "pending",
-      payload: input.payload,
-      resolution: null,
-      statusReason: null,
-      createdAt: now,
-      expiresAt: input.expiresAt ?? null,
-      resolvedAt: null,
-      updatedAt: now,
-    })
-    .returning()
-    .get();
+  return insertOneRow(db, pendingInteractions, {
+    id: createPendingInteractionId(),
+    threadId: input.threadId,
+    turnId: input.turnId,
+    ...originFields,
+    status: "pending",
+    payload: input.payload,
+    resolution: null,
+    statusReason: null,
+    createdAt: now,
+    expiresAt: input.expiresAt ?? null,
+    resolvedAt: null,
+    updatedAt: now,
+  });
 }
 
 export function getPendingInteraction(
-  db: PendingInteractionReadConnection,
+  db: InteractionDb,
   id: string,
 ): PendingInteractionRow | null {
-  return (
-    db
-      .select()
-      .from(pendingInteractions)
-      .where(eq(pendingInteractions.id, id))
-      .get() ?? null
-  );
+  return findOneRow(db, pendingInteractions, eq(pendingInteractions.id, id));
 }
 
 export function getPendingInteractionByProviderRequest(
-  db: PendingInteractionReadConnection,
+  db: InteractionDb,
   args: PendingInteractionProviderRequestIdentity,
 ): PendingInteractionRow | null {
-  return (
-    db
-      .select()
-      .from(pendingInteractions)
-      .where(
-        and(
-          eq(pendingInteractions.originKind, "provider"),
-          eq(pendingInteractions.providerId, args.providerId),
-          eq(pendingInteractions.providerThreadId, args.providerThreadId),
-          eq(pendingInteractions.providerRequestId, args.providerRequestId),
-        ),
-      )
-      .get() ?? null
+  return findOneRow(
+    db,
+    pendingInteractions,
+    allOf(
+      eq(pendingInteractions.originKind, "provider"),
+      eq(pendingInteractions.providerId, args.providerId),
+      eq(pendingInteractions.providerThreadId, args.providerThreadId),
+      eq(pendingInteractions.providerRequestId, args.providerRequestId),
+    ),
   );
 }
 
 export function listActivePluginPendingInteractions(
-  db: PendingInteractionReadConnection,
+  db: InteractionDb,
 ): PendingInteractionRow[] {
-  return db
-    .select()
-    .from(pendingInteractions)
-    .where(
-      and(
-        eq(pendingInteractions.originKind, "plugin"),
-        inArray(pendingInteractions.status, ["pending", "resolving"]),
-      ),
-    )
-    .orderBy(desc(pendingInteractions.createdAt))
-    .all();
+  return findManyRows(db, pendingInteractions, {
+    where: allOf(
+      eq(pendingInteractions.originKind, "plugin"),
+      inArray(pendingInteractions.status, OPEN_STATUSES),
+    ),
+    orderBy: [desc(pendingInteractions.createdAt)],
+  });
 }
 
 export function getActivePendingInteractionForThread(
-  db: PendingInteractionReadConnection,
+  db: InteractionDb,
   threadId: string,
 ): PendingInteractionRow | null {
-  return (
-    db
-      .select()
-      .from(pendingInteractions)
-      .where(
-        and(
-          eq(pendingInteractions.threadId, threadId),
-          inArray(pendingInteractions.status, ["pending", "resolving"]),
-        ),
-      )
-      .orderBy(desc(pendingInteractions.createdAt))
-      .get() ?? null
+  return findOneRow(
+    db,
+    pendingInteractions,
+    allOf(
+      eq(pendingInteractions.threadId, threadId),
+      inArray(pendingInteractions.status, OPEN_STATUSES),
+    ),
+    [desc(pendingInteractions.createdAt)],
   );
 }
 
 export function listPendingInteractionsByThread(
-  db: PendingInteractionReadConnection,
+  db: InteractionDb,
   args: ListPendingInteractionsArgs,
 ): PendingInteractionRow[] {
-  const query = db
-    .select()
-    .from(pendingInteractions)
-    .where(
-      and(
-        eq(pendingInteractions.threadId, args.threadId),
-        args.statuses && args.statuses.length > 0
-          ? inArray(pendingInteractions.status, [...args.statuses])
-          : undefined,
-      ),
-    )
-    .orderBy(desc(pendingInteractions.createdAt));
-
-  return args.limit ? query.limit(args.limit).all() : query.all();
+  return findManyRows(db, pendingInteractions, {
+    where: allOf(
+      eq(pendingInteractions.threadId, args.threadId),
+      args.statuses && args.statuses.length > 0
+        ? inArray(pendingInteractions.status, [...args.statuses])
+        : undefined,
+    ),
+    orderBy: [desc(pendingInteractions.createdAt)],
+    limit: args.limit || undefined,
+  });
 }
 
 export function setPendingInteractionResolved(
-  db: PendingInteractionWriteConnection,
-  args: {
-    id: string;
-    resolution: string;
-  },
+  db: InteractionDb,
+  args: { id: string; resolution: string },
 ): PendingInteractionRow | null {
-  return updatePendingInteractionTerminalState(db, {
+  return finalizeInteraction(db, {
     id: args.id,
-    allowedCurrentStatuses: ["pending", "resolving"],
+    allowedCurrentStatuses: OPEN_STATUSES,
     resolution: args.resolution,
     status: "resolved",
     statusReason: null,
@@ -262,100 +267,53 @@ export function setPendingInteractionResolved(
 }
 
 export function setPendingInteractionResolving(
-  db: PendingInteractionWriteConnection,
+  db: InteractionDb,
   args: SetPendingInteractionResolvingArgs,
 ): PendingInteractionRow | null {
-  const now = Date.now();
-
-  return (
-    db
-      .update(pendingInteractions)
-      .set({
-        status: "resolving",
-        resolution: args.resolution,
-        statusReason: null,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(pendingInteractions.id, args.id),
-          eq(pendingInteractions.status, "pending"),
-        ),
-      )
-      .returning()
-      .get() ?? null
+  return updateOneRow(
+    db,
+    pendingInteractions,
+    allOf(
+      eq(pendingInteractions.id, args.id),
+      eq(pendingInteractions.status, "pending"),
+    ),
+    {
+      status: "resolving",
+      resolution: args.resolution,
+      statusReason: null,
+      updatedAt: Date.now(),
+    },
   );
 }
 
 export function setPendingInteractionInterrupted(
-  db: PendingInteractionWriteConnection,
-  args: {
-    id: string;
-    statusReason: string;
-  },
+  db: InteractionDb,
+  args: { id: string; statusReason: string },
 ): PendingInteractionRow | null {
-  return updatePendingInteractionTerminalState(db, {
+  return finalizeInteraction(db, {
     id: args.id,
-    allowedCurrentStatuses: ["pending", "resolving"],
+    allowedCurrentStatuses: OPEN_STATUSES,
     resolution: null,
     status: "interrupted",
     statusReason: args.statusReason,
   });
 }
 
-function interruptPendingInteractionsBatched(
-  db: PendingInteractionWriteConnection,
-  args: {
-    extraConditions: SQL[];
-    resolvedAt?: number;
-    statusReason: string;
-    threadIds: readonly string[];
-  },
-): PendingInteractionRow[] {
-  if (args.threadIds.length === 0) {
-    return [];
-  }
-
-  const now = Date.now();
-  const interruptedRows: PendingInteractionRow[] = [];
-
-  for (const threadIdsBatch of sliceInClauseBatches(args.threadIds)) {
-    interruptedRows.push(
-      ...db
-        .update(pendingInteractions)
-        .set({
-          status: "interrupted",
-          statusReason: args.statusReason,
-          resolvedAt: args.resolvedAt ?? now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            ...args.extraConditions,
-            inArray(pendingInteractions.threadId, threadIdsBatch),
-            inArray(pendingInteractions.status, ["pending", "resolving"]),
-          ),
-        )
-        .returning()
-        .all(),
-    );
-  }
-
-  return interruptedRows;
-}
-
 export function interruptPendingInteractionsForThreads(
-  db: PendingInteractionWriteConnection,
+  db: InteractionDb,
   args: InterruptPendingInteractionsForThreadsArgs,
 ): PendingInteractionRow[] {
-  return interruptPendingInteractionsBatched(db, {
-    extraConditions: [
-      eq(pendingInteractions.originKind, "provider"),
-      eq(pendingInteractions.providerId, args.providerId),
-      ...(args.providerRequestId === undefined
-        ? []
-        : [eq(pendingInteractions.providerRequestId, args.providerRequestId)]),
-    ],
+  const extraFilters: SQL[] = [
+    eq(pendingInteractions.originKind, "provider"),
+    eq(pendingInteractions.providerId, args.providerId),
+  ];
+  if (args.providerRequestId !== undefined) {
+    extraFilters.push(
+      eq(pendingInteractions.providerRequestId, args.providerRequestId),
+    );
+  }
+  return interruptThreadBatches(db, {
+    extraFilters,
     resolvedAt: args.resolvedAt,
     statusReason: args.statusReason,
     threadIds: args.threadIds,
@@ -363,35 +321,33 @@ export function interruptPendingInteractionsForThreads(
 }
 
 export function interruptPendingInteractionsForPlugin(
-  db: PendingInteractionWriteConnection,
+  db: InteractionDb,
   args: InterruptPendingInteractionsForPluginArgs,
 ): PendingInteractionRow[] {
   const now = Date.now();
-  return db
-    .update(pendingInteractions)
-    .set({
+  return updateManyRowsReturning(
+    db,
+    pendingInteractions,
+    allOf(
+      eq(pendingInteractions.originKind, "plugin"),
+      eq(pendingInteractions.pluginId, args.pluginId),
+      inArray(pendingInteractions.status, OPEN_STATUSES),
+    ),
+    {
       status: "interrupted",
       statusReason: args.statusReason,
       resolvedAt: args.resolvedAt ?? now,
       updatedAt: now,
-    })
-    .where(
-      and(
-        eq(pendingInteractions.originKind, "plugin"),
-        eq(pendingInteractions.pluginId, args.pluginId),
-        inArray(pendingInteractions.status, ["pending", "resolving"]),
-      ),
-    )
-    .returning()
-    .all();
+    },
+  );
 }
 
 export function interruptPendingInteractionsForThreadIds(
-  db: PendingInteractionWriteConnection,
+  db: InteractionDb,
   args: InterruptPendingInteractionsForThreadIdsArgs,
 ): PendingInteractionRow[] {
-  return interruptPendingInteractionsBatched(db, {
-    extraConditions: [],
+  return interruptThreadBatches(db, {
+    extraFilters: [],
     resolvedAt: args.resolvedAt,
     statusReason: args.statusReason,
     threadIds: args.threadIds,

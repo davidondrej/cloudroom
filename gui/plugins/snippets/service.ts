@@ -202,13 +202,11 @@ export function snippetService(
       if (data.owner !== owner)
         throw new Error("The signed-in account changed.");
       const source = cmd.scope === "organization" ? data.team : data.personal;
-      return (
-        await applyCommand(
-          source,
-          cmd,
-          visibleLibrary(data.personal, data.team),
-        )
-      ).result;
+      const refs =
+        cmd.scope === "organization"
+          ? data.team
+          : visibleLibrary(data.personal, data.team);
+      return (await applyCommand(source, cmd, refs)).result;
     }
     if (cmd.action === "share" || cmd.scope === "organization") {
       if (owner === "device")

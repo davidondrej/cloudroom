@@ -1,8 +1,8 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { listEnabledWebhookAutomations, type Db } from "./data.js";
 import { errorMessage } from "./run.js";
 import type { AutomationService } from "./service.js";
-import { sleep } from "./sweep.js";
+import { sleep } from "./scheduler.js";
 
 // Local webhook loops (ADR 0262). The website holds each loop's secret URL and the events sent to it, so nothing on
 // this Mac is reachable from outside, and events wait while it is off (up to 7 days). While a webhook loop is on, the
@@ -11,8 +11,8 @@ import { sleep } from "./sweep.js";
 // and its ID names the run, so it never runs twice and a failed run is tried again.
 
 const DEFAULT_WAIT_MS = 60_000;
-type HookApi = Pick<BbPluginApi, "log"> & {
-  sdk: { cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> };
+type HookApi = Pick<RoomPluginApi, "log"> & {
+  sdk: { cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> };
 };
 type HookEvent = { kind: string | null; body: string; received_at: string };
 

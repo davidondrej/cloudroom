@@ -26,6 +26,7 @@ type WorkspaceStatusWatchErrorCallback = (
 ) => void;
 
 export interface WorkspaceStatusWatchArgs {
+  dataDir?: string;
   onChange: WorkspaceStatusChangeCallback;
   onReady?: () => void;
   onWatchError: WorkspaceStatusWatchErrorCallback;

@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-accounts",
+  "name": "room-plugin-accounts",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Several Claude Code, Codex, Cursor, and Antigravity subscriptions for Local and Cloud threads. Pick the one in use.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Accounts",
     "description": "Several Claude Code, Codex, Cursor, and Antigravity subscriptions for Local and Cloud threads. Pick the one in use.",
     "branding": {
@@ -19,7 +19,7 @@
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",

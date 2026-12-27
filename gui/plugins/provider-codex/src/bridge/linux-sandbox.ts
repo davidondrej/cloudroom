@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 
-// Codex's own list of user-namespace failures (codex-rs/sandboxing/src/bwrap.rs).
+// Codex's own list of user-namespace failures (codex-rs/sandboxing/src/bwrap.rs),
+// plus bwrap's real wordings: "create new namespace" (no "a") when user
+// namespaces are off, "Creating new namespace failed" when capped at 0 (#3622).
 const USER_NAMESPACE_FAILURES = [
   "loopback: Failed RTM_NEWADDR",
   "loopback: Failed RTM_NEWLINK",
   "setting up uid map: Permission denied",
   "No permissions to create a new namespace",
+  "No permissions to create new namespace",
+  "Creating new namespace failed",
 ];
 
 // The same sandbox a Cloudroom workspace thread gets (network on).
@@ -39,9 +43,30 @@ export async function codexLinuxSandboxError(args: {
         resolve(typeof error?.code === "number" ? String(output) : ""),
     );
   });
-  const failure = stderr
-    .split("\n")
-    .find((line) => USER_NAMESPACE_FAILURES.some((known) => line.includes(known)));
+  const failure = userNamespaceFailure(stderr);
   if (failure === undefined) return null;
-  return `Codex can't start its command sandbox on this Linux computer (${failure.trim()}). Follow Codex's Linux setup at https://developers.openai.com/codex/concepts/sandboxing#prerequisites, or switch this thread to Full access.`;
+  return `Codex can't start its command sandbox on this Linux computer (${failure}). Follow Codex's Linux setup at ${LINUX_SETUP_URL}, or switch this thread to Full access.`;
+}
+
+// Codex 0.172 reads AGENTS.md in a network-isolated sandbox whenever
+// Cloudroom's deny profile is on (#2828). A host that can't set up loopback
+// passes the probe above, then fails thread creation with the raw error. Full
+// access has no deny profile, so it starts there (#3622).
+export function codexLinuxThreadStartError(message: string): string | null {
+  const failure = userNamespaceFailure(message);
+  if (failure === undefined) return null;
+  // Link first: batched parent notices keep only 300 characters.
+  return `Codex can't start its sandbox on this Linux computer. Follow Codex's Linux setup at ${LINUX_SETUP_URL}, or switch this thread to Full access. Cause: ${failure}`;
+}
+
+const LINUX_SETUP_URL =
+  "https://developers.openai.com/codex/concepts/sandboxing#prerequisites";
+
+function userNamespaceFailure(output: string): string | undefined {
+  return output
+    .split("\n")
+    .find((line) =>
+      USER_NAMESPACE_FAILURES.some((known) => line.includes(known)),
+    )
+    ?.trim();
 }

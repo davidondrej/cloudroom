@@ -39,7 +39,8 @@ function chromiumSource(input: {
   id: DesktopBrowserImportSourceId;
   name: string;
   keychainService: string;
-  keychainAccount: string;
+  /** Omit when the browser does not publish its account name; the lookup then matches by service only. */
+  keychainAccount?: string;
   macSegments: readonly string[];
   linuxSegments?: readonly string[];
   linuxSecretApplication?: string;
@@ -52,7 +53,9 @@ function chromiumSource(input: {
     engine: "chromium",
     platforms: ["darwin", ...(input.linuxSegments ? ["linux" as const] : [])],
     keychainService: input.keychainService,
-    keychainAccount: input.keychainAccount,
+    ...(input.keychainAccount === undefined
+      ? {}
+      : { keychainAccount: input.keychainAccount }),
     macAppNames: input.macAppNames,
     processNames: input.processNames,
     ...(input.linuxSecretApplication === undefined
@@ -144,6 +147,23 @@ export const BROWSER_IMPORT_SOURCES: readonly BrowserImportSourceDefinition[] =
       keychainService: "Arc Safe Storage",
       keychainAccount: "Arc",
       macSegments: ["Arc", "User Data"],
+    }),
+    // Aside and Comet values match Crest's importer (crest-browser/Crest#270).
+    chromiumSource({
+      id: "aside",
+      processNames: ["Aside"],
+      macAppNames: ["Aside.app"],
+      name: "Aside",
+      keychainService: "Aside Safe Storage",
+      macSegments: ["Aside"],
+    }),
+    chromiumSource({
+      id: "comet",
+      processNames: ["Comet"],
+      macAppNames: ["Comet.app"],
+      name: "Comet",
+      keychainService: "Comet Safe Storage",
+      macSegments: ["Comet"],
     }),
     {
       id: "firefox",

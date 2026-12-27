@@ -198,14 +198,14 @@ describe("store-installed official plugins", () => {
       ).toMatchObject({
         provenance: "catalog",
         catalogEntryId: "fixture",
-        catalogMarketplaceName: "bb-official",
+        catalogMarketplaceName: "room-official",
       });
       expect(service.list()).toMatchObject([
         {
           id: "builtin-fixture",
           provenance: "catalog",
           catalogEntryId: "fixture",
-          catalogMarketplaceName: "bb-official",
+          catalogMarketplaceName: "room-official",
           publisherLabel: "Cloudroom Official",
           status: "running",
         },

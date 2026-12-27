@@ -47,6 +47,7 @@ import {
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
   ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL,
   ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
   ROOM_DESKTOP_FOCUS_WINDOW_CHANNEL,
   ROOM_DESKTOP_SET_BADGE_COUNT_CHANNEL,
@@ -74,6 +75,7 @@ import {
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_WITHOUT_FOCUS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
   ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
@@ -85,6 +87,11 @@ import {
   ROOM_DESKTOP_APP_COMMAND_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
+  ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_TOP_RIGHT_DRAG_CHANNEL,
@@ -110,7 +117,7 @@ function createInitialDesktopInfo(): RoomDesktopInfo {
     platform: resolveRoomDesktopPlatform(process.platform),
     updateAvailable: false,
     updateDownloaded: false,
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -208,6 +215,7 @@ const browserSnapshotListeners = new Set<RoomDesktopBrowserSnapshotHandler>();
 const browserFindResultListeners = new Set<RoomDesktopBrowserFindResultHandler>();
 const closeWindowRequestListeners =
   new Set<RoomDesktopCloseWindowRequestHandler>();
+const autoReloadCheckListeners = new Set<() => boolean>();
 const openNewTabListeners = new Set<RoomDesktopOpenNewTabHandler>();
 const addImageToChatListeners = new Set<(imageUrl: string) => void>();
 const openLinkListeners = new Set<RoomDesktopOpenLinkHandler>();
@@ -335,6 +343,9 @@ const roomBrowserApi: RoomDesktopBrowserApi = {
   onSnapshot(listener): RoomDesktopBrowserUnsubscribe {
     return addListener(browserSnapshotListeners, listener);
   },
+  async captureStill(tabId) {
+    return z.string().nullable().parse(await ipcRenderer.invoke(ROOM_DESKTOP_BROWSER_STILL_CHANNEL, { tabId }));
+  },
   findInPage(request): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL, request);
   },
@@ -383,10 +394,16 @@ const roomDesktopApi: RoomDesktopApi = {
   get latestVersion() {
     return currentInfo.latestVersion;
   },
+  get openAtLogin() {
+    return currentInfo.openAtLogin;
+  },
   get pendingVersion() {
     return currentInfo.pendingVersion;
   },
   platform: resolveRoomDesktopPlatform(process.platform),
+  get recordingApp() {
+    return currentInfo.recordingApp;
+  },
   get serverDaemonLogsAvailable() {
     return currentInfo.serverDaemonLogsAvailable;
   },
@@ -416,6 +433,13 @@ const roomDesktopApi: RoomDesktopApi = {
     return ipcRenderer
       .invoke(ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL)
       .then((moved: unknown) => moved === true, () => false);
+  },
+  setOpenAtLogin(enabled: boolean) {
+    return ipcRenderer
+      .invoke(ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL, enabled)
+      .then((result: unknown) =>
+        typeof result === "boolean" ? result : (currentInfo.openAtLogin ?? false),
+      );
   },
   onChange(listener: RoomDesktopInfoChangeHandler): RoomDesktopInfoUnsubscribe {
     return addListener(listeners, listener);
@@ -451,8 +475,20 @@ const roomDesktopApi: RoomDesktopApi = {
   onCloseWindowRequest(listener): RoomDesktopInfoUnsubscribe {
     return addListener(closeWindowRequestListeners, listener);
   },
-  openExternalUrl(url: string): void {
-    ipcRenderer.send(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
+  onAutoReloadCheck(listener): RoomDesktopInfoUnsubscribe {
+    return addListener(autoReloadCheckListeners, listener);
+  },
+  reportRendererFreezes(freezeCount: number): void {
+    ipcRenderer.send(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, freezeCount);
+  },
+  setRecordingDetect(enabled: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, enabled);
+  },
+  setVoiceActive(active: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, active);
+  },
+  openExternalUrl(url: string): Promise<boolean> {
+    return ipcRenderer.invoke(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
   },
   async openComputer(handle: string | null): Promise<void> {
     await ipcRenderer.invoke(ROOM_DESKTOP_OPEN_COMPUTER_CHANNEL, handle);
@@ -521,6 +557,18 @@ ipcRenderer.on(ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL, () => {
   ipcRenderer.send(ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL, handled);
 });
 
+ipcRenderer.on(ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL, () => {
+  let allowed = autoReloadCheckListeners.size > 0;
+  for (const listener of autoReloadCheckListeners) {
+    try {
+      if (!listener()) allowed = false;
+    } catch {
+      allowed = false;
+    }
+  }
+  ipcRenderer.send(ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL, allowed);
+});
+
 forwardParsed(
   ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
   roomDesktopBrowserStateSchema,
@@ -579,7 +627,7 @@ forwardParsed(
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     document
-      .querySelector('[data-testid="bb-startup-retry"]')
+      .querySelector('[data-testid="room-startup-retry"]')
       ?.addEventListener("click", () => {
         ipcRenderer.send(STARTUP_RETRY_CHANNEL);
       });

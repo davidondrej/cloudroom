@@ -18,7 +18,7 @@ import {
   makeProjectWithThreadsResponse,
   makeSidebarBootstrapResponse,
 } from "@/test/fixtures/projects";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { getSidebarThreadShortcutTargets } from "./sidebarThreadShortcuts";
 import { getNeedsYouThreads, SidebarNeedsYou } from "./SidebarNeedsYou";
@@ -47,7 +47,7 @@ vi.mock("@/hooks/queries/sidebar-navigation-query", () => ({
 
 // Opening a shortcut must never answer, approve or dismiss anything: any SDK call fails the test.
 const sdkCalls = vi.hoisted(() => [] as string[]);
-vi.mock("@/lib/sdk", () => {
+vi.mock("@/lib/net/sdk", () => {
   const record = (path: string): unknown =>
     new Proxy(() => {}, {
       get: (_target, key) => record(`${path}.${String(key)}`),

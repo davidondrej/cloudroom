@@ -99,7 +99,7 @@ describe("plugin build toolchain", () => {
   });
 
   describe("fetched toolchain", () => {
-    it.runIf(process.env.BB_TEST_TOOLCHAIN_FETCH === "1")(
+    it.runIf(process.env.ROOM_TEST_TOOLCHAIN_FETCH === "1")(
       "builds a plugin frontend with nothing resolvable locally",
       async () => {
         const fetchEvents: string[] = [];
@@ -136,7 +136,7 @@ describe("plugin build toolchain", () => {
         );
         await writeFile(
           join(pluginDir, "app.tsx"),
-          `import { definePluginApp } from "@get-bb/plugin-sdk/app";\n` +
+          `import { definePluginApp } from "@cloudroom/plugin-sdk/app";\n` +
             `export default definePluginApp({});\n`,
         );
 

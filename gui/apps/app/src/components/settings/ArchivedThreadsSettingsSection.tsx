@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router";
-import type { ThreadListEntry } from "@cloudroom/domain";
+import { Link } from "react-router";
+import { isMentionableHiddenThread, type ThreadListEntry } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   DropdownMenu,
@@ -13,9 +13,10 @@ import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Pill } from "@cloudroom/shared-ui/pill";
-import { ThreadUnarchiveButton } from "@/components/thread/ThreadUnarchiveButton";
-import { appToast } from "@/components/ui/app-toast";
-import { useUnarchiveThread } from "@/hooks/mutations/thread-state-mutations";
+import {
+  ThreadUnarchiveButton,
+  useRestoreArchivedThread,
+} from "@/components/thread/ThreadUnarchiveButton";
 import {
   hasThreadSearchableQuery,
   useArchivedThreadCounts,
@@ -29,14 +30,16 @@ import {
   threadSearchQueryKeyPrefix,
   type ArchivedThreadsKindFilter,
 } from "@/hooks/queries/query-keys";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import {
+  ArchivedDirectorIcon,
+  formatArchivedDirectorDateTime,
+} from "@/components/sidebar/SidebarArchived";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 const ALL_PROJECTS = "all";
 const ARCHIVED_THREAD_SEARCH_LIMIT = 50;
-/** As long as the Archived toast's Undo, so there is time to click Open. */
-const RESTORED_TOAST_DURATION_MS = 8_000;
 
 const KIND_OPTIONS: ReadonlyArray<{
   label: string;
@@ -99,7 +102,6 @@ function threadCountLabel(count: number): string {
 }
 
 export function ArchivedThreadsSettingsSection() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<ArchivedThreadsKindFilter>("all");
@@ -128,54 +130,7 @@ export function ArchivedThreadsSettingsSection() {
     ...(projectId === ALL_PROJECTS ? {} : { projectId }),
     ...(kind === "all" ? {} : { hasParent: kind === "child" }),
   });
-  const { mutateAsync: unarchive } = useUnarchiveThread();
-  // When each row was restored here. It hides at once, in the list and in search results alike, and every click keeps
-  // its own state. Archived again later (a newer archivedAt), the row shows again.
-  const [restoredAt, setRestoredAt] = useState<ReadonlyMap<string, number>>(
-    () => new Map(),
-  );
-  const restoreThread = (thread: ThreadListEntry) => {
-    const at = Date.now();
-    setRestoredAt((current) => new Map(current).set(thread.id, at));
-    // The threads archived with it come back with it, still under it, as the Archived toast's Undo does.
-    unarchive({ id: thread.id, withChildren: true }).then(
-      (result) => {
-        // An older server (this app viewing another computer's) names none.
-        const unarchivedThreadIds = result.unarchivedThreadIds ?? [thread.id];
-        const others = unarchivedThreadIds.length - 1;
-        if (others > 0)
-          setRestoredAt((current) => {
-            const next = new Map(current);
-            for (const id of unarchivedThreadIds) next.set(id, at);
-            return next;
-          });
-        appToast.success("Restored", {
-          compact: true,
-          duration: RESTORED_TOAST_DURATION_MS,
-          id: `thread-restored-${thread.id}`,
-          description:
-            getThreadDisplayTitle(thread) + (others > 0 ? ` +${others}` : ""),
-          action: {
-            label: "Open",
-            onClick: () =>
-              navigate(
-                getThreadRoutePath({
-                  projectId: thread.projectId,
-                  threadId: thread.id,
-                }),
-              ),
-          },
-        });
-      },
-      // The mutation shows the error; the row comes back.
-      () =>
-        setRestoredAt((current) => {
-          const next = new Map(current);
-          next.delete(thread.id);
-          return next;
-        }),
-    );
-  };
+  const { restore: restoreThread, restoredAt } = useRestoreArchivedThread();
 
   const projects = useMemo(() => {
     if (!sidebarNavigation.data) return [];
@@ -349,44 +304,55 @@ export function ArchivedThreadsSettingsSection() {
                 </span>
               </div>
               <div className="divide-y divide-border overflow-hidden rounded-lg bg-surface-recessed">
-                {threads.map((thread) => (
-                  <div
-                    key={thread.id}
-                    className="flex min-h-14 items-center gap-3 px-4 py-2.5"
-                  >
-                    <Link
-                      className="min-w-0 flex-1"
-                      to={getThreadRoutePath({
-                        projectId: thread.projectId,
-                        threadId: thread.id,
-                      })}
+                {threads.map((thread) => {
+                  const isDirector = isMentionableHiddenThread(thread);
+                  return (
+                    <div
+                      key={thread.id}
+                      className="flex min-h-14 items-center gap-3 px-4 py-2.5"
                     >
-                      <span className="flex min-w-0 items-center gap-2 text-sm">
-                        <span className="truncate">
-                          {getThreadDisplayTitle(thread)}
+                      <Link
+                        className="min-w-0 flex-1"
+                        to={getThreadRoutePath({
+                          projectId: thread.projectId,
+                          threadId: thread.id,
+                        })}
+                      >
+                        <span className="flex min-w-0 items-center gap-2 text-sm">
+                          {isDirector ? <ArchivedDirectorIcon /> : null}
+                          <span className="truncate">
+                            {getThreadDisplayTitle(thread)}
+                          </span>
+                          {isDirector && thread.archivedAt !== null ? (
+                            <span className="shrink-0 text-xs tabular-nums text-subtle-foreground">
+                              {formatArchivedDirectorDateTime(thread.archivedAt)}
+                            </span>
+                          ) : null}
+                          {thread.parentThreadId !== null ? (
+                            <Pill variant="outline" className="shrink-0">
+                              child
+                            </Pill>
+                          ) : null}
                         </span>
-                        {thread.parentThreadId !== null ? (
-                          <Pill variant="outline" className="shrink-0">
-                            child
-                          </Pill>
+                        {thread.archivedAt !== null ? (
+                          <span className="mt-0.5 block text-xs text-subtle-foreground">
+                            Archived{" "}
+                            {formatRelativeTime({
+                              timestamp: thread.archivedAt,
+                              now: Date.now(),
+                            })}
+                          </span>
                         ) : null}
-                      </span>
-                      {thread.archivedAt !== null ? (
-                        <span className="mt-0.5 block text-xs text-subtle-foreground">
-                          Archived{" "}
-                          {formatRelativeTime({
-                            timestamp: thread.archivedAt,
-                            now: Date.now(),
-                          })}
-                        </span>
-                      ) : null}
-                    </Link>
-                    <ThreadUnarchiveButton
-                      variant="secondary"
-                      onUnarchive={() => restoreThread(thread)}
-                    />
-                  </div>
-                ))}
+                      </Link>
+                      {isDirector ? null : (
+                        <ThreadUnarchiveButton
+                          variant="secondary"
+                          onUnarchive={() => restoreThread(thread)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           ))}

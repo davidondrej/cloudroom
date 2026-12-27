@@ -10,6 +10,12 @@ export class ThreadContextClearInProgressError extends ApiError {
   }
 }
 
+export class ThreadCompactionInProgressError extends ApiError {
+  constructor(message = "Thread compaction is in progress") {
+    super(409, "invalid_request", message);
+  }
+}
+
 async function withThreadContextMutationGuard<T>(
   threadId: string,
   mode: "clear" | "send",
@@ -39,6 +45,11 @@ async function withThreadContextMutationGuard<T>(
     if (remaining === 0) inFlightByThreadId.delete(threadId);
     else inFlightByThreadId.set(threadId, remaining);
   }
+}
+
+/** Why sends wait, while a change that named itself holds the thread; Cloud sends say it too. */
+export function threadBusyMessage(threadId: string): string | undefined {
+  return busyMessageByThreadId.get(threadId);
 }
 
 export async function withThreadSendGuard<T>(

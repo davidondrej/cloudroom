@@ -65,7 +65,7 @@ describe("server skeleton", () => {
   it("serves install version metadata without auth", async () => {
     const harness = await createTestAppHarness();
     const { app } = createApp(harness.deps, {
-      bbAppArtifactService: {
+      roomAppArtifactService: {
         getArtifact: async () => ({
           digest: "a".repeat(64),
           path: "/unused",
@@ -86,7 +86,7 @@ describe("server skeleton", () => {
     }
   });
 
-  it("serves the cached server bb-app tarball without auth", async () => {
+  it("serves the cached server room-runtime tarball without auth", async () => {
     const harness = await createTestAppHarness();
     const tarballPath = join(harness.config.dataDir, "fixture.tgz");
     writeFileSync(tarballPath, "tarball-bytes");
@@ -97,21 +97,24 @@ describe("server skeleton", () => {
       size: 13,
     }));
     const { app } = createApp(harness.deps, {
-      bbAppArtifactService: { getArtifact, getVersion: async () => "test" },
+      roomAppArtifactService: { getArtifact, getVersion: async () => "test" },
     });
     try {
-      const response = await app.request("/install/bb-app.tgz");
+      const response = await app.request("/install/room-runtime.tgz");
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("application/gzip");
       expect(response.headers.get("etag")).toBe(`"sha256-${digest}"`);
-      expect(response.headers.get("x-bb-artifact-sha256")).toBe(digest);
+      expect(response.headers.get("x-room-artifact-sha256")).toBe(digest);
       expect(await response.text()).toBe("tarball-bytes");
-      const unchanged = await app.request("/install/bb-app.tgz", {
+      const unchanged = await app.request("/install/room-runtime.tgz", {
         headers: { "if-none-match": `"sha256-${digest}"` },
       });
       expect(unchanged.status).toBe(304);
       expect(await unchanged.text()).toBe("");
-      expect(getArtifact).toHaveBeenCalledTimes(2);
+      const legacyAlias = await app.request("/install/bb-app.tgz");
+      expect(legacyAlias.status).toBe(200);
+      expect(await legacyAlias.text()).toBe("tarball-bytes");
+      expect(getArtifact).toHaveBeenCalledTimes(3);
     } finally {
       await harness.cleanup();
     }

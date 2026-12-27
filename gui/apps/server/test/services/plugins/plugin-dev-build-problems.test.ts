@@ -69,4 +69,29 @@ describe("plugin dev build problems", () => {
     runtime.setDevBuildProblem("demo", "host", null);
     expect(runtime.statuses.get("demo")?.detail).toBe("service crashed");
   });
+
+  it("clears all per-plugin state on forget and ignores late callbacks", async () => {
+    const runtime = await createRuntime();
+    const { store } = runtime;
+    store.setStatus("demo", "running", null);
+    store.setDevBuildProblem("demo", "host", "boom");
+    store.setNeedsConfiguration("demo", "missing token");
+    store.addHungService("demo", "worker");
+    const unsubscribe = store.subscribeStatus("demo", () => {});
+
+    expect(store.hasAnyState("demo")).toBe(true);
+    store.forget("demo");
+    expect(store.hasAnyState("demo")).toBe(false);
+
+    // Late callbacks from a removed plugin must not resurrect a state slot.
+    unsubscribe();
+    const untrack = store.trackInvocation("demo", Promise.resolve());
+    store.recordHandlerCall("demo", 12, false);
+    expect(store.shouldLogHandlerFailure("demo", "err", 100, 60_000)).toBe(
+      false,
+    );
+    expect(store.markStaleCallbackLogged("demo")).toBe(false);
+    untrack();
+    expect(store.hasAnyState("demo")).toBe(false);
+  });
 });

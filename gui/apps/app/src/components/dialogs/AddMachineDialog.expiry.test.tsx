@@ -54,5 +54,6 @@ describe("MachineLaunchCommand", () => {
     ).toBe(true);
     screen.getByRole("button", { name: "Generate a new command" }).click();
     expect(onRegenerate).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

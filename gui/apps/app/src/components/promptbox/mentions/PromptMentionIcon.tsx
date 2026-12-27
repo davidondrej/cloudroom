@@ -8,16 +8,29 @@ import { promptMentionIconName } from "./prompt-mention-display";
 export function ThreadLocationIcon({
   className,
   isCloud,
+  threadId,
 }: {
   className?: string;
   isCloud: boolean;
+  threadId?: string;
 }) {
-  return (
+  const icon = (
     <Icon
       name={isCloud ? "Cloud" : "Laptop"}
       className={cn(className, isCloud && "cloud-icon")}
       aria-hidden
     />
+  );
+  if (threadId === undefined) return icon;
+  return (
+    <span
+      // A plugin may swap its own thread's mention icon (the Director draws its icon here).
+      data-thread-mention-icon={threadId}
+      className="inline-flex shrink-0 items-center justify-center self-center"
+      aria-hidden
+    >
+      {icon}
+    </span>
   );
 }
 
@@ -32,6 +45,7 @@ function ThreadMentionIcon({
   return (
     <ThreadLocationIcon
       isCloud={threadById.get(threadId)?.executionTarget === "cloud"}
+      threadId={threadId}
       className={className}
     />
   );

@@ -1,15 +1,15 @@
-import { Command } from "commander";
+import type { Command } from "commander";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { confirmDestructiveAction, outputJson } from "./helpers.js";
 
-interface FileTargetOptions {
+interface HostRootOpts {
   host?: string;
   json?: boolean;
   root?: string;
 }
 
-interface FileListOptions extends FileTargetOptions {
+interface ListOpts extends HostRootOpts {
   directories?: boolean;
   exclude?: string[];
   files?: boolean;
@@ -18,59 +18,40 @@ interface FileListOptions extends FileTargetOptions {
   query?: string;
 }
 
-function listFilterArgs(opts: FileListOptions): {
-  includeHidden?: boolean;
-  excludeNames?: string[];
-} {
-  return {
-    ...(opts.hidden === false ? { includeHidden: false } : {}),
-    ...(opts.exclude !== undefined ? { excludeNames: opts.exclude } : {}),
-  };
-}
-
-interface FileWriteOptions extends FileTargetOptions {
-  content?: string;
-  createParents?: boolean;
-  expectedSha256?: string;
-  stdin?: boolean;
-}
-
-interface FileRemoveOptions extends FileTargetOptions {
-  recursive?: boolean;
-  yes?: boolean;
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+async function consumeStdinUtf8(): Promise<string> {
+  const parts: Buffer[] = [];
+  for await (const piece of process.stdin) {
+    parts.push(Buffer.isBuffer(piece) ? piece : Buffer.from(piece));
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(parts).toString("utf8");
 }
 
-function parseLimit(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error("--limit must be a positive integer.");
-  }
-  return parsed;
+function parsePositiveLimit(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error("--limit must be a positive integer.");
+  return n;
 }
 
-function commonTarget(opts: FileTargetOptions) {
+function hostRootFields(opts: HostRootOpts) {
   return {
     ...(opts.host ? { hostId: opts.host } : {}),
     ...(opts.root ? { rootPath: opts.root } : {}),
   };
 }
 
-export function registerFileCommands(
-  program: Command,
-  getUrl: () => string,
-): void {
-  const file = program
-    .command("file")
-    .description("Read and manage files on Cloudroom machines");
+function listFilters(opts: ListOpts) {
+  return {
+    ...(opts.hidden === false ? { includeHidden: false } : {}),
+    ...(opts.exclude !== undefined ? { excludeNames: opts.exclude } : {}),
+    ...(opts.host ? { hostId: opts.host } : {}),
+    ...(opts.query ? { query: opts.query } : {}),
+    ...(parsePositiveLimit(opts.limit) ? { limit: parsePositiveLimit(opts.limit) } : {}),
+  };
+}
+
+export function registerFileCommands(program: Command, getUrl: () => string): void {
+  const file = program.command("file").description("Read and manage files on Cloudroom machines");
 
   file
     .command("read <path>")
@@ -79,15 +60,10 @@ export function registerFileCommands(
     .option("--root <path>", "Confining root path")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (path: string, opts: FileTargetOptions) => {
-        const result = await createCliRoomSdk(getUrl()).files.read({
-          path,
-          ...commonTarget(opts),
-        });
-        if (outputJson(opts, result)) return;
-        if (result.contentEncoding === "utf8")
-          process.stdout.write(result.content);
-        else process.stdout.write(`${result.content}\n`);
+      action(async (target: string, opts: HostRootOpts) => {
+        const res = await createCliRoomSdk(getUrl()).files.read({ path: target, ...hostRootFields(opts) });
+        if (outputJson(opts, res)) return;
+        process.stdout.write(res.contentEncoding === "utf8" ? res.content : `${res.content}\n`);
       }),
     );
 
@@ -99,32 +75,24 @@ export function registerFileCommands(
     .option("--host <id>", "Machine ID")
     .option("--root <path>", "Confining root path")
     .option("--create-parents", "Create missing parent directories")
-    .option(
-      "--expected-sha256 <hash>",
-      "Only write when the current hash matches",
-    )
+    .option("--expected-sha256 <hash>", "Only write when the current hash matches")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (path: string, opts: FileWriteOptions) => {
+      action(async (target: string, opts: HostRootOpts & { content?: string; createParents?: boolean; expectedSha256?: string; stdin?: boolean }) => {
         if ((opts.content === undefined) === (opts.stdin !== true)) {
           throw new Error("Provide exactly one of --content or --stdin.");
         }
-        const content = opts.stdin ? await readStdin() : (opts.content ?? "");
-        const result = await createCliRoomSdk(getUrl()).files.write({
-          path,
+        const content = opts.stdin ? await consumeStdinUtf8() : (opts.content ?? "");
+        const res = await createCliRoomSdk(getUrl()).files.write({
+          path: target,
           content,
-          ...commonTarget(opts),
+          ...hostRootFields(opts),
           ...(opts.createParents ? { createParents: true } : {}),
-          ...(opts.expectedSha256
-            ? { expectedSha256: opts.expectedSha256 }
-            : {}),
+          ...(opts.expectedSha256 ? { expectedSha256: opts.expectedSha256 } : {}),
         });
-        if (outputJson(opts, result)) return;
-        console.log(
-          result.outcome === "written"
-            ? `Wrote ${path}`
-            : `Write conflict for ${path}`,
-        );
+        if (!outputJson(opts, res)) {
+          console.log(res.outcome === "written" ? `Wrote ${target}` : `Write conflict for ${target}`);
+        }
       }),
     );
 
@@ -134,23 +102,14 @@ export function registerFileCommands(
     .option("--query <query>", "Fuzzy path query")
     .option("--limit <count>", "Maximum entries")
     .option("--no-hidden", "Skip dot-prefixed files and directories")
-    .option(
-      "--exclude <names...>",
-      "Entry names or root-relative paths (using /) to skip instead of the default set",
-    )
+    .option("--exclude <names...>", "Entry names or root-relative paths (using /) to skip instead of the default set")
     .option("--host <id>", "Machine ID")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (path: string, opts: FileListOptions) => {
-        const result = await createCliRoomSdk(getUrl()).files.list({
-          path,
-          ...listFilterArgs(opts),
-          ...(opts.host ? { hostId: opts.host } : {}),
-          ...(opts.query ? { query: opts.query } : {}),
-          ...(parseLimit(opts.limit) ? { limit: parseLimit(opts.limit) } : {}),
-        });
-        if (outputJson(opts, result)) return;
-        for (const entry of result.files) console.log(entry.path);
+      action(async (target: string, opts: ListOpts) => {
+        const res = await createCliRoomSdk(getUrl()).files.list({ path: target, ...listFilters(opts) });
+        if (outputJson(opts, res)) return;
+        for (const row of res.files) console.log(row.path);
       }),
     );
 
@@ -162,29 +121,19 @@ export function registerFileCommands(
     .option("--files", "Include files")
     .option("--directories", "Include directories")
     .option("--no-hidden", "Skip dot-prefixed files and directories")
-    .option(
-      "--exclude <names...>",
-      "Entry names or root-relative paths (using /) to skip instead of the default set",
-    )
+    .option("--exclude <names...>", "Entry names or root-relative paths (using /) to skip instead of the default set")
     .option("--host <id>", "Machine ID")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (path: string, opts: FileListOptions) => {
-        const includeFiles = opts.files || !opts.directories;
-        const includeDirectories = opts.directories || !opts.files;
-        const limit = parseLimit(opts.limit);
-        const result = await createCliRoomSdk(getUrl()).files.listPaths({
-          path,
-          includeFiles,
-          includeDirectories,
-          ...listFilterArgs(opts),
-          ...(opts.host ? { hostId: opts.host } : {}),
-          ...(opts.query ? { query: opts.query } : {}),
-          ...(limit ? { limit } : {}),
+      action(async (target: string, opts: ListOpts) => {
+        const res = await createCliRoomSdk(getUrl()).files.listPaths({
+          path: target,
+          includeFiles: Boolean(opts.files || !opts.directories),
+          includeDirectories: Boolean(opts.directories || !opts.files),
+          ...listFilters(opts),
         });
-        if (outputJson(opts, result)) return;
-        for (const entry of result.paths)
-          console.log(`${entry.kind}\t${entry.path}`);
+        if (outputJson(opts, res)) return;
+        for (const row of res.paths) console.log(`${row.kind}\t${row.path}`);
       }),
     );
 
@@ -196,20 +145,14 @@ export function registerFileCommands(
     .option("--root <path>", "Confining root path")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(
-        async (
-          path: string,
-          opts: FileTargetOptions & { recursive?: boolean },
-        ) => {
-          const result = await createCliRoomSdk(getUrl()).files.mkdir({
-            path,
-            ...commonTarget(opts),
-            recursive: opts.recursive,
-          });
-          if (outputJson(opts, result)) return;
-          console.log(`Created directory ${path}`);
-        },
-      ),
+      action(async (target: string, opts: HostRootOpts & { recursive?: boolean }) => {
+        const res = await createCliRoomSdk(getUrl()).files.mkdir({
+          path: target,
+          ...hostRootFields(opts),
+          recursive: opts.recursive,
+        });
+        if (!outputJson(opts, res)) console.log(`Created directory ${target}`);
+      }),
     );
 
   file
@@ -219,21 +162,14 @@ export function registerFileCommands(
     .option("--root <path>", "Confining root path")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(
-        async (
-          source: string,
-          destination: string,
-          opts: FileTargetOptions,
-        ) => {
-          const result = await createCliRoomSdk(getUrl()).files.move({
-            sourcePath: source,
-            destinationPath: destination,
-            ...commonTarget(opts),
-          });
-          if (outputJson(opts, result)) return;
-          console.log(`Moved ${source} to ${destination}`);
-        },
-      ),
+      action(async (src: string, dst: string, opts: HostRootOpts) => {
+        const res = await createCliRoomSdk(getUrl()).files.move({
+          sourcePath: src,
+          destinationPath: dst,
+          ...hostRootFields(opts),
+        });
+        if (!outputJson(opts, res)) console.log(`Moved ${src} to ${dst}`);
+      }),
     );
 
   file
@@ -245,29 +181,24 @@ export function registerFileCommands(
     .option("--root <path>", "Confining root path")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (path: string, opts: FileRemoveOptions) => {
-        if (!opts.yes && !(await confirmDestructiveAction(`Remove ${path}?`)))
-          return;
-        const result = await createCliRoomSdk(getUrl()).files.remove({
-          path,
-          ...commonTarget(opts),
+      action(async (target: string, opts: HostRootOpts & { recursive?: boolean; yes?: boolean }) => {
+        if (!opts.yes && !(await confirmDestructiveAction(`Remove ${target}?`))) return;
+        const res = await createCliRoomSdk(getUrl()).files.remove({
+          path: target,
+          ...hostRootFields(opts),
           recursive: opts.recursive,
         });
-        if (outputJson(opts, result)) return;
-        console.log(`Removed ${path}`);
+        if (!outputJson(opts, res)) console.log(`Removed ${target}`);
       }),
     );
 }
 
-/** Same command as Cloud, where `room-cli files wait` holds an agent until its project copy lands (ADR 0209).
- *  A Local thread already runs in the real folder, so its files are always ready (#684). */
+// Mirror Cloud's `files wait` command as an immediate no-op locally since files are already on disk (#684).
 export function registerFilesCommand(program: Command): void {
   program
     .command("files")
     .description("Project files (same as Cloud threads)")
     .command("wait")
     .description("Wait for the project's files; Local threads always have them")
-    .action(() => {
-      console.log(`Project files are ready in ${process.cwd()}.`);
-    });
+    .action(() => console.log(`Project files are ready in ${process.cwd()}.`));
 }

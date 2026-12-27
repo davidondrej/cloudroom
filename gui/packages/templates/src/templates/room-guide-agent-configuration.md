@@ -1,49 +1,53 @@
 ---
 kind: instruction
 title: Cloudroom Guide — Agent Configuration
-summary: User and workspace files that customize agent instructions and skills.
+summary: User and workspace files that customize agent instructions and skills, and where Claude Code keeps MCP servers.
 intent: Document the user and workspace files that shape agent behavior for threads.
-editingNotes: Keep accurate against the server's agent-instructions reader and skill loader.
+editingNotes: Keep accurate against the server's agent-instructions reader and skill loader, and the Accounts plugin's src/profile.ts for MCP servers.
 ---
 Agent configuration
 
-cloudroom reads agent configuration from the app data dir and from a project's .bb/
-directory. These files shape how agents behave in provider-backed threads.
+For Local threads, Cloudroom reads instructions from the app data directory
+and the workspace. Cloud threads use each harness's own project files
+(see Cloud threads below).
 
-User instructions (<dataDir>/AGENTS.md):
+User instructions (<dataDir>/AGENTS.md, Local threads only):
 
-  Add an AGENTS.md file to the cloudroom data dir (usually ~/.bb/AGENTS.md) to give
-  every provider-backed thread across all projects default user-level
-  instructions. cloudroom reads <dataDir>/AGENTS.md and appends its contents to the
-  thread system prompt for all providers when a provider session starts.
+  To set defaults across projects, add AGENTS.md to the Cloudroom data
+  directory. The packaged app uses ~/.gui-cloudroom/AGENTS.md by default.
+  Cloudroom appends the contents to the system prompt for all providers
+  when a session starts.
 
-Workspace instructions (.bb/AGENTS.md):
+Workspace instructions (.cloudroom/AGENTS.md, Local threads only):
 
-  Add a .bb/AGENTS.md file to a workspace to give every thread that runs there
-  repo-specific instructions. cloudroom reads <workspace>/.bb/AGENTS.md and appends its
-  contents to the thread system prompt for all providers, after any
-  <dataDir>/AGENTS.md instructions, when a provider session starts. Track it with
-  git so fresh managed worktrees include it.
+  Add a .cloudroom/AGENTS.md file to a workspace to give every Local thread
+  that runs there repo-specific instructions. cloudroom reads
+  <workspace>/.cloudroom/AGENTS.md, or <workspace>/.bb/AGENTS.md when that is
+  missing, and appends its contents to the thread system prompt for all
+  providers, after any <dataDir>/AGENTS.md instructions, when a provider
+  session starts. Track it with git so fresh managed worktrees include it.
 
   Only the plural AGENTS.md is read, only from the exact data-dir and
-  workspace-root .bb/ locations above (cloudroom does not walk parent directories), and
-  an empty file is ignored. This is Cloudroom's own provider-agnostic instruction
-  injection, separate from provider-native files such as CLAUDE.md or a
-  repo-root AGENTS.md.
+  workspace-root .cloudroom/ or .bb/ locations above (cloudroom does not walk
+  parent directories), and an empty file is ignored. This is Cloudroom's own
+  provider-agnostic instruction injection, separate from provider-native files
+  such as CLAUDE.md or a repo-root AGENTS.md.
 
-Skills (.bb/skills/):
+Skills (.cloudroom/skills/, Local threads only):
 
   A skill is a reusable instruction file that cloudroom injects into a thread and
-  exposes to the agent as a slash command. Place project skills under
-  .bb/skills/<name>/SKILL.md in a workspace. Each SKILL.md has YAML frontmatter
-  with `name` (lowercase, hyphenated, matching the directory) and `description`,
-  followed by the instruction body.
+  exposes to the agent as a slash command. Place Local project skills under
+  .cloudroom/skills/<name>/SKILL.md (or the older .bb/skills/) in a workspace.
+  Each SKILL.md has YAML frontmatter with `name` (lowercase, hyphenated,
+  matching the directory) and `description`, followed by the instruction body.
 
-  cloudroom resolves skills from three sources, in increasing precedence:
+  For Local threads, cloudroom resolves skills from three sources, in
+  increasing precedence:
 
     plugin     Skills from enabled plugins, including the bundled Cloudroom guide.
     user       ~/.cloudroom/skills, shared by every Cloudroom on this computer.
-    project    <workspace>/.bb/skills.
+    project    <workspace>/.cloudroom/skills, plus <workspace>/.bb/skills
+               for folder names .cloudroom/skills lacks.
 
   A project skill overrides a user or plugin skill with the same name. Two
   skills with the same name within one source collide and are both dropped.
@@ -75,6 +79,47 @@ Skills (.bb/skills/):
   the settings row shows the same as a badge.
 
   Use the skill-creator skill to author and iterate on skills.
+
+Cloud threads (shared-sandbox children too):
+
+  For Cloud threads, Cloudroom skips <dataDir>/AGENTS.md and the workspace
+  instructions and skills in .cloudroom/ and .bb/. Each harness reads its
+  own project files from the sandbox checkout instead:
+
+    Claude Code   Rules in CLAUDE.md (or .claude/CLAUDE.md).
+                  Skills in .claude/skills/<name>/SKILL.md.
+    Codex         Rules in AGENTS.md. Skills in .agents/skills/<name>/SKILL.md.
+
+  Other harnesses use their own native files. Commit these shared files at the
+  repo root. Keep CLAUDE.local.md personal: it is usually gitignored, so Cloud
+  may never get it. To share one AGENTS.md with Claude Code, add the line
+  @AGENTS.md to CLAUDE.md. A shared-sandbox child
+  (`room-cli thread spawn --shared-sandbox`) starts in its parent's folder and
+  reads the same files. Claude Code and Codex read rules only when they start,
+  and in a fresh sandbox the agent can start before the project copy lands.
+  Run `room-cli files wait`, then read any rule files it says arrived late. Run
+  it before starting a shared-sandbox child too.
+
+Claude Code MCP servers (Local threads on this computer):
+
+  An account added with a full sign-in has its own Claude folder.
+  Local threads on it get CLAUDE_CONFIG_DIR set to that folder.
+  Use $CLAUDE_CONFIG_DIR as-is.
+  Never build that path yourself.
+  `claude mcp add -s user` run there saves the server to that account only.
+  Always use `-s user`: threads without Full access load no other scope.
+  To sign that account in to an MCP server, the user runs `claude` with that exact CLAUDE_CONFIG_DIR, then `/mcp`.
+  Sign in again gives the account a new folder.
+  Servers and sign-ins added only in the old one are lost.
+
+  The computer's own login and one-year-token accounts have no folder.
+  They use this computer's own Claude config.
+  Its servers reach every account before that account's next Local turn.
+  Its version wins a name clash.
+  It is ~/.claude.json unless Cloudroom itself runs with a CLAUDE_CONFIG_DIR.
+  With the default config, add a server for every account with `env -u CLAUDE_CONFIG_DIR claude mcp add -s user …`.
+
+  Other computers (SSH, paired) use their own Claude config.
 
 Cloudroom guide plugin:
 

@@ -39,7 +39,7 @@ it("creates, enrolls, and removes a manual machine by host id", async () => {
       expiresAt: number;
     };
     const credential = enrollment.command.match(
-      /X-BB-Enrollment: ([^']+)/u,
+      /X-Room-Enrollment: ([^']+)/u,
     )?.[1];
     expect(credential).toBeTruthy();
     expect(JSON.stringify(getHost(harness.db, created.id))).not.toContain(
@@ -79,7 +79,7 @@ it("creates, enrolls, and removes a manual machine by host id", async () => {
       body: await removed.clone().json(),
     }).toEqual({
       status: 200,
-      body: { ok: true },
+      body: { ok: true, removal: "removed" },
     });
     expect(getHost(harness.db, created.id)?.phase).toBe("destroyed");
   });

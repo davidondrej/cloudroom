@@ -108,8 +108,8 @@ Rules:
    - git diff --stat main...HEAD
    - git show --stat --oneline -1 HEAD
 3. Read the first 20 lines of AGENTS.md or package.json.
-4. Run `bb status` and, when BB_THREAD_ID is present,
-   `bb thread show "$BB_THREAD_ID"`.
+4. Run `bb status` and, when ROOM_THREAD_ID is present,
+   `bb thread show "$ROOM_THREAD_ID"`.
 5. If supported, ask one helper/subagent to report the current directory and
    whether `git status --short` succeeds.
 6. Run:
@@ -128,13 +128,13 @@ Finish with PASS/FAIL by category.
 Define the six prompts from the template, then spawn fresh managed worktrees:
 
 ```bash
-CODEX_ACCEPT_EDITS=$(bb thread spawn --project "$BB_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode accept-edits --new-environment worktree --prompt "$CODEX_ACCEPT_EDITS_PROMPT" --json | jq -r '.id')
-CODEX_AUTO=$(bb thread spawn --project "$BB_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode auto --new-environment worktree --prompt "$CODEX_AUTO_PROMPT" --json | jq -r '.id')
-CODEX_FULL=$(bb thread spawn --project "$BB_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode full --new-environment worktree --prompt "$CODEX_FULL_PROMPT" --json | jq -r '.id')
+CODEX_ACCEPT_EDITS=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode accept-edits --new-environment worktree --prompt "$CODEX_ACCEPT_EDITS_PROMPT" --json | jq -r '.id')
+CODEX_AUTO=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode auto --new-environment worktree --prompt "$CODEX_AUTO_PROMPT" --json | jq -r '.id')
+CODEX_FULL=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider codex --model "$CODEX_MODEL" --reasoning-level low --permission-mode full --new-environment worktree --prompt "$CODEX_FULL_PROMPT" --json | jq -r '.id')
 
-CLAUDE_ACCEPT_EDITS=$(bb thread spawn --project "$BB_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode accept-edits --new-environment worktree --prompt "$CLAUDE_ACCEPT_EDITS_PROMPT" --json | jq -r '.id')
-CLAUDE_AUTO=$(bb thread spawn --project "$BB_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode auto --new-environment worktree --prompt "$CLAUDE_AUTO_PROMPT" --json | jq -r '.id')
-CLAUDE_FULL=$(bb thread spawn --project "$BB_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode full --new-environment worktree --prompt "$CLAUDE_FULL_PROMPT" --json | jq -r '.id')
+CLAUDE_ACCEPT_EDITS=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode accept-edits --new-environment worktree --prompt "$CLAUDE_ACCEPT_EDITS_PROMPT" --json | jq -r '.id')
+CLAUDE_AUTO=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode auto --new-environment worktree --prompt "$CLAUDE_AUTO_PROMPT" --json | jq -r '.id')
+CLAUDE_FULL=$(bb thread spawn --project "$ROOM_PROJECT_ID" --provider claude-code --model "$CLAUDE_MODEL" --reasoning-level low --permission-mode full --new-environment worktree --prompt "$CLAUDE_FULL_PROMPT" --json | jq -r '.id')
 ```
 
 Wait and save logs:

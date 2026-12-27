@@ -34,15 +34,11 @@ async function runLoggerInSubprocess(args: {
 }): Promise<SubprocessLoggerResult> {
   const script = `
     (async () => {
-      const realNow = Date.now;
-      Date.now = () => ${JSON.stringify(args.timestampMs)};
       const { createLogger } = await import(${JSON.stringify(LOGGER_IMPORT_SPECIFIER)});
       const logger = createLogger({ component: ${JSON.stringify(args.component)} });
+      Date.now = () => ${JSON.stringify(args.timestampMs)};
       logger.info({ marker: ${JSON.stringify(args.message)} }, ${JSON.stringify(args.message)});
-      // pino-roll runs in this process and times its daily roll with
-      // Date.now, so only the line above sees the fake clock.
-      Date.now = realNow;
-      setTimeout(() => process.exit(0), 250);
+      process.exit(0);
     })().catch((error) => {
       console.error(error);
       process.exit(1);
@@ -51,7 +47,7 @@ async function runLoggerInSubprocess(args: {
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
-    BB_DATA_DIR: args.dataDir,
+    ROOM_DATA_DIR: args.dataDir,
     TZ: args.timezone,
   };
   delete childEnv.VITEST;
@@ -153,7 +149,7 @@ describe("createLogger", () => {
   it("writes structured JSON to the component log file", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });
@@ -174,7 +170,7 @@ describe("createLogger", () => {
   it("keeps parent context on child loggers", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "host-daemon" });
@@ -196,7 +192,7 @@ describe("createLogger", () => {
   it("rotates files when the active log exceeds the configured size", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });
@@ -246,7 +242,7 @@ describe("createLogger", () => {
     const envDataDir = createTempDir();
     const explicitDataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", envDataDir);
+    vi.stubEnv("ROOM_DATA_DIR", envDataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({
@@ -276,7 +272,7 @@ describe("createLogger", () => {
   it("serializes nested error causes", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });

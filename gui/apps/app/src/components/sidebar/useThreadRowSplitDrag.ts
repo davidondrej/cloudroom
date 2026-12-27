@@ -1,11 +1,11 @@
-import { useCallback, type PointerEvent as ReactPointerEvent } from "react";
-import { useStore } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { useStore } from "jotai";
+import { useCallback, type PointerEvent } from "react";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
-import { openThreadInSplit } from "@/lib/split-layout/openThreadInSplit";
+import { openThreadInSplit } from "@/lib/split/open";
 import { beginSidebarPaneContentSplitDrag } from "./usePaneContentSplitDrag";
 
-interface UseThreadRowSplitDragArgs {
+interface ThreadSplitDragTarget {
   projectId: string;
   threadId: string;
   title: string;
@@ -15,19 +15,19 @@ export function useThreadRowSplitDrag({
   projectId,
   threadId,
   title,
-}: UseThreadRowSplitDragArgs): {
-  onPointerDown: ((event: ReactPointerEvent<HTMLElement>) => void) | undefined;
+}: ThreadSplitDragTarget): {
+  onPointerDown: ((event: PointerEvent<HTMLElement>) => void) | undefined;
   openInSplit: () => void;
 } {
   const store = useStore();
-  const navigate = useRouteNavigate();
   const isCompact = useIsCompactViewport();
+  // Not the router's useNavigate (or usePaneContentSplitActions, which uses it):
+  // that one follows the URL, so every row would redraw on every thread switch.
+  const navigate = useRouteNavigate();
 
-  const onPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (event.button !== 0) {
-        return;
-      }
+  const startSplitGesture = useCallback(
+    (event: PointerEvent<HTMLElement>) => {
+      if (event.button !== 0) return;
       beginSidebarPaneContentSplitDrag({
         event,
         store,
@@ -39,18 +39,12 @@ export function useThreadRowSplitDrag({
     [navigate, projectId, store, threadId, title],
   );
 
-  const openInSplit = useCallback(() => {
-    openThreadInSplit({
-      store,
-      navigate,
-      projectId,
-      threadId,
-      isCompact,
-    });
+  const openThreadPane = useCallback(() => {
+    openThreadInSplit({ store, navigate, projectId, threadId, isCompact });
   }, [isCompact, navigate, projectId, store, threadId]);
 
   return {
-    onPointerDown: !isCompact ? onPointerDown : undefined,
-    openInSplit,
+    onPointerDown: isCompact ? undefined : startSplitGesture,
+    openInSplit: openThreadPane,
   };
 }

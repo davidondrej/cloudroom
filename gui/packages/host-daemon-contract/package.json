@@ -10,19 +10,19 @@
       "default": "./src/index.ts"
     },
     "./local": {
-      "source": "./src/local.ts",
-      "types": "./src/local.ts",
-      "default": "./src/local.ts"
+      "source": "./src/local-api.ts",
+      "types": "./src/local-api.ts",
+      "default": "./src/local-api.ts"
     },
     "./protocol": {
-      "source": "./src/protocol.ts",
-      "types": "./src/protocol.ts",
-      "default": "./src/protocol.ts"
+      "source": "./src/local-api.ts",
+      "types": "./src/local-api.ts",
+      "default": "./src/local-api.ts"
     },
-    "./workspace": {
-      "source": "./src/workspace.ts",
-      "types": "./src/workspace.ts",
-      "default": "./src/workspace.ts"
+    "./routes": {
+      "source": "./src/routes.ts",
+      "types": "./src/routes.ts",
+      "default": "./src/routes.ts"
     }
   },
   "types": "./src/index.ts",
@@ -33,7 +33,6 @@
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
-    "@cloudroom/hono-typed-routes": "workspace:*",
     "@cloudroom/provider-bridge-protocol": "workspace:*",
     "hono": "^4.13.16",
     "zod": "^4.3.6"

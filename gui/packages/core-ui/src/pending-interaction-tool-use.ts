@@ -14,34 +14,27 @@ export interface PendingInteractionToolUseAsk {
   tint: ThreadEventItemPresentationTint | null;
 }
 
-export interface ToolUseApprovalPendingInteractionPayload extends ApprovalPendingInteractionPayload {
-  subject: PendingInteractionToolUseApprovalSubject;
-}
-
 export function describePendingInteractionToolUse(
-  payload: ToolUseApprovalPendingInteractionPayload,
+  payload: ApprovalPendingInteractionPayload & {
+    subject: PendingInteractionToolUseApprovalSubject;
+  },
 ): PendingInteractionToolUseAsk {
   const { tool, presentation } = payload.subject;
   return {
     title: payload.reason ?? presentation.label.pending,
     tool,
-    headline: presentAsText(presentation.title),
-    detail: presentAsText(presentation.detail),
+    headline: presentation.title?.trim() ? presentation.title : null,
+    detail: presentation.detail?.trim() ? presentation.detail : null,
     icon: presentation.icon,
     tint: presentation.tint ?? null,
   };
 }
 
-function presentAsText(value: string | undefined): string | null {
-  return value === undefined || value.trim().length === 0 ? null : value;
-}
-
 export function formatPendingInteractionToolUseDetailLines(
   ask: PendingInteractionToolUseAsk,
 ): string[] {
-  return [
-    `Tool: ${ask.tool}`,
-    ...(ask.headline !== null ? [ask.headline] : []),
-    ...(ask.detail !== null ? [ask.detail] : []),
-  ];
+  const lines = [`Tool: ${ask.tool}`];
+  if (ask.headline !== null) lines.push(ask.headline);
+  if (ask.detail !== null) lines.push(ask.detail);
+  return lines;
 }

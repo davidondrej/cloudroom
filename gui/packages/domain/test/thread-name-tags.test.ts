@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { threadScope } from "../src/thread-event-scope.js";
-import type { ThreadEvent } from "../src/provider-event.js";
-import {
-  fromProviderExternalThreadName,
-  normalizeProviderThreadNameEvent,
-  toProviderExternalThreadName,
-} from "../src/thread-name-tags.js";
+import { type ThreadEvent, threadScope } from "../src/events.js";
+import { fromProviderExternalThreadName, normalizeProviderThreadNameEvent, toProviderExternalThreadName } from "../src/threads.js";
 
 describe("thread name tags", () => {
   it("round-trips user-provided literal bb-prefixed titles", () => {

@@ -30,7 +30,7 @@ import {
   truncateTimelineResponseOutputs,
 } from "../../src/services/threads/timeline-output-truncation.js";
 
-export const SNAPSHOT_MODE_ENV = "BB_PROVIDER_CORPUS_SNAPSHOT";
+export const SNAPSHOT_MODE_ENV = "ROOM_PROVIDER_CORPUS_SNAPSHOT";
 
 export type SnapshotMode = "write" | "compare";
 
@@ -139,6 +139,7 @@ export interface BuildRouteTimelinePageArgs {
   maxSeq?: number;
   page: ThreadTimelinePageRequest;
   registry: ProviderRegistryService;
+  responseByteBudget?: number;
   thread: Thread;
   variant: TimelineVariant;
 }
@@ -161,6 +162,7 @@ export function buildRouteTimelinePage(
         args.maxSeq ??
         getLatestThreadSequence(args.db, { threadId: args.thread.id }),
       page: args.page,
+      responseByteBudget: args.responseByteBudget,
       providerDisplayName: args.registry.get(args.thread.providerId)?.info
         .displayName,
       planCommand: resolveProviderPlanCommand(

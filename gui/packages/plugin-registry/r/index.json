@@ -46,10 +46,6 @@
       "type": "registry:ui"
     },
     {
-      "name": "chart",
-      "type": "registry:ui"
-    },
-    {
       "name": "checkbox",
       "type": "registry:ui"
     },
@@ -68,6 +64,10 @@
     {
       "name": "context-menu",
       "type": "registry:ui"
+    },
+    {
+      "name": "cva",
+      "type": "registry:lib"
     },
     {
       "name": "dialog",
@@ -168,6 +168,10 @@
     {
       "name": "resizable",
       "type": "registry:ui"
+    },
+    {
+      "name": "resizable-panels",
+      "type": "registry:lib"
     },
     {
       "name": "responsive-overlay",

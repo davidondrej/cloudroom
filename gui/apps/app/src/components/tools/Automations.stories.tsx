@@ -1,16 +1,16 @@
 import {
   AutomationScriptContent,
   ScriptAutomationDefinition,
-} from "bb-plugin-automations/detail-view";
+} from "room-plugin-automations/detail-view";
 import {
   CloudAutomationRow,
   OverviewRow,
-} from "bb-plugin-automations/overview-view";
-import type { CloudAutomation } from "bb-plugin-automations/cloud-view";
+} from "room-plugin-automations/overview-view";
+import type { CloudAutomation } from "room-plugin-automations/cloud-view";
 import type {
   AutomationResponse,
   AutomationsOverviewResponse,
-} from "bb-plugin-automations/rpc-types";
+} from "room-plugin-automations/rpc-types";
 import { ResourceListState } from "@cloudroom/shared-ui/resource-list";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 

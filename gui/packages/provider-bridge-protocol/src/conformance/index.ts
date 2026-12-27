@@ -1,27 +1,28 @@
 import { createBridgeDeltaEventCollector } from "../testing/bridge-delta-assembly.js";
 import { ConformanceClient } from "./client.js";
 import {
+  type ConformanceSessionFixture,
   runHandshakeScenario,
   runRpcHygieneScenarios,
   runSessionLifecycleScenarios,
-  type ConformanceSessionFixture,
 } from "./scenarios.js";
-export {
-  checkItemOpensBeforeDelta,
-  checkPresentationIconsDeclared,
-} from "./scenarios.js";
+import {
+  type BridgeConformanceTransport,
+  type ConformanceCheckResult,
+  type ConformanceReport,
+  reportPassed,
+} from "./types.js";
+
 export {
   checkRecordedCellReplay,
   RECORDED_CONFORMANCE_CELLS,
   type RecordedCellReplay,
   type RecordedConformanceCell,
 } from "./recorded.js";
-import {
-  reportPassed,
-  type BridgeConformanceTransport,
-  type ConformanceCheckResult,
-  type ConformanceReport,
-} from "./types.js";
+export {
+  checkItemOpensBeforeDelta,
+  checkPresentationIconsDeclared,
+} from "./scenarios.js";
 export { CONFORMANCE_ASSEMBLED_EVENT_METHOD } from "./types.js";
 
 export type {
@@ -50,8 +51,10 @@ export async function runBridgeConformance(
 
   const results: ConformanceCheckResult[] = [];
   results.push(...(await runRpcHygieneScenarios(client)));
+
   const handshake = await runHandshakeScenario(client);
   results.push(...handshake.results);
+
   results.push(
     ...(await runSessionLifecycleScenarios({
       client,
@@ -68,11 +71,9 @@ export async function runBridgeConformance(
 
 export function formatConformanceReport(report: ConformanceReport): string {
   return report.results
-    .map(
-      (result) =>
-        `${result.status.padEnd(7)} ${result.id}${
-          result.detail === "" ? "" : ` — ${result.detail}`
-        }`,
-    )
+    .map((entry) => {
+      const prefix = `${entry.status.padEnd(7)} ${entry.id}`;
+      return entry.detail === "" ? prefix : `${prefix} — ${entry.detail}`;
+    })
     .join("\n");
 }

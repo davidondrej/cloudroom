@@ -28,6 +28,8 @@ import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { trackEnvironmentAttach } from "../environments/environment-engine.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
+import { isLocalManagedWorktree } from "../environments/engine-state.js";
+import { worktreeHasWork } from "../environments/worktree-work.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
 import { isHostUnavailableApiError } from "../hosts/online-rpc.js";
 import { appendThreadEventInTransaction } from "./thread-events.js";
@@ -35,6 +37,7 @@ import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
 import { foreignProviderOwnedPathRefusal } from "./workspace-path-claims.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
+import { continueAfterDirectorySwitch } from "./thread-worktree-move.js";
 import {
   getHostPathFlavorForHost,
   invalidHostPathMessage,
@@ -58,7 +61,7 @@ const updateEnvironmentDirectoryInputSchema = z
 export const UPDATE_ENVIRONMENT_DIRECTORY_TOOL: DynamicTool = {
   name: UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
   description:
-    "Move this cloudroom thread to a different working directory for subsequent turns. Use this when the user asks to switch to another existing checkout or local directory. For a new worktree, run `room-cli thread worktree` instead; never create one yourself, because Cloudroom never cleans up unmanaged folders. The path must be an absolute existing directory on the current host. The tool reuses this project's existing cloudroom environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a bb-managed worktree owned by another project, which this tool refuses. After a successful switch, stop the current turn because the running provider cwd will not change until the next turn.",
+    "Move this cloudroom thread to a different working directory for subsequent turns. Use this when the user asks to switch to another existing checkout or local directory. For a new worktree, run `room-cli thread worktree` instead; never create one yourself, because Cloudroom never cleans up unmanaged folders. The path must be an absolute existing directory on the current host. The tool reuses this project's existing cloudroom environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a Cloudroom-managed worktree owned by another project, which this tool refuses. After a successful switch, stop the current turn because the running provider cwd will not change until the next turn.",
   inputSchema: {
     type: "object",
     properties: {
@@ -215,6 +218,7 @@ function attachReadyEnvironment(
   args: {
     currentEnvironment: EnvironmentRow;
     createdEnvironment: boolean;
+    keepCurrentFolder: boolean;
     targetEnvironment: ReadyEnvironment;
     thread: Thread;
     turnId: string;
@@ -243,12 +247,27 @@ function attachReadyEnvironment(
         return { kind: "environment_changed" };
       }
 
+      // Cleanup may have parked or retired the target meanwhile (#5194).
+      const target = getEnvironment(tx, args.targetEnvironment.id);
+      const retiring = (row: EnvironmentRow) =>
+        row.teardownStatus === "running" || row.teardownStatus === "removed";
+      if (
+        target?.status !== "ready" ||
+        target.path !== args.targetEnvironment.path ||
+        (target.parkedAt !== null &&
+          args.targetEnvironment.parkedAt === null) ||
+        (retiring(target) && !retiring(args.targetEnvironment))
+      ) {
+        return { kind: "environment_changed" };
+      }
+
       updateThread(tx, deps.hub, latestThread.id, {
         environmentId: args.targetEnvironment.id,
       });
       if (
+        args.keepCurrentFolder ||
         args.currentEnvironment.environmentProviderId ===
-        DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace
+          DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace
       )
         detachEnvironmentWithoutOpenThreads(tx, args.currentEnvironment.id);
       appendThreadEventInTransaction(tx, {
@@ -516,6 +535,11 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     createdEnvironment = true;
   }
 
+  // A Local worktree left with uncommitted work stays as it is: cleanup
+  // would commit that work and delete the folder (#5194).
+  const keepCurrentFolder =
+    isLocalManagedWorktree(deps, args.currentEnvironment) &&
+    (await worktreeHasWork(args.currentEnvironment.path!));
   let attachResult: AttachEnvironmentResult;
   try {
     assertEnvironmentPathAvailable(deps, {
@@ -525,6 +549,7 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     attachResult = attachReadyEnvironment(deps, {
       currentEnvironment: args.currentEnvironment,
       createdEnvironment,
+      keepCurrentFolder,
       targetEnvironment,
       thread: args.thread,
       turnId: args.turnId,
@@ -537,6 +562,8 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
 
   switch (attachResult.kind) {
     case "attached":
+      if (attachResult.changed)
+        continueAfterDirectorySwitch(deps, args.thread.id, args.turnId);
       return toolCallSuccess(successMessage(targetEnvironment.path));
     case "environment_changed":
       return toolCallFailure(

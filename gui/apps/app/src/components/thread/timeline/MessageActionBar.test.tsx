@@ -40,12 +40,16 @@ function installControlledResizeObserver() {
     disconnect() {}
   }
   vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
-  const report = (widths: { slot: number; column: number }) => {
+  const report = (widths: { slot: number; column: number; time?: number }) => {
     act(() => {
       for (const { callback, node } of observations) {
-        const width = node.hasAttribute("data-message-column")
-          ? widths.column
-          : widths.slot;
+        const width =
+          node.tagName === "TIME" ||
+          node.hasAttribute("data-touch-time-measure")
+            ? (widths.time ?? 48)
+            : node.hasAttribute("data-message-column")
+              ? widths.column
+              : widths.slot;
         callback(
           [
             {
@@ -525,6 +529,100 @@ describe("MessageActionBar", () => {
       within(content).getByRole("button", { name: "Fork into new thread" }),
     );
     expect(onFork).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the send time on touch in the inline row, expanded row and popover", () => {
+    mockMobileCoarsePointer();
+    const createdAt = new Date(2026, 0, 2, 9, 5).getTime();
+    const dateTime = new Date(createdAt).toISOString();
+    const renderBar = (mobileActionDisplay: "inline" | "overflow") =>
+      render(
+        <div data-message-column="">
+          <MessageActionBar
+            messageText="An answer."
+            alignment="end"
+            mobileActionDisplay={mobileActionDisplay}
+            createdAt={createdAt}
+            onFork={vi.fn()}
+          />
+        </div>,
+      );
+
+    let resizeObserver = installControlledResizeObserver();
+    const inline = renderBar("inline");
+    resizeObserver.reportWidths({ slot: 358, column: 358 });
+    expect(inline.container.querySelector("time")?.dateTime).toBe(dateTime);
+    expect(
+      screen.getByRole("button", { name: "Copy message" }).className,
+    ).toContain("shrink-0");
+    resizeObserver.reportWidths({ slot: 100, column: 100 });
+    expect(
+      screen.getByRole("button", { name: "Message actions" }),
+    ).toBeTruthy();
+    inline.unmount();
+
+    resizeObserver = installControlledResizeObserver();
+    const expanded = renderBar("overflow");
+    resizeObserver.reportWidths({ slot: 54, column: 358 });
+    expect(expanded.container.querySelector("time")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+    expect(expanded.container.querySelector("time")?.dateTime).toBe(dateTime);
+    expanded.unmount();
+
+    resizeObserver = installControlledResizeObserver();
+    renderBar("overflow");
+    resizeObserver.reportWidths({ slot: 54, column: 60 });
+    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+    const popover = document.body.querySelector('[data-side="top"]');
+    expect(popover?.querySelector("time")?.dateTime).toBe(dateTime);
+  });
+
+  it("keeps touch actions reachable when a wide send time can't fit beside ⋯", () => {
+    mockMobileCoarsePointer();
+    const resizeObserver = installControlledResizeObserver();
+    const { container } = render(
+      <div data-message-column="">
+        <MessageActionBar
+          messageText="An answer."
+          alignment="start"
+          mobileActionDisplay="inline"
+          createdAt={new Date(2026, 0, 1, 0, 0).getTime()}
+          onAddToChat={vi.fn()}
+          onFork={vi.fn()}
+        />
+      </div>,
+    );
+    // "Jan 1, 12:00 AM" measures about 121px in Chromium.
+    resizeObserver.reportWidths({ slot: 118, column: 118, time: 121 });
+
+    expect(container.querySelector("time")).toBeNull();
+    expect(
+      [...container.querySelectorAll("button[aria-label]")].map((button) =>
+        button.getAttribute("aria-label"),
+      ),
+    ).toEqual(["Copy message", "Include context", "Fork into new thread"]);
+  });
+
+  it("keeps ⋯ reachable under a short user bubble when the time is hidden", () => {
+    mockMobileCoarsePointer();
+    const resizeObserver = installControlledResizeObserver();
+    render(
+      <div data-message-column="">
+        <MessageActionBar
+          messageText="."
+          alignment="end"
+          mobileActionDisplay="inline"
+          createdAt={new Date(2026, 0, 1, 0, 0).getTime()}
+          onEdit={vi.fn()}
+          onAddToChat={vi.fn()}
+        />
+      </div>,
+    );
+    resizeObserver.reportWidths({ slot: 36, column: 118, time: 121 });
+
+    expect(
+      screen.getByRole("button", { name: "Message actions" }),
+    ).toBeTruthy();
   });
 
   it("expands the hidden touch actions inline when the column has room", () => {

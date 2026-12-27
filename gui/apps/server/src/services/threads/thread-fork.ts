@@ -1,4 +1,4 @@
-import { getEnvironment, getThread } from "@cloudroom/db";
+import { getEnvironment, getThread, getThreadSpeed } from "@cloudroom/db";
 import type { EnvironmentRow } from "@cloudroom/db";
 import { CLOUD_NATIVE_FORK_PROVIDERS, PERSONAL_PROJECT_ID, type PromptInput, type Thread } from "@cloudroom/domain";
 import type { CreateThreadEnvironmentArgs, ForkThreadRequest } from "@cloudroom/server-contract";
@@ -6,6 +6,7 @@ import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
 import { getLastExecutionOptions } from "./thread-events.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { createThreadFromRequest } from "./thread-create.js";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { binding } from "../cloudroom/store.js";
@@ -144,6 +145,7 @@ export async function createThreadForkFromRequest(
   request: ForkThreadRequest,
 ) {
   const sourceThread = requireForkSourceThread(deps, request.sourceThreadId);
+  rehydrateThreadJournalToSqlite(deps.db, sourceThread.id, deps.historyStore);
   const target =
     request.executionTarget ??
     (isCloudThread(sourceThread) && request.environment === undefined
@@ -156,14 +158,20 @@ export async function createThreadForkFromRequest(
       throw new ApiError(400, "invalid_request", "A Cloud fork needs a first message");
     }
     const thread = await cloudroom(deps).sideChat(sourceThread, request);
-    deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
+    const execution = cloudExecution(deps, thread.id);
+    if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: false, provider: thread.providerId } });
+    deps.telemetry.recordFeatureUsage(execution, { thread_fork: 1 });
     return thread;
   }
   if (target === "cloud") {
-    return createCloudForkFromRequest(deps, sourceThread, request);
+    const thread = await createCloudForkFromRequest(deps, sourceThread, request);
+    deps.telemetry.recordFeatureUsage(cloudExecution(deps, thread.id), { thread_fork: 1 });
+    return thread;
   }
   if (isCloudThread(sourceThread)) {
-    return createLocalForkOfCloudFromRequest(deps, sourceThread, request);
+    const thread = await createLocalForkOfCloudFromRequest(deps, sourceThread, request);
+    deps.telemetry.recordFeatureUsage("local", { thread_fork: 1 });
+    return thread;
   }
   const sourceEnvironment = requireSourceEnvironment(deps, sourceThread);
   const sourceExecution = getLastExecutionOptions(deps, sourceThread.id);
@@ -178,14 +186,16 @@ export async function createThreadForkFromRequest(
   const reasoningLevel =
     (request.fresh ? request.reasoningLevel : undefined) ??
     (sameProvider ? sourceExecution?.reasoningLevel : undefined);
-  const serviceTier = sameProvider ? sourceExecution?.serviceTier : undefined;
+  const serviceTier = sameProvider
+    ? (getThreadSpeed(deps.db, sourceThread.id) ?? sourceExecution?.serviceTier)
+    : undefined;
   const visibleInput = request.input ?? [];
   const agentContextSeed = request.agentContextSeed ?? [];
   const input: PromptInput[] = [...agentContextSeed, ...visibleInput];
   const isSeedOnlyIdleFork =
     visibleInput.length === 0 && agentContextSeed.length > 0;
 
-  return createThreadFromRequest(
+  const thread = await createThreadFromRequest(
     deps,
     {
       environment: request.environment ?? defaultLocalForkEnvironment(deps, sourceThread, sourceEnvironment, request.fresh === true),
@@ -222,4 +232,6 @@ export async function createThreadForkFromRequest(
       ...(isSeedOnlyIdleFork ? { providerInput: [] } : {}),
     },
   );
+  deps.telemetry.recordFeatureUsage("local", { thread_fork: 1 });
+  return thread;
 }

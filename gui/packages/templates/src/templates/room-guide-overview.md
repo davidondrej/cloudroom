@@ -40,7 +40,7 @@ Run `room-cli guide <chapter>` for command details:
 
   threads              Spawning, inspecting, messaging, and managing threads
   environments         Environment lifecycle hooks, operations, commits, and merges
-  agent-configuration  AGENTS.md and skills files that shape agents
+  agent-configuration  AGENTS.md, skills, and Claude MCP servers that shape agents
   providers            Discovering providers and models
   projects             Project CRUD and sources
   machines             Listing and targeting execution machines

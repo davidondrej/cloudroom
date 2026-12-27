@@ -152,7 +152,7 @@ describe("buildAcpSessionParams", () => {
         options: {
           ...BASE_OPTIONS,
           envVars: {
-            BB_THREAD_ID: "thread-1",
+            ROOM_THREAD_ID: "thread-1",
             CUSTOM_AGENT_TOKEN: "contributed-token",
           },
         },
@@ -177,7 +177,7 @@ describe("buildAcpSessionParams", () => {
       agent: { command: "custom-agent", args: ["serve"] },
       envVars: {
         CUSTOM_AGENT_TOKEN: "contributed-token",
-        BB_THREAD_ID: "thread-1",
+        ROOM_THREAD_ID: "thread-1",
       },
       workspaceWriteRoots: ["/agent-home", "/extra-root"],
     });

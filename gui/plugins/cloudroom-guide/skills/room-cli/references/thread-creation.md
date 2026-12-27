@@ -1,6 +1,6 @@
 # Thread, project, environment, and machine creation
 
-For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox and the app messages the parent when it finishes. It starts from GitHub, not local files: push first and pass `--base-branch BRANCH`. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
+For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. It starts from GitHub, not local files: push first and pass `--base-branch BRANCH`. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
 
 ## Spawning Threads
 
@@ -8,6 +8,28 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
   the configured Rust core and prepared repository. `--machine local` selects
   the local machine. Every spawn accepts `--request-id ID`; reuse it after an
   unanswered spawn (the error prints one) to get that thread, not a duplicate.
+  With `--json`, a failed spawn prints `{"ok": false, "requestId", "error", ...}`
+  on stdout and exits 1. `"unconfirmed": true`: a thread may exist (a lost
+  answer, even if a retry was then refused, a 500, or a proxy's error page),
+  with `threadId` when one was seen; before trying another provider, check it
+  with `room-cli thread show --request-id ID --project PROJECT [--json]`, which
+  never spawns (a re-run with the same ID also gets that thread, on this
+  provider). With `code` `request_conflict`, that request ID is already used (by
+  a thread with different content, one still being made, or a deleted one), so
+  a re-run gets the same 409: the lookup says which. Give each provider its own ID.
+  `"threadCreated": false`: this spawn left no thread, because Cloudroom refused
+  it before making one or removed the one it started (`code` says why), so
+  another provider is safe. A Cloud spawn re-run with your own `--request-id`
+  (or a child or fork of a Cloud thread) never says this: its refusal may come
+  from the thread it already made failing to start. `"threadCreated": true`: `threadId` was made and a
+  later step failed (`--pin`). After a lost answer a Local spawn reads its
+  pending thread back until it starts; with your own `--request-id` it then
+  asks Cloudroom again, which answers with that thread or a `request_conflict`.
+  The lookup's `state` (`--json` adds `requestId`, `projectId`, `threadId`,
+  `thread`): `created`, the thread it made; `creating`, a create with it still
+  runs, so check again; `deleted`, it made `threadId`, since deleted; `none`, no
+  thread in that project has it and none is being made, so once the spawn
+  command has exited another provider is safe. Local and Cloud spawns alike.
   Cloud uses full permissions, not native environment
   options or forks. Attachments and fast service tier require the corresponding
   connected-core/harness capability.
@@ -20,6 +42,11 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.
+  On Codex models that list Persistent, `--reasoning-level persistent` lets one request run for hours and can use more tokens.
+  A parent's mode or the machine's limit can lower `--permission-mode`; a Local
+  spawn warns when it does, and its `--json` and `thread show --json` carry
+  `execution` (model, reasoningLevel, permissionMode, serviceTier). A scheduled
+  or held spawn (status `pending`) has no `execution` yet.
 - List plugin-provisioned environment choices with `room-cli environment providers`. Add `--project <id>` and optionally `--machine <id>` to omit providers whose declared requirements are unmet. Without a machine, the project listing includes providers structurally eligible on any persistent machine. Git inspection and plugin availability run only for the selected provider and machine during thread creation. `--json` includes each provider's `description` and `icon`, its `requires` facts and its `inputs` JSON Schema or null.
   Pass the selected ID to `--environment-provider`. Add
   `--environment-inputs <json>` only when the provider's schema does not accept
@@ -44,6 +71,11 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   Both flags upload absolute paths and `file:` URLs from the CLI machine
   before sending and pass relative server-upload tokens through unchanged.
   Use an absolute path (for example, `--file "$PWD/report.pdf"`) for local files.
+- A Cloud child gets all API keys and `.env` files. If it reads untrusted text,
+  like web pages, limit it with `--machine cloud --secrets`: `DEEPAPI_API_KEY`
+  for web research, or `none`. It takes names from `room-cli cloud env list` and
+  `.env`, separated by commas. The child then can't use this computer, unless
+  you add `--allow-mac`. It keeps the GitHub login.
 - Spawn creates a root thread unless you pass `--parent-thread`.
 - To move a thread to another agent or model in place, use `room-cli thread update
   THREAD --provider PROVIDER --model MODEL` (ADR 0211). The next turn carries the
@@ -70,21 +102,34 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
 - Pass `--visibility hidden` for background/plugin workers that should remain
   out of sidebar organization without contributing unread/pending favicon
   attention. `room-cli thread list` excludes them by
-  default; pass `--include-hidden` when a hidden worker must be discovered.
+  default; pass `--include-hidden` when a hidden worker must be discovered, or
+  `--source-thread <id>` for a thread's side chats and other forks.
   Direct-ID lifecycle and messaging operations remain available. A root thread
   is visible by default; a child thread inherits its parent's visibility, so a
   hidden thread's subagents are hidden too. Pass `--visibility` to override the
-  inherited value. A hidden child still reports its turns and blockers to its
-  parent thread; only forks and side chats stay silent. Promote or hide an
-  existing thread with `room-cli thread update <id> --visibility visible|hidden`.
+  inherited value. A child reports its turns and blockers to its parent thread,
+  except a hidden child of a visible Local parent: it reports only blockers, so
+  read its result with `room-cli thread output <id>`. A Cloud parent hears every
+  turn. Forks and side chats stay silent. Promote or hide an existing thread with
+  `room-cli thread update <id> --visibility visible|hidden`.
 - Stop a finished hidden worker with `room-cli thread stop <id>` to release its agent
   runtime promptly. Archive it first when it no longer belongs in active thread
   lists. Stop preserves the thread and supports a later resume.
-- Add remote execution machines from Settings → Machines. Its one-line
+- Add a remote execution machine, including a headless Linux server, from
+  Settings → Machines → Advanced → Remote hosts → Add a machine, or run
+  `room-cli machine create --provider manual`: it prints the same one-line
+  installer and waits until the machine connects. Run that installer on the
+  machine (over SSH for a headless server). `join-code` codes do not work
+  through Cloudroom Connect.
+  Signed out, first pick **Manual** under Connection method and save an HTTPS address the target can reach.
+  Run `room-cli machine create --provider manual` on the computer running the Cloudroom server; an enrolled host can't create machines (it gets HTTP 401 or 403).
+  The target needs Node.js 22.19 or newer and npm on `PATH`.
+  When the server is paired with Cloudroom Connect, the
   installer stores the machine's Cloudroom Connect credential locally and configures
   both the daemon protocol and agent-launched `room-cli` CLI to reach this Mac
-  through cloudroom.run; removing the machine revokes it. It uses
-  the server's exact `/install/bb-app.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
+  through cloudroom.run; removing the machine revokes it. With **Manual**, the
+  installer uses the saved server address instead. It uses
+  the server's exact `/install/room-runtime.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
   `sudo` or a global npm configuration, and enables daemon `--auto-update`.
   Newer protocol mismatches update that private install with a persisted
   exponential retry backoff from 5 seconds to 5 minutes, then let
@@ -108,6 +153,10 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   `health.disk` is the whole VPS's disk, shared by all its threads. Over 95% CPU,
   85% memory or 90% disk, `busy` names the limit and new threads start in Cloud,
   or fail while `fallback` is false.
+  Connect or manage your VPS with `room-cli cloud vps code|status|settings|disconnect`
+  (writes open a one-click approval popup in the app; give the command a 10+ minute
+  tool timeout while waiting for approval, and use `status --wait` after running the
+  install command on the VPS).
 - Each machine carries a permission limit (`maxPermissionMode`, default
   `full`): the highest permission mode a thread on that machine may run with.
   The server resolves any higher request down to it, and refuses a provider
@@ -117,14 +166,17 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   `room-cli machine list --json` or `room-cli machine show` and ask the user to change it
   in the app.
 - `room-cli machine providers`, `show`, `join-code`, `rename`, `retry-update`,
-  `suspend`, `resume`, `retry-cleanup`, and `remove` cover the Settings →
+  `suspend`, `resume`, `retry-cleanup`, `forget`, and `remove` cover the Settings →
   Machines lifecycle. Use `room-cli machine provider-cli status|install` to inspect
   or install provider CLIs on a selected machine.
 - `room-cli updates` runs the default `room-cli updates status` action. It aggregates Cloudroom and provider
   CLI update state across every machine — the CLI counterpart of Settings →
   Updates. `room-cli updates apply [--machine <id-or-name>]` runs every available
-  provider CLI install/update sequentially; update bb-app itself with the
-  printed upgrade command or the desktop relaunch.
+  provider CLI install/update sequentially; update Cloudroom itself with the
+  printed upgrade command or the desktop relaunch. An offline machine whose
+  daemon protocol the server rejected shows both protocols and the side to
+  update (`protocolUpdate` in `--json`); an older daemon names `retry-update`,
+  run on the server's computer.
 - Use `room-cli project create --name <name> --root <path> --machine <id-or-name>`
   to bind a new project's local path to a connected enrolled machine. Use
   `--host` as an alias. Without a selector, the CLI asks its local host daemon.
@@ -210,7 +262,7 @@ status|branches|paths|diff|diff-files|diff-file|diff-patch <id>` and
   models. Use a provider ID returned by the target host's catalog. Acceptance
   of unlisted models is provider-specific; consult that provider's skill.
   This list has no set/unset CLI surface. Edit the JSON and restart Cloudroom.
-  The `streamerMode` General preference hides every entry from model lists.
+  While Streamer mode is on, only the first letter of their names shows on screen.
 - Top-level `sharedSkillRoots` uses the same relative `user` and `project`
   paths. cloudroom lists these skills as read-only. cloudroom injects them into each provider,
   so one physical skill collection can support Cloudroom and standalone provider CLIs.
@@ -219,7 +271,7 @@ Give spawned threads clear prompts: objective, constraints, expected deliverable
 validation to perform, and what to report back. Ask for outcome, changed files
 or artifacts, validation performed, and blockers.
 
-`room-cli environment show <id>` includes the core-owned lifecycle phase, retirement deadline, and teardown status/attempt/message. Archive or delete the last live thread to begin its provider's retirement grace; unarchive cancels pending retirement. Teardown failures retry automatically. Checkout policy keeps its directory indefinitely.
+`room-cli environment show <id>` includes the core-owned lifecycle phase, retirement deadline, why a retiring folder was kept, and teardown status/attempt/message. Archive or delete the last live thread to begin its provider's retirement grace; unarchive cancels pending retirement. Teardown failures retry automatically. Checkout policy keeps its directory indefinitely.
 
 ### Standalone machine creation
 
@@ -238,22 +290,23 @@ suspension and leaves an already-active machine active.
 
 ### Local machine lifecycle
 
-`install-machine.sh --start|--stop|--uninstall --host-id <id>` operates on that machine's local
-installation. Optional `--server-url` and `--data-dir` assert its identity and
-installation location; the installer's BB_DATA_DIR is also an assertion, never permission to
+`install-machine.sh --start|--stop|--uninstall|--repair --host-id <id>` operates on that machine's local
+installation. `--repair` stops its daemon, reinstalls the server's package with the machine's saved
+server URL, and starts it again; Settings → Machines shows it when an update stalls. Optional `--server-url` and `--data-dir` assert its identity and
+installation location; the installer's ROOM_DATA_DIR is also an assertion, never permission to
 remove another installation. Uninstall checks ownership before stopping its
 service, releasing its port reservation and deleting its private files.
 
 ### Private machine enrollment
 
-Use `room-cli machine enroll --bootstrap-file <path>` (a private file, or `/dev/stdin` with the bundle piped in) on a machine that already has the CLI. Core prepares the versioned bundle; transport it through a private file or stdin, never environment variables, command arguments, logs, resource JSON, or a transcript. Enrollment refuses a different existing host/server identity and succeeds without another exchange when the same identity is already enrolled. The installer accepts `--bootstrap-env <NAME>` and pipes the bundle to this command after installing bb. Machine state defaults to `~/.bb-machines/<server-host>`; an explicit `ROOM_DATA_DIR` must be isolated from the default BB instance, and on macOS inside `~/.bb-machines`. For remote non-login commands, discover `room-cli` on PATH and fall back to `~/.local/bin/cloudroom`.
+Use `room-cli machine enroll --bootstrap-file <path>` (a private file, or `/dev/stdin` with the bundle piped in) on a machine that already has the CLI. Core prepares the versioned bundle; transport it through a private file or stdin, never environment variables, command arguments, logs, resource JSON, or a transcript. Enrollment refuses a different existing host/server identity and succeeds without another exchange when the same identity is already enrolled. The installer accepts `--bootstrap-env <NAME>` and pipes the bundle to this command after installing Cloudroom. Machine state defaults to `~/.cloudroom-machines/<server-host>`; an explicit `ROOM_DATA_DIR` must be isolated from the default Cloudroom instance, and on macOS inside `~/.cloudroom-machines` (or legacy `~/.bb-machines`). For remote non-login commands, discover `room-cli` on PATH and fall back to `~/.local/bin/room-cli`.
 
 Delivered enrollment bundles from v1 remain valid until their expiry. The CLI accepts both file and environment forms, upgrades the bundle to v2 headers locally, and persists legacy Connect redemption before enrollment so a retry reuses it. The installer upgrades v1 environment bundles before authenticated artifact downloads.
 
 The core `manual` provider appears as Manual machine setup. `room-cli machine create --provider manual` waits for the enrollment command to become ready, prints it once, and follows; `--no-wait` returns the creating host ID. Commands are no longer available after enrollment or removal. Manual machines never suspend or retire automatically. Removal revokes access; run the original installer with `--uninstall --host-id <id>` on the target using its original data directory.
 
-For paths a provider owns, cloudroom runs `.bb-env-setup.sh` after create and
-`.bb-env-teardown.sh` before remove on that machine, with separate 15-minute
+For paths a provider owns, cloudroom runs `.room-env-setup.sh` (falling back to `.bb-env-setup.sh`) after create and
+`.room-env-teardown.sh` (falling back to `.bb-env-teardown.sh`) before remove on that machine, with separate 15-minute
 timeouts. Setup failure fails the launch with output in provisioning progress;
 teardown script failure is logged and removal continues. Attaching a user-maintained project checkout or personal workspace skips both
 hooks. A fresh core clone on a new machine is owned and runs the hooks. Providers do not run these

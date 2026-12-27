@@ -1,4 +1,5 @@
 import { cloudroom, configuredWebsite } from "./services/cloudroom/commands.js";
+import { cancelClaudeToken } from "./services/cloudroom/claude-token.js";
 import { serve } from "@hono/node-server";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -11,7 +12,16 @@ import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/config/skill-storage-paths";
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
-import { getAppSettings } from "@cloudroom/db";
+import {
+  getAppSettings,
+  LiveStreamBuffer,
+  registerThreadEventTruncateObserver,
+  registerThreadSearchObserver,
+} from "@cloudroom/db";
+import {
+  detectLocalInference,
+  shutdownManagedLlamaServer,
+} from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
 import { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -24,6 +34,7 @@ import { createAiServiceRegistry } from "./services/ai/ai-service-registry.js";
 import { createAppVersionService } from "./services/system/app-version.js";
 import { createRoomAppManagedConfigReloader } from "./services/system/app-managed-config.js";
 import { startEventLoopStallMonitor } from "./services/system/event-loop-stall-monitor.js";
+import { applyLiteMode } from "./services/system/lite-mode.js";
 import { startRunningTurnDeadlinesAfterRestart } from "./internal/session-owner-side-effects.js";
 import {
   runPeriodicSweeps,
@@ -39,12 +50,20 @@ import {
   createProviderUsageReader,
 } from "./services/providers/provider-registry.js";
 import { installFirstResponseTelemetry } from "./services/system/first-response-telemetry.js";
+import { installAgentHoursTelemetry } from "./services/system/agent-hours-telemetry.js";
 import { installSkillTelemetry } from "./services/system/skill-telemetry.js";
 import { installTokenTelemetry } from "./services/system/token-telemetry.js";
 import { startOrgPlugin } from "./services/cloudroom/org-plugin.js";
 import { setMacCommandReview } from "./services/cloudroom/previews.js";
 import { startSetupTelemetry } from "./services/cloudroom/setup-telemetry.js";
+import {
+  isThreeLayerStorageEnabled,
+  openChatStorage,
+  openCompatHistoryStorage,
+} from "./services/threads/chat-storage.js";
+import { materializeBufferedLiveDeltasInTransaction } from "./services/threads/thread-events.js";
 import { installTitleRecheck } from "./services/threads/title-recheck.js";
+import { installSoftRefusalCheck } from "./services/threads/soft-refusal.js";
 import { installThreadPurpose } from "./services/threads/thread-purpose.js";
 import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
 import { installAuthFailureTelemetry } from "./services/system/auth-failure-telemetry.js";
@@ -60,13 +79,13 @@ import { HostSharedPortCoordinator } from "./ws/host-shared-ports.js";
 
 interface StartHttpListenerArgs {
   fetch: Parameters<typeof serve>[0]["fetch"];
-  serverConfig: Pick<ServerConfig, "BB_SERVER_BIND_HOST" | "BB_SERVER_PORT">;
+  serverConfig: Pick<ServerConfig, "ROOM_SERVER_BIND_HOST" | "ROOM_SERVER_PORT">;
 }
 
 export function startHttpListener(args: StartHttpListenerArgs) {
   return serve({
-    hostname: args.serverConfig.BB_SERVER_BIND_HOST,
-    port: args.serverConfig.BB_SERVER_PORT,
+    hostname: args.serverConfig.ROOM_SERVER_BIND_HOST,
+    port: args.serverConfig.ROOM_SERVER_PORT,
     fetch: args.fetch,
   });
 }
@@ -74,18 +93,54 @@ export function startHttpListener(args: StartHttpListenerArgs) {
 export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const logger = createLogger({
     component: "server",
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
   });
   const db = initDb(serverConfig.databasePath, {
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
+  applyLiteMode(db);
+  const threeLayerEnabled = isThreeLayerStorageEnabled();
+  const onSearchError = (error: unknown) =>
+    logger.warn({ err: error }, "Async search index error");
+  const liveStreamBuffer = threeLayerEnabled
+    ? new LiveStreamBuffer()
+    : undefined;
+  const storage = threeLayerEnabled
+    ? openChatStorage(serverConfig.ROOM_DATA_DIR, { onSearchError })
+    : {
+        ...openCompatHistoryStorage(serverConfig.ROOM_DATA_DIR, {
+          onSearchError,
+        }),
+        cloudHistoryCache: undefined,
+        searchIndex: undefined,
+      };
+  const { cloudHistoryCache, historyStore, searchIndex } = storage;
+  const stopSearchObserver = registerThreadSearchObserver(db, {
+    onDeleteSegment: (threadId, sourceKey) =>
+      searchIndex?.enqueueDeleteSegment(threadId, sourceKey),
+    onDeleteThread: (threadId) => {
+      searchIndex?.enqueueDeleteThread(threadId);
+      historyStore.deleteThread(threadId);
+      cloudHistoryCache?.delete(threadId);
+      liveStreamBuffer?.clearThread(threadId);
+    },
+    onUpsert: (segments) => searchIndex?.enqueueUpsert(segments),
+  });
+  const stopTruncateObserver = registerThreadEventTruncateObserver(
+    db,
+    (threadId, keepThroughSequence) => {
+      historyStore.truncateAfter(threadId, keepThroughSequence);
+      liveStreamBuffer?.clearThread(threadId);
+      searchIndex?.enqueueDeleteThreadAfterSeq(threadId, keepThroughSequence);
+    },
+  );
   const hub = new NotificationHub();
   const watchInterests = new WatchInterestCoordinator({ db, hub });
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
   const workspaceReadCaches = new WorkspaceReadCaches({ hub });
   const lifecycleDedupers = createLifecycleDedupers();
-  const appUrl = toOptionalString(serverConfig.BB_APP_URL);
+  const appUrl = toOptionalString(serverConfig.ROOM_APP_URL);
 
   const selfDir = dirname(fileURLToPath(import.meta.url));
   const appDir = resolve(selfDir, "../../app");
@@ -101,23 +156,23 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const humanClickPublicKey = process.env[HUMAN_CLICK_PUBLIC_KEY_ENV];
   delete process.env[HUMAN_CLICK_PUBLIC_KEY_ENV];
   const runtimeConfig: ServerRuntimeConfig = {
-    appVersion: serverConfig.BB_APP_VERSION,
+    appVersion: serverConfig.ROOM_APP_VERSION,
     builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
-    marketplaceUrl: serverConfig.BB_MARKETPLACE_URL,
+    marketplaceUrl: serverConfig.ROOM_MARKETPLACE_URL,
     customModels: [],
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
     featureFlags: serverConfig.featureFlags,
-    hostDaemonPort: serverConfig.BB_HOST_DAEMON_PORT,
+    hostDaemonPort: serverConfig.ROOM_HOST_DAEMON_PORT,
     humanClickPublicKey,
-    inheritedSkillsRootPaths: serverConfig.BB_INHERITED_SKILLS_ROOTS,
-    inferenceFallbackModel: serverConfig.BB_INFERENCE_FALLBACK,
-    inferenceModel: serverConfig.BB_INFERENCE,
+    inheritedSkillsRootPaths: serverConfig.ROOM_INHERITED_SKILLS_ROOTS,
+    inferenceFallbackModel: serverConfig.ROOM_INFERENCE_FALLBACK,
+    inferenceModel: serverConfig.ROOM_INFERENCE,
     isDevelopment: !isProduction,
     openAiApiKey: serverConfig.OPENAI_API_KEY,
-    serverPort: serverConfig.BB_SERVER_PORT,
+    serverPort: serverConfig.ROOM_SERVER_PORT,
     sharedSkillRoots: { user: [], project: [] },
-    telemetryAllowed: serverConfig.BB_TELEMETRY,
-    transcriptionModel: serverConfig.BB_TRANSCRIPTION,
+    telemetryAllowed: serverConfig.ROOM_TELEMETRY,
+    transcriptionModel: serverConfig.ROOM_TRANSCRIPTION,
     userSkillsRootPath: resolveUserSkillsRootPath(homedir()),
   };
   await moveLegacyUserSkills({
@@ -144,11 +199,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   if (appUrl !== undefined) {
     runtimeConfig.appUrl = appUrl;
   }
-  if (serverConfig.BB_DEV_APP_PORT !== undefined) {
-    runtimeConfig.devAppPort = serverConfig.BB_DEV_APP_PORT;
+  if (serverConfig.ROOM_DEV_APP_PORT !== undefined) {
+    runtimeConfig.devAppPort = serverConfig.ROOM_DEV_APP_PORT;
   }
-  if (serverConfig.BB_SERVER_LAUNCH_ID !== undefined) {
-    runtimeConfig.launchId = serverConfig.BB_SERVER_LAUNCH_ID;
+  if (serverConfig.ROOM_SERVER_LAUNCH_ID !== undefined) {
+    runtimeConfig.launchId = serverConfig.ROOM_SERVER_LAUNCH_ID;
   }
   const terminalSessions = new TerminalSessionLifecycle({
     cloudTerminal: (threadId) =>
@@ -174,17 +229,16 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     logger.warn({ err: error }, "Failed to mirror Mac-command review setting");
   });
   const telemetry = await createTelemetryService({
-    appSurface: serverConfig.BB_APP_SURFACE,
-    appVersion: serverConfig.BB_APP_VERSION,
-    dataDir: serverConfig.BB_DATA_DIR,
-    desktopVersion: process.env.BB_DESKTOP_VERSION,
-    enabled: serverConfig.BB_TELEMETRY && isProduction,
+    appSurface: serverConfig.ROOM_APP_SURFACE,
+    appVersion: serverConfig.ROOM_APP_VERSION,
+    dataDir: serverConfig.ROOM_DATA_DIR,
+    desktopVersion: process.env.ROOM_DESKTOP_VERSION,
+    enabled: serverConfig.ROOM_TELEMETRY && isProduction,
     telemetryEnabled: initialSettings.telemetryEnabled,
     logger,
   });
 
   const machineAuth = await createMachineAuthService({
-    dataDir: serverConfig.BB_DATA_DIR,
     db,
     logger,
   });
@@ -210,11 +264,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   pendingInteractions.start();
 
   const callerProofs = await createCallerProofIssuer({
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
   });
   const appVersion = createAppVersionService({
     config: runtimeConfig,
-    desktopVersion: process.env.BB_DESKTOP_VERSION,
+    desktopVersion: process.env.ROOM_DESKTOP_VERSION,
   });
   const {
     app,
@@ -225,7 +279,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   } = createApp(
     {
       appVersion,
-      bbAppManagedConfig: roomAppManagedConfig,
+      roomAppManagedConfig,
       callerProofs,
       config: runtimeConfig,
       db,
@@ -244,6 +298,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       watchInterests,
       sharedPorts,
       workspaceReadCaches,
+      historyStore,
+      liveStreamBuffer,
+      cloudHistoryCache,
+      searchIndex,
     },
     { staticDir },
   );
@@ -251,6 +309,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const cloud = cloudroom({
     db, hub, config: runtimeConfig, providerRegistry, logger, lifecycleDedupers,
     machineAuth, pluginHostArtifacts, aiServices, skillTreeRegistry, telemetry, pendingInteractions,
+    historyStore, liveStreamBuffer, cloudHistoryCache, searchIndex,
   });
   cloud.start();
   telemetry.setPlanSource(() => cloud.sandboxes.currentPlan());
@@ -265,11 +324,12 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       ? { website: account.website, authorization: `Basic ${Buffer.from(`${account.userId}:${account.token}`).toString("base64")}` }
       : { website: configuredWebsite() };
   });
-  const stopFirstResponseTelemetry = installFirstResponseTelemetry({ db, hub, telemetry }, (threadId, at) => cloud.sandboxes.wokeSince(threadId, at), (threadId, at) => cloud.sandboxes.startupSince(threadId, at));
-  const stopAuthFailureTelemetry = installAuthFailureTelemetry({ db, logger, telemetry, telemetryAllowed: serverConfig.BB_TELEMETRY });
+  const stopFirstResponseTelemetry = installFirstResponseTelemetry({ db, hub, telemetry }, (threadId, at) => cloud.sandboxes.wokeSince(threadId, at), (threadId, at) => cloud.sandboxes.startupSince(threadId, at), (threadId) => cloud.sandboxes.isStartRefused(threadId));
+  const stopAuthFailureTelemetry = installAuthFailureTelemetry({ db, logger, telemetry, telemetryAllowed: serverConfig.ROOM_TELEMETRY });
   const stopPlanLimitTelemetry = installPlanLimitTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopTokenTelemetry = installTokenTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopSkillTelemetry = installSkillTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
+  const stopAgentHoursTelemetry = installAgentHoursTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
 
   const sweepDeps = {
     config: runtimeConfig,
@@ -287,19 +347,24 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     plugins: pluginService,
     telemetry,
     terminalSessions,
+    historyStore,
+    liveStreamBuffer,
+    cloudHistoryCache,
+    searchIndex,
   };
   const providerModelCatalogPrewarm =
     installProviderModelCatalogPrewarm(sweepDeps);
   const stopTitleRecheck = installTitleRecheck(sweepDeps, cloud.sandboxes);
+  const stopSoftRefusalCheck = installSoftRefusalCheck(sweepDeps, cloud.sandboxes);
   const stopThreadPurpose = installThreadPurpose(sweepDeps);
   const stopProjectSummaries = installProjectSummaries(sweepDeps);
   await runStartupRecoverySweep(sweepDeps).catch((error) => {
     logger.error({ err: error }, "Startup recovery sweep failed");
   });
 
-  if (!isLoopbackHostname(serverConfig.BB_SERVER_BIND_HOST)) {
+  if (!isLoopbackHostname(serverConfig.ROOM_SERVER_BIND_HOST)) {
     logger.warn(
-      { bindHost: serverConfig.BB_SERVER_BIND_HOST },
+      { bindHost: serverConfig.ROOM_SERVER_BIND_HOST },
       "SECURITY WARNING: The public API is unauthenticated and permits command execution and file reads. Wildcard server binding must only be used behind a trusted network boundary.",
     );
   }
@@ -310,15 +375,22 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   });
   injectWebSocket(server);
   // Daemons can only reconnect once the server listens, so their grace starts then (#1956).
-  const rearmDeadlines = () => startRunningTurnDeadlinesAfterRestart(sweepDeps);
+  const rearmDeadlines = () => {
+    startRunningTurnDeadlinesAfterRestart(sweepDeps);
+    if (searchIndex) {
+      void searchIndex.backfillFromDb(db).catch((error: unknown) => {
+        logger.warn({ err: error }, "Async search index backfill failed");
+      });
+    }
+  };
   if (server.listening) rearmDeadlines();
   else server.once("listening", rearmDeadlines);
 
   logger.info(
     {
-      bindHost: serverConfig.BB_SERVER_BIND_HOST,
-      port: serverConfig.BB_SERVER_PORT,
-      dataDir: serverConfig.BB_DATA_DIR,
+      bindHost: serverConfig.ROOM_SERVER_BIND_HOST,
+      port: serverConfig.ROOM_SERVER_PORT,
+      dataDir: serverConfig.ROOM_DATA_DIR,
     },
     "Server listening",
   );
@@ -326,14 +398,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     name: "app_started",
     properties: {
       // Set by the desktop app when this Mac user can't write Cloudroom.app.
-      update_needs_password: process.env.BB_DESKTOP_UPDATE_NEEDS_PASSWORD === "1",
+      update_needs_password: process.env.ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD === "1",
     },
   });
 
-  startSetupTelemetry({ telemetry, config: runtimeConfig, logger, db, sandboxes: cloud.sandboxes, telemetryAllowed: serverConfig.BB_TELEMETRY });
+  startSetupTelemetry({ telemetry, config: runtimeConfig, logger, db, sandboxes: cloud.sandboxes, telemetryAllowed: serverConfig.ROOM_TELEMETRY });
 
   pluginService.bindSdk({
-    baseUrl: `http://127.0.0.1:${serverConfig.BB_SERVER_PORT}`,
+    baseUrl: `http://127.0.0.1:${serverConfig.ROOM_SERVER_PORT}`,
     callerToken: callerProofs.issueInternal(),
   });
   void pluginService
@@ -348,6 +420,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     });
   pluginCatalogService.startPeriodicRefresh();
 
+  // The server owns the LM Studio symlinks, so bridges stay read-only. A stopped engine starts when it is used, never here.
+  const syncLmStudioFallbacks = () => {
+    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
+    void detectLocalInference({ syncLmStudioFallbacks: true }).catch(() => {});
+  };
   // Wall time advances during sleep, even on hosts that pause Node's interval timers.
   let nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
   const sweepInterval = setInterval(() => {
@@ -355,6 +432,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     if (Date.now() >= nextProviderCheck) {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
+      syncLmStudioFallbacks();
     }
   }, 10_000);
   sweepInterval.unref();
@@ -364,6 +442,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
   });
   void runProviderAutoUpdates(sweepDeps);
+  syncLmStudioFallbacks();
 
   let shutdownPromise: Promise<void> | null = null;
   const runShutdown = (): Promise<void> => {
@@ -372,21 +451,52 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
     shutdownPromise = (async () => {
       // The last events get as long as shutdown takes, and at most 1.5 s.
+      telemetry.flushHourly();
       const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();
       eventLoopStallMonitor.stop();
+      cancelClaudeToken();
       cloud.stop();
       stopFirstResponseTelemetry();
       stopAuthFailureTelemetry();
       stopPlanLimitTelemetry();
       stopTokenTelemetry();
       stopSkillTelemetry();
+      stopAgentHoursTelemetry();
       stopTitleRecheck();
+      stopSoftRefusalCheck();
       stopThreadPurpose();
       stopProjectSummaries();
       clearInterval(sweepInterval);
       stopProviderReconnectChecks();
+      stopSearchObserver();
+      stopTruncateObserver();
+      if (liveStreamBuffer) {
+        const bufferedThreadIds = liveStreamBuffer.listThreadIds();
+        if (bufferedThreadIds.length > 0) {
+          try {
+            db.transaction(
+              (tx) => {
+                for (const threadId of bufferedThreadIds) {
+                  materializeBufferedLiveDeltasInTransaction(tx, liveStreamBuffer, {
+                    threadId,
+                  });
+                }
+              },
+              { behavior: "immediate" },
+            );
+            for (const threadId of bufferedThreadIds) {
+              liveStreamBuffer.clearThread(threadId);
+            }
+          } catch (error: unknown) {
+            logger.warn({ err: error }, "Failed to flush buffered live stream deltas on shutdown");
+          }
+        }
+      }
+      await historyStore.flush().catch(() => {});
+      await searchIndex?.close().catch(() => {});
+      await shutdownManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();
       await pluginService.stop().catch((error: unknown) => {

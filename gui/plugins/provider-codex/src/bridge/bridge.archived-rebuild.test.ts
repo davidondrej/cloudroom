@@ -2,9 +2,20 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { BridgeJsonRpcOutputMessage } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { BridgeJsonRpcOutputMessage } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import { handleLine } from "./bridge.js";
+
+const { readLimitsMock } = vi.hoisted(() => ({
+  readLimitsMock: vi.fn((): Record<string, number> => ({})),
+}));
+
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@cloudroom/plugin-sdk/provider-bridge")
+  >()),
+  experimental_readProcessLimitCounters: readLimitsMock,
+}));
 import {
   FULL_ACCESS_SESSION_OPTIONS,
   stubFakeCodexAppServer,
@@ -103,6 +114,31 @@ async function resumeThread(): Promise<void> {
   expect(response.error).toBeUndefined();
 }
 
+/** Kills the thread's app-server and returns the error the bridge reports. */
+async function killChildAndWaitForExitReport(
+  signal: NodeJS.Signals,
+): Promise<string> {
+  const spawnLine = readFileSync(processLogPath, "utf8")
+    .split("\n")
+    .find((line) => line.startsWith("spawn:"));
+  const childPid = Number(spawnLine?.split(":")[1]);
+  expect(Number.isInteger(childPid)).toBe(true);
+  process.kill(childPid, signal);
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const report = harness.messages.find(
+      (message) =>
+        message.method === "error" &&
+        JSON.stringify(message.params).includes("exited unexpectedly"),
+    );
+    if (report) return JSON.stringify(report.params);
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for the child exit report");
+    }
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20));
+  }
+}
+
 function archiveOutsideRoom(): void {
   writeFileSync(archiveStatePath, JSON.stringify([PROVIDER_THREAD_ID]));
 }
@@ -189,27 +225,21 @@ it("keeps the thread resumable when a settings-change rebuild hits an externally
 
 it("keeps the thread resumable when the rebuild after the child died hits an externally archived rollout", async () => {
   await resumeThread();
-  const spawnLine = readFileSync(processLogPath, "utf8")
-    .split("\n")
-    .find((line) => line.startsWith("spawn:"));
-  const childPid = Number(spawnLine?.split(":")[1]);
-  expect(Number.isInteger(childPid)).toBe(true);
-  process.kill(childPid, "SIGKILL");
-  const deadline = Date.now() + 15_000;
-  while (
-    !harness.messages.some(
-      (message) =>
-        message.method === "error" &&
-        JSON.stringify(message.params).includes("exited unexpectedly"),
-    )
-  ) {
-    if (Date.now() > deadline) {
-      throw new Error("Timed out waiting for the child exit report");
-    }
-    await new Promise((resolveTick) => setTimeout(resolveTick, 20));
-  }
+  await killChildAndWaitForExitReport("SIGKILL");
   archiveOutsideRoom();
 
   await expectArchivedHint(await startTurn(2, sessionOptions));
   await expectRetryAfterUnarchiveSucceeds(sessionOptions);
+}, 30_000);
+
+it("names a process limit hit when the app-server dies by a signal (#2432)", async () => {
+  readLimitsMock
+    .mockReturnValueOnce({ "/cg/pids.events": 1 })
+    .mockReturnValueOnce({ "/cg/pids.events": 4 });
+  await resumeThread();
+  const report = await killChildAndWaitForExitReport("SIGABRT");
+  expect(report).toContain("signal SIGABRT");
+  expect(report).toContain(
+    "Since it started, the system hit its process limit (cgroup pids.max) 3 times",
+  );
 }, 30_000);

@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 import {
@@ -21,7 +21,7 @@ const rpc = defineRpcContract({
   changeRule: { input: ruleChangeSchema, output: rulesSchema },
 });
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   let rules = rulesSchema.parse((await room.storage.kv.get(RULES_KEY)) ?? []);
   const customInstructionsSchema = z
     .string()

@@ -55,12 +55,12 @@ import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   AUTOMATIONS_PLUGIN_ID,
   AUTOMATIONS_PLUGIN_PANEL_PATH,
-} from "@/lib/route-paths";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+} from "@cloudroom/client-core";
+import { splitLayoutAtom } from "@/lib/split/state";
 import {
   sidebarOrganizationModeAtom,
   type SidebarOrganizationMode,

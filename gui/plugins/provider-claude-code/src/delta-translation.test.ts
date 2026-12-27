@@ -591,6 +591,83 @@ describe("claude turn and checkpoint lifecycle", () => {
       ),
     ).toEqual([]);
   });
+
+  function failTurnWithFollowUp(threadId: string) {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId };
+    const assistant = (text: string, parentToolCallId?: string) =>
+      harness.translate(
+        {
+          type: "assistant",
+          message: {
+            id: text,
+            role: "assistant",
+            content: [{ type: "text", text }],
+          },
+          session_id: "claude-session-1",
+        },
+        { ...context, ...(parentToolCallId ? { parentToolCallId } : {}) },
+      );
+    harness.acceptInput("creq_23456789ca", threadId);
+    assistant("Working");
+    harness.acceptInput("creq_23456789cb", threadId);
+    expect(
+      harness.translate(
+        {
+          type: "result",
+          subtype: "success",
+          is_error: true,
+          api_error_status: 400,
+          result: "API Error: 400 [cyber] request blocked",
+          usage: {},
+          modelUsage: {},
+          session_id: "claude-session-1",
+        },
+        context,
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "turn/completed",
+        scope: turnScope(TURN_1),
+        status: "failed",
+      }),
+    );
+    return { harness, assistant };
+  }
+
+  it("opens the turn Claude runs for a follow-up sent before a failed result (#3518)", () => {
+    const { harness, assistant } = failTurnWithFollowUp("bb-thread-follow-up");
+    expect(assistant("Late subagent output", "toolu_subagent")).toEqual([]);
+    expect(assistant("On it")).toContainEqual(
+      expect.objectContaining({
+        type: "turn/started",
+        scope: turnScope(TURN_2),
+      }),
+    );
+    expect(
+      harness.translate(
+        {
+          type: "result",
+          subtype: "success",
+          result: "",
+          session_id: "claude-session-1",
+        },
+        { threadId: "bb-thread-follow-up" },
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "turn/completed",
+        scope: turnScope(TURN_2),
+        status: "completed",
+      }),
+    );
+  });
+
+  it("drops a follow-up Claude held past a failed result once the user stops (#3518)", () => {
+    const { harness, assistant } = failTurnWithFollowUp("bb-thread-stopped");
+    harness.translator.buildSessionSettlementDeltas("bb-thread-stopped", true);
+    expect(assistant("On it")).toEqual([]);
+  });
 });
 
 describe("claude synthetic no-response handling", () => {
@@ -1138,6 +1215,63 @@ describe("claude streaming", () => {
         status: "interrupted",
       }),
     ]);
+  });
+
+  it("opens reasoning on empty content_block_start, deduplicates repeats, and closes it if thinking stays empty", () => {
+    const harness = createClaudeDeltaHarness();
+
+    const startEvents = harness.translate({
+      type: "stream_event",
+      event: {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "thinking", thinking: "" },
+      },
+      session_id: "sess-1",
+    });
+    const started = startEvents.find(
+      (event) =>
+        event.type === "item/started" && event.item.type === "reasoning",
+    );
+    expect(started).toMatchObject({
+      type: "item/started",
+      item: { type: "reasoning", summary: [], content: [] },
+    });
+
+    // Duplicate start on the same open block must not orphan the first item.
+    const dupEvents = harness.translate({
+      type: "stream_event",
+      event: {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "thinking", thinking: "" },
+      },
+      session_id: "sess-1",
+    });
+    expect(dupEvents).toEqual([]);
+
+    const assistantEvents = harness.translate({
+      type: "assistant",
+      message: {
+        id: "msg-empty-thinking",
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "" },
+          { type: "text", text: "Done." },
+        ],
+      },
+      session_id: "sess-1",
+    });
+    expect(assistantEvents).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "reasoning",
+          id: started?.type === "item/started" ? started.item.id : "",
+          content: [],
+        }),
+      }),
+    );
   });
 
   it("streams thinking and finalizes it on the assistant message", () => {
@@ -2071,6 +2205,68 @@ describe("claude error translation", () => {
       }),
     ]);
   });
+
+  it("extracts unifiedWindows and usageScopes percentages and dedupes unchanged frames within a turn", () => {
+    const harness = createClaudeDeltaHarness();
+    const frame = {
+      jsonrpc: "2.0",
+      method: "sdk/message",
+      params: {
+        threadId: "claude-thread-1",
+        message: {
+          type: "rate_limit_event",
+          rate_limit_info: {
+            status: "allowed",
+            rateLimitType: "five_hour",
+            resetsAt: 1793830800,
+            isUsingOverage: false,
+            unifiedWindows: {
+              five_hour: { utilization: 0.14, resetsAt: 1793830800, status: "allowed" },
+              seven_day: { utilization: 0.72, resetsAt: 1794100000, status: "allowed_warning" },
+            },
+            usageScopes: {
+              claimed: { display_name: "Fable", utilization: 0.95, resets_at: 1794100000, status: "allowed_warning" },
+            },
+          },
+        },
+      },
+    };
+
+    const first = harness.translate(frame);
+    expect(first).toEqual([
+      expect.objectContaining({
+        type: "provider/rateLimits/updated",
+        rateLimits: expect.objectContaining({
+          status: "allowed",
+          isUsingOverage: false,
+          windows: [
+            expect.objectContaining({
+              providerKey: "five_hour",
+              usedPercent: 14,
+              resetsAtMs: 1_793_830_800_000,
+            }),
+            expect.objectContaining({
+              providerKey: "seven_day",
+              status: "warning",
+              usedPercent: 72,
+              resetsAtMs: 1_794_100_000_000,
+            }),
+            expect.objectContaining({
+              providerKey: "seven_day_fable",
+              label: "Weekly · Fable",
+              model: "fable",
+              status: "warning",
+              usedPercent: 95,
+              resetsAtMs: 1_794_100_000_000,
+            }),
+          ],
+        }),
+      }),
+    ]);
+
+    // Identical follow-up frame in the same turn is deduped.
+    expect(harness.translate(frame)).toEqual([]);
+  });
 });
 
 describe("claude network failure classification (delta path)", () => {
@@ -2113,5 +2309,28 @@ describe("claude network failure classification (delta path)", () => {
         },
       }),
     ]);
+  });
+
+  it("opens a turn on input acceptance and ignores recovered task-notification results until provider output arrives", () => {
+    const harness = createClaudeDeltaHarness();
+    const opened = harness.translator.acceptInput(THREAD_ID, "req_open_1", {
+      openTurn: true,
+    });
+    expect(opened.map((e) => e.kind)).toEqual(["turn.open", "input.accepted"]);
+
+    // A recovered background task-notification result before real provider output
+    // must not close the newly opened human turn.
+    const staleResult = harness.translate(
+      sdkMessage({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        num_turns: 0,
+        result: "",
+        origin: { kind: "task-notification" },
+      }),
+      { threadId: THREAD_ID },
+    );
+    expect(staleResult).toEqual([]);
   });
 });

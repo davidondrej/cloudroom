@@ -10,238 +10,152 @@ import {
 import { dirname, join } from "node:path";
 import type { DevInstanceConfig } from "@cloudroom/config/runtime";
 
-export interface LegacyDevDataMigrationResult {
-  migratedEntries: string[];
-  skippedReason?: LegacyDevDataMigrationSkippedReason;
-}
-
 export type LegacyDevDataMigrationSkippedReason =
   | "legacy-data-not-found"
   | "legacy-data-empty"
   | "legacy-dev-process-running"
   | "target-exists";
 
-interface MigrateLegacyDevDataArgs {
-  config: DevInstanceConfig;
-  dependencies?: LegacyDevDataMigrationDependencies;
-  output?: MigrationOutput;
+export interface LegacyDevDataMigrationResult {
+  migratedEntries: string[];
+  skippedReason?: LegacyDevDataMigrationSkippedReason;
 }
 
-interface MigrationOutput {
-  write(text: string): void;
-}
-
-interface LegacyDevDataMigrationDependencies {
-  rename(sourcePath: string, targetPath: string): Promise<void>;
-}
-
-interface RollbackMigratedEntriesArgs {
-  entries: string[];
-  legacyDataDir: string;
-  removeTargetDataDir: boolean;
-  targetDataDir: string;
-}
-
-const LEGACY_DEV_DATA_DIR_NAME = ".gui-cloudroom-dev";
-const LEGACY_DEV_SUPERVISOR_DIR_NAME = "dev-supervisors";
-const LEGACY_DEV_SUPERVISOR_PID_FILE_NAMES = [
-  "host-daemon.pid",
-  "server.pid",
-] as const;
-const MIGRATABLE_LEGACY_ENTRY_NAMES = new Set([
+const LEGACY_FOLDER = ".gui-cloudroom-dev";
+const LEGACY_PIDS = ["host-daemon.pid", "server.pid"] as const;
+const MOVABLE_FILES = new Set([
   "attachments",
   "auth-secret",
   "auth.json",
   "bb.db",
   "bb.db-shm",
   "bb.db-wal",
+  "cloudroom.db",
+  "cloudroom.db-shm",
+  "cloudroom.db-wal",
   "host-id",
   "logs",
   "replays",
   "thread-storage",
 ]);
 
-export async function pathExists(pathToCheck: string): Promise<boolean> {
+const codeOf = (e: unknown): string | undefined =>
+  e instanceof Error && "code" in e
+    ? String((e as NodeJS.ErrnoException).code)
+    : undefined;
+
+export async function pathExists(p: string): Promise<boolean> {
   try {
-    await access(pathToCheck);
+    await access(p);
     return true;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
+  } catch (e) {
+    if (codeOf(e) === "ENOENT") return false;
+    throw e;
   }
 }
 
-async function isDirectoryEmpty(pathToCheck: string): Promise<boolean> {
+async function dirEmpty(p: string): Promise<boolean> {
   try {
-    return (await readdir(pathToCheck)).length === 0;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return true;
-    }
-    throw error;
+    return (await readdir(p)).length === 0;
+  } catch (e) {
+    if (codeOf(e) === "ENOENT") return true;
+    throw e;
   }
 }
 
-function isMigratableLegacyEntryName(entryName: string): boolean {
-  return (
-    MIGRATABLE_LEGACY_ENTRY_NAMES.has(entryName) || /^bb\.db\./u.test(entryName)
-  );
-}
-
-async function isProcessRunning(pidPath: string): Promise<boolean> {
-  let rawPid: string;
+async function pidAlive(pidFile: string): Promise<boolean> {
+  let raw: string;
   try {
-    rawPid = await readFile(pidPath, "utf8");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
+    raw = await readFile(pidFile, "utf8");
+  } catch (e) {
+    if (codeOf(e) === "ENOENT") return false;
+    throw e;
   }
-
-  const pid = Number.parseInt(rawPid.trim(), 10);
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-
+  const pid = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH") {
-      return false;
-    }
-    if (error instanceof Error && "code" in error && error.code === "EPERM") {
-      return true;
-    }
-    throw error;
+  } catch (e) {
+    const code = codeOf(e);
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    throw e;
   }
 }
 
-async function isLegacyDevProcessRunning(
-  legacyDataDir: string,
-): Promise<boolean> {
-  for (const pidFileName of LEGACY_DEV_SUPERVISOR_PID_FILE_NAMES) {
-    if (
-      await isProcessRunning(
-        join(legacyDataDir, LEGACY_DEV_SUPERVISOR_DIR_NAME, pidFileName),
-      )
-    ) {
-      return true;
-    }
-  }
+export async function migrateLegacyDevData(opts: {
+  config: DevInstanceConfig;
+  dependencies?: { rename(src: string, dst: string): Promise<void> };
+  output?: { write(text: string): void };
+}): Promise<LegacyDevDataMigrationResult> {
+  const move = opts.dependencies?.rename ?? rename;
+  const targetDir = opts.config.dataDir;
+  const legacyDir = dirname(targetDir);
 
-  return false;
-}
-
-async function listMigratableLegacyEntries(
-  legacyDataDir: string,
-): Promise<string[]> {
-  const entries = await readdir(legacyDataDir, { withFileTypes: true });
-  return entries
-    .filter((entry) => isMigratableLegacyEntryName(entry.name))
-    .map((entry) => entry.name)
-    .sort((left, right) => left.localeCompare(right));
-}
-
-function formatMigratedEntries(entries: string[]): string {
-  return entries
-    .map((entry) => `${LEGACY_DEV_DATA_DIR_NAME}/${entry}`)
-    .join(", ");
-}
-
-async function rollbackMigratedEntries(
-  args: RollbackMigratedEntriesArgs,
-): Promise<void> {
-  for (const entry of [...args.entries].reverse()) {
-    const legacyPath = join(args.legacyDataDir, entry);
-    const targetPath = join(args.targetDataDir, entry);
-    if ((await pathExists(targetPath)) && !(await pathExists(legacyPath))) {
-      await rename(targetPath, legacyPath);
-    }
+  const targetPresent = await pathExists(targetDir);
+  if (targetPresent && !(await dirEmpty(targetDir))) {
+    return { migratedEntries: [], skippedReason: "target-exists" };
   }
 
   if (
-    args.removeTargetDataDir &&
-    (await pathExists(args.targetDataDir)) &&
-    (await isDirectoryEmpty(args.targetDataDir))
+    !(await pathExists(legacyDir)) ||
+    !(await stat(legacyDir)).isDirectory()
   ) {
-    await rmdir(args.targetDataDir);
-  }
-}
-
-export async function migrateLegacyDevData(
-  args: MigrateLegacyDevDataArgs,
-): Promise<LegacyDevDataMigrationResult> {
-  const dependencies: LegacyDevDataMigrationDependencies =
-    args.dependencies ?? {
-      rename,
-    };
-  const legacyDataDir = dirname(args.config.dataDir);
-  const targetExists = await pathExists(args.config.dataDir);
-  if (targetExists && !(await isDirectoryEmpty(args.config.dataDir))) {
-    return {
-      migratedEntries: [],
-      skippedReason: "target-exists",
-    };
+    return { migratedEntries: [], skippedReason: "legacy-data-not-found" };
   }
 
-  if (!(await pathExists(legacyDataDir))) {
-    return {
-      migratedEntries: [],
-      skippedReason: "legacy-data-not-found",
-    };
+  const candidates = (await readdir(legacyDir, { withFileTypes: true }))
+    .map((e) => e.name)
+    .filter(
+      (name) =>
+        MOVABLE_FILES.has(name) || /^(?:bb|cloudroom)\.db\./u.test(name),
+    )
+    .sort((a, b) => a.localeCompare(b));
+
+  if (candidates.length === 0) {
+    return { migratedEntries: [], skippedReason: "legacy-data-empty" };
   }
 
-  if ((await stat(legacyDataDir)).isDirectory() === false) {
-    return {
-      migratedEntries: [],
-      skippedReason: "legacy-data-not-found",
-    };
-  }
-
-  const entries = await listMigratableLegacyEntries(legacyDataDir);
-  if (entries.length === 0) {
-    return {
-      migratedEntries: [],
-      skippedReason: "legacy-data-empty",
-    };
-  }
-
-  if (await isLegacyDevProcessRunning(legacyDataDir)) {
-    return {
-      migratedEntries: [],
-      skippedReason: "legacy-dev-process-running",
-    };
-  }
-
-  const shouldRemoveTargetDataDirOnRollback = !targetExists;
-  await mkdir(args.config.dataDir, { recursive: true });
-  const migratedEntries: string[] = [];
-  try {
-    for (const entry of entries) {
-      await dependencies.rename(
-        join(legacyDataDir, entry),
-        join(args.config.dataDir, entry),
-      );
-      migratedEntries.push(entry);
+  for (const pidFile of LEGACY_PIDS) {
+    if (await pidAlive(join(legacyDir, "dev-supervisors", pidFile))) {
+      return {
+        migratedEntries: [],
+        skippedReason: "legacy-dev-process-running",
+      };
     }
-  } catch (error) {
-    await rollbackMigratedEntries({
-      entries: migratedEntries,
-      legacyDataDir,
-      removeTargetDataDir: shouldRemoveTargetDataDirOnRollback,
-      targetDataDir: args.config.dataDir,
-    });
-    throw error;
   }
 
-  args.output?.write(
-    `[dev] Migrated legacy dev data into ${args.config.dataDir}: ${formatMigratedEntries(entries)}\n`,
+  await mkdir(targetDir, { recursive: true });
+  const moved: string[] = [];
+  try {
+    for (const entry of candidates) {
+      await move(join(legacyDir, entry), join(targetDir, entry));
+      moved.push(entry);
+    }
+  } catch (err) {
+    for (const entry of [...moved].reverse()) {
+      const dst = join(targetDir, entry);
+      const src = join(legacyDir, entry);
+      if ((await pathExists(dst)) && !(await pathExists(src))) {
+        await rename(dst, src);
+      }
+    }
+    if (
+      !targetPresent &&
+      (await pathExists(targetDir)) &&
+      (await dirEmpty(targetDir))
+    ) {
+      await rmdir(targetDir);
+    }
+    throw err;
+  }
+
+  const summary = candidates
+    .map((entry) => `${LEGACY_FOLDER}/${entry}`)
+    .join(", ");
+  opts.output?.write(
+    `[dev] Migrated legacy dev data into ${targetDir}: ${summary}\n`,
   );
-  return {
-    migratedEntries: entries,
-  };
+  return { migratedEntries: candidates };
 }

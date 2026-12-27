@@ -4,6 +4,7 @@ import type { PromptTextMention, ReasoningLevel } from "@cloudroom/domain";
 import { TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import {
+  Activity,
   createRef,
   useLayoutEffect,
   useRef,
@@ -32,20 +33,20 @@ import {
   getComposerInputLock,
   useComposer,
   useComposerView,
-} from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/composer";
 import {
   getComposerTextEffects,
   useComposerTextEffects,
-} from "@/lib/composer-text-effects";
+} from "@/lib/composer/registry";
 import {
   getPluginThreadRowStatus,
   resetPluginThreadRowStatusesForTest,
-} from "@/lib/plugin-thread-row-status";
+} from "@/lib/plugins/row-status";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginComposerHostProvider,
   type PluginComposerHost,
@@ -55,7 +56,7 @@ import { QueuedEditorTypeaheadLayoutContext } from "@/components/promptbox/queue
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import {
   AUTOMATION_PROMPT_ACTION,
@@ -68,13 +69,14 @@ import {
   promptModelShortcuts,
   arePromptEditorValuesEqual,
   suppressPromptEditorAnchorActivation,
+  type ControlledTypeaheadConfig,
   type PromptBoxAction,
   type PromptBoxHandle,
   type PromptVoiceConfig,
-  type TypeaheadConfig,
 } from "./PromptBoxInternal";
 import {
   promptMentionClipboardDataAttributes,
+  promptMentionClipboardHtml,
   serializedTextForPromptMentionResource,
 } from "./mentions/prompt-mention-clipboard";
 import { orderPromptMentionSuggestions } from "@/hooks/promptMentionCandidates";
@@ -145,12 +147,12 @@ function buildTypeaheadConfig({
   commandSuggestions = [],
   onCommandQueryChange = () => {},
 }: {
-  mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
+  mentionTriggers?: ControlledTypeaheadConfig["mention"]["triggers"];
   mentionSuggestions?: readonly PromptMentionSuggestion[];
-  onMentionQueryChange?: TypeaheadConfig["mention"]["onQueryChange"];
-  commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
+  onMentionQueryChange?: ControlledTypeaheadConfig["mention"]["onQueryChange"];
+  commandSuggestions?: ControlledTypeaheadConfig["command"]["suggestions"];
   onCommandQueryChange?: (query: string | null) => void;
-} = {}): TypeaheadConfig {
+} = {}): ControlledTypeaheadConfig {
   return {
     mention: {
       triggers: mentionTriggers,
@@ -167,9 +169,6 @@ function buildTypeaheadConfig({
       suggestions: commandSuggestions,
       isLoading: false,
       isError: false,
-      hasMore: false,
-      isLoadingMore: false,
-      loadMore: () => {},
       onQueryChange: onCommandQueryChange,
     },
   };
@@ -275,13 +274,13 @@ function renderPromptBox(
   initialValue: string,
   options: {
     initialMentionRanges?: PromptTextMention[];
-    mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
+    mentionTriggers?: ControlledTypeaheadConfig["mention"]["triggers"];
     mentionSuggestions?: readonly PromptMentionSuggestion[];
-    commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
+    commandSuggestions?: ControlledTypeaheadConfig["command"]["suggestions"];
     reasoning?: PromptBoxProps["reasoning"];
     fastMode?: PromptBoxProps["fastMode"];
     modelShortcuts?: PromptBoxProps["modelShortcuts"];
-    commandOverrides?: Partial<TypeaheadConfig["command"]>;
+    commandOverrides?: Partial<ControlledTypeaheadConfig["command"]>;
     onAttachFiles?: (files: File[]) => Promise<void> | void;
   } = {},
 ) {
@@ -610,6 +609,36 @@ describe("PromptBoxInternal controlled value sync", () => {
         ],
       }),
     ).toBe(false);
+  });
+
+  it("keeps recent edits and the same editor alive across Activity hide/show", async () => {
+    // Switching threads hides the old one in <Activity>; the editor stays alive
+    // instead of being destroyed and rebuilt on every switch.
+    const promptBoxRef = createRef<PromptBoxHandle>();
+    function Harness({ hidden }: { hidden: boolean }) {
+      const [value, setValue] = useState("older draft");
+      return (
+        <Activity mode={hidden ? "hidden" : "visible"}>
+          <PromptBoxInternal
+            {...createPromptBoxProps({ value, promptBoxRef })}
+            onChange={setValue}
+          />
+        </Activity>
+      );
+    }
+    const view = render(<Harness hidden={false} />);
+    const initialEditorEl = getPromptEditorElement();
+    await focusPromptEnd(promptBoxRef);
+    await act(async () =>
+      promptBoxRef.current?.insertTextAtCursor(" plus edits"),
+    );
+    view.rerender(<Harness hidden />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    view.rerender(<Harness hidden={false} />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+    expect(getPromptEditorElement()).toBe(initialEditorEl);
+    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
   });
 
   it("suppresses and restores plugin customizations without remounting the editor", () => {
@@ -1000,7 +1029,7 @@ describe("PromptBoxInternal controlled value sync", () => {
         expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
       );
       expect(screen.queryByText("Tab to accept")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Tap to use" }));
+      fireEvent.click(screen.getByRole("button", { name: "Space to accept" }));
 
       await waitFor(() =>
         expect(getPromptEditorElement().textContent).toBe("Run the tests"),
@@ -1026,7 +1055,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       expect(
         screen.queryByRole("button", { name: "Tab to accept" }),
       ).toBeNull();
-      expect(screen.queryByText("Tap to use")).toBeNull();
+      expect(screen.queryByText("Space to accept")).toBeNull();
     } finally {
       restoreMatchMedia();
     }
@@ -4241,6 +4270,35 @@ describe("PromptBoxInternal prompt actions", () => {
     );
   });
 
+  it("pastes a copied thread mention as a pill with a trailing space even when its title starts with >", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const resource = {
+      kind: "thread" as const,
+      threadId: "thr_copy",
+      projectId: "proj_copy",
+      label: '> Fix "bugs" & <b>stuff</b>',
+    };
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({
+      html: promptMentionClipboardHtml(resource),
+      plainText: resource.label,
+    });
+
+    await waitFor(() =>
+      expect(latestChange(changes)?.mentions).toEqual([
+        { start: 0, end: "@thread:thr_copy".length, resource },
+      ]),
+    );
+    expect(latestValue(changes)).toBe("@thread:thr_copy ");
+    expect(getPromptEditorElement().querySelector("blockquote")).toBeNull();
+    expect(
+      getPromptEditorElement().querySelector(
+        '[data-prompt-mention-serialized-text="@thread:thr_copy"]',
+      )?.textContent,
+    ).toBe(resource.label);
+  });
+
   it("opens the file picker from the prompt actions menu", async () => {
     const onAttachFiles = vi.fn();
     render(
@@ -4759,9 +4817,6 @@ describe("PromptBoxInternal command typeahead submit", () => {
               suggestions: [suggestion],
               isLoading: false,
               isError: false,
-              hasMore: false,
-              isLoadingMore: false,
-              loadMore: () => {},
               onQueryChange: () => {},
             },
           }}
@@ -4844,6 +4899,72 @@ describe("PromptBoxInternal command typeahead submit", () => {
     await act(async () => {});
 
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("auto-chips /swarm on Space only outside quotes, code, and blockquotes", async () => {
+    const swarmSuggestion: ProviderCommandSuggestion = {
+      kind: "command",
+      name: "swarm",
+      source: "command",
+      origin: "builtin",
+      description: "Run a team of agents on one task",
+      argumentHint: "<task>",
+      pluginId: "swarm",
+    };
+
+    for (const ignored of [
+      'Explain "run /swarm',
+      "Explain `run /swarm",
+      "```\n/swarm",
+      "> /swarm",
+    ]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, ignored, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    // Inside a Tiptap blockquote node.
+    {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await focusPromptEnd(promptBoxRef);
+      const editor = getPromptEditorElement();
+      await act(async () => {
+        fireEvent.paste(editor, {
+          clipboardData: {
+            getData: (type: string) =>
+              type === "text/html" ? "<blockquote><p>/swarm</p></blockquote>" : "/swarm",
+            files: [],
+            items: [],
+            types: ["text/html", "text/plain"],
+          },
+        });
+      });
+      await act(async () => {});
+      await act(async () => {
+        fireEvent.keyDown(editor, { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    for (const intentional of ["/swarm", "run /swarm", "don't skip /swarm"]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, intentional, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions).toMatchObject([
+        { resource: { kind: "command", name: "swarm", origin: "builtin" } },
+      ]);
+      cleanup();
+    }
   });
 });
 
@@ -4984,6 +5105,104 @@ describe("PromptBoxInternal reasoning commands", () => {
     rerender(<PromptBoxInternal {...props} />);
     await waitFor(() => expect(screen.queryByText("Reasoning")).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { draft: "do this /h", expected: "high" as const },
+    { draft: "do this /hi", expected: "high" as const },
+    { draft: "/x", expected: "xhigh" as const },
+  ])(
+    "keeps $draft selecting $expected reasoning on Enter over catalog commands",
+    async ({ draft, expected }) => {
+      const onChange = vi.fn();
+      const onToggleFast = vi.fn();
+      const { promptBoxRef, onSubmit } = renderPromptBox(draft, {
+        reasoning: { value: "medium", options, onChange },
+        fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+        commandOverrides: {
+          catalog: [
+            {
+              kind: "command",
+              name: "rename",
+              source: "skill",
+              origin: "user",
+              description: "Rename the current thread",
+              argumentHint: null,
+            },
+            {
+              kind: "command",
+              name: "release",
+              source: "skill",
+              origin: "user",
+              description: "Release Cloudroom",
+              argumentHint: null,
+            },
+          ],
+        },
+      });
+      await focusPromptEnd(promptBoxRef);
+      await screen.findByText("Reasoning");
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      await waitFor(() => expect(onChange).toHaveBeenCalledWith(expected));
+      expect(onToggleFast).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps /f toggling fast mode and mid-sentence /re or /rename inserting the user skill", async () => {
+    const onChange = vi.fn();
+    const onToggleFast = vi.fn();
+    const catalog: ProviderCommandSuggestion[] = [
+      {
+        kind: "command",
+        name: "rename",
+        source: "skill",
+        origin: "user",
+        description: "Rename the current thread",
+        argumentHint: null,
+      },
+      {
+        kind: "command",
+        name: "release",
+        source: "skill",
+        origin: "user",
+        description: "Release Cloudroom",
+        argumentHint: null,
+      },
+    ];
+
+    const fastRun = renderPromptBox("/f", {
+      reasoning: { value: "medium", options, onChange },
+      fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+      commandOverrides: { catalog },
+    });
+    await focusPromptEnd(fastRun.promptBoxRef);
+    await screen.findByText("Fast mode");
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    await waitFor(() => expect(onToggleFast).toHaveBeenCalledTimes(1));
+    expect(fastRun.onSubmit).not.toHaveBeenCalled();
+    cleanup();
+
+    for (const draft of ["also run /re", "also run /rename"]) {
+      const skillRun = renderPromptBox(draft, {
+        reasoning: { value: "medium", options, onChange },
+        fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+        commandOverrides: { catalog },
+      });
+      await focusPromptEnd(skillRun.promptBoxRef);
+      await screen.findByText("Skills");
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      await waitFor(() =>
+        expect(latestValue(skillRun.changes)).toBe("also run /rename "),
+      );
+      expect(latestChange(skillRun.changes)?.mentions[0]?.resource).toMatchObject({
+        kind: "command",
+        source: "skill",
+        name: "rename",
+      });
+      expect(skillRun.onSubmit).not.toHaveBeenCalled();
+      cleanup();
+    }
   });
 });
 

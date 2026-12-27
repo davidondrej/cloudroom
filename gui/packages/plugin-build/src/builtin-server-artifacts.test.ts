@@ -57,7 +57,7 @@ describe("builtin server artifacts", () => {
       const bundle = await readFile(built.jsPath, "utf8");
       expect(
         bundledSdkSpecifiers(bundle).filter(
-          (specifier) => specifier !== "@get-bb/plugin-sdk",
+          (specifier) => specifier !== "@cloudroom/plugin-sdk",
         ),
       ).toEqual([]);
 
@@ -98,7 +98,7 @@ describe("builtin server artifacts", () => {
       const bundle = await readFile(built.jsPath, "utf8");
       expect(
         bundledSdkSpecifiers(bundle).filter(
-          (specifier) => specifier !== "@get-bb/plugin-sdk",
+          (specifier) => specifier !== "@cloudroom/plugin-sdk",
         ),
       ).toEqual([]);
     },

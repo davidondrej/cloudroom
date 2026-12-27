@@ -1,7 +1,7 @@
 export const DEFAULT_RECONNECT_BASE_DELAY_MS = 1_000;
 export const DEFAULT_MAX_RECONNECT_DELAY_MS = 10_000;
 const DEFAULT_STABLE_CONNECTION_MS = 10_000;
-/** Spreads the first redial, so every Mac does not dial in the same instant after a relay deploy. */
+/** Spreads immediate reconnects after a relay restart so clients do not stampede together. */
 const FIRST_REDIAL_JITTER_MS = 250;
 
 export interface ReconnectBackoffOptions {
@@ -11,10 +11,11 @@ export interface ReconnectBackoffOptions {
 }
 
 export class ReconnectBackoff {
-  private attempt = 0;
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly stableConnectionMs: number;
+  /** Exponent for the next failure delay: starts at 1 (2x base) and resets to 0 (1x base) after a stable session drops. */
+  private nextShift = 1;
 
   constructor(options: ReconnectBackoffOptions = {}) {
     this.baseDelayMs = options.baseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
@@ -24,18 +25,22 @@ export class ReconnectBackoff {
   }
 
   reset(): void {
-    this.attempt = 0;
+    this.nextShift = 1;
   }
 
   nextDelayAfterClose(stableMs: number): number {
     if (stableMs > this.stableConnectionMs) {
-      // A connection that worked just dropped: most drops are a blip, so dial again at once. The next tries wait 1, 2, 4... times the base.
-      this.attempt = -1;
-      return Math.floor(
-        Math.random() * Math.min(FIRST_REDIAL_JITTER_MS, this.baseDelayMs),
-      );
+      this.nextShift = 0;
+      const jitterWindow = Math.min(FIRST_REDIAL_JITTER_MS, this.baseDelayMs);
+      return Math.floor(Math.random() * jitterWindow);
     }
-    this.attempt += 1;
-    return Math.min(this.baseDelayMs * 2 ** this.attempt, this.maxDelayMs);
+    const delay = Math.min(
+      this.baseDelayMs * 2 ** this.nextShift,
+      this.maxDelayMs,
+    );
+    if (delay < this.maxDelayMs) {
+      this.nextShift += 1;
+    }
+    return delay;
   }
 }

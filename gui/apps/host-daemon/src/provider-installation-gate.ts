@@ -1,4 +1,5 @@
 import { bridgeLaunchProcessKey } from "@cloudroom/agent-runtime";
+import { cliChangedAt } from "@cloudroom/process-utils";
 import type { HostDaemonBridgeLaunch } from "@cloudroom/host-daemon-contract";
 import type {
   ProviderInstallationRequirement,
@@ -28,6 +29,13 @@ export interface ProviderInstallationGate {
     signal?: AbortSignal,
     onFallback?: (error: unknown) => void,
   ): Promise<ProviderInstallationStatus>;
+  /** A status read: shares the probe and a passing answer like run(), but a
+   *  failed probe fails the read instead of answering from an older one. */
+  read(
+    key: string,
+    probe: () => Promise<ProviderInstallationStatus>,
+    signal: AbortSignal,
+  ): Promise<ProviderInstallationStatus>;
 }
 
 interface CreateProviderInstallationGateOptions {
@@ -38,6 +46,8 @@ interface CreateProviderInstallationGateOptions {
 
 interface SettledEntry {
   expiresAt: number;
+  /** When its probe started, in wall-clock time like the CLI file's own times (`now` can be a test clock). */
+  probedAt: number;
   status: ProviderInstallationStatus;
 }
 
@@ -87,6 +97,7 @@ export function createProviderInstallationGate({
     attempt: number,
     status: ProviderInstallationStatus,
     interrupted: boolean,
+    probedAt: number,
   ): ProviderInstallationStatus {
     const newest = answeredByKey.get(key);
     if (
@@ -96,15 +107,19 @@ export function createProviderInstallationGate({
       return newest?.status ?? status;
     }
     answeredByKey.set(key, { attempt, status });
-    const passed =
-      (status.installed || status.minimumSupportedVersion === null) &&
-      !status.versionUnsupported;
+    // A missing CLI is checked again each time: the user may install it in a
+    // terminal and expect Cloudroom to notice (#2670).
+    const passed = status.installed && !status.versionUnsupported;
     if (!passed) {
       settledByKey.delete(key);
     } else if (!interrupted) {
       const settledAt = now();
       pruneExpired(settledAt);
-      settledByKey.set(key, { status, expiresAt: settledAt + ttlMs });
+      settledByKey.set(key, {
+        status,
+        expiresAt: settledAt + ttlMs,
+        probedAt,
+      });
     }
     return status;
   }
@@ -115,7 +130,13 @@ export function createProviderInstallationGate({
   ): ProbeOperation {
     const settled = settledByKey.get(key);
     if (settled !== undefined) {
-      if (settled.expiresAt > now()) {
+      // A CLI upgraded in a terminal is checked again at once (#5223).
+      const path = settled.status.executablePath;
+      const changedAt = path === null ? null : cliChangedAt(path);
+      if (
+        settled.expiresAt > now() &&
+        (changedAt === null || changedAt <= settled.probedAt)
+      ) {
         return { promise: Promise.resolve(settled.status), waiting: 0 };
       }
       settledByKey.delete(key);
@@ -130,10 +151,17 @@ export function createProviderInstallationGate({
     const attempt = async (): Promise<ProviderInstallationStatus> => {
       const startedGeneration = generation;
       const attemptNumber = ++attempts;
+      const probedAt = Date.now();
       try {
         const status = await probe();
         const interrupted = startedGeneration !== generation;
-        const newest = record(key, attemptNumber, status, interrupted);
+        const newest = record(
+          key,
+          attemptNumber,
+          status,
+          interrupted,
+          probedAt,
+        );
         if (!interrupted || operation.waiting === 0) {
           return newest;
         }
@@ -188,6 +216,21 @@ export function createProviderInstallationGate({
         if (answered !== undefined) {
           onFallback?.(error);
           return answered.status;
+        }
+        throw error;
+      } finally {
+        operation.waiting -= 1;
+      }
+    },
+    async read(key, probe, signal) {
+      const operation = share(key, probe);
+      operation.waiting += 1;
+      try {
+        return await untilAborted(operation.promise, signal);
+      } catch (error) {
+        // Like run(): a read that gives up releases a stalled probe.
+        if (signal.aborted && pendingByKey.get(key) === operation) {
+          pendingByKey.delete(key);
         }
         throw error;
       } finally {

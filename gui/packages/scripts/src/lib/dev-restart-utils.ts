@@ -2,43 +2,34 @@ import { join } from "node:path";
 import { resolveCurrentDevInstanceConfig } from "@cloudroom/config/runtime";
 import { repoRoot } from "./script-entry.js";
 
-interface TurboBuildCommand {
-  args: string[];
+const TURBO_BUILD_BASE = [
+  "exec",
+  "turbo",
+  "run",
+  "build",
+  "--no-daemon",
+  "--no-update-notifier",
+  "--ui",
+  "stream",
+  "--output-logs",
+  "errors-only",
+] as const;
+
+export function createTurboBuildCommand(filters: string[]): {
   command: string;
-}
-
-export function createTurboBuildCommand(filters: string[]): TurboBuildCommand {
-  const args = [
-    "exec",
-    "turbo",
-    "run",
-    "build",
-    "--no-daemon",
-    "--no-update-notifier",
-    "--ui",
-    "stream",
-    "--output-logs",
-    "errors-only",
-  ];
-
-  for (const filter of filters) {
-    args.push("--filter", filter);
-  }
-
+  args: string[];
+} {
   return {
-    args,
     command: "pnpm",
+    args: [...TURBO_BUILD_BASE, ...filters.flatMap((f) => ["--filter", f])],
   };
 }
 
-export function resolveDevDataDir(): string {
-  return resolveCurrentDevInstanceConfig(repoRoot).dataDir;
-}
+export const resolveDevDataDir = (): string =>
+  resolveCurrentDevInstanceConfig(repoRoot).dataDir;
 
-export function resolveDevHostDaemonPort(): number {
-  return resolveCurrentDevInstanceConfig(repoRoot).ports.hostDaemonPort;
-}
+export const resolveDevHostDaemonPort = (): number =>
+  resolveCurrentDevInstanceConfig(repoRoot).ports.hostDaemonPort;
 
-export function resolveSupervisorPidPath(serviceName: string): string {
-  return join(resolveDevDataDir(), "dev-supervisors", `${serviceName}.pid`);
-}
+export const resolveSupervisorPidPath = (service: string): string =>
+  join(resolveDevDataDir(), "dev-supervisors", `${service}.pid`);

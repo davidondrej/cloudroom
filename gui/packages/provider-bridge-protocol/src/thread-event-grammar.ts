@@ -12,8 +12,6 @@ export const ITEM_STREAMING_EVENT_TYPES = new Set<ThreadEvent["type"]>([
   "item/toolCall/progress",
 ]);
 
-const MAX_ITEM_IDS_PER_THREAD = 512;
-
 export const THREAD_EVENT_GRAMMAR_RULES = {
   itemOpensBeforeDelta: "item/opens-before-delta",
   itemSettlesOnce: "item/settles-once",
@@ -29,134 +27,98 @@ export type ThreadEventGrammarResult =
   | { kind: "ok" }
   | { kind: "violation"; rule: ThreadEventGrammarRule; reason: string };
 
-const OK: ThreadEventGrammarResult = { kind: "ok" };
+const ITEM_HISTORY_LIMIT = 512;
+const OK_VERDICT: ThreadEventGrammarResult = { kind: "ok" };
 
-interface ThreadGrammarState {
-  openItemIds: Set<string>;
-  settledItemIds: Set<string>;
-  startedTurnIds: Set<string>;
-  completedTurnIds: Set<string>;
+class BoundedIdSet {
+  readonly #values = new Set<string>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  contains(value: string): boolean {
+    return this.#values.has(value);
+  }
+
+  insert(value: string): void {
+    this.#values.add(value);
+    if (this.#values.size <= this.maxEntries) return;
+    const oldest = this.#values.values().next();
+    if (!oldest.done) {
+      this.#values.delete(oldest.value);
+    }
+  }
+
+  remove(value: string): void {
+    this.#values.delete(value);
+  }
 }
 
-export class ThreadEventGrammar {
-  readonly #byThreadId = new Map<string, ThreadGrammarState>();
+class ThreadLedger {
+  readonly openItems = new BoundedIdSet(ITEM_HISTORY_LIMIT);
+  readonly settledItems = new BoundedIdSet(ITEM_HISTORY_LIMIT);
+  readonly turnPhase = new Map<string, "open" | "completed">();
 
-  clear(): void {
-    this.#byThreadId.clear();
-  }
-
-  clearThread(threadId: string): void {
-    this.#byThreadId.delete(threadId);
-  }
-
-  observe(event: ThreadEvent): ThreadEventGrammarResult {
-    const state = this.#stateFor(event.threadId);
-    switch (event.type) {
-      case "turn/started": {
-        const turnId = turnIdOf(event);
-        if (turnId === undefined) {
-          return OK;
-        }
-        if (state.completedTurnIds.has(turnId)) {
-          return violation(
-            THREAD_EVENT_GRAMMAR_RULES.turnStartsOnce,
-            `turn/started for turn "${turnId}", which already completed`,
-          );
-        }
-        if (state.startedTurnIds.has(turnId)) {
-          return violation(
-            THREAD_EVENT_GRAMMAR_RULES.turnStartsOnce,
-            `turn/started for turn "${turnId}", which is already open`,
-          );
-        }
-        state.startedTurnIds.add(turnId);
-        return OK;
-      }
-      case "turn/completed": {
-        const turnId = turnIdOf(event);
-        if (turnId === undefined) {
-          return OK;
-        }
-        if (state.completedTurnIds.has(turnId)) {
-          return violation(
-            THREAD_EVENT_GRAMMAR_RULES.turnSettlesOnce,
-            `turn/completed for turn "${turnId}", which already completed`,
-          );
-        }
-        if (!state.startedTurnIds.has(turnId)) {
-          return violation(
-            THREAD_EVENT_GRAMMAR_RULES.turnKnown,
-            `turn/completed for turn "${turnId}", which never started`,
-          );
-        }
-        state.startedTurnIds.delete(turnId);
-        state.completedTurnIds.add(turnId);
-        return OK;
-      }
-      case "item/started": {
-        state.openItemIds.add(event.item.id);
-        state.settledItemIds.delete(event.item.id);
-        trim(state.openItemIds);
-        return OK;
-      }
-      case "item/completed":
-      case "item/backgroundTask/completed":
-      case "item/delegation/completed": {
-        const itemId = event.item.id;
-        if (state.settledItemIds.has(itemId)) {
-          return violation(
-            THREAD_EVENT_GRAMMAR_RULES.itemSettlesOnce,
-            `${event.type} for item "${itemId}", which already settled`,
-          );
-        }
-        state.openItemIds.delete(itemId);
-        state.settledItemIds.add(itemId);
-        trim(state.settledItemIds);
-        return OK;
-      }
-      case "item/backgroundTask/progress":
-      case "item/delegation/progress": {
-        return this.#checkOpenItem(state, event.type, event.item.id);
-      }
-      default: {
-        if (!ITEM_STREAMING_EVENT_TYPES.has(event.type)) {
-          return OK;
-        }
-        if (!("itemId" in event) || typeof event.itemId !== "string") {
-          return OK;
-        }
-        return this.#checkOpenItem(state, event.type, event.itemId);
-      }
+  recordTurnStart(turnId: string): ThreadEventGrammarResult {
+    const phase = this.turnPhase.get(turnId);
+    if (phase === "completed") {
+      return violation(
+        THREAD_EVENT_GRAMMAR_RULES.turnStartsOnce,
+        `turn/started for turn "${turnId}", which already completed`,
+      );
     }
+    if (phase === "open") {
+      return violation(
+        THREAD_EVENT_GRAMMAR_RULES.turnStartsOnce,
+        `turn/started for turn "${turnId}", which is already open`,
+      );
+    }
+    this.turnPhase.set(turnId, "open");
+    return OK_VERDICT;
   }
 
-  #checkOpenItem(
-    state: ThreadGrammarState,
-    eventType: string,
-    itemId: string,
-  ): ThreadEventGrammarResult {
-    if (state.openItemIds.has(itemId)) {
-      return OK;
+  recordTurnEnd(turnId: string): ThreadEventGrammarResult {
+    const phase = this.turnPhase.get(turnId);
+    if (phase === "completed") {
+      return violation(
+        THREAD_EVENT_GRAMMAR_RULES.turnSettlesOnce,
+        `turn/completed for turn "${turnId}", which already completed`,
+      );
     }
-    return violation(
-      THREAD_EVENT_GRAMMAR_RULES.itemOpensBeforeDelta,
-      `${eventType} for item "${itemId}" arrived before item/started`,
-    );
+    if (phase !== "open") {
+      return violation(
+        THREAD_EVENT_GRAMMAR_RULES.turnKnown,
+        `turn/completed for turn "${turnId}", which never started`,
+      );
+    }
+    this.turnPhase.set(turnId, "completed");
+    return OK_VERDICT;
   }
 
-  #stateFor(threadId: string): ThreadGrammarState {
-    const existing = this.#byThreadId.get(threadId);
-    if (existing !== undefined) {
-      return existing;
+  markItemOpen(itemId: string): ThreadEventGrammarResult {
+    this.settledItems.remove(itemId);
+    this.openItems.insert(itemId);
+    return OK_VERDICT;
+  }
+
+  markItemSettled(eventType: string, itemId: string): ThreadEventGrammarResult {
+    if (this.settledItems.contains(itemId)) {
+      return violation(
+        THREAD_EVENT_GRAMMAR_RULES.itemSettlesOnce,
+        `${eventType} for item "${itemId}", which already settled`,
+      );
     }
-    const created: ThreadGrammarState = {
-      openItemIds: new Set(),
-      settledItemIds: new Set(),
-      startedTurnIds: new Set(),
-      completedTurnIds: new Set(),
-    };
-    this.#byThreadId.set(threadId, created);
-    return created;
+    this.openItems.remove(itemId);
+    this.settledItems.insert(itemId);
+    return OK_VERDICT;
+  }
+
+  verifyItemOpen(eventType: string, itemId: string): ThreadEventGrammarResult {
+    return this.openItems.contains(itemId)
+      ? OK_VERDICT
+      : violation(
+          THREAD_EVENT_GRAMMAR_RULES.itemOpensBeforeDelta,
+          `${eventType} for item "${itemId}" arrived before item/started`,
+        );
   }
 }
 
@@ -167,16 +129,78 @@ function violation(
   return { kind: "violation", rule, reason };
 }
 
-function turnIdOf(event: ThreadEvent): string | undefined {
+function scopeTurnId(event: ThreadEvent): string | undefined {
   return "scope" in event ? getThreadEventScopeTurnId(event.scope) : undefined;
 }
 
-function trim(itemIds: Set<string>): void {
-  while (itemIds.size > MAX_ITEM_IDS_PER_THREAD) {
-    const oldest = itemIds.values().next();
-    if (oldest.done === true) {
-      return;
+function extractTargetItemId(event: ThreadEvent): string | undefined {
+  if ("item" in event && event.item && typeof event.item.id === "string") {
+    return event.item.id;
+  }
+  if ("itemId" in event && typeof event.itemId === "string") {
+    return event.itemId;
+  }
+  return undefined;
+}
+
+const ITEM_SETTLING_EVENTS = new Set<ThreadEvent["type"]>([
+  "item/completed",
+  "item/backgroundTask/completed",
+  "item/delegation/completed",
+]);
+
+const ITEM_PROGRESS_EVENTS = new Set<ThreadEvent["type"]>([
+  "item/backgroundTask/progress",
+  "item/delegation/progress",
+]);
+
+export class ThreadEventGrammar {
+  readonly #ledgers = new Map<string, ThreadLedger>();
+
+  clear(): void {
+    this.#ledgers.clear();
+  }
+
+  clearThread(threadId: string): void {
+    this.#ledgers.delete(threadId);
+  }
+
+  observe(event: ThreadEvent): ThreadEventGrammarResult {
+    const ledger = this.#ledgerFor(event.threadId);
+    const kind = event.type;
+
+    if (kind === "turn/started" || kind === "turn/completed") {
+      const turnId = scopeTurnId(event);
+      if (turnId === undefined) return OK_VERDICT;
+      return kind === "turn/started"
+        ? ledger.recordTurnStart(turnId)
+        : ledger.recordTurnEnd(turnId);
     }
-    itemIds.delete(oldest.value);
+
+    const itemId = extractTargetItemId(event);
+    if (itemId === undefined) return OK_VERDICT;
+
+    if (kind === "item/started") {
+      return ledger.markItemOpen(itemId);
+    }
+    if (ITEM_SETTLING_EVENTS.has(kind)) {
+      return ledger.markItemSettled(kind, itemId);
+    }
+    if (
+      ITEM_PROGRESS_EVENTS.has(kind) ||
+      ITEM_STREAMING_EVENT_TYPES.has(kind)
+    ) {
+      return ledger.verifyItemOpen(kind, itemId);
+    }
+
+    return OK_VERDICT;
+  }
+
+  #ledgerFor(threadId: string): ThreadLedger {
+    const existing = this.#ledgers.get(threadId);
+    if (existing !== undefined) return existing;
+    const created = new ThreadLedger();
+    this.#ledgers.set(threadId, created);
+    return created;
   }
 }

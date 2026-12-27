@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginCliContext } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 const hostSchema = z.object({ id: z.string().min(1), name: z.string().min(1) });
@@ -36,7 +36,7 @@ function isNotFoundError(error: unknown): boolean {
 }
 
 export class ShareHostResolver {
-  constructor(private readonly getSdk: () => BbPluginApi["sdk"]) {}
+  constructor(private readonly getSdk: () => RoomPluginApi["sdk"]) {}
 
   async serverHost(): Promise<ShareHost> {
     return this.byId(await this.serverHostId(), true);

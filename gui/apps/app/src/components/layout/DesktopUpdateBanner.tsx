@@ -13,11 +13,12 @@ import {
 import { useHostDesktopUpdate } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { rawStringLocalStorage } from "@/lib/browser-storage";
+import { rawStringLocalStorage } from "@/lib/settings/storage";
 import { useCard } from "@/lib/popups";
-import { localHostStatusAtom } from "@/lib/system-config-atoms";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
+import { observeSharedResize } from "@/lib/shell/resize-observer";
+import { localHostStatusAtom } from "@/lib/settings/system-config";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { useAsyncAtomValue } from "@/lib/settings/async-atom";
 
 const DISMISSED_VERSION_KEY = "cloudroom.update-banner.dismissed-version";
 const DISMISSED_AT_KEY = "cloudroom.update-banner.dismissed-at";
@@ -34,9 +35,11 @@ export const BANNER_CLASS = "app-banner";
 
 // Window-pinned controls (e.g. the home right-panel toggle) read this to sit below the banners.
 const shownBanners = new Set<HTMLDivElement>();
-function publishBannersHeight() {
+function bannersHeight() {
+  return [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
+}
+function publishBannersHeight(height = bannersHeight()) {
   const style = document.documentElement.style;
-  const height = [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
   if (shownBanners.size) style.setProperty(HEIGHT_VAR, `${height}px`);
   else style.removeProperty(HEIGHT_VAR);
 }
@@ -45,7 +48,11 @@ export function publishBannerHeight(element: HTMLDivElement | null) {
   if (!element) return;
   shownBanners.add(element);
   publishBannersHeight();
+  // The renewal notice wraps in narrow windows and shrinks when payment succeeds.
+  const stop = typeof ResizeObserver === "undefined" ? undefined
+    : observeSharedResize(element, { read: bannersHeight, write: publishBannersHeight });
   return () => {
+    stop?.();
     shownBanners.delete(element);
     publishBannersHeight();
   };
@@ -199,41 +206,44 @@ export function DesktopUpdateBanner() {
       role="status"
       data-testid="desktop-update-banner"
       className={cn(
-        "flex shrink-0 items-center gap-3 px-4 py-2 text-sm",
+        "relative flex h-9 shrink-0 items-center justify-center gap-3 px-11 text-sm",
         BANNER_CLASS,
       )}
     >
-      <Icon name="Download" className="size-4 shrink-0 text-primary" />
-      <span className="min-w-0 flex-1 truncate">
-        {failed ? (
-          <>
-            <strong>The last update didn't install.</strong>{" "}
-            {ready ? "Restart to try again, or download" : "Download"} the new
-            version from the website.
-          </>
-        ) : ready ? (
-          <>
-            <strong>A new version of Cloudroom is ready.</strong> Restart to
-            update.{" "}
-            {desktopInfo?.installNeedsPassword
-              ? "Enter your Mac password once, and future updates install by themselves."
-              : "Running agents resume automatically."}
-          </>
-        ) : desktopInfo?.installNeedsMove ? (
-          <>
-            <strong>Cloudroom {version} is available.</strong> Move Cloudroom
-            to your Applications folder and open it from there, so it can
-            update itself.
-          </>
-        ) : (
-          <>
-            <strong>Cloudroom {version} is available.</strong> You have{" "}
-            {desktopInfo?.version}. Download it to get the latest fixes.
-          </>
-        )}
+      <span
+        aria-hidden
+        className="size-1.5 shrink-0 rounded-full bg-primary shadow-[0_0_0_3px_color-mix(in_oklab,var(--primary)_18%,transparent)]"
+      />
+      <span className="min-w-0 truncate">
+        <strong className="font-semibold text-foreground">
+          {failed
+            ? "Update didn't install"
+            : ready
+              ? "Update ready"
+              : `Cloudroom ${version} is available`}
+        </strong>
+        <span>
+          {" · "}
+          {failed
+            ? ready
+              ? "Restart to try again, or download it."
+              : "Download it from the website."
+            : ready
+              ? desktopInfo?.installNeedsPassword
+                ? "Enter your Mac password once, then updates install by themselves."
+                : "Running agents resume automatically."
+              : desktopInfo?.installNeedsMove
+                ? "Move Cloudroom to Applications, then reopen it there."
+                : `You have ${desktopInfo?.version}.`}
+        </span>
       </span>
       {ready ? (
-        <Button size="sm" disabled={restarting} onClick={restart}>
+        <Button
+          size="sm"
+          className="h-6 px-2.5 font-semibold"
+          disabled={restarting}
+          onClick={restart}
+        >
           {!restarting
             ? "Restart to update"
             : desktopInfo?.installNeedsPassword
@@ -244,6 +254,7 @@ export function DesktopUpdateBanner() {
       {!ready || failed ? (
         <Button
           size="sm"
+          className="h-6 px-2.5 font-semibold"
           variant={ready ? "outline" : "default"}
           onClick={download}
         >
@@ -254,9 +265,10 @@ export function DesktopUpdateBanner() {
         size="icon"
         variant="ghost"
         aria-label="Dismiss update notice"
+        className="absolute right-2 size-6 text-muted-foreground hover:text-foreground [&_[data-icon-root]]:size-3.5"
         onClick={dismiss}
       >
-        <Icon name="X" className="size-4" />
+        <Icon name="X" />
       </Button>
     </div>
   );
@@ -290,7 +302,7 @@ export function DesktopUpdateCard({ attached }: { attached: boolean }) {
     <PromptStackCard
       ariaLabel="Update Cloudroom"
       className={cn(
-        "mx-3 overflow-hidden rounded-xl border-primary/40 bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
+        "mx-3 overflow-hidden rounded-xl border-border bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
         attached && PROMPT_STACK_ON_INPUT_CLASS,
       )}
     >

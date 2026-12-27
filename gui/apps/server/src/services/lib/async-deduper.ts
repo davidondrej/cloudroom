@@ -6,43 +6,56 @@ export interface AsyncRerunner<TKey> {
   run(key: TKey, task: () => Promise<void>): Promise<void>;
 }
 
+interface LockStore<TKey> {
+  get(key: TKey): Promise<unknown> | undefined;
+  set(key: TKey, value: Promise<unknown>): unknown;
+  delete(key: TKey): unknown;
+}
+
 export function createAsyncDeduper<TKey, TValue>(): AsyncDeduper<TKey, TValue> {
-  const pendingByKey = new Map<TKey, Promise<TValue>>();
+  const inFlight = new Map<TKey, Promise<TValue>>();
 
   return {
     run(key, task) {
-      const pendingTask = pendingByKey.get(key);
-      if (pendingTask) {
-        return pendingTask;
+      const existing = inFlight.get(key);
+      if (existing !== undefined) return existing;
+
+      let pending: Promise<TValue>;
+      try {
+        pending = task();
+      } catch (error) {
+        return Promise.reject(error);
       }
 
-      const startedTask = task().finally(() => {
-        if (pendingByKey.get(key) === startedTask) {
-          pendingByKey.delete(key);
-        }
+      const tracked = pending.finally(() => {
+        if (inFlight.get(key) === tracked) inFlight.delete(key);
       });
-      pendingByKey.set(key, startedTask);
-      return startedTask;
+      inFlight.set(key, tracked);
+      return tracked;
     },
   };
 }
 
 export async function runSerialized<TKey, TValue>(
-  locks: {
-    get(key: TKey): Promise<unknown> | undefined;
-    set(key: TKey, value: Promise<unknown>): unknown;
-    delete(key: TKey): unknown;
-  },
+  locks: LockStore<TKey>,
   key: TKey,
   operation: () => Promise<TValue>,
 ): Promise<TValue> {
-  const previous = locks.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => {}).then(operation);
-  locks.set(key, current);
+  const prior = locks.get(key);
+  const turn =
+    prior === undefined
+      ? Promise.resolve().then(operation)
+      : prior.then(operation, operation);
+  const tail = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  locks.set(key, tail);
+
   try {
-    return await current;
+    return await turn;
   } finally {
-    if (locks.get(key) === current) locks.delete(key);
+    if (locks.get(key) === tail) locks.delete(key);
   }
 }
 
@@ -54,62 +67,61 @@ export function createKeyedLock<TKey>(): <TValue>(
   return (key, operation) => runSerialized(locks, key, operation);
 }
 
+type RerunnerTask = () => Promise<void>;
+
+interface RerunnerSlot {
+  queued: RerunnerTask | null;
+  settled: Promise<void>;
+}
+
+async function drainSlot<TKey>(
+  slots: Map<TKey, RerunnerSlot>,
+  key: TKey,
+  slot: RerunnerSlot,
+  initialTask: RerunnerTask,
+): Promise<void> {
+  let hasError = false;
+  let firstError: unknown;
+  let current: RerunnerTask | null = initialTask;
+
+  while (current !== null) {
+    slot.queued = null;
+    try {
+      await current();
+    } catch (error) {
+      if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
+    }
+    current = slot.queued;
+  }
+
+  if (slots.get(key) === slot) slots.delete(key);
+  if (hasError) throw firstError;
+}
+
 export function createAsyncRerunner<TKey>(): AsyncRerunner<TKey> {
-  type Task = () => Promise<void>;
-  type State = {
-    nextTask: Task | null;
-    promise: Promise<void>;
-  };
-  const pendingByKey = new Map<TKey, State>();
+  const slots = new Map<TKey, RerunnerSlot>();
 
   return {
     run(key, task) {
-      const pending = pendingByKey.get(key);
-      if (pending !== undefined) {
-        pending.nextTask = task;
-        return pending.promise;
+      const existing = slots.get(key);
+      if (existing !== undefined) {
+        existing.queued = task;
+        return existing.settled;
       }
 
-      let resolveCompletion: (() => void) | null = null;
-      let rejectCompletion: ((reason?: unknown) => void) | null = null;
-      const completion = new Promise<void>((resolve, reject) => {
-        resolveCompletion = resolve;
-        rejectCompletion = reject;
+      let begin = (): void => {};
+      const settled = new Promise<void>((resolve, reject) => {
+        begin = () => {
+          void drainSlot(slots, key, slot, task).then(resolve, reject);
+        };
       });
-      if (resolveCompletion === null || rejectCompletion === null) {
-        throw new Error("Failed to create rerunner completion promise");
-      }
-      const state: State = {
-        nextTask: null,
-        promise: completion,
-      };
-      pendingByKey.set(key, state);
-
-      const drain = async (firstTask: Task): Promise<void> => {
-        let failed = false;
-        let firstError: unknown;
-        let nextTask: Task | null = firstTask;
-        while (nextTask !== null) {
-          state.nextTask = null;
-          try {
-            await nextTask();
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              firstError = error;
-            }
-          }
-          nextTask = state.nextTask;
-        }
-        if (pendingByKey.get(key) === state) {
-          pendingByKey.delete(key);
-        }
-        if (failed) {
-          throw firstError;
-        }
-      };
-      void drain(task).then(resolveCompletion, rejectCompletion);
-      return completion;
+      const slot: RerunnerSlot = { queued: null, settled };
+      slots.set(key, slot);
+      begin();
+      return settled;
     },
   };
 }

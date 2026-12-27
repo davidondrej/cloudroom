@@ -276,7 +276,7 @@ describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () =
     expectTypeOf<DeclarationGapsNotLanded>().toBeNever();
   });
 
-  it("§2 the bridge entry point is exported from @get-bb/plugin-sdk/provider-bridge", () => {
+  it("§2 the bridge entry point is exported from @cloudroom/plugin-sdk/provider-bridge", () => {
     expect(typeof providerBridgeSdk.experimental_defineProviderBridge).toBe(
       "function",
     );

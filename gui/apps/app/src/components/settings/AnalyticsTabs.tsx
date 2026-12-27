@@ -10,6 +10,7 @@ import { PromptsSection } from "@/components/settings/PromptsSection";
 import { SkillUsageSection } from "@/components/settings/SkillUsageSection";
 import { SIDEBAR_WORKING_STATUS_COLOR_CLASS } from "@/components/sidebar/sidebarRowClasses";
 import { TokensSection } from "@/components/settings/TokensSection";
+import { TRAJECTORY_QUERY_KEY, TrajectorySection } from "@/components/settings/TrajectorySection";
 import { WrappedButton } from "@/components/Wrapped";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { systemSkillUsageQueryKey, systemUsageAnalyticsQueryKey } from "@/hooks/queries/query-keys";
@@ -23,8 +24,9 @@ const TABS: { id: string; label: string; content: () => ReactNode }[] = [
   { id: "models", label: "Models", content: () => <ModelsSection /> },
   { id: "agent-hours", label: "Agent hours", content: () => <AgentHoursSection /> },
   { id: "prompts", label: "Prompts", content: () => <PromptsSection /> },
+  { id: "trajectory", label: "Trajectory", content: () => <TrajectorySection /> },
 ];
-const QUERY_KEYS: unknown[] = [creditsWaveKey("")[0], systemSkillUsageQueryKey("")[0], systemUsageAnalyticsQueryKey("", "")[0]];
+const QUERY_KEYS: unknown[] = [creditsWaveKey("")[0], systemSkillUsageQueryKey("")[0], systemUsageAnalyticsQueryKey("", "")[0], TRAJECTORY_QUERY_KEY[0]];
 
 export function AnalyticsTabs() {
   const [params, setParams] = useSearchParams();

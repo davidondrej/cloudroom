@@ -85,8 +85,8 @@ describe("codex process topology", () => {
         workspacePath: workspaceDir,
         env: {
           ...record.env,
-          BB_CODEX_BRIDGE_APP_SERVER_COMMAND: process.execPath,
-          BB_CODEX_BRIDGE_APP_SERVER_ARGS: JSON.stringify([
+          ROOM_CODEX_BRIDGE_APP_SERVER_COMMAND: process.execPath,
+          ROOM_CODEX_BRIDGE_APP_SERVER_ARGS: JSON.stringify([
             fakeAppServerPath,
             scriptPath,
           ]),
@@ -389,6 +389,25 @@ describe("codex process topology", () => {
     expect(topology.exited()).toBe(1);
     expect(runtime.listRunningProviders()).toEqual([]);
     expect(topology.bridgeExits).toEqual([{ expected: true }]);
+  }, 30_000);
+
+  it("gives a Codex resume the thread-creation timeout, not the 30 s default (#4370)", async () => {
+    // The bridge waits 3 s for this read, so only a 200 ms limit cuts the resume.
+    const { runtime } = createCodexTopologyRuntime({
+      fakeScript: { configRequirements: "hang" },
+      threadCreationTimeoutMs: 200,
+    });
+    await expect(
+      runtime.resumeThread({
+        environmentId: "env-1",
+        projectId: "p1",
+        providerId: "codex",
+        providerThreadId: "codex-saved-1",
+        threadId: "t1",
+        options: fullRuntimeOptions,
+      }),
+    ).rejects.toThrow(/timed out: thread\/resume/i);
+    expect(runtime.hasThread("t1")).toBe(false);
   }, 30_000);
 
   it("ends the old bridge's app-server when a thread starts again on a new bridge (#1717)", async () => {

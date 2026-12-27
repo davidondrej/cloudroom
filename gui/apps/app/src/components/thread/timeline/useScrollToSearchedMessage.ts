@@ -26,7 +26,7 @@ interface SeqRange {
   max: number;
 }
 
-const FLASH_CLASS_NAME = "bb-search-flash";
+const FLASH_CLASS_NAME = "room-search-flash";
 const FLASH_DURATION_MS = 1700;
 const POST_WINDOW_SETTLE_REVEAL_MS = 800;
 
@@ -248,10 +248,7 @@ export function useScrollToSearchedMessage(
     }
     const selector = `[data-timeline-row-id="${escapeTimelineRowId(targetLeafRow.id)}"]`;
     const renderedTarget = document.querySelector<HTMLElement>(selector);
-    if (
-      renderedTarget === null ||
-      renderedTarget.dataset.timelineWindowedRealized === "false"
-    ) {
+    if (renderedTarget === null) {
       return;
     }
     handledKeyRef.current = location.key;

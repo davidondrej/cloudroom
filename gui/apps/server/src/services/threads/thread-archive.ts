@@ -1,12 +1,9 @@
+import Database from "better-sqlite3";
+import { join } from "node:path";
+import { sweepProviderEnvironment } from "../environments/environment-engine.js";
+import { sweepProviderMachine } from "../machines/provider-orchestration.js";
 import {
-  cancelProviderEnvironmentCreation,
-  sweepProviderEnvironment,
-} from "../environments/environment-engine.js";
-import {
-  removeCreatingMachine,
-  sweepProviderMachine,
-} from "../machines/provider-orchestration.js";
-import {
+  getThread,
   isThreadQueueAutoSendPaused,
   listHiddenSourceThreads,
   listLiveThreadsInEnvironment,
@@ -18,10 +15,6 @@ import type { EnvironmentRow } from "@cloudroom/db";
 import type { Thread } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import {
-  threadEnvironmentUnavailableDetails,
-  throwThreadEnvironmentUnavailable,
-} from "../lib/lifecycle-api-errors.js";
-import {
   pruneThreadEventHistoryBestEffort,
   resetActiveThreadEventPruningState,
 } from "../system/event-pruning.js";
@@ -31,12 +24,15 @@ import {
   dispatchSettledArchivedThreadProviderArchiveCommand,
   releaseFailedThreadRuntimeThenArchive,
   requestActiveRuntimeThreadStopIfNeeded,
+  requestThreadStopForCurrentState,
 } from "./thread-lifecycle.js";
+import { discardHeldChildThreadReport } from "./child-thread-notifications.js";
+import { unconfirmedThreadStops } from "./lifecycle-outcome.js";
+import { tellSendersOfArchivedThreadQueue } from "./queue-drain-failure.js";
 import { archiveThreadAndReleaseChildren } from "./thread-ownership.js";
-import { requireThreadHostCommandEnvironment } from "./thread-command-environment.js";
+import { resolveThreadHostCommandEnvironment } from "./thread-command-environment.js";
+import { cancelAbandonedProviderCreations } from "./thread-environment-providers.js";
 import { scheduleArchivedThreadProcessStop } from "./thread-commands.js";
-import { getThreadProvisionContext } from "./thread-startup-store.js";
-import { isPreStartThreadStatus } from "./thread-status.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { teleports } from "../cloudroom/teleport.js";
 import { binding, commands, queuedPrompts } from "../cloudroom/store.js";
@@ -53,6 +49,8 @@ interface ArchiveThreadWithLifecycleEffectsArgs {
   thread: Pick<Thread, "environmentId" | "id" | "status" | "executionTarget">;
   /** The website already has it archived (#237): only this computer's copy changes. */
   fromWebsite?: boolean;
+  /** Its own agent asked mid-turn (#2880): the runtime stops once that turn ends. */
+  afterTurn?: boolean;
 }
 
 interface ResolveArchiveThreadEnvironmentArgs {
@@ -67,8 +65,12 @@ interface ArchiveThreadAndChildrenArgs {
   parentThread: Thread;
   includeLive?: boolean;
   liveThreadIds?: readonly string[];
+  /** Left open, however the cascade reached them, without counting as live for their parents (#3158). */
+  keepThreadIds?: readonly string[];
   /** The website already has the parent archived (an agent's own archive, #237): only its children go out. */
   websiteHasRoot?: boolean;
+  /** The parent's own agent asked (`room-cli thread archive --self`). */
+  self?: boolean;
   checkOwner?: (owner: string | null | undefined) => void;
 }
 
@@ -82,22 +84,12 @@ export function resolveArchiveThreadEnvironment(
   args: ResolveArchiveThreadEnvironmentArgs,
 ): ArchiveThreadEnvironment | null {
   if (isCloudThread(args.thread)) return null;
-  if (args.thread.environmentId !== null) {
-    return requireThreadHostCommandEnvironment({
-      db: deps.db,
-      thread: args.thread,
-    });
-  }
-  if (
-    isPreStartThreadStatus(args.thread.status) ||
-    args.thread.status === "stopping" ||
-    getThreadProvisionContext(deps.db, args.thread.id) !== null
-  ) {
-    throwThreadEnvironmentUnavailable(
-      threadEnvironmentUnavailableDetails("never_attached", null),
-    );
-  }
-  return null;
+  // A thread still setting up has no environment yet. Archive overrides its setup (ADR 0112, #3496): the
+  // creation is cancelled below, and an archived thread never starts.
+  return resolveThreadHostCommandEnvironment({
+    db: deps.db,
+    thread: args.thread,
+  });
 }
 
 function archiveThreadWithLifecycleEffects(
@@ -110,6 +102,8 @@ function archiveThreadWithLifecycleEffects(
   if (!archivedThread) {
     return null;
   }
+  discardHeldChildThreadReport(deps, archivedThread.id);
+  unconfirmedThreadStops.delete(archivedThread.id);
   teleports(deps).abandon(archivedThread.id);
   // Archived threads give up browser control; the release closes pages the lease opened (#1383).
   void revokeThreadDesktopBrowserControl(deps, archivedThread.id, true);
@@ -128,43 +122,36 @@ function archiveThreadWithLifecycleEffects(
     emitPluginThreadArchived(archivedThread);
     return archivedThread;
   }
+  tellSendersOfArchivedThreadQueue(deps, archivedThread);
   if (args.environment !== null && archivedThread.status === "error") {
     releaseFailedThreadRuntimeThenArchive(
       deps,
       archivedThread.id,
       args.environment,
     );
-  } else {
-    if (args.environment !== null) {
-      requestActiveRuntimeThreadStopIfNeeded(
-        deps,
-        archivedThread,
-        args.environment,
-      );
+    if (archivedThread.archivedAt !== null) {
+      scheduleArchivedThreadProcessStop(deps, {
+        threadId: archivedThread.id,
+        archivedAt: archivedThread.archivedAt,
+        environment: args.environment,
+      });
     }
-    dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
-      threadId: archivedThread.id,
-    });
-  }
-  if (args.environment !== null && archivedThread.archivedAt !== null) {
-    scheduleArchivedThreadProcessStop(deps, {
-      threadId: archivedThread.id,
-      archivedAt: archivedThread.archivedAt,
-      environment: args.environment,
-    });
+  } else if (
+    args.afterTurn &&
+    args.environment !== null &&
+    archivedThread.status === "active" &&
+    archivedThread.archivedAt !== null
+  ) {
+    stopAfterTurn(deps, archivedThread.id, archivedThread.archivedAt, args.environment);
+  } else {
+    stopArchivedRuntime(deps, archivedThread, args.environment);
   }
   resetActiveThreadEventPruningState(archivedThread.id);
   pruneThreadEventHistoryBestEffort(deps, {
     mode: "archived",
     threadId: archivedThread.id,
   });
-  void cancelProviderEnvironmentCreation(deps, archivedThread.id).catch(
-    (error) =>
-      deps.logger.warn({ error }, "Environment launch cancellation failed"),
-  );
-  void removeCreatingMachine(deps, archivedThread.id).catch((error) =>
-    deps.logger.warn({ error }, "Machine launch cancellation failed"),
-  );
+  cancelAbandonedProviderCreations(deps, archivedThread.id);
   if (archivedThread.environmentId !== null)
     void sweepProviderEnvironment(deps, archivedThread.environmentId).catch(
       (error) => deps.logger.warn({ error }, "Environment retirement failed"),
@@ -177,6 +164,58 @@ function archiveThreadWithLifecycleEffects(
   emitPluginThreadArchived(archivedThread);
 
   return archivedThread;
+}
+
+/** What archive does to a Local thread's runtime: interrupt its turn, archive the provider's session once settled,
+ *  and end the processes it left running. */
+function stopArchivedRuntime(
+  deps: AppDeps,
+  thread: Thread,
+  environment: ArchiveThreadEnvironment | null,
+): void {
+  if (environment !== null) {
+    requestActiveRuntimeThreadStopIfNeeded(deps, thread, environment);
+  } else {
+    // A setup with no environment yet ends as Stop ends it, so the thread leaves `starting` (#3496).
+    requestThreadStopForCurrentState(deps, thread, null);
+  }
+  dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
+    threadId: thread.id,
+  });
+  if (environment !== null && thread.archivedAt !== null) {
+    scheduleArchivedThreadProcessStop(deps, {
+      threadId: thread.id,
+      archivedAt: thread.archivedAt,
+      environment,
+    });
+  }
+}
+
+/** A self-archive waits up to this long for the agent's last reply (#2880), then stops it like any archive. */
+const SELF_ARCHIVE_TURN_WAIT_MS = 2 * 60_000;
+
+/** An agent archiving its own thread is still in the turn that ran the command, and its final reply (a loop's
+ *  Loop note) comes after it. So the runtime stops once that turn ends, or after 2 minutes. A restore cancels it. */
+function stopAfterTurn(
+  deps: AppDeps,
+  threadId: string,
+  archivedAt: number,
+  environment: ArchiveThreadEnvironment,
+): void {
+  const deadline = Date.now() + SELF_ARCHIVE_TURN_WAIT_MS;
+  const timer = setInterval(() => {
+    try {
+      const thread = getThread(deps.db, threadId);
+      if (thread?.archivedAt !== archivedAt) return clearInterval(timer);
+      if (thread.status === "active" && Date.now() < deadline) return;
+      clearInterval(timer);
+      stopArchivedRuntime(deps, thread, environment);
+    } catch (error) {
+      clearInterval(timer);
+      deps.logger.warn({ error, threadId }, "Stopping a self-archived thread failed");
+    }
+  }, 1_000);
+  timer.unref();
 }
 
 export function archiveEnvironmentThreads(
@@ -288,11 +327,21 @@ export function archiveThreadAndChildren(
 ): ArchiveThreadAndChildrenResult {
   const kept = args.includeLive
     ? new Set<string>()
-    : listKeptLiveThreads(deps, args.parentThread, new Set(args.liveThreadIds));
+    : listKeptLiveThreads(
+        deps,
+        args.parentThread,
+        new Set([
+          ...(args.liveThreadIds ?? []),
+          ...listThreadsAwaitingWake(
+            deps,
+            family.filter((thread) => thread.id !== args.parentThread.id),
+          ),
+        ]),
+      );
   const archivedThreadIds: string[] = [];
 
   // A kept thread keeps its side chats too. Check every target before the first write.
-  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? ""));
+  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? "") && !args.keepThreadIds?.includes(thread.id));
   if (args.checkOwner) {
     for (const thread of targets) {
       if (isCloudThread(thread)) args.checkOwner(binding(deps.db, thread.id)?.accountId);
@@ -304,6 +353,7 @@ export function archiveThreadAndChildren(
       environment,
       thread,
       fromWebsite: args.websiteHasRoot === true && thread.id === args.parentThread.id,
+      afterTurn: args.self === true && thread.id === args.parentThread.id,
     });
     if (!result) {
       continue;
@@ -343,6 +393,44 @@ function listKeptLiveThreads(
   return kept;
 }
 
+/** Threads a one-time loop will prompt again (`room-cli wake`, `loop create --in/--at`, #3458). Archiving one pauses that
+ *  wake (docs/scopes/loops.md), so an agent's archive of a thread above it leaves it open, like a working child. The
+ *  Loops plugin keeps them in its own database, only read here. No database yet, or unreadable: none, as before. */
+function listThreadsAwaitingWake(
+  deps: Pick<AppDeps, "config" | "logger">,
+  threads: readonly Pick<Thread, "id">[],
+): string[] {
+  if (threads.length === 0) return [];
+  let loops: Database.Database;
+  try {
+    loops = new Database(
+      join(deps.config.dataDir, "plugins", "automations", "data.db"),
+      {
+        readonly: true,
+        fileMustExist: true,
+      },
+    );
+  } catch {
+    return [];
+  }
+  try {
+    return loops
+      .prepare(
+        "SELECT DISTINCT target_thread_id FROM automations WHERE enabled = 1 AND trigger_type = 'once' AND target_thread_id IN (SELECT value FROM json_each(?))",
+      )
+      .pluck()
+      .all(JSON.stringify(threads.map((thread) => thread.id))) as string[];
+  } catch (error) {
+    deps.logger.warn(
+      { error },
+      "Reading pending wakes failed; archiving as if none",
+    );
+    return [];
+  } finally {
+    loops.close();
+  }
+}
+
 function isLiveThread(
   deps: Pick<AppDeps, "db">,
   thread: Pick<Thread, "id" | "status">,
@@ -356,6 +444,6 @@ function isLiveThread(
       listQueuedThreadMessages(deps.db, thread.id).some((message) => message.failureReason === null)) ||
     (!binding(deps.db, thread.id)?.queuePaused &&
       queuedPrompts(deps.db, thread.id).length > 0) ||
-    commands(deps.db, thread.id, "sending").some((command) => command.command !== "unarchive_session")
+    commands(deps.db, thread.id, "sending").some((command) => !["unarchive_session", "model"].includes(command.command))
   );
 }

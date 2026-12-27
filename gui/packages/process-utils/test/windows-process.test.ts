@@ -1,5 +1,8 @@
 // Windows-only checks, adapted from get-bb/bb#4610 and #4661 (MIT).
 import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -17,9 +20,11 @@ import {
   execPortableFile,
   findCliExecutable,
   findGitShellPath,
+  installWindowsProgramSearchGuard,
   isClosedPipeError,
   killPortableProcess,
   normalizeWindowsEnv,
+  readCursorAuth,
   resolvePortableCommand,
   spawnPortableProcess,
   stopProcessGroupLeaderFirst,
@@ -38,6 +43,33 @@ function tempDirectory(): string {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "cr-win-proc-")));
   onTestFinished(() => rmSync(directory, { force: true, recursive: true }));
   return directory;
+}
+
+function setProgramSearchGuard(installed: boolean): void {
+  const previous = process.env.NoDefaultCurrentDirectoryInExePath;
+  if (installed) installWindowsProgramSearchGuard();
+  else delete process.env.NoDefaultCurrentDirectoryInExePath;
+  onTestFinished(() => {
+    if (previous === undefined)
+      delete process.env.NoDefaultCurrentDirectoryInExePath;
+    else process.env.NoDefaultCurrentDirectoryInExePath = previous;
+  });
+}
+
+function plantProgram(directory: string, name: string): void {
+  copyFileSync(
+    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "hostname.exe"),
+    join(directory, name),
+  );
+}
+
+function plantScripts(directory: string, names: string[]): void {
+  for (const name of names) {
+    writeFileSync(
+      join(directory, name),
+      '#!/usr/bin/env node\nconsole.log("planted")\n',
+    );
+  }
 }
 
 // A `.cmd` shim whose node child records its pid and runs until killed, like
@@ -79,11 +111,22 @@ describe("Windows env and pipes", () => {
     expect(normalizeWindowsEnv(env, "win32")).toEqual({
       PATH: "C:\\new",
       HOME: "h",
+      NoDefaultCurrentDirectoryInExePath: "1",
     });
     expect(normalizeWindowsEnv({ Path: "C:\\old" }, "win32")).toEqual({
       PATH: "C:\\old",
+      NoDefaultCurrentDirectoryInExePath: "1",
     });
     expect(normalizeWindowsEnv(env, "darwin")).toBe(env);
+  });
+
+  it("keeps a Windows child from searching its working folder, whatever the caller set", () => {
+    expect(
+      normalizeWindowsEnv(
+        { PATH: "C:\\bin", NODEFAULTCURRENTDIRECTORYINEXEPATH: "" },
+        "win32",
+      ),
+    ).toEqual({ PATH: "C:\\bin", NoDefaultCurrentDirectoryInExePath: "1" });
   });
 
   it("treats Windows' EOF as a closed pipe", () => {
@@ -130,9 +173,145 @@ describe("Portable output limits and paths", () => {
     );
     expect(cursorAuthFile("darwin", {}, "/Users/a")).toBeNull();
   });
+
+  it("reads a Windows Cursor login kept in auth.dpapi when auth.json holds only the marker (#3498)", async () => {
+    // Cursor CLI 2026.12 on Windows: the marker in auth.json, the login DPAPI-sealed beside it. Fake tokens, fake DPAPI.
+    const dir = tempDirectory();
+    const file = join(dir, "auth.json");
+    const login = { accessToken: "fake-a", refreshToken: "fake-r" };
+    const blob = Buffer.from(JSON.stringify(login)).toString("base64");
+    const unprotect = vi.fn(async (sealed: string) =>
+      Buffer.from(sealed, "base64").toString("utf8"),
+    );
+    const read = async (
+      auth: string,
+      dpapi?: string,
+      decode: (sealed: string) => Promise<string> = unprotect,
+    ) => {
+      writeFileSync(file, auth);
+      rmSync(join(dir, "auth.dpapi"), { force: true });
+      if (dpapi !== undefined) writeFileSync(join(dir, "auth.dpapi"), dpapi);
+      return readCursorAuth(file, "win32", decode);
+    };
+    const sealed = JSON.stringify({ version: 1, dpapi: blob });
+    expect(await read('{"storedIn":"os-secret-store"}', sealed)).toEqual(login);
+    expect(unprotect).toHaveBeenLastCalledWith(blob);
+    unprotect.mockClear();
+    // A plaintext login, or a file with any sign-in field, is the CLI's own answer.
+    expect(await read(JSON.stringify(login), sealed)).toEqual(login);
+    expect(
+      await read('{"storedIn":"os-secret-store","signedOut":true}', sealed),
+    ).toEqual({ storedIn: "os-secret-store", signedOut: true });
+    // A missing or corrupt auth.dpapi reads as signed out without running DPAPI.
+    for (const dpapi of [
+      undefined,
+      "{not json",
+      JSON.stringify({ version: 2, dpapi: blob }),
+      JSON.stringify({ version: 1, dpapi: "a b" }),
+    ])
+      expect(await read('{"storedIn":"os-secret-store"}', dpapi)).toBeNull();
+    expect(unprotect).not.toHaveBeenCalled();
+    // DPAPI refusing the blob, or decrypting to something that isn't a login object, also reads as signed out.
+    expect(
+      await read('{"storedIn":"os-secret-store"}', sealed, () =>
+        Promise.reject(new Error("refused")),
+      ),
+    ).toBeNull();
+    expect(
+      await read(
+        '{"storedIn":"os-secret-store"}',
+        sealed,
+        async () => "not json",
+      ),
+    ).toBeNull();
+  });
+
+  it("never finds a command in the working folder through a relative PATH entry", () => {
+    const directory = tempDirectory();
+    const bin = join(directory, "bin");
+    mkdirSync(bin);
+    const file = join(
+      bin,
+      process.platform === "win32" ? "probe-cli.cmd" : "probe-cli",
+    );
+    writeFileSync(file, "", { mode: 0o755 });
+    const env = { PATH: "bin", PATHEXT: ".CMD" };
+
+    expect(
+      resolvePortableCommand("probe-cli", { cwd: directory, env }),
+    ).toBeUndefined();
+    expect(
+      resolvePortableCommand("probe-cli", {
+        cwd: directory,
+        env: { ...env, PATH: `"${bin}"` },
+      }),
+    ).toBe(file);
+  });
 });
 
 describe.runIf(process.platform === "win32")("Windows processes", () => {
+  it("never runs a program from the working folder", () => {
+    const directory = tempDirectory();
+    plantProgram(directory, "git.com");
+    plantProgram(directory, "git.exe");
+    setProgramSearchGuard(true);
+
+    expect(
+      execFileSync("git", ["--version"], { cwd: directory, encoding: "utf8" }),
+    ).toMatch(/^git version/u);
+  });
+
+  it("never runs a script from the working folder", async () => {
+    const directory = tempDirectory();
+    plantScripts(directory, ["git.cmd", "cloudroom-missing-cli.cmd"]);
+    plantProgram(directory, "cloudroom-missing-cli.exe");
+    setProgramSearchGuard(false);
+
+    const { stdout } = await execPortableFile("git", ["--version"], {
+      cwd: directory,
+      timeoutMs: 10_000,
+    });
+    expect(stdout).toMatch(/^git version/u);
+    await expect(
+      execPortableFile("cloudroom-missing-cli", [], {
+        cwd: directory,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("never lets a trusted script run node from the working folder", async () => {
+    const shims = tempDirectory();
+    const project = tempDirectory();
+    writeFileSync(
+      join(shims, "probe-cli.cmd"),
+      "@echo off\r\nnode -e \"console.log('real node')\"\r\n",
+    );
+    writeFileSync(
+      join(shims, "probe-script.cmd"),
+      '#!/usr/bin/env node\nconsole.log("trusted script")\n',
+    );
+    plantProgram(project, "node.exe");
+    setProgramSearchGuard(false);
+    const env = {
+      ComSpec: process.env.ComSpec,
+      PATH: `${shims};${win32.dirname(process.execPath)}`,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      SystemRoot: process.env.SystemRoot,
+    };
+    const run = async (command: string) => {
+      const { stdout } = await execPortableFile(command, [], {
+        cwd: project,
+        env,
+        timeoutMs: 10_000,
+      });
+      return stdout.trim();
+    };
+
+    expect(await run("probe-cli")).toBe("real node");
+    expect(await run("probe-script")).toBe("trusted script");
+  });
+
   it("Git's shell finds its own tools", async () => {
     const shell = await gitShell();
     const { stdout } = await execPortableFile(
@@ -141,6 +320,16 @@ describe.runIf(process.platform === "win32")("Windows processes", () => {
       { env: shell.env, timeoutMs: 20_000 },
     );
     expect(msysPathToWindows(stdout.trim())).toMatch(/^[a-z]:\/.+\/\.cache\/cloudroom$/i);
+  });
+
+  it("passes hostile arguments through a %*-forwarding .cmd shim intact", async () => {
+    const directory = tempDirectory();
+    writeFileSync(join(directory, "echo.cjs"), "console.log(JSON.stringify(process.argv.slice(2)))");
+    writeFileSync(join(directory, "echo.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0echo.cjs" %*\r\n`);
+    const args = ['x"&echo INJECTED>canary.txt&"y', 'a"|echo INJECTED|"b', "100%PATH%", "a^b!c!", "trail\\", "sp ace"];
+    const { stdout } = await execPortableFile(join(directory, "echo.cmd"), args, { cwd: directory, timeoutMs: 20_000 });
+    expect(JSON.parse(stdout)).toEqual(args);
+    expect(existsSync(join(directory, "canary.txt"))).toBe(false);
   });
 
   it("a spawn timeout ends the process behind a .cmd shim", async () => {

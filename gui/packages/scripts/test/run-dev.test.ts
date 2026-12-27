@@ -60,16 +60,16 @@ describe("run-dev", () => {
     const shared = resolveSharedDevInstanceConfig(isolated);
     const mode = resolveDevLaunchMode(["--shared"]);
     const env = toDevLaunchProcessEnv({
-      baseEnv: { BB_DATA_DIR: "/wrong", BB_SERVER_PORT: "1234" },
+      baseEnv: { ROOM_DATA_DIR: "/wrong", ROOM_SERVER_PORT: "1234" },
       config: shared,
       mode,
     });
     expect(mode).toBe("shared");
     expect(shared.ports.appPort).toBe(isolated.ports.appPort);
-    expect(env.BB_DATA_DIR).toBe("/Users/tester/.gui-cloudroom");
-    expect(env.BB_SERVER_URL).toBe("http://127.0.0.1:39886");
-    expect(env.BB_SERVER_PORT).toBe("39886");
-    expect(env.BB_HOST_DAEMON_PORT).toBe("39887");
+    expect(env.ROOM_DATA_DIR).toBe("/Users/tester/.gui-cloudroom");
+    expect(env.ROOM_SERVER_URL).toBe("http://127.0.0.1:39886");
+    expect(env.ROOM_SERVER_PORT).toBe("39886");
+    expect(env.ROOM_HOST_DAEMON_PORT).toBe("39887");
     expect(env.NODE_ENV).toBe("development");
     const command = createDevTurboCommand(true);
     expect(command.args).toContain("--filter=@cloudroom/app");
@@ -157,8 +157,8 @@ describe("run-dev", () => {
       repoRoot: "/Users/tester/.gui-cloudroom-dev/projects/env_q7e5i54kxt/bb",
     });
     const baseEnv: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: "/Users/tester/.gui-cloudroom-dev",
-      BB_SERVER_PORT: "3334",
+      ROOM_DATA_DIR: "/Users/tester/.gui-cloudroom-dev",
+      ROOM_SERVER_PORT: "3334",
       NODE_ENV: "production",
       OPENAI_API_KEY: "test-key",
     };
@@ -167,13 +167,13 @@ describe("run-dev", () => {
 
     expect(env.OPENAI_API_KEY).toBe("test-key");
     expect(env.NODE_ENV).toBe("development");
-    expect(env.BB_DATA_DIR).toBe(config.dataDir);
-    expect(env.BB_SERVER_PORT).toBe(String(config.ports.serverPort));
-    expect(env.BB_SERVER_URL).toBe(config.serverUrl);
-    expect(env.BB_HOST_DAEMON_PORT).toBe(String(config.ports.hostDaemonPort));
-    expect(env.BB_DEV_APP_PORT).toBe(String(config.ports.appPort));
-    expect(env.BB_DEV_CONNECT_BASE_URL).toBe(
-      `http://bb.localhost:${config.ports.cloudPort}`,
+    expect(env.ROOM_DATA_DIR).toBe(config.dataDir);
+    expect(env.ROOM_SERVER_PORT).toBe(String(config.ports.serverPort));
+    expect(env.ROOM_SERVER_URL).toBe(config.serverUrl);
+    expect(env.ROOM_HOST_DAEMON_PORT).toBe(String(config.ports.hostDaemonPort));
+    expect(env.ROOM_DEV_APP_PORT).toBe(String(config.ports.appPort));
+    expect(env.ROOM_DEV_CONNECT_BASE_URL).toBe(
+      `http://room.localhost:${config.ports.cloudPort}`,
     );
   });
 
@@ -194,7 +194,7 @@ describe("run-dev", () => {
       inheritedSkillsRootPaths,
     );
     expect(toDevProcessEnv({ baseEnv: {}, config })).toMatchObject({
-      BB_INHERITED_SKILLS_ROOTS: inheritedSkillsRootPaths.join(path.delimiter),
+      ROOM_INHERITED_SKILLS_ROOTS: inheritedSkillsRootPaths.join(path.delimiter),
     });
   });
 
@@ -210,7 +210,7 @@ describe("run-dev", () => {
       "/Users/tester/.gui-cloudroom/skills",
     ]);
     expect(toDevProcessEnv({ baseEnv: {}, config })).toMatchObject({
-      BB_INHERITED_SKILLS_ROOTS: "/Users/tester/.gui-cloudroom/skills",
+      ROOM_INHERITED_SKILLS_ROOTS: "/Users/tester/.gui-cloudroom/skills",
     });
   });
 
@@ -226,7 +226,7 @@ describe("run-dev", () => {
       "/Users/tester/.gui-cloudroom/skills",
     ]);
     expect(toDevProcessEnv({ baseEnv: {}, config })).toMatchObject({
-      BB_INHERITED_SKILLS_ROOTS: "/Users/tester/.gui-cloudroom/skills",
+      ROOM_INHERITED_SKILLS_ROOTS: "/Users/tester/.gui-cloudroom/skills",
     });
   });
 
@@ -236,19 +236,19 @@ describe("run-dev", () => {
       repoRoot: "/Users/tester/src/bb",
     });
     const baseEnv: NodeJS.ProcessEnv = {
-      BB_ENVIRONMENT_ID: "env_parent",
-      BB_PROJECT_ID: "proj_parent",
-      BB_THREAD_ID: "thr_parent",
-      BB_THREAD_STORAGE:
+      ROOM_ENVIRONMENT_ID: "env_parent",
+      ROOM_PROJECT_ID: "proj_parent",
+      ROOM_THREAD_ID: "thr_parent",
+      ROOM_THREAD_STORAGE:
         "/Users/tester/.gui-cloudroom/thread-storage/thr_parent",
     };
 
     const env = toDevProcessEnv({ baseEnv, config });
 
-    expect(env.BB_ENVIRONMENT_ID).toBeUndefined();
-    expect(env.BB_THREAD_ID).toBeUndefined();
-    expect(env.BB_THREAD_STORAGE).toBeUndefined();
-    expect(env.BB_PROJECT_ID).toBe("proj_parent");
+    expect(env.ROOM_ENVIRONMENT_ID).toBeUndefined();
+    expect(env.ROOM_THREAD_ID).toBeUndefined();
+    expect(env.ROOM_THREAD_STORAGE).toBeUndefined();
+    expect(env.ROOM_PROJECT_ID).toBeUndefined();
   });
 
   it("runs the same persistent dev tasks as pnpm dev", () => {
@@ -300,9 +300,9 @@ describe("run-dev", () => {
 
     const env = toDevLaunchProcessEnv({
       baseEnv: {
-        BB_DATA_DIR: "/Users/tester/.bb",
-        BB_DEV_APP_PORT: "5173",
-        BB_TELEMETRY: "true",
+        ROOM_DATA_DIR: "/Users/tester/.bb",
+        ROOM_DEV_APP_PORT: "5173",
+        ROOM_TELEMETRY: "true",
         NODE_ENV: "development",
         OPENAI_API_KEY: "test-key",
       },
@@ -311,15 +311,15 @@ describe("run-dev", () => {
     });
 
     expect(env).toMatchObject({
-      BB_DATA_DIR: config.dataDir,
-      BB_HOST_DAEMON_PORT: String(config.ports.hostDaemonPort),
-      BB_SERVER_PORT: String(config.ports.serverPort),
-      BB_SERVER_URL: config.serverUrl,
-      BB_TELEMETRY: "false",
+      ROOM_DATA_DIR: config.dataDir,
+      ROOM_HOST_DAEMON_PORT: String(config.ports.hostDaemonPort),
+      ROOM_SERVER_PORT: String(config.ports.serverPort),
+      ROOM_SERVER_URL: config.serverUrl,
+      ROOM_TELEMETRY: "false",
       NODE_ENV: "production",
       OPENAI_API_KEY: "test-key",
     });
-    expect(env.BB_DEV_APP_PORT).toBeUndefined();
+    expect(env.ROOM_DEV_APP_PORT).toBeUndefined();
   });
 
   it("migrates legacy flat dev data into the checkout instance", async () => {

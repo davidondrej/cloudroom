@@ -38,6 +38,26 @@ export type ProviderCliInstallTarget = Pick<
   status: Pick<ProviderCliStatus, "displayName">;
 };
 
+/** Installs an agent the host has no status for yet. */
+export function missingProviderTarget({
+  id,
+  displayName,
+}: {
+  id: string;
+  displayName: string;
+}): ProviderCliInstallTarget {
+  return {
+    provider: id,
+    status: { displayName },
+    action: {
+      kind: "install",
+      label: "Install",
+      command: `install ${displayName}`,
+    },
+    fingerprint: `${id}:missing`,
+  };
+}
+
 export function providerCliEntries(
   status: ProviderCliStatusResponse,
 ): ProviderCliStatusEntry[] {
@@ -166,8 +186,10 @@ export function useProviderCliInstallRunner() {
   );
 
   return {
+    busyJobKeys: snapshot.busyJobKeys,
     failuresByJobKey: snapshot.failuresByJobKey,
     queuedJobKeys: snapshot.queuedJobKeys,
+    runningJob: snapshot.runningJob,
     runningJobKey: snapshot.runningJobKey,
     startInstall: startProviderCliInstall,
   };

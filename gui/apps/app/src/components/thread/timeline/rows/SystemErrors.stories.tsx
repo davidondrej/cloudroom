@@ -13,6 +13,7 @@ import {
   hostProviderCliStatusQueryKey,
   threadQueryKey,
 } from "@/hooks/queries/query-keys";
+import { sdk } from "@/lib/net/sdk";
 import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 import { systemRow } from "@/test/fixtures/thread-timeline-rows";
 import { StoryCard, StoryRow } from "../../../../../.ladle/story-card";
@@ -200,12 +201,13 @@ const systemThreadStartClaudeMissing: TimelineNonOperationSystemRow = systemRow(
     systemKind: "error",
     title: "Command thread.start failed",
     detail:
-      "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set BB_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.",
+      "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set ROOM_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.",
     status: "error",
   },
 );
 
-function MissingCliPreview() {
+/** `setup`: the install never ends, so the progress stays up. `stuck`: this computer offers no install. */
+function MissingCliPreview({ state }: { state: "setup" | "stuck" | "ready" }) {
   const queryClient = useQueryClient();
   useState(() => {
     const environment = makeEnvironment();
@@ -216,19 +218,73 @@ function MissingCliPreview() {
     queryClient.setQueryData(environmentQueryKey(environment.id), environment);
     queryClient.setQueryData(hostProviderCliStatusQueryKey(HOST_IDS.local), {
       "claude-code": makeProviderCliStatus("claude-code", {
-        installed: false,
+        installed: state === "ready",
         installSource: "notInstalled",
         executablePath: null,
         currentVersion: null,
-        installAction: {
-          kind: "install",
-          label: "Install",
-          command: "curl -fsSL https://claude.ai/install.sh | bash",
-        },
+        installAction:
+          state === "setup"
+            ? {
+                kind: "install",
+                label: "Install",
+                command: "curl -fsSL https://claude.ai/install.sh | bash",
+              }
+            : null,
+      }),
+    });
+    sdk.hosts.installProviderCli = () => new Promise(() => {});
+  });
+  return <ErrorRowsPreview rows={[systemThreadStartClaudeMissing]} />;
+}
+
+const systemThreadStartClaudeOutdated: TimelineNonOperationSystemRow = systemRow({
+  id: "thr_cli_outdated:error:4",
+  threadId: "thr_cli_outdated",
+  turnId: null,
+  sourceSeqStart: 4,
+  sourceSeqEnd: 4,
+  startedAt: 1778565234271,
+  createdAt: 1778565234271,
+  systemKind: "error",
+  title: "Command thread.start failed",
+  detail:
+    'Provider "claude-code" 2.1.90 at ~/.local/bin/claude is too old for this operation. Update it to 2.1.280 or newer.',
+  status: "error",
+});
+
+/** No update command (say, a package-manager install), so the row is `stuck` and shows the error text. */
+function OutdatedCliPreview() {
+  const queryClient = useQueryClient();
+  useState(() => {
+    const environment = makeEnvironment();
+    queryClient.setQueryData(
+      threadQueryKey(systemThreadStartClaudeOutdated.threadId),
+      makeThreadResponse({ status: "error", environmentId: environment.id }),
+    );
+    queryClient.setQueryData(environmentQueryKey(environment.id), environment);
+    queryClient.setQueryData(hostProviderCliStatusQueryKey(HOST_IDS.local), {
+      "claude-code": makeProviderCliStatus("claude-code", {
+        currentVersion: "2.1.90",
+        minimumSupportedVersion: "2.1.280",
+        versionUnsupported: true,
+        installAction: null,
       }),
     });
   });
-  return <ErrorRowsPreview rows={[systemThreadStartClaudeMissing]} />;
+  return <ErrorRowsPreview rows={[systemThreadStartClaudeOutdated]} />;
+}
+
+export function OutdatedCli() {
+  return (
+    <StoryCard>
+      <StoryRow
+        label="system/error — provider CLI too old"
+        hint="updates by itself, then retries; without an update command it shows the error text and Retry"
+      >
+        <OutdatedCliPreview />
+      </StoryRow>
+    </StoryCard>
+  );
 }
 
 const providerStreamDisconnectRows: TimelineRow[] = [
@@ -312,11 +368,22 @@ export function Errors() {
           rows={[systemThreadStartModuleMissing]}
         />
       </StoryRow>
+    </StoryCard>
+  );
+}
+
+/** One state per page: the row's install queue and thread are shared. `?cli=setup|stuck|ready`. */
+export function MissingCli() {
+  const state = new URLSearchParams(window.location.search).get("cli");
+  return (
+    <StoryCard>
       <StoryRow
         label="system/error — provider CLI missing"
-        hint="replaced by an install prompt with Install and Retry buttons"
+        hint="a setup step with progress; a warning, the install page and Retry only when nothing can install"
       >
-        <MissingCliPreview />
+        <MissingCliPreview
+          state={state === "stuck" || state === "ready" ? state : "setup"}
+        />
       </StoryRow>
     </StoryCard>
   );

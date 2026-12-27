@@ -7,7 +7,7 @@
 //! minutes, its computer is offline or asleep, or the app closed, so `wait` stops (#2168).
 use crate::helper::jobs::quote;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -33,11 +33,22 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     match args {
         [command] if command == "wait" => {
             let cwd = std::env::current_dir()?;
+            // Picked once, so a copy marked later never changes what this waits for or guards.
+            let Some(target) = target(&cwd, Path::new(ROOT)) else {
+                println!(
+                    "{} is not a project folder, so there is no project copy to wait for here. A thread's project is in /code/<folder>: run this there. The Cloud environment's setup script runs before the thread's project exists (in a ready spare, before any thread), so it can't wait for project files: leave installing project dependencies to the agent.",
+                    cwd.display()
+                );
+                return Ok(0);
+            };
             tokio::select! {
-                code = wait(&cwd) => code,
+                code = wait_from(&cwd, &target) => code,
                 // A harness's timeout that stops the wait lets the agent go ahead too.
                 () = stopped() => {
-                    go_ahead(&cwd);
+                    go_ahead(&target);
+                    // The copy hadn't finished, so the agent must not read a missing file as gone (#3848).
+                    // Never println!: a caller that closed stdout would panic it, and the stop must still exit 143.
+                    let _ = writeln!(io::stdout(), "Stopped before Cloudroom finished copying the project, so files may still be missing or out of date. Run `room-cli files wait` again before you decide a file is missing.");
                     Ok(143)
                 }
             }
@@ -81,7 +92,7 @@ fn check(cwd: &Path, waited: Duration) -> Option<Copy> {
         (Some(_), _) => None,
         // Threads without a project start in the bare workspace root, where nothing is ever copied.
         (None, _) if cwd == Path::new(ROOT) => Some(Copy::NoProject),
-        (None, _) if !looks_empty(cwd) => Some(Copy::NotRunning),
+        (None, _) if !looks_empty(cwd, Path::new(ROOT)) => Some(Copy::NotRunning),
         // No status and no files: the copy never started, or its status never arrived (#337).
         (None, _) if waited >= GRACE => Some(Copy::Missing),
         (None, _) => None,
@@ -97,6 +108,21 @@ pub async fn settle(cwd: &Path, limit: Duration) {
     }
 }
 
+/// `wait` for `target`. Followed from outside it (a setup script in the agent home), a copy that didn't land is told but
+/// never fails the caller, which exited 0 there before (#3918).
+async fn wait_from(cwd: &Path, target: &Path) -> io::Result<i32> {
+    match wait(target).await {
+        Ok(1) if cwd != target => {
+            println!(
+                "This ran outside the project folder, so it does not fail: whatever ran it, like a setup script, goes on without {}.",
+                target.display()
+            );
+            Ok(0)
+        }
+        code => code,
+    }
+}
+
 async fn wait(cwd: &Path) -> io::Result<i32> {
     let start = Instant::now();
     let mut announced = false;
@@ -109,11 +135,12 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
         match copy {
             // A copy that says ready but left nothing here may have failed quietly (#604). A new project can be empty
             // on purpose, so warn instead of failing.
-            Some(Copy::Ready(folder)) if looks_empty(&folder) => {
+            Some(Copy::Ready(folder)) if looks_empty(&folder, Path::new(ROOT)) => {
                 println!(
-                    "Cloudroom finished copying, but {} is empty. If the project should have files, do not wait for them: if it is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`.",
+                    "Cloudroom finished copying, but {} holds no project files. If the project should have files, do not wait for them: if it is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`.",
                     folder.display()
                 );
+                print!("{}", checkouts(&folder, Path::new(REPOS)));
                 return Ok(0);
             }
             Some(Copy::Ready(folder)) => {
@@ -157,7 +184,7 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
             }
             Some(Copy::Missing) => {
                 println!(
-                    "No project copy is running, and this folder is empty, so the project files are missing. Do not wait for them: if the project is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`."
+                    "No project copy is running, and this folder holds no project files (at most `.env` files), so they are missing. Do not wait for them: if the project is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`."
                 );
                 print!("{}", checkouts(cwd, Path::new(REPOS)));
                 return Ok(1);
@@ -179,7 +206,7 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
         if !announced {
             // Some harnesses hand a long command back to the agent while it runs (#588).
             println!(
-                "Waiting for Cloudroom to finish copying the project... Keep waiting until this command returns: files you write in this folder before then can be replaced."
+                "Waiting for Cloudroom to finish copying the project... Keep waiting until this command returns: until then, files may be missing or out of date, and files you write in this folder can be replaced."
             );
             announced = true;
         }
@@ -394,13 +421,16 @@ async fn stopped() {
 fn go_ahead(cwd: &Path) {
     let Some(folder) = status_file(cwd)
         .map(|(folder, _)| folder)
-        .or_else(|| project_folder(cwd))
+        .or_else(|| project_folder(cwd, Path::new(ROOT)))
     else {
         return;
     };
     let lock = std::fs::File::open(&folder);
     let _held = lock.as_ref().map(std::fs::File::lock);
-    let _ = std::fs::write(beside(&folder, GAVE_UP), "");
+    let _ = std::fs::write(
+        beside(&folder, GAVE_UP),
+        "`room-cli files wait` let the agent go ahead, so copied edits that land later go aside. It does not say whether the copy worked: `room-cli files wait`, run in the project folder, says that.\n",
+    );
 }
 
 /// The app touched this copy's heartbeat (not an earlier copy's, from before its `copying`), then went silent.
@@ -423,9 +453,9 @@ fn beside(folder: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-/// The folder right under the workspace root that `cwd` is in, which is where the app copies the project.
-fn project_folder(cwd: &Path) -> Option<PathBuf> {
-    let root = std::fs::canonicalize(ROOT).ok()?;
+/// The folder right under the workspace root (`/code`) that `cwd` is in, which is where the app copies the project.
+fn project_folder(cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
     cwd.ancestors()
         .find(|folder| folder.parent() == Some(root.as_path()))
         .map(Path::to_path_buf)
@@ -443,12 +473,44 @@ fn status_file(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
         .find(|(_, file)| file.is_file())
 }
 
-/// Empty apart from Cloudroom's own `.cloudroom` folder (attachments, notes).
-fn looks_empty(folder: &Path) -> bool {
+/// Where `wait` looks: `cwd`, or outside `root` (the agent home, where the setup script runs) the folder of the only
+/// project copy marked right under it. None outside it with no copy marked or several, where nothing can be waited
+/// for (#3918).
+fn target(cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Some(cwd.into());
+    };
+    if cwd.starts_with(&root) || status_file(cwd).is_some() {
+        return Some(cwd.into());
+    }
+    let mut marked = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let folder = name
+                .strip_suffix(".cloudroom-files")
+                .filter(|f| !f.is_empty())?;
+            entry.path().is_file().then(|| root.join(folder))
+        });
+    let one = marked.next()?;
+    marked.next().is_none().then_some(one)
+}
+
+/// Holds no project, judged by the names right in `folder`: nothing but Cloudroom's own `.cloudroom` folder
+/// (attachments, notes). In the project's own folder right under `root`, `.env*` names count as nothing too, as in the
+/// app's `cloudFolder`: a copy that sends only those leaves no status (#3505), but only as plain files, never a folder
+/// or link. Any other name, `.git` included, is files.
+fn looks_empty(folder: &Path, root: &Path) -> bool {
+    let top = project_folder(folder, root).is_some_and(|top| top == folder);
     std::fs::read_dir(folder).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .all(|entry| entry.file_name() == ".cloudroom")
+        entries.flatten().all(|entry| {
+            let name = entry.file_name();
+            name == ".cloudroom"
+                || top
+                    && name.to_string_lossy().starts_with(".env")
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
     })
 }
 
@@ -494,6 +556,77 @@ mod tests {
         ] {
             assert_eq!(shown_origin(origin), shown, "{origin}");
         }
+    }
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cloudroom-{name}-{}", std::process::id()));
+        let (root, home) = (dir.join("code"), dir.join("home"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        (dir, root.canonicalize().unwrap(), home)
+    }
+
+    #[test]
+    fn a_copy_marked_later_never_ends_the_wait_outside_the_root() {
+        let (dir, root, home) = scratch("pinned");
+        std::fs::write(root.join("app.cloudroom-files-alive"), "").unwrap();
+        std::fs::write(root.join("app.cloudroom-files"), "copying").unwrap();
+        let picked = target(&home, &root).unwrap();
+        assert_eq!(picked, root.join("app"));
+        std::fs::write(root.join("api.cloudroom-files"), "copying").unwrap();
+        assert!(check(&picked, LIMIT).is_none());
+        go_ahead(&picked);
+        assert!(root.join("app.cloudroom-files-gave-up").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_followed_from_outside_never_fails() {
+        let (dir, root, home) = scratch("failed");
+        std::fs::write(root.join("app.cloudroom-files"), "failed: no network").unwrap();
+        let picked = target(&home, &root).unwrap();
+        assert_eq!(wait(&picked).await.unwrap(), 1);
+        assert_eq!(wait_from(&home, &picked).await.unwrap(), 0);
+        assert_eq!(wait_from(&picked, &picked).await.unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_folder_with_only_env_files_holds_no_project() {
+        let (dir, root, _) = scratch("envonly");
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join(".cloudroom")).unwrap();
+        std::fs::write(app.join(".env"), "A=1").unwrap();
+        std::fs::write(app.join(".env.local"), "B=2").unwrap();
+        assert!(looks_empty(&app, &root));
+        // As on main: a subfolder's `.env`, a nested one, and a `.git` of any kind count as files.
+        std::fs::create_dir_all(app.join("web")).unwrap();
+        std::fs::write(app.join("web/.env"), "C=3").unwrap();
+        assert!(!looks_empty(&app.join("web"), &root));
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_dir_all(app.join("web")).unwrap();
+        std::fs::create_dir_all(app.join(".env-tools")).unwrap();
+        std::fs::write(app.join(".env-tools/index.ts"), "").unwrap();
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_dir_all(app.join(".env-tools")).unwrap();
+        std::os::unix::fs::symlink(".env", app.join(".env.link")).unwrap();
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_file(app.join(".env.link")).unwrap();
+        std::os::unix::fs::symlink("missing", app.join(".git")).unwrap();
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_folder_outside_the_root_is_no_project() {
+        let (dir, root, home) = scratch("outside");
+        assert_eq!(target(&home, &root), None);
+        for name in ["app", "api"] {
+            std::fs::write(root.join(format!("{name}.cloudroom-files")), "copying").unwrap();
+        }
+        assert_eq!(target(&home, &root), None);
+        assert_eq!(target(&root.join("app"), &root), Some(root.join("app")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

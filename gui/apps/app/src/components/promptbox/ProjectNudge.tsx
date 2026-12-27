@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { atom, useAtom, useAtomValue } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { sdk } from "@/lib/sdk";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { sdk } from "@/lib/net/sdk";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 export const projectNudgeEnabledAtom = createSyncedPreferenceAtom("projectNudge.enabled");
 export const projectNudgeConfidenceAtom = createSyncedPreferenceAtom("projectNudge.confidence");

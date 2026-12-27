@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useAtom, type WritableAtom } from "jotai";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
@@ -33,16 +34,16 @@ import {
   projectNudgeEnabledAtom,
   projectNudgeConfidenceAtom,
 } from "@/components/promptbox/ProjectNudge";
+import { reviewOffersEnabledAtom } from "@/components/promptbox/ReviewOffer";
 import { useCloudroomAccount, useSetDeepapi } from "@/hooks/queries/cloudroom-queries";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { sdk } from "@/lib/net/sdk";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "./settings-dropdown";
-import {
   SettingsDropdown,
-  ThreadNamingModelPicker,
-} from "./ThreadNamingModelPicker";
+} from "./settings-dropdown";
+import { ThreadNamingModelPicker } from "./ThreadNamingModelPicker";
 
 const threadNamingModelAtom = createSyncedPreferenceAtom("threadNaming.model");
 const threadNamingRulesAtom = createSyncedPreferenceAtom("threadNaming.rules");
@@ -82,7 +83,11 @@ export function ThreadNamingSettingsSection() {
           label="Model"
           description="Falls back to your other harness if it fails."
         >
-          <NamingModelDropdown value={model} onChange={setModel} />
+          <AiModelDropdown
+            ariaLabel="Thread naming model"
+            value={model}
+            onChange={setModel}
+          />
         </SettingsWithControl>
         <SettingsWithControl
           label="Rename vague titles"
@@ -103,16 +108,47 @@ export function ThreadNamingSettingsSection() {
   );
 }
 
-interface NamingModelDropdownProps {
+const KNOWN_HELPER_MODELS: Readonly<
+  Record<string, readonly { id: string; displayName: string }[]>
+> = {
+  "claude-code": [
+    { id: "claude-sonnet-5-6", displayName: "Sonnet 5.6" },
+    { id: "claude-haiku-5-5", displayName: "Haiku 5.5" },
+  ],
+  codex: [{ id: "gpt-6-luna", displayName: "GPT-6 Luna" }],
+  "acp-antigravity": [
+    { id: "gemini-helium-low", displayName: "Gemini Helium (Low)" },
+  ],
+};
+
+function knownModelLabel(harness: string | undefined, modelId: string | undefined): string | null {
+  if (!harness || !modelId) return null;
+  return (
+    KNOWN_HELPER_MODELS[harness]?.find((model) => model.id === modelId)
+      ?.displayName ?? null
+  );
+}
+
+interface AiModelDropdownProps {
+  ariaLabel: string;
+  /** Resolved `harness/model` when value is null; defaults to system inference model. */
+  automaticModel?: string | null;
+  /** Shown inside `Automatic (...)` when automaticModel is null. */
+  automaticFallbackLabel?: string;
+  includeKnownHelperModels?: boolean;
   /** Saved `harness/model` value; null is Automatic. */
   value: string | null;
   onChange: (value: string | null) => void;
 }
 
-/** One dropdown: Automatic, then each naming harness's models. */
-function NamingModelDropdown(props: NamingModelDropdownProps) {
+/** One dropdown: Automatic, then each inference harness's models. */
+function AiModelDropdown(props: AiModelDropdownProps) {
   const config = useSystemConfig().data?.aiServices;
-  const current = props.value ?? config?.inference ?? null;
+  const resolvedAutomatic =
+    props.automaticModel !== undefined
+      ? props.automaticModel
+      : (config?.inference ?? null);
+  const current = props.value ?? resolvedAutomatic;
   const [harness, modelId] = current?.split("/") ?? [];
   const currentModels =
     useSystemExecutionOptions({
@@ -121,8 +157,10 @@ function NamingModelDropdown(props: NamingModelDropdownProps) {
     }).data?.models ?? [];
   const currentLabel =
     currentModels.find((model) => model.id === modelId)?.displayName ??
+    knownModelLabel(harness, modelId) ??
     modelId ??
-    "None";
+    props.automaticFallbackLabel ??
+    null;
   const services = (config?.services ?? []).filter((service) =>
     service.kinds.includes("inference"),
   );
@@ -134,12 +172,14 @@ function NamingModelDropdown(props: NamingModelDropdownProps) {
           variant="outline"
           size="sm"
           className={cn(SETTINGS_DROPDOWN_TRIGGER_CLASS, "sm:w-56")}
-          aria-label="Thread naming model"
+          aria-label={props.ariaLabel}
         >
           <span className="min-w-0 truncate">
             {props.value === null
-              ? `Automatic (${currentLabel})`
-              : currentLabel}
+              ? currentLabel
+                ? `Automatic (${currentLabel})`
+                : "Automatic"
+              : (currentLabel ?? "None")}
           </span>
           <Icon name="ChevronDown" className="size-3.5 text-muted-foreground" />
         </Button>
@@ -150,7 +190,7 @@ function NamingModelDropdown(props: NamingModelDropdownProps) {
           SETTINGS_DROPDOWN_CONTENT_CLASS,
           "max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto",
         )}
-        mobileTitle="Thread naming model"
+        mobileTitle={props.ariaLabel}
       >
         <ModelItem
           label="Automatic (recommended)"
@@ -162,6 +202,7 @@ function NamingModelDropdown(props: NamingModelDropdownProps) {
             key={service.id}
             harness={service.id}
             fallbackLabel={service.displayName}
+            includeKnownHelperModels={props.includeKnownHelperModels}
             value={props.value}
             onChange={props.onChange}
           />
@@ -174,6 +215,7 @@ function NamingModelDropdown(props: NamingModelDropdownProps) {
 interface HarnessModelsProps {
   harness: string;
   fallbackLabel: string;
+  includeKnownHelperModels?: boolean;
   value: string | null;
   onChange: (value: string) => void;
 }
@@ -182,8 +224,14 @@ function HarnessModels(props: HarnessModelsProps) {
   const options = useSystemExecutionOptions({
     providerId: props.harness,
   }).data;
-  const models = options?.models ?? [];
-  if (models.length === 0) return null;
+  const discovered = options?.models ?? [];
+  if (discovered.length === 0) return null;
+  const extras = props.includeKnownHelperModels
+    ? (KNOWN_HELPER_MODELS[props.harness] ?? []).filter(
+        (known) => !discovered.some((model) => model.id === known.id),
+      )
+    : [];
+  const models = [...extras, ...discovered];
   const label =
     options?.providers.find((provider) => provider.id === props.harness)
       ?.displayName ?? props.fallbackLabel;
@@ -326,7 +374,7 @@ export function DeepapiSettingsSection() {
     >
       <SettingsWithControl
         label="Pay with Cloud Credits"
-        description="On by default. Charged at DeepAPI's price, with no extra margin. Off: agents use their built-in web tools."
+        description="Turn off to block DeepAPI spending across all your threads and clear your search preference."
       >
         <Switch
           aria-label="Pay with Cloud Credits"
@@ -342,20 +390,50 @@ export function DeepapiSettingsSection() {
 const promptSuggestionsEnabledAtom = createSyncedPreferenceAtom(
   "promptSuggestions.enabled",
 );
+const promptSuggestionsModelAtom = createSyncedPreferenceAtom(
+  "promptSuggestions.model",
+);
 
 export function PromptSuggestionsSetting() {
   const [enabled, setEnabled] = useAtom(promptSuggestionsEnabledAtom);
+  const [model, setModel] = useAtom(promptSuggestionsModelAtom);
+  const defaultModelQuery = useQuery({
+    queryKey: ["cloudroom", "prompt-suggestion-model"],
+    queryFn: ({ signal }) => sdk.cloudroom.promptSuggestionModel(signal),
+    enabled,
+    staleTime: 60_000,
+  });
+
   return (
-    <SettingsWithControl
-      label="Prompt suggestions"
-      description="After each reply, shows your likely next prompt in faint grey. Tab puts it in the box. Uses the smallest model (Haiku 5.5 or GPT-6 Luna) at low effort, only for the thread you have open. Rough estimate: about 0.1% of a $200 plan's weekly limit, 0.4% of a $100 plan, and 2% of a $20 plan."
-    >
-      <Switch
-        aria-label="Prompt suggestions"
-        checked={enabled}
-        onCheckedChange={setEnabled}
-      />
-    </SettingsWithControl>
+    <>
+      <SettingsWithControl
+        label="Prompt suggestions"
+        description="After each reply, shows your likely next prompt in faint grey. Tab puts it in the box. Runs at low effort, only for the thread you have open."
+      >
+        <Switch
+          aria-label="Prompt suggestions"
+          checked={enabled}
+          onCheckedChange={setEnabled}
+        />
+      </SettingsWithControl>
+      {enabled ? (
+        <SettingsWithControl
+          label="Prompt suggestion model"
+          description="Automatic uses Sonnet 5.6 on Claude Ultra ($200), Haiku 5.5 on other Claude plans, GPT-6 Luna on Codex, or Gemini Helium on Antigravity."
+        >
+          <AiModelDropdown
+            ariaLabel="Prompt suggestion model"
+            automaticModel={defaultModelQuery.data?.model ?? null}
+            automaticFallbackLabel={
+              defaultModelQuery.isSuccess ? "Off" : undefined
+            }
+            includeKnownHelperModels
+            value={model}
+            onChange={setModel}
+          />
+        </SettingsWithControl>
+      ) : null}
+    </>
   );
 }
 
@@ -372,6 +450,22 @@ export function SkillSuggestionsSetting() {
     >
       <Switch
         aria-label="Skill suggestions"
+        checked={enabled}
+        onCheckedChange={setEnabled}
+      />
+    </SettingsWithControl>
+  );
+}
+
+export function ReviewOffersSetting() {
+  const [enabled, setEnabled] = useAtom(reviewOffersEnabledAtom);
+  return (
+    <SettingsWithControl
+      label="Review buttons"
+      description="When an agent changed a fair amount of code, buttons above the chat box let another model review it. If you ignore them, they show less often."
+    >
+      <Switch
+        aria-label="Review buttons"
         checked={enabled}
         onCheckedChange={setEnabled}
       />
@@ -480,7 +574,7 @@ export function ThreadPurposeSettingsSection() {
       <div className="space-y-4">
         <SettingsWithControl
           label="Thread purpose"
-          description="Uses a small model call after each reply."
+          description="When a thread starts and after each reply, sends its title, first and latest messages (including ones from other agents), the previous note, the agent's recent replies, and its Git status to your Claude Code or Codex login for a small model call. A harness or model picked below gets them instead."
         >
           <Switch
             aria-label="Thread purpose"
@@ -511,18 +605,14 @@ export function ThreadPurposeSettingsSection() {
             <SettingsWithControl label="Reasoning effort">
               <SettingsDropdown
                 label="Thread purpose reasoning effort"
-                options={[...PURPOSE_EFFORT_OPTIONS]}
+                mobileTitle="Thread purpose reasoning effort"
+                options={PURPOSE_EFFORT_OPTIONS}
                 selected={effort}
                 triggerLabel={
                   PURPOSE_EFFORT_OPTIONS.find((option) => option.value === effort)
                     ?.label ?? effort
                 }
-                onSelect={(value) => {
-                  const next = PURPOSE_EFFORT_OPTIONS.find(
-                    (option) => option.value === value,
-                  );
-                  if (next) setEffort(next.value);
-                }}
+                onSelect={setEffort}
               />
             </SettingsWithControl>
           </>

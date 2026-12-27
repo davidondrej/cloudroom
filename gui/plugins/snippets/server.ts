@@ -1,6 +1,6 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import { commands, parseCommand } from "./library.ts";
+import { commands, isOrgMutation, parseCommand } from "./library.ts";
 import {
   emptyDevice,
   snippetService,
@@ -20,7 +20,7 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-export default function snippets(room: BbPluginApi) {
+export default function snippets(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, [
     "CREATE TABLE library (owner TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -60,11 +60,16 @@ export default function snippets(room: BbPluginApi) {
     })),
     async run(argv) {
       try {
+        const cmd = parseCommand([...argv]);
+        if (isOrgMutation(cmd))
+          throw new Error(
+            "Agents cannot modify Organization snippets. Edit them in the Cloudroom app.",
+          );
         const result = await service.run([...argv]);
         return {
           exitCode: 0,
           stdout:
-            typeof result === "string" && !parseCommand([...argv]).options.json
+            typeof result === "string" && !cmd.options.json
               ? result
               : JSON.stringify(result),
         };

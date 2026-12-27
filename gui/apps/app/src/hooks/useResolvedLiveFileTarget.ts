@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk";
+import type { ExperimentalLiveFileTarget } from "@cloudroom/plugin-sdk";
 import type { OpenInTargetContext } from "@cloudroom/host-daemon-contract";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useThreadStorageLocation } from "@/hooks/queries/thread-queries";

@@ -1,12 +1,12 @@
-import { z } from "zod";
 import { withoutBridgeRuntimeEnv } from "@cloudroom/provider-bridge-protocol/bridge-kit";
+import { z } from "zod";
 import {
   AcpAgentExitedError,
   createAcpAgentConnection,
   requestAcpInitialize,
 } from "./bridge/agent-connection.js";
 
-const PROBE_TIMEOUT_MS = 10_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
 export interface AcpAgentProbeRequest {
   command: string;
@@ -17,74 +17,73 @@ export interface AcpAgentProbeRequest {
 }
 
 export type AcpAgentProbe =
-  | {
-      reachable: true;
-      fork: boolean;
-    }
+  | { reachable: true; fork: boolean }
   | { reachable: false; reason: string };
-
-function describe(error: unknown): string {
-  if (error instanceof AcpAgentExitedError) {
-    return `the agent exited before it answered initialize: ${error.message}`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-export async function probeAcpAgent(
-  request: AcpAgentProbeRequest,
-): Promise<AcpAgentProbe> {
-  const timeoutMs = request.timeoutMs ?? PROBE_TIMEOUT_MS;
-  let connection: ReturnType<typeof createAcpAgentConnection> | undefined;
-  try {
-    connection = createAcpAgentConnection({
-      command: request.command,
-      args: [...request.args],
-      cwd: request.cwd,
-      env: withoutBridgeRuntimeEnv({ ...process.env, ...(request.env ?? {}) }),
-      recordThreadId: null,
-      onNotification: () => {},
-      onRequest: (_method, _params, responder) => {
-        responder.error(-32601, "bb is probing this agent's capabilities");
-      },
-      onExit: () => {},
-    });
-  } catch (error) {
-    return { reachable: false, reason: describe(error) };
-  }
-
-  const connected = connection;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    setTimeout(
-      () =>
-        reject(
-          new Error(
-            `the agent did not answer initialize within ${timeoutMs}ms`,
-          ),
-        ),
-      timeoutMs,
-    ).unref?.();
-  });
-
-  try {
-    const result = await Promise.race([
-      requestAcpInitialize(connected, {
-        parameterizedModelPicker: false,
-        fsAccess: true,
-      }),
-      timeout,
-    ]);
-    return {
-      reachable: true,
-      fork: result.agentCapabilities?.sessionCapabilities?.fork != null,
-    };
-  } catch (error) {
-    return { reachable: false, reason: describe(error) };
-  } finally {
-    connected.kill();
-  }
-}
 
 export const acpAgentProbeSchema: z.ZodType<AcpAgentProbe> = z.union([
   z.object({ reachable: z.literal(true), fork: z.boolean() }),
   z.object({ reachable: z.literal(false), reason: z.string() }),
 ]);
+
+function formatProbeFailure(err: unknown): string {
+  if (err instanceof AcpAgentExitedError) {
+    return `the agent exited before it answered initialize: ${err.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function probeAcpAgent(
+  request: AcpAgentProbeRequest,
+): Promise<AcpAgentProbe> {
+  const budgetMs = request.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  let conn: ReturnType<typeof createAcpAgentConnection>;
+  try {
+    conn = createAcpAgentConnection({
+      command: request.command,
+      args: [...request.args],
+      cwd: request.cwd,
+      env: withoutBridgeRuntimeEnv({ ...process.env, ...request.env }),
+      recordThreadId: null,
+      onNotification: () => undefined,
+      onRequest: (_method, _params, responder) => {
+        responder.error(
+          -32601,
+          "Cloudroom is probing this agent's capabilities",
+        );
+      },
+      onExit: () => undefined,
+    });
+  } catch (err) {
+    return { reachable: false, reason: formatProbeFailure(err) };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new Error(`the agent did not answer initialize within ${budgetMs}ms`),
+      );
+    }, budgetMs);
+    timer.unref?.();
+  });
+
+  try {
+    const init = await Promise.race([
+      requestAcpInitialize(conn, {
+        parameterizedModelPicker: false,
+        fsAccess: true,
+      }),
+      deadline,
+    ]);
+    const forkSupported =
+      init.agentCapabilities?.sessionCapabilities?.fork != null;
+    return { reachable: true, fork: forkSupported };
+  } catch (err) {
+    return { reachable: false, reason: formatProbeFailure(err) };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    conn.kill();
+  }
+}

@@ -10,6 +10,10 @@ const RESUME_CHECK: Duration = Duration::from_secs(10);
 /// saved paused, so only an account switch runs it and wakes the sandbox (web/lib/automations.ts
 /// `resumeAfterSwitch`). Its time is a placeholder.
 const PAUSED_SECS: u64 = 30 * 24 * 60 * 60;
+/// A thread waits this long for an away computer; `computerBack` (web/lib/automations.ts) runs its loop sooner. It stops
+/// after this many waits in a row that never reached the computer.
+const AWAIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_WAITS: u32 = 3;
 /// How long a plan limit holds the account's loops when the harness gave no reset time (Pi, some credits).
 const LIMIT_HOLD_MS: u64 = 60 * 60 * 1000;
 /// A report like the last one sent (same credits, a reset within 10 minutes) waits this long, so a limit with an
@@ -74,6 +78,7 @@ pub(super) fn unpromise(mut error: String) -> String {
 fn resume_prompt(input: &Value) -> bool {
     input["text"].as_str().is_some_and(|t| {
         t.starts_with("[Cloudroom automation \"Resume after ") && t.contains("plan limit · ")
+            || t.starts_with("[Cloudroom automation \"Resume when ") && t.contains(" is back · ")
     })
 }
 
@@ -90,13 +95,35 @@ enum Change {
 }
 
 impl Session {
+    /// Whether a plan limit or an away computer stopped this thread.
+    pub(super) fn stopped(&self) -> bool {
+        self.usage_limited || self.awaits.is_some()
+    }
+
+    /// A new turn ends a plan limit's stop, and its loop retires. A wait for a computer outlasts others' prompts, such as a
+    /// subagent's report: only its own run (`resumes`) ends it, or the user's message, both when accepted and when its
+    /// turn starts, since one sent during the tries is accepted before the wait begins.
+    pub(super) fn moved_on(&mut self, request: &str, resumes: bool) {
+        let user = super::user_request(request);
+        if user {
+            self.waits = 0;
+        }
+        self.usage_limited = false;
+        self.usage_resets_ms = None;
+        if self.awaits.is_none() || user || resumes {
+            self.awaits = None;
+            self.resume_plan_only = false;
+            self.resume_spent.extend(self.resume_loop.take());
+        }
+    }
+
     /// Whether a prompt is a guarded loop run (ADR 0292): sent with `plan_only`, or a resume prompt inheriting it.
     pub(super) fn plan_only(&self, input: &Value) -> bool {
         input["plan_only"] == true
             || (input.get("plan_only").is_none() && self.resume_plan_only && resume_prompt(input))
     }
 
-    /// A resume prompt runs only from this limit's own loop, while the limit still stops the thread and no newer work
+    /// A resume prompt runs only from this stop's own loop, while it still stops the thread and no newer work
     /// waits. One from a retired or unknown loop, or sent after the thread moved on or was stopped, is refused.
     pub(super) fn resume_accepts(&self, request: &str, input: &Value) -> bool {
         let from_loop = resume_prompt(input)
@@ -106,7 +133,7 @@ impl Session {
                 .chain(&self.resume_spent)
                 .any(|id| loop_request(id, request));
         !from_loop
-            || (self.usage_limited
+            || (self.stopped()
                 && !self.queue_paused
                 && self.queue.is_empty()
                 && self
@@ -119,7 +146,7 @@ impl Session {
         if let Some(id) = self.resume_spent.first() {
             return Some(Change::Delete(id.clone()));
         }
-        let stopped = self.usage_limited
+        let stopped = self.stopped()
             && !self.queue_paused
             && !self.archived
             && self.close_request.is_none()
@@ -127,9 +154,14 @@ impl Session {
         match &self.resume_loop {
             Some(id) => (!stopped).then(|| Change::Delete(id.clone())),
             None if stopped && !self.resume_refused => {
-                Some(Change::Create(self.usage_resets_ms.filter(|at| {
-                    self.limit_resumes < MAX_RESUMES && at.saturating_sub(now) <= RESUME_WITHIN_MS
-                })))
+                Some(Change::Create(if self.usage_limited {
+                    self.usage_resets_ms.filter(|at| {
+                        self.limit_resumes < MAX_RESUMES
+                            && at.saturating_sub(now) <= RESUME_WITHIN_MS
+                    })
+                } else {
+                    Some(now + AWAIT_MS)
+                }))
             }
             None => None,
         }
@@ -138,10 +170,16 @@ impl Session {
     /// Names the whole session, so two sessions never share a loop, and the provider, so the website can run a
     /// provider's loops on an account switch.
     fn resume_name(&self) -> String {
+        if let (false, Some((name, device))) = (self.usage_limited, &self.awaits) {
+            // Cut to the website's 200 bytes. It needs only enough of the device to tell one account's computers apart.
+            let session = &self.session_id;
+            return format!("Resume when {name:.32} is back · {device:.12} · {session}");
+        }
         let provider = match self.harness {
             runtime::Kind::Claude => "Claude ",
             runtime::Kind::Codex => "Codex ",
             runtime::Kind::Cursor => "Cursor ",
+            runtime::Kind::Antigravity => "Antigravity ",
             _ => "",
         };
         format!("Resume after {provider}plan limit · {}", self.session_id)
@@ -149,8 +187,31 @@ impl Session {
 }
 
 impl Manager {
+    pub(crate) fn waits_for_computer(&self, id: &str) -> bool {
+        (self.local.lock().unwrap().sessions.get(id)).is_some_and(|s| s.awaits.is_some())
+    }
+    /// The thread waits for this computer. False when it already did several times in a row without reaching it.
+    pub(crate) fn wait_for_computer(&self, id: &str, device: &str, name: &str) -> bool {
+        let mut local = self.local.lock().unwrap();
+        let again = (local.sessions.get(id)).is_some_and(|s| s.waits < MAX_WAITS);
+        let wait = json!({"device":device,"name":name});
+        again && local.append(id, "computer_wait", wait, None).is_ok()
+    }
+    /// A computer answered this thread, so a wait for one is over.
+    pub(crate) fn computer_reached(&self, id: &str) {
+        let mut local = self.local.lock().unwrap();
+        if local.sessions.get(id).is_some_and(|s| s.waits > 0) {
+            let _ = local.append(id, "computer_wait", json!({}), None);
+        }
+    }
+
     pub async fn claude_auth_status(&self) -> runtime::auth::Status {
-        self.claude_login.status(&self.config).await
+        let status = self.claude_login.status(&self.config).await;
+        if self.claude_login.take_switched().await {
+            self.claude_auth.forget();
+            self.invalidate_catalog(runtime::Kind::Claude);
+        }
+        status
     }
 
     pub async fn claude_account(
@@ -163,14 +224,24 @@ impl Manager {
         if self.is_stopping() {
             return Err(Error::Conflict("service is stopping"));
         }
-        Ok(self
+        let status = self
             .claude_login
             .action(&self.config, action, id, code, state)
-            .await)
+            .await;
+        if self.claude_login.take_switched().await {
+            self.claude_auth.forget();
+            self.invalidate_catalog(runtime::Kind::Claude);
+        }
+        Ok(status)
     }
 
-    pub fn start_auth_monitor(&self) {
+    pub fn start_auth_monitor(self: &Arc<Self>) {
         self.claude_auth.start(&self.config, &self.observability);
+        // A sandbox wakes with the newest saved login, which may be the one a paused thread waits for.
+        if !self.login_paused().is_empty() {
+            let manager = self.clone();
+            tokio::spawn(async move { manager.codex_switched(true).await });
+        }
     }
 
     pub async fn codex_auth_status(self: &Arc<Self>) -> runtime::auth::Status {
@@ -183,6 +254,7 @@ impl Manager {
         self.apply_codex_status(&status);
         if switched {
             self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi]);
+            self.continue_rejected();
         }
         status
     }
@@ -275,26 +347,50 @@ impl Manager {
 
     /// A new Codex login: the old account's limits and credits no longer apply, here or on the website.
     fn codex_login_changed(&self) {
+        self.invalidate_catalog(runtime::Kind::Codex);
         *self.codex_reported.lock().unwrap() = None;
         self.clear_plan("codex", true);
         self.clear_plan("pi", true);
     }
 
-    /// Verify a login installed outside the core, then continue quota-stopped work.
-    pub async fn codex_switched(self: &Arc<Self>) -> (runtime::auth::Status, Vec<String>) {
+    /// Verify a login installed outside the core, then continue the work the old one stopped. `renewed`: the same
+    /// account's newer login, so its plan limits still hold.
+    pub async fn codex_switched(
+        self: &Arc<Self>,
+        renewed: bool,
+    ) -> (runtime::auth::Status, Vec<String>) {
+        self.invalidate_catalog(runtime::Kind::Codex);
         let status = self.codex_auth.verify(&self.config).await;
-        let continued = if status.state == "connected" {
+        let mut continued = Vec::new();
+        if status.state == "connected" && !renewed {
             self.codex_login_changed();
             self.apply_codex_status(&status);
-            self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi])
-        } else {
-            Vec::new()
-        };
+            continued = self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi]);
+        }
+        if matches!(status.state, "connected" | "limited") {
+            continued.extend(self.continue_rejected());
+        }
         (status, continued)
+    }
+
+    fn login_paused(&self) -> Vec<String> {
+        let local = self.local.lock().unwrap();
+        (local.sessions.values())
+            .filter(|s| s.queue_paused && s.login_paused && !s.archived)
+            .map(|s| s.session_id.clone())
+            .collect()
+    }
+
+    /// Codex's login works again: threads the old one paused take up what it refused, then what waited behind it.
+    fn continue_rejected(self: &Arc<Self>) -> Vec<String> {
+        let ids = self.login_paused();
+        self.continue_sessions(&mut self.local.lock().unwrap(), ids)
     }
 
     /// The website wrote a new Claude login (ADR 0197): continue Claude work its plan limit stopped.
     pub fn claude_switched(self: &Arc<Self>) -> Vec<String> {
+        self.claude_auth.forget();
+        self.invalidate_catalog(runtime::Kind::Claude);
         self.clear_plan("claude-code", true);
         self.continue_limited(&[runtime::Kind::Claude])
     }
@@ -302,11 +398,18 @@ impl Manager {
     /// The website wrote a new Cursor login: continue Cursor work its plan limit stopped. Each Cursor run reads the
     /// login, so no restart is needed.
     pub fn cursor_switched(self: &Arc<Self>) -> Vec<String> {
+        self.invalidate_catalog(runtime::Kind::Cursor);
         self.continue_limited(&[runtime::Kind::Cursor])
     }
 
-    /// Send "keep working" to these harnesses' sessions stopped by a usage limit. Turns still running on the old login
-    /// continue too, once the limit stops them (`advance`).
+    /// The website wrote a new Antigravity login: continue quota-stopped Antigravity work on the new login.
+    pub fn antigravity_switched(self: &Arc<Self>) -> Vec<String> {
+        self.invalidate_catalog(runtime::Kind::Antigravity);
+        self.continue_limited(&[runtime::Kind::Antigravity])
+    }
+
+    /// Send "keep working" to these harnesses' sessions stopped by a usage limit or a rejected login. Turns still
+    /// running on the old login continue too, once it stops them (`advance`).
     fn continue_limited(self: &Arc<Self>, harnesses: &[runtime::Kind]) -> Vec<String> {
         if self.is_stopping() || self.storage.blocks() {
             return Vec::new();
@@ -321,7 +424,7 @@ impl Manager {
             .sessions
             .values()
             .filter(|s| {
-                s.usage_limited
+                (s.usage_limited || s.login_rejected)
                     && !s.archived
                     && harnesses.contains(&s.harness)
                     // Awake and idle, going to sleep (the app's switch asks for it), or asleep.
@@ -352,11 +455,16 @@ impl Manager {
         }
         let mut continued = Vec::new();
         for id in ids {
-            if !local.sessions[&id].can_resume() {
+            // Opening the thread already starts its agent, on the new login.
+            let starting = local.sessions[&id].state == SessionState::Resuming;
+            if !starting && !local.sessions[&id].can_resume() {
                 continue;
             }
-            // The continuation of a `plan_only` loop run stays `plan_only` (ADR 0292).
-            let mut input = json!({"text":"keep working"});
+            if local.sessions[&id].queue_paused && local.settle_pause(&id, "resume").is_err() {
+                continue;
+            }
+            // The continuation of a `plan_only` loop run stays `plan_only` (ADR 0292). It goes before what waits.
+            let mut input = json!({"text":"keep working","first":true});
             if local.sessions[&id].resume_plan_only {
                 input["plan_only"] = json!(true);
             }
@@ -377,9 +485,9 @@ impl Manager {
                 continue;
             }
             // A sleep, not a crash: it settles the switch's own pending sleep and keeps the turn's one recovery.
-            if local.sessions[&id].handle.is_some() {
+            if !starting && local.sessions[&id].handle.is_some() {
                 self.release(local, &id);
-            } else if self.wake(local, &id).is_err() {
+            } else if !starting && self.wake(local, &id).is_err() {
                 continue;
             }
             continued.push(id);
@@ -456,6 +564,31 @@ impl Manager {
         if !repeat || plan.credits_until.get(harness).copied() != paid {
             plan.save(&self.config.state_dir);
         }
+    }
+
+    /// Claude rejected the saved login: the website skips the account's Claude loops until a new login lands or a day
+    /// passes (web/lib/automations.ts `held`). Sent like a plan limit, so a newer login drops it unsent and a clear
+    /// (`claude_switched`, a working turn) ends it. Once per `REPORT_AGAIN_MS`.
+    pub(super) fn report_rejected_login(&self) {
+        let (harness, now) = ("claude-code", now_ms());
+        let login = self.login_of(harness);
+        let mut plan = self.plan.lock().unwrap();
+        let recent = plan
+            .sent
+            .get(harness)
+            .is_some_and(|&(_, until, at)| until != 0 && now.saturating_sub(at) < REPORT_AGAIN_MS);
+        if recent || self.history.api.is_none() {
+            return;
+        }
+        plan.generation += 1;
+        let report = (
+            plan.generation,
+            json!({"harness":harness,"login":true,"at":now}),
+            login,
+        );
+        plan.reports.insert(harness.to_owned(), report);
+        plan.sent.insert(harness.to_owned(), (false, now, now));
+        plan.save(&self.config.state_dir);
     }
 
     /// The harness is on its plan again (a reset, an upgrade) or another login is in use (`switch`): its credits hold
@@ -754,7 +887,11 @@ impl Manager {
     }
 
     pub async fn cursor_auth_status(&self) -> runtime::auth::Status {
-        self.cursor_auth.status(&self.config, &self.storage).await
+        let status = self.cursor_auth.status(&self.config, &self.storage).await;
+        if self.cursor_auth.take_switched().await {
+            self.invalidate_catalog(runtime::Kind::Cursor);
+        }
+        status
     }
     pub async fn cursor_account(
         &self,
@@ -785,7 +922,7 @@ impl Manager {
                 "close Cursor sessions before changing the cloud login",
             ));
         }
-        Ok(if let Some(key) = key {
+        let status = if let Some(key) = key {
             self.cursor_auth
                 .set_key(&self.config, &self.storage, key)
                 .await
@@ -793,7 +930,11 @@ impl Manager {
             self.cursor_auth
                 .login(&self.config, &self.storage, request)
                 .await
-        })
+        };
+        if self.cursor_auth.take_switched().await {
+            self.invalidate_catalog(runtime::Kind::Cursor);
+        }
+        Ok(status)
     }
 }
 
@@ -1067,6 +1208,189 @@ mod tests {
             !local.sessions["a"]
                 .resume_accepts("auto_aaaa1111_1792500000", &json!({"text":"keep working"}))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_thread_waits_for_its_computer_until_it_or_the_user_is_back() {
+        let (mut local, dir) = limited_session("computer");
+        let now = now_ms();
+        let event = |local: &mut Local, kind: &str, data: Value| {
+            local.append("a", kind, data, None).unwrap();
+        };
+        let wait = |local: &mut Local| {
+            let computer = json!({"device":"b".repeat(32),"name":"macbook (2)"});
+            event(local, "computer_wait", computer);
+            assert_eq!(change(local, now), "create timed");
+            let episode = local.sessions["a"].limit_episode;
+            event(local, "resume_loop", json!({"id":"w-1","episode":episode}));
+        };
+        wait(&mut local);
+        let name = local.sessions["a"].resume_name();
+        assert_eq!(name, "Resume when macbook (2) is back · bbbbbbbbbbbb · a");
+        // A subagent's report leaves the wait alone. The loop's own run ends it, but not the count of waits in a row.
+        let run = |local: &mut Local, request: &str| {
+            prompt(local, request);
+            let turn = json!({"state":"starting_turn","request_id":request});
+            event(local, "state", turn);
+        };
+        run(&mut local, "notice_1");
+        assert_eq!(change(&local, now), "none");
+        let text = json!({"text": format!("[Cloudroom automation \"{name}\" due: w-1]")});
+        assert!(local.sessions["a"].resume_accepts("auto_w1_1", &text));
+        run(&mut local, "auto_w1_1");
+        assert_eq!(change(&local, now), "delete w-1");
+        event(&mut local, "resume_loop", json!({"deleted":"w-1"}));
+        wait(&mut local);
+        assert_eq!(local.sessions["a"].waits, 2);
+        // So does the user's message, and the count starts over.
+        run(&mut local, "app_1");
+        assert_eq!(change(&local, now), "delete w-1");
+        assert!(!local.sessions["a"].resume_accepts("auto_w1_2", &text));
+        assert_eq!(local.sessions["a"].waits, 0);
+        // And one they sent during the tries: accepted before the wait began, it ends the wait when its turn starts.
+        event(&mut local, "resume_loop", json!({"deleted":"w-1"}));
+        prompt(&mut local, "app_2");
+        wait(&mut local);
+        let turn = json!({"state":"starting_turn","request_id":"app_2"});
+        event(&mut local, "state", turn);
+        assert_eq!(change(&local, now), "delete w-1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_codex_switch_seen_only_in_auth_json_never_restarts_it_at_a_limited_turns_end() {
+        // #4068: that path stays as before for Codex; the switch applies at its next idle restart.
+        let dir = std::env::temp_dir().join(format!("cloudroom-codex-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join(".codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let login = |account: &str| {
+            let auth = format!(r#"{{"tokens":{{"account_id":"{account}"}}}}"#);
+            std::fs::write(home.join("auth.json"), auth).unwrap();
+        };
+        login("fake-account-a");
+        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/core_fixture.py");
+        let profile = crate::config::HarnessConfig {
+            binary,
+            home: home.clone(),
+            model: "fixture".into(),
+            provider: None,
+        };
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.join("state"),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: [(runtime::Kind::Codex, profile)].into(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config.clone()).unwrap();
+        let (handle, _events) = runtime::Handle::spawn_guarded(
+            &config,
+            runtime::Kind::Codex,
+            None,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut local = manager.local.lock().unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"codex"}});
+        local.append("a", "receipt", start, None).unwrap();
+        let native = json!({"id":"n1","path":"/n1.jsonl"});
+        local.append("a", "native_identity", native, None).unwrap();
+        local
+            .append("a", "state", json!({"state":"running"}), None)
+            .unwrap();
+        local
+            .append("a", "usage_limited", json!({"harness":"codex"}), None)
+            .unwrap();
+        let session = local.sessions.get_mut("a").unwrap();
+        (session.handle, session.ready) = (Some(handle.clone()), true);
+        login("fake-account-b");
+        manager.advance(&mut local, "a", true);
+        assert!(!local.sessions["a"].releasing);
+        handle.request_shutdown();
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_switched_resumes_limited_sessions() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-agy-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: runtime::Kind::Antigravity,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"antigravity"}});
+            local.append("a", "receipt", start, None).unwrap();
+            local
+                .append(
+                    "a",
+                    "native_identity",
+                    json!({"id":"n1","path":"/n1.jsonl"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append("a", "state", json!({"state":"sleeping"}), None)
+                .unwrap();
+            local
+                .append("a", "usage_limited", json!({"harness":"antigravity"}), None)
+                .unwrap();
+            assert_eq!(
+                local.sessions["a"].resume_name(),
+                "Resume after Antigravity plan limit · a"
+            );
+        }
+        assert_eq!(manager.antigravity_switched(), vec!["a".to_string()]);
+        // A session whose login Claude rejected continues the same way once a new Claude login is saved.
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = json!({"request_id":"s2","command":"start","state":"completed","input":{"harness":"claude-code"}});
+            local.append("b", "receipt", start, None).unwrap();
+            let native = json!({"id":"n2","path":"/n2.jsonl"});
+            local.append("b", "native_identity", native, None).unwrap();
+            let sleeping = json!({"state":"sleeping"});
+            local.append("b", "state", sleeping, None).unwrap();
+        }
+        assert!(manager.claude_switched().is_empty());
+        manager
+            .local
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("b")
+            .unwrap()
+            .login_rejected = true;
+        assert_eq!(manager.claude_switched(), vec!["b".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

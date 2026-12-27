@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserWindowConstructorOptions } from "electron";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createDesktopWindowFactory,
   type DesktopBrowserWindow,
@@ -12,7 +12,10 @@ import {
   type DesktopWindowWebContents,
 } from "../src/desktop-window-factory.js";
 import type { DesktopContextMenuWebContents } from "../src/desktop-context-menu.js";
-import { readPersistedWindowStateEntries } from "../src/window-state.js";
+import {
+  readPersistedWindowStateEntries,
+  writePersistedWindowStateEntries,
+} from "../src/window-state.js";
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
@@ -38,6 +41,7 @@ async function createTempDir(): Promise<TempDir> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (tempDirs.length > 0) {
     const tempDir = tempDirs.pop();
     if (tempDir !== undefined) {
@@ -56,14 +60,24 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
       this.addedDictionaryWords.push(word);
       return true;
     },
+    availableSpellCheckerLanguages: ["en-US"],
+    getSpellCheckerLanguages: () => ["en-US"],
+    isSpellCheckerEnabled: () => true,
     setSpellCheckerEnabled: (enabled) => {
       this.spellCheckerEnabledValues.push(enabled);
     },
+    setSpellCheckerLanguages: () => {},
     once: () => {},
   };
   public readonly contextMenuListeners: Parameters<
     DesktopContextMenuWebContents["on"]
   >[1][] = [];
+  private readonly didNavigateListeners: Array<
+    (event: unknown, url: string) => void
+  > = [];
+  private readonly didNavigateInPageListeners: Array<
+    (event: unknown, url: string, isMainFrame: boolean) => void
+  > = [];
   public readonly replacedMisspellings: string[] = [];
   public windowOpenHandler: DesktopWindowOpenHandler | null = null;
   public readonly zoomFactors: number[] = [];
@@ -71,6 +85,15 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
 
   constructor(id: number) {
     this.id = id;
+  }
+
+  emitNavigateInPage(url: string, isMainFrame = true): void {
+    if (isMainFrame) {
+      this.url = url;
+    }
+    for (const listener of this.didNavigateInPageListeners) {
+      listener({}, url, isMainFrame);
+    }
   }
 
   getURL(): string {
@@ -83,10 +106,31 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
     }
   }
 
-  on(...args: Parameters<DesktopContextMenuWebContents["on"]>): void {
-    const [eventName, listener] = args;
+  on(
+    eventName: "context-menu",
+    listener: Parameters<DesktopContextMenuWebContents["on"]>[1],
+  ): void;
+  on(
+    eventName: "did-navigate",
+    listener: (event: unknown, url: string) => void,
+  ): void;
+  on(
+    eventName: "did-navigate-in-page",
+    listener: (event: unknown, url: string, isMainFrame: boolean) => void,
+  ): void;
+  on(eventName: string, listener: (...args: never[]) => void): void {
     if (eventName === "context-menu") {
-      this.contextMenuListeners.push(listener);
+      this.contextMenuListeners.push(
+        listener as Parameters<DesktopContextMenuWebContents["on"]>[1],
+      );
+    } else if (eventName === "did-navigate") {
+      this.didNavigateListeners.push(
+        listener as (event: unknown, url: string) => void,
+      );
+    } else if (eventName === "did-navigate-in-page") {
+      this.didNavigateInPageListeners.push(
+        listener as (event: unknown, url: string, isMainFrame: boolean) => void,
+      );
     }
   }
 
@@ -118,9 +162,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   public maximized = false;
   public minimized = false;
   public shown = false;
+  public bounds: WindowBounds;
+  public normalBounds: WindowBounds;
   private destroyed = false;
-  private readonly bounds: WindowBounds;
-  private readonly closedListeners: Array<() => void> = [];
+  private readonly listeners = new Map<string, Array<() => void>>();
   private readyToShowListener: (() => void) | null = null;
 
   constructor(args: FakeDesktopWindowArgs) {
@@ -137,16 +182,26 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
       x: args.options.x ?? 0,
       y: args.options.y ?? 0,
     };
+    this.normalBounds = { ...this.bounds };
   }
 
   private static nextWindowId = 1;
   private static nextWebContentsId = 1;
 
-  emitClosed(): void {
-    this.destroyed = true;
-    for (const listener of this.closedListeners) {
+  emit(eventName: string): void {
+    for (const listener of this.listeners.get(eventName) ?? []) {
       listener();
     }
+  }
+
+  emitCloseAndClosed(): void {
+    this.emit("close");
+    this.emitClosed();
+  }
+
+  emitClosed(): void {
+    this.destroyed = true;
+    this.emit("closed");
   }
 
   emitReadyToShow(): void {
@@ -157,6 +212,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
 
   getBounds(): WindowBounds {
     return this.bounds;
+  }
+
+  getNormalBounds(): WindowBounds {
+    return this.normalBounds;
   }
 
   isDestroyed(): boolean {
@@ -185,12 +244,20 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   on(
-    eventName: "close" | "closed" | "enter-full-screen" | "leave-full-screen",
+    eventName:
+      | "close"
+      | "closed"
+      | "enter-full-screen"
+      | "leave-full-screen"
+      | "maximize"
+      | "move"
+      | "resize"
+      | "unmaximize",
     listener: () => void,
   ): void {
-    if (eventName === "closed") {
-      this.closedListeners.push(listener);
-    }
+    const existing = this.listeners.get(eventName) ?? [];
+    existing.push(listener);
+    this.listeners.set(eventName, existing);
   }
 
   once(eventName: "ready-to-show", listener: () => void): void {
@@ -268,9 +335,9 @@ describe("desktop window factory", () => {
     expect(createdWindows[0]?.options.titleBarStyle).toBe("hiddenInset");
     expect(createdWindows[0]?.options).not.toHaveProperty("autoHideMenuBar");
     expect(createdWindows[0]?.options.webPreferences?.spellcheck).toBe(true);
-    expect(createdWindows[0]?.webContents.spellCheckerEnabledValues).toEqual([
-      true,
-    ]);
+    expect(createdWindows[0]?.webContents.spellCheckerEnabledValues).toEqual(
+      [],
+    );
     expect(createdWindows[0]?.options.trafficLightPosition).toEqual({
       x: 18,
       y: 18,
@@ -586,5 +653,257 @@ describe("desktop window factory", () => {
     expect(createdWindows[0]?.options).not.toHaveProperty(
       "trafficLightPosition",
     );
+  });
+
+  it("preserves last-window bounds across close, quit, relaunch, and Dock reopen", async () => {
+    const tempDir = await createTempDir();
+    let quitting = false;
+    let nextKey = 1;
+    const makeFactory = (created: FakeDesktopWindow[]) =>
+      createDesktopWindowFactory({
+        browserWindowCreator: {
+          create(options) {
+            const win = new FakeDesktopWindow({ options });
+            created.push(win);
+            return win;
+          },
+        },
+        createWindowStateKey: () => `window-${++nextKey}`,
+        displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+        icon: undefined,
+        isLinuxFrameless: false,
+        isLinuxTransparent: false,
+        isMac: false,
+        isQuitting: () => quitting,
+        openExternalUrl() {},
+        preloadPath: "/tmp/preload.cjs",
+        userDataPath: tempDir.path,
+      });
+
+    const created1: FakeDesktopWindow[] = [];
+    const f1 = makeFactory(created1);
+    const w1 = (await f1.createWindow({
+      initialUrl: "http://127.0.0.1:38886/a",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+    const w2 = (await f1.createWindow({
+      initialUrl: "http://127.0.0.1:38886/threads/thr_2",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+    w2.maximized = false;
+    w2.bounds = { x: 230, y: 110, width: 980, height: 680 };
+    w2.normalBounds = { x: 80, y: 80, width: 1280, height: 900 }; // stale Linux normalBounds
+
+    // Close primary first, then close the remaining window (X button before app.quit).
+    w1.emitCloseAndClosed();
+    w2.emitCloseAndClosed();
+    quitting = true;
+    await f1.persistOpenWindows();
+
+    // Relaunch restores the last window under "main" with live normal bounds + route.
+    quitting = false;
+    const created2: FakeDesktopWindow[] = [];
+    const f2 = makeFactory(created2);
+    const [reopened] = (await f2.restoreSavedWindows({
+      initialUrl: "http://127.0.0.1:38886",
+    })) as FakeDesktopWindow[];
+    expect(reopened?.maximized).toBe(false);
+    expect(reopened?.options).toMatchObject({
+      x: 230,
+      y: 110,
+      width: 980,
+      height: 680,
+    });
+    expect(reopened?.webContents.url).toBe(
+      "http://127.0.0.1:38886/threads/thr_2",
+    );
+
+    // Closing last window and reopening via Dock (createWindow) reuses its bounds.
+    reopened?.emitCloseAndClosed();
+    const dockWin = (await f2.createWindow({
+      initialUrl: "http://127.0.0.1:38886",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+    expect(dockWin.maximized).toBe(false);
+    expect(dockWin.options).toMatchObject({
+      x: 230,
+      y: 110,
+      width: 980,
+      height: 680,
+    });
+  });
+
+  it("debounces resize/navigation saves and retains last valid route across error pages", async () => {
+    vi.useFakeTimers();
+    const tempDir = await createTempDir();
+    let quitting = false;
+    const factory = createDesktopWindowFactory({
+      browserWindowCreator: { create: (options) => new FakeDesktopWindow({ options }) },
+      createWindowStateKey: () => "window-2",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => quitting,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+
+    const win = (await factory.createWindow({
+      initialUrl: "http://127.0.0.1:38886",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+    win.maximized = false;
+    win.bounds = { x: 200, y: 120, width: 960, height: 640 };
+    win.emit("resize");
+    win.webContents.emitNavigateInPage(
+      "http://127.0.0.1:38886/threads/thr_nav",
+      true,
+    );
+    win.webContents.emitNavigateInPage(
+      "http://127.0.0.1:38886/subframe-ignored",
+      false,
+    );
+    // Temporary data: error page before the debounced flush runs must not drop lastRoute.
+    win.webContents.url = "data:text/html,error";
+    await vi.advanceTimersByTimeAsync(450);
+    // Drain the queued debounced write without taking a fresh snapshot.
+    quitting = true;
+    win.emitClosed();
+    await factory.persistOpenWindows();
+
+    const entries = await readPersistedWindowStateEntries({
+      userDataPath: tempDir.path,
+    });
+    expect(entries).toEqual([
+      {
+        bounds: { x: 200, y: 120, width: 960, height: 640 },
+        isFullScreen: false,
+        isMaximized: false,
+        route: "/threads/thr_nav",
+        stateKey: "main",
+      },
+    ]);
+  });
+
+  it("uses rounded normalBounds when maximized or minimized", async () => {
+    const tempDir = await createTempDir();
+    const factory = createDesktopWindowFactory({
+      browserWindowCreator: { create: (options) => new FakeDesktopWindow({ options }) },
+      createWindowStateKey: () => "window-2",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => false,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+
+    const win = (await factory.createWindow({
+      initialUrl: "http://127.0.0.1:38886",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+    win.maximized = true;
+    win.minimized = true;
+    win.bounds = { x: -32000, y: -32000, width: 160, height: 28 };
+    win.normalBounds = { x: 250.4, y: 119.6, width: 1050.2, height: 720.8 };
+
+    await factory.persistOpenWindows();
+    const entries = await readPersistedWindowStateEntries({
+      userDataPath: tempDir.path,
+    });
+    expect(entries[0]?.bounds).toEqual({
+      x: 250,
+      y: 120,
+      width: 1050,
+      height: 721,
+    });
+    expect(entries[0]?.isMaximized).toBe(true);
+  });
+
+  it("preserves all saved windows when quitting mid-restore and deduplicates quit saves", async () => {
+    const tempDir = await createTempDir();
+    const saved = [
+      {
+        bounds: { x: 40, y: 40, width: 900, height: 650 },
+        isFullScreen: false,
+        isMaximized: false,
+        route: "/one",
+        stateKey: "main",
+      },
+      {
+        bounds: { x: 240, y: 120, width: 920, height: 660 },
+        isFullScreen: false,
+        isMaximized: false,
+        route: "/two",
+        stateKey: "window-2",
+      },
+    ];
+    await writePersistedWindowStateEntries({
+      entries: saved,
+      userDataPath: tempDir.path,
+    });
+
+    // Part A: Quit interrupts restoreSavedWindows after window 1 — must keep both saved windows.
+    let quitting = false;
+    let firstWindowCreated = false;
+    const f1 = createDesktopWindowFactory({
+      browserWindowCreator: {
+        create(options) {
+          const win = new FakeDesktopWindow({ options });
+          if (!firstWindowCreated) {
+            firstWindowCreated = true;
+            quitting = true;
+          }
+          return win;
+        },
+      },
+      createWindowStateKey: () => "window-extra",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => quitting,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+    await f1.restoreSavedWindows({ initialUrl: "http://127.0.0.1:38886" });
+    await f1.persistOpenWindows();
+    expect(
+      await readPersistedWindowStateEntries({ userDataPath: tempDir.path }),
+    ).toEqual(saved);
+
+    // Part B: After full restore, second persistOpenWindows() during quit reuses first snapshot.
+    quitting = false;
+    const f2 = createDesktopWindowFactory({
+      browserWindowCreator: { create: (options) => new FakeDesktopWindow({ options }) },
+      createWindowStateKey: () => "window-extra",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => quitting,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+    const [w1] = (await f2.restoreSavedWindows({
+      initialUrl: "http://127.0.0.1:38886",
+    })) as FakeDesktopWindow[];
+    quitting = true;
+    await f2.persistOpenWindows();
+    w1?.emitCloseAndClosed(); // closes mid-shutdown before second call
+    await f2.persistOpenWindows();
+    expect(
+      await readPersistedWindowStateEntries({ userDataPath: tempDir.path }),
+    ).toEqual(saved);
   });
 });

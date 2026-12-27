@@ -1,4 +1,12 @@
-import { chmod, cp, readdir, readFile, rename, rm } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -17,7 +25,6 @@ const NATIVE_EXTERNAL_PACKAGES = [
   "bufferutil",
   "fsevents",
   "node-pty",
-  "pino-roll",
   "utf-8-validate",
   // jiti loads plugin server entries as TypeScript at runtime and lazily
   // require()s its own transform files (babel.cjs); bundling it breaks that
@@ -110,7 +117,7 @@ const RELATIVE_JS_SPECIFIER = /["'](\.\.?\/[^"']+\.js)["']/g;
  * clearing it, so build A -> build B -> cache-hit restore of A leaves both
  * generations' content-hashed chunks side by side. The entry only references
  * its own hashes, so the extra files are dead weight, but packaging copies
- * the directory wholesale. bb-app prunes that copy during its build.
+ * the directory wholesale. room-runtime prunes that copy during its build.
  *
  * Refuses (throws) when the entry reaches no chunk at all. Reachability is a
  * regex over quoted `./x.js` specifiers, so a chunk layout it does not
@@ -167,11 +174,41 @@ export async function pruneUnreferencedChunks({ chunkDir, entry }) {
   return removed;
 }
 
+/**
+ * Replaces code units above U+00FF with `\uXXXX` escapes so V8 stores the script
+ * source as 1-byte Latin-1 instead of 2-byte UTF-16 (which doubles the source
+ * string size in RAM). Works in strings, template literals, and regexes.
+ */
+function escapeAboveLatin1(source) {
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const code = source.charCodeAt(i);
+    if (code <= 0xff) continue;
+    out += source.slice(last, i);
+    out += `\\u${code.toString(16).padStart(4, "0")}`;
+    last = i + 1;
+  }
+  return last === 0 ? source : out + source.slice(last);
+}
+
+async function rewriteFilesAsLatin1(files) {
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    const escaped = escapeAboveLatin1(source);
+    if (escaped !== source) {
+      await writeFile(file, escaped, "utf8");
+    }
+  }
+}
+
 export async function buildNodeEsmEntry({
+  ascii = false,
   cleanDist,
   entryPoint,
   executable = false,
   external = [],
+  minify = false,
   outfile,
   packageRoot,
   sourcemap = true,
@@ -195,11 +232,13 @@ export async function buildNodeEsmEntry({
       js: NODE_ESM_REQUIRE_BANNER,
     },
     bundle: true,
+    ...(ascii ? { charset: "ascii" } : {}),
     conditions: ["source"],
     entryPoints: [entryPoint],
     external: [...createNativeExternalPatterns(), ...external],
     format: "esm",
     legalComments: "none",
+    ...(minify ? { minifySyntax: true, minifyWhitespace: true } : {}),
     ...(split ? split.esbuild : { outfile }),
     platform: "node",
     sourcemap,
@@ -209,7 +248,139 @@ export async function buildNodeEsmEntry({
   if (split) {
     await finalizeSplitOutput(outfile);
   }
+  if (ascii) {
+    const filesToEscape = [outfile];
+    if (split) {
+      const chunkEntries = await readdir(split.chunkDir, {
+        withFileTypes: true,
+      }).catch(() => []);
+      for (const entry of chunkEntries) {
+        if (entry.isFile() && entry.name.endsWith(".js")) {
+          filesToEscape.push(path.join(split.chunkDir, entry.name));
+        }
+      }
+    }
+    await rewriteFilesAsLatin1(filesToEscape);
+  }
   if (executable) {
     await chmod(outfile, 0o755);
   }
+}
+
+const LOCKED_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
+const unquote = (value) => value.replace(/^'(.*)'$/u, "$1");
+
+/**
+ * The whole tree of `dependencies` (exact versions) in pnpm-lock.yaml (v9),
+ * flat, each package at its locked version; the ones only optionalDependencies
+ * reach (platform binaries) as optionalDependencies. In the package.json of a
+ * tarball, they make `npm install -g <tarball>` resolve no version itself: npm
+ * ignores an npm-shrinkwrap.json there (#5437). `integrity` holds each one's
+ * sha512 from the lock. Throws on what a flat list of registry versions can't
+ * express.
+ */
+export async function pnpmLockedTree({ dependencies, workspaceRoot }) {
+  const lock = await readFile(
+    path.join(workspaceRoot, "pnpm-lock.yaml"),
+    "utf8",
+  );
+  const start = lock.indexOf("\nsnapshots:\n");
+  const packagesStart = lock.indexOf("\npackages:\n");
+  if (
+    !lock.startsWith("lockfileVersion: '9.0'\n") ||
+    start === -1 ||
+    packagesStart === -1
+  ) {
+    throw new Error(
+      "pnpm-lock.yaml: expected lockfileVersion 9.0 with packages and snapshots",
+    );
+  }
+  // `  name@version:`, then `    resolution: {integrity: sha512-…}`.
+  const hashes = new Map();
+  let key;
+  for (const line of lock.slice(packagesStart, start).split("\n")) {
+    let match;
+    if ((match = /^ {2}(\S.*?):$/u.exec(line))) key = unquote(match[1]);
+    else if (
+      (match = /^ {4}resolution: \{integrity: (sha512-[\w+/]+=*)\}$/u.exec(
+        line,
+      ))
+    )
+      hashes.set(key, match[1]);
+  }
+  // `  name@version:`, then `    dependencies:` and `      name: version` lines.
+  const snapshots = new Map();
+  let snapshot;
+  let list;
+  for (const line of lock.slice(start + "\nsnapshots:\n".length).split("\n")) {
+    if (/^\S/u.test(line)) break;
+    let match;
+    if ((match = /^ {2}(\S.*?):(?: \{\})?$/u.exec(line)))
+      snapshots.set(unquote(match[1]), (snapshot = {}));
+    else if ((match = /^ {4}(\w+):$/u.exec(line)))
+      list = snapshot[match[1]] = {};
+    else if ((match = /^ {6}(\S+): (\S+)$/u.exec(line)))
+      list[unquote(match[1])] = unquote(match[2]);
+  }
+  const required = new Map();
+  const optional = new Map();
+  const integrity = new Map();
+  const visit = (name, version, into) => {
+    const locked = required.get(name) ?? optional.get(name);
+    if (locked !== undefined && locked !== version) {
+      throw new Error(
+        `pnpm-lock.yaml locks ${name} at ${locked} and ${version}; a flat list holds one`,
+      );
+    }
+    if (required.has(name) || into.has(name)) return;
+    const entry = snapshots.get(`${name}@${version}`);
+    if (!LOCKED_VERSION.test(version) || entry === undefined) {
+      throw new Error(
+        `pnpm-lock.yaml has no registry package ${name}@${version}`,
+      );
+    }
+    const hash = hashes.get(`${name}@${version}`);
+    if (hash === undefined) {
+      throw new Error(`pnpm-lock.yaml has no sha512 for ${name}@${version}`);
+    }
+    into.set(name, version);
+    integrity.set(name, hash);
+    for (const [dep, depVersion] of Object.entries(entry.dependencies ?? {}))
+      visit(dep, depVersion, into);
+    for (const [dep, depVersion] of Object.entries(
+      entry.optionalDependencies ?? {},
+    ))
+      visit(dep, depVersion, optional);
+  };
+  for (const [name, version] of Object.entries(dependencies))
+    visit(name, version, required);
+  for (const name of required.keys()) optional.delete(name);
+  const sorted = (map) =>
+    Object.fromEntries([...map].sort(([a], [b]) => (a < b ? -1 : 1)));
+  return {
+    dependencies: sorted(required),
+    optionalDependencies: sorted(optional),
+    integrity: sorted(integrity),
+  };
+}
+
+/**
+ * The dependencies of room-runtime.tgz, the package an enrolled machine
+ * installs: the locked tree of the native add-ons its host daemon loads
+ * (host-artifact.ts in the server lists the same three).
+ */
+export async function roomRuntimeHostDependencies(packageRoot) {
+  const { dependencies = {} } = JSON.parse(
+    await readFile(path.join(packageRoot, "package.json"), "utf8"),
+  );
+  const direct = {};
+  for (const name of ["@parcel/watcher", "fs-native-extensions", "node-pty"]) {
+    if (typeof dependencies[name] !== "string")
+      throw new Error(`Missing Cloudroom host dependency ${name}`);
+    direct[name] = dependencies[name];
+  }
+  return pnpmLockedTree({
+    dependencies: direct,
+    workspaceRoot: path.resolve(packageRoot, "..", ".."),
+  });
 }

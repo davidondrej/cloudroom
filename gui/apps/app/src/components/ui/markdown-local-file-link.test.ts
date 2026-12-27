@@ -97,6 +97,42 @@ describe("parseLocalFileHref", () => {
       path: "/work space/app.ts",
       lineRange: { startLineNumber: 3, endLineNumber: 3 },
     });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts#L12-15",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts",
+      lineRange: { startLineNumber: 12, endLineNumber: 15 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:12:0",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts",
+      lineRange: { startLineNumber: 12, endLineNumber: 12 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:1:2-5",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts:1",
+      lineRange: { startLineNumber: 2, endLineNumber: 5 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:1:2:3",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts:1",
+      lineRange: { startLineNumber: 2, endLineNumber: 2 },
+    });
   });
 
   it("applies the same containment policy to absolute paths and file URLs", () => {
@@ -141,8 +177,14 @@ describe("parseLocalFileHref", () => {
       "file://host/workspace/app.ts",
       "//workspace/app.ts",
       "/workspace/app.ts:0",
+      "/workspace/app.ts:0:12",
+      "/workspace/app.ts:12-0",
+      "/workspace/app.ts:999999999999999999999",
       "/workspace/app.ts#L0",
       "/workspace/app.ts#L10-L9",
+      "/workspace/app.ts#L10-L999999999999999999999",
+      "/workspace/app.ts#",
+      "/workspace/with#hash/app.ts#L12",
       "/workspace/app.ts:10-9",
       "/work%00space/file.ts",
       "/workspace/no-extension",
@@ -154,6 +196,76 @@ describe("parseLocalFileHref", () => {
         }),
       ).toBeNull();
     }
+  });
+
+  it("parses folder links only where folders are asked for", () => {
+    const parseFolder = (href: string) =>
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        folders: true,
+        href,
+      });
+    for (const href of [
+      "/workspace/src/",
+      "/workspace/src",
+      "file:///workspace/src/",
+      "C:/workspace/src/",
+    ]) {
+      expect(parseFolder(href)?.folder).toBe(true);
+    }
+    expect(parseFolder("/workspace/docs.v2/")?.path).toBe("/workspace/docs.v2");
+    // An app bundle is a folder link too. On macOS the Finder target selects it instead of
+    // launching it (local-open-targets' "Finder with folders" tests).
+    expect(parseFolder("/Users/me/proj/Docs.app/")).toEqual({
+      folder: true,
+      lineRange: null,
+      path: "/Users/me/proj/Docs.app",
+    });
+    expect(parseFolder("/workspace/app.ts")?.folder).toBeUndefined();
+    for (const href of [
+      "/",
+      "C:/",
+      "C:\\",
+      "/workspace/Makefile:12",
+      "/workspace/Makefile:0",
+      "/workspace/src#x",
+    ]) {
+      expect(parseFolder(href)).toBeNull();
+    }
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: CONTAINED_WORKSPACE_ABSOLUTE_LINKS,
+        folders: true,
+        href: "/workspace/src/",
+      }),
+    ).toEqual({
+      folder: true,
+      lineRange: null,
+      path: "/workspace/src",
+    });
+    // An extensionless file:// URL stays a file link; a Local thread asks its host on click (#4190).
+    expect(parseFolder("file:///workspace/src")).toEqual({
+      lineRange: null,
+      maybeFolder: true,
+      path: "/workspace/src",
+    });
+    expect(parseFolder("file:///C:/src/Makefile#L3")).toEqual({
+      lineRange: { startLineNumber: 3, endLineNumber: 3 },
+      path: "C:/src/Makefile",
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: CONTAINED_WORKSPACE_ABSOLUTE_LINKS,
+        folders: true,
+        href: "/elsewhere/src/",
+      }),
+    ).toBeNull();
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/",
+      }),
+    ).toBeNull();
   });
 
   it("parses local file links with non-line fragments as the file path", () => {
@@ -252,6 +364,23 @@ describe("resolveRelativeLocalFileHref", () => {
         rootPath: "/storage/thr_1",
       }),
     ).toBe("/storage/thr_1/current/summary.md#L7");
+  });
+
+  it("keeps a relative folder's trailing slash", () => {
+    expect(
+      resolveRelativeLocalFileHref({
+        baseDir: "/workspace",
+        href: "docs.v2/",
+        rootPath: "/workspace",
+      }),
+    ).toBe("/workspace/docs.v2/");
+    expect(
+      resolveRelativeLocalFileHref({
+        baseDir: "/workspace",
+        href: "Docs.app/",
+        rootPath: "/workspace",
+      }),
+    ).toBe("/workspace/Docs.app/");
   });
 
   it("parses file line suffixes before checking URI schemes", () => {

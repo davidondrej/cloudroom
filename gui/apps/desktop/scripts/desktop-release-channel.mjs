@@ -1,10 +1,13 @@
-const DESKTOP_RELEASE_CHANNEL_ENV_NAME = "BB_DESKTOP_RELEASE_CHANNEL";
+const DESKTOP_RELEASE_CHANNEL_ENV_NAME = "ROOM_DESKTOP_RELEASE_CHANNEL";
+const LEGACY_DESKTOP_RELEASE_CHANNEL_ENV_NAME = "BB_DESKTOP_RELEASE_CHANNEL";
 
 export const CLOUDROOM_UPDATE_BASE_URL =
   "https://github.com/davidondrej/cloudroom/releases/latest/download/";
 
 export function resolveDesktopReleaseChannel(env) {
-  const rawChannel = env[DESKTOP_RELEASE_CHANNEL_ENV_NAME]?.trim();
+  const rawChannel =
+    env[DESKTOP_RELEASE_CHANNEL_ENV_NAME]?.trim() ||
+    env[LEGACY_DESKTOP_RELEASE_CHANNEL_ENV_NAME]?.trim();
   if (rawChannel === undefined || rawChannel.length === 0) {
     return "latest";
   }

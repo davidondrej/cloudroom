@@ -9,12 +9,19 @@ export {
   formatDiffCount,
   formatDiffStatsText,
   getFileChangeAction,
+  getFileChangeDiffStats,
   isPatchMetadataLine,
   parseAgentMessageEnvelope,
   type FileChangeAction,
 } from "./utils.js";
 export {
+  ANTIGRAVITY_QUOTA_USED_UP,
+  CORE_LOGIN_REJECTED,
   MAX_ERROR_TITLE_LENGTH,
+  fableCreditsTitle,
+  googleVerifyLink,
+  HIDDEN_OPERATIONS,
+  isPlanLimitReply,
   PROVIDER_AUTH_FAILED_TITLE,
 } from "./messages.js";
 export {
@@ -48,7 +55,11 @@ export {
   extractThreadTimelineActivePlanTurn,
   extractThreadTimelineGoal,
 } from "./extractors.js";
-export { extractShellCommandFromString } from "./shell.js";
+export {
+  extractShellCommandFromString,
+  parseTrustedShellWrapper,
+  type ShellWrapper,
+} from "./shell.js";
 export {
   buildThreadTimelineFromEvents,
   buildThreadTimelineTurnDetailsFromEvents,
@@ -58,6 +69,21 @@ export type {
   AcceptedClientRequestContext,
   ThreadEventWithMeta,
 } from "./events.js";
+export {
+  analyzeComputerUseChapter,
+  extractFirstThoughtLine,
+  extractToolSummary,
+  findActiveComputerUseChapterId,
+  isComputerUseHelperNoiseRow,
+  isComputerUseRow,
+  isMacRemoteCommandRow,
+  parseComputerUseRow,
+  type AnalyzeComputerUseChapterOptions,
+  type ComputerUseAction,
+  type ComputerUseChapter,
+  type ComputerUseChapterItem,
+  type ComputerUseGlyph,
+} from "./computer-use.js";
 export {
   buildTimelineViewRows,
   createTimelineViewRowsCache,
@@ -70,4 +96,5 @@ export type {
   TimelineViewWorkflowWorkRow,
   TimelineViewWorkRow,
   TimelineWorkSummaryChild,
+  TimelineWorkSummaryRow,
 } from "./view.js";

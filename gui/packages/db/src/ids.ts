@@ -46,16 +46,22 @@ const EVENT_ID_TIME_LENGTH = 9;
 /**
  * Starts with the time, so new events land next to each other in the primary key index. A fully random ID put
  * every insert on a random page of that index, and each one is a 4 KB disk write (#1248). The alphabet is in
- * byte order, so IDs sort by time. Nothing reads the time back: the event's order is its `sequence`.
+ * byte order, so IDs sort by time. The event's order is its `sequence`; token telemetry finds the events
+ * written since its last send by the time.
  */
 export function createEventId(): string {
+  return `${eventIdTime(Date.now())}${randomSuffix()}`;
+}
+
+/** The start of the IDs of events written at `at` (ms since 1970): IDs of later events sort after it. */
+export function eventIdTime(at: number): string {
   let time = "";
-  let rest = Date.now();
+  let rest = at;
   for (let position = 0; position < EVENT_ID_TIME_LENGTH; position += 1) {
     time = GENERATED_ID_ALPHABET[rest % GENERATED_ID_ALPHABET.length] + time;
     rest = Math.floor(rest / GENERATED_ID_ALPHABET.length);
   }
-  return `evt_${time}${randomSuffix()}`;
+  return `evt_${time}`;
 }
 
 export function createPromptHistoryEntryId(): string {

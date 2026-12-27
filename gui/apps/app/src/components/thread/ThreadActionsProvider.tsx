@@ -12,9 +12,10 @@ import { useSetAtom, useStore } from "jotai";
 import { useLocation } from "react-router";
 import {
   closePanesForThreadsAtom,
-  splitLayoutAtom, maximizedPaneIdAtom,
+  splitLayoutAtom,
+  maximizedPaneIdAtom,
   type ClosePanesForThreadsResult,
-} from "@/lib/split-layout/atoms";
+} from "@/lib/split/state";
 import type { Thread } from "@cloudroom/domain";
 import {
   useDeleteThread,
@@ -25,11 +26,11 @@ import {
   useUnpinThread,
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { useRouteState } from "@/hooks/useRouteState";
 import { useDialogState } from "@/hooks/useDialogState";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import {
   ThreadRenameDialog,
   type ThreadRenameDialogPayload,
@@ -40,15 +41,17 @@ import {
   type ThreadDeleteDialogTarget,
 } from "@/components/dialogs/ThreadDeleteDialog";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { useThreadArchive } from "./useThreadArchive";
 import { destroyPersistedBrowserViewsForThread } from "@/components/right-panel/tabs/browser-visibility";
-import { getThreadReadToggleAction } from "@cloudroom/client-core";
-import type { PaneContent } from "@/lib/split-layout";
+import {
+  getThreadReadToggleAction,
+  getThreadRoutePath,
+} from "@cloudroom/client-core";
+import type { PaneContent } from "@/lib/split/layout";
 import { paneContentRoute, reconcileLayoutForContent, threadPaneContent } from "@/views/thread-detail/splitThreadNavigation";
-import { getThreadRoutePath } from "@/lib/route-paths";
 import { getDesktopBrowserApi, getRoomDesktopInfo } from "@/lib/room-desktop";
 import {
   useAppCommandHandler,
@@ -403,7 +406,7 @@ export function ThreadActionsProvider({
     archive: archiveThreadAndChildrenAction,
     confirmation,
     closeConfirmation,
-    confirmArchive, retry,
+    confirmArchive,
   } = useThreadArchive({
     closePanes: closeArchivedPanes,
     openThread,
@@ -509,33 +512,27 @@ export function ThreadActionsProvider({
         onOpenChange={deleteDialog.onOpenChange}
         onDelete={confirmDelete}
       />
-      <ConfirmDeleteDialog
-        compact
+      <ConfirmDialog
         open={Boolean(confirmation)}
         onOpenChange={(open) => {
           if (!open) closeConfirmation();
         }}
       >
-        <ConfirmDeleteDialogContent
-          compact
+        <ConfirmDialogContent
           hint={archiveHint}
-          title={confirmation?.runningCount === null ? "Archive without checking?" : "Archive running thread?"}
-          secondaryAction={confirmation?.runningCount === null ? { label: "Retry", onClick: retry } : undefined}
+          title="Archive running thread?"
           description={
             confirmation && <>
-              {confirmation.runningCount === null && "Cloud couldn’t check whether this thread is running. "}
-              {confirmation.runningCount !== null && confirmation.runningCount > 1 && `At least ${confirmation.runningCount} threads are running. `}
+              {confirmation.runningCount > 1 && `At least ${confirmation.runningCount} threads are running. `}
               Stops active work in{" "}
               <span className="font-medium text-foreground/90">{getThreadDisplayTitle(confirmation.thread)}</span>{" "}
               and its children.
             </>
           }
           confirmLabel="Archive"
-          pending={false}
           onConfirm={confirmArchive}
-          onCancel={closeConfirmation}
         />
-      </ConfirmDeleteDialog>
+      </ConfirmDialog>
     </ThreadActionsContext.Provider>
   );
 }

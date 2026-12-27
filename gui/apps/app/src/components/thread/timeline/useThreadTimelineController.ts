@@ -17,7 +17,7 @@ import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-q
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { isTransientReadError } from "@/hooks/queries/query-helpers";
 import { useThreadTimeline } from "@/hooks/queries/thread-queries";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 
 type TimelineQueryResultProp =
   keyof QueryObserverResult<ThreadTimelineResponse>;
@@ -32,6 +32,18 @@ const TIMELINE_CONTROLLER_PROPS_WITH_ROWS: TimelineQueryResultProp[] = [
 export const TIMELINE_CONTROLLER_PROPS_WITHOUT_ROWS: TimelineQueryResultProp[] =
   [...TIMELINE_CONTROLLER_PROPS_WITH_ROWS, "isFetching"];
 
+async function runWithLoadingFlag(
+  setLoading: (loading: boolean) => void,
+  work: () => Promise<void>,
+): Promise<void> {
+  setLoading(true);
+  try {
+    await work();
+  } finally {
+    setLoading(false);
+  }
+}
+
 interface UseThreadTimelineControllerArgs {
   enabled?: boolean;
   surfaceKey?: string;
@@ -41,6 +53,7 @@ interface UseThreadTimelineControllerArgs {
 export interface UseThreadTimelineControllerResult {
   activePromptMode: ThreadTimelineResponse["activePromptMode"];
   activeThinking: ThreadTimelineResponse["activeThinking"];
+  activeTurnStartedAt?: ThreadTimelineResponse["activeTurnStartedAt"];
   activeWorkflows: ThreadTimelineResponse["activeWorkflows"];
   activeBackgroundCommands: ThreadTimelineResponse["activeBackgroundCommands"];
   contextBoundarySeq: ThreadTimelineResponse["contextBoundarySeq"];
@@ -69,7 +82,7 @@ interface ReconcileLoadedTimelineArgs {
 
 function isStaleTimelinePaginationCursorError(error: Error): boolean {
   return (
-    error instanceof BbHttpError &&
+    error instanceof RoomHttpError &&
     error.status === 400 &&
     error.code === "invalid_request"
   );
@@ -177,63 +190,62 @@ export function useThreadTimelineController({
       return;
     }
 
-    setIsLoadingOlderTimelineRows(true);
-    try {
-      const response = await sdk.threads.timeline({
-        beforeAnchorId: nextOlderCursor.anchorId,
-        beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
-        threadId,
-      });
-      const olderRows = [...response.rows];
-      updateLoadedTimeline((current) => {
-        if (
-          current.surfaceKey !== surfaceKey ||
-          !areTimelinePaginationCursorsEqual({
-            left: current.olderCursor,
-            right: nextOlderCursor,
-          })
-        ) {
-          return current;
-        }
-        return {
-          ...current,
-          olderCursor: response.timelinePage.olderCursor,
-          rows: prependOlderTimelineRows({
-            loadedRows: current.rows,
-            olderRows,
-          }),
-        };
-      });
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !isStaleTimelinePaginationCursorError(error)
-      ) {
-        throw error;
-      }
-
-      const latestTimelineResult = await refetchLatestTimeline();
-      const recoveredLatestTimeline =
-        latestTimelineResult.data ?? latestTimeline;
-      updateLoadedTimeline((current) => {
-        if (current.surfaceKey !== surfaceKey) {
-          return current;
-        }
-        if (!recoveredLatestTimeline) {
+    await runWithLoadingFlag(setIsLoadingOlderTimelineRows, async () => {
+      try {
+        const response = await sdk.threads.timeline({
+          beforeAnchorId: nextOlderCursor.anchorId,
+          beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
+          threadId,
+        });
+        const olderRows = [...response.rows];
+        updateLoadedTimeline((current) => {
+          if (
+            current.surfaceKey !== surfaceKey ||
+            !areTimelinePaginationCursorsEqual({
+              left: current.olderCursor,
+              right: nextOlderCursor,
+            })
+          ) {
+            return current;
+          }
           return {
             ...current,
-            olderCursor: null,
+            olderCursor: response.timelinePage.olderCursor,
+            rows: prependOlderTimelineRows({
+              loadedRows: current.rows,
+              olderRows,
+            }),
           };
-        }
-        return recoverLoadedTimelineAfterStaleCursor({
-          current,
-          latestTimeline: recoveredLatestTimeline,
-          surfaceKey,
         });
-      });
-    } finally {
-      setIsLoadingOlderTimelineRows(false);
-    }
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !isStaleTimelinePaginationCursorError(error)
+        ) {
+          throw error;
+        }
+
+        const latestTimelineResult = await refetchLatestTimeline();
+        const recoveredLatestTimeline =
+          latestTimelineResult.data ?? latestTimeline;
+        updateLoadedTimeline((current) => {
+          if (current.surfaceKey !== surfaceKey) {
+            return current;
+          }
+          if (!recoveredLatestTimeline) {
+            return {
+              ...current,
+              olderCursor: null,
+            };
+          }
+          return recoverLoadedTimelineAfterStaleCursor({
+            current,
+            latestTimeline: recoveredLatestTimeline,
+            surfaceKey,
+          });
+        });
+      }
+    });
   }, [
     enabled,
     isLoadingOlderTimelineRows,
@@ -267,6 +279,7 @@ export function useThreadTimelineController({
   return {
     activePromptMode: latestTimeline?.activePromptMode ?? null,
     activeThinking: latestTimeline?.activeThinking ?? null,
+    activeTurnStartedAt: latestTimeline?.activeTurnStartedAt,
     activeWorkflows: latestTimeline?.activeWorkflows ?? [],
     activeBackgroundCommands: latestTimeline?.activeBackgroundCommands ?? [],
     contextBoundarySeq: latestTimeline?.contextBoundarySeq ?? null,

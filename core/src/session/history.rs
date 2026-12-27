@@ -22,6 +22,8 @@ pub struct Api {
 #[derive(Debug)]
 pub enum ApiError {
     Status(u16, String),
+    /// HTTP 403 `sandbox_restricted`: a Default-environment loop sandbox lacks keys or Mac access and can ask to unlock.
+    Restricted(String),
     Network(String),
     /// A saved file holds different records than this journal: never overwritten, never acknowledged.
     Conflict,
@@ -31,9 +33,45 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status(status, message) => write!(f, "HTTP {status}: {message}"),
+            Self::Restricted(message) => write!(f, "HTTP 403: {message}"),
             Self::Network(message) => write!(f, "unreachable: {message}"),
             Self::Conflict => f.write_str("conflicting history record"),
         }
+    }
+}
+
+/// Runs a website call; if it fails with `sandbox_restricted` during an interactive human turn, asks the user in chat
+/// to unlock full access for this thread and retries once on approval. Always maps any remaining `Restricted` back to
+/// `Status(403, _)` so callers only handle normal status errors.
+pub(crate) async fn with_unlock<F, Fut>(
+    m: &super::Manager,
+    session: Option<&str>,
+    action: &str,
+    detail: Option<&str>,
+    mut run: F,
+) -> Result<Value, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, ApiError>>,
+{
+    match run().await {
+        Err(ApiError::Restricted(message)) => {
+            let Some(session) = session else {
+                return Err(ApiError::Status(403, message));
+            };
+            let Some(asked) = crate::mac::pick::ask_access_unlock(m, session, action, detail).await
+            else {
+                return Err(ApiError::Status(403, message));
+            };
+            match asked {
+                Ok(()) => run().await.map_err(|e| match e {
+                    ApiError::Restricted(msg) => ApiError::Status(403, msg),
+                    other => other,
+                }),
+                Err(crate::mac::Failure(_, err_msg)) => Err(ApiError::Status(409, err_msg)),
+            }
+        }
+        other => other,
     }
 }
 
@@ -70,10 +108,36 @@ impl Api {
     }
 
     async fn send(request: RequestBuilder) -> Result<Response, ApiError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
+        // #1975: reqwest says only "error sending request". Name the kind of failure in fixed words: a cause's own
+        // text can carry a hostname or a certificate's URLs.
+        let response = request.send().await.map_err(|e| {
+            let e = e.without_url();
+            let causes: Vec<_> =
+                std::iter::successors(std::error::Error::source(&e), |c| c.source()).collect();
+            let why = if e.is_timeout() {
+                "timed out"
+            } else if causes.iter().any(|c| {
+                c.downcast_ref::<hyper::Error>()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+            }) {
+                "connection closed before response"
+            } else if !e.is_connect() {
+                ""
+            } else if causes.iter().any(|c| c.to_string() == "dns error") {
+                "DNS lookup failed"
+            } else if causes.iter().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|c| c.kind() == io::ErrorKind::ConnectionRefused)
+            }) {
+                "connection refused"
+            } else {
+                "could not connect"
+            };
+            ApiError::Network(match why {
+                "" => e.to_string(),
+                why => format!("{e}: {why}"),
+            })
+        })?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -83,6 +147,9 @@ impl Api {
             .as_str()
             .unwrap_or("request failed")
             .to_owned();
+        if status == 403 && body["code"].as_str() == Some("sandbox_restricted") {
+            return Err(ApiError::Restricted(message));
+        }
         Err(ApiError::Status(status, message))
     }
 
@@ -407,6 +474,43 @@ mod tests {
             for_database(&codex).unwrap(),
             serde_json::to_string(&codex).unwrap()
         );
+    }
+
+    /// #1975: a failed request said only "error sending request"; it names the kind of failure in fixed words.
+    #[tokio::test]
+    async fn a_failed_request_says_why() {
+        let api = |port: u16| Api {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(300))
+                .build()
+                .unwrap(),
+            base: format!("http://127.0.0.1:{port}"),
+            token: "fake".into(),
+            store: "store".into(),
+            instance: None,
+        };
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        // Takes the request, then hangs up before answering.
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up_port = hangs_up.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = hangs_up.accept().unwrap();
+            let _ = io::Read::read(&mut stream, &mut [0; 1024]);
+        });
+        for (port, why) in [
+            (silent.local_addr().unwrap().port(), "timed out"),
+            (closed_port, "connection refused"),
+            (hangs_up_port, "connection closed before response"),
+        ] {
+            let error = api(port).post("automation", &json!({})).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unreachable: error sending request: {why}")
+            );
+        }
     }
 
     #[test]

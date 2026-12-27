@@ -12,8 +12,8 @@ import {
 import { assignIfDefined } from "./objects.js";
 
 interface DevAppConfig {
-  BB_DEV_APP_HOST: string;
-  BB_DEV_APP_PORT?: number;
+  ROOM_DEV_APP_HOST: string;
+  ROOM_DEV_APP_PORT?: number;
 }
 
 type LoadDevAppConfigArgs = EnvLoaderArgs;
@@ -23,7 +23,7 @@ export function loadDevAppConfig(
 ): DevAppConfig {
   const loader = resolveEnvLoader(args);
   const config: DevAppConfig = {
-    BB_DEV_APP_HOST: readEnvVarWithDefault({
+    ROOM_DEV_APP_HOST: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_DEV_APP_HOST,
       definition: ROOM_DEV_APP_HOST_ENV,
@@ -37,7 +37,7 @@ export function loadDevAppConfig(
   });
 
   assignIfDefined({
-    key: "BB_DEV_APP_PORT",
+    key: "ROOM_DEV_APP_PORT",
     target: config,
     value: appPort,
   });

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryObserver } from "@tanstack/react-query";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   environmentDiffFilesQueryKey,
   environmentDiffPatchQueryKey,
@@ -207,7 +207,7 @@ describe("system cache effects", () => {
       source: "npm",
       updateAvailable: true,
       isDevelopment: false,
-      upgradeCommand: "npx bb-app@latest",
+      upgradeCommand: "npx room-runtime@latest",
     });
 
     invalidateRealtimeQueriesAfterServerReconnect({

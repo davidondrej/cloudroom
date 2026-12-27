@@ -29,6 +29,16 @@ describe("host daemon startup diagnostics", () => {
     expect(source).not.toContain("process.report");
   });
 
+  it("fills an empty HOME before loading the daemon (#3834)", async () => {
+    const source = await readHostDaemonEntrypoint();
+    const fillIndex = source.indexOf("fillAccountHome(process.env);");
+
+    expect(fillIndex).toBeGreaterThanOrEqual(0);
+    expect(fillIndex).toBeLessThan(
+      source.indexOf("resolveDiagnosticsLogsDir();"),
+    );
+  });
+
   it("keeps the daemon bundle external to the production bootstrap", async () => {
     const packageJson = await readHostDaemonPackageJson();
 

@@ -161,6 +161,89 @@ async fn browser_path_streaming_upload_readiness_and_privacy() {
 }
 
 #[test]
+fn review_never_reads_hidden_files_through_links() {
+    // Security fix (#4098): a Read-only command could link /tmp/cloudroom.x.sh to a hidden key file, and the
+    // unsandboxed review read it and sent it to the website.
+    let base = folder("review-links");
+    let (data, temp) = (base.join(".gui-cloudroom"), base.join("tmp"));
+    std::fs::create_dir_all(data.join("history")).unwrap();
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::write(data.join("env.json"), r#"{"KEY": "fake-secret"}"#).unwrap();
+    std::fs::write(data.join("history/chat.js"), "fake private chat").unwrap();
+    std::os::unix::fs::symlink(data.join("env.json"), temp.join("cloudroom.x.sh")).unwrap();
+    std::os::unix::fs::symlink(&data, temp.join("cloudroom.d")).unwrap();
+    std::fs::hard_link(data.join("env.json"), temp.join("cloudroom.h.sh")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(temp.join("cloudroom.f.sh"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(temp.join("run.sh"), "echo hi").unwrap();
+    let read = |name: &str| {
+        let job = json!({"command": format!("cat a; true {}", temp.join(name).display())});
+        jobs::script_of(&job, &data, &base)
+    };
+    for name in [
+        "cloudroom.x.sh",
+        "cloudroom.d/history/chat.js",
+        "cloudroom.h.sh",
+        "cloudroom.f.sh",
+    ] {
+        assert_eq!(read(name), None, "{name}");
+    }
+    assert_eq!(read("run.sh").as_deref(), Some("echo hi"));
+    // Nor from the desktop app's profile, which holds the built-in browser's logins. Its path has a space, so the
+    // command names the script from inside it.
+    let profile = base.join("Library/Application Support/Cloudroom");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("run.sh"), "echo profile").unwrap();
+    for (cwd, expected) in [(&profile, None), (&temp, Some("echo hi"))] {
+        let job = json!({"command": "sh run.sh", "cwd": cwd.to_str().unwrap()});
+        assert_eq!(jobs::script_of(&job, &data, &base).as_deref(), expected);
+    }
+    // A folder named like a script is skipped, as before.
+    std::fs::create_dir(temp.join("lib.js")).unwrap();
+    let both = format!("lib.js {}", temp.join("run.sh").display());
+    assert_eq!(read(&both).as_deref(), Some("echo hi"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
+    // Security fix: a thread in a named Cloud environment (ADR 20261201-163000) could use the Mac, which holds Default's
+    // GitHub login and every project's `.env` files. As client.py's test of the same rule.
+    let refusal = |answer: Value| jobs::scope(&answer).unwrap().unwrap_or_default();
+    // The website gives a named environment an empty list, which older helpers refuse too; any list says why here.
+    for keys in [json!([]), json!([".env"]), json!(null)] {
+        let named =
+            refusal(json!({"secrets": keys, "environment": "cenv_0123456789ab", "found": true}));
+        assert!(named.contains("runs in a named Cloud environment"));
+    }
+    for keys in [json!([]), json!([".env"])] {
+        let listed = refusal(json!({"secrets": keys, "environment": null, "found": true}));
+        assert!(listed.contains("only the API keys picked"));
+    }
+    assert_eq!(
+        refusal(json!({"secrets": null, "environment": null, "found": true})),
+        ""
+    );
+    // From an older website (no `found`, or no `environment`), without a row, or garbled: unconfirmed.
+    for answer in [
+        json!({"secrets": null}),
+        json!({"secrets": null, "found": true}),
+        json!({"secrets": null, "environment": null, "found": false}),
+        json!({"secrets": ".env", "environment": null, "found": true}),
+        json!({"secrets": null, "environment": "", "found": true}),
+        json!({"secrets": null, "environment": 7, "found": true}),
+        json!([]),
+    ] {
+        assert!(jobs::scope(&answer).is_err(), "{answer}");
+    }
+}
+
+#[test]
 fn ask_first_popup_shows_agent_text_as_text() {
     // Security sweep: line breaks in a folder name could push the command out of view in the Ask first popup.
     let stdin: String = (0..25).map(|n| format!("echo {n}\r\n")).collect();
@@ -206,16 +289,20 @@ fn ask_first_popup_shows_agent_text_as_text() {
 async fn ask_first_popup_shows_the_folder_the_command_runs_in() {
     // #2470: `.` and `..` in the agent's folder text could show a project folder while the command ran in a temp folder.
     let raw = format!(
-        "/Users/me/code/{}{}private/tmp/b",
+        "/Users/me/code/{}{}private/tmp/cloudroom.b",
         "./".repeat(100),
         "../".repeat(30)
     );
     let cwd = jobs::realpath(Path::new(&raw));
-    assert_eq!(cwd, Path::new("/private/tmp/b"));
+    assert_eq!(cwd, Path::new("/private/tmp/cloudroom.b"));
     let job = json!({"id": "job", "command": "make", "cwd": cwd, "write": true});
     let text = jobs::popup_text(&job, Path::new("/Users/me"));
-    assert!(text.contains("Warning: the command uses files in a temp folder."));
-    assert!(text.ends_with("Folder: /private/tmp/b"));
+    // By /private/tmp's identity (#1933), so only where it exists (macOS).
+    assert_eq!(
+        text.contains("Warning: the command uses files in a temp folder."),
+        Path::new(jobs::PRIVATE_TMP).exists()
+    );
+    assert!(text.ends_with("Folder: /private/tmp/cloudroom.b"));
     let home = json!({"id": "job", "command": "make", "cwd": "/Users/me/code", "write": true});
     assert!(jobs::popup_text(&home, Path::new("/Users/me")).ends_with("\n\nFolder: ~/code"));
     // `..` never skips a missing part or a file, which the OS would refuse to start in.
@@ -233,12 +320,12 @@ async fn ask_first_popup_shows_the_folder_the_command_runs_in() {
     let job =
         json!({"id": "run", "command": "pwd", "cwd": real, "approvedFolder": id, "write": true});
     let core = awake(&jobs);
-    let ran = jobs.run(&job, &core, false, &base, None, None).await;
+    let ran = jobs.run(&job, &core, false, &base, None, None, None).await;
     let stdout = super::unhex(ran["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap().trim(), real);
     // Approved after its sandbox slept, a write command does not start: nobody would read the result (feedback 0024).
     jobs.wanted.lock().unwrap().clear();
-    let late = jobs.run(&job, &core, false, &base, None, None).await;
+    let late = jobs.run(&job, &core, false, &base, None, None, None).await;
     let stderr = super::unhex(late["stderr"].as_str().unwrap()).unwrap();
     assert_eq!(late["code"], 126);
     assert!(
@@ -250,7 +337,7 @@ async fn ask_first_popup_shows_the_folder_the_command_runs_in() {
     std::fs::rename(base.join("code"), base.join("old")).unwrap();
     std::fs::create_dir(base.join("code")).unwrap();
     assert_eq!(
-        jobs.run(&job, &core, false, &base, None, None).await["code"],
+        jobs.run(&job, &core, false, &base, None, None, None).await["code"],
         126
     );
     std::fs::remove_dir_all(base).unwrap();
@@ -277,7 +364,7 @@ fn ask_first_popup_shows_a_push_as_a_copy() {
     // Security fix (#222): a push says where its one item really lands. Other commands warn about what they can't show.
     let home = folder("copy-popup");
     let mut copy = json!({"id": "copy", "command": "touch ~/.zshrc", "cwd": "/", "stdin": "1f8b", "copy": {"name": "a\nb", "to": "~"}});
-    assert_eq!(jobs::as_copy(&mut copy, &home, &[]), None);
+    assert_eq!(jobs::as_copy(&mut copy, &home, Path::new("")), None);
     assert_eq!(
         (&copy["cwd"], &copy["write"], &copy["sandbox"]),
         (&Value::Null, &json!(true), &json!(false))
@@ -306,11 +393,21 @@ fn ask_first_popup_shows_a_push_as_a_copy() {
     );
     let real = real.to_string();
     let mut temp = json!({"copy": {"name": "x", "to": format!("{real}/")}});
-    assert_eq!(jobs::as_copy(&mut temp, &home, &[real.as_str()]), None);
+    assert_eq!(jobs::as_copy(&mut temp, &home, &home), None);
     assert!(temp["write"] == json!(true) && temp["sandbox"] == json!(true));
+    // By identity, never by name (#1933).
+    let mut odd = json!({"copy": {"name": "x", "to": format!("{real}/ſh-thd-1/new/")}});
+    assert!(jobs::as_copy(&mut odd, &home, &home).is_none() && odd["sandbox"] == json!(true));
+    // Where READ_ONLY lets it unpack (#1933).
+    assert!(
+        temp["command"]
+            .as_str()
+            .unwrap()
+            .contains(r#"mktemp -d "$b/cloudroom.XXXXXX""#)
+    );
     let mut bad = json!({"copy": {"name": "x", "to": "~", "staged": "/tmp/cloudroom.a/.."}});
     assert_eq!(
-        jobs::as_copy(&mut bad, &home, &[]).as_deref(),
+        jobs::as_copy(&mut bad, &home, Path::new("")).as_deref(),
         Some("This copy has a name or place the Mac cannot use, so nothing was copied.")
     );
     std::fs::remove_dir_all(home).unwrap();
@@ -354,10 +451,10 @@ async fn push_places_only_its_named_item() {
         // The sandbox's own command, folder, and write flag never count.
         let mut job = json!({"id": name, "command": format!("touch {}/ran", root.display()), "cwd": outside, "write": false,
             "stdin": super::hex(&data), "copy": {"name": name, "to": to, "staged": staged}});
-        if let Some(refused) = super::jobs::as_copy(&mut job, &home, &[]) {
+        if let Some(refused) = super::jobs::as_copy(&mut job, &home, Path::new("")) {
             return (126, String::new(), refused);
         }
-        let result = jobs.run(&job, &core, false, &root, None, None).await;
+        let result = jobs.run(&job, &core, false, &root, None, None, None).await;
         let text = |key: &str| {
             String::from_utf8(super::unhex(result[key].as_str().unwrap()).unwrap()).unwrap()
         };
@@ -427,8 +524,11 @@ async fn push_places_only_its_named_item() {
     let data = archive(&stage, &["proj"]);
     std::fs::write(staged.join("00000"), &data[..50]).unwrap();
     std::fs::write(staged.join("00001"), &data[50..]).unwrap();
+    // Not a piece, so never read.
+    std::fs::write(staged.join("0"), archive(&stage, &["notes.txt"])).unwrap();
+    let sha = |data: &[u8]| super::sha256(data).into_bytes(); // A staged push's input.
     assert_eq!(
-        push(Vec::new(), "proj", "~/", Some(staged.display().to_string()))
+        push(sha(&data), "proj", "~/", Some(staged.display().to_string()))
             .await
             .0,
         0
@@ -439,6 +539,103 @@ async fn push_places_only_its_named_item() {
         ["new", "b", "keep"]
     );
     assert!(!staged.exists());
+    // Security fix: read-only commands from any sandbox may change a staged copy after its sandbox checked it, so the Mac
+    // reads the pieces itself and unpacks only what still matches. A piece rewritten, swapped for a link even to the same
+    // bytes, a FIFO, hard-linked, or missing, or a SHA-256 not in lowercase hex places nothing.
+    std::fs::create_dir_all(stage.join("big")).unwrap();
+    // Over a pipe's buffer, so the helper's feed waits for the unpack.
+    let mut payload = vec![0; 300_000];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut payload,
+    )
+    .unwrap();
+    std::fs::write(stage.join("big/a"), &payload).unwrap();
+    let data = archive(&stage, &["big"]);
+    std::fs::write(stage.join("big/a"), "b").unwrap();
+    let other = archive(&stage, &["big"]);
+    std::fs::write(root.join("same"), &data).unwrap();
+    for change in 0..6 {
+        std::fs::create_dir_all(&staged).unwrap();
+        let first = staged.join("00000");
+        std::fs::write(&first, &data).unwrap();
+        let mut input = sha(&data);
+        match change {
+            0 => std::fs::write(&first, &other).unwrap(),
+            1 => {
+                std::fs::remove_file(&first).unwrap();
+                std::os::unix::fs::symlink(root.join("same"), &first).unwrap();
+            }
+            2 => assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(staged.join("00001"))
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            3 => std::fs::hard_link(&first, staged.join(".link")).unwrap(),
+            4 => std::fs::rename(&first, staged.join("00001")).unwrap(),
+            _ => input.make_ascii_uppercase(),
+        }
+        assert_eq!(
+            push(input, "big", "~/", Some(staged.display().to_string())).await,
+            (126, String::new(), jobs::STAGED_CHANGED.to_owned())
+        );
+        std::fs::remove_dir_all(&staged).unwrap(); // As the sandbox's room-cli does after a refusal.
+    }
+    // The unpack gets the helper's own unnamed copy, which no later change to the staging reaches.
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("00000"), &data).unwrap();
+    let mut copied = jobs::staged_archive(
+        &staged.display().to_string(),
+        &super::hex(&sha(&data)),
+        &root,
+    )
+    .unwrap();
+    std::fs::write(staged.join("00000"), "changed").unwrap();
+    let mut read = Vec::new();
+    std::io::Read::read_to_end(&mut copied, &mut read).unwrap();
+    assert_eq!(read, data);
+    // An older room-cli sends no SHA-256: refused at Ask first before its popup, and still placed at Full.
+    let config = root.join("config.json");
+    std::fs::write(&config, json!({"macAccess": "ask"}).to_string()).unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let asleep = super::net::Core {
+        url: String::new(),
+        headers: Vec::new(),
+        sandbox: false,
+        thread: None,
+        key: (String::new(), String::new()),
+        config: Value::Null,
+        connection: Value::Null,
+    };
+    // A checked one gets past this check, here to the next one, which needs no popup.
+    let unwanted = "The Mac stopped taking commands from this sandbox";
+    for (input, refused) in [(Vec::new(), jobs::STAGED_UNCHECKED), (sha(&data), unwanted)] {
+        let mut job = json!({"id": "ask", "stdin": super::hex(&input),
+            "copy": {"name": "big", "to": "~/", "staged": staged}});
+        let refusal = jobs.refusal(&asleep, &mut job).await.unwrap_or_default();
+        assert!(refusal.starts_with(refused), "{refusal}");
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::fs::write(staged.join("00000"), &data).unwrap();
+    assert_eq!(
+        push(Vec::new(), "big", "~/", Some(staged.display().to_string()))
+            .await
+            .1,
+        format!("{}/big", home.display())
+    );
+    assert_eq!(
+        (
+            std::fs::read(home.join("big/a")).unwrap() == payload,
+            staged.exists(),
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".staged."))
+        ),
+        (true, false, false)
+    );
     // A name or place the Mac can't use is refused.
     for (name, to) in [("a/b", "~"), ("..", "~"), ("x", "~/missing/.."), ("x", "")] {
         assert_eq!(push(Vec::new(), name, to, None).await.0, 126);
@@ -447,20 +644,31 @@ async fn push_places_only_its_named_item() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn read_only_hides_every_cloudroom_folder_with_keys() {
-    // Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
+    // Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for. Also on Linux CI;
+    // only the LaunchAgents' folders need macOS's plutil.
     let home = folder("read-only");
-    let (data, machines, disk) = (
+    let (data, machines, legacy_machines, disk) = (
         home.join("data"),
+        home.join(".cloudroom-machines"),
         home.join(".bb-machines"),
         home.join("disk"),
     );
     std::fs::create_dir_all(machines.join("pro.cloudroom.run")).unwrap();
+    std::fs::create_dir_all(legacy_machines.join("legacy.cloudroom.run")).unwrap();
     std::fs::create_dir_all(disk.join("air")).unwrap();
     std::os::unix::fs::symlink(disk.join("air"), machines.join("air.cloudroom.run")).unwrap();
     let agents = home.join("Library/LaunchAgents");
     std::fs::create_dir_all(&agents).unwrap();
+    let new_plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>ROOM_DATA_DIR</key><string>{}</string></dict></dict></plist>",
+        home.join("new-machine").display()
+    );
+    std::fs::write(
+        agents.join("dev.cloudroom.host-daemon.new.plist"),
+        new_plist,
+    )
+    .unwrap();
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>BB_DATA_DIR</key><string>{}</string></dict></dict></plist>",
         home.join("old-machine").display()
@@ -471,7 +679,19 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
         "<?xml version=\"1.0\"?><plist><dict>",
     )
     .unwrap();
-    let args = jobs::read_only(&data, &home, &["helper.read-only", "helper.read-only.job"]);
+    // Security fix: the desktop app's profile holds the built-in browser's logins as plain-text cookies. One channel's
+    // is a link, hidden where it points; the others are hidden even before they exist.
+    let support = home.join("Library/Application Support");
+    std::fs::create_dir_all(disk.join("profile")).unwrap();
+    std::fs::create_dir_all(&support).unwrap();
+    std::os::unix::fs::symlink(disk.join("profile"), support.join("Cloudroom")).unwrap();
+    let temp = home.join("temp");
+    let args = jobs::read_only(
+        &data,
+        &home,
+        &temp,
+        &["helper.read-only", "helper.read-only.job"],
+    );
     let params: Vec<(String, PathBuf)> = args
         .iter()
         .enumerate()
@@ -504,28 +724,46 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
             home.join(".gui-cloudroom-dev")
         ])
     );
-    assert_eq!(
-        group("MACHINE_"),
-        sorted(vec![
-            machines.clone(),
-            machines.join("pro.cloudroom.run"),
-            disk.join("air"),
-            home.join("old-machine")
-        ])
-    );
+    let mut installs = vec![
+        machines.clone(),
+        machines.join("pro.cloudroom.run"),
+        legacy_machines.clone(),
+        legacy_machines.join("legacy.cloudroom.run"),
+        disk.join("air"),
+        disk.join("profile"),
+        support.join("Cloudroom Nightly"),
+        support.join("Cloudroom Dev"),
+    ];
+    if cfg!(target_os = "macos") {
+        installs.extend([home.join("new-machine"), home.join("old-machine")]);
+    }
+    // Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
+    installs.push(home.join(".config/cloudroom"));
+    installs.extend(jobs::USER_KEYS.split(' ').map(|name| home.join(name)));
+    assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
+    // #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
+    assert!(params.contains(&("TEMP".into(), temp)));
+    assert!(profile.contains(r##"(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")"##));
+    // bash 3.2's own here-documents in /tmp, never written into once they exist; Unix listening only in its own folder.
+    assert!(profile.contains(
+        r##"(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))"##
+    ));
+    assert!(profile.contains(
+        r##"(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##
+    ));
     assert!(
         params
             .iter()
             .filter(|(key, _)| key.starts_with("FOLDER_") || key.starts_with("MACHINE_"))
             .all(|(key, _)| profile.contains(&format!("(subpath (param \"{key}\"))")))
     );
-    // The tools exception reopens only this app's tools. Machine installs and old key copies come last, so neither the
-    // tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
+    // The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
+    // so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
     let order: Vec<usize> = [
-        r#"(deny file-read* (subpath (param "FOLDER_0"))"#,
+        r#"(deny file-read-data (subpath (param "FOLDER_0"))"#,
         jobs::READ_ONLY_TOOLS,
-        r#"(deny file-read* file-write* (subpath (param "MACHINE_0"))"#,
+        r#"(deny file-read-data file-write* (subpath (param "MACHINE_0"))"#,
     ]
     .iter()
     .map(|rule| profile.find(rule).unwrap())
@@ -536,6 +774,27 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     assert!(profile.contains(
         r#"(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))"#
     ));
+    // #5384: Keychain files, helpers and Mach services stay closed while trustd stays open for HTTPS.
+    assert!(
+        jobs::USER_KEYS
+            .split(' ')
+            .any(|key| key == "Library/Keychains")
+    );
+    for rule in [
+        r#"(deny mach-priv-task-port (target others))"#,
+        r#"(deny file-mount)"#,
+        r##"(regex #"/git-credential-osxkeychain$")"##,
+        r##"(regex #"/docker-credential-osxkeychain$")"##,
+        r##"(regex #"/docker-credential-desktop$")"##,
+        r#"(global-name "com.apple.SecurityServer")"#,
+        r#"(global-name "com.apple.securityd.xpc")"#,
+        r#"(global-name "com.apple.secd")"#,
+        r#"(global-name "com.apple.security.agent")"#,
+        r#"(global-name "com.apple.ctkd.token-client")"#,
+    ] {
+        assert!(profile.contains(rule), "missing {rule}");
+    }
+    assert!(!profile.contains("com.apple.trustd"));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -565,8 +824,13 @@ fn each_account_keeps_its_own_key_and_device() {
             launcher: None,
             restart: false,
             own: false,
+            computer: Some("a".repeat(64)),
         };
         super::configure(&preview, &connection, setup).unwrap();
+        assert_eq!(
+            super::private_json(&preview.join("config.json")).unwrap()["computer"],
+            super::sha256(format!("{account}:{}", "a".repeat(64)).as_bytes())
+        );
         (
             super::private_json(&preview.join("config.json")).unwrap()["device"].clone(),
             std::fs::read_to_string(preview.join("id_ed25519.pub")).unwrap(),
@@ -591,7 +855,16 @@ async fn read_only_command_leaves_nothing_running() {
     // outlives it, its stop, its sandbox's stream, or its helper, even after setsid and a double fork, or as a chain of
     // processes that each fork and end at once. Full commands keep theirs (dev servers), and others run on.
     use std::sync::Arc;
-    let (root, beats) = (folder("read-only-ends"), folder("read-only-beats"));
+    // Beats live in copy staging, the only shared place read-only commands may write (#1933).
+    let (root, beats) = (
+        folder("read-only-ends"),
+        PathBuf::from(format!(
+            "/private/tmp/cloudroom.beats{}",
+            std::process::id()
+        )),
+    );
+    let _ = std::fs::remove_dir_all(&beats);
+    std::fs::create_dir_all(&beats).unwrap();
     let jobs = Arc::new(jobs::Jobs::new(Arc::new(super::net::Shared::new(
         root.clone(),
     ))));
@@ -636,6 +909,7 @@ async fn read_only_command_leaves_nothing_running() {
             &root,
             None,
             None,
+            None,
         )
         .await["code"]
             .clone()
@@ -651,6 +925,7 @@ async fn read_only_command_leaves_nothing_running() {
                 &core,
                 true,
                 &root,
+                None,
                 None,
                 None,
             )
@@ -675,7 +950,7 @@ async fn read_only_command_leaves_nothing_running() {
     let mut others = Vec::new();
     for (marks, name) in marks.iter().zip(["old", "other"]) {
         let marks: Vec<&str> = marks.iter().map(String::as_str).collect();
-        let argv = jobs::read_only(&root, &super::home(), &marks);
+        let argv = jobs::read_only(&root, &super::home(), &beats, &marks);
         let loop_ = format!("perl -e '{each}' {b}/{name}");
         others.push(
             std::process::Command::new(&argv[0])
@@ -770,6 +1045,7 @@ async fn background_process_outlives_its_result() {
             &root,
             None,
             None,
+            None,
         )
         .await;
     assert_eq!(
@@ -796,7 +1072,8 @@ async fn nested_room_cli_reaches_the_app_that_owns_the_helper() {
     // Mac's room-cli to a dead port or another app. The app's own server comes last, after the login setup.
     let root = folder("server");
     let jobs = jobs::Jobs::new(std::sync::Arc::new(super::net::Shared::new(root.clone())));
-    let job = json!({"id": "url", "command": "printf %s \"$ROOM_SERVER_URL\""});
+    let job =
+        json!({"id": "url", "command": "printf '%s|%s' \"$ROOM_SERVER_URL\" \"$ROOM_THREAD_ID\""});
     let core = awake(&jobs);
     let result = jobs
         .run(
@@ -806,12 +1083,42 @@ async fn nested_room_cli_reaches_the_app_that_owns_the_helper() {
             &root,
             None,
             Some("http://127.0.0.1:41000"),
+            Some("thr_cloud1"),
         )
         .await;
     assert_eq!(
         result["stdout"],
-        json!(super::hex(b"http://127.0.0.1:41000"))
+        json!(super::hex(b"http://127.0.0.1:41000|thr_cloud1"))
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn no_route_on_macos_points_to_local_network_access() {
+    let _alone = FORKS.lock().await;
+    // #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
+    let root = folder("no-route");
+    let jobs = jobs::Jobs::new(std::sync::Arc::new(super::net::Shared::new(root.clone())));
+    let core = awake(&jobs);
+    // Older macOS has no such setting.
+    assert!(jobs::LOCAL_NETWORK_HINT.starts_with("\nCloudroom: on macOS 15 or later, "));
+    let mac = cfg!(target_os = "macos");
+    for (command, hint) in [
+        ("echo 'ping: sendto: No route to host' >&2; exit 1", mac),
+        (
+            "echo 'connect EHOSTUNREACH 192.168.12.5:21' >&2; exit 1",
+            mac,
+        ),
+        // Only a failed command, only this error, only on macOS.
+        ("echo 'No route to host' >&2", false),
+        ("echo 'Connection refused' >&2; exit 1", false),
+    ] {
+        let job = json!({"id": "lan", "command": command});
+        let result = jobs.run(&job, &core, false, &root, None, None, None).await;
+        let stderr = super::unhex(result["stderr"].as_str().unwrap()).unwrap();
+        let ends = stderr.ends_with(jobs::LOCAL_NETWORK_HINT.as_bytes());
+        assert_eq!(ends, hint, "{command}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -860,6 +1167,8 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     seen.lock().unwrap().push((line.clone(), body));
                     if line.starts_with("get /v1/mac/jobs?") {
+                        assert!(!line.contains("&computer=") && line.contains("&back=true"));
+                        assert!(head.contains("x-cloudroom-picker: abc"));
                         // The longest job a real Core sends (up to 0.1.75, with its input inside), then a line longer
                         // than any job.
                         let longest = json!({"id": "streamed", "command": "\u{1}".repeat(65536),
@@ -875,7 +1184,7 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                         std::future::pending::<()>().await;
                     } else {
                         let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
                             .await;
                     }
                 });
@@ -942,8 +1251,11 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
             .any(|(line, _)| line.contains("/stdin"))
     );
     // The longest real job is taken, and a line longer than any job ends the stream.
-    let ended = jobs.stream(&core, "mac", &mut false).await;
-    assert!(matches!(ended, Err(super::net::Error::Value(text)) if text == "Mac job is too large"));
+    let ended = jobs.stream(&core, "mac", Some("abc"), &mut false).await;
+    assert!(
+        matches!(&ended, Err(super::net::Error::Value(text)) if text == "Mac job is too large"),
+        "{ended:?}"
+    );
     let taken = || {
         seen.lock().unwrap().iter().any(|(line, body)| {
             line.starts_with("post /v1/mac/results/streamed") && body["state"] == "running"
@@ -956,5 +1268,69 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(taken());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
+    // #3118: as client.py's tls(), the helper trusts the app's extra CA for a self-hosted Core. A missing or bad file is
+    // skipped, and never costs the client its other settings, such as refusing redirects.
+    let root = folder("extra-ca");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let core = format!(
+        "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout ca.key -out ca.pem -subj /CN=CA && \
+        openssl req -newkey rsa:2048 -nodes -keyout core.key -out core.csr -subj /CN=core && \
+        echo subjectAltName=IP:127.0.0.1 > san && \
+        openssl x509 -req -in core.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile san -out core.pem && \
+        printf '%s\\n' -----BEGIN\\ CERTIFICATE----- AAAA -----END\\ CERTIFICATE----- > bad.pem && \
+        exec openssl s_server -quiet -www -accept {port} -cert core.pem -key core.key"
+    );
+    let _core = tokio::process::Command::new("sh")
+        .args(["-c", &core])
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let get = |extra: &str, url: String| {
+        let builder = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let extra = (!extra.is_empty()).then(|| root.join(extra).to_string_lossy().into_owned());
+        super::net::trusting(extra.as_deref(), builder)
+            .get(url)
+            .send()
+    };
+    let core = format!("https://127.0.0.1:{port}/");
+    // Wait with the trusted request itself: a bare TCP probe can leave the one-connection s_server busy, and reset the next.
+    let mut trusted = get("ca.pem", core.clone()).await;
+    for _ in 0..100 {
+        if trusted.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        trusted = get("ca.pem", core.clone()).await;
+    }
+    assert_eq!(trusted.unwrap().status(), 200);
+    for extra in ["", "missing.pem", "bad.pem"] {
+        let refused = get(extra, core.clone()).await.unwrap_err();
+        assert_eq!(super::net::network_error(refused).kind(), "certificate");
+    }
+    // The bad file's client still refuses redirects.
+    let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moved = format!("http://{}/", redirect.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = redirect.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    assert_eq!(get("bad.pem", moved).await.unwrap().status(), 302);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -3,26 +3,36 @@ import {
   archiveThread,
   createPendingInteraction,
   createQueuedThreadMessage,
+  environments,
   getQueuedThreadMessage,
   getThread,
   listEvents,
   listQueuedThreadMessages,
   markThreadDeleted,
+  queuedThreadMessages,
   setPendingInteractionResolved,
 } from "@cloudroom/db";
 import type { EnvironmentRow } from "@cloudroom/db";
 import {
   changedMessageSchema,
+  threadScope,
   turnScope,
   type ServiceTier,
   type Thread,
   type ThreadChangedMessage,
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
+import { eq, inArray } from "drizzle-orm";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import * as threadEvents from "../../src/services/threads/thread-events.js";
-import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import {
+  releaseMovedOnChildNotices,
+  runQueuedMessageDispatch,
+  setThreadReadyHook,
+} from "../../src/services/threads/queued-message-dispatch.js";
 import {
   createAutomaticQueuedMessageEligibility,
   createQueuedMessageForThread,
@@ -42,6 +52,7 @@ import {
   internalAuthHeaders,
   listQueuedThreadCommands,
   reportQueuedCommandError,
+  reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
@@ -70,7 +81,7 @@ interface SeedIdleThreadFixtureArgs {
 }
 
 interface SeedProviderThreadFixtureArgs extends SeedIdleThreadFixtureArgs {
-  status?: "active" | "idle" | "starting";
+  status?: "active" | "idle" | "starting" | "stopping";
   serviceTier?: ServiceTier;
   providerId?: string;
 }
@@ -323,7 +334,11 @@ describe("user message telemetry", () => {
           execution: "local",
           is_child_thread: false,
           message_source: "thread_send",
+          model: "gpt-5",
+          permission_mode: "full",
           provider: "codex",
+          reasoning_level: "medium",
+          service_tier: "default",
         },
       });
     });
@@ -478,7 +493,7 @@ describe("startup queue waits", () => {
       seedQueuedMessage(harness.deps, {
         content: textInput("follow-up after startup settled"),
         threadId: thread.id,
-        waitingOn: { kind: "turn-starting" },
+        waitingOn: { kind: "thread-busy" },
       });
 
       await runQueuedMessageDispatch(harness.deps, {
@@ -622,7 +637,7 @@ describe("startup queue waits", () => {
     });
   });
 
-  it("parks a steer until turn/started and then steers it into that turn", async () => {
+  it("dispatches a steer immediately while a turn is starting", async () => {
     await withTestHarness(async (harness) => {
       const { sessionId, thread } = seedProviderThreadFixture({
         harness,
@@ -631,16 +646,6 @@ describe("startup queue waits", () => {
       });
       const input = textInput("steer when ready");
       const secondInput = textInput("also steer when ready");
-      const queueChangedInTransactions: boolean[] = [];
-      const notifyThread = harness.hub.notifyThread.bind(harness.hub);
-      vi.spyOn(harness.hub, "notifyThread").mockImplementation(
-        (threadId, changes, metadata) => {
-          if (changes.includes("queue-changed")) {
-            queueChangedInTransactions.push(harness.db.$client.inTransaction);
-          }
-          notifyThread(threadId, changes, metadata);
-        },
-      );
 
       await expect(
         acceptThreadSendRequest(harness.deps, {
@@ -655,8 +660,8 @@ describe("startup queue waits", () => {
           thread,
         }),
       ).resolves.toMatchObject({
-        delivery: "queued",
-        queuedMessage: { waitingOn: { kind: "turn-starting" } },
+        ok: true,
+        delivery: "sent",
       });
       await expect(
         acceptThreadSendRequest(harness.deps, {
@@ -671,22 +676,21 @@ describe("startup queue waits", () => {
           thread,
         }),
       ).resolves.toMatchObject({
-        delivery: "queued",
-        queuedMessage: { waitingOn: { kind: "turn-starting" } },
+        ok: true,
+        delivery: "sent",
       });
-      expect(queueChangedInTransactions).toEqual([false, false]);
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
-      ).toHaveLength(0);
-
-      expect(
-        listQueuedThreadMessages(harness.db, thread.id).map((row) => ({
-          content: JSON.parse(row.content),
-          waitingOn: JSON.parse(row.waitingOn!),
-        })),
       ).toEqual([
-        { content: input, waitingOn: { kind: "turn-starting" } },
-        { content: secondInput, waitingOn: { kind: "turn-starting" } },
+        expect.objectContaining({
+          input,
+          target: { mode: "steer", expectedTurnId: null },
+        }),
+        expect.objectContaining({
+          input: secondInput,
+          target: { mode: "auto", expectedTurnId: null },
+        }),
       ]);
       const busy = seedQueuedMessage(harness.deps, {
         content: textInput("wait for idle"),
@@ -714,23 +718,6 @@ describe("startup queue waits", () => {
       });
       expect(response.status).toBe(200);
 
-      await vi.waitFor(() => {
-        expect(
-          listQueuedThreadCommands(harness, "turn.submit", thread.id),
-        ).toHaveLength(2);
-      });
-      expect(
-        listQueuedThreadCommands(harness, "turn.submit", thread.id),
-      ).toEqual([
-        expect.objectContaining({
-          input,
-          target: { mode: "auto", expectedTurnId: "turn-ready" },
-        }),
-        expect.objectContaining({
-          input: secondInput,
-          target: { mode: "auto", expectedTurnId: "turn-ready" },
-        }),
-      ]);
       expect(
         listQueuedThreadMessages(harness.db, thread.id).map((row) => row.id),
       ).toEqual([busy.id]);
@@ -740,10 +727,9 @@ describe("startup queue waits", () => {
         ),
       ).toEqual({ kind: "thread-busy" });
 
-      vi.spyOn(threadEvents, "getActiveTurnId").mockReturnValueOnce(null);
       const sent = await acceptThreadSendRequest(harness.deps, {
         payload: {
-          input: textInput("send after the wake scan"),
+          input: textInput("send after turn started"),
           mode: "steer",
           model: "gpt-5",
           permissionMode: "full",
@@ -764,7 +750,7 @@ describe("startup queue waits", () => {
     });
   });
 
-  it("parks a parent system notice with its taxonomy while a turn starts", async () => {
+  it("dispatches a parent system notice immediately while a turn starts", async () => {
     await withTestHarness(async (harness) => {
       const { sessionId, thread } = seedProviderThreadFixture({
         harness,
@@ -786,22 +772,18 @@ describe("startup queue waits", () => {
         }),
       ).resolves.toBe(true);
 
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
-      ).toHaveLength(0);
-      const parked = listQueuedThreadMessages(harness.db, thread.id)[0]!;
-      expect(JSON.parse(parked.content)).toEqual(input);
-      expect(JSON.parse(parked.waitingOn!)).toEqual({
-        kind: "turn-starting",
-      });
-      expect(JSON.parse(parked.systemNotice!)).toEqual({
-        kind: "child-completed",
-        subject: {
-          kind: "thread",
-          threadId: "child-1",
-          threadName: "Child",
-        },
-      });
+      ).toEqual([
+        expect.objectContaining({
+          input,
+          target: {
+            mode: "auto",
+            expectedTurnId: null,
+          },
+        }),
+      ]);
 
       const response = await harness.app.request("/internal/session/events", {
         method: "POST",
@@ -823,25 +805,6 @@ describe("startup queue waits", () => {
       });
       expect(response.status).toBe(200);
 
-      await vi.waitFor(() => {
-        expect(
-          listQueuedThreadCommands(harness, "turn.submit", thread.id),
-        ).toHaveLength(1);
-      });
-      expect(
-        listQueuedThreadCommands(harness, "turn.submit", thread.id),
-      ).toEqual([
-        expect.objectContaining({
-          input,
-          target: {
-            mode: "auto",
-            expectedTurnId: "turn-system-notice-ready",
-          },
-        }),
-      ]);
-      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
-
-      vi.spyOn(threadEvents, "getActiveTurnId").mockReturnValueOnce(null);
       await expect(
         queueParentSystemMessage(harness.deps, {
           input,
@@ -870,7 +833,7 @@ describe("startup queue waits", () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedProviderThreadFixture({
         harness,
-        status: "active",
+        status: "stopping",
         value: 2452,
       });
       const notice = {
@@ -886,10 +849,15 @@ describe("startup queue waits", () => {
       const parked = listQueuedThreadMessages(harness.db, thread.id)[0]!;
       expect(JSON.parse(parked.systemNotice!).interactionId).toBe("pint_2452");
 
-      await sendQueuedMessageNow(harness.deps, {
-        mode: "auto",
-        queuedMessageId: parked.id,
-        threadId: thread.id,
+      await expect(
+        sendQueuedMessageNow(harness.deps, {
+          mode: "auto",
+          queuedMessageId: parked.id,
+          threadId: thread.id,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        body: { code: "queued_message_still_waiting" },
       });
       const requeued = listQueuedThreadMessages(harness.db, thread.id);
       expect(requeued).toHaveLength(1);
@@ -899,7 +867,7 @@ describe("startup queue waits", () => {
     });
   });
 
-  it("parks a second notice while the first starts a fresh session (#1584)", async () => {
+  it("dispatches a second notice behind a fresh session start without a competing thread.start (#1584)", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedProviderThreadFixture({ harness, value: 1584 });
       // As after a context clear: no provider session, so a notice starts one.
@@ -917,12 +885,11 @@ describe("startup queue waits", () => {
       expect(
         listQueuedThreadCommands(harness, "thread.start", thread.id),
       ).toHaveLength(1);
-      expect(getThread(harness.db, thread.id)?.status).toBe("active");
       expect(
-        listQueuedThreadMessages(harness.db, thread.id).map((row) =>
-          JSON.parse(row.waitingOn!),
-        ),
-      ).toEqual([{ kind: "turn-starting" }]);
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
+      ).toHaveLength(1);
+      expect(getThread(harness.db, thread.id)?.status).toBe("active");
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
 
       // A start the host refused as competing, before touching the live
       // turn, leaves that turn running, not the thread failed.
@@ -944,15 +911,50 @@ describe("startup queue waits", () => {
         listQueuedThreadMessages(harness.db, thread.id).map((row) => [
           row.payloadKind,
           JSON.parse(row.content)[0].text,
+          JSON.parse(row.waitingOn!),
         ]),
-      ).toEqual([
-        ["retry", "child A assigned"],
-        ["inline", "child B assigned"],
-      ]);
+      ).toEqual([["retry", "child A assigned", { kind: "thread-busy" }]]);
     });
   });
 
-  it("sends every message an answered interaction held, in order, into the running turn (#851), flagging an outdated report (#1208)", async () => {
+  it("tells a running parent nothing when a child's detach is undone while its notice is prepared (#2281)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        status: "active",
+        value: 2281,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2281",
+        threadId: thread.id,
+        turnId: "turn-send-dispatch-2281",
+      });
+      const child = seedThread(harness.deps, {
+        projectId: thread.projectId,
+        parentThreadId: thread.id,
+      });
+      const reparent = (parentThreadId: string | null) =>
+        harness.app.request(`/api/v1/threads/${child.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ parentThreadId }),
+        });
+      const hold = holdFirstPreparation();
+      const detach = reparent(null);
+      await hold.reached;
+      await reparent(thread.id);
+      hold.release();
+      await detach;
+
+      // Before, it heard "now a child", then "no longer a child".
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
+      ).toEqual([]);
+    });
+  });
+
+  it("sends every message an answered interaction held, in order, into the running turn (#851), flagging an outdated report (#1208), and keeps a fresh report behind one Stop held (#2253)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedProviderThreadFixture({
         harness,
@@ -1037,6 +1039,125 @@ describe("startup queue waits", () => {
       expect(JSON.stringify(sent[2])).toContain(
         `\\n\\nThis child has newer output: room-cli thread output ${child.id}`,
       );
+
+      // Stop holds the child's next report (#821). After the user resumes, a
+      // fresh report waits behind it, not in the resumed turn (#2253).
+      const stop = harness.app.request(`/api/v1/threads/${thread.id}/stop`, {
+        method: "POST",
+      });
+      await reportQueuedCommandSuccess(
+        harness,
+        await waitForQueuedCommand(
+          harness,
+          ({ command }) => command.type === "thread.stop",
+        ),
+        { providerCheckpointId: null },
+      );
+      expect((await stop).status).toBe(200);
+      const report = (text: string) =>
+        queueParentSystemMessage(harness.deps, {
+          input: textInput(text),
+          parentThreadId: thread.id,
+          systemMessageKind: "child-completed",
+          systemMessageSubject: {
+            kind: "thread",
+            threadId: child.id,
+            threadName: "Child",
+          },
+        });
+      await report("held report");
+      await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("resume"), mode: "steer-if-active" },
+        thread: getThread(harness.db, thread.id)!,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-851",
+        threadId: thread.id,
+        turnId: "turn-851-resumed",
+      });
+      // An answered approval doesn't let it pass either.
+      const approval = createPendingInteraction(harness.db, {
+        originKind: "plugin",
+        pluginId: "plugin-851",
+        rendererId: "renderer-851",
+        threadId: thread.id,
+        turnId: null,
+        payload: JSON.stringify({ kind: "plugin", title: "Approve" }),
+      });
+      await report("fresh report");
+      setPendingInteractionResolved(harness.db, {
+        id: approval.id,
+        resolution: "{}",
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "interaction-settled",
+        threadId: thread.id,
+      });
+      await report("fresh report 2");
+      await createQueuedMessageForThread(harness.deps, {
+        thread: getThread(harness.db, thread.id)!,
+        payload: { input: textInput("follow-up") },
+      });
+      const queueTexts = () =>
+        listQueuedThreadMessages(harness.db, thread.id).map(
+          (row) => JSON.parse(row.content)[0].text,
+        );
+      expect(queueTexts()).toEqual([
+        "held report",
+        "fresh report",
+        "fresh report 2",
+        "follow-up",
+      ]);
+
+      // At turn end the held report starts one turn and the fresh ones join
+      // it, in order; the user's follow-up keeps its place.
+      seedStoredEvent(harness.deps, {
+        data: { status: "completed" },
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-851",
+        scope: turnScope("turn-851-resumed"),
+        sequence: 1_000,
+        threadId: thread.id,
+        type: "turn/completed",
+      });
+      applyLoggedThreadLifecycleEvent(harness.deps, {
+        threadId: thread.id,
+        event: { type: "run.succeeded" },
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-851",
+        threadId: thread.id,
+        turnId: "turn-851-next",
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "turn-started",
+        threadId: thread.id,
+      });
+      const resumed = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      ).slice(4);
+      expect(
+        resumed.map((command) =>
+          command.type === "turn.submit"
+            ? [command.input[0], command.target]
+            : null,
+        ),
+      ).toEqual([
+        [expect.objectContaining({ text: "held report" }), { mode: "start" }],
+        ...["fresh report", "fresh report 2"].map((text) => [
+          expect.objectContaining({ text }),
+          { mode: "auto", expectedTurnId: null },
+        ]),
+      ]);
+      expect(queueTexts()).toEqual(["follow-up"]);
     });
   });
 
@@ -1085,29 +1206,28 @@ describe("startup queue waits", () => {
         threadId: thread.id,
       });
       await preparation.reached;
-      await queueParentSystemMessage(harness.deps, {
-        input: textInput("child B completed"),
-        parentThreadId: thread.id,
-        systemMessageKind: "child-completed",
-        systemMessageSubject: null,
+      // A user's message, as a fresh report now waits behind A (#2253).
+      await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("user turn"), mode: "steer-if-active" },
+        thread: getThread(harness.db, thread.id)!,
       });
       preparation.release();
       await drain;
 
-      // Child B started the turn. Child A waits for it to start, then joins it.
+      // The user started the turn. Child A joins it directly.
       expect(getThread(harness.db, thread.id)?.status).toBe("active");
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
       expect(
-        listQueuedThreadMessages(harness.db, thread.id).map((row) => ({
-          content: JSON.parse(row.content),
-          failureReason: row.failureReason,
-          waitingOn: JSON.parse(row.waitingOn!),
-        })),
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
       ).toEqual([
-        {
-          content: textInput("child A completed"),
-          failureReason: null,
-          waitingOn: { kind: "turn-starting" },
-        },
+        expect.objectContaining({
+          input: textInput("user turn"),
+          target: { mode: "start" },
+        }),
+        expect.objectContaining({
+          input: textInput("child A completed"),
+          target: { mode: "auto", expectedTurnId: null },
+        }),
       ]);
       expect(capture).not.toHaveBeenCalledWith(
         expect.objectContaining({ name: "queue_delivery" }),
@@ -1151,6 +1271,359 @@ describe("startup queue waits", () => {
       ).toEqual([expect.objectContaining({ target: { mode: "start" } })]);
     });
   });
+
+  it("a fresh report doesn't wake a starting parent into failing the older one (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedProviderThreadFixture({
+        harness,
+        status: "starting",
+        value: 2253,
+      });
+      for (const text of ["older report", "fresh report"]) {
+        await queueParentSystemMessage(harness.deps, {
+          input: textInput(text),
+          parentThreadId: thread.id,
+          systemMessageKind: "child-completed",
+          systemMessageSubject: null,
+        });
+      }
+      expect(
+        listQueuedThreadMessages(harness.db, thread.id).map((row) => [
+          row.waitingOn,
+          row.failureReason,
+        ]),
+      ).toEqual(Array(2).fill([JSON.stringify({ kind: "thread-busy" }), null]));
+    });
+  });
+
+  function queueNoticeRow(
+    harness: TestAppHarness,
+    threadId: string,
+    text: string,
+    wait: "thread-busy" = "thread-busy",
+    /** A held repeat of this child's tell (#2671). */
+    repeatOf?: { childId: string; toldId: string },
+  ) {
+    createQueuedThreadMessage(harness.db, harness.hub, {
+      threadId,
+      content: textInput(text),
+      model: "gpt-5",
+      reasoningLevel: "medium",
+      permissionMode: "auto",
+      serviceTier: "default",
+      senderThreadId: null,
+      waitingOn: { kind: wait },
+      sendAt: null,
+      payload: { kind: "inline" },
+      systemNotice: {
+        kind: "child-completed",
+        subject: null,
+        ...(repeatOf && {
+          childReport: { at: Date.now(), sequences: { [repeatOf.childId]: 0 } },
+          toldRequest: { id: repeatOf.toldId, sequence: 0 },
+        }),
+      },
+    });
+  }
+  /** The child gets new input, which #2671's release looks for. */
+  const moveOn = (harness: TestAppHarness, childId: string) =>
+    seedStoredEvent(harness.deps, {
+      data: {},
+      scope: turnScope(`next-${childId}`),
+      sequence: 1,
+      threadId: childId,
+      type: "client/turn/requested",
+    });
+  const queueWaits = (harness: TestAppHarness, threadId: string) =>
+    listQueuedThreadMessages(harness.db, threadId).map((row) => [
+      JSON.parse(row.content)[0].text,
+      JSON.parse(row.waitingOn!).kind,
+    ]);
+
+  it("sends queued reports in order into a turn another send already started while the first prepared (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 2254,
+      });
+      queueNoticeRow(harness, thread.id, "report A");
+      queueNoticeRow(harness, thread.id, "report B");
+      const preparation = holdFirstPreparation();
+      const drain = runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      await preparation.reached;
+      await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("user turn"), mode: "steer-if-active" },
+        thread: getThread(harness.db, thread.id)!,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2254",
+        threadId: thread.id,
+        turnId: "turn-2254",
+      });
+      preparation.release();
+      await drain;
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).map(
+          (command) => JSON.stringify(command).match(/user turn|report [AB]/)?.[0],
+        ),
+      ).toEqual(["user turn", "report A", "report B"]);
+      expect(queueWaits(harness, thread.id)).toEqual([]);
+    });
+  });
+
+  it("delivers consecutive reports in order when a fresh report arrives after a started turn (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 2255,
+      });
+      queueNoticeRow(harness, thread.id, "report A");
+      queueNoticeRow(harness, thread.id, "report B");
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2255",
+        threadId: thread.id,
+        turnId: "turn-2255",
+      });
+      await queueParentSystemMessage(harness.deps, {
+        input: textInput("report C"),
+        parentThreadId: thread.id,
+        systemMessageKind: "child-completed",
+        systemMessageSubject: null,
+      });
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).map(
+          (command) => JSON.stringify(command).match(/report [ABC]/)?.[0],
+        ),
+      ).toEqual(["report A", "report B", "report C"]);
+      expect(queueWaits(harness, thread.id)).toEqual([]);
+    });
+  });
+
+  it("a fresh report's wake waits for the drain that is sending the oldest one (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedProviderThreadFixture({ harness, value: 2256 });
+      queueNoticeRow(harness, thread.id, "report A");
+      queueNoticeRow(harness, thread.id, "report B");
+      const preparation = holdFirstPreparation();
+      const drain = runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      await preparation.reached;
+      await queueParentSystemMessage(harness.deps, {
+        input: textInput("report C"),
+        parentThreadId: thread.id,
+        systemMessageKind: "child-completed",
+        systemMessageSubject: null,
+      });
+      // Before, the wake claimed report B here and started the turn with it.
+      await new Promise((resolve) => setImmediate(resolve));
+      preparation.release();
+      await drain;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).map(
+          (command) => JSON.stringify(command).match(/report [ABC]/)?.[0],
+        ),
+      ).toEqual(["report A", "report B", "report C"]);
+      expect(queueWaits(harness, thread.id)).toEqual([]);
+    });
+  });
+
+  it("a fresh report waits behind the only queued one while a drain prepares it (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedProviderThreadFixture({ harness, value: 2260 });
+      queueNoticeRow(harness, thread.id, "report A");
+      const preparation = holdFirstPreparation();
+      const drain = runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      await preparation.reached;
+      // Before, report A was claimed, so this one saw nothing ahead and
+      // started the turn first.
+      await queueParentSystemMessage(harness.deps, {
+        input: textInput("report B"),
+        parentThreadId: thread.id,
+        systemMessageKind: "child-completed",
+        systemMessageSubject: null,
+      });
+      preparation.release();
+      await drain;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).map(
+          (command) => JSON.stringify(command).match(/report [AB]/)?.[0],
+        ),
+      ).toEqual(["report A", "report B"]);
+      expect(queueWaits(harness, thread.id)).toEqual([]);
+    });
+  });
+
+  it("a held repeat of a child's tell doesn't pass an older report once its child moves on, and still arrives after it (#2253, #2671)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 2264,
+      });
+      const child = seedThread(harness.deps, {
+        environmentId: environment.id,
+        parentThreadId: thread.id,
+        projectId: thread.projectId,
+        title: "Child",
+      });
+      await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("user turn"), mode: "steer-if-active" },
+        thread: getThread(harness.db, thread.id)!,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2264",
+        threadId: thread.id,
+        turnId: "turn-2264",
+      });
+      queueNoticeRow(harness, thread.id, "report A");
+      queueNoticeRow(harness, thread.id, "report B", "thread-busy", {
+        childId: child.id,
+        toldId: "creq_2264aaaaaa",
+      });
+      // This turn took the tell that report B repeats.
+      seedStoredEvent(harness.deps, {
+        data: { clientRequestId: "creq_2264aaaaaa" },
+        scope: turnScope("turn-2264"),
+        sequence: 900,
+        threadId: thread.id,
+        type: "turn/input/accepted",
+      });
+      // The child got new input, so #2671 releases report B into the turn.
+      moveOn(harness, child.id);
+      await releaseMovedOnChildNotices(harness.deps, thread.id);
+      const reports = () =>
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).flatMap(
+          (command) => JSON.stringify(command).match(/report [AB]/) ?? [],
+        );
+      expect(reports()).toEqual([]);
+      expect(queueWaits(harness, thread.id)).toEqual([
+        ["report A", "thread-busy"],
+        ["report B", "thread-busy"],
+      ]);
+
+      // Before, the turn end dropped report B as a repeat the parent heard.
+      seedStoredEvent(harness.deps, {
+        data: { status: "completed" },
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2264",
+        scope: turnScope("turn-2264"),
+        sequence: 1_000,
+        threadId: thread.id,
+        type: "turn/completed",
+      });
+      applyLoggedThreadLifecycleEvent(harness.deps, {
+        threadId: thread.id,
+        event: { type: "run.succeeded" },
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2264",
+        threadId: thread.id,
+        turnId: "turn-2264-next",
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "turn-started",
+        threadId: thread.id,
+      });
+      expect(reports()).toEqual(["report A", "report B"]);
+      expect(queueWaits(harness, thread.id)).toEqual([]);
+    });
+  });
+
+  it("a held repeat doesn't hold back another child's report (#2253, #2671)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 2265,
+      });
+      const [childA, childB] = ["A", "B"].map((title) =>
+        seedThread(harness.deps, {
+          environmentId: environment.id,
+          parentThreadId: thread.id,
+          projectId: thread.projectId,
+          title,
+        }),
+      );
+      await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("user turn"), mode: "steer-if-active" },
+        thread: getThread(harness.db, thread.id)!,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-2265",
+        threadId: thread.id,
+        turnId: "turn-2265",
+      });
+      queueNoticeRow(harness, thread.id, "report A", "thread-busy", {
+        childId: childA!.id,
+        toldId: "creq_2265aaaaaa",
+      });
+      queueNoticeRow(harness, thread.id, "report B", "thread-busy", {
+        childId: childB!.id,
+        toldId: "creq_2265bbbbbb",
+      });
+      // Before, both waited behind child A's repeat for the turn end.
+      await queueParentSystemMessage(harness.deps, {
+        input: textInput("report C"),
+        parentThreadId: thread.id,
+        systemMessageKind: "child-completed",
+        systemMessageSubject: null,
+      });
+      moveOn(harness, childB!.id);
+      await releaseMovedOnChildNotices(harness.deps, thread.id);
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id).flatMap(
+          (command) => JSON.stringify(command).match(/report [ABC]/) ?? [],
+        ),
+      ).toEqual(["report C", "report B"]);
+      expect(queueWaits(harness, thread.id)).toEqual([
+        ["report A", "thread-busy"],
+      ]);
+    });
+  });
+
+  it("a queue drain asked for during a fresh report's wake still runs after it (#2253)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedProviderThreadFixture({ harness, value: 2259 });
+      queueNoticeRow(harness, thread.id, "report A");
+      const preparation = holdFirstPreparation();
+      const wake = runQueuedMessageDispatch(harness.deps, {
+        kind: "notice-wake",
+        threadId: thread.id,
+      });
+      await preparation.reached;
+      const hook = vi.fn(async () => {});
+      setThreadReadyHook(harness.db, hook);
+      const drain = runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+      preparation.release();
+      await Promise.all([wake, drain]);
+      // Before, the wake swallowed it, so a pending thread move never ran.
+      expect(hook).toHaveBeenCalledWith(thread.id);
+    });
+  });
 });
 
 describe("turn submit failure settlement", () => {
@@ -1183,6 +1656,14 @@ describe("turn submit failure settlement", () => {
       errorMessage: "Authentication required: run cursor-agent login",
       message: "Authentication required: run cursor-agent login",
     },
+    // A Cloudroom worktree whose folder is gone says where its work is (#1969).
+    {
+      worktree: true,
+      errorCode: "path_not_found",
+      errorMessage: "Unmanaged workspace path does not exist: /wt/thr_7",
+      message:
+        "This thread's worktree folder is missing or can't be reached: /wt/thr_7. Its committed work is on branch room/task-7. If the folder was moved, put it back; if it was deleted, its uncommitted changes are gone. To continue in a new thread, use New Thread → Worktree → Branch from room/task-7.",
+    },
   ])("records a terminal rejection for the failed client request ($providerId $errorCode)", async (failure) => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedProviderThreadFixture({
@@ -1200,6 +1681,12 @@ describe("turn submit failure settlement", () => {
         threadId: thread.id,
         turnId: "turn-active",
       });
+      if (failure.worktree)
+        harness.db
+          .update(environments)
+          .set({ environmentProviderId: "git-worktree", providerOwnsPath: true, path: "/wt/thr_7", branchName: "room/task-7" })
+          .where(eq(environments.id, environment.id))
+          .run();
       const activeThread = getThread(harness.db, thread.id);
       if (!activeThread) throw new Error("Expected an active thread");
 
@@ -1241,6 +1728,57 @@ describe("turn submit failure settlement", () => {
       });
     });
   });
+
+  it.each(["stopped_before_send", "turn_busy"] as const)(
+    "requeues a steer rejected with %s as thread-busy without failing the thread",
+    async (errorCode) => {
+      await withTestHarness(async (harness) => {
+        const { environment, thread } = seedProviderThreadFixture({
+          harness,
+          status: "active",
+          value: errorCode === "turn_busy" ? 71 : 72,
+        });
+        await sendThreadMessage(harness.deps, {
+          environment,
+          payload: {
+            input: textInput("steer during start"),
+            mode: "steer",
+            model: "gpt-5",
+            permissionMode: "full",
+            reasoningLevel: "medium",
+            serviceTier: "default",
+          },
+          thread,
+          trigger: "user",
+        });
+        const queued = await waitForQueuedCommand(
+          harness,
+          (candidate) =>
+            candidate.command.type === "turn.submit" &&
+            candidate.command.threadId === thread.id,
+        );
+        await reportQueuedCommandError(harness, queued, {
+          errorCode,
+          errorMessage: errorCode,
+        });
+
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
+        expect(
+          listQueuedThreadMessages(harness.db, thread.id).map((row) => ({
+            content: JSON.parse(row.content),
+            payloadKind: row.payloadKind,
+            waitingOn: JSON.parse(row.waitingOn!),
+          })),
+        ).toEqual([
+          {
+            content: textInput("steer during start"),
+            payloadKind: "inline",
+            waitingOn: { kind: "thread-busy" },
+          },
+        ]);
+      });
+    },
+  );
 
   it("records a rejection after the target turn completes", async () => {
     await withTestHarness(async (harness) => {
@@ -1368,14 +1906,68 @@ describe("turn submit failure settlement", () => {
     });
   });
 
-  // A session that never ran a turn holds nothing, so it continues by itself; one that ran a turn waits for the user.
-  it.each([false, true])(
-    "reruns a message in a fresh session Codex can't reopen (#335, ran a turn: %s)",
-    async (ranTurn) => {
+  it("lists the agent's models again when it rejects the turn's model (#1236)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 11,
+      });
+      const refreshed = createDeferredPromise<unknown[]>();
+      vi.spyOn(
+        harness.deps.lifecycleDedupers.providerModelCatalogs,
+        "refreshRefusedModel",
+      ).mockImplementation(async (...args) => {
+        refreshed.resolve(args);
+      });
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("hi"),
+          mode: "queue-if-active",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread,
+        trigger: "user",
+      });
+      const failed = await waitForQueuedCommand(
+        harness,
+        (candidate) =>
+          candidate.command.type === "turn.submit" &&
+          candidate.command.threadId === thread.id,
+      );
+      await reportQueuedCommandError(harness, failed, {
+        errorCode: "model_rejected",
+        errorMessage: 'Model "gpt-5" rejected: model not found: gpt-5.',
+      });
+
+      expect(await refreshed.promise).toEqual([
+        harness.deps,
+        {
+          hostId: environment.hostId,
+          provider: expect.objectContaining({ id: thread.providerId }),
+          model: "gpt-5",
+          cwd: environment.path,
+          fresh: true,
+        },
+      ]);
+    });
+  });
+
+  it.each([
+    { providerId: "codex", ranTurn: false },
+    { providerId: "codex", ranTurn: true },
+    { providerId: "acp-dsh", ranTurn: true },
+  ])(
+    "recovers a lost $providerId session (ran a turn: $ranTurn)",
+    async ({ providerId, ranTurn }) => {
       await withTestHarness(async (harness) => {
         const { environment, thread } = seedProviderThreadFixture({
           harness,
           value: 10,
+          providerId,
         });
         if (ranTurn) {
           seedTurnStarted(harness.deps, {
@@ -1391,7 +1983,7 @@ describe("turn submit failure settlement", () => {
           payload: {
             input: textInput("what is the code word?"),
             mode: "queue-if-active",
-            model: "gpt-5",
+            model: providerId === "codex" ? "gpt-5" : '["deepseek-official","deepseek-flash"]',
             permissionMode: "full",
             reasoningLevel: "medium",
             serviceTier: "default",
@@ -1407,8 +1999,8 @@ describe("turn submit failure settlement", () => {
         );
         await reportQueuedCommandError(harness, failed, {
           errorCode: "command_failed",
-          errorMessage:
-            "no rollout found for thread id provider-send-dispatch-10",
+          errorMessage: providerId === "codex" ? "no rollout found for thread id provider-send-dispatch-10"
+            : "DeepSeek Harness could not reopen the saved session.",
         });
         const freshStart = () =>
           waitForQueuedCommand(
@@ -1418,7 +2010,7 @@ describe("turn submit failure settlement", () => {
               candidate.command.threadId === thread.id,
             2_000,
           );
-        if (ranTurn) {
+        if (ranTurn && providerId === "codex") {
           await expect(freshStart()).rejects.toThrow("Timed out");
           expect(getThread(harness.db, thread.id)?.status).toBe("error");
           // A stale request for another turn is refused before anything changes.
@@ -1688,7 +2280,7 @@ describe("service tier execution lifecycle", () => {
     });
   });
 
-  it("reports a queued message the drain already delivered as sent (#1954)", async () => {
+  it("reports a drained queued message as awaiting, then sent (#1954, #2816)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedProviderThreadFixture({
         harness,
@@ -1707,17 +2299,56 @@ describe("service tier execution lifecycle", () => {
       await sendNextQueuedMessageIfPresent(harness.deps, {
         threadId: thread.id,
       });
-      const send = (threadId: string) =>
+      const send = (threadId: string, id = queued.id) =>
         harness.app.request(
-          `/api/v1/threads/${threadId}/queued-messages/${queued.id}/send`,
+          `/api/v1/threads/${threadId}/queued-messages/${id}/send`,
           {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ mode: "auto" }),
           },
         );
-      // Not accepted by the provider yet: still unknown, as before.
-      expect((await send(thread.id)).status).toBe(404);
+      // Not accepted by the provider yet: known and awaiting, never resent (#2816).
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const awaiting = await send(thread.id);
+        expect(awaiting.status).toBe(409);
+        expect(await awaiting.json()).toMatchObject({
+          code: "queued_message_awaiting_acknowledgement",
+        });
+      }
+      expect((await send(thread.id, "queued-unknown")).status).toBe(404);
+      // Base's 404 once pending is not sure: a failed start (no request-linked
+      // rejection) or a submit past the command timeout with no settlement.
+      const seedRequest = (id: string, sequence: number, createdAt?: number) =>
+        seedStoredEvent(harness.deps, {
+          data: { requestId: `request-${id}`, queuedMessageId: id, target: { kind: "new-turn" } },
+          scope: threadScope(),
+          sequence,
+          threadId: thread.id,
+          type: "client/turn/requested",
+          ...(createdAt === undefined ? {} : { createdAt }),
+        });
+      seedRequest("queued-start-2816", 90);
+      seedStoredEvent(harness.deps, {
+        data: { code: "thread_command_failed", message: "Command thread.start failed" },
+        scope: threadScope(),
+        sequence: 91,
+        threadId: thread.id,
+        type: "system/error",
+      });
+      expect((await send(thread.id, "queued-start-2816")).status).toBe(404);
+      // Stop then a failed start: settlement drops the failure, Stop ends pending.
+      seedRequest("queued-stopped-2816", 92);
+      seedStoredEvent(harness.deps, {
+        data: { reason: "manual-stop" },
+        scope: threadScope(),
+        sequence: 93,
+        threadId: thread.id,
+        type: "system/thread/interrupted",
+      });
+      expect((await send(thread.id, "queued-stopped-2816")).status).toBe(404);
+      seedRequest("queued-stale-2816", 94, Date.now() - COMMAND_TIMEOUT_MS - 1);
+      expect((await send(thread.id, "queued-stale-2816")).status).toBe(404);
       const [submit] = listQueuedThreadCommands(
         harness,
         "turn.submit",
@@ -1766,6 +2397,144 @@ describe("service tier execution lifecycle", () => {
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
       ).toHaveLength(1);
+    });
+  });
+
+  it("a tell that waited 10+ min in a Local queue says when it was sent, agent-only (#4421)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 4421,
+        status: "active",
+      });
+      const sender = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: thread.projectId,
+      });
+      const tell = (text: string) =>
+        createQueuedMessageForThread(harness.deps, {
+          thread,
+          payload: { input: textInput(text), senderThreadId: sender.id },
+        });
+      const late = await tell("old task");
+      await tell("new task");
+      // 22,000 code units but 66,000 UTF-8 bytes: over Core's 64 KiB, so no note.
+      const big = await tell("界".repeat(22_000));
+      const sent = Date.now() - 184.5 * 60_000;
+      harness.db
+        .update(queuedThreadMessages)
+        .set({ createdAt: sent, updatedAt: sent })
+        .where(inArray(queuedThreadMessages.id, [late.id, big.id]))
+        .run();
+      const drain = async () => {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type: "run.succeeded" },
+          threadId: thread.id,
+        });
+        await sendNextQueuedMessageIfPresent(harness.deps, {
+          threadId: thread.id,
+        });
+      };
+      await drain();
+      await drain();
+      await drain();
+      const inputs = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      ).map((command) =>
+        command.type === "turn.submit" ? command.input : null,
+      );
+      expect(inputs).toEqual([
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\nold task`,
+          }),
+          {
+            type: "text",
+            text: expect.stringMatching(
+              /^\[Cloudroom\] This message was sent at \d\d:\d\d UTC, 3 h 4 min ago, and waited until now\. Newer messages may replace it\.$/,
+            ),
+            mentions: [],
+            visibility: "agent-only",
+          },
+        ],
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\nnew task`,
+          }),
+        ],
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\n${"界".repeat(22_000)}`,
+          }),
+        ],
+      ]);
+    });
+  });
+
+  it("a scheduled tell requeued once due gets no sent-time note (#4421)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 4422,
+      });
+      const sender = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: thread.projectId,
+      });
+      await acceptThreadSendRequest(harness.deps, {
+        payload: {
+          input: textInput("at noon"),
+          mode: "auto",
+          sendAt: Date.now() + 60_000,
+          senderThreadId: sender.id,
+        },
+        thread,
+      });
+      // Scheduled 3 h ago, due now, while a question is pending: it requeues and loses `sendAt`.
+      const [row] = listQueuedThreadMessages(harness.db, thread.id);
+      if (!row) throw new Error("Expected a queued tell");
+      harness.db
+        .update(queuedThreadMessages)
+        .set({ createdAt: Date.now() - 184.5 * 60_000, sendAt: Date.now() - 1 })
+        .where(eq(queuedThreadMessages.id, row.id))
+        .run();
+      const interaction = createPendingInteraction(harness.db, {
+        originKind: "plugin",
+        pluginId: "plugin-4422",
+        rendererId: "renderer-4422",
+        threadId: thread.id,
+        turnId: null,
+        payload: JSON.stringify({ kind: "plugin", title: "Approve" }),
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: Date.now(),
+      });
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toMatchObject([
+        { sendAt: null, waitingOn: JSON.stringify({ kind: "interaction" }) },
+      ]);
+      setPendingInteractionResolved(harness.db, {
+        id: interaction.id,
+        resolution: "{}",
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "interaction-settled",
+        threadId: thread.id,
+      });
+
+      const [submit] = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      );
+      if (submit?.type !== "turn.submit") throw new Error("Expected a submit");
+      expect(submit.input).toEqual([
+        expect.objectContaining({
+          text: `[message from thread:${sender.id}]\n\nat noon`,
+        }),
+      ]);
     });
   });
 

@@ -13,7 +13,7 @@ import {
   type WorkspaceOpenTargetContextKind,
   useFileOpenTargetPreference,
   useWorkspaceOpenTargetPreference,
-} from "@/lib/workspace-open-target-preference";
+} from "@/lib/links/open-in";
 import { useHostDaemon } from "./useHostDaemon";
 import { useWorkspaceOpenTargets } from "./useWorkspaceOpenTargets";
 
@@ -35,19 +35,15 @@ interface OpenLocalPathRequest {
   path: string;
 }
 
-interface OpenPathInDirectoryTargetArgs extends OpenLocalPathRequest {
+interface OpenPathInTargetArgs extends OpenLocalPathRequest {
   rememberTarget: boolean;
   targetId: WorkspaceOpenTargetId;
 }
 
-interface OpenPathInFileTargetArgs extends OpenLocalPathRequest {
+interface OpenPathInAvailableTargetArgs {
   rememberTarget: boolean;
-  targetId: WorkspaceOpenTargetId;
-}
-
-interface OpenPathInAvailableTargetArgs extends OpenLocalPathRequest {
-  rememberTarget: boolean;
-  target: WorkspaceOpenTarget;
+  request: OpenLocalPathRequest;
+  target: WorkspaceOpenTarget | null;
   targetKind: OpenUnavailableTargetKind;
 }
 
@@ -58,10 +54,8 @@ interface UseLocalOpenTargetsResult {
   directoryOpenTargets: WorkspaceOpenTarget[];
   fileOpenTargets: WorkspaceOpenTarget[];
   isLoading: boolean;
-  openPathInDirectoryTarget: (
-    args: OpenPathInDirectoryTargetArgs,
-  ) => Promise<boolean>;
-  openPathInFileTarget: (args: OpenPathInFileTargetArgs) => Promise<boolean>;
+  openPathInDirectoryTarget: (args: OpenPathInTargetArgs) => Promise<boolean>;
+  openPathInFileTarget: (args: OpenPathInTargetArgs) => Promise<boolean>;
   openPathInPreferredDirectoryTarget: (
     args: OpenLocalPathRequest,
   ) => Promise<boolean>;
@@ -94,20 +88,6 @@ interface SupportedLineNumberArgs {
 interface SupportedLocation {
   columnNumber: number | null;
   lineNumber: number | null;
-}
-
-interface UseOpenTargetResolutionArgs {
-  contextKind: WorkspaceOpenTargetContextKind;
-  preferredDirectoryTargetId: StoredWorkspaceOpenTargetPreference;
-  preferredFileTargetId: StoredWorkspaceOpenTargetPreference;
-  workspaceOpenTargets: WorkspaceOpenTarget[];
-}
-
-interface OpenTargetResolution {
-  directoryOpenTargets: WorkspaceOpenTarget[];
-  fileOpenTargets: WorkspaceOpenTarget[];
-  preferredDirectoryTarget: WorkspaceOpenTarget | null;
-  preferredFileTarget: WorkspaceOpenTarget | null;
 }
 
 function getOpenUnavailableDescription(
@@ -152,58 +132,37 @@ function getSupportedLocation(
   return { columnNumber, lineNumber };
 }
 
-function useOpenTargetResolution(
-  args: UseOpenTargetResolutionArgs,
-): OpenTargetResolution {
-  const directoryOpenTargets = useMemo(
+function useCapabilityOpenTargets(
+  workspaceOpenTargets: WorkspaceOpenTarget[],
+  contextKind: WorkspaceOpenTargetContextKind,
+  capability: "openDirectory" | "openFile",
+  preferredTargetId: StoredWorkspaceOpenTargetPreference,
+): {
+  preferredTarget: WorkspaceOpenTarget | null;
+  targets: WorkspaceOpenTarget[];
+} {
+  const targets = useMemo(
     () =>
-      args.workspaceOpenTargets.filter((target) =>
+      workspaceOpenTargets.filter((target) =>
         supportsWorkspaceOpenTargetCapability({
-          capability: "openDirectory",
-          contextKind: args.contextKind,
+          capability,
+          contextKind,
           target,
         }),
       ),
-    [args.contextKind, args.workspaceOpenTargets],
+    [capability, contextKind, workspaceOpenTargets],
   );
-  const fileOpenTargets = useMemo(
-    () =>
-      args.workspaceOpenTargets.filter((target) =>
-        supportsWorkspaceOpenTargetCapability({
-          capability: "openFile",
-          contextKind: args.contextKind,
-          target,
-        }),
-      ),
-    [args.contextKind, args.workspaceOpenTargets],
-  );
-  const preferredDirectoryTarget = useMemo(
+  const preferredTarget = useMemo(
     () =>
       resolvePreferredWorkspaceOpenTarget({
-        capability: "openDirectory",
-        contextKind: args.contextKind,
-        preferredTargetId: args.preferredDirectoryTargetId,
-        targets: directoryOpenTargets,
+        capability,
+        contextKind,
+        preferredTargetId,
+        targets,
       }),
-    [args.contextKind, args.preferredDirectoryTargetId, directoryOpenTargets],
+    [capability, contextKind, preferredTargetId, targets],
   );
-  const preferredFileTarget = useMemo(
-    () =>
-      resolvePreferredWorkspaceOpenTarget({
-        capability: "openFile",
-        contextKind: args.contextKind,
-        preferredTargetId: args.preferredFileTargetId,
-        targets: fileOpenTargets,
-      }),
-    [args.contextKind, args.preferredFileTargetId, fileOpenTargets],
-  );
-
-  return {
-    directoryOpenTargets,
-    fileOpenTargets,
-    preferredDirectoryTarget,
-    preferredFileTarget,
-  };
+  return { preferredTarget, targets };
 }
 
 export function useLocalOpenTargets(
@@ -242,16 +201,21 @@ export function useLocalOpenTargets(
   const [preferredFileTargetId, setPreferredFileTargetId] =
     useFileOpenTargetPreference(workspaceOpenTargets);
   const {
-    directoryOpenTargets,
-    fileOpenTargets,
-    preferredDirectoryTarget,
-    preferredFileTarget,
-  } = useOpenTargetResolution({
-    contextKind,
-    preferredDirectoryTargetId,
-    preferredFileTargetId,
+    preferredTarget: preferredDirectoryTarget,
+    targets: directoryOpenTargets,
+  } = useCapabilityOpenTargets(
     workspaceOpenTargets,
-  });
+    contextKind,
+    "openDirectory",
+    preferredDirectoryTargetId,
+  );
+  const { preferredTarget: preferredFileTarget, targets: fileOpenTargets } =
+    useCapabilityOpenTargets(
+      workspaceOpenTargets,
+      contextKind,
+      "openFile",
+      preferredFileTargetId,
+    );
   const rememberPreferredOpenTarget = useCallback(
     (target: WorkspaceOpenTarget) => {
       if (
@@ -277,19 +241,24 @@ export function useLocalOpenTargets(
   );
 
   const openPathInAvailableTarget = useCallback(
-    async (request: OpenPathInAvailableTargetArgs) => {
-      if (!openWorkspace) {
+    async ({
+      rememberTarget,
+      request,
+      target,
+      targetKind,
+    }: OpenPathInAvailableTargetArgs) => {
+      if (!openWorkspace || !target) {
         dispatchOpenFailureToast({
           description: getOpenUnavailableDescription({
             hasDaemon,
-            targetKind: request.targetKind,
+            targetKind,
           }),
         });
         return false;
       }
 
-      if (request.rememberTarget) {
-        rememberPreferredOpenTarget(request.target);
+      if (rememberTarget) {
+        rememberPreferredOpenTarget(target);
       }
 
       try {
@@ -297,14 +266,14 @@ export function useLocalOpenTargets(
           columnNumber: request.columnNumber ?? null,
           contextKind,
           lineNumber: request.lineNumber,
-          target: request.target,
+          target,
         });
         await openWorkspace({
           columnNumber: location.columnNumber,
           context: openContext,
           lineNumber: location.lineNumber,
           path: request.path,
-          targetId: request.target.id,
+          targetId: target.id,
         });
         return true;
       } catch (error) {
@@ -322,81 +291,47 @@ export function useLocalOpenTargets(
     ],
   );
 
-  const openPathInDirectoryTarget = useCallback(
-    async (request: OpenPathInDirectoryTargetArgs) => {
-      const target = directoryOpenTargets.find(
-        (candidate) => candidate.id === request.targetId,
-      );
-      if (!target) {
-        dispatchOpenFailureToast({
-          description: getOpenUnavailableDescription({
-            hasDaemon,
-            targetKind: "directory-open-target",
-          }),
-        });
-        return false;
-      }
-
-      return openPathInAvailableTarget({
-        columnNumber: request.columnNumber ?? null,
-        lineNumber: request.lineNumber,
-        path: request.path,
+  const openPathInTargetById = useCallback(
+    (
+      targets: WorkspaceOpenTarget[],
+      targetKind: OpenUnavailableTargetKind,
+      request: OpenPathInTargetArgs,
+    ) =>
+      openPathInAvailableTarget({
         rememberTarget: request.rememberTarget,
-        target,
-        targetKind: "directory-open-target",
-      });
-    },
-    [directoryOpenTargets, hasDaemon, openPathInAvailableTarget],
+        request,
+        target:
+          targets.find((candidate) => candidate.id === request.targetId) ??
+          null,
+        targetKind,
+      }),
+    [openPathInAvailableTarget],
+  );
+
+  const openPathInDirectoryTarget = useCallback(
+    (request: OpenPathInTargetArgs) =>
+      openPathInTargetById(
+        directoryOpenTargets,
+        "directory-open-target",
+        request,
+      ),
+    [directoryOpenTargets, openPathInTargetById],
   );
   const openPathInFileTarget = useCallback(
-    async (request: OpenPathInFileTargetArgs) => {
-      const target = fileOpenTargets.find(
-        (candidate) => candidate.id === request.targetId,
-      );
-      if (!target) {
-        dispatchOpenFailureToast({
-          description: getOpenUnavailableDescription({
-            hasDaemon,
-            targetKind: "file-open-target",
-          }),
-        });
-        return false;
-      }
-
-      return openPathInAvailableTarget({
-        columnNumber: request.columnNumber ?? null,
-        lineNumber: request.lineNumber,
-        path: request.path,
-        rememberTarget: request.rememberTarget,
-        target,
-        targetKind: "file-open-target",
-      });
-    },
-    [fileOpenTargets, hasDaemon, openPathInAvailableTarget],
+    (request: OpenPathInTargetArgs) =>
+      openPathInTargetById(fileOpenTargets, "file-open-target", request),
+    [fileOpenTargets, openPathInTargetById],
   );
 
   const openPathInPreferredDirectoryTarget = useCallback(
-    async (request: OpenLocalPathRequest) => {
-      if (!preferredDirectoryTarget) {
-        dispatchOpenFailureToast({
-          description: getOpenUnavailableDescription({
-            hasDaemon,
-            targetKind: "directory-open-target",
-          }),
-        });
-        return false;
-      }
-
-      return openPathInAvailableTarget({
-        columnNumber: request.columnNumber ?? null,
-        lineNumber: request.lineNumber,
-        path: request.path,
+    (request: OpenLocalPathRequest) =>
+      openPathInAvailableTarget({
         rememberTarget: false,
+        request,
         target: preferredDirectoryTarget,
         targetKind: "directory-open-target",
-      });
-    },
-    [hasDaemon, openPathInAvailableTarget, preferredDirectoryTarget],
+      }),
+    [openPathInAvailableTarget, preferredDirectoryTarget],
   );
   const openPathInPreferredFileTarget = useCallback(
     async (request: OpenLocalPathRequest) => {
@@ -406,54 +341,42 @@ export function useLocalOpenTargets(
               () => workspaceOpenTargets,
             )
           : workspaceOpenTargets;
-      const target = resolvePreferredWorkspaceOpenFileTarget({
-        contextKind,
-        lineNumber: request.lineNumber,
-        path: request.path,
-        preferredTargetId: preferredFileTargetId,
-        targets: fileTargets,
-      });
-
-      if (!target) {
-        dispatchOpenFailureToast({
-          description: getOpenUnavailableDescription({
-            hasDaemon,
-            targetKind: "file-open-target",
-          }),
-        });
-        return false;
-      }
 
       return openPathInAvailableTarget({
-        columnNumber: request.columnNumber ?? null,
-        lineNumber: request.lineNumber,
-        path: request.path,
         rememberTarget: false,
-        target,
+        request,
+        target: resolvePreferredWorkspaceOpenFileTarget({
+          contextKind,
+          lineNumber: request.lineNumber,
+          path: request.path,
+          preferredTargetId: preferredFileTargetId,
+          targets: fileTargets,
+        }),
         targetKind: "file-open-target",
       });
     },
     [
       contextKind,
       fetchWorkspaceOpenTargetsForPath,
-      hasDaemon,
       openPathInAvailableTarget,
       preferredFileTargetId,
       workspaceOpenTargets,
     ],
   );
 
-  const canRevealInFinder = fileOpenTargets.some(
-    (target) => target.id === "finder",
-  );
+  // Finder on macOS, File Explorer on Windows, the file manager on Linux.
+  const revealTargetId =
+    fileOpenTargets.find((target) => target.kind === "file-manager")?.id ??
+    null;
+  const canRevealInFinder = revealTargetId !== null;
   const revealPathInFinder = useCallback(
     (request: OpenLocalPathRequest) =>
       openPathInFileTarget({
         ...request,
         rememberTarget: false,
-        targetId: "finder",
+        targetId: revealTargetId ?? "file-manager",
       }),
-    [openPathInFileTarget],
+    [openPathInFileTarget, revealTargetId],
   );
 
   return {

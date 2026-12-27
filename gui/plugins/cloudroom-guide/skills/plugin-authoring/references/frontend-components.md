@@ -45,7 +45,7 @@ routing?, allowProviderChange?, extraChoice?, align?, disabled?, className? }`, 
   Failed or empty catalogs leave `value` unchanged. Alias it on import for JSX:
 
   ```tsx
-  import { experimental_ProviderModelPicker as ProviderModelPicker } from "@get-bb/plugin-sdk/app";
+  import { experimental_ProviderModelPicker as ProviderModelPicker } from "@cloudroom-dev/plugin-sdk/app";
 
   const [selection, setSelection] = useState({
     providerId: "codex",
@@ -85,7 +85,7 @@ routing?, allowProviderChange?, extraChoice?, align?, disabled?, className? }`, 
   `"center"`, or `"end"` and defaults to `"end"`:
 
   ```tsx
-  import { experimental_PermissionModePicker as PermissionModePicker } from "@get-bb/plugin-sdk/app";
+  import { experimental_PermissionModePicker as PermissionModePicker } from "@cloudroom-dev/plugin-sdk/app";
 
   <PermissionModePicker
     providerId={selection.providerId}
@@ -138,7 +138,7 @@ className? }` —
   element:
 
   ```tsx
-  import { experimental_Diff as Diff } from "@get-bb/plugin-sdk/app";
+  import { experimental_Diff as Diff } from "@cloudroom-dev/plugin-sdk/app";
 
   <Diff patch={file.patch} path={file.path} />;
   ```
@@ -160,7 +160,7 @@ className? }` —
   accessibility, and explicit anchor props, and leaves unsupported schemes and
   explicit targets to browser behavior. A `_blank` or named target preserves
   supplied `rel` tokens but adds `noopener noreferrer` unless `rel` explicitly
-  contains `opener`. Use `useBbNavigate().openUrl(url)` for
+  contains `opener`. Use `useRoomNavigate().openUrl(url)` for
   buttons, menus, and effects; its boolean reports whether the current app
   accepted the intent, not whether a later OS launch completed.
 - `experimental_FileLink` — a real anchor for an explicit live file target:
@@ -174,7 +174,7 @@ className? }` —
   malformed runtime targets are inert in both the app and SDK test harness.
   Optional `location` is a one-based line/column or line range. For buttons and
   effects use
-  `useBbNavigate().experimental_openFilePreview({ target, location })` or
+  `useRoomNavigate().experimental_openFilePreview({ target, location })` or
   `.experimental_openFileExternally({ target, location })`; the boolean means
   host acceptance, not completed I/O. Every identity is explicit—never invent
   an environment id or turn a project id into a workspace target. The testing
@@ -268,7 +268,7 @@ className?, draftKey? }` — the `default*` props are SEEDS, not controlled
   supplies its own inputs and workspace; the composer does not synthesize a
   personal-workspace request.
   Forward both fields unchanged to `threads.spawn`. If you need metadata for
-  the selected project, call `bb.sdk.projects.list({ includePersonal: true })`
+  the selected project, call `room.sdk.projects.list({ includePersonal: true })`
   because the ordinary list omits the personal project.
 
   The composer resolves selections; YOUR PLUGIN creates the thread. On
@@ -276,7 +276,7 @@ className?, draftKey? }` — the `default*` props are SEEDS, not controlled
   `NewThreadRequest`
   `{ projectId, providerId, model, reasoningLevel, permissionMode,
 serviceTier?, executionInputSources, environment, input }`. Forward it
-  verbatim to your backend rpc and hand it to `bb.sdk.threads.spawn`,
+  verbatim to your backend rpc and hand it to `room.sdk.threads.spawn`,
   adding `sectionId` / `parentThreadId` / `title` / `visibility` yourself —
   `spawn` fills in `origin: "plugin"` and `originPluginId`, so threads
   created this way stay attributed to your plugin. The draft clears when
@@ -288,7 +288,7 @@ serviceTier?, executionInputSources, environment, input }`. Forward it
 
   ```tsx
   // app.tsx
-  import { experimental_NewThreadComposer as NewThreadComposer } from "@get-bb/plugin-sdk/app";
+  import { experimental_NewThreadComposer as NewThreadComposer } from "@cloudroom-dev/plugin-sdk/app";
 
   <NewThreadComposer
     defaultProjectId={projectId}
@@ -301,7 +301,7 @@ serviceTier?, executionInputSources, environment, input }`. Forward it
   ```ts create-thread-handler
   // server.ts
   async createThread({ request, sectionId }) {
-    const thread = await bb.sdk.threads.spawn({
+    const thread = await room.sdk.threads.spawn({
       ...request,
       ...(sectionId ? { sectionId } : {}),
     });

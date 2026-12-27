@@ -1,7 +1,7 @@
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@cloudroom/plugin-sdk";
 import {
   generatedSkillsRootPath,
   pluginCommandsSkillDir,
@@ -239,6 +239,27 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
       .list()
       .find((p) => p.id === "acme")?.handlerStats;
     expect(stats?.errorCount).toBe(1);
+
+    // The failure lands in plugin.log once a minute; a reload or a minute later logs it again (#3745).
+    const failures = async () =>
+      (await harness.pluginService.readLogTail("acme", 20))
+        ?.map((line) => JSON.parse(line) as { level: string; message: string })
+        .filter((line) => line.message.includes("kaboom"));
+    await runCli(harness, "acme", { argv: ["throw"] });
+    expect(await failures()).toEqual([
+      expect.objectContaining({
+        level: "error",
+        message: "cli acme failed: kaboom",
+      }),
+    ]);
+    await harness.pluginService.reload("acme");
+    await runCli(harness, "acme", { argv: ["throw"] });
+    expect(await failures()).toHaveLength(2);
+    const now = performance.now();
+    vi.spyOn(performance, "now").mockReturnValue(now + 60_000);
+    await runCli(harness, "acme", { argv: ["throw"] });
+    vi.restoreAllMocks();
+    expect(await failures()).toHaveLength(3);
   });
 
   it("maps a malformed handler result to exitCode 1", async () => {
@@ -349,7 +370,7 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     );
     const content = await readFile(skillFile, "utf8");
     expect(content).toContain("name: plugin-commands");
-    expect(content).toContain("capped at 1048576 UTF-8 bytes");
+    expect(content).toContain(`capped at ${PLUGIN_CLI_OUTPUT_MAX_BYTES} UTF-8 bytes`);
     expect(content).toContain("plugin_cli_output_too_large");
     expect(content).toContain("## room-cli acme — Acme tools");
     expect(content).toContain("room-cli acme issues [--json]");

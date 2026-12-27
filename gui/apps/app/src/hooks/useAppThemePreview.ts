@@ -6,12 +6,12 @@ import { refreshThemeColorMeta } from "@/hooks/useTheme";
 import {
   clearResolvedCodeThemePreview,
   previewResolvedCodeTheme,
-} from "@/lib/code-theme";
+} from "@/lib/theme/code-theme";
 import {
   clearAppThemePreview,
   previewAppThemeCss,
   resolveAppThemeCss,
-} from "@/lib/themes";
+} from "@/lib/theme/app-theme";
 
 export interface AppThemePreview {
   prefetchThemes(themeIds: readonly string[]): void;

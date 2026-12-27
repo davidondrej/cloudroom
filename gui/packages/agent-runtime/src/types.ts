@@ -30,6 +30,8 @@ export interface AgentRuntimeContributedEnvEntry {
   value: string | { serverPath: string };
   source: { plugin: string } | { core: "machine-git" | "machine-environment" };
   reason: string;
+  /** Cloudroom's DeepAPI key, dropped when this computer has its own (#3119). */
+  deepapiFallback?: true;
 }
 
 export type AgentRuntimeExecutionOptions = RuntimeThreadExecutionOptions;
@@ -90,6 +92,15 @@ export interface AgentRuntimeOptions {
   ) => Promise<PendingInteractionResolution>;
 
   onStderr?: (line: string, threadId?: string) => void;
+
+  /** One line worth a host log, such as Windows blocking a bridge launch. */
+  onWarning?: (message: string) => void;
+
+  /** A configuration warning for a new session, such as Git too old for Cloudroom's commit hook (#3480). */
+  sessionWarning?: (args: {
+    providerId: string;
+    env: Readonly<Record<string, string>>;
+  }) => string | null;
 
   onProcessExit?: (info: AgentRuntimeProcessExitInfo) => void;
 
@@ -212,6 +223,8 @@ export interface SteerTurnArgs {
   options: AgentRuntimeExecutionOptions;
   contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
   instructions?: string;
+  /** Interrupt the active turn immediately (human steers); false/omitted soft-queues (e.g. child notices). */
+  interrupt?: boolean;
 }
 
 interface SteerTurnAppliedResult {
@@ -248,6 +261,10 @@ export interface ReapIdleProviderSessionsArgs {
   idleForMs: number;
   nowMs: number;
   threadId?: string;
+  /** Archive's cleanup: free the session even while its background commands run, ending them (#4194). */
+  endBackgroundWork?: true;
+  /** True keeps the thread's session like open background work: a wake will prompt it again (#4475). */
+  keepsSession?: (threadId: string) => boolean;
   runThreadExclusive?: (
     threadId: string,
     work: () => Promise<ReapedIdleProviderSession | null>,
@@ -299,6 +316,10 @@ export interface ListModelsArgs {
   bridgeLaunch: AgentRuntimeBridgeLaunch;
   cwd?: string;
   restart?: boolean;
+  /** Skips the bridge's own cached list (#1236). */
+  fresh?: boolean;
+  /** The login to list with. */
+  env?: Record<string, string>;
 }
 
 interface ProviderMaintenanceArgs {
@@ -343,6 +364,7 @@ export interface AgentRuntime {
   listModels(args: ListModelsArgs): Promise<{
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    signedOut?: boolean;
   }>;
 
   providerHealth(args: ProviderMaintenanceArgs): Promise<ProviderHealthResult>;
@@ -358,6 +380,18 @@ export interface AgentRuntime {
   ): Promise<ProviderInstallationRunResult>;
 
   listRunningProviders(): string[];
+
+  /** Shuts down one idle provider bridge process without tearing down the rest of the runtime. */
+  shutdownProvider?(args: {
+    providerId: string;
+    bridgeLaunch: AgentRuntimeBridgeLaunch;
+  }): Promise<void>;
+
+  /** Sends a provider's newer skill catalog to its running bridges and to later ones (#4264). */
+  configureSkillRoots?(args: {
+    providerId: string;
+    roots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<void>;
 
   getActiveTurnId(threadId: string): string | null;
 

@@ -1,9 +1,9 @@
 # Host UI, status, and lifecycle
 
-### bb.ui — host-rendered UI (no frontend bundle needed)
+### room.ui — host-rendered UI (no frontend bundle needed)
 
 ```ts
-bb.ui.registerMentionProvider({
+room.ui.registerMentionProvider({
   id: "issue",
   label: "Issues",
   triggers: ["@", "#"], // optional; defaults to ["@"]. Valid: @ # $ ! ~
@@ -38,15 +38,15 @@ There is deliberately no plugin slash-command surface: the composer's `/`
 menu lists skills, so a plugin capability that crafts a prompt for the agent
 ships as a `skills/` entry instead.
 
-### bb.status
+### room.status
 
-`bb.status.needsConfiguration(message)` — mark the plugin
+`room.status.needsConfiguration(message)` — mark the plugin
 `needs-configuration` (shown in `room-cli plugin list` and the UI) instead of
 failing. Cleared on the next load.
 
-### bb.onDispose and the reload lifecycle
+### room.onDispose and the reload lifecycle
 
-`bb.onDispose(hook)` registers cleanup; hooks run **LIFO**. On
+`room.onDispose(hook)` registers cleanup; hooks run **LIFO**. On
 reload the host first runs the factory against a candidate registration set.
 If it throws, the complete previous set stays live. Once the candidate
 succeeds, the host disposes the old host artifact first. It then interrupts

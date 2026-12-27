@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import {
   SIDEBAR_ROW_BASE_CLASS,
   SIDEBAR_ROW_INTERACTIVE_STATE_CLASS,

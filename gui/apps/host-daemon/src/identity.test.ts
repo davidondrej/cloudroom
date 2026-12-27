@@ -65,7 +65,7 @@ describe("identity", () => {
     );
   });
 
-  it("does not persist BB_HOST_ID until persistHostId is called", async () => {
+  it("does not persist ROOM_HOST_ID until persistHostId is called", async () => {
     const dataDir = await makeTempDir("bb-host-daemon-identity-env-");
 
     const identity = await loadHostIdentity({
@@ -87,7 +87,7 @@ describe("identity", () => {
     ).resolves.toContain("host-provided");
   });
 
-  it("lets a fresh BB_HOST_ID be used after an earlier load failed to persist", async () => {
+  it("lets a fresh ROOM_HOST_ID be used after an earlier load failed to persist", async () => {
     const dataDir = await makeTempDir("bb-host-daemon-identity-retry-");
 
     const first = await loadHostIdentity({
@@ -105,7 +105,7 @@ describe("identity", () => {
     expect(second.hostId).toBe("host-retry");
   });
 
-  it("rejects a BB_HOST_ID that conflicts with a persisted host ID", async () => {
+  it("rejects a ROOM_HOST_ID that conflicts with a persisted host ID", async () => {
     const dataDir = await makeTempDir("bb-host-daemon-identity-conflict-");
 
     await persistHostId({ dataDir, hostId: "host-persisted" });
@@ -119,7 +119,7 @@ describe("identity", () => {
     ).rejects.toThrow(/does not match persisted host ID/u);
   });
 
-  it("uses BB_HOST_NAME when provided instead of detecting a hostname", async () => {
+  it("uses ROOM_HOST_NAME when provided instead of detecting a hostname", async () => {
     const dataDir = await makeTempDir("bb-host-daemon-identity-host-name-");
     const execFile = vi.fn();
 

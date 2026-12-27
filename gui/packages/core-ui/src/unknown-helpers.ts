@@ -1,15 +1,16 @@
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+const DEFAULT_LEGACY_KEYS: readonly string[] = ["detail"];
 
 export function toRecord(value: unknown): Record<string, unknown> | null {
-  return isRecord(value) ? value : null;
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 export function extractErrorMessage(
   value: unknown,
   opts?: { legacyKeys?: readonly string[] },
 ): string | null {
+  const legacyKeys = opts?.legacyKeys ?? DEFAULT_LEGACY_KEYS;
   const pending: unknown[] = [value];
   const visited = new Set<object>();
 
@@ -37,14 +38,12 @@ export function extractErrorMessage(
       continue;
     }
 
-    const record = toRecord(current);
-    if (!record) continue;
-    const keys = [
-      ...(typeof record.message === "string" ? ["message"] : []),
-      ...(opts?.legacyKeys ?? ["detail"]),
-    ];
-    for (let index = keys.length - 1; index >= 0; index--) {
-      pending.push(record[keys[index]]);
+    const record = current as Record<string, unknown>;
+    for (let index = legacyKeys.length - 1; index >= 0; index--) {
+      pending.push(record[legacyKeys[index]]);
+    }
+    if (typeof record.message === "string") {
+      pending.push(record.message);
     }
   }
   return null;

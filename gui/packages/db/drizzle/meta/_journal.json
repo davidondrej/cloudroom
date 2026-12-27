@@ -974,6 +974,62 @@
       "when": 1795445607652,
       "tag": "0138_queued_from_composer",
       "breakpoints": true
+    },
+    {
+      "idx": 139,
+      "version": "6",
+      "when": 1795817182382,
+      "tag": "0139_plugins_changed_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "6",
+      "when": 1795907608865,
+      "tag": "0140_rename_bb_column_and_official_marketplace",
+      "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "6",
+      "when": 1796475768364,
+      "tag": "0141_thread_event_cache_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 142,
+      "version": "6",
+      "when": 1796733473832,
+      "tag": "0142_storage_hot_path_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 143,
+      "version": "6",
+      "when": 1796733475890,
+      "tag": "0143_drop_trigram_external_fts",
+      "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "6",
+      "when": 1796756633894,
+      "tag": "0144_tag_cloud_loop_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 145,
+      "version": "6",
+      "when": 1797453832891,
+      "tag": "0145_import_session_lookup",
+      "breakpoints": true
+    },
+    {
+      "idx": 146,
+      "version": "6",
+      "when": 1798130779395,
+      "tag": "0146_thread_speed",
+      "breakpoints": true
     }
   ]
 }

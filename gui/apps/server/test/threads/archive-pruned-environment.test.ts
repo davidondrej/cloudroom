@@ -7,7 +7,6 @@ import {
   pruneDestroyedEnvironments,
 } from "@cloudroom/db";
 import type { ThreadStatus } from "@cloudroom/domain";
-import { apiErrorSchema } from "@cloudroom/server-contract";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { readJson } from "../helpers/json.js";
@@ -19,7 +18,7 @@ import {
   seedProjectWithSource,
   seedThread,
 } from "../helpers/seed.js";
-import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { withTestHarness } from "../helpers/test-app.js";
 
 const EIGHT_DAYS_MS = 8 * 24 * 60 * 60_000;
 
@@ -81,22 +80,6 @@ function seedPointerlessThread(
   return seedThread(deps, { projectId: project.id, status });
 }
 
-async function expectArchiveRefused(
-  harness: TestAppHarness,
-  threadId: string,
-): Promise<void> {
-  const response = await harness.app.request(
-    `/api/v1/threads/${threadId}/archive-all`,
-    { method: "POST" },
-  );
-  expect(response.status).toBe(409);
-  expect(apiErrorSchema.parse(await readJson(response))).toMatchObject({
-    code: "thread_environment_unavailable",
-    details: { reason: "never_attached" },
-  });
-  expect(getThread(harness.deps.db, threadId)?.archivedAt).toBeNull();
-}
-
 describe("archive after environment prune", () => {
   it("POST /threads/:id/archive-all succeeds for a thread whose environment was pruned", async () => {
     await withTestHarness(async (harness) => {
@@ -115,12 +98,20 @@ describe("archive after environment prune", () => {
     });
   });
 
+  // Archive overrides setup (ADR 0112, #3496).
   it.each<ThreadStatus>(["starting", "stopping"])(
-    "keeps refusing archive for a %s thread that has no environment yet",
+    "archives a %s thread that has no environment yet",
     async (status) => {
       await withTestHarness(async (harness) => {
         const thread = seedPointerlessThread(harness.deps, status);
-        await expectArchiveRefused(harness, thread.id);
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}/archive-all`,
+          { method: "POST" },
+        );
+        expect(response.status).toBe(200);
+        expect(
+          getThread(harness.deps.db, thread.id)?.archivedAt,
+        ).not.toBeNull();
       });
     },
   );

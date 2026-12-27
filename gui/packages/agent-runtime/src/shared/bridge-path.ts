@@ -1,29 +1,24 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-type BridgeProcessArgs = string[];
+const PACKAGED_BRIDGE_WORKER = "room-provider-bridge-worker.mjs";
+const WORKER_SPECIFIER =
+  "@cloudroom/provider-bridge-protocol/bridge-worker-entry";
 
-const BRIDGE_WORKER_BUNDLE_FILE_NAME = "room-provider-bridge-worker.mjs";
-
-function sourceTypeScriptProcessArgs(sourcePath: string): BridgeProcessArgs {
+export function resolveBridgeWorkerProcessArgs(args: {
+  bridgeBundleDir?: string;
+}): string[] {
+  if (args.bridgeBundleDir) {
+    return [resolve(args.bridgeBundleDir, PACKAGED_BRIDGE_WORKER)];
+  }
+  const resolvedEntry = fileURLToPath(import.meta.resolve(WORKER_SPECIFIER));
+  if (!resolvedEntry.endsWith(".ts")) {
+    return [resolvedEntry];
+  }
   return [
     "--conditions=source",
     "--import",
     import.meta.resolve("tsx"),
-    sourcePath,
+    resolvedEntry,
   ];
-}
-
-export function resolveBridgeWorkerProcessArgs(args: {
-  bridgeBundleDir?: string;
-}): BridgeProcessArgs {
-  if (args.bridgeBundleDir) {
-    return [resolve(args.bridgeBundleDir, BRIDGE_WORKER_BUNDLE_FILE_NAME)];
-  }
-  const sourceEntry = fileURLToPath(
-    import.meta.resolve("@cloudroom/provider-bridge-protocol/bridge-worker-entry"),
-  );
-  return sourceEntry.endsWith(".ts")
-    ? sourceTypeScriptProcessArgs(sourceEntry)
-    : [sourceEntry];
 }

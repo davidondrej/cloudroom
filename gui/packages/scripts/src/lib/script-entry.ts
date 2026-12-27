@@ -1,27 +1,21 @@
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const repoRoot = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "..",
-  "..",
-  "..",
-);
+export const repoRoot = fileURLToPath(
+  new URL("../../../../", import.meta.url),
+).replace(/[\\/]$/, "");
 
 export function runMainIfEntrypoint(
   moduleUrl: string,
-  main: () => Promise<void>,
+  entry: () => Promise<void>,
 ): void {
-  if (
-    process.argv[1] != null &&
-    resolve(process.argv[1]) === fileURLToPath(moduleUrl)
-  ) {
-    void main().catch((error) => {
-      const message =
-        error instanceof Error ? (error.stack ?? error.message) : String(error);
-      process.stderr.write(`${message}\n`);
-      process.exitCode = 1;
-    });
-  }
+  const invoked = process.argv[1];
+  if (!invoked || resolve(invoked) !== fileURLToPath(moduleUrl)) return;
+
+  entry().catch((err) => {
+    process.stderr.write(
+      `${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`,
+    );
+    process.exitCode = 1;
+  });
 }

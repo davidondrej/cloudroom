@@ -5,7 +5,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudVps } from "@/components/settings/VpsSettings";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 
 const gb = (bytes: number) => Number((bytes / 1024 ** 3).toFixed(1));
 

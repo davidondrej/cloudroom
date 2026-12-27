@@ -20,9 +20,9 @@ describe("startHostDaemon over a remote http:// server URL (#2194)", () => {
     stubFetch = true,
   ) {
     dataDir = await mkdtemp(join(tmpdir(), "bb-insecure-url-"));
-    vi.stubEnv("BB_DATA_DIR", dataDir);
-    vi.stubEnv("BB_SERVER_URL", serverUrl);
-    if (allowInsecure) vi.stubEnv("BB_ALLOW_INSECURE_SERVER_URL", "1");
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_SERVER_URL", serverUrl);
+    if (allowInsecure) vi.stubEnv("ROOM_ALLOW_INSECURE_SERVER_URL", "1");
     const bearers: string[] = [];
     if (stubFetch)
       vi.stubGlobal(
@@ -47,7 +47,7 @@ describe("startHostDaemon over a remote http:// server URL (#2194)", () => {
     expect(bearers).toEqual([]);
   });
 
-  it("connects when BB_ALLOW_INSECURE_SERVER_URL=1 opts in", async () => {
+  it("connects when ROOM_ALLOW_INSECURE_SERVER_URL=1 opts in", async () => {
     const { bearers } = await start(true);
     expect(bearers).toContain("Bearer fake-enroll-key");
   });

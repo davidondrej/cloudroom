@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { arrayMove } from "@cloudroom/client-core";
 import type { TerminalSession } from "@cloudroom/server-contract";
-import { shouldShowRetainedTerminalSession } from "@/lib/terminal-session-visibility";
+import { shouldShowRetainedTerminalSession } from "@/lib/threads/threads";
 import {
   areFixedPanelTabsEquivalent,
   createTerminalFixedPanelTab,
@@ -13,11 +13,6 @@ import {
   type SecondaryFixedPanelTab,
   type TerminalFixedPanelTab,
 } from "./tab-model";
-
-export interface MarketplacePluginDetailPanelTab {
-  id: string;
-  kind: "marketplace-plugin-detail";
-}
 
 export interface SecondaryPanelTabReorderRequest {
   activeTabId: string;
@@ -43,7 +38,7 @@ export interface SecondaryPanelRenderableTab {
   onSelect: () => void;
   renderContent: (pane: SecondaryPanelPaneRenderContext) => ReactNode;
   statusLabel: string | null;
-  tab: SecondaryFileFixedPanelTab | MarketplacePluginDetailPanelTab;
+  tab: SecondaryFileFixedPanelTab;
 }
 
 export const isBrowserTab = (tab: FixedPanelTab): tab is BrowserFixedPanelTab =>

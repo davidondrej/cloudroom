@@ -1,6 +1,20 @@
 import type { TimelineActivityIntent } from "@cloudroom/server-contract";
 
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh"]);
+// A shell reads as just its script only when it is a bare name or sits in one
+// of these system folders, which a sandboxed agent can't write. A shell
+// anywhere else may be the agent's own program, so its command shows in full.
+const TRUSTED_SHELL_DIRS = new Set([
+  "/bin",
+  "/usr/bin",
+  "/usr/local/bin",
+  "/opt/homebrew/bin",
+]);
+const SHELL_WRAPPER_RE = /^(\S+)[ \t]+(-lc|-c)[ \t]+([\s\S]+)$/u;
+const LITERAL_UNQUOTED_CHAR_RE = /^[A-Za-z0-9_+\-./:@,%]$/u;
+// Only the blanks a shell skips. String.trim() also drops characters such as
+// U+00A0 that a shell reads as part of the first word.
+const SHELL_BLANKS = new Set([" ", "\t", "\n"]);
 const SEGMENT_BREAKS = new Set(["&&", "||", "|", ";", "\n"]);
 const DOUBLE_QUOTE_ESCAPABLE = new Set(["$", "`", '"', "\\", "\n"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
@@ -22,41 +36,95 @@ interface ShellToken {
   readonly quoted: boolean;
 }
 
-function unwrapQuoted(value: string): string {
-  if (value.length < 2) return value;
-  const quote = value[0];
-  if ((quote !== "'" && quote !== '"') || value[value.length - 1] !== quote) {
-    return value;
-  }
-  const inner = value.slice(1, -1);
-  if (quote === "'") return inner;
+// A scan from each end, so a long run of blanks inside stays linear.
+function trimShellBlanks(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && SHELL_BLANKS.has(value[start]!)) start += 1;
+  while (end > start && SHELL_BLANKS.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
 
-  let out = "";
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (ch === "\\" && i + 1 < inner.length && DOUBLE_QUOTE_ESCAPABLE.has(inner[i + 1]!)) {
-      out += inner[i + 1]!;
-      i += 1;
-    } else {
-      out += ch;
+function isTrustedShell(program: string): boolean {
+  const slash = program.lastIndexOf("/");
+  return (
+    SHELL_WRAPPERS.has(program.slice(slash + 1)) &&
+    (slash === -1 || TRUSTED_SHELL_DIRS.has(program.slice(0, slash)))
+  );
+}
+
+// The value of `text` when a shell reads it as exactly one word and expands
+// nothing in it, else null.
+function readLiteralShellWord(text: string): string | null {
+  let value = "";
+  let afterSingleQuoted = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "'") {
+      const end = text.indexOf("'", i + 1);
+      // zsh's RC_QUOTES reads '' inside single quotes as a literal quote.
+      if (end === -1 || afterSingleQuoted) return null;
+      value += text.slice(i + 1, end);
+      i = end + 1;
+      afterSingleQuoted = true;
+      continue;
     }
+    afterSingleQuoted = false;
+    if (ch === '"') {
+      i += 1;
+      while (i < text.length && text[i] !== '"') {
+        const inner = text[i]!;
+        if (inner === "$" || inner === "`") return null;
+        const next = text[i + 1];
+        if (
+          inner === "\\" &&
+          next !== undefined &&
+          DOUBLE_QUOTE_ESCAPABLE.has(next)
+        ) {
+          if (next !== "\n") value += next;
+          i += 2;
+        } else {
+          value += inner;
+          i += 1;
+        }
+      }
+      if (i >= text.length) return null;
+      i += 1;
+      continue;
+    }
+    if (!LITERAL_UNQUOTED_CHAR_RE.test(ch)) return null;
+    value += ch;
+    i += 1;
   }
-  return out;
+  return value;
+}
+
+export interface ShellWrapper {
+  // The program and its flag, such as `/bin/zsh -lc`.
+  shell: string;
+  script: string;
+}
+
+// `bash -lc 'script'` splits into its shell and script only when the shell is
+// a system one and the script is one word the outer shell passes on unchanged.
+export function parseTrustedShellWrapper(value: string): ShellWrapper | null {
+  // A shell reading the command from stdin drops NUL bytes, which can end a quote.
+  if (value.includes("\0")) return null;
+  const match = SHELL_WRAPPER_RE.exec(trimShellBlanks(value));
+  if (!match || !isTrustedShell(match[1]!)) return null;
+  const script = readLiteralShellWord(match[3]!);
+  return script && !/^[-+]/u.test(script)
+    ? { shell: `${match[1]!} ${match[2]!}`, script }
+    : null;
 }
 
 export function extractShellCommandFromString(
   value: string,
 ): string | undefined {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return undefined;
-
-  const match = /^(\S+)\s+(-lc|-c)\s+([\s\S]+)$/.exec(trimmed);
-  if (!match) return trimmed;
-
-  const program = match[1]!;
-  const shellName = program.split("/").pop() ?? program;
-  if (!SHELL_WRAPPERS.has(shellName)) return trimmed;
-  return unwrapQuoted(match[3]!.trim());
+  const command = trimShellBlanks(value);
+  if (command.length === 0) return undefined;
+  return parseTrustedShellWrapper(command)?.script ?? command;
 }
 
 function tokenizeShell(command: string): ShellToken[] {

@@ -2,6 +2,7 @@ import {
   claimQueuedThreadMessage,
   createPendingInteraction,
   createPromptHistoryEntry,
+  getLastStoredProviderThreadId,
   getThread,
   listEvents,
   listStoredProjectPromptHistoryRows,
@@ -195,6 +196,7 @@ function seedEditableThread(
     firstProviderThreadId?: string;
     firstTurnId?: string;
     firstTurnLeadingAgentOnlyInput?: PromptInput[];
+    secondTurnLeadingAgentOnlyInput?: PromptInput[];
     includeIdentity?: boolean;
     includeSecondTurn?: boolean;
     providerId?: string;
@@ -272,6 +274,9 @@ function seedEditableThread(
       threadId: thread.id,
       turnId: "turn-last",
       providerCheckpointId: "checkpoint-last",
+      ...(args.secondTurnLeadingAgentOnlyInput === undefined
+        ? {}
+        : { leadingAgentOnlyInput: args.secondTurnLeadingAgentOnlyInput }),
     });
     createPromptHistoryEntry(harness.db, {
       input: [{ type: "text", text: "Original last message", mentions: [] }],
@@ -1447,23 +1452,131 @@ describe("editThreadMessage", () => {
     },
   );
 
-  it("rejects an edit on a provider that declares no session rewind", async () => {
+  it("edits a later turn on a provider without native rewind by starting a fresh session with prior chat history", async () => {
+    await withTestHarness(async (harness) => {
+      const worktreeNote = {
+        type: "text" as const,
+        text: "[Cloudroom] Moved to a worktree.",
+        mentions: [],
+        visibility: "agent-only" as const,
+      };
+      const { environment, thread } = seedEditableThread(harness, {
+        providerId: "acp-cursor",
+        firstProviderCheckpoint: null,
+        secondTurnLeadingAgentOnlyInput: [
+          {
+            type: "text",
+            text: "Older seed note",
+            mentions: [],
+            visibility: "agent-only",
+          },
+          {
+            type: "localFile",
+            path: "older-conversation-history.md",
+            name: "conversation-history.md",
+            visibility: "agent-only",
+          },
+          worktreeNote,
+        ],
+      });
+
+      const result = await editThreadMessage(harness.deps, {
+        environment,
+        thread,
+        payload: {
+          operationId: "edit-op-transcript-rewind",
+          expectedRequestSequence: 7,
+          input: [{ type: "text", text: "Replacement", mentions: [] }],
+        },
+      });
+
+      expect(result).toEqual({
+        ok: true,
+        operationId: "edit-op-transcript-rewind",
+        requestSequence: 13,
+      });
+      // `edit_message` acts as a session boundary so a failed fresh start never resumes the old session.
+      expect(getLastStoredProviderThreadId(harness.db, thread.id)).toBeNull();
+      expect(
+        listQueuedThreadCommands(harness, "thread.rewind.prepare", thread.id),
+      ).toHaveLength(0);
+      const start = await waitForQueuedCommand(
+        harness,
+        (queued) =>
+          queued.command.type === "thread.start" &&
+          queued.command.threadId === thread.id,
+      );
+      if (start.command.type !== "thread.start") {
+        throw new Error("Expected a thread.start command");
+      }
+      expect(start.command.fork).toBeUndefined();
+      const input = start.command.input;
+      expect(input[0]).toMatchObject({
+        type: "text",
+        visibility: "agent-only",
+      });
+      expect(
+        input[0]!.type === "text" ? input[0]!.text : "",
+      ).toContain("First message");
+      expect(
+        input[0]!.type === "text" ? input[0]!.text : "",
+      ).toContain("Reply to First message");
+      expect(input[1]).toMatchObject({
+        type: "localFile",
+        name: "conversation-history.md",
+        visibility: "agent-only",
+      });
+      // Non-history hidden notes stay intact, while the superseded conversation-history.md seed is replaced.
+      expect(input[2]).toEqual(worktreeNote);
+      expect(
+        input.filter(
+          (part) =>
+            part.type === "localFile" &&
+            part.name === "conversation-history.md",
+        ),
+      ).toHaveLength(1);
+      expect(input.at(-1)).toEqual({
+        type: "text",
+        text: "Replacement",
+        mentions: [],
+      });
+      const surviving = listEvents(harness.db, { threadId: thread.id });
+      expect(
+        surviving.some((event) => event.sequence >= 7 && event.sequence <= 11),
+      ).toBe(false);
+    });
+  });
+
+  it("edits the first turn on a provider without native rewind without prepending a history seed", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness, {
         providerId: "acp-cursor",
+        firstProviderCheckpoint: null,
       });
 
-      await expect(
-        editThreadMessage(harness.deps, {
-          environment,
-          thread,
-          payload: {
-            operationId: "edit-op-no-rewind",
-            expectedRequestSequence: 7,
-            input: [{ type: "text", text: "Replacement", mentions: [] }],
-          },
-        }),
-      ).rejects.toThrow("Editing messages is not supported for acp-cursor");
+      await editThreadMessage(harness.deps, {
+        environment,
+        thread,
+        payload: {
+          operationId: "edit-op-first-transcript-rewind",
+          expectedRequestSequence: 2,
+          input: [{ type: "text", text: "First replacement", mentions: [] }],
+        },
+      });
+
+      const start = await waitForQueuedCommand(
+        harness,
+        (queued) =>
+          queued.command.type === "thread.start" &&
+          queued.command.threadId === thread.id,
+      );
+      if (start.command.type !== "thread.start") {
+        throw new Error("Expected a thread.start command");
+      }
+      expect(start.command.fork).toBeUndefined();
+      expect(start.command.input).toEqual([
+        { type: "text", text: "First replacement", mentions: [] },
+      ]);
     });
   });
 });

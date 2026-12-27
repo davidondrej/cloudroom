@@ -1,8 +1,10 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
+  PiSetupEvent,
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsQuery,
+  SystemExecutionOptionsResponse,
 } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -16,21 +18,29 @@ import { providerCliJobKey } from "@/components/provider-cli/provider-cli-instal
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import {
   providerModelsRoute,
+  refreshPiHealth,
   useHostProviderCliStatus,
   useSystemConfig,
   useSystemProviderUsageLimits,
 } from "@/hooks/queries/system-queries";
 import {
+  allSystemProviderStatesQueryKeyPrefix,
   hostProviderCliStatusQueryKey,
   systemExecutionOptionsQueryKey,
 } from "@/hooks/queries/query-keys";
 import {
   modelCatalogCacheKey,
   writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
-import { sdk } from "@/lib/sdk";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
+} from "@/lib/settings/caches";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
+import {
+  AntigravityLoginPlace,
+  type AntigravityCloudDialogMode,
+} from "@/components/AntigravityCloudLogin";
 import { formatModelLoadErrorText } from "./model-load-error-message";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 
 function shortReason(error: SystemExecutionOptionsModelLoadError | null) {
   if (error?.code === "missing_executable") return "Not installed";
@@ -39,7 +49,35 @@ function shortReason(error: SystemExecutionOptionsModelLoadError | null) {
   return "Not available";
 }
 
+/** Shows `code` spans in a provider's hint, e.g. "Run `cursor-agent login`". */
+function withInlineCode(text: string): ReactNode[] {
+  return text.split("`").map((part, index) =>
+    index % 2 === 1 ? (
+      <code key={index} className="font-mono text-foreground">
+        {part}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
+
+export function reportPiSetup(step: PiSetupEvent["step"], outcome: PiSetupEvent["outcome"]) {
+  void fetchWithAppSurface("/api/v1/cloudroom/pi-setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ step, outcome }),
+  }).catch(() => {});
+}
+
+function modelFailure(error: SystemExecutionOptionsModelLoadError) {
+  if (error.updateHint !== undefined) return "unsupported_version";
+  return error.hostUnavailable ? "host_unavailable" : error.code;
+}
+
 const signInsInProgress = new Set<string>();
+// Reload found the provider still signed out, so the login didn't take, whatever its window did (#3475).
+class StillSignedOut extends Error {}
 // A filled chip instead of an outline, like the chat input.
 const QUIET_FILL = "border-transparent bg-surface-recessed";
 
@@ -72,8 +110,7 @@ export function useProviderCliFix(
     enabled && status && status.installed === outdated
       ? buildProviderCliIssue({ provider: providerId, status })
       : null;
-  const { runningJobKey, queuedJobKeys, startInstall } =
-    useProviderCliInstallRunner();
+  const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
   if (hostId === null || issue === null || !hasProviderCliAction(issue)) {
     return null;
   }
@@ -81,7 +118,8 @@ export function useProviderCliFix(
   return {
     // A CLI found on disk that can't run is broken, not missing.
     broken: issue.status.executablePath !== null,
-    installing: runningJobKey === jobKey || queuedJobKeys.has(jobKey),
+    installing:
+      busyJobKeys.has(jobKey) || issue.status.autoUpdateState === "updating",
     install: () => startInstall({ hostId, issue }),
   };
 }
@@ -96,6 +134,9 @@ export async function restartProviderModels(
     providerId,
     ...providerModelsRoute(queryClient, routing ?? {}, providerId),
   };
+  if (providerId === "pi") {
+    signInsInProgress.delete(`pi:${identity.environmentId ?? identity.hostId ?? ""}`);
+  }
   const queryKey = systemExecutionOptionsQueryKey(identity);
   await queryClient.cancelQueries({ queryKey, exact: true });
   const result = await sdk.providers.restartModelDiscovery({
@@ -108,12 +149,41 @@ export async function restartProviderModels(
     ...(identity.projectId ? { projectId: identity.projectId } : {}),
   });
   queryClient.setQueryData(queryKey, result);
-  if (!result.modelLoadError && result.models.length > 0)
+  if (providerId === "pi") {
+    if (identity.environmentId) {
+      void queryClient.invalidateQueries({ queryKey: allSystemProviderStatesQueryKeyPrefix(), refetchType: "none" });
+    } else {
+      void refreshPiHealth(queryClient, identity.hostId ?? undefined, true);
+    }
+  }
+  if (!result.modelLoadError && availableModelCount(result) > 0)
     writeCachedModelCatalog(modelCatalogCacheKey(identity), {
       models: result.models,
       selectedOnlyModels: result.selectedOnlyModels,
     });
   return result;
+}
+
+export function availableModelCount(result: SystemExecutionOptionsResponse, hideLocalOnly = false) {
+  const { models, selectedOnlyModels } = result;
+  if (!hideLocalOnly) return models.length + selectedOnlyModels.length;
+  return models.filter((m) => !m.localOnly).length + selectedOnlyModels.filter((m) => !m.localOnly).length;
+}
+
+// A clean terminal exit alone doesn't tell us whether Pi can see a model.
+export async function refreshLoginModels(
+  queryClient: QueryClient,
+  providerId: string,
+  routing?: SystemExecutionOptionsQuery,
+  hideLocalOnly = false,
+) {
+  try {
+    const result = await restartProviderModels(queryClient, providerId, routing);
+    if (result.modelLoadError) return modelFailure(result.modelLoadError);
+    return availableModelCount(result, hideLocalOnly) > 0 ? "ready" : "empty";
+  } catch {
+    return "check_failed";
+  }
 }
 
 export function ModelUnavailable({
@@ -127,6 +197,10 @@ export function ModelUnavailable({
   signInCommand,
   signInHint,
   onSignIn,
+  onShowLocalModels,
+  onAntigravityCloudSignIn,
+  onDownloaded,
+  hideLocalOnly = false,
 }: {
   providerId: string;
   providerLabel: string;
@@ -139,12 +213,31 @@ export function ModelUnavailable({
   signInHint?: string;
   /** Runs `signInCommand` on the machine this route checks models on. */
   onSignIn?: () => void;
+  onShowLocalModels?: () => void;
+  /** Opens Cloud Antigravity sign-in directly from the picker. */
+  onAntigravityCloudSignIn?: (mode: AntigravityCloudDialogMode) => void;
+  /** Called with the new model ID right after a local starter model finishes downloading. */
+  onDownloaded?: (modelId: string) => void;
+  /** Hides local starter model downloads (e.g. on Cloud threads). */
+  hideLocalOnly?: boolean;
 }) {
   const queryClient = useQueryClient();
   const identity = {
     providerId,
     ...providerModelsRoute(queryClient, routing ?? {}, providerId),
   };
+  const reported = useRef<string | null>(null);
+  const outcome = error ? modelFailure(error) : failed ? "failed" : "empty";
+  useEffect(() => {
+    if (providerId !== "pi" || reported.current === outcome) return;
+    // A login can replace the empty list before the picker has rendered the new models.
+    const live = queryClient.getQueryData<SystemExecutionOptionsResponse>(
+      systemExecutionOptionsQueryKey({ providerId, ...providerModelsRoute(queryClient, routing ?? {}, providerId) }),
+    );
+    if (live && !live.modelLoadError && availableModelCount(live, hideLocalOnly)) return;
+    reported.current = outcome;
+    reportPiSetup("models", outcome);
+  }, [providerId, outcome, queryClient, routing, hideLocalOnly]);
   const signInKey = `${providerId}:${identity.environmentId ?? identity.hostId ?? ""}`;
   const [signInOpened, setSignInOpened] = useState(() =>
     signInsInProgress.has(signInKey),
@@ -157,6 +250,13 @@ export function ModelUnavailable({
     routing,
     error?.code === "missing_executable",
   );
+  // The agent says its CLI may be out of date: offer the update when one is known (#3177).
+  const update = useProviderCliFix(
+    providerId,
+    routing,
+    error?.updateHint !== undefined,
+    true,
+  );
   const helpUrl =
     error?.code === "missing_executable" && cliFix === null
       ? installUrl
@@ -168,12 +268,21 @@ export function ModelUnavailable({
     mutationFn: async (restart: boolean) => {
       const queryKey = systemExecutionOptionsQueryKey(identity);
       if (!restart) {
-        await queryClient.refetchQueries({ queryKey, exact: true });
+        await Promise.all([
+          queryClient.refetchQueries({ queryKey, exact: true }),
+          ...(providerId === "acp-antigravity"
+            ? [
+                queryClient.refetchQueries({
+                  queryKey: ["cloudroom-antigravity-login"],
+                }),
+              ]
+            : []),
+        ]);
         return;
       }
       const result = await restartProviderModels(queryClient, providerId, routing);
       if (result.modelLoadError?.code === "auth_required") {
-        throw new Error(`Still signed out of ${providerLabel}.`);
+        throw new StillSignedOut(`Still signed out of ${providerLabel}.`);
       }
       if (result.modelLoadError) {
         throw new Error(
@@ -183,7 +292,7 @@ export function ModelUnavailable({
           }),
         );
       }
-      if (result.models.length === 0) {
+      if (availableModelCount(result, hideLocalOnly) === 0) {
         throw new Error(`${providerLabel} still returned no models.`);
       }
       signInsInProgress.delete(signInKey);
@@ -213,6 +322,75 @@ export function ModelUnavailable({
     onSignIn?.();
   };
 
+  if (providerId === "pi" && error?.updateHint) {
+    return (
+      <div className="flex min-h-40 flex-col justify-center gap-3 p-4 text-sm">
+        <span className="font-semibold">Pi needs an update</span>
+        <span className="text-muted-foreground">
+          {update ? "Update Pi before you can connect a model." : "Update Pi with your package manager, then check again."}
+        </span>
+        {update ? (
+          <Button size="sm" disabled={update.installing} onClick={update.install}>
+            {update.installing ? "Updating…" : "Update Pi"}
+          </Button>
+        ) : (
+          <Button size="sm" variant="outline" onClick={() => retryLoad(true)} disabled={retry.isPending}>
+            Check again
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  if (providerId === "pi" && needsSignIn && onSignIn) {
+    return (
+      <div className="flex flex-col gap-3 p-4 text-[13px]">
+        <span className="flex items-center gap-2.5 text-sm font-semibold">
+          {ProviderIcon && <ProviderIcon className="size-4" />}
+          Pi is installed
+        </span>
+        <span className="leading-5 text-muted-foreground">
+          {!onShowLocalModels
+            ? "Sign in to load models from your provider."
+            : "Sign in to use models from your provider, or run one on this computer."}
+        </span>
+        <Button size="sm" aria-label="Sign in to Pi" onClick={startSignIn}>
+          Sign in to a provider
+          <Icon name="ArrowRight" className="size-3.5" />
+        </Button>
+        {onShowLocalModels && (
+          <button
+            type="button"
+            className="flex h-7 items-center justify-center gap-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={onShowLocalModels}
+          >
+            <Icon name="Download" className="size-3.5" />
+            Download a local model
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (
+    !hideLocalOnly &&
+    isLocalCapableProvider(providerId) &&
+    !signInOpened &&
+    error?.code !== "missing_executable" &&
+    !cliFix &&
+    (needsSignIn || (!failed && !error))
+  ) {
+    return (
+      <LocalModelInstaller
+        providerId={providerId}
+        providerLabel={providerLabel}
+        {...(routing ? { routing } : {})}
+        {...(onDownloaded ? { onDownloaded } : {})}
+        {...(onSignIn ? { onSignIn: startSignIn } : {})}
+      />
+    );
+  }
+
   if (needsSignIn) {
     // A CLI that reports auth_required only needs its own login; an empty
     // catalog (Pi) needs the provider's extra steps, e.g. "type /login".
@@ -221,13 +399,42 @@ export function ModelUnavailable({
       <SignInSteps
         providerLabel={providerLabel}
         ProviderIcon={ProviderIcon}
-        opened={signInOpened}
+        opened={signInOpened && !(retry.error instanceof StillSignedOut)}
         checking={retry.isPending}
         problem={retry.isError ? retry.error.message : undefined}
         note={note}
         onSignIn={startSignIn}
         onReload={() => retry.mutate(true)}
       />
+    );
+  }
+
+  if (onAntigravityCloudSignIn && !error && !failed) {
+    return (
+      <div className="flex min-h-40 flex-1 flex-col items-center justify-center gap-2.5 px-4 py-5 text-xs text-muted-foreground">
+        <AntigravityLoginPlace cloud />
+        <span className="flex items-center gap-1.5 text-center text-sm font-medium text-foreground">
+          {ProviderIcon ? <ProviderIcon className="size-4 shrink-0" /> : null}
+          Connect {providerLabel}
+        </span>
+        <span className="max-w-64 text-center">
+          Cloud needs its own Google login.
+        </span>
+        <Button
+          size="sm"
+          className="mt-1 h-8 px-4"
+          onClick={() => onAntigravityCloudSignIn("google")}
+        >
+          Sign in with Google
+        </Button>
+        <button
+          type="button"
+          className="font-medium text-muted-foreground hover:text-foreground hover:underline"
+          onClick={() => onAntigravityCloudSignIn("key")}
+        >
+          Use API key
+        </button>
+      </div>
     );
   }
 
@@ -247,6 +454,10 @@ export function ModelUnavailable({
       : failed
         ? `Could not load ${providerLabel} models.`
         : `${providerLabel} has no models.`;
+  // A timeout's detail is the agent's own text, e.g. Hermes's `hermes gateway install` (#3605); a failure's is a raw
+  // error and stays in the tooltip.
+  const hint =
+    error?.updateHint ?? (error?.code === "timeout" ? error.detail : undefined);
 
   return (
     <div
@@ -281,9 +492,22 @@ export function ModelUnavailable({
       ) : (
         <span>{label}</span>
       )}
+      {hint ? (
+        <span className="max-w-72 text-center">{withInlineCode(hint)}</span>
+      ) : null}
       <span className="sr-only" role={retry.isError ? "alert" : undefined}>
         {detail}
       </span>
+      {update ? (
+        <Button
+          size="sm"
+          className="h-7 px-3"
+          disabled={update.installing}
+          onClick={update.install}
+        >
+          {update.installing ? "Updating…" : "Update"}
+        </Button>
+      ) : null}
       {/* Models reload by themselves after an install, so the install path has no Reload. */}
       {cliFix ? null : (
         <button
@@ -327,10 +551,13 @@ export function MissingModelsNote({
   modelIds: readonly string[];
 }) {
   const newest = NEWEST_MODELS[providerId];
+  const realModelIds = modelIds.filter(
+    (id) => id !== "" && id !== "acp-default",
+  );
   const missing =
     newest !== undefined &&
-    modelIds.length > 0 &&
-    !modelIds.some((id) => id.startsWith(newest.idPrefix));
+    realModelIds.length > 0 &&
+    !realModelIds.some((id) => id.startsWith(newest.idPrefix));
   const update = useProviderCliFix(providerId, routing, missing, true);
   const hostId = useRoutedHostId(routing, missing);
   const usage = useSystemProviderUsageLimits({
@@ -463,19 +690,7 @@ function SignInSteps({
           {problem}
         </span>
       ) : null}
-      {note ? (
-        <span>
-          {note.split("`").map((part, index) =>
-            index % 2 === 1 ? (
-              <code key={index} className="font-mono text-foreground">
-                {part}
-              </code>
-            ) : (
-              part
-            ),
-          )}
-        </span>
-      ) : null}
+      {note ? <span>{withInlineCode(note)}</span> : null}
     </div>
   );
 }

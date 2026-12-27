@@ -1,18 +1,26 @@
 import { useCallback, useRef, useState } from "react";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { BbHttpError } from "@/lib/sdk";
-import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import {
-  PROMPT_FILE_ATTACHMENT_LIMIT_BYTES,
-  PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES,
-} from "@cloudroom/domain";
+  getUploadErrorMessage,
+  isNetworkTransportError,
+} from "@/lib/display/errors";
+import { RoomHttpError } from "@/lib/net/sdk";
+import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import type { AttachmentFailure } from "@/components/promptbox/PromptBoxInternal";
+import {
+  limitPassed,
+  tooBigReason,
+  type TooBigFiles,
+} from "@/components/promptbox/TooBigFiles";
+import { shrinkBigImages } from "@/lib/composer/image-previews";
+import { dropFailedUploads } from "@/lib/stored-uploads";
 import type { InlineComposerDraftSession } from "./useActiveComposerDraft";
 
 interface UseComposerAttachmentUploadsArgs {
   projectId: string;
   addDraftAttachment: (attachment: PromptDraftAttachment) => void;
+  /** Offers to store files that are too big. The boxes that edit a message don't: their draft can be gone by then. */
+  tooBigFiles?: TooBigFiles;
   inlineEditSessionId: number | null;
   inlineSessionRef: React.RefObject<InlineComposerDraftSession | null>;
 }
@@ -36,6 +44,8 @@ interface DraftAttachmentUploadTarget {
 interface UseDraftAttachmentUploadsArgs {
   projectId: string;
   target: DraftAttachmentUploadTarget | null;
+  /** Takes over a file that is too big. False when it can't. */
+  offerStorage?: (file: File) => boolean;
 }
 
 interface UseDraftAttachmentUploadsResult {
@@ -53,19 +63,9 @@ interface DraftAttachmentOperationState {
 }
 
 function uploadRejectionReason(error: unknown): string {
-  return error instanceof BbHttpError
-    ? getMutationErrorMessage({ error, fallbackMessage: "Upload failed" })
+  return error instanceof RoomHttpError || isNetworkTransportError(error)
+    ? getUploadErrorMessage(error, "Upload failed")
     : "Upload failed";
-}
-
-/** Fails oversized files before uploading them. */
-function oversizedFileReason(file: File): string | null {
-  const limit = file.type.startsWith("image/")
-    ? PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES
-    : PROMPT_FILE_ATTACHMENT_LIMIT_BYTES;
-  return file.size > limit
-    ? `Too big, ${limit / (1024 * 1024)}MB max`
-    : null;
 }
 
 const NO_FAILURES: readonly AttachmentFailure[] = [];
@@ -73,6 +73,7 @@ const NO_FAILURES: readonly AttachmentFailure[] = [];
 export function useDraftAttachmentUploads({
   projectId,
   target,
+  offerStorage,
 }: UseDraftAttachmentUploadsArgs): UseDraftAttachmentUploadsResult {
   const uploadPromptAttachment = useUploadPromptAttachment();
   const targetRef = useRef(target);
@@ -114,10 +115,16 @@ export function useDraftAttachmentUploads({
       }));
       const failures: AttachmentFailure[] = [];
       try {
-        for (const file of files) {
-          const oversized = oversizedFileReason(file);
-          if (oversized !== null) {
-            failures.push({ name: file.name, reason: oversized });
+        for (const file of await shrinkBigImages(files)) {
+          // Oversized files never start uploading.
+          const limit = limitPassed(file);
+          if (limit !== null) {
+            if (!offerStorage?.(file)) {
+              failures.push({
+                name: file.name,
+                reason: tooBigReason(limit, offerStorage),
+              });
+            }
             continue;
           }
           try {
@@ -149,7 +156,7 @@ export function useDraftAttachmentUploads({
         );
       }
     },
-    [projectId, uploadPromptAttachment],
+    [offerStorage, projectId, uploadPromptAttachment],
   );
 
   return {
@@ -163,18 +170,28 @@ export function useDraftAttachmentUploads({
 export function useComposerAttachmentUploads({
   projectId,
   addDraftAttachment,
+  tooBigFiles,
   inlineEditSessionId,
   inlineSessionRef,
 }: UseComposerAttachmentUploadsArgs): UseComposerAttachmentUploadsResult {
   const {
     attachmentFailures: bottomAttachmentFailures,
-    dismissAttachmentFailures: dismissBottomAttachmentFailures,
+    dismissAttachmentFailures: dismissBottomFailures,
     handleAttachFiles: handleAttachBottomFiles,
     isAttachingFiles: isAttachingBottomFiles,
   } = useDraftAttachmentUploads({
     projectId,
     target: { key: "bottom", addAttachment: addDraftAttachment },
+    offerStorage: tooBigFiles?.offer,
   });
+  const storedDraft = tooBigFiles?.config.draft;
+  const dismissBottomAttachmentFailures = useCallback(
+    (index?: number) => {
+      dismissBottomFailures(index);
+      if (index === undefined && storedDraft) dropFailedUploads(storedDraft);
+    },
+    [dismissBottomFailures, storedDraft],
+  );
   const addInlineAttachment = useCallback(
     (uploaded: PromptDraftAttachment) => {
       const current = inlineSessionRef.current;

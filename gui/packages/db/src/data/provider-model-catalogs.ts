@@ -1,74 +1,61 @@
-import { and, eq, lt, ne } from "drizzle-orm";
+import { eq, lt, ne } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
-import { providerModelCatalogs } from "../schema.js";
+import { providerModelCatalogs as catalogs } from "../schema.js";
+import { allOf, deleteWhere, findOneRow, upsertRow } from "./table-ops.js";
 
-export type StoredProviderModelCatalog =
-  typeof providerModelCatalogs.$inferSelect;
-
+export type StoredProviderModelCatalog = typeof catalogs.$inferSelect;
 export type ProviderModelCatalogRowKey = Pick<
   StoredProviderModelCatalog,
   "hostId" | "providerId" | "scopeKey"
 >;
 
+function byCatalogKey(key: ProviderModelCatalogRowKey) {
+  return allOf(
+    eq(catalogs.hostId, key.hostId),
+    eq(catalogs.providerId, key.providerId),
+    eq(catalogs.scopeKey, key.scopeKey),
+  );
+}
+
 export function getStoredProviderModelCatalog(
   db: DbConnection,
   key: ProviderModelCatalogRowKey,
 ): StoredProviderModelCatalog | null {
-  return (
-    db
-      .select()
-      .from(providerModelCatalogs)
-      .where(
-        and(
-          eq(providerModelCatalogs.hostId, key.hostId),
-          eq(providerModelCatalogs.providerId, key.providerId),
-          eq(providerModelCatalogs.scopeKey, key.scopeKey),
-        ),
-      )
-      .get() ?? null
-  );
+  return findOneRow(db, catalogs, byCatalogKey(key));
 }
 
 export function replaceStoredProviderModelCatalog(
   db: DbConnection,
   args: {
-    row: StoredProviderModelCatalog;
     pruneWorkspaceRowsFetchedBefore: number | null;
+    row: StoredProviderModelCatalog;
   },
 ): void {
-  const { row, pruneWorkspaceRowsFetchedBefore } = args;
+  const { pruneWorkspaceRowsFetchedBefore: cutoff, row } = args;
   db.transaction((tx) => {
-    tx.insert(providerModelCatalogs)
-      .values(row)
-      .onConflictDoUpdate({
-        target: [
-          providerModelCatalogs.hostId,
-          providerModelCatalogs.providerId,
-          providerModelCatalogs.scopeKey,
-        ],
-        set: {
-          fingerprint: row.fingerprint,
-          modelsJson: row.modelsJson,
-          selectedOnlyModelsJson: row.selectedOnlyModelsJson,
-          fetchedAt: row.fetchedAt,
-        },
-      })
-      .run();
-    if (pruneWorkspaceRowsFetchedBefore !== null) {
-      tx.delete(providerModelCatalogs)
-        .where(
-          and(
-            eq(providerModelCatalogs.hostId, row.hostId),
-            eq(providerModelCatalogs.providerId, row.providerId),
-            ne(providerModelCatalogs.scopeKey, ""),
-            lt(
-              providerModelCatalogs.fetchedAt,
-              pruneWorkspaceRowsFetchedBefore,
-            ),
-          ),
-        )
-        .run();
+    upsertRow(tx, catalogs, {
+      target: [catalogs.hostId, catalogs.providerId, catalogs.scopeKey],
+      values: row,
+      set: {
+        fetchedAt: row.fetchedAt,
+        fingerprint: row.fingerprint,
+        modelsJson: row.modelsJson,
+        selectedOnlyModelsJson: row.selectedOnlyModelsJson,
+      },
+    });
+    if (cutoff === null) {
+      return;
     }
+    deleteWhere(
+      tx,
+      catalogs,
+      allOf(
+        eq(catalogs.hostId, row.hostId),
+        eq(catalogs.providerId, row.providerId),
+        ne(catalogs.scopeKey, ""),
+        lt(catalogs.fetchedAt, cutoff),
+      ),
+    );
   });
 }
 
@@ -76,7 +63,5 @@ export function deleteStoredProviderModelCatalogsForHost(
   db: DbConnection,
   hostId: string,
 ): void {
-  db.delete(providerModelCatalogs)
-    .where(eq(providerModelCatalogs.hostId, hostId))
-    .run();
+  deleteWhere(db, catalogs, eq(catalogs.hostId, hostId));
 }

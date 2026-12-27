@@ -2,13 +2,14 @@ import { Buffer } from "node:buffer";
 import type {
   ExperimentalAiVoiceTranscribeInput,
   ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
+} from "@cloudroom/plugin-sdk/ai-services";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../src/errors.js";
 import {
   resolveVoiceTranscriptionEnabled,
   transcribeVoiceInput,
 } from "../../src/services/ai/voice-transcription.js";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import {
   registerFakeAiService,
@@ -157,7 +158,7 @@ describe("voice transcription", () => {
       });
       await expect(
         transcribeVoiceInput(harness.deps, { file }),
-      ).resolves.toBe("long recording");
+      ).resolves.toEqual({ text: "long recording", source: "primary" });
       expect(pulledBytes).toBe(size);
       expect(browserStatus).toBe(403);
       expect(secondStatus).toBe(404);
@@ -207,6 +208,7 @@ describe("voice transcription", () => {
         id: started.id,
         status: "completed",
         text: "async transcript",
+        source: "primary",
       });
     } finally {
       await harness.cleanup();
@@ -267,6 +269,7 @@ describe("voice transcription", () => {
         id: retryId,
         status: "completed",
         text: "retried transcript",
+        source: "primary",
       });
 
       // Duplicate POST after completion returns the completed job ID without re-running.
@@ -274,6 +277,238 @@ describe("voice transcription", () => {
       expect(dupCompletedId).toBe(retryId);
       expect(harness.calls).toHaveLength(2);
     } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("warns on backup text only when the main service is set up, and reuses its job", async () => {
+    let failure: "service_unavailable" | "auth_required" =
+      "service_unavailable";
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: failure,
+      message: "HTTP 500: Error in ASR API",
+    }));
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue("backup text");
+    try {
+      const start = async () => {
+        const form = new FormData();
+        form.set("file", voiceFile());
+        form.set("clientId", "rec-1");
+        const res = await harness.app.request(
+          "/api/v1/system/voice-transcription/jobs",
+          { body: form, method: "POST" },
+        );
+        return ((await res.json()) as { id: string }).id;
+      };
+      const firstId = await start();
+      await expect(
+        waitForSettledVoiceJob(harness.app, firstId),
+      ).resolves.toEqual({
+        id: firstId,
+        status: "completed",
+        text: "backup text",
+        source: "backup",
+        warn: true,
+      });
+      expect(harness.calls).toHaveLength(2);
+      // An automatic re-upload with the same clientId reuses the finished job.
+      await expect(start()).resolves.toBe(firstId);
+      expect(harness.calls).toHaveLength(2);
+
+      // Signed out of the main service, the backup is the normal route: no warning.
+      failure = "auth_required";
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).resolves.toEqual({ text: "backup text", source: "backup" });
+    } finally {
+      backup.mockRestore();
+      await harness.cleanup();
+    }
+  });
+
+  it("treats a direct OpenAI 401 as signed out, like Codex", async () => {
+    const harness = await createTestAppHarness({
+      transcriptionModel: "openai/gpt-4o-transcribe",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (): FetchResult =>
+          new Response(JSON.stringify({ error: { message: "Bad key" } }), {
+            status: 401,
+          }),
+      ),
+    );
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue("backup text");
+    try {
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).resolves.toEqual({ text: "backup text", source: "backup" });
+      // When the backup fails too, the user sees the same "not set up" code as Codex.
+      backup.mockRejectedValue(new Error("backup down"));
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).rejects.toMatchObject({
+        body: { code: "ai_service_auth_required", message: "Bad key" },
+      });
+    } finally {
+      backup.mockRestore();
+      vi.unstubAllGlobals();
+      await harness.cleanup();
+    }
+  });
+
+  it("shows the backup's real error, not the Codex login one, when Codex is not set up (#3604)", async () => {
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: "auth_required",
+      message:
+        "Codex auth file not found at ~/.codex/auth.json. Run codex login on this host.",
+    }));
+    const backup = vi.spyOn(SandboxDirectory.prototype, "transcribe");
+    const cases: [
+      unknown,
+      { status: number; code: string; message?: string; retryable: boolean },
+    ][] = [
+      [
+        new CloudroomError(
+          "No speech detected in the recording.",
+          422,
+          "empty_transcript",
+        ),
+        {
+          status: 422,
+          code: "empty_transcript",
+          message: "No speech detected in the recording.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError("Invalid recording.", 400, null),
+        { status: 400, code: "invalid_request", retryable: false },
+      ],
+      [
+        new CloudroomError("Desktop authentication required.", 401, null),
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "You were signed out. Sign in to Cloudroom again.",
+          403,
+          "desktop_signed_out",
+        ),
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "Recordings over 4 MB need a paid plan.",
+          403,
+          "plan_required",
+        ),
+        {
+          status: 403,
+          code: "plan_required",
+          message: "Recordings over 4 MB need a paid plan.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "Backup transcription failed (HTTP 500).",
+          502,
+          null,
+        ),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        // A storage 401 is not a Cloudroom sign-in problem: keep the main model's error.
+        new CloudroomError(
+          "Backup audio upload failed (HTTP 401).",
+          401,
+          "r2_upload_failed",
+        ),
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Codex auth file not found at ~/.codex/auth.json. Run codex login on this host.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "Backup audio upload failed (HTTP 403).",
+          403,
+          "r2_upload_failed",
+        ),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        new TypeError("fetch failed"),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+        { status: 504, code: "transcription_timeout", retryable: true },
+      ],
+    ];
+    try {
+      for (const [error, { status, ...body }] of cases) {
+        backup.mockRejectedValueOnce(error);
+        await expect(
+          transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+        ).rejects.toMatchObject({ status, body });
+      }
+    } finally {
+      backup.mockRestore();
+      await harness.cleanup();
+    }
+  });
+
+  it("guides signed-out users without Codex to Cloudroom or Settings instead of codex login (#4092)", async () => {
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: "auth_required",
+      message:
+        "Codex auth file not found at ~/.codex/auth.json. Connect Codex in Settings → Agents → Harness.",
+    }));
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue(null);
+    try {
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).rejects.toMatchObject({
+        status: 502,
+        body: {
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      });
+    } finally {
+      backup.mockRestore();
       await harness.cleanup();
     }
   });
@@ -350,7 +585,7 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello openai");
+      ).resolves.toEqual({ text: "hello openai", source: "primary" });
       expect(fetchStub).toHaveBeenCalledTimes(1);
       expect(fake.voiceCalls).toHaveLength(0);
     } finally {
@@ -375,7 +610,7 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello world");
+      ).resolves.toEqual({ text: "hello world", source: "primary" });
       expect(harness.calls).toHaveLength(2);
       expect(harness.calls[0]?.input).toMatchObject({
         serviceId: "codex",
@@ -464,6 +699,31 @@ describe("voice transcription", () => {
     }
   });
 
+  it("names the missing voice plugin and where to turn it on when the backup also fails", async () => {
+    const harness = await createTestAppHarness({
+      transcriptionModel: "codex/gpt-transcribe",
+    });
+    seedHostSession(harness.deps);
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockRejectedValue(new Error("backup down"));
+    try {
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).rejects.toMatchObject({
+        body: {
+          message:
+            "Voice input uses the Codex plugin, which isn't loaded. Turn it on in Settings → Plugins, then press Retry.",
+        },
+        status: 501,
+      });
+      expect(backup).toHaveBeenCalledOnce();
+    } finally {
+      backup.mockRestore();
+      await harness.cleanup();
+    }
+  });
+
   it("scales the OpenAI transcription timeout with the audio size", async () => {
     const harness = await createTestAppHarness({
       transcriptionModel: "openai/gpt-4o-transcribe",
@@ -483,12 +743,19 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello openai");
+      ).resolves.toEqual({ text: "hello openai", source: "primary" });
       expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
-      // Longer recordings get 30 s more per MB (#1338).
-      const longFile = new File([Buffer.alloc(2 * 1024 * 1024)], "long.webm");
-      await transcribeVoiceInput(harness.deps, { file: longFile });
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 70_000);
+      // Longer recordings at 24 kbps get 90 s more per MB, capped at 3 minutes (#1338).
+      const oneMbFile = new File([Buffer.alloc(1024 * 1024)], "mid.webm", {
+        type: "audio/webm;codecs=opus",
+      });
+      await transcribeVoiceInput(harness.deps, { file: oneMbFile });
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 100_000);
+      const sentForm = fetchStub.mock.calls.at(-1)?.[1]?.body as FormData;
+      expect((sentForm.get("file") as File).type).toBe("audio/webm");
+      const twoMbFile = new File([Buffer.alloc(2 * 1024 * 1024)], "long.webm");
+      await transcribeVoiceInput(harness.deps, { file: twoMbFile });
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 180_000);
     } finally {
       vi.unstubAllGlobals();
       setTimeoutSpy.mockRestore();

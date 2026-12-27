@@ -1,21 +1,12 @@
-import { randomUUID } from "node:crypto";
-import {
-  access,
-  mkdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { basename, extname, join, resolve, relative } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
+import { extname, join, relative, resolve } from "node:path";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type {
   AutomationAgentSummary,
   AutomationScriptInterpreter,
 } from "./rpc-types.js";
 
 const SCRIPT_DIR_NAME = "scripts";
-const DEFAULT_SCRIPT_FILE_NAME = "script.sh";
 
 const INTERPRETER_BY_EXTENSION: Record<string, AutomationScriptInterpreter> = {
   ".sh": "bash",
@@ -23,6 +14,13 @@ const INTERPRETER_BY_EXTENSION: Record<string, AutomationScriptInterpreter> = {
   ".js": "node",
   ".mjs": "node",
   ".py": "python3",
+};
+
+const EXTENSION_BY_INTERPRETER: Record<AutomationScriptInterpreter, string> = {
+  bash: ".sh",
+  sh: ".sh",
+  node: ".js",
+  python3: ".py",
 };
 
 export function scriptsRoot(dataDir: string): string {
@@ -36,11 +34,6 @@ export function automationScriptDir(
   return join(scriptsRoot(dataDir), automationId);
 }
 
-function sanitizeScriptFileName(name: string): string {
-  const base = basename(name).replace(/[^a-zA-Z0-9._-]+/gu, "-");
-  return base.length > 0 ? base : DEFAULT_SCRIPT_FILE_NAME;
-}
-
 export function interpreterForPath(
   path: string,
 ): AutomationScriptInterpreter | undefined {
@@ -48,107 +41,18 @@ export function interpreterForPath(
 }
 
 export function resolveDefaultInterpreter(
-  scriptFile: string,
+  scriptFile?: string,
 ): AutomationScriptInterpreter {
-  return interpreterForPath(scriptFile) ?? "bash";
+  return (scriptFile ? interpreterForPath(scriptFile) : undefined) ?? "bash";
 }
 
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === "ENOENT"
-    ) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-export async function writeInlineAutomationScript(args: {
-  dataDir: string;
-  automationId: string;
-  content: string;
-  scriptFile?: string;
-}): Promise<string> {
-  const requestedName = sanitizeScriptFileName(
-    args.scriptFile ?? DEFAULT_SCRIPT_FILE_NAME,
-  );
-  const dir = automationScriptDir(args.dataDir, args.automationId);
-  await mkdir(dir, { recursive: true });
-  let storedName = requestedName;
-  if (await pathExists(join(dir, storedName))) {
-    const extension = extname(requestedName);
-    const stem = requestedName.slice(
-      0,
-      requestedName.length - extension.length,
-    );
-    storedName = `${stem}.${randomUUID()}${extension}`;
-  }
-  const target = join(dir, storedName);
-  const tmp = join(dir, `.${storedName}.${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmp, args.content, { mode: 0o700 });
-    await rename(tmp, target);
-  } catch (error) {
-    await rm(tmp, { force: true });
-    throw error;
-  }
-  return storedName;
-}
-
-function ensureContained(
-  rootPath: string,
-  candidatePath: string,
-): string | null {
-  const rel = relative(rootPath, candidatePath);
-  if (
-    rel === "" ||
-    (!rel.startsWith("..") &&
-      !rel.startsWith("/") &&
-      !resolve(rel).startsWith(".."))
-  ) {
-    return candidatePath;
-  }
-  return null;
-}
-
-export async function resolveAutomationScriptPath(args: {
-  dataDir: string;
-  automationId: string;
-  scriptFile: string;
-}): Promise<string> {
-  const dir = automationScriptDir(args.dataDir, args.automationId);
-  const contained = ensureContained(dir, resolve(dir, args.scriptFile));
-  if (contained === null) {
-    throw new Error("Script file path escapes the automation script directory");
-  }
-  let realRoot: string;
-  let realCandidate: string;
-  try {
-    realRoot = await realpath(dir);
-    realCandidate = await realpath(contained);
-  } catch {
-    throw new Error("Script file was not found");
-  }
-  const reContained = ensureContained(realRoot, realCandidate);
-  if (reContained === null) {
-    throw new Error("Script file path escapes the automation script directory");
-  }
-  return reContained;
-}
-
-export async function readAutomationScript(args: {
-  dataDir: string;
-  automationId: string;
-  scriptFile: string;
-}): Promise<string> {
-  return readFile(await resolveAutomationScriptPath(args), "utf8");
+export function extensionForScript(
+  interpreter: AutomationScriptInterpreter,
+  scriptFile?: string,
+): string {
+  const ext = scriptFile ? extname(scriptFile).toLowerCase() : "";
+  if (ext && INTERPRETER_BY_EXTENSION[ext] === interpreter) return ext;
+  return EXTENSION_BY_INTERPRETER[interpreter];
 }
 
 const THREAD_SPAWN = /\b(?:room-cli|cloudroom) thread spawn\b/u;
@@ -175,27 +79,95 @@ export function scriptAgents(source: string): AutomationAgentSummary[] {
   return [...unique.values()].map((agent) => ({ ...agent, reasoningLevel }));
 }
 
-export async function deleteAutomationScriptDir(args: {
-  dataDir: string;
-  automationId: string;
-}): Promise<void> {
-  await rm(automationScriptDir(args.dataDir, args.automationId), {
-    recursive: true,
-    force: true,
-  });
+function isContained(rootPath: string, candidatePath: string): boolean {
+  const rel = relative(rootPath, candidatePath);
+  return (
+    rel === "" ||
+    (!rel.startsWith("..") &&
+      !rel.startsWith("/") &&
+      !resolve(rel).startsWith(".."))
+  );
 }
 
-export async function deleteAutomationScriptFile(args: {
+/** One-time read of a legacy disk-stored script during startup migration into SQLite. */
+export async function readLegacyDiskScript(args: {
   dataDir: string;
   automationId: string;
   scriptFile: string;
-}): Promise<void> {
-  const storedName = sanitizeScriptFileName(args.scriptFile);
-  if (storedName !== args.scriptFile) {
-    throw new Error("Invalid stored automation script filename");
+}): Promise<string | null> {
+  const dir = automationScriptDir(args.dataDir, args.automationId);
+  const candidate = resolve(dir, args.scriptFile);
+  if (!isContained(dir, candidate)) return null;
+  try {
+    const [realRoot, realCandidate] = await Promise.all([
+      realpath(dir),
+      realpath(candidate),
+    ]);
+    if (!isContained(realRoot, realCandidate)) return null;
+    return await readFile(realCandidate, "utf8");
+  } catch {
+    return null;
   }
-  await rm(
-    join(automationScriptDir(args.dataDir, args.automationId), storedName),
-    { force: true },
-  );
+}
+
+/** One-time migration of legacy disk-stored scripts into SQLite `script_source` + `script_agents`.
+ *  Leaves legacy `scripts/<loopId>/` files untouched so sibling script state and rollbacks stay intact. */
+export async function migrateDiskScriptsToDb(args: {
+  listUnmigrated: () => {
+    id: string;
+    execution: string;
+    scriptSource: string | null;
+  }[];
+  saveScript: (entry: {
+    automationId: string;
+    source: string;
+    agentsJson: string;
+  }) => void;
+  pluginDataDir: string;
+  log: Pick<RoomPluginApi["log"], "info" | "warn">;
+}): Promise<number> {
+  const pending = args.listUnmigrated();
+  if (pending.length === 0) return 0;
+  let migrated = 0;
+  for (const row of pending) {
+    let source = row.scriptSource;
+    if (source === null) {
+      try {
+        const parsed = JSON.parse(row.execution) as {
+          script?: unknown;
+          scriptFile?: unknown;
+        };
+        if (typeof parsed.script === "string" && parsed.script.length > 0) {
+          source = parsed.script;
+        } else if (
+          typeof parsed.scriptFile === "string" &&
+          parsed.scriptFile.length > 0
+        ) {
+          source = await readLegacyDiskScript({
+            dataDir: args.pluginDataDir,
+            automationId: row.id,
+            scriptFile: parsed.scriptFile,
+          });
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (source === null) {
+      args.log.warn(
+        `Legacy script file for loop ${row.id} was missing on disk during SQLite migration`,
+      );
+      continue;
+    }
+    args.saveScript({
+      automationId: row.id,
+      source,
+      agentsJson: JSON.stringify(scriptAgents(source)),
+    });
+    migrated += 1;
+  }
+  if (migrated > 0) {
+    args.log.info(`Migrated ${migrated} script loop(s) into SQLite`);
+  }
+  return migrated;
 }

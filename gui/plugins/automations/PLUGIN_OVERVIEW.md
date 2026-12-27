@@ -7,7 +7,7 @@ Loops run agents and scripts on a schedule, once or on a repeat, or when a webho
 - Review. One timeline of what your loops did on their own in the last 7 days, newest first, as a List or a Board. A thread the agent archived is Done; one it left open Needs you. Click "Looks good" to clear an item.
 - Priorities. Every loop is P1 (essential) to P4 (niche), saved with the loop, so the CLI, your phone, and other Macs see it.
 - Scans. A Scans tab that shows how you work and suggests your first loops. A card at the top right points to it when no scan ran in the last 45 days and no new loop was made in the last 10. Scans need a paid plan.
-- Templates. Ready-made loops in categories and priority groups (P1 to P4). Add one to any repos from its dropdown; the prompt, schedule, and agent are preset.
+- Templates. Ready-made loops in categories and priority groups (P1 to P4). Pick repos to see which connected agent will run each loop. The first run starts when you enable it. A repo added later gets the schedule and priority its other repos run with.
 - Three triggers. Use a cron expression with a timezone for repeating work, a date or a delay such as `2h` for one-shot work, or a webhook: a secret URL that runs the loop with each POST as data.
 - Agent mode. Pick the provider, model, reasoning level, and permission mode. Start a new thread, re-prompt an existing thread, or create a new worktree for each run.
 - Script mode. Store a bash, sh, node, or python3 script. Each run records stdout, stderr, and the exit code. A script that prints nothing is recorded as a silent tick.

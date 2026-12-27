@@ -1,12 +1,15 @@
 export * from "./cli-locations.js";
 export * from "./event-loop-delay.js";
+export * from "./files-without-links.js";
 export * from "./plugin-process-paths.js";
 export * from "./process-info.js";
 export * from "./socket-type-of-service.js";
 export * from "./windows.js";
 import {
   execFile,
+  spawn,
   type ChildProcess,
+  type SpawnOptions,
   type StdioOptions,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -25,7 +28,12 @@ import {
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 import crossSpawn from "cross-spawn";
-import { normalizeWindowsEnv, resolveWindowsShim } from "./windows.js";
+import {
+  installWindowsProgramSearchGuard,
+  normalizeWindowsEnv,
+  resolvePortableCommand,
+  resolveWindowsShim,
+} from "./windows.js";
 
 interface PortableSpawnRequest {
   command: string;
@@ -155,17 +163,10 @@ export function spawnPortableProcess(
   // shim is cmd.exe; on Windows the whole tree ends first instead.
   const treeTimeout =
     process.platform === "win32" ? request.timeout : undefined;
-  const env = request.env && normalizeWindowsEnv(request.env);
-  const launch = resolveWindowsShim({
-    command: request.command,
-    args: request.args,
-    cwd: request.cwd,
-    env,
-  });
-  const child = crossSpawn(launch.command, launch.args, {
+  const child = startPortableProcess(request.command, request.args, {
     cwd: request.cwd,
     detached: request.detached,
-    env,
+    env: request.env,
     stdio: request.stdio,
     timeout: treeTimeout === undefined ? request.timeout : undefined,
     windowsHide: request.windowsHide,
@@ -178,6 +179,28 @@ export function spawnPortableProcess(
     child.once("exit", () => clearTimeout(timer));
   }
   return child;
+}
+
+function startPortableProcess(
+  command: string,
+  args: string[],
+  options: SpawnOptions,
+): PortableChildProcess {
+  if (process.platform !== "win32") return crossSpawn(command, args, options);
+  installWindowsProgramSearchGuard();
+  const env = normalizeWindowsEnv(options.env ?? process.env);
+  const resolve = (name: string) =>
+    /[\\/]/u.test(name) ? name : resolvePortableCommand(name, { env });
+  const file = resolve(command);
+  if (file === undefined) {
+    return spawn(command, args, { ...options, env: { ...env, PATH: "" } });
+  }
+  // An npm shim's target runs directly; its bare `node` resolves through PATH too.
+  const launch = resolveWindowsShim({ command: file, args, env });
+  const target = resolve(launch.command);
+  return target === undefined
+    ? spawn(launch.command, launch.args, { ...options, env: { ...env, PATH: "" } })
+    : crossSpawn(target, launch.args, { ...options, env });
 }
 
 function assertPortablePipedProcess(
@@ -386,6 +409,25 @@ export async function gitShell(
 /** A path as Git for Windows' shell prints it (`/c/Users/…`), as Windows reads it. */
 export const msysPathToWindows = (path: string): string =>
   path.replace(/^\/([a-z])\//i, "$1:/");
+
+/**
+ * The binary for Cloudroom's own Node-mode children (ELECTRON_RUN_AS_NODE).
+ * On macOS a child of the app's main binary that sets `process.title` (Pi,
+ * npm) checks in with LaunchServices as a Dock app that never answers
+ * (#3765). Electron's Helper runs Node the same way and is LSUIElement.
+ */
+export function nodeModeExecPath(
+  execPath: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const app =
+    platform === "darwin"
+      ? /^(.+\.app)\/Contents\/MacOS\/([^/]+)$/u.exec(execPath)
+      : null;
+  if (app === null) return execPath;
+  const helper = `${app[1]}/Contents/Frameworks/${app[2]} Helper.app/Contents/MacOS/${app[2]} Helper`;
+  return existsSync(helper) ? helper : execPath;
+}
 
 /** The command that opens a folder in this OS's file manager. */
 export function folderOpenerCommand(
@@ -779,11 +821,15 @@ export function sanitizeInheritedChildProcessEnv(
     if (value === undefined) {
       continue;
     }
-    // The AppImage runtime exports ARGV0, and zsh launches every command under
-    // that name, so rustup's cargo fails as "unknown proxy name" (#1640).
+    // The AppImage runtime's own launcher vars. zsh launches every command
+    // under ARGV0, so rustup's cargo fails as "unknown proxy name" (#1640), and
+    // AppImage-aware apps take APPIMAGE as their own path (#3584).
     if (
       key === "NODE_ENV" ||
       key === "ARGV0" ||
+      key === "APPIMAGE" ||
+      key === "APPDIR" ||
+      key === "OWD" ||
       key.startsWith("BB_") ||
       key.startsWith("ROOM_")
     ) {
@@ -795,6 +841,21 @@ export function sanitizeInheritedChildProcessEnv(
     sanitizedEnv.PATH = args.shellPath;
   }
   return sanitizedEnv;
+}
+
+/**
+ * The macOS app sets CURL_SSL_BACKEND=secure-transport for its own git and curl (the macOS trust store). Agent, terminal
+ * and script shells don't get it, even when the user set it: /usr/bin/curl on macOS 26.5 segfaults with it (#4556).
+ */
+export function withoutSecureTransportCurl(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform !== "darwin" || env.CURL_SSL_BACKEND !== "secure-transport") {
+    return env;
+  }
+  const { CURL_SSL_BACKEND: _curl, ...childEnv } = env;
+  return childEnv;
 }
 
 const NPM_SCRIPT_POLICY_ENV_KEYS: ReadonlySet<string> = new Set([

@@ -6,6 +6,7 @@ import {
   type ThreadEvent,
   type ThreadEventBackgroundTaskItem,
   type ThreadEventFileChange,
+  type ThreadEventItem,
   type ThreadEventItemApprovalStatus,
   type ThreadEventItemPresentation,
   type ThreadEventItemStatus,
@@ -97,7 +98,6 @@ interface PendingExecOutput {
   sourceSeqEnd: number;
   startedAt: number;
   createdAt: number;
-  status?: TimelineRowStatus;
   buffer: VisibleTextBuffer;
 }
 
@@ -108,15 +108,16 @@ interface RunningExecEntry {
 
 export interface BackgroundTaskEntry {
   row: TimelineWorkflowWorkRow;
-  familyId: string | null;
   skipTranscript: boolean;
 }
 
 export interface ToolsState {
   rows: TimelineSourceRow[];
   parentByRow: Map<TimelineSourceRow, string>;
+  referencedParents: Set<string>;
   workspaceRoot: string | null;
   runningExecByCallId: Map<string, RunningExecEntry>;
+  bufferedExecEntries: Set<RunningExecEntry>;
   latestExecByCallId: Map<string, ExecWorkRow>;
   finalizedExecCallIds: Set<string>;
   pendingExecOutputByCallId: Map<string, PendingExecOutput>;
@@ -125,7 +126,6 @@ export interface ToolsState {
   fileEditsByCallId: Map<string, FileEditRecord[]>;
   fileEditStdoutByScopedKey: Map<string, VisibleTextBuffer>;
   backgroundTasksByItemId: Map<string, BackgroundTaskEntry>;
-  delegationModelByCallId: Map<string, string>;
 }
 
 export function createToolsState(
@@ -136,8 +136,10 @@ export function createToolsState(
   return {
     rows,
     parentByRow,
+    referencedParents: new Set(),
     workspaceRoot,
     runningExecByCallId: new Map(),
+    bufferedExecEntries: new Set(),
     latestExecByCallId: new Map(),
     finalizedExecCallIds: new Set(),
     pendingExecOutputByCallId: new Map(),
@@ -146,7 +148,6 @@ export function createToolsState(
     fileEditsByCallId: new Map(),
     fileEditStdoutByScopedKey: new Map(),
     backgroundTasksByItemId: new Map(),
-    delegationModelByCallId: new Map(),
   };
 }
 
@@ -169,17 +170,6 @@ function toApprovalStatus(
   status: ThreadEventItemApprovalStatus,
 ): TimelineApprovalStatus {
   return status === "waiting_for_approval" || status === "denied" ? status : null;
-}
-
-function mergeStatus(
-  current: TimelineRowStatus | undefined,
-  incoming: TimelineRowStatus | undefined,
-): TimelineRowStatus {
-  if (!incoming) return current ?? "pending";
-  if (!current) return incoming;
-  if (incoming === "error") return "error";
-  if (current !== "pending") return current;
-  return incoming;
 }
 
 function applyApproval(
@@ -387,7 +377,6 @@ function reconcilePendingOutput(
   entry.row.startedAt = Math.min(entry.row.startedAt, pending.startedAt);
   entry.row.createdAt = Math.max(entry.row.createdAt, pending.createdAt);
   setParent(state, entry.row, pending.parentToolCallId);
-  entry.row.status = mergeStatus(entry.row.status, pending.status);
 }
 
 function mergeExecIntoRow(
@@ -449,7 +438,9 @@ function mergeExecIntoRow(
     }
   }
 
-  row.status = mergeStatus(row.status, update.status);
+  if (row.status === "pending" || update.status === "error") {
+    row.status = update.status;
+  }
   row.sourceSeqEnd = Math.max(row.sourceSeqEnd, meta.seq);
   row.createdAt = Math.max(row.createdAt, meta.createdAt);
 }
@@ -510,6 +501,17 @@ function createExecRow(
   };
 }
 
+function syncBufferedExecEntry(
+  state: ToolsState,
+  entry: RunningExecEntry,
+): void {
+  if (entry.buffer.pendingLength > 0) {
+    state.bufferedExecEntries.add(entry);
+  } else {
+    state.bufferedExecEntries.delete(entry);
+  }
+}
+
 function applyExecUpdate(
   state: ToolsState,
   threadId: string,
@@ -517,91 +519,39 @@ function applyExecUpdate(
   meta: EventMeta,
   update: ExecUpdate,
 ): void {
-  const running = state.runningExecByCallId.get(update.callId);
-
-  if (!update.isEnd) {
-    if (running) {
-      mergeExecIntoRow(running.row, update, meta, state, running.buffer);
-      const pending = state.pendingExecOutputByCallId.get(update.callId);
-      if (pending) {
-        reconcilePendingOutput(running, pending, state);
-        state.pendingExecOutputByCallId.delete(update.callId);
-      }
-      return;
-    }
-
-    const buffer = createVisibleTextBuffer();
-    if (update.output && update.output.length > 0) {
-      setVisibleTextBuffer(buffer, update.output, update.status !== "pending");
-    }
-    const row = createExecRow(
-      threadId,
-      turnId,
-      meta,
-      update,
-      getVisibleTextBufferText(buffer) ?? "",
-    );
-    setParent(state, row, update.parentToolCallId);
-    const entry: RunningExecEntry = { row, buffer };
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      reconcilePendingOutput(entry, pending, state);
-      state.pendingExecOutputByCallId.delete(update.callId);
-    }
-    state.finalizedExecCallIds.delete(update.callId);
-    state.runningExecByCallId.set(update.callId, entry);
-    state.latestExecByCallId.set(update.callId, row);
-    state.rows.push(row);
-    return;
-  }
-
-  // End event
+  const { callId, isEnd } = update;
+  const running = state.runningExecByCallId.get(callId);
   if (running) {
     mergeExecIntoRow(running.row, update, meta, state, running.buffer);
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      reconcilePendingOutput(running, pending, state);
-      state.pendingExecOutputByCallId.delete(update.callId);
+    if (!isEnd) {
+      syncBufferedExecEntry(state, running);
+      return;
     }
     if (running.row.status !== "pending") {
       flushVisibleTextBuffer(running.buffer);
       running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     }
-    state.runningExecByCallId.delete(update.callId);
-    state.finalizedExecCallIds.add(update.callId);
+    state.runningExecByCallId.delete(callId);
+    state.bufferedExecEntries.delete(running);
+    state.finalizedExecCallIds.add(callId);
     return;
   }
 
-  if (state.finalizedExecCallIds.has(update.callId) && update.status !== "error") {
-    return;
-  }
-
-  const latest = state.latestExecByCallId.get(update.callId);
-  if (latest) {
-    const tempBuffer = createVisibleTextBuffer();
-    if (update.output) setVisibleTextBuffer(tempBuffer, update.output, true);
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      flushVisibleTextBuffer(pending.buffer);
-      const pendingText = getVisibleTextBufferFullText(pending.buffer);
-      if (pendingText && !(update.output ?? "").includes(pendingText)) {
-        update = {
-          ...update,
-          output: pendingText.includes(update.output ?? "")
-            ? pendingText
-            : `${pendingText}${update.output ?? ""}`,
-        };
-      }
-      state.pendingExecOutputByCallId.delete(update.callId);
+  if (isEnd) {
+    if (state.finalizedExecCallIds.has(callId) && update.status !== "error") {
+      return;
     }
-    mergeExecIntoRow(latest, update, meta, state, null);
-    state.finalizedExecCallIds.add(update.callId);
-    return;
+    const latest = state.latestExecByCallId.get(callId);
+    if (latest) {
+      mergeExecIntoRow(latest, update, meta, state, null);
+      state.finalizedExecCallIds.add(callId);
+      return;
+    }
   }
 
   const buffer = createVisibleTextBuffer();
-  if (update.output && update.output.length > 0) {
-    setVisibleTextBuffer(buffer, update.output, true);
+  if (update.output) {
+    setVisibleTextBuffer(buffer, update.output, isEnd || update.status !== "pending");
   }
   const row = createExecRow(
     threadId,
@@ -612,15 +562,22 @@ function applyExecUpdate(
   );
   setParent(state, row, update.parentToolCallId);
   const entry: RunningExecEntry = { row, buffer };
-  const pending = state.pendingExecOutputByCallId.get(update.callId);
+  // Output can arrive before the first start or completion for this call.
+  const pending = state.pendingExecOutputByCallId.get(callId);
   if (pending) {
     reconcilePendingOutput(entry, pending, state);
-    state.pendingExecOutputByCallId.delete(update.callId);
+    state.pendingExecOutputByCallId.delete(callId);
   }
-  flushVisibleTextBuffer(buffer);
-  row.output = getVisibleTextBufferText(buffer) ?? "";
-  state.latestExecByCallId.set(update.callId, row);
-  state.finalizedExecCallIds.add(update.callId);
+  if (isEnd) {
+    flushVisibleTextBuffer(buffer);
+    row.output = getVisibleTextBufferText(buffer) ?? "";
+    state.finalizedExecCallIds.add(callId);
+  } else {
+    state.finalizedExecCallIds.delete(callId);
+    state.runningExecByCallId.set(callId, entry);
+    syncBufferedExecEntry(state, entry);
+  }
+  state.latestExecByCallId.set(callId, row);
   state.rows.push(row);
 }
 
@@ -644,7 +601,7 @@ function applyExecOutput(
     running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     running.row.sourceSeqEnd = Math.max(running.row.sourceSeqEnd, meta.seq);
     running.row.createdAt = Math.max(running.row.createdAt, meta.createdAt);
-    running.row.status = mergeStatus(running.row.status, "pending");
+    syncBufferedExecEntry(state, running);
     return;
   }
 
@@ -659,7 +616,6 @@ function applyExecOutput(
     }
     latest.sourceSeqEnd = Math.max(latest.sourceSeqEnd, meta.seq);
     latest.createdAt = Math.max(latest.createdAt, meta.createdAt);
-    latest.status = mergeStatus(latest.status, "pending");
     return;
   }
 
@@ -671,7 +627,6 @@ function applyExecOutput(
       sourceSeqEnd: meta.seq,
       startedAt: meta.createdAt,
       createdAt: meta.createdAt,
-      status: "pending",
       buffer: createVisibleTextBuffer(),
     };
     state.pendingExecOutputByCallId.set(callId, pending);
@@ -688,7 +643,6 @@ function applyExecOutput(
   if (!pending.parentToolCallId && parentToolCallId) {
     pending.parentToolCallId = parentToolCallId;
   }
-  pending.status = mergeStatus(pending.status, "pending");
 }
 
 // ── Web / Item Activity ──────────────────────────────────────────────────────
@@ -772,6 +726,49 @@ function handleWebActivity(
   state.rows.push(row);
 }
 
+/**
+ * Cloud Claude omits tool arguments on `item/completed`, so read-time legacy upgrades promote
+ * `Read`/`Grep`/`Glob`/`ls` starts to `fileRead`/`search` while leaving completions as `toolCall`.
+ * Close the open web-activity row by callId instead of spawning a duplicate `Ran tool Read` row.
+ */
+function closeMatchingWebActivityFromToolCall(
+  state: ToolsState,
+  turnId: string | null,
+  meta: EventMeta,
+  item: Extract<ThreadEventItem, { type: "toolCall" }>,
+  parentToolCallId: string | undefined,
+): boolean {
+  if (
+    (item.arguments && Object.keys(item.arguments).length > 0) ||
+    state.runningExecByCallId.has(item.id)
+  ) {
+    return false;
+  }
+  const scopeKey = turnId ?? "thread";
+  const bucketKey = `${scopeKey}:${item.id}`;
+  const existingList = state.webByCallId.get(bucketKey);
+  if (!existingList || existingList.length === 0) return false;
+
+  for (let i = existingList.length - 1; i >= 0; i -= 1) {
+    const match = existingList[i]!;
+    if (match.workKind !== "file-read" && match.workKind !== "search") continue;
+    const key = `${scopeKey}:${match.workKind}:${item.id}`;
+    if (state.finalizedWebKeys.has(key)) continue;
+    match.sourceSeqEnd = Math.max(match.sourceSeqEnd, meta.seq);
+    match.createdAt = Math.max(match.createdAt, meta.createdAt);
+    setParent(state, match, parentToolCallId);
+    const rawStatus = itemStatusToRowStatus(item.status);
+    match.status = clampWebStatus(
+      match.workKind,
+      rawStatus === "pending" ? "completed" : rawStatus,
+    );
+    match.completedAt = meta.createdAt;
+    state.finalizedWebKeys.add(key);
+    return true;
+  }
+  return false;
+}
+
 // ── File Edits ───────────────────────────────────────────────────────────────
 
 function rawChangeToTimeline(
@@ -832,6 +829,14 @@ function buildFileEditRow(
   return null;
 }
 
+function releaseFileEditRow(state: ToolsState, row: TimelineSourceRow): void {
+  const parent = state.parentByRow.get(row);
+  if (parent === undefined) return;
+  // A tool stays a delegation even if its last child disappears (#2898).
+  state.referencedParents.add(parent);
+  state.parentByRow.delete(row);
+}
+
 function syncFileEditRecord(
   record: FileEditRecord,
   threadId: string,
@@ -846,6 +851,7 @@ function syncFileEditRecord(
   if (record.row) {
     const idx = state.rows.indexOf(record.row);
     if (idx !== -1) {
+      releaseFileEditRow(state, record.row);
       if (nextRow) state.rows[idx] = nextRow;
       else state.rows.splice(idx, 1);
     }
@@ -1005,18 +1011,32 @@ function upsertFileEditEvent(
       }
     }
 
-    // Replace existing rows for this callId cleanly at original position (O(1) when new)
+    // Replace the edit at its first row. Remove each consecutive run in one
+    // splice so later work doesn't shift once per file (#2898).
     let firstIdx = -1;
-    if (allExisting.length > 0) {
-      const existingRowSet = new Set(
-        allExisting
-          .map((r) => r.row)
-          .filter((r): r is NonNullable<typeof r> => r !== null),
-      );
-      if (existingRowSet.size > 0) {
-        firstIdx = state.rows.findIndex((r) => existingRowSet.has(r as never));
-        state.rows = state.rows.filter((r) => !existingRowSet.has(r as never));
+    let hint = state.rows.length - 1;
+    for (let i = allExisting.length - 1; i >= 0; i -= 1) {
+      const row = allExisting[i]!.row;
+      if (row === null) continue;
+      const idx =
+        hint >= 0 && state.rows[hint] === row
+          ? hint
+          : state.rows.lastIndexOf(row);
+      if (idx === -1) continue;
+      let start = idx;
+      while (
+        i > 0 &&
+        start > 0 &&
+        state.rows[start - 1] === allExisting[i - 1]!.row
+      ) {
+        start -= 1;
+        i -= 1;
       }
+      for (const removed of state.rows.splice(start, idx - start + 1)) {
+        releaseFileEditRow(state, removed);
+      }
+      hint = start - 1;
+      if (firstIdx === -1 || start < firstIdx) firstIdx = start;
     }
     const nextAll = [...foreign, ...nextCompatible];
     const nextRows: (TimelineFileChangeWorkRow | FileEditApprovalRow)[] = [];
@@ -1092,6 +1112,36 @@ function upsertFileEditEvent(
 
 // ── Background Tasks (Workflows / Background Commands / Agents) ──────────────
 
+function isForegroundBashTaskCompletion(
+  state: ToolsState,
+  item: ThreadEventBackgroundTaskItem,
+  openTurnId: string | null,
+): boolean {
+  // Foreground >3s tasks repeat description as summary; real background commands say 'Background command "..." completed'.
+  if (
+    !isBackgroundCommandTaskType(item.taskType) ||
+    !item.description ||
+    item.summary !== item.description
+  ) {
+    return false;
+  }
+  if (item.parentToolCallId) {
+    const parent = state.runningExecByCallId.get(item.parentToolCallId);
+    return parent?.row.workKind === "command" && parent.row.status === "pending";
+  }
+  if (openTurnId === null) return false;
+  for (const entry of state.runningExecByCallId.values()) {
+    if (
+      entry.row.workKind === "command" &&
+      entry.row.turnId === openTurnId &&
+      entry.row.status === "pending"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function upsertBackgroundTask(
   state: ToolsState,
   threadId: string,
@@ -1101,10 +1151,12 @@ function upsertBackgroundTask(
   isEnd: boolean,
   openTurnId: string | null,
 ): void {
+  const skipTranscript =
+    item.skipTranscript ||
+    (isEnd && isForegroundBashTaskCompletion(state, item, openTurnId));
   const existing = state.backgroundTasksByItemId.get(item.id);
   if (existing) {
-    existing.familyId = item.familyId ?? null;
-    existing.skipTranscript = item.skipTranscript;
+    existing.skipTranscript = skipTranscript;
     existing.row.taskType = item.taskType;
     existing.row.workflowName = item.workflowName ?? null;
     existing.row.description = item.description;
@@ -1155,8 +1207,7 @@ function upsertBackgroundTask(
   setParent(state, row, item.parentToolCallId);
   const entry: BackgroundTaskEntry = {
     row,
-    familyId: item.familyId ?? null,
-    skipTranscript: item.skipTranscript,
+    skipTranscript,
   };
   state.backgroundTasksByItemId.set(item.id, entry);
   state.rows.push(row);
@@ -1321,9 +1372,22 @@ export function projectToolEvent(
   ) {
     if (event.item.id) {
       const isEnd = event.type === "item/completed";
-      // Bridges tag Cloudroom plugin tools with server "bb"; never display it.
+      if (
+        isEnd &&
+        closeMatchingWebActivityFromToolCall(
+          state,
+          turnId,
+          meta,
+          event.item,
+          parentToolCallId,
+        )
+      ) {
+        return { handled: true };
+      }
+      // Bridges tag Cloudroom plugin tools with server "room" (or legacy "bb"); never display it.
       const server = event.item.server;
-      const prefix = server && server !== "bb" ? `${server}:` : "";
+      const prefix =
+        server && server !== "room" && server !== "bb" ? `${server}:` : "";
       const result = event.item.result;
       const output =
         typeof result === "string"
@@ -1679,10 +1743,13 @@ export function projectToolEvent(
 // ── Flushing & Interruption Helpers ──────────────────────────────────────────
 
 export function flushPendingToolOutputs(state: ToolsState): void {
-  for (const entry of state.runningExecByCallId.values()) {
-    if (flushVisibleTextBuffer(entry.buffer)) {
-      entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
+  if (state.bufferedExecEntries.size > 0) {
+    for (const entry of state.bufferedExecEntries) {
+      if (flushVisibleTextBuffer(entry.buffer)) {
+        entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
+      }
     }
+    state.bufferedExecEntries.clear();
   }
   if (state.fileEditStdoutByScopedKey.size === 0) return;
   let anyFlushed = false;
@@ -1705,19 +1772,25 @@ export function flushPendingToolOutputs(state: ToolsState): void {
 export function interruptPendingTools(
   state: ToolsState,
   completedAt: number | null,
-  turnIds?: ReadonlySet<string>,
+  completedAtByTurnId?: ReadonlyMap<string, number>,
 ): void {
-  const inScope = (turnId: string | null) =>
-    turnIds === undefined || (turnId !== null && turnIds.has(turnId));
+  const resolveCompletedAt = (
+    turnId: string | null,
+  ): number | null | undefined => {
+    if (completedAtByTurnId === undefined) return completedAt;
+    return turnId !== null ? completedAtByTurnId.get(turnId) : undefined;
+  };
 
   const toDelete: string[] = [];
   for (const [callId, entry] of state.runningExecByCallId) {
-    if (!inScope(entry.row.turnId)) continue;
+    const resolvedCompletedAt = resolveCompletedAt(entry.row.turnId);
+    if (resolvedCompletedAt === undefined) continue;
     flushVisibleTextBuffer(entry.buffer);
+    state.bufferedExecEntries.delete(entry);
     entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
     if (entry.row.status === "pending") {
       entry.row.status = "interrupted";
-      entry.row.completedAt = completedAt;
+      entry.row.completedAt = resolvedCompletedAt;
       if (!entry.row.output) entry.row.output = "Tool execution interrupted";
     }
     toDelete.push(callId);
@@ -1725,14 +1798,15 @@ export function interruptPendingTools(
   for (const id of toDelete) state.runningExecByCallId.delete(id);
 
   for (const row of state.rows) {
-    if (row.kind !== "work" || !inScope(row.turnId)) continue;
-    if (row.status !== "pending") continue;
+    if (row.kind !== "work" || row.status !== "pending") continue;
+    const resolvedCompletedAt = resolveCompletedAt(row.turnId);
+    if (resolvedCompletedAt === undefined) continue;
     switch (row.workKind) {
       case "command":
       case "tool":
       case "delegation":
         row.status = "interrupted";
-        row.completedAt = completedAt;
+        row.completedAt = resolvedCompletedAt;
         if (!row.output) row.output = "Tool execution interrupted";
         break;
       case "web-search":
@@ -1744,7 +1818,7 @@ export function interruptPendingTools(
       case "plan-steps":
       case "extension":
         row.status = "interrupted";
-        row.completedAt = completedAt;
+        row.completedAt = resolvedCompletedAt;
         break;
     }
   }
@@ -1752,7 +1826,7 @@ export function interruptPendingTools(
 
 export function interruptPendingFileEdits(
   state: ToolsState,
-  turnIds?: ReadonlySet<string>,
+  turnIds?: { has(turnId: string): boolean },
 ): void {
   for (const records of state.fileEditsByCallId.values()) {
     for (const rec of records) {

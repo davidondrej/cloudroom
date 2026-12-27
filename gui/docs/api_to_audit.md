@@ -1,5 +1,21 @@
 # APIs To Audit
 
+## Live provider rate-limit snapshots (`experimental_provider.rateLimits` & `experimental_normalizeClaudeRateLimitInfo`)
+
+`bb.events.on("experimental_provider.rateLimits", handler)` delivers `{ threadId, rateLimits, observedAtMs }` whenever a Local or Cloud provider turn records a `provider/rateLimits/updated` event. `@cloudroom/plugin-sdk/provider-bridge` also exports `experimental_normalizeClaudeRateLimitInfo` so Local Claude translation and Cloud Core projection share one `rate_limit_info` normalizer. Before stabilizing, decide whether to include provider/account attribution on the payload and whether to keep per-window `usedPercent`/`model` on `ProviderRateLimitWindow`.
+
+## Mention providers without a trigger
+
+From SDK 0.6.60, `room.ui.registerMentionProvider({ triggers: [] })` registers a provider that is never searched or listed: the host only calls `resolve`. The Swarm plugin holds `/swarm`'s rules this way ([swarm scope](../../docs/scopes/swarm.md)). Before stabilizing, decide whether plugin slash commands get a registration of their own.
+
+## Loop template connections
+
+`sdk.cloudroom.automations({ action: "experimental_agents" })` lists provider IDs with a saved Cloud login. `experimental_template: true` rechecks the chosen login before saving a project template or repairing a paused loop. A saved login can still expire.
+
+## Local inference detection (`@cloudroom/plugin-sdk/provider-bridge`)
+
+`experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. `experimental_managedLlamaWindowCap` reads, without probing, the smaller window Cloudroom's llama.cpp server restarted with after a failed load, so Pi can shrink an open session (#4372). Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.
+
 ## Target for custom instructions
 
 `bb.agents.contributeInstructions` can receive `ctx.experimental_execution` with the resolved `providerId` and `model` for a user message. It is absent for callers without a resolved target.
@@ -99,7 +115,7 @@ calls it for each matching session and turn with the thread, project, and host
 ids, and with only the host id for helper inference (thread naming, purposes), validates at most 32 environment entries, resolves registration conflicts
 in plugin load order, and sends the winning values to the host. A value may be
 a literal string or a server-relative path that the host expands against its
-authenticated `BB_SERVER_URL`. Contributions override the shell environment and
+authenticated `ROOM_SERVER_URL`. Contributions override the shell environment and
 their values are reported as-is in provider environment events. The resolver
 receives `ExperimentalPluginProviderEnvContext` and returns
 `ExperimentalPluginProviderEnvEntry` values.
@@ -553,7 +569,9 @@ removal. The six policy defaults are 5 minutes/60 seconds/30 seconds/3/
 per-thread/null; nullable retirement and create timeout disable those policies.
 EnvironmentStatus remains provisioning/ready/error/destroyed;
 retiring and teardown are lifecycle phases, not restored statuses. A ready
-worktree whose folder was removed after archiving reports the parked phase.
+worktree whose folder was removed after archiving reports the parked phase,
+restoring while it is rebuilt, and restoreError when that rebuild failed. A
+retiring folder that an automatic removal kept reports why in keepReason.
 Audit availability message ownership, create-time error presentation, the
 interaction between the `requires` floor and provider decisions, and whether
 the current decision timeout is appropriate before stabilizing it.
@@ -1018,7 +1036,7 @@ the server, so no client older than this field is served.
 **Kept experimental (2026-08-22).** a sunset member: its only consumer is the ACP plugin's reader of the deprecated `customAcpAgents` array, and it is deleted with that window (`LEGACY_CUSTOM_AGENTS_REMOVED_IN`). A bare data-directory path does not stabilize.
 
 **What it does.** The server's data directory — the one holding `config.json`,
-`bb.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
+`cloudroom.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
 server derives its data dir from its repo root and instance id
 (`~/.bb-dev/<instance>`), so the ACP plugin's own `~/.bb` fallback made a dev
 server read the production `config.json` while the server read another one.
@@ -1048,11 +1066,11 @@ origin.
 ## `bb.server.experimental_appUrl`
 
 **What it does.** This value gives plugins the operator-configured public app
-URL from `BB_APP_URL`. It is `null` when the operator did not configure that
+URL from `ROOM_APP_URL`. It is `null` when the operator did not configure that
 value. Plugins can read it before the server starts to listen.
 
-**Audit before stabilizing.** Decide whether `BB_EXTERNAL_URL` or the bb
-connect URL should supply this value when `BB_APP_URL` is empty. Confirm that
+**Audit before stabilizing.** Decide whether `ROOM_EXTERNAL_URL` or the bb
+connect URL should supply this value when `ROOM_APP_URL` is empty. Confirm that
 one public URL has clear behavior when a server has several access paths.
 
 ## `bb.server.experimental_claudeSetupToken`
@@ -1071,7 +1089,7 @@ into one server-side runner, then delete this member instead of stabilizing it.
 **Kept experimental (2026-08-22).** the recording entry shape is now consumed by the public testing kit, so it is a de-facto fixture format that must be frozen together with `experimental_readBridgeRecording` / `replayRecording`; the `{ threadId | null }` scope is untested against a multiplexing bridge.
 
 **What it does.** `experimental_recordProviderChildIo` tees a provider
-child's stdio into the bridge record mode (`BB_PROVIDER_BRIDGE_RECORD_DIR`),
+child's stdio into the bridge record mode (`ROOM_PROVIDER_BRIDGE_RECORD_DIR`),
 scoped to the bb thread the child serves. It is a no-op when record mode is
 off, so a bridge calls it unconditionally after `spawn()`.
 `experimental_isProviderBridgeRecording` reports whether record mode is on,
@@ -1161,8 +1179,8 @@ dist-tag and `doctor` parsing) beside them.
 2. **`compareVersions` uses `semver` precedence.** Numeric prerelease
    identifiers compare numerically, text identifiers use ASCII order, and
    build metadata does not affect precedence. Invalid inputs throw
-   `TypeError`. The comparison subpath is bundled into the SDK and plugins;
-   no consumer dependency is required. Confirm the throwing contract before
+   `TypeError`. Our semver port (`@cloudroom/domain/semver`) is bundled into
+   the SDK and plugins; no consumer dependency is required. Confirm the throwing contract before
    stabilization.
 3. **The npm helpers assume a global install.** `probeNpmGlobalPackage` and
    `npmGlobalInstallSource` model one layout (npm's global prefix); pnpm,
@@ -1186,6 +1204,19 @@ fixed names plus a scan of each plugin's `secrets/`, account profiles, and
 preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
+
+## Process limit counters (`experimental_readProcessLimitCounters`, `experimental_describeProcessLimitHits`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** Reads the bridge's Linux cgroup v2 `pids.events` and
+`memory.events` counters. The Claude and Codex bridges read them when their
+CLI starts. When it dies by a signal, the error says whether the process limit
+or the OOM killer stopped processes since (#2432). Empty off Linux, on cgroup
+v1, or when unreadable.
+
+**Audit before stabilizing.** It reads this process's cgroup files and its
+parents' `pids.events.local`, synchronously. It relies on what the kernel
+counts in each file (`pids.events` changed in Linux 6.13), so recheck that on
+new kernels.
 
 ## Presentation builders (`experimental_presentationTitle`, `experimental_presentationDetail`, `experimental_withTitle`, `experimental_presentationFileName`, `experimental_COMPACTION_PRESENTATION`, `experimental_REASONING_PRESENTATION`, `experimental_fileReadPresentation`, `experimental_searchPresentation`, `experimental_webSearchPresentation`, `experimental_webFetchPresentation`, `experimental_planStepsPresentation`, `experimental_toolPresentation`) (`@get-bb/plugin-sdk/provider-bridge`)
 
@@ -1528,7 +1559,7 @@ Before stabilization, audit:
 
 ## `PluginProviderDeclaration.experimental_modelDiscoveryRestart`
 
-Opt-in model-picker recovery. Every ACP agent, Codex, and Pi enable it; other providers remain unchanged. On model discovery failure, the picker offers Restart. The API restarts only that provider's maintenance process and reloads its catalog, without stopping threads or changing credentials. For a provider with workspace-scoped catalogs (Pi, OpenCode, Kilo Code), it also marks the provider's other cached workspace catalogs on that host stale. Experimental until recovery is proven with more providers.
+Opt-in model-picker recovery. Every ACP agent, Codex, Pi, and Claude Code enable it; other providers remain unchanged. On model discovery failure, the picker offers Restart. The API restarts only that provider's maintenance process and reloads its catalog, without stopping threads or changing credentials. For a provider with workspace-scoped catalogs (Pi, OpenCode, Kilo Code), it also marks the provider's other cached workspace catalogs on that host stale. Experimental until recovery is proven with more providers.
 
 ## `bb.providers.register` (`experimental_bridgeOptions`, `experimental_visibility`, and the `experimental_providerBridge` artifact export)
 
@@ -1978,7 +2009,7 @@ component end to end. They persist the same tuple and pass it to
 `bb.sdk.threads.spawn`; neither plugin exposes a parallel catalog RPC.
 
 Implementation: `apps/app/src/components/plugin/PluginProviderModelPicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2022,7 +2053,7 @@ provider directory or implement permission reconciliation. Server-side spawn
 and update validation remains authoritative.
 
 Implementation: `apps/app/src/components/plugin/PluginPermissionModePicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2089,6 +2120,25 @@ bundle loads in the same deferred boot pass as every other plugin's.
    sufficient for the first-party extension kinds before a third party
    relies on a web-only upgrade.
 
+## `experimental_useThreadVoice` (`@get-bb/plugin-sdk/app`)
+
+**What it does.** `experimental_useThreadVoice({ threadId })` lets a plugin's
+own UI record a voice message for a thread outside that thread's message box.
+It uses the box's recorder, saved audio, live words, and quiet retries. The
+plugin draws the controls; `waveform` is the app's own. `send()` sends the text
+as a new message, or queues it while the thread is busy, and never touches the
+thread's draft. Leaving the page mid-recording saves the text to the thread's
+draft instead. Only one recording can have the mic, so `start()` does nothing
+while a message box records. Requires SDK 0.6.59. The Director's row on the
+phone's home is the only consumer.
+
+**Audit before stabilizing.**
+
+1. **Element in a result.** Decide whether `waveform` should be its own
+   component that takes the stream.
+2. **Mic taken.** `start()` is silent when another box records. Decide whether
+   `canStart` should say so.
+
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** zero consumers; items 1 (a newly required create-thread field going missing silently) and 6 (projectless switching) need a consumer to validate.
@@ -2110,7 +2160,7 @@ rule is: the composer owns user selections; the plugin owns filing
 Implementation: the shared workflow is
 `apps/app/src/components/promptbox/NewThreadComposer.tsx`; the SDK adapter is
 `apps/app/src/components/plugin/PluginNewThreadComposer.tsx`, bound in
-`apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+`apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2371,7 +2421,7 @@ structured value out; `reasoningEffort` is `none`, `low`, `medium`, or `high`, w
 service during the factory and lands it when the load commits; the host entry
 implements `experimental_aiServicesHostContract` (`ai.inference.complete`,
 `ai.voice.transcribe`), both carrying `serviceId`. Core routes the user's
-`BB_INFERENCE` / `BB_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
+`ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
 through the generic host RPC call on the primary host; failures ride the result
 (`{ ok: false, code }`) so core's retry/fallback policy stays generic. Ids the
 server serves itself (`openai` transcription, the builtin inference providers)
@@ -2382,10 +2432,14 @@ call. The
 codex plugin is the first registrant (its ChatGPT client moved out of the
 daemon); `GET /system/config` and `bb settings ai-services` list the registered
 options.
+`bb.experimental_aiServices.complete({ prompt, outputSchema, model?, reasoningEffort?, timeoutMs? })`
+(added 2026-11-28, #2803) lets a plugin run the same no-folder helper inference
+for text-only jobs instead of a hidden thread: no tools, hooks, MCP servers,
+project instructions, or saved transcript. `model` defaults to `BB_INFERENCE`.
 
 **Audit before stabilizing.**
 
-1. **Chooser.** Confirm `BB_INFERENCE` / `BB_TRANSCRIPTION` strings stay the
+1. **Chooser.** Confirm `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` strings stay the
    setting, or move to a structured core setting whose options are the
    registered services (a picker needs per-service model lists, which the
    contract does not carry yet).
@@ -2677,6 +2731,36 @@ it opens `component` as a full page for that project, at
 3. **Budget.** Decide a cap, or a submenu, before several plugins add an item.
 4. **Badge.** Free text today. Decide whether it should be a fixed set.
 
+## `app.slots.experimental_codeFenceRenderer` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Draws fenced code blocks of the claimed languages in
+agent replies. Used by Generative UI.
+
+**Audit before stabilizing.** Decide whether a user may pick a plugin when two
+claim one language. Today neither draws it. Decide whether user messages and
+plugin Markdown should draw these blocks too.
+
+## `app.slots.experimental_threadAction`, `experimental_ThreadActionsMenu`, `experimental_ThreadActionsContextMenu`, `experimental_useThreadActions` and `experimental_useThreadActionRegistrations` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Adds items to thread menus, and lets a plugin that
+draws the thread list open our menu. Used by Beside.
+
+**Audit before stabilizing.**
+
+1. **Groups.** Plugin items have one section of their own. BB mixes them with
+   its own items by `group`.
+2. **Our own actions.** The two hooks list only what plugins add, so a plugin's
+   quick-action buttons can't include our Archive or Pin yet.
+3. **Budget.** Decide a cap, or a submenu, before many plugins add items.
+
+## `app.composer.experimental_registerCommand`, `experimental_popups`, `experimental_openPopup` and `experimental_closePopup` (`@get-bb/plugin-sdk/app`)
+
+**Works since 2026-12-26.** Commands that run in the composer with the caret,
+and popups that open beside it. Used by Plain Paste and Follow Up.
+
+**Audit before stabilizing.** Only one popup is open per composer: a second
+plugin's popup replaces the first. Decide whether that needs a rule.
+
 ## `app.slots.experimental_browserToolbarAction` (`@get-bb/plugin-sdk/app`)
 
 **What it does.** Renders a plugin component beside the address bar in each
@@ -2768,6 +2852,13 @@ The unused public process-group kill and platform-check exports were removed.
 Before stabilization, audit command cancellation, inherited environment filtering,
 and portable output handling for host-local plugin commands on every supported OS.
 
+`experimental_copyWithoutLinks` (with `ExperimentalCopySkipReason`,
+`ExperimentalCopyWithoutLinksArgs`, and `ExperimentalCopyWithoutLinksResult`)
+copies a file an agent named from one handle that followed no link and holds the
+file's only name. The worktree plugin uses it for `.worktreeinclude`. Before
+stabilization, audit the macOS target steps that still go by path (no `mkdirat`
+or `renameat` in Node) and Windows, where it falls back to `lstat` checks.
+
 - `PluginEnvironmentProviderCreateContext.experimental_claimPath(path)`: durable,
   asynchronous atomic host/path reservation on the launch row before provider
   mutation; resolves false for competing claims or stale attempts. Claims use
@@ -2775,6 +2866,35 @@ and portable output handling for host-local plugin commands on every supported O
   is released by attachment or completed cancellation cleanup,
   including after failure. Stabilize after restart, cancellation,
   competing checkout, and path-reservation behavior has been audited.
+
+## `bb.sdk.threads.events.list` `experimental_itemKinds` and `experimental_compact`
+
+**What it does.** `experimental_itemKinds` keeps only item events of the listed
+kinds (the `itemKinds` query on `GET /threads/:id/events`). `experimental_compact`
+(`compact=true`) drops item bodies from `item/started` and `item/completed`
+rows: command `aggregatedOutput`, tool and image `result`, web `resultText`
+(set to `null`), reasoning `summary` and `content` (set to `[]`), and file
+change `diff`, which becomes `diffStats: { added, removed }`. Compact reads skip
+retained-output hydration. Paging, `types` and the full default read are
+unchanged. Hosts without it ignore both and return full rows (#3254).
+
+**Audit before stabilizing.**
+
+1. Confirm the body list stays complete when an item kind gains a large field.
+2. Decide whether `diffStats` belongs on stored file changes or only here.
+
+## `bb.sdk.threads.experimental_findByRequestId`
+
+**What it does.** `GET /threads/by-request-id?projectId&requestId` says what a
+spawn's request ID made in a project, without spawning: `created` (with the
+thread), `creating` (a create with it still runs), `deleted` (`threadId` only),
+or `none`. It reads a Local spawn's derived thread ID and a Cloud start's saved
+request ID. Backs `room-cli thread show --request-id` (#3556).
+
+**Audit before stabilizing.**
+
+1. A Cloud thread switched to another agent before it started gets a new start
+   ID, so its first request ID answers `none`; decide whether to keep it.
 
 ## `TimelineOutputPreview.experimental_fullOutputAvailability` (`@get-bb/plugin-sdk`)
 
@@ -2822,8 +2942,7 @@ Columns are not part of the existing preview range contract.
 
 The range uses the existing tab owner and persistence policy. This adds no
 RPC fields, server-daemon messages, file permissions, or new CLI syntax.
-Existing `bb thread open <thread> <path> --line <line>` / SDK thread-open requests
-and plugin file navigation feed the same opener boundary.
+Markdown file links, the file picker, and plugin file navigation feed the same opener boundary.
 
 **Audit before stabilizing.**
 
@@ -2871,7 +2990,7 @@ Machines attach these optional headers to enrollment, HTTP, WebSocket and runtim
 requests. A direct grant omits headers; access providers own credential redemption.
 Core chooses the configured access provider and retains it for the machine. Core persists only
 provider id and grant id per host; credentials travel in bootstrap delivery.
-Direct access reads machineServerUrl with BB_EXTERNAL_URL fallback.
+Direct access reads machineServerUrl with ROOM_EXTERNAL_URL fallback.
 defaultMachineAccess selects a provider; otherwise core uses the first registered
 provider, or direct when none are registered. Access covers account-pool and other
 runtime requests after enrolment. Connect redeems Cloud codes server-side and persists connectMachineId with the
@@ -2917,6 +3036,10 @@ allocations using vendor tags, names or metadata; the callback must never alloca
 Return removed only after cleanup is settled (including no submitted allocation), or
 failed while the allocation is unresolved. Core persists the core cleanup retry deadline
 across sweeps and restarts, including subsequent access release failures.
+Core clears the checkpoint once remove succeeds, so a retry after a later failed
+stage (such as access release) calls this callback instead of removing twice.
+A removal whose provider is disabled shows a failed cleanup naming that provider;
+Forget refuses until it is back, since forgetting still removes provider compute.
 Stabilization requires crash/abort coverage before submission, after submission but
 before checkpoint, eventual vendor discovery, and access-release retry coverage for
 each shipped provider.
@@ -3058,8 +3181,8 @@ default. Explicit branch inputs still pass to the concrete provider.
 ## Experimental host SDK machine operations
 
 New host methods are experimental_create, experimental_getEnrollmentCommand,
-experimental_listProviders, experimental_suspend, experimental_resume and
-experimental_retryCleanup. There are no unprefixed aliases. Creation returns a
+experimental_listProviders, experimental_suspend, experimental_resume,
+experimental_retryCleanup and experimental_forget. There are no unprefixed aliases. Creation returns a
 reserved host immediately when `wait: false`; otherwise it polls that host until
 active. The enrollment-command method exists for the manual setup UI and CLI and
 returns a credential only while that host is creating.

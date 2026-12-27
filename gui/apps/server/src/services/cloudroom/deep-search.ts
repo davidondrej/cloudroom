@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { listThreadsWithPendingInteractionState } from "@cloudroom/db";
+import { ensureDataTempDir } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { providerLoginEnvironment } from "../hosts/host-environment.js";
@@ -12,12 +12,16 @@ import { claudeBinary } from "./claude-token.js";
 
 const TIMEOUT_MS = 3 * 60_000;
 const SCHEMA = { type: "object", properties: { threadIds: { type: "array", items: { type: "string" }, maxItems: 5 } }, required: ["threadIds"], additionalProperties: false };
+const PROMPT_ONLY_ENV = {
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+} as const;
 /** Locked down like the app's other Claude helper (plugins/provider-claude-code/src/ai-inference.ts): Bash only, only these
  *  read-only commands, everything else denied, and none of the user's settings, hooks, MCP servers or saved sessions. */
 const ARGS = [
   "-p", "--model", "claude-sonnet-5-5", "--effort", "high", "--no-session-persistence",
   "--tools", "Bash", "--allowedTools", ...["search", "list", "show", "history"].map((command) => `Bash(room-cli thread ${command}:*)`),
-  "--permission-mode", "dontAsk", "--setting-sources", "project", "--settings", JSON.stringify({ disableAllHooks: true }),
+  "--permission-mode", "dontAsk", "--setting-sources", "project", "--settings", JSON.stringify({ disableAllHooks: true, env: PROMPT_ONLY_ENV }),
   "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-chrome",
   "--output-format", "stream-json", "--verbose", "--json-schema", JSON.stringify(SCHEMA),
 ];
@@ -36,10 +40,14 @@ export async function deepSearch(deps: AppDeps, query: string, signal: AbortSign
   current = run;
   const stop = () => run.abort();
   signal.addEventListener("abort", stop, { once: true });
-  // An empty folder as the project: no project settings or CLAUDE.md to load.
-  const cwd = mkdtempSync(join(tmpdir(), "cloudroom-deep-search-"));
+  // An empty folder inside <dataDir>/.cloudroom-tmp (never os.tmpdir(), which sandboxed agents can write):
+  // no project settings or CLAUDE.md can be planted before unsandboxed Claude starts.
+  let cwd: string | null = null;
   try {
-    const { code, result, stderr } = await runClaude(claude, prompt(query), cwd, await claudeEnv(deps), run.signal);
+    const env = await claudeEnv(deps);
+    if (run.signal.aborted) return [];
+    cwd = mkdtempSync(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-deep-search-"));
+    const { code, result, stderr } = await runClaude(claude, prompt(query), cwd, env, run.signal);
     if (run.signal.aborted) return [];
     const ids = result?.is_error ? null : result?.structured_output?.threadIds;
     if (!Array.isArray(ids)) {
@@ -52,7 +60,7 @@ export async function deepSearch(deps: AppDeps, query: string, signal: AbortSign
   } finally {
     signal.removeEventListener("abort", stop);
     if (current === run) current = null;
-    rmSync(cwd, { recursive: true, force: true });
+    if (cwd) rmSync(cwd, { recursive: true, force: true });
   }
 }
 
@@ -72,6 +80,7 @@ async function claudeEnv(deps: AppDeps): Promise<NodeJS.ProcessEnv> {
   }
   delete env.CLAUDECODE;
   delete env.CLAUDE_AGENT_SDK_CLIENT_APP;
+  Object.assign(env, PROMPT_ONLY_ENV);
   const cli = process.env.ROOM_CLI;
   if (cli) env.PATH = `${dirname(cli)}${delimiter}${env.PATH ?? ""}`;
   return env;

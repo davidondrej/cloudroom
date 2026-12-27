@@ -1,5 +1,5 @@
-import type { AvailableModel } from "./provider-types.js";
-import type { ReasoningLevel } from "./shared-types.js";
+import type { AvailableModel } from "./providers.js";
+import type { ReasoningLevel } from "./prompts.js";
 
 /** Claude and Codex models of about the same level, newest per level (docs/scopes/loop-fallback.md). */
 export const MODEL_LEVELS: readonly {
@@ -61,6 +61,23 @@ export function sameLevelModel(
   if (!toCodex) return level.claudeModel;
   if (!availableModels) return level.codexModel;
   return newestModel(availableModels.map(({ model }) => model), level.codex);
+}
+
+const FAMILY = /^(?:(?:gpt|gemini)-\d+(?:\.\d+)*-([a-z]+)|claude-([a-z]+)-\d+(?:-\d{1,2})?(?:-\d{8})?|([a-z]+))(\[1m\])?$/;
+
+/** The model a pick runs as (ADR 20261214-222358). A bare family ("astra") is the newest of it the harness lists. A
+ *  followed version (a loop's, unless pinned) moves only up, to a newer one of its family in the same context size:
+ *  catalogs leave out models that still run (claude-opus-5-5), so a missing one is never a reason to go down. Any
+ *  other pick, an unknown family, or one the list lacks stays as it is. */
+export function followModel(model: string, listed: readonly string[], follow = false): string {
+  const match = FAMILY.exec(model);
+  const family = match?.[1] ?? match?.[2] ?? match?.[3];
+  if (!family) return model;
+  const sized = match?.[4] ? listed.filter((id) => id.endsWith("[1m]")) : listed;
+  if (match?.[3]) return newestModel(sized, family) ?? model;
+  if (!follow) return model;
+  const newest = newestModel(listed.filter((id) => id.endsWith("[1m]") === Boolean(match?.[4])), family);
+  return newest && newestModel([model, newest], family) === newest ? newest : model;
 }
 
 /** The newest model of a family ("astra", "opus", "neon") in a harness's own list: gpt-6.2-astra beats gpt-6-astra, and a 1M twin wins a tie. */

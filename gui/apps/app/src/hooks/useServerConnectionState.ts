@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { wsManager, type WebSocketConnectionState } from "@/lib/ws";
+import { wsManager, type WebSocketConnectionState } from "@/lib/net/socket";
 
 type StoreChangeCallback = () => void;
 

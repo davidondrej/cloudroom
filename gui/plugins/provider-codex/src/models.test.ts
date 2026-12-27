@@ -21,7 +21,7 @@ describe("mapBbReasoningLevelToCodex", () => {
 });
 
 describe("parseModelsResponse", () => {
-  it("parses a live-shaped Codex payload with max and ultra", () => {
+  it("parses a live-shaped Codex payload with Persistent only on Astra", () => {
     const models = parseModelsResponse({
       data: [
         {
@@ -39,9 +39,9 @@ describe("parseModelsResponse", () => {
           isDefault: true,
         },
         {
-          id: "gpt-5.6-sol",
-          model: "gpt-5.6-sol",
-          displayName: "GPT-5.6-Sol",
+          id: "gpt-6.3-astra",
+          model: "gpt-6.3-astra",
+          displayName: "GPT-6.3-Astra",
           description: "Latest frontier",
           supportedReasoningEfforts: [
             { reasoningEffort: "low", description: "Low" },
@@ -53,6 +53,7 @@ describe("parseModelsResponse", () => {
               reasoningEffort: "ultra",
               description: "Maximum with delegation",
             },
+            { reasoningEffort: "persistent", description: "Keep working" },
           ],
           defaultReasoningEffort: "low",
           isDefault: false,
@@ -63,8 +64,11 @@ describe("parseModelsResponse", () => {
     expect(models).toHaveLength(2);
     expect(models[0]?.id).toBe("gpt-5.5");
     expect(
+      models[0]?.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+    ).not.toContain("persistent");
+    expect(
       models[1]?.supportedReasoningEfforts.map((e) => e.reasoningEffort),
-    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
     expect(models[1]?.defaultReasoningEffort).toBe("low");
   });
 

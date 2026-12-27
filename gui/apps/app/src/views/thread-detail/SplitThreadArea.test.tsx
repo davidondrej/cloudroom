@@ -23,15 +23,17 @@ import {
   dimInactiveSplitsAtom,
   maximizedPaneIdAtom,
   splitLayoutAtom,
-} from "@/lib/split-layout/atoms";
-import { wsManager } from "@/lib/ws";
+  warmDirectorThreadAtom,
+} from "@/lib/split/state";
+import { wsManager } from "@/lib/net/socket";
 import {
   listPanes,
   movePane,
   serializeSplitLayout,
   SPLIT_LAYOUT_STORAGE_KEY,
-} from "@/lib/split-layout";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+  splitPane,
+} from "@/lib/split/layout";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
 import { MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS } from "@/lib/room-desktop";
@@ -39,14 +41,14 @@ import { resourceRouteLabelAtom } from "@/components/layout/resourceRouteLabelAt
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   usePluginComposerHost,
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { PaneContext, usePaneSecondaryPanelRegistration } from "./PaneContext";
 import { SplitThreadArea } from "./SplitThreadArea";
-import { applyThreadOpenToLayout } from "./splitThreadNavigation";
+import { createSinglePaneLayout } from "./splitThreadNavigation";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 const threadStore = vi.hoisted(
@@ -141,7 +143,7 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   useIndexedAppCommandHandlers: () => undefined,
 }));
 
-vi.mock("react-resizable-panels", async () => {
+vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async () => {
   const React = await import("react");
   const PanelGroup = React.forwardRef<
     {
@@ -202,7 +204,12 @@ vi.mock("react-resizable-panels", async () => {
       {children}
     </div>
   );
-  return { Panel, PanelGroup, PanelResizeHandle };
+  return {
+    Panel,
+    PanelGroup,
+    PanelResizeHandle,
+    disableGlobalCursorStyles: vi.fn(),
+  };
 });
 
 vi.mock("@/components/ui/sidebar.js", () => ({
@@ -414,19 +421,17 @@ function twoPaneLayout(
 }
 
 function eightPaneThreadLayout(): SplitLayout {
-  let layout: SplitLayout | null = null;
-  for (let index = 0; index < 8; index += 1) {
-    layout = applyThreadOpenToLayout(
+  let layout = createSinglePaneLayout({
+    projectId: PERSONAL_PROJECT_ID,
+    threadId: "thr-a",
+  });
+  for (let index = 1; index < 8; index += 1) {
+    layout = splitPane(
       layout,
-      {
-        projectId: PERSONAL_PROJECT_ID,
-        threadId: `thr-${String.fromCharCode(97 + index)}`,
-      },
-      index === 0 ? "replace" : "right",
+      layout.focusedPaneId,
+      "right",
+      threadContent(`thr-${String.fromCharCode(97 + index)}`),
     );
-  }
-  if (layout === null) {
-    throw new Error("Expected eight-pane layout");
   }
   return layout;
 }
@@ -928,7 +933,7 @@ describe("SplitThreadArea", () => {
     expect(store.get(splitLayoutAtom)?.focusedPaneId).toBe("pane-1");
   });
 
-  it("carries maximization through focus, CLI-style open, and pane move", async () => {
+  it("carries maximization through focus, split open, and pane move", async () => {
     const store = renderSplitArea({
       path: threadPath("thr-a"),
       layout: twoPaneLayout("pane-1"),
@@ -939,10 +944,13 @@ describe("SplitThreadArea", () => {
     expect(commandHandlers.get("pane.focus.next")?.()).toBe(true);
     await waitFor(() => expect(store.get(maximizedPaneIdAtom)).toBe("pane-2"));
 
-    const opened = applyThreadOpenToLayout(
-      store.get(splitLayoutAtom),
-      { projectId: PERSONAL_PROJECT_ID, threadId: "thr-c" },
+    const current = store.get(splitLayoutAtom);
+    if (current === null) throw new Error("Expected split layout");
+    const opened = splitPane(
+      current,
+      current.focusedPaneId,
       "right",
+      threadContent("thr-c"),
     );
     store.set(splitLayoutAtom, opened);
     await waitFor(() => expect(store.get(maximizedPaneIdAtom)).toBe("pane-3"));
@@ -2294,5 +2302,120 @@ describe("SplitThreadArea", () => {
         threadPath("thr-a"),
       );
     });
+  });
+
+  it("keeps up to 2 single-pane threads alive via Activity and evicts the LRU thread when idle", async () => {
+    function NavHarness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <SplitThreadArea />
+          {["thr-2", "thr-3"].map((id) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`go-${id}`}
+              onClick={() => navigate(threadPath(id))}
+            >
+              {id}
+            </button>
+          ))}
+        </>
+      );
+    }
+    const store = createStore();
+    render(
+      <TooltipProvider delayDuration={0}>
+        <JotaiProvider store={store}>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[threadPath("thr-1")]}>
+              <NavHarness />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </JotaiProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByTestId("pane-thr-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("go-thr-2"));
+    expect(await screen.findByTestId("pane-thr-2")).toBeTruthy();
+
+    expect(screen.getByTestId("pane-thr-1").style.display).toBe("none");
+    expect(screen.getByTestId("pane-thr-2").style.display).toBe("");
+
+    fireEvent.click(screen.getByTestId("go-thr-3"));
+    expect(await screen.findByTestId("pane-thr-3")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    });
+    expect(screen.getByTestId("pane-thr-2").style.display).toBe("none");
+    expect(screen.getByTestId("pane-thr-3").style.display).toBe("");
+  });
+
+  it("pins the warmed Director thread outside the 2-thread LRU and drops it cleanly when unpinned", async () => {
+    function NavHarness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <SplitThreadArea />
+          {["thr-2", "thr-3", "thr-dir"].map((id) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`go-${id}`}
+              onClick={() => navigate(threadPath(id))}
+            >
+              {id}
+            </button>
+          ))}
+        </>
+      );
+    }
+    const store = createStore();
+    store.set(warmDirectorThreadAtom, {
+      projectId: PERSONAL_PROJECT_ID,
+      threadId: "thr-dir",
+    });
+    render(
+      <TooltipProvider delayDuration={0}>
+        <JotaiProvider store={store}>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[threadPath("thr-1")]}>
+              <NavHarness />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </JotaiProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByTestId("pane-thr-1")).toBeTruthy();
+    expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
+
+    for (const id of ["thr-2", "thr-3"]) {
+      fireEvent.click(screen.getByTestId(`go-${id}`));
+      expect(await screen.findByTestId(`pane-${id}`)).toBeTruthy();
+    }
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    });
+    expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
+
+    fireEvent.click(screen.getByTestId("go-thr-dir"));
+    expect((await screen.findByTestId("pane-thr-dir")).style.display).toBe("");
+    for (const id of ["thr-2", "thr-3"]) {
+      expect(screen.getByTestId(`pane-${id}`).style.display).toBe("none");
+    }
+
+    fireEvent.click(screen.getByTestId("go-thr-3"));
+    expect((await screen.findByTestId("pane-thr-3")).style.display).toBe("");
+    act(() => {
+      store.set(warmDirectorThreadAtom, null);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-dir")).toBeNull();
+    });
+    expect(screen.getByTestId("pane-thr-2").style.display).toBe("none");
   });
 });

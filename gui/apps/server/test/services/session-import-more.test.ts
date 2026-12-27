@@ -1,23 +1,42 @@
 import Database from "better-sqlite3";
-import { existsSync } from "node:fs";
+import fs, { existsSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
-import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listProjectSourcesByProjectIds } from "@cloudroom/db";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions } from "../../src/services/cloudroom/session-import.js";
+import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listEvents, listProjectSourcesByProjectIds } from "@cloudroom/db";
+import { turnScope } from "@cloudroom/domain";
+import { groupHostDaemonEvents, type HostDaemonEventEnvelope } from "@cloudroom/host-daemon-contract";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
+import { antigravitySessions } from "../../src/services/cloudroom/session-import-agents.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
+import { switchThreadHarness } from "../../src/services/threads/thread-harness-switch.js";
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
-import { threadMessages } from "../../src/services/threads/thread-transcript.js";
-import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
+import { pendingHarnessSwitchSeed, threadMessages } from "../../src/services/threads/thread-transcript.js";
+import { internalAuthHeaders, reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
+import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { textInput } from "../helpers/prompt-input.js";
-import { seedHostSession } from "../helpers/seed.js";
+import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
+function stubHome(home: string) {
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+}
+
+beforeEach(async () => {
+  const home = await mkdtemp(join(tmpdir(), "import-home-"));
+  stubHome(home);
+  for (const name of ["ANTIGRAVITY_CLI_DIR", "OPENCODE_DATA_DIR", "OPENCODE_DB", "CURSOR_USER_DIR", "CURSOR_CONFIG_DIR", "CONDUCTOR_APP_DIR"]) {
+    vi.stubEnv(name, join(home, name));
+  }
+});
 afterEach(() => vi.unstubAllEnvs());
 
 async function fixtures() {
@@ -27,7 +46,7 @@ async function fixtures() {
   for (const dir of [project, piDir, join(root, "hermes"), join(root, "hermes-project"), join(root, "claude-project"), join(root, "claude", "projects", "-claude-project")]) {
     await mkdir(dir, { recursive: true });
   }
-  for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["BB_PI_BRIDGE_SESSION_DIR", "pi-bridge"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
+  for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["ROOM_PI_BRIDGE_SESSION_DIR", "pi-bridge"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
     vi.stubEnv(name!, join(root, value!));
   }
   const at = (second: number) => `2026-10-01T10:00:0${second}.000Z`;
@@ -53,6 +72,12 @@ async function fixtures() {
   await writeFile(join(root, "claude", "projects", "-claude-project", "claude-plan.jsonl"), [
     { type: "user", origin: { kind: "auto-continuation" }, entrypoint: "claude-desktop", cwd: join(root, "claude-project"), timestamp: at(1), message: { role: "user", content: "Implement the following plan:\n\nShip it" } },
     { type: "assistant", timestamp: at(2), message: { model: "claude-test", content: [{ type: "text", text: "Shipped." }] } },
+  ].map((line) => JSON.stringify(line)).join("\n"));
+  // Another session started this Desktop chat; the user's words came in while Claude was busy, as a queued attachment (#2314).
+  await writeFile(join(root, "claude", "projects", "-claude-project", "claude-queued.jsonl"), [
+    { type: "user", origin: { kind: "peer", from: "lead" }, entrypoint: "claude-desktop", cwd: join(root, "claude-project"), timestamp: at(1), message: { role: "user", content: "Review the plan" } },
+    { type: "attachment", attachment: { type: "queued_command", prompt: "Also check pricing", commandMode: "prompt", origin: { kind: "human" } }, timestamp: at(2) },
+    { type: "assistant", timestamp: at(3), message: { model: "claude-test", content: [{ type: "text", text: "Pricing checked." }] } },
   ].map((line) => JSON.stringify(line)).join("\n"));
   await writeFile(join(piDir, "2026-09-01_pi-old.jsonl"), [
     { type: "session", id: "pi-old", timestamp: at(0), cwd: project },
@@ -325,6 +350,7 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
         ["codex", "0199a000-0000-7000-8000-00000000000e", "Response-only Codex question", project],
         ["claude-code", "claude-1", "Refactor the API", join(root, "claude-project")],
         ["claude-code", "claude-plan", "Implement the following plan:", join(root, "claude-project")],
+        ["claude-code", "claude-queued", "Also check pricing", join(root, "claude-project")],
         ["acp-hermes-agent", "h-cli", "Deploy plan", join(root, "hermes-project")],
         ["acp-hermes-agent", "h-telegram", "Hi from Telegram", homedir()],
         ["pi", "pi-1", "Login fix", project],
@@ -334,6 +360,7 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       const result = await importAll(harness, host.id, [
         { harness: "claude-code", id: "claude-1" },
         { harness: "claude-code", id: "claude-plan" },
+        { harness: "claude-code", id: "claude-queued" },
         { harness: "codex", id: "0199a000-0000-7000-8000-00000000000c" },
         { harness: "codex", id: "0199a000-0000-7000-8000-00000000000d" },
         { harness: "codex", id: "0199a000-0000-7000-8000-00000000000e" },
@@ -350,6 +377,7 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect(claude.startFork).toEqual({ sourceProviderThreadId: "claude-1" });
       expect(claude.sent).toBe("What's next?");
       expect(threadMessages(harness.deps.db, threadId("claude-plan"))).toEqual([{ role: "user", text: "Implement the following plan:\n\nShip it" }, { role: "agent", text: "Shipped." }]);
+      expect(threadMessages(harness.deps.db, threadId("claude-queued"))).toEqual([{ role: "user", text: "Also check pricing" }, { role: "agent", text: "Pricing checked." }]);
 
       expect(threadMessages(harness.deps.db, threadId("0199a000-0000-7000-8000-00000000000c"))).toEqual([
         { role: "user", text: "Compressed Codex question" },
@@ -415,6 +443,32 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("imports a Codex chat whose only user lines are setup context, keeping its replies (#3345)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-codex-replies-"));
+    const codexDir = join(root, "codex", "sessions");
+    await mkdir(codexDir, { recursive: true });
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
+      vi.stubEnv(name!, join(root, value!));
+    }
+    const id = "0199a000-0000-7000-8000-00000000000f";
+    const message = (role: string, text: string) => ({ type: "response_item", payload: { type: "message", role, content: [{ type: "input_text", text }] } });
+    await writeFile(join(codexDir, `rollout-2026-10-01T10-00-00-${id}.jsonl`), [
+      { type: "session_meta", payload: { id, cwd: root, source: "vscode", originator: "Codex Desktop" } },
+      { type: "event_msg", payload: { type: "task_started" } },
+      { type: "turn_context", payload: { model: "gpt-test" } },
+      message("user", "<user_instructions>\nSetup\n</user_instructions>"),
+      message("user", "<environment_context>\n  <cwd>/project</cwd>\n</environment_context>"),
+      ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => message("assistant", `Reply ${n}`)),
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-replies" });
+      expect((await listNativeSessions(harness.deps)).map((session) => session.id)).toEqual([id]);
+      const result = await importAll(harness, host.id, [{ harness: "codex", id }]);
+      expect(result.skipped).toEqual([]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ role: "agent", text: `Reply ${n}` })));
+    });
+  }, 60_000);
+
   it("ignores null Claude message content parts", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-claude-null-"));
     const project = join(root, "project");
@@ -434,6 +488,124 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       const result = await importAll(harness, host.id, [{ harness: "claude-code", id: "claude-null" }]);
       expect(result.skipped).toEqual([]);
       expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([{ role: "user", text: "Keep this message" }, { role: "agent", text: "Keep this reply" }]);
+    });
+  });
+
+  it("lists a Claude Desktop chat whose first message is over 4 MB, such as a pasted image (#2314)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-claude-big-"));
+    const claudeDir = join(root, "claude", "projects", "C--Users-me-proj");
+    await mkdir(claudeDir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(5 * 1024 * 1024) } };
+    await writeFile(join(claudeDir, "claude-big.jsonl"), [
+      { type: "queue-operation", operation: "enqueue", timestamp: "2026-12-01T10:00:00.000Z" },
+      { type: "user", origin: { kind: "human" }, entrypoint: "claude-desktop", cwd: "C:\\Users\\me\\proj", timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: [image, { type: "text", text: "Fix this header" }] } },
+    ].map((line) => JSON.stringify(line)).join("\r\n"));
+    await withTestHarness(async (harness) => {
+      expect((await listNativeSessions(harness.deps)).map(({ id, title, cwd }) => [id, title, cwd])).toEqual([["claude-big", "Fix this header", "C:\\Users\\me\\proj"]]);
+    });
+  });
+
+  it("lists a Claude Desktop chat moved to another folder under the folder it now lives in (#4690)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-claude-moved-"));
+    const scratch = join(root, "scratch"), real = join(root, "real"), claudeDir = join(root, "claude", "projects", real.replace(/[^a-zA-Z0-9]/g, "-"));
+    for (const dir of [scratch, real, claudeDir]) await mkdir(dir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    const reply = { type: "assistant", message: { model: "claude-test", content: [{ type: "text", text: "Done." }] } };
+    await writeFile(join(claudeDir, "claude-moved.jsonl"), [
+      { type: "user", cwd: scratch, message: { role: "user", content: "Start here" } }, { ...reply, cwd: scratch },
+      { type: "user", cwd: real, message: { role: "user", content: "Now in the real project" } }, { ...reply, cwd: real },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", real]]);
+      // A folder Claude can't enter (root and Windows ignore mode 000): keep the first cwd, as before.
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        await chmod(real, 0o000);
+        expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", scratch]]);
+        await chmod(real, 0o755);
+      }
+      // A file where the new folder was: keep the first cwd, as before.
+      await rm(real, { recursive: true });
+      await writeFile(real, "");
+      expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", scratch]]);
+    });
+  });
+
+  it("finds a Claude Desktop chat's folder where Windows Claude Desktop moved it, only when exactly one matches (#2314)", () => {
+    const env = { APPDATA: "C:\\Users\\me\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, base = "C:\\Users\\me\\AppData\\Local\\Claude-Data";
+    const fs = (pkgs: string[], dirs: string[], files: string[] = []) => ({
+      stat: (path: string) => {
+        if (dirs.includes(path)) return statSync(import.meta.dirname);
+        if (files.includes(path)) return statSync(import.meta.filename);
+        return undefined;
+      },
+      list: (dir: string) => (dir === base ? pkgs : []),
+    });
+    const old = "c:/users/me/appdata/roaming/claude/scratch/abc", moved = (pkg: string) => `${base}\\${pkg}\\scratch\\abc`;
+    expect(movedClaudeFolder(old, "win32", env, fs(["pkg", "other"], [moved("pkg")]))).toBe(moved("pkg"));
+    const collision = fs(
+      ["pkg", "other"],
+      [moved("pkg")],
+      [old, moved("other")],
+    );
+    expect(movedClaudeFolder(old, "win32", env, collision)).toBe(moved("pkg"));
+    const fileOnly = fs(["pkg"], [], [moved("pkg")]);
+    expect(movedClaudeFolder(old, "win32", env, fileOnly)).toBe(old);
+    const unreadable = {
+      ...fileOnly,
+      stat: () => {
+        throw new Error("EACCES");
+      },
+    };
+    expect(movedClaudeFolder(old, "win32", env, unreadable)).toBe(old);
+    for (const [cwd, packages, existing, platform] of [
+      [old, ["pkg", "other"], [moved("pkg"), moved("other")], "win32"],
+      [old, ["pkg"], [], "win32"],
+      [old, ["pkg"], [old, moved("pkg")], "win32"],
+      ["C:\\Users\\me\\AppData\\Roaming\\Claude\\..\\Code\\abc", ["pkg"], [`${base}\\Code\\abc`], "win32"],
+      ["C:\\Users\\me\\AppData\\Roaming\\Claude-Old\\scratch\\abc", ["pkg"], [moved("pkg")], "win32"],
+      [old, ["pkg"], [moved("pkg")], "darwin"],
+    ] as [string, string[], string[], NodeJS.Platform][]) expect(movedClaudeFolder(cwd, platform, env, fs(packages, existing))).toBe(cwd);
+  });
+
+  it("names the chats it leaves out: one by one when a person may expect them, else a count per reason (#2314)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-left-out-"));
+    const claudeDir = join(root, "claude", "projects", "p"), codexDir = join(root, "codex", "sessions");
+    for (const dir of [claudeDir, codexDir]) await mkdir(dir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    const reply = { type: "assistant", timestamp: "2026-12-01T10:00:01.000Z", message: { model: "claude-test", content: [{ type: "text", text: "Done." }] } };
+    const chats: Record<string, object[]> = {
+      "slash-only": [{ type: "user", cwd: root, message: { content: "<command-name>/review</command-name>" } }, reply, { type: "custom-title", customTitle: "2. COO" }],
+      "model-only": [{ type: "user", cwd: root, message: { content: "<command-name>/model</command-name>" } }],
+      "sdk": [{ type: "user", entrypoint: "sdk-ts", cwd: root, message: { content: "From a script" } }, reply],
+      "side": [{ type: "user", isSidechain: true, cwd: root, message: { content: "Subtask" } }, reply],
+      "agent-old": [{ type: "user", cwd: root, message: { content: "Old subagent" } }, reply],
+      // Claude's own session-list summary run, with no metadata to tell it apart (#3844).
+      "summary": [{ type: "user", entrypoint: "claude-desktop", cwd: root, message: { content: "Context: This summary will be shown in a list to help users and Claude choose which chat to open.\n\nSummarize the chat." } }, reply],
+      // A Cloudroom thread that only ran /review is already in Cloudroom, not skipped, even kept under two folders.
+      "own-review": [{ type: "user", cwd: root, message: { content: "<command-name>/review</command-name>" } }, reply],
+      "alias": [{ type: "user", cwd: root, message: { content: "Typed once" } }, reply],
+    };
+    for (const [id, lines] of Object.entries(chats)) await writeFile(join(claudeDir, `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n"));
+    // Claude's alias copies: a newer one without the typed message still lists the chat once, never also as skipped.
+    await mkdir(join(root, "claude", "projects", "p-alias"));
+    await writeFile(join(root, "claude", "projects", "p-alias", "own-review.jsonl"), await readFile(join(claudeDir, "own-review.jsonl")));
+    await writeFile(join(root, "claude", "projects", "p-alias", "alias.jsonl"), [{ type: "user", cwd: root, message: { content: "<command-name>/compact</command-name>" } }, { ...reply, timestamp: "2026-12-02T10:00:00.000Z" }].map((line) => JSON.stringify(line)).join("\n"));
+    await writeFile(join(codexDir, "rollout-2026-12-01T10-00-00-0199a000-0000-7000-8000-0000000000aa.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "0199a000-0000-7000-8000-0000000000aa", cwd: root, source: "exec" } }));
+    await writeFile(join(codexDir, "rollout-2026-12-01T10-00-00-0199a000-0000-7000-8000-0000000000bb.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "0199a000-0000-7000-8000-0000000000bb", cwd: root, source: "cli" } }));
+    await withTestHarness(async (harness) => {
+      seedTurnStarted(harness.deps, { threadId: seedThreadFixture(harness).thread.id, turnId: "t1", providerThreadId: "own-review" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect((await listNativeSessions(harness.deps, undefined, left)).map(({ id, title }) => [id, title])).toEqual([["alias", "Typed once"]]);
+      expect(left.skipped).toEqual([{ harness: "claude-code", id: "slash-only", title: "2. COO", reason: "No message typed by a person, only slash commands, images, or messages from other agents or apps.", updatedAt: Date.parse(reply.timestamp) }]);
+      expect(left.leftOut.map(({ harness: app, reason, count }) => [app, reason, count]).sort()).toEqual([
+        ["claude-code", "already in Cloudroom", 1], ["claude-code", "from subagents", 2], ["claude-code", "run by a script or another app, Cloudroom included", 1], ["claude-code", "that summarize other chats", 1],
+        ["claude-code", "with no messages", 1], ["codex", "run by a script or another app, Cloudroom included", 1], ["codex", "with no messages", 1],
+      ]);
     });
   });
 
@@ -492,7 +664,66 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect(cursor.sent).toContain("Renamed it.");
       expect(cursor.sent).not.toContain("SYSTEM_TEXT");
 
-      expect(await listNativeSessions(harness.deps)).toEqual([]);
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect(await listNativeSessions(harness.deps, undefined, left)).toEqual([]);
+      expect(left.leftOut.map(({ harness: app, reason, count }) => [app, reason, count]).sort()).toEqual([
+        // Codex chats the T3 import brought over count as already in Cloudroom, not as T3 Code's.
+        ["claude-code", "run by a script or another app, Cloudroom included", 2], ["codex", "already in Cloudroom", 3], ["codex", "listed under T3 Code or Conductor", 2], ["t3code", "already in Cloudroom", 7],
+      ]);
+    });
+  }, 60_000);
+
+  it("reads T3 Code's older state.sqlite, and reports an unreadable database instead of an empty list", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-t3-legacy-"));
+    const project = join(root, "project");
+    const codexDir = join(root, "codex", "sessions", "2026", "10", "01");
+    for (const dir of [project, codexDir, join(root, "t3", "userdata")]) await mkdir(dir, { recursive: true });
+    for (const name of ["CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "HERMES_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    vi.stubEnv("T3CODE_HOME", join(root, "t3"));
+    const codexId = "0199a000-0000-7000-8000-0000000000a1";
+    await writeFile(join(codexDir, `rollout-2026-10-01T10-00-00-${codexId}.jsonl`), [
+      { type: "session_meta", payload: { id: codexId, cwd: project, source: "vscode", originator: "T3 Code" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Native Codex text" }] } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    const db = new Database(join(root, "t3", "userdata", "state.sqlite"));
+    db.exec(`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, worktree_path TEXT, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE provider_session_runtime (thread_id TEXT PRIMARY KEY, provider_name TEXT NOT NULL, resume_cursor_json TEXT);`);
+    db.prepare("INSERT INTO projection_projects VALUES ('p1', ?, NULL)").run(project);
+    const thread = db.prepare("INSERT INTO projection_threads VALUES (?, 'p1', ?, NULL, '2026-10-01T10:00:00.000Z', ?)");
+    const message = db.prepare("INSERT INTO projection_thread_messages VALUES (?, ?, ?, ?, ?)");
+    thread.run("old-codex", "Old chat", null);
+    message.run("m0", "old-codex", "user", "Old question", "2026-10-01T10:00:00.000Z");
+    message.run("m1", "old-codex", "assistant", "Old answer", "2026-10-01T10:00:01.000Z");
+    db.prepare("INSERT INTO provider_session_runtime VALUES ('old-codex', 'codex', ?)").run(JSON.stringify({ threadId: codexId }));
+    thread.run("old-deleted", "Deleted", "2026-10-02T00:00:00.000Z");
+    message.run("m2", "old-deleted", "user", "Gone", "2026-10-01T10:00:00.000Z");
+    db.close();
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-t3-legacy" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect((await listNativeSessions(harness.deps, undefined, left)).map(({ harness: app, id, title, cwd }) => [app, id, title, cwd])).toEqual([["t3code", "old-codex", "Old chat", project]]);
+      expect(left.t3Error).toBeUndefined();
+      expect(left.leftOut).toContainEqual({ harness: "codex", reason: "listed under T3 Code or Conductor", count: 1 });
+
+      // A damaged newer database wins over the old copy, and its failure shows instead of an empty T3 list.
+      await writeFile(join(root, "t3", "userdata", "statev2.sqlite"), "not a database");
+      const broken: LeftOut = { skipped: [], leftOut: [] };
+      expect(await listNativeSessions(harness.deps, undefined, broken)).toEqual([]);
+      expect(broken.t3Error).toBe("Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.");
+      expect(broken.leftOut).toContainEqual({ harness: "codex", reason: "from T3 Code while its database is unreadable", count: 1 });
+      const result = await importAll(harness, host.id, [{ harness: "t3code", id: "old-codex" }]);
+      expect(result.skipped.map(({ reason }) => reason)).toEqual([broken.t3Error]);
+
+      await rm(join(root, "t3", "userdata", "statev2.sqlite"));
+      const legacy = await importAll(harness, host.id, [{ harness: "t3code", id: "old-codex" }]);
+      expect(legacy.skipped).toEqual([]);
+      const threadId = legacy.imported[0]!.threadId;
+      expect(getThread(harness.deps.db, threadId)!.providerId).toBe("codex");
+      expect(pendingImportFork(harness.deps.db, threadId)).toEqual({ sourceProviderThreadId: codexId });
+      expect(threadMessages(harness.deps.db, threadId)).toEqual([{ role: "user", text: "Old question" }, { role: "agent", text: "Old answer" }]);
     });
   }, 60_000);
 
@@ -614,7 +845,7 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     const root = await mkdtemp(join(tmpdir(), "import-dates-"));
     await mkdir(join(root, "claude", "projects", "p"), { recursive: true });
     await mkdir(join(root, "claude", "projects", "p-alias"), { recursive: true });
-    for (const name of ["PI_CODING_AGENT_DIR", "BB_PI_BRIDGE_SESSION_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name === "CLAUDE_CONFIG_DIR" ? "claude" : name));
+    for (const name of ["PI_CODING_AGENT_DIR", "ROOM_PI_BRIDGE_SESSION_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name === "CLAUDE_CONFIG_DIR" ? "claude" : name));
     const at = (month: number, minute: number) => `2026-0${month}-01T10:0${minute}:00.000Z`;
     for (const month of [1, 2, 3]) {
       await writeFile(join(root, "claude", "projects", "p", `chat-${month}.jsonl`), [{ type: "user", cwd: root, timestamp: at(month, 0), message: { role: "user", content: `Chat ${month}` } },
@@ -625,6 +856,9 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     await withTestHarness(async (harness) => {
       const hostId = seedHostSession(harness.deps, { id: "host-import-dates" }).host.id;
       expect((await listNativeSessions(harness.deps)).map(({ id }) => id)).toEqual(["chat-3", "chat-2", "chat-1"]);
+      // `room-cli import --id` (#1071): an unknown ID or a chat it would skip imports nothing, so chat-3 still imports below.
+      await writeFile(join(root, "claude", "projects", "p", "chat-gone.jsonl"), JSON.stringify({ type: "user", cwd: join(root, "gone"), timestamp: at(1, 0), message: { role: "user", content: "Gone" } }));
+      await expect(importNativeSessions(harness.deps, hostId, ["chat-3", "nope", "chat-gone"].map((id) => ({ harness: "claude-code" as const, id })), undefined, true)).rejects.toThrow(/nope: Not found.*chat-gone: Its folder no longer exists/);
       const result = await importAll(harness, hostId, [3, 2, 1, 1].map((month) => ({ harness: "claude-code", id: `chat-${month}` })));
       const threads = () => result.imported.map(({ threadId }) => getThread(harness.deps.db, threadId)!);
       expect(threads().map((thread) => [thread.title, thread.createdAt, thread.latestAttentionAt])).toEqual([3, 2, 1].map((month) => [`Chat ${month}`, Date.parse(at(month, 0)), Date.parse(at(month, 5))]));
@@ -704,6 +938,618 @@ describe("Claude Code and Codex chat import", () => {
       expect(new Set(threads.map((thread) => thread.projectId)).size).toBe(1);
       expect(listProjectSourcesByProjectIds(harness.deps.db, [threads[0]!.projectId]).map((source) => source.path)).toEqual([repo]);
       expect(threads.map((thread) => getEnvironment(harness.deps.db, thread.environmentId!)!.path)).toEqual([sub, claudeTree, repo, worktree]);
+    });
+  }, 60_000);
+
+  it("imports Codex chats without a live codex CLI, accepts appServer sessions, and strips Windows verbatim paths", async () => {
+    expect(stripWindowsVerbatimPrefix("\\\\?\\C:\\Users\\me\\repo")).toBe("C:\\Users\\me\\repo");
+    expect(stripWindowsVerbatimPrefix("\\\\?\\c:\\")).toBe("c:\\");
+    expect(stripWindowsVerbatimPrefix("\\\\?\\UNC\\server\\share\\repo")).toBe("\\\\?\\UNC\\server\\share\\repo");
+    expect(stripWindowsVerbatimPrefix("/Users/me/repo")).toBe("/Users/me/repo");
+
+    const root = await mkdtemp(join(tmpdir(), "import-codex-nocli-"));
+    const codexDir = join(root, "codex", "sessions", "2026", "11", "28");
+    await mkdir(codexDir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    const id = "0199c000-0000-7000-8000-000000000001";
+    const ownId = "0199c000-0000-7000-8000-000000000002";
+    const writeRollout = (sid: string, originator: string, text: string) => writeFile(join(codexDir, `rollout-2026-11-28T09-00-00-${sid}.jsonl`), [
+      { type: "session_meta", payload: { id: sid, cwd: root, source: "appServer", originator } },
+      { type: "turn_context", payload: { model: "gpt-5.4" } },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "UserMessage", content: [{ text }] } } },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", content: [{ text: "Fixed." }] } } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await writeRollout(id, "codex_desktop", "Import without CLI");
+    await writeRollout(ownId, "bb", "Cloudroom own thread");
+
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, { id: "host-import-codex-nocli" });
+      const rpc = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) => {
+          if (request.command.type === "provider.list_models") {
+            return { ok: false, errorCode: "provider_cli_missing", errorMessage: "codex not found" };
+          }
+          if (request.command.type === "project.inspect") {
+            return { ok: true, result: { path: request.command.path, gitRemoteUrl: null } };
+          }
+          if (request.command.type === "environment.attach") {
+            return { ok: true, result: { path: request.command.path, isGitRepo: true, isWorktree: false, branchName: "main", defaultBranch: "main", transcript: [] } };
+          }
+          throw new Error(`Unexpected RPC command ${request.command.type}`);
+        },
+      });
+      try {
+        expect((await listNativeSessions(harness.deps)).map(({ id: sid }) => sid)).toEqual([id]);
+        const result = await importNativeSessions(harness.deps, host.id, [{ harness: "codex", id }]);
+        expect(result.skipped).toEqual([]);
+        expect(result.imported).toHaveLength(1);
+        expect(rpc.requests.filter((req) => req.command.type === "provider.list_models")).toEqual([]);
+        expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([
+          { role: "user", text: "Import without CLI" },
+          { role: "agent", text: "Fixed." },
+        ]);
+        expect(getLastExecutionOptions(harness.deps, result.imported[0]!.threadId)?.model).toBe("gpt-5.4");
+      } finally {
+        rpc.unregister();
+      }
+    });
+  }, 60_000);
+});
+
+describe("Antigravity, OpenCode, and Cursor chat import", () => {
+  const varint = (value: number) => {
+    const out: number[] = [];
+    let n = BigInt(value);
+    do {
+      let byte = Number(n & 127n);
+      n >>= 7n;
+      if (n > 0n) byte |= 128;
+      out.push(byte);
+    } while (n > 0n);
+    return Buffer.from(out);
+  };
+  const protoField = (num: number, val: Buffer | number) => Buffer.isBuffer(val)
+    ? Buffer.concat([varint((num << 3) | 2), varint(val.length), val])
+    : Buffer.concat([varint(num << 3), varint(val)]);
+
+  async function agentFixtures() {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "import-agents-")));
+    const project = join(root, "proj");
+    const agyDir = join(root, "agy");
+    const ocDir = join(root, "opencode");
+    const curUser = join(root, "cursor-user");
+    const curCfg = join(root, "cursor-cfg");
+    for (const dir of [
+      project,
+      join(agyDir, "brain", "agy-1", ".system_generated", "logs"),
+      join(agyDir, "brain", "agy-own", ".system_generated", "logs"),
+      join(agyDir, "brain", "agy-sub", ".system_generated", "logs"),
+      join(ocDir, "storage", "session", "global"),
+      join(ocDir, "storage", "message", "oc-legacy"),
+      join(ocDir, "storage", "part", "m1"),
+      join(curUser, "globalStorage"),
+      join(curUser, "workspaceStorage", "ws1"),
+      join(curCfg, "projects", "proj", "agent-transcripts", "cur-jsonl"),
+      join(curCfg, "chats", "hash1", "cur-cli"),
+      join(curCfg, "acp-sessions", "cur-acp"),
+    ]) await mkdir(dir, { recursive: true });
+    for (const [name, value] of [
+      ["CLAUDE_CONFIG_DIR", join(root, "claude")],
+      ["CODEX_HOME", join(root, "codex")],
+      ["PI_CODING_AGENT_DIR", join(root, "pi")],
+      ["HERMES_HOME", join(root, "hermes")],
+      ["T3CODE_HOME", join(root, "t3")],
+      ["CONDUCTOR_APP_DIR", join(root, "conductor")],
+      ["ANTIGRAVITY_CLI_DIR", agyDir],
+      ["OPENCODE_DATA_DIR", ocDir],
+      ["OPENCODE_DB", join(ocDir, "opencode.db")],
+      ["CURSOR_USER_DIR", curUser],
+      ["CURSOR_CONFIG_DIR", curCfg],
+    ]) vi.stubEnv(name!, value!);
+
+    // 1. Antigravity CLI fixtures (prefers transcript_full.jsonl, skips subagents and Cloudroom prompts)
+    const agyDb = new Database(join(agyDir, "conversation_summaries.db"));
+    agyDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);");
+    const agyInsert = agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    agyInsert.run("agy-1", "Antigravity task", "", 4, "2026-12-15 10:00:00+00:00", JSON.stringify([`file://${project}`]), "", 0);
+    agyInsert.run("agy-own", "Own thread", "", 2, "2026-12-15 10:01:00+00:00", JSON.stringify([`file://${project}`]), "", 0);
+    agyInsert.run("agy-sub", "Subagent", "", 2, "2026-12-15 10:02:00+00:00", JSON.stringify([`file://${project}`]), "agy-1", 1);
+    agyDb.close();
+    await writeFile(join(agyDir, "brain", "agy-1", ".system_generated", "logs", "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nTruncated\n</USER_REQUEST>" }));
+    await writeFile(join(agyDir, "brain", "agy-1", ".system_generated", "logs", "transcript_full.jsonl"), [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-15T09:59:00Z", content: "<USER_REQUEST>\nShip Antigravity import\n</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", source: "MODEL", created_at: "2026-12-15T10:00:00Z", model: "gemini-4-neon", thinking: "THINKING_HIDDEN", content: "Full Antigravity answer." },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await writeFile(join(agyDir, "brain", "agy-own", ".system_generated", "logs", "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\n<system_instructions>\nYou are working inside Cloudroom, an IDE" }));
+
+    // 2. OpenCode fixtures (v2 session_v2 + session_message, v1 session + message + part, legacy JSON, subagent + probe skipped)
+    const ocDb = new Database(join(ocDir, "opencode.db"));
+    ocDb.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);`);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-v2', NULL, ?, 'New session - 2026-12-15', 1765792000000, 1765792100000)").run(project);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-sub', 'oc-v2', ?, 'Subagent', 1765792000000, 1765792100000)").run(project);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-probe', NULL, ?, 'Probe', 1765792000000, 1765792100000)").run(join(root, ".gui-cloudroom", "provider-maintenance-workspace"));
+    ocDb.prepare("INSERT INTO session_message VALUES ('sm1', 'oc-v2', 'user', 0, 1765792000000, ?)").run(JSON.stringify({ text: "Build OpenCode import" }));
+    ocDb.prepare("INSERT INTO session_message VALUES ('sm2', 'oc-v2', 'assistant', 1, 1765792100000, ?)").run(JSON.stringify({ model: { providerID: "opencode", id: "glm-5" }, content: [{ type: "reasoning", text: "HIDDEN_REASONING" }, { type: "text", text: "OpenCode v2 reply." }] }));
+    ocDb.prepare("INSERT INTO session VALUES ('oc-v1', NULL, ?, 'Old OpenCode chat', 1765791000000, 1765791100000)").run(project);
+    ocDb.prepare("INSERT INTO message VALUES ('m1', 'oc-v1', 1765791000000, ?)").run(JSON.stringify({ role: "user" }));
+    ocDb.prepare("INSERT INTO part VALUES ('p1', 'm1', 'oc-v1', 1765791000000, ?)").run(JSON.stringify({ type: "text", text: "Check v1 table" }));
+    ocDb.prepare("INSERT INTO message VALUES ('m2', 'oc-v1', 1765791100000, ?)").run(JSON.stringify({ role: "assistant", providerID: "openrouter", modelID: "opus" }));
+    ocDb.prepare("INSERT INTO part VALUES ('p2', 'm2', 'oc-v1', 1765791100000, ?)").run(JSON.stringify({ type: "text", text: "V1 works too." }));
+    ocDb.close();
+    await writeFile(join(ocDir, "storage", "session", "global", "oc-legacy.json"), JSON.stringify({ id: "oc-legacy", directory: project, title: "Legacy JSON chat", time: { created: 1765790000000, updated: 1765790100000 } }));
+    await writeFile(join(ocDir, "storage", "message", "oc-legacy", "m1.json"), JSON.stringify({ id: "m1", role: "user", time: { created: 1765790000000 } }));
+    await writeFile(join(ocDir, "storage", "part", "m1", "p1.json"), JSON.stringify({ type: "text", text: "Legacy question" }));
+    await writeFile(join(ocDir, "storage", "message", "oc-legacy", "m2.json"), JSON.stringify({ id: "m2", role: "assistant", content: "Legacy answer.", time: { created: 1765790100000 } }));
+
+    // 3. Cursor IDE + CLI fixtures (global cursorDiskKV + workspace folder map + CLI JSONL + CLI protobuf store.db + acp-sessions ignored)
+    await writeFile(join(curUser, "workspaceStorage", "ws1", "workspace.json"), JSON.stringify({ folder: `file://${project}` }));
+    const wsDb = new Database(join(curUser, "workspaceStorage", "ws1", "state.vscdb"));
+    wsDb.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);");
+    wsDb.prepare("INSERT INTO ItemTable VALUES ('composer.composerData', ?)").run(JSON.stringify({ allComposers: [{ composerId: "cur-ide" }] }));
+    wsDb.close();
+    const globalDb = new Database(join(curUser, "globalStorage", "state.vscdb"));
+    globalDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('composerData:empty-state-draft', ?)").run(JSON.stringify({ composerId: "empty-state-draft", fullConversationHeadersOnly: [] }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('composerData:cur-ide', ?)").run(JSON.stringify({ composerId: "cur-ide", name: "Cursor IDE refactor", createdAt: 1765793000000, lastUpdatedAt: 1765793100000, fullConversationHeadersOnly: [{ bubbleId: "b1", type: 1 }, { bubbleId: "b2", type: 2 }] }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-ide:b1', ?)").run(JSON.stringify({ type: 1, text: "Refactor Cursor sidebar", createdAt: 1765793000000 }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-ide:b2', ?)").run(JSON.stringify({ type: 2, text: "Sidebar refactored.", createdAt: 1765793100000 }));
+    globalDb.close();
+    await writeFile(join(curCfg, "projects", "proj", "agent-transcripts", "cur-jsonl", "cur-jsonl.jsonl"), [
+      { role: "user", timestamp: 1765794000000, message: { content: [{ type: "text", text: `<user_info>\nWorkspace Path: ${project}\n</user_info>\n<timestamp>Tue</timestamp>\n<user_query>\nInspect Cursor JSONL\n</user_query>` }] } },
+      { role: "assistant", timestamp: 1765794100000, message: { content: [{ type: "text", text: "JSONL read cleanly." }] } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    const writeStoreDb = (dir: string, id: string, name: string, userText: string, replyText: string) => {
+      const db = new Database(join(dir, "store.db"));
+      db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);");
+      const userId = Buffer.from("11".repeat(16), "hex");
+      const replyId = Buffer.from("22".repeat(16), "hex");
+      const turnId = Buffer.from("33".repeat(16), "hex");
+      const rootId = "44".repeat(16);
+      const userBlob = protoField(1, Buffer.from(`<user_info>\nWorkspace Path: ${project}\n</user_info>\n<user_query>\n${userText}\n</user_query>`));
+      const replyBlob = protoField(1, protoField(1, Buffer.from(replyText)));
+      const turnBlob = protoField(1, Buffer.concat([protoField(1, userId), protoField(2, replyId)]));
+      const rootBlob = Buffer.concat([protoField(8, turnId), protoField(26, 1765795000000)]);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(userId.toString("hex"), userBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(replyId.toString("hex"), replyBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(turnId.toString("hex"), turnBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(rootId, rootBlob);
+      db.prepare("INSERT INTO meta VALUES ('0', ?)").run(Buffer.from(JSON.stringify({ agentId: id, latestRootBlobId: rootId, name, createdAt: 1765794900000 })).toString("hex"));
+      db.close();
+    };
+    writeStoreDb(join(curCfg, "chats", "hash1", "cur-cli"), "cur-cli", "Cursor CLI store", "Decode store.db", "Decoded protobuf.");
+    writeStoreDb(join(curCfg, "acp-sessions", "cur-acp"), "cur-acp", "ACP internal", "Should stay hidden", "Hidden.");
+    return { project };
+  }
+
+  it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
+    const { project } = await agentFixtures();
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agents" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      const sessions = await listNativeSessions(harness.deps, undefined, left);
+      expect(sessions.map(({ harness: app, id, title, cwd }) => [app, id, title, cwd]).sort((a, b) => a[1]!.localeCompare(b[1]!))).toEqual([
+        ["acp-antigravity", "agy-1", "Antigravity task", project],
+        ["acp-cursor", "cur-cli", "Cursor CLI store", project],
+        ["acp-cursor", "cur-ide", "Cursor IDE refactor", project],
+        ["acp-cursor", "cur-jsonl", "Inspect Cursor JSONL", project],
+        ["acp-opencode", "oc-legacy", "Legacy JSON chat", project],
+        ["acp-opencode", "oc-v1", "Old OpenCode chat", project],
+        ["acp-opencode", "oc-v2", "Build OpenCode import", project],
+      ]);
+      expect(left.leftOut).toEqual(expect.arrayContaining([
+        { harness: "acp-antigravity", reason: "from subagents", count: 1 },
+        { harness: "acp-antigravity", reason: "run by a script or another app, Cloudroom included", count: 1 },
+        { harness: "acp-opencode", reason: "from subagents", count: 1 },
+        { harness: "acp-opencode", reason: "run by a script or another app, Cloudroom included", count: 1 },
+      ]));
+
+      // Import when acp-opencode & acp-antigravity are installed, while acp-cursor CLI is NOT installed (falls back to claude-code).
+      const result = await importAll(
+        harness,
+        host.id,
+        sessions.map(({ harness: app, id }) => ({ harness: app, id })),
+        (agent) => agent !== "acp-cursor",
+      );
+      expect(result.skipped).toEqual([]);
+      const byId = new Map(result.imported.map((item) => [item.id, item.threadId]));
+
+      // Antigravity: text-only into acp-antigravity with full untruncated reply (no thinking leaked).
+      const agyThread = getThread(harness.deps.db, byId.get("agy-1")!)!;
+      expect(agyThread.providerId).toBe("acp-antigravity");
+      expect(pendingImportFork(harness.deps.db, agyThread.id)).toBeNull();
+      expect(threadMessages(harness.deps.db, agyThread.id)).toEqual([
+        { role: "user", text: "Ship Antigravity import" },
+        { role: "agent", text: "Full Antigravity answer." },
+      ]);
+
+      // OpenCode: v2 & v1 DB sessions fork natively when acp-opencode is installed; legacy JSON comes over as text.
+      expect(getThread(harness.deps.db, byId.get("oc-v2")!)!.providerId).toBe("acp-opencode");
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-v2")!)).toEqual({ sourceProviderThreadId: "oc-v2" });
+      expect(threadMessages(harness.deps.db, byId.get("oc-v2")!)).toEqual([
+        { role: "user", text: "Build OpenCode import" },
+        { role: "agent", text: "OpenCode v2 reply." },
+      ]);
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-v1")!)).toEqual({ sourceProviderThreadId: "oc-v1" });
+      expect(threadMessages(harness.deps.db, byId.get("oc-v1")!)).toEqual([
+        { role: "user", text: "Check v1 table" },
+        { role: "agent", text: "V1 works too." },
+      ]);
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-legacy")!)).toBeNull();
+      expect(threadMessages(harness.deps.db, byId.get("oc-legacy")!)).toEqual([
+        { role: "user", text: "Legacy question" },
+        { role: "agent", text: "Legacy answer." },
+      ]);
+
+      // Cursor (IDE + CLI JSONL + CLI protobuf): acp-cursor not installed -> falls back to claude-code as text-only.
+      for (const [id, userText, replyText] of [
+        ["cur-ide", "Refactor Cursor sidebar", "Sidebar refactored."],
+        ["cur-jsonl", "Inspect Cursor JSONL", "JSONL read cleanly."],
+        ["cur-cli", "Decode store.db", "Decoded protobuf."],
+      ] as const) {
+        const tid = byId.get(id)!;
+        expect(getThread(harness.deps.db, tid)!.providerId).toBe("claude-code");
+        expect(pendingImportFork(harness.deps.db, tid)).toBeNull();
+        expect(threadMessages(harness.deps.db, tid)).toEqual([
+          { role: "user", text: userText },
+          { role: "agent", text: replyText },
+        ]);
+      }
+
+      // Already-imported sessions do not reappear on rescan.
+      expect(await listNativeSessions(harness.deps)).toEqual([]);
+    });
+  }, 60_000);
+
+  // macOS asks the user before an app looks in Documents, so here every app's chats live in one.
+  it.each([
+    ["Claude Code, Codex, Pi, and Hermes", fixtures], ["T3 Code", t3Fixtures], ["Conductor", conductorFixtures], ["Antigravity, OpenCode, and Cursor", agentFixtures],
+  ])("looks in no chat's folder until the user clicks Import: %s", async (_apps, create) => {
+    const home = homedir(), platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    await mkdir(join(home, "Documents"));
+    vi.stubEnv("TMPDIR", join(home, "Documents"));
+    await create();
+    const spies = (["existsSync", "statSync", "accessSync"] as const).map((name) => vi.spyOn(fs, name));
+    syncBuiltinESMExports();
+    onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); Object.defineProperty(process, "platform", platform); });
+    await withTestHarness(async (harness) => {
+      const list = async (value: string) => {
+        Object.defineProperty(process, "platform", { ...platform, value });
+        spies.forEach((spy) => spy.mockClear());
+        const folders = (await listNativeSessions(harness.deps)).map(({ cwd }) => cwd);
+        return { folders, looked: spies.flatMap((spy) => spy.mock.calls.map(([path]) => String(path))) };
+      };
+      const mac = await list("darwin"), linux = await list("linux"), folders = [...mac.folders, ...linux.folders];
+      expect(mac.looked.filter((path) => folders.includes(path))).toEqual([]);
+      expect(linux.looked.filter((path) => folders.includes(path))).not.toEqual([]);
+    });
+  });
+
+  it("finds Antigravity chats in ~/.gemini/antigravity too, once each, own folder first (#4940)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-agy-")), gemini = join(root, ".gemini");
+    const cli = join(gemini, "antigravity-cli"), app = join(gemini, "antigravity"), oldWs = join(root, "old"), newWs = join(root, "new");
+    stubHome(root);
+    vi.stubEnv("ANTIGRAVITY_CLI_DIR", cli);
+    for (const dir of [cli, oldWs, newWs]) await mkdir(dir, { recursive: true });
+    for (const id of ["agy-app", "agy-ws", "agy-retry", "agy-only-app"]) {
+      await mkdir(join(app, "brain", id, ".system_generated", "logs"), { recursive: true });
+      await writeFile(join(app, "brain", id, ".system_generated", "logs", "transcript.jsonl"), [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: `Task ${id}` },
+        { type: "PLANNER_RESPONSE", content: `Reply ${id}` },
+      ].map((line) => JSON.stringify(line)).join("\n"));
+    }
+    const summaries = (dir: string, rows: [string, number, string][]) => {
+      const db = new Database(join(dir, "conversation_summaries.db"));
+      db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, step_count INTEGER, workspace_uris TEXT, app_data_dir TEXT)");
+      for (const [id, steps, ws] of rows) db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(id, id, steps, JSON.stringify([pathToFileURL(ws).href]), app);
+      db.close();
+    };
+    summaries(cli, [["agy-app", 2, oldWs], ["agy-ws", 2, oldWs], ["agy-retry", 0, oldWs], ["agy-none", 2, oldWs]]);
+    summaries(app, [["agy-ws", 2, newWs], ["agy-retry", 2, newWs], ["agy-only-app", 2, newWs], ["agy-none", 2, newWs]]);
+    // A CLI transcript can exist without any user messages.
+    for (const id of ["agy-app", "agy-ws"]) {
+      const logs = join(cli, "brain", id, ".system_generated", "logs");
+      await mkdir(logs, { recursive: true });
+      await writeFile(join(logs, "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "SYSTEM", content: "Setup" }));
+    }
+    const scan = async (reasons: string[] = []) => (await antigravitySessions({ harness: "acp-antigravity", exclude: (reason) => (reasons.push(reason), null), exists: existsSync }))
+      .map((chat) => [chat.id, chat.cwd]).sort((a, b) => a[0]!.localeCompare(b[0]!));
+    const reasons: string[] = [];
+    expect(await scan(reasons)).toEqual([["agy-app", oldWs], ["agy-only-app", newWs], ["agy-retry", newWs], ["agy-ws", newWs]]);
+    expect(reasons).toEqual(["with no messages"]);
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agy" });
+      const result = await importAll(harness, host.id, [{ harness: "acp-antigravity", id: "agy-app" }]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([{ role: "user", text: "Task agy-app" }, { role: "agent", text: "Reply agy-app" }]);
+    });
+    await writeFile(join(app, "conversation_summaries.db"), "not a database");
+    expect((await scan()).map(([id]) => id)).toEqual(["agy-app", "agy-ws"]);
+  });
+
+  it("preserves imported history after a failed first start on a Claude-to-Codex switch and on a text-only import (#137)", async () => {
+    await fixtures();
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-import-switch-137",
+      });
+      const result = await importAll(harness, host.id, [
+        { harness: "claude-code", id: "claude-1" },
+        { harness: "acp-hermes-agent", id: "h-cli" },
+      ]);
+      expect(result.skipped).toEqual([]);
+      const byId = new Map(
+        result.imported.map((entry) => [entry.id, entry.threadId]),
+      );
+      const claudeThreadId = byId.get("claude-1")!;
+      const hermesThreadId = byId.get("h-cli")!;
+
+      let switching = true;
+      const stopResponder = (async () => {
+        while (switching) {
+          const stop = await waitForQueuedCommand(
+            harness,
+            ({ command }) => command.type === "thread.stop",
+            100,
+          ).catch(() => null);
+          if (stop?.command.type === "thread.stop") {
+            await reportQueuedCommandSuccess(harness, stop, {
+              providerCheckpointId: null,
+            });
+          }
+        }
+      })();
+      await switchThreadHarness(harness.deps, claudeThreadId, {
+        providerId: "codex",
+        model: "gpt-5",
+      });
+      switching = false;
+      await stopResponder;
+
+      const postEvents = (envelopes: HostDaemonEventEnvelope[]) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(envelopes),
+          }),
+        });
+      const textOf = (input: readonly { type: string; text?: string }[]) =>
+        input
+          .filter((part) => part.type === "text")
+          .map((part) => part.text ?? "")
+          .join("\n");
+
+      // Switched Claude -> Codex thread: first turn fails after turn/started without acceptance.
+      const codexThread = getThread(harness.deps.db, claudeThreadId)!;
+      const codexEnv = getEnvironment(
+        harness.deps.db,
+        codexThread.environmentId!,
+      )!;
+      await sendThreadMessage(harness.deps, {
+        environment: codexEnv,
+        payload: {
+          input: textInput("First Codex attempt"),
+          mode: "start",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: codexThread,
+        trigger: "user",
+      });
+      const codexStart1 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === claudeThreadId,
+      );
+      if (codexStart1.command.type !== "thread.start") {
+        throw new Error("Expected thread.start");
+      }
+      expect(textOf(codexStart1.command.input)).toContain("Refactor the API");
+      await reportQueuedCommandSuccess(harness, codexStart1, {
+        providerThreadId: "codex-import-1",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t1"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t1"),
+                type: "turn/completed",
+                status: "failed",
+                error: { message: "Auth failed" },
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+
+      // Next message still receives the imported Claude history seed once.
+      await sendThreadMessage(harness.deps, {
+        environment: codexEnv,
+        payload: {
+          input: textInput("Second Codex attempt"),
+          mode: "start",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: getThread(harness.deps.db, claudeThreadId)!,
+        trigger: "user",
+      });
+      const codexSubmit2 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === claudeThreadId,
+      );
+      if (codexSubmit2.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(textOf(codexSubmit2.command.input)).toContain("Refactor the API");
+      expect(
+        codexSubmit2.command.input.filter(
+          (part) =>
+            part.type === "localFile" &&
+            part.name === "conversation-history.md",
+        ),
+      ).toHaveLength(1);
+      await reportQueuedCommandSuccess(harness, codexSubmit2, {
+        appliedAs: "new-turn",
+      });
+      const req2 = listEvents(harness.deps.db, {
+        threadId: claudeThreadId,
+        limit: 100,
+      })
+        .filter((row) => row.type === "client/turn/requested")
+        .at(-1)!;
+      const req2Id = (JSON.parse(req2.data) as { requestId: string }).requestId;
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/input/accepted",
+                clientRequestId: req2Id,
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/completed",
+                status: "completed",
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.deps.db, claudeThreadId),
+      ).toBeNull();
+
+      // Text-only Hermes import also retains its history seed after a failed unaccepted first start.
+      const hermesThread = getThread(harness.deps.db, hermesThreadId)!;
+      const hermesEnv = getEnvironment(
+        harness.deps.db,
+        hermesThread.environmentId!,
+      )!;
+      await sendThreadMessage(harness.deps, {
+        environment: hermesEnv,
+        payload: {
+          input: textInput("First Hermes attempt"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: hermesThread,
+        trigger: "user",
+      });
+      const hermesStart1 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === hermesThreadId,
+      );
+      await reportQueuedCommandSuccess(harness, hermesStart1, {
+        providerThreadId: "hermes-1",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: hermesThreadId,
+              event: {
+                threadId: hermesThreadId,
+                providerThreadId: "hermes-1",
+                scope: turnScope("h1"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: hermesThreadId,
+              event: {
+                threadId: hermesThreadId,
+                providerThreadId: "hermes-1",
+                scope: turnScope("h1"),
+                type: "turn/completed",
+                status: "failed",
+                error: { message: "Init error" },
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.deps.db, hermesThreadId),
+      ).not.toBeNull();
+      await sendThreadMessage(harness.deps, {
+        environment: hermesEnv,
+        payload: {
+          input: textInput("Second Hermes attempt"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: getThread(harness.deps.db, hermesThreadId)!,
+        trigger: "user",
+      });
+      const hermesSubmit2 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === hermesThreadId,
+      );
+      if (hermesSubmit2.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(textOf(hermesSubmit2.command.input)).toContain("Plan the deploy");
+      expect(
+        hermesSubmit2.command.input.filter(
+          (part) =>
+            part.type === "localFile" &&
+            part.name === "conversation-history.md",
+        ),
+      ).toHaveLength(1);
     });
   }, 60_000);
 });

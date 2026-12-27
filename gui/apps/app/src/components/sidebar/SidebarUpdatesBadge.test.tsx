@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import type { Host } from "@cloudroom/domain";
@@ -16,6 +22,7 @@ import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 
 const useUpdateInventoryMock = vi.hoisted(() => vi.fn());
+const retryHostUpdateMock = vi.hoisted(() => vi.fn());
 const providerCliInstallRunnerState = vi.hoisted(() => ({
   runningJobKey: null as string | null,
 }));
@@ -28,17 +35,25 @@ vi.mock("@/components/provider-cli/provider-cli-install", () => ({
   hasProviderCliAction: (issue: ProviderCliIssue) => issue.action !== null,
   useProviderCliInstallRunner: () => ({
     failuresByJobKey: new Map(),
+    busyJobKeys: new Set(
+      providerCliInstallRunnerState.runningJobKey === null
+        ? []
+        : [providerCliInstallRunnerState.runningJobKey],
+    ),
     queuedJobKeys: new Set(),
     runningJobKey: providerCliInstallRunnerState.runningJobKey,
     startInstall: vi.fn(),
   }),
 }));
 
-vi.mock("@/lib/sdk", async () => {
+vi.mock("@/lib/net/sdk", async () => {
   const { makeProviderInfo: provider } =
     await import("@cloudroom/test-helpers/domain-fixtures");
   return {
     sdk: {
+      hosts: {
+        retryUpdate: retryHostUpdateMock,
+      },
       providers: {
         list: vi.fn(async () => [
           provider({ id: "claude-code", displayName: "Claude Code" }),
@@ -49,7 +64,7 @@ vi.mock("@/lib/sdk", async () => {
   };
 });
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 
@@ -57,6 +72,8 @@ afterEach(() => {
   cleanup();
   providerCliInstallRunnerState.runningJobKey = null;
   useUpdateInventoryMock.mockReset();
+  retryHostUpdateMock.mockReset();
+  delete window.roomDesktop;
 });
 
 function providerIssue(
@@ -247,6 +264,20 @@ describe("SidebarUpdatesBadge", () => {
     expect(screen.queryByTestId("sidebar-updates-badge-providers")).toBeNull();
   });
 
+  it("offers Reinstall for a CLI found on disk that can't run (#3403)", async () => {
+    const issue = missingInstallIssue("codex", "Codex");
+    issue.status.executablePath = "/usr/local/bin/codex";
+    issue.action = { kind: "install", label: "Install", command: "npm i -g x" };
+    renderBadge({ machines: [machine({ issues: [issue] })] });
+
+    const chip = screen.getByTestId("sidebar-updates-badge-providers");
+    expect(chip.getAttribute("aria-label")).toBe("Codex needs a reinstall");
+    fireEvent.click(chip);
+    const row = await screen.findByTestId("sidebar-provider-update-row");
+    expect(row.textContent).toContain("Install is broken");
+    expect(screen.getByRole("button", { name: "Reinstall" })).toBeTruthy();
+  });
+
   it("renders one mark per provider in a stable order when the same CLI is stale on several machines", async () => {
     renderBadge({
       appUpdateAvailable: true,
@@ -287,5 +318,75 @@ describe("SidebarUpdatesBadge", () => {
       ),
     ).toBe(true);
     expect(screen.getByTestId("sidebar-updates-badge-bb")).toBeTruthy();
+  });
+
+  it("opens a confirmation popover for a ready desktop update and restarts on confirm", async () => {
+    const installUpdate = vi.fn().mockResolvedValue(undefined);
+    window.roomDesktop = {
+      platform: "macos",
+      version: "v183",
+      latestVersion: "v184",
+      pendingVersion: "184.0.0",
+      updateAvailable: true,
+      updateDownloaded: true,
+      downloadState: "downloaded",
+      autoUpdateEnabled: true,
+      lastCheckedAt: null,
+      getInfo: vi.fn(),
+      checkForUpdates: vi.fn(),
+      installUpdate,
+      onChange: vi.fn(() => () => {}),
+    } as unknown as NonNullable<typeof window.roomDesktop>;
+
+    renderBadge({
+      desktopUpdateReady: true,
+      desktopInfo: {
+        platform: "macos",
+        version: "v183",
+        latestVersion: "v184",
+        pendingVersion: "184.0.0",
+        updateAvailable: true,
+        updateDownloaded: true,
+        downloadState: "downloaded",
+        autoUpdateEnabled: true,
+        lastCheckedAt: null,
+      },
+    });
+
+    const chip = screen.getByTestId("sidebar-updates-badge-bb");
+    expect(chip.tagName).toBe("BUTTON");
+    fireEvent.click(chip);
+
+    const row = await screen.findByTestId("sidebar-cloudroom-update-row");
+    expect(row.textContent).toContain("v183");
+    expect(row.textContent).toContain("v184");
+    expect(row.textContent).toContain("Running agents resume automatically.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Restart now" }));
+    await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+  });
+
+  it("retries a stuck machine daemon directly from the Cloudroom popover", async () => {
+    retryHostUpdateMock.mockResolvedValue({ ok: true });
+    renderBadge({
+      machines: [
+        machine({
+          host: makeHost({ id: "host-remote", name: "Mac mini" }),
+          canRetryDaemonUpdate: true,
+        }),
+      ],
+    });
+
+    fireEvent.click(screen.getByTestId("sidebar-updates-badge-bb"));
+    const row = await screen.findByTestId("sidebar-daemon-update-row");
+    expect(row.textContent).toContain("Mac mini");
+    expect(row.textContent).toContain("Daemon update failed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(retryHostUpdateMock).toHaveBeenCalledWith({
+        hostId: "host-remote",
+      }),
+    );
   });
 });

@@ -296,6 +296,37 @@ describe("EnvironmentPickerUI Cloudroom checkout menu", () => {
     expect(local.getAttribute("aria-disabled")).not.toBe("true");
   });
 
+  it("keeps an unavailable local checkout visible with its reason while Cloud is selected", () => {
+    const unavailableCheckout = {
+      ...checkoutProvider,
+      availability: {
+        status: "unavailable" as const,
+        message: "The project folder is missing on this machine",
+      },
+    };
+    renderPicker(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[unavailableCheckout, worktreeProvider]}
+        selectedProviderHostId={host.id}
+        cloud={{ selected: true, unavailableReason: null, onSelect: vi.fn() }}
+        onSelectProvider={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }));
+    const localOption = screen.getByRole("option", {
+      name: /^Local.*missing on this machine/u,
+    });
+    expect(localOption.getAttribute("aria-disabled")).toBe("true");
+    expect(localOption.getAttribute("aria-current")).toBeNull();
+    expect(
+      screen.getByText("The project folder is missing on this machine"),
+    ).toBeTruthy();
+  });
+
   it("lists every machine with Primary and Worktree, and names a picked remote machine", () => {
     const vm = makeHost({ id: "host_vm", name: "debian-vm" });
     const onSelectProvider = vi.fn();

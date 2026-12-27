@@ -4,7 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { InlineComposerDraftSession } from "./useActiveComposerDraft";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import {
   useComposerAttachmentUploads,
@@ -142,14 +142,15 @@ describe("useComposerAttachmentUploads", () => {
       "HEIC images are not supported. Convert the image to JPEG or PNG before attaching it.";
     mocks.upload
       .mockRejectedValueOnce(
-        new BbHttpError({
+        new RoomHttpError({
           body: { code: "invalid_request", message },
           code: "invalid_request",
           message,
           status: 400,
         }),
       )
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new Error("Unexpected upload response"));
     const { result } = renderHook(() =>
       useDraftAttachmentUploads({
         projectId: "proj_1",
@@ -161,12 +162,14 @@ describe("useComposerAttachmentUploads", () => {
       await result.current.handleAttachFiles([
         new File(["heic"], "IMG_0001.heic", { type: "image/heic" }),
         new File(["png"], "shot.png", { type: "image/png" }),
+        new File(["txt"], "notes.txt", { type: "text/plain" }),
       ]);
     });
 
     expect(result.current.attachmentFailures).toEqual([
       { name: "IMG_0001.heic", reason: message },
-      { name: "shot.png", reason: "Upload failed" },
+      { name: "shot.png", reason: "Upload interrupted. Try again." },
+      { name: "notes.txt", reason: "Upload failed" },
     ]);
   });
 

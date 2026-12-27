@@ -1,20 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
-import { SERVER_SESSION_QUERY_POLICY } from "./query-policies";
+import { sdk } from "@/lib/net/sdk";
 import { systemMachineProvidersQueryKey } from "./query-keys";
+import { SERVER_SESSION_QUERY_POLICY } from "./query-policies";
 
-const NO_MACHINE_PROVIDERS: readonly SystemMachineProvider[] = [];
+const EMPTY_LIST: readonly SystemMachineProvider[] = Object.freeze([]);
 
 export function useSystemMachineProviders(): {
   providers: readonly SystemMachineProvider[] | undefined;
 } {
-  const result = useQuery({
-    queryKey: systemMachineProvidersQueryKey(),
-    queryFn: () => sdk.hosts.experimental_listProviders(),
+  const query = useQuery({
     ...SERVER_SESSION_QUERY_POLICY,
+    queryFn: () => sdk.hosts.experimental_listProviders(),
+    queryKey: systemMachineProvidersQueryKey(),
   });
-  return {
-    providers: result.isError ? NO_MACHINE_PROVIDERS : result.data,
-  };
+  return { providers: query.isError ? EMPTY_LIST : query.data };
 }

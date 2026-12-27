@@ -679,14 +679,36 @@ function dropMarketplaceCatalogSchema(db: DbConnection): void {
 function dropCloudroomSchema(db: DbConnection): void {
   db.$client.exec("DROP TABLE IF EXISTS cloudroom_commands");
   db.$client.exec("DROP TABLE IF EXISTS cloudroom_threads");
+  db.$client.exec("DROP TABLE IF EXISTS thread_custom_instructions");
   db.$client.exec("DROP INDEX IF EXISTS threads_execution_target_updated_idx");
+  db.$client.exec("DROP INDEX IF EXISTS threads_local_starting_idx");
+  db.$client.exec("DROP INDEX IF EXISTS threads_deleted_at_idx");
+  db.$client.exec("DROP INDEX IF EXISTS events_provider_thread_id_idx");
+  if (
+    db.$client
+      .prepare<[], TableInfoRow>("PRAGMA table_info(plugin_state_snapshots)")
+      .all()
+      .some((row) => row.name === "rollback_room_version")
+  ) {
+    db.$client.exec(
+      "ALTER TABLE plugin_state_snapshots RENAME COLUMN rollback_room_version TO rollback_bb_version",
+    );
+  }
   for (const [table, column] of [
+    ["environments", "parked_at"],
     ["threads", "execution_target"],
+    ["threads", "history_migrated_at"],
     ["queued_thread_messages", "hard_queue"],
+    ["queued_thread_messages", "from_composer"],
+    ["plugins", "changed_at"],
     ["projects", "hidden_at"],
     ["threads", "purpose"],
     ["projects", "github_repo_id"],
     ["hosts", "platform"],
+    ["threads", "last_activity_at"],
+    ["threads", "last_turn_model"],
+    ["threads", "last_turn_reasoning_level"],
+    ["threads", "last_sender_thread_id"],
   ]) {
     if (
       db.$client
@@ -4568,6 +4590,7 @@ describe("migrate", () => {
         "events_item_lifecycle_thread_item_sequence_idx",
         "events_parent_tool_call_thread_parent_sequence_idx",
         "events_plan_steps_thread_sequence_idx",
+        "events_provider_thread_id_idx",
         "events_thread_sequence_idx",
         "events_thread_state_thread_sequence_idx",
         "events_thread_turn_type_item_sequence_idx",

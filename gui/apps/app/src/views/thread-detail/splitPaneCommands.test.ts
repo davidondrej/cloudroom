@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PaneNode } from "@/lib/split-layout";
+import type { PaneNode } from "@/lib/split/layout";
 import { getAdjacentPaneId } from "./splitPaneCommands";
 
 function pane(paneId: string): PaneNode {

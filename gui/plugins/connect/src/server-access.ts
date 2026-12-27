@@ -1,8 +1,9 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
-const MACHINE_CREDENTIAL_HEADER = "x-bb-connect-machine";
+const MACHINE_CREDENTIAL_HEADER = "x-room-connect-machine";
+const LEGACY_MACHINE_CREDENTIAL_HEADER = "x-bb-connect-machine";
 
 const storedSchema = z.object({
   result: z.object({
@@ -27,7 +28,7 @@ export interface RelayAccess {
 }
 
 export function createServerAccessRecheck(
-  room: BbPluginApi,
+  room: RoomPluginApi,
 ): (status: { paired: boolean; url: string | null }) => void {
   let last: string | null = null;
   return (status) => {
@@ -42,7 +43,7 @@ function grantKey(hostId: string): string {
   return `server-access-grant:${hostId}`;
 }
 
-export async function registerServerAccess(room: BbPluginApi, relay: RelayAccess) {
+export async function registerServerAccess(room: RoomPluginApi, relay: RelayAccess) {
   let queue = Promise.resolve();
   function serialized<T>(action: () => Promise<T>): Promise<T> {
     const result = queue.then(action);
@@ -84,7 +85,10 @@ export async function registerServerAccess(room: BbPluginApi, relay: RelayAccess
         const grant = {
           id: hostId,
           serverUrl: machine.serverUrl,
-          headers: { [MACHINE_CREDENTIAL_HEADER]: machine.credential },
+          headers: {
+            [MACHINE_CREDENTIAL_HEADER]: machine.credential,
+            [LEGACY_MACHINE_CREDENTIAL_HEADER]: machine.credential,
+          },
         };
         await room.storage.kv.set(grantKey(hostId), {
           result: { connectMachineId: machine.machineId, grant },

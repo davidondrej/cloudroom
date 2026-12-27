@@ -36,7 +36,7 @@ done
 xcrun stapler validate "$app"
 
 echo "v$VERSION" > .cloudroom-version
-CSC_IDENTITY_AUTO_DISCOVERY=false BB_CLOUDROOM_STAMP=1 node scripts/run-electron-builder.mjs --mac zip --arm64 --publish never --prepackaged "$app"
+CSC_IDENTITY_AUTO_DISCOVERY=false ROOM_CLOUDROOM_STAMP=1 node scripts/run-electron-builder.mjs --mac zip --arm64 --publish never --prepackaged "$app"
 
 # Gatekeeper must accept all three things users get: the DMG, the app they drag out of it, and the app in the update ZIP.
 spctl -a -vvv -t open --context context:primary-signature "$dmg"

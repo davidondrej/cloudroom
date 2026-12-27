@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { keepAwakeHostContract, type HostState } from "./contract.js";
 
@@ -71,7 +71,7 @@ export const keepAwakeRpcContract = defineRpcContract({
   setConfiguration: { input: configurationSchema, output: viewSchema },
 });
 
-export default async function keepAwakePlugin(room: BbPluginApi): Promise<void> {
+export default async function keepAwakePlugin(room: RoomPluginApi): Promise<void> {
   const host = room.hosts.experimental_client({ contract: keepAwakeHostContract });
   let config = loadConfiguration(await room.storage.kv.get<unknown>(STORAGE_KEY));
   /** When each machine may sleep again under "While agents work". */
@@ -92,7 +92,11 @@ export default async function keepAwakePlugin(room: BbPluginApi): Promise<void> 
       const actual = await host.call("setState", { state: wanted }, { hostId: id, signal });
       if (actual.supported && actual.state === wanted) return true;
       if (actual.supported) room.log.warn(`Keep Awake did not reach its configured state on host ${id}; retrying`);
-      else if (wanted !== "off") room.log.warn(`Keep Awake is on but host ${id} is not supported`);
+      else if (wanted !== "off") {
+        room.log.warn(
+          `Keep Awake is on but host ${id} is not supported or its helper keeps failing`,
+        );
+      }
       return !actual.supported;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

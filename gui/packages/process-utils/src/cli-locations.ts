@@ -69,7 +69,8 @@ function providerInstallPaths(cli: string, home: string): string[] {
 
 // Claude's native installer, npm's global bin and agents' own folders (Grok's
 // %USERPROFILE%\.grok\bin, #1256; Cursor's %LOCALAPPDATA%\cursor-agent,
-// #1709), none always on PATH.
+// #1709; Hermes's %HERMES_HOME%\bin or %LOCALAPPDATA%\hermes\bin, #2715;
+// Antigravity's %LOCALAPPDATA%\agy\bin, #3961), none always on PATH.
 function windowsFallbackCandidates(
   cli: string,
   env: NodeJS.ProcessEnv,
@@ -77,11 +78,24 @@ function windowsFallbackCandidates(
   const home = env.USERPROFILE?.trim() || homedir();
   const appData = env.APPDATA?.trim();
   const localAppData = env.LOCALAPPDATA?.trim();
+  const hermesHome = env.HERMES_HOME?.trim();
   return [
     join(home, ".local", "bin", cli),
     ...(appData ? [join(appData, "npm", cli)] : []),
     ...(localAppData && cli === "cursor-agent"
       ? [join(localAppData, "cursor-agent", cli)]
+      : []),
+    ...(localAppData && cli === "agy"
+      ? [join(localAppData, "agy", "bin", cli)]
+      : []),
+    ...(localAppData && cli === "omp" ? [join(localAppData, "omp", cli)] : []),
+    ...(cli === "hermes"
+      ? [
+          ...(hermesHome && isAbsolute(hermesHome)
+            ? [join(hermesHome, "bin", cli)]
+            : []),
+          ...(localAppData ? [join(localAppData, "hermes", "bin", cli)] : []),
+        ]
       : []),
     ...providerInstallPaths(cli, home),
   ];
@@ -118,6 +132,36 @@ export function isClaudeNpmPlaceholder(candidate: string): boolean {
     return false;
   } finally {
     if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * When the CLI at `path` last changed on disk, without running it: the newest
+ * time on the link or shim itself and on the file it leads to. An in-place
+ * upgrade moves it forward, even through a native `versions/` symlink, a
+ * Homebrew link, npm's Windows `.cmd` shim, or an installer that keeps mtimes
+ * (ctime and birth time still move). A time in the future is skipped, so a
+ * skewed file can't make every check look changed. Null when it can't be read.
+ */
+export function cliChangedAt(path: string): number | null {
+  try {
+    const shim = resolveWindowsShim({ command: path, args: [] });
+    const now = Date.now();
+    let newest = 0;
+    for (const file of new Set([
+      path,
+      realpathSync(path),
+      shim.args[0] ?? shim.command,
+    ])) {
+      const { mtimeMs, ctimeMs, birthtimeMs } = lstatSync(file);
+      // Whole milliseconds, like Date.now(): a file written this millisecond isn't in the future.
+      for (const time of [mtimeMs, ctimeMs, birthtimeMs].map(Math.floor)) {
+        if (time <= now) newest = Math.max(newest, time);
+      }
+    }
+    return newest;
+  } catch {
+    return null;
   }
 }
 

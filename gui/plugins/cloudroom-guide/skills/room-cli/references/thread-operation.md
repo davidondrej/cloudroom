@@ -11,8 +11,8 @@ room-cli thread spawn --project PROJECT --machine cloud --provider codex \
 - Supports Codex and Pi, inspection, plain-text follow-ups, stop, title changes, pinning, and archive/restore.
 - `tell` queues Cloud messages automatically. Local messages still steer by default. Explicit unsupported modes fail; no fallback to Local.
 - Stop pauses the Cloud queue. To resume, list it with `room-cli thread queue list THREAD`, then send its first message with `room-cli thread queue send THREAD MESSAGE_ID`.
-- Read `room-cli cloud status --json` before optional Cloud operations. Steering, compaction, attachments, message editing (`rewind`), and queue editing/cancellation depend on the connected core and harness capabilities. Forks are not enabled. Cloud automations run on a schedule while this computer is off: `room-cli loop create --cloud --thread THREAD [--new-thread|--same-thread] [--script-file PATH]` (see the `automations` skill). Change effort with `thread update THREAD --reasoning-level LEVEL`; change the model or agent in place with `thread update THREAD [--provider PROVIDER] --model MODEL`; read both with `thread show`. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code. A Local parent's Cloud child (`--parent-self --machine cloud --provider PROVIDER --model MODEL`) gets its own sandbox and messages the parent when it finishes; it starts from GitHub, so push first and pass `--base-branch BRANCH`. A capability flag is not proof that an operation completed.
-- Phone: the user opens cloudroom.dev/m, signs in with their Cloudroom account, and adds the app to the Home Screen. With this computer off, the phone still shows and runs Cloud threads, but starting a new thread needs it.
+- Read `room-cli cloud status --json` before optional Cloud operations. Steering, compaction, attachments, message editing (`rewind`), and queue editing/cancellation depend on the connected core and harness capabilities. Forks are not enabled. Cloud automations run on a schedule while this computer is off: `room-cli loop create --cloud --thread THREAD [--new-thread|--same-thread] [--script-file PATH]` (see the `automations` skill). Change effort with `thread update THREAD --reasoning-level LEVEL`; change the model or agent in place with `thread update THREAD [--provider PROVIDER] --model MODEL`; read both with `thread show`. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code. A Local parent's Cloud child (`--parent-self --machine cloud --provider PROVIDER --model MODEL`) gets its own sandbox, or the user's own Core server (the spawn output says which), and messages the parent when it finishes; it starts from GitHub, so push first and pass `--base-branch BRANCH`. A capability flag is not proof that an operation completed.
+- Phone: the user opens cloudroom.dev/m, signs in with their Cloudroom account, and adds the app to the Home Screen. With this computer off, the phone still shows and runs Cloud threads, and can start a new Cloud thread if Cloudroom can wake one of that project's most recent unarchived Cloud threads (not one on an offline VPS) to copy its setup; otherwise it needs this computer.
 - Retry an unconfirmed start, Local or Cloud, with the same `--request-id` (an unanswered spawn prints it). For a rejected start, use `room-cli cloud retry-start THREAD`. Do not blindly resend uncertain work.
 - A Cloud thread paused on a full disk: run `room-cli cloud clear-disk THREAD`. It deletes package caches and Git-ignored dependency and build folders; code, `.env` files and chats stay. Its waiting message then sends by itself. An archived thread can't be cleared or reached with `vm run`: Cloudroom copies its sandbox to R2, then deletes it on its own. Unarchiving it keeps that disk in use.
 - To fix or set up the VM or a Cloud thread's sandbox, or move files, configs, and logins to it, use `room-cli vm run|pull|push`, with `--thread ID` for a sandbox (see the command index).
@@ -67,7 +67,7 @@ room-cli thread spawn --project PROJECT --machine cloud --provider codex \
   with a typed reason. `--json` reports `delivery: "queued"` plus
   the complete `queuedMessage` row, so a script can inspect its `id`,
   `waitingOn`, and `sendAt` without guessing. `queuedMessage.waitingOn.kind` is
-  one of `time`, `thread-busy`, `turn-starting`, `provisioning`, `host-offline`,
+  one of `time`, `thread-busy`, `provisioning`, `host-offline`,
   `interaction`, or `plugin` (which also carries `pluginId` and a human reason).
 - Inspect and act on queued dispatches with `room-cli thread queue list [<thread-id>]
 [--wait-holder plugin:<plugin-id>]`, `room-cli thread queue send <thread-id>
@@ -121,9 +121,9 @@ hostId, providerId, projectId, parentThreadId, groupBy, archivedOnly })`.
   so it is not added twice. Local threads have no such ID; never resend blindly.
   A resend with local `--file`/`--image` uploads them again under new paths, so it
   can fail with `request_conflict`: the message was already saved; don't resend it.
-- Input sent while a turn is starting stays queued with
-  `waitingOn.kind: "turn-starting"`. The `turn/started` event wakes it and
-  steers it into that turn. Do not resend it.
+- From a Cloud thread, every `tell` answer has a `request_id`. After an unclear
+  answer or a failed tell, repeat the exact command with `--request-id ID`: it is
+  delivered once, and a repeat answers with the first message's state.
 - If the target thread is awaiting user interaction (an open question or
   approval), `room-cli thread tell` cannot interrupt it. The message joins the
   thread's queue with `waitingOn.kind: "interaction"` and dispatches once the
@@ -144,9 +144,11 @@ hostId, providerId, projectId, parentThreadId, groupBy, archivedOnly })`.
 - Use `room-cli thread list` to find threads, most recently updated first. Filter
   with `--project`, `--status`, `--provider`, `--machine local|cloud`, and
   `--pinned`; order with `--sort updated|created`. The table shows 50 threads
-  and says when more exist; `--limit <n>` or `--all` changes that. `--json`
-  prints every match as full records, so pipe it to a script. To read JSON,
-  pick keys with `--fields id,title,status`: one compact row per thread. The
+  and `--json` shows 1000, saying when more exist; `--limit <n>` or `--all`
+  changes either. `--json` prints full records, so pipe it to a script. To read
+  JSON, pick keys with `--fields id,title,status`: one compact row per thread.
+  `--source-thread <id>` lists a thread's forks and side chats, hidden ones
+  included. Each row also has the thread's `model` and `reasoningLevel` (effort). The
   SDK equivalent is `threads.list({ status, providerId, executionTarget,
 pinned, sort, limit })`.
 - Use `room-cli thread show <thread-id>` for status, parent, environment, pull request
@@ -159,6 +161,12 @@ pinned, sort, limit })`.
   few minutes. A `--shared-sandbox` child's use counts under the thread whose sandbox
   it shares. `credits.status` is `unavailable` with a `message` when they can't be
   read, never 0. One website read per call, so don't add it when polling.
+  - `No command running` is credits from CPU minutes that did not overlap a recorded
+    shell command span (agent thinking, non-shell tools, or background jobs still
+    running after their turn ended).
+  - `Idle burn` (in `room-cli usage`, and per thread in `room-cli usage --threads --json`)
+    is estimated sandbox CPU credits used while no agent turn was working (leftover
+    background jobs, strays, or services), already included in sandbox totals.
 - Use `room-cli thread log <thread-id>` to inspect the conversation. The default
   shows only the newest 20 user-message turns and ends with a notice when older
   history was omitted. For timeline text, `--limit <n>` accepts at most 100.
@@ -176,23 +184,11 @@ For review or fix pipelines, get the environment ID from
 `room-cli thread show <thread-id> --json`, then spawn the follow-up with
 `--environment <environment-id>` so it sees the same files.
 
-## Opening Threads And Files In The App
+## Opening Threads In The App
 
 - Reference a Cloudroom thread in chat as `@thread:thr_abc123`, substituting its
   actual ID. Cloudroom renders the mention with the correct project-aware link; do not
   construct `/threads/...` or `/projects/.../threads/...` URLs manually.
-- Use `room-cli thread open <path>` inside a Cloudroom thread to open a Markdown, HTML, or
-  other workspace file for the user in the Cloudroom IDE's thread panel.
-- Use `room-cli thread open <thread-id> --split right|down|left|top|replace` to open
-  or focus a thread in the current app split layout. `replace` is the default;
-  an already-open thread is focused. Edge splits create panes through the
-  eighth pane; at eight panes, they replace the focused pane.
-- A file path is optional when a thread ID is explicit:
-  `room-cli thread open <thread-id> [path] [--split <placement>]`.
-- Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace.
-- Absolute paths under `ROOM_THREAD_STORAGE` open as thread-storage files for the
-  current thread.
 - Use `room-cli thread pane maximize|restore|toggle|spotlight|clear-spotlight
 [thread-id]` to change a matching open pane in every connected Cloudroom app window.
   Inside a Cloudroom thread, omit the ID to use `ROOM_THREAD_ID`. The command reports
@@ -213,7 +209,9 @@ For review or fix pipelines, get the environment ID from
   at any depth or exact root-relative paths using `/` separators.
 - File remove supports `--recursive` and requires `--yes` without a terminal.
 - Use `room-cli voice transcribe <file> [--type <mime>] [--prompt <text>]` without the
-  app composer. The MIME type defaults to `audio/webm`.
+  app composer. Without `--type`, common audio extensions (mp3, m4a, wav, ogg,
+  flac, ...) set the MIME type; other files send `audio/webm`. A `--type` that
+  names a different format than a known extension is rejected.
 
 ## Long-Running Commands
 
@@ -247,13 +245,28 @@ For review or fix pipelines, get the environment ID from
 
 `room-cli thread update <id> --parent-thread <parent-id>` makes an existing thread a child; the parent then gets its turn updates. Clearing a thread's parent with `room-cli thread update --clear-parent-thread` inherits the former parent's section unless the update explicitly supplies a section. Unarchiving a child under an archived parent also releases it to top-level, unless `room-cli thread unarchive --keep-parent` keeps the link; under an open parent it stays a child. Children released by environment archiving also inherit their former parent's section.
 
-Archiving a Local thread, 10 seconds later once Undo has passed, frees its idle agent session and stops what it left running outside the app: processes carrying its `ROOM_THREAD_ID`, such as a `nohup` dev server. Apps it opened are left alone. Cloud archive stops the whole sandbox.
+Archiving a Local thread, 10 seconds later once Undo has passed, ends its agent session, background commands included, and stops what it left running outside the app: processes carrying its `ROOM_THREAD_ID`, such as a `nohup` dev server. Apps it opened are left alone. Cloud archive stops the whole sandbox.
+
+### Linux host-daemon restarts
+
+- The Linux machine installer runs the host daemon as a systemd service.
+- `cat /proc/self/cgroup` shows `cloudroom-host-daemon-….service` (older installs: `bb-host-daemon-….service`) when you run inside it.
+- Then a daemon restart ends every process in that service: self-update, reinstall, or `systemctl restart`.
+- That includes thread terminals and jobs started with `nohup`, `setsid`, or `&`.
+- Make multi-hour downloads resumable: `curl -L -C - -o FILE URL` or `wget -c URL`.
+- Start them detached so they survive a restart: `nohup setsid -f systemd-run --user --scope -- COMMAND </dev/null >LOG 2>&1; sleep 1`, with no trailing `&`.
+- Drop `--user` when the daemon runs as root.
+- Without `nohup`, `setsid -f`, the redirects, or `sleep 1`, the call can hang or the job can still die.
+- After a second, read LOG in a separate command. A started job's LOG begins with `Running scope as unit`.
+- Archive stops them before a restart; after a restart on a Connect machine, stop the unit named in LOG with `systemctl --user stop run-….scope` (drop `--user` as root).
 
 ## Moving, parents, and worktrees
 
 `thread move` moves a Local or Cloud thread (or `--self`) to another project by ID or name. It keeps its chat; its next turn starts fresh in that project's folder, and the old folder stays. A running thread moves when its turn ends.
 
-Make a thread a child with `room-cli thread update THREAD --parent-thread PARENT` (or `--self` as the child), or top-level with `--clear-parent-thread`. Unarchiving a child under an archived parent makes it top-level, so its parent stops getting its updates; unarchive the parent first. `room-cli thread unarchive THREAD --keep-parent` keeps the link anyway, but an archived parent gets none of its updates. `room-cli thread unarchive PARENT --with-children` also brings back the threads archived with it (within 10 minutes), still under it. Re-link a top-level child with `--parent-thread`. A Cloud thread sharing another thread's sandbox can only become top-level; one on a cloud VM can't change its parent. Parent changes and `unarchive` run from the desktop app or a Local thread; a Cloud thread's `room-cli` has neither.
+`thread teleport` moves a thread (or `--self`) between this computer and Cloud, defaulting to the opposite side when `--to` is omitted. A running self-teleport waits until the current turn finishes before moving. Cloud threads can teleport themselves to Local even without `room-cli mac`; scoped loops or Mac access below Full ask the user for one click in the desktop app first.
+
+Make a thread a child with `room-cli thread update THREAD --parent-thread PARENT` (or `--self` as the child), or top-level with `--clear-parent-thread`. Unarchiving a child under an archived parent makes it top-level, so its parent stops getting its updates; unarchive the parent first. `room-cli thread unarchive THREAD --keep-parent` keeps the link anyway, but an archived parent gets none of its updates. `room-cli thread unarchive PARENT --with-children` also brings back the threads archived with it (within 10 minutes), still under it. Unarchiving a Local thread whose worktree was parked returns at once and rebuilds the folder in the background. Before reading it, run `room-cli environment status ENV`: it waits for the rebuild (up to a minute), then shows the folder's Git status, or why it is still parked. Re-link a top-level child with `--parent-thread`. A Cloud thread sharing another thread's sandbox can only become top-level; one on a cloud VM can't change its parent. Parent changes and `unarchive` run from the desktop app or a Local thread; a Cloud thread's `room-cli` has neither.
 
 To move a Local thread of any agent into its own worktree, run `room-cli thread worktree`. The thread keeps its ID and chat (agents other than Claude Code and Codex continue in a fresh session that reads the chat) and moves into a new Cloudroom-managed worktree from its current commit when its turn ends; Cloudroom deletes the worktree after archive. Other agents may share the checkout, so pass `--carry` with only the uncommitted files this thread changed, and `--allow-dirty` to leave the rest. Then end your turn without asking the user to continue: Cloudroom resumes you in the new worktree automatically. To fork into a new thread instead, use `room-cli thread fork --new-environment worktree`. Never run `git worktree add` yourself; Cloudroom never cleans those folders up.
 

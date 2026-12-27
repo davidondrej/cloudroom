@@ -1,56 +1,129 @@
 import {
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useTransition,
   type ComponentPropsWithoutRef,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { useNavigate, type NavigateOptions } from "react-router";
+import {
+  matchPath,
+  Router,
+  UNSAFE_createBrowserHistory as createBrowserHistory,
+  useNavigate,
+  type NavigateOptions,
+} from "react-router";
 import { useStore } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { isRoutePath, resolveRouteHref } from "@/lib/route-paths";
+import { APP_ROOT_ROUTE_PATH } from "@cloudroom/client-core";
+import { isRoutePath, resolveRouteHref } from "@/lib/links/routes";
+import { markNewThreadNavigation, markThreadNavigation } from "@/lib/perf";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
-import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
+import { openPaneContentInSplit } from "@/lib/split/open";
 import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
-import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
-import { usePublishPluginDetailOpener } from "@/components/plugin/plugin-detail-opener";
 
-interface RouteNavigationProviderProps {
-  children: ReactNode;
-}
-
-interface RouteAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "href"> {
-  href: string | undefined;
-}
-
-interface ShouldHandleRouteAnchorClickArgs {
-  event: ReactMouseEvent<HTMLAnchorElement>;
-}
-
-interface RouteNavigateOptions {
-  replace?: boolean;
-  state?: NavigateOptions["state"];
-}
-
-type RouteNavigate = (path: string, options?: RouteNavigateOptions) => void;
+type RouteNavigate = (
+  path: string,
+  options?: { replace?: boolean; state?: NavigateOptions["state"] },
+) => void;
 
 interface RouteNavigation {
   navigate: RouteNavigate;
   openInSplit: (path: string) => boolean;
 }
 
-const RouteNavigationContext = createContext<RouteNavigation | null>(null);
-const PluginDetailRouteNavigationContext = createContext<
-  ((pluginId: string) => boolean) | null
->(null);
+interface RouteAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "href"> {
+  href: string | undefined;
+}
 
+const RouteNavigationContext = createContext<RouteNavigation | null>(null);
 const RouteNavigationPendingContext = createContext(false);
+
+function missingProviderNavigate(path: string): never {
+  throw new Error(
+    `useRouteNavigate: no <RouteNavigationProvider> above the caller (navigating to "${path}")`,
+  );
+}
+
+function threadIdForPathname(pathname: string): string | null {
+  const content = paneContentForPathname(pathname);
+  if (content?.kind === "thread") return content.threadId;
+  return (
+    matchPath({ path: "/threads/:threadId", end: false }, pathname)?.params
+      .threadId ?? null
+  );
+}
+
+function resolveInAppRoute(href: string | undefined) {
+  if (href === undefined || typeof window === "undefined") return null;
+  return resolveRouteHref({ currentOrigin: window.location.origin, href });
+}
+
+function canHandleAnchorClick(
+  event: ReactMouseEvent<HTMLElement>,
+  anchor: HTMLAnchorElement,
+  allowSplitModifier: boolean,
+): boolean {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.altKey ||
+    event.shiftKey ||
+    (!allowSplitModifier && (event.ctrlKey || event.metaKey))
+  ) {
+    return false;
+  }
+  const target = anchor.getAttribute("target");
+  return target === null || target === "" || target === "_self";
+}
+
+/**
+ * BrowserRouter that commits thread and root compose route switches at default
+ * priority so already-loaded workspace views are not starved by sync
+ * external-store ticks, while lazy routes stay in a transition so chunks keep
+ * the current view instead of flashing a Suspense fallback.
+ */
+export function AppBrowserRouter({ children }: { children: ReactNode }) {
+  const [history] = useState(() => createBrowserHistory({ v5Compat: true }));
+  const [route, setRoute] = useState(() => ({
+    action: history.action,
+    location: history.location,
+  }));
+
+  useLayoutEffect(
+    () =>
+      history.listen(({ action, location }) => {
+        const next = { action, location };
+        const threadId = threadIdForPathname(location.pathname);
+        const isRootCompose = location.pathname === APP_ROOT_ROUTE_PATH;
+        markThreadNavigation(threadId);
+        if (isRootCompose) markNewThreadNavigation();
+        if (threadId !== null || isRootCompose) {
+          setRoute(next);
+        } else {
+          startTransition(() => setRoute(next));
+        }
+      }),
+    [history],
+  );
+
+  return (
+    <Router
+      location={route.location}
+      navigationType={route.action}
+      navigator={history}
+    >
+      {children}
+    </Router>
+  );
+}
 
 export function useIsRouteNavigationPending(): boolean {
   return useContext(RouteNavigationPendingContext);
@@ -58,118 +131,65 @@ export function useIsRouteNavigationPending(): boolean {
 
 export function useRouteNavigate(): RouteNavigate {
   return (
-    useContext(RouteNavigationContext)?.navigate ?? navigateWithoutProvider
+    useContext(RouteNavigationContext)?.navigate ?? missingProviderNavigate
   );
 }
 
-function navigateWithoutProvider(path: string): void {
-  throw new Error(
-    `useRouteNavigate: no <RouteNavigationProvider> above the caller (navigating to "${path}")`,
-  );
-}
-
-function currentOrigin(): string | null {
-  return typeof window === "undefined" ? null : window.location.origin;
-}
-
-function shouldHandleRouteAnchorClick({
-  event,
-}: ShouldHandleRouteAnchorClickArgs): boolean {
-  if (
-    event.defaultPrevented ||
-    event.button !== 0 ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.shiftKey
-  ) {
-    return false;
-  }
-
-  const target = event.currentTarget.getAttribute("target");
-  return target === null || target === "" || target === "_self";
-}
-
-export function RouteNavigationProvider({
-  children,
-}: RouteNavigationProviderProps) {
-  const navigate = useNavigate();
+export function RouteNavigationProvider({ children }: { children: ReactNode }) {
+  const routerNavigate = useNavigate();
   const store = useStore();
   const isCompact = useIsCompactViewport();
-  const navigateRef = useRef(navigate);
+  const [isPending, startNavTransition] = useTransition();
+  const navigateRef = useRef(routerNavigate);
   useLayoutEffect(() => {
-    navigateRef.current = navigate;
-  }, [navigate]);
-  const [isNavigationPending, startNavigationTransition] = useTransition();
-  const navigateRoute = useCallback<RouteNavigate>(
+    navigateRef.current = routerNavigate;
+  }, [routerNavigate]);
+
+  const navigate = useCallback<RouteNavigate>(
     (path, options) => {
-      startNavigationTransition(() => {
-        if (options === undefined) {
-          navigateRef.current(path);
-          return;
-        }
-        navigateRef.current(path, options);
+      startNavTransition(() => {
+        if (options === undefined) navigateRef.current(path);
+        else navigateRef.current(path, options);
       });
     },
-    [startNavigationTransition],
+    [startNavTransition],
   );
-  const openInSplit = useCallback<RouteNavigation["openInSplit"]>(
-    (path) => {
-      const content = paneContentForPathname(path.split(/[?#]/)[0] ?? path);
+
+  const openInSplit = useCallback(
+    (path: string): boolean => {
+      const content = paneContentForPathname(path.split(/[?#]/, 1)[0] ?? path);
       if (content === null) return false;
       openPaneContentInSplit({
         store,
-        navigate: navigateRoute,
+        navigate,
         content,
         route: path,
         enabled: !isCompact,
       });
       return true;
     },
-    [isCompact, navigateRoute, store],
+    [isCompact, navigate, store],
   );
+
   useEffect(() => {
     const browserApi = getDesktopBrowserApi();
-    if (browserApi === null) {
-      return;
-    }
+    if (browserApi === null) return;
     return browserApi.onOpenTab(({ url }) => {
-      if (!isRoutePath({ path: url })) {
-        return;
-      }
-      navigateRoute(url);
+      if (isRoutePath({ path: url })) navigate(url);
     });
-  }, [navigateRoute]);
+  }, [navigate]);
 
   const value = useMemo<RouteNavigation>(
-    () => ({ navigate: navigateRoute, openInSplit }),
-    [navigateRoute, openInSplit],
+    () => ({ navigate, openInSplit }),
+    [navigate, openInSplit],
   );
+
   return (
     <RouteNavigationContext.Provider value={value}>
-      <RouteNavigationPendingContext.Provider value={isNavigationPending}>
+      <RouteNavigationPendingContext.Provider value={isPending}>
         {children}
       </RouteNavigationPendingContext.Provider>
     </RouteNavigationContext.Provider>
-  );
-}
-
-export function PluginDetailRouteNavigationProvider({
-  children,
-  onOpenPluginDetail,
-}: {
-  children: ReactNode;
-  onOpenPluginDetail: (pluginId: string) => boolean;
-}) {
-  const pane = useOptionalPaneContext();
-  usePublishPluginDetailOpener(
-    ({ pluginId }) => onOpenPluginDetail(pluginId),
-    pane?.isFocused ?? true,
-  );
-  return (
-    <PluginDetailRouteNavigationContext.Provider value={onOpenPluginDetail}>
-      {children}
-    </PluginDetailRouteNavigationContext.Provider>
   );
 }
 
@@ -177,45 +197,27 @@ export function useRouteAnchorDelegate(): (
   event: ReactMouseEvent<HTMLElement>,
 ) => void {
   const navigation = useContext(RouteNavigationContext);
-  const openPluginDetail = useContext(PluginDetailRouteNavigationContext);
   return useCallback(
     (event) => {
-      if (navigation === null || event.defaultPrevented) return;
-      const anchor =
-        event.target instanceof Element
-          ? event.target.closest<HTMLAnchorElement>("a[href]")
-          : null;
-      if (anchor === null || !event.currentTarget.contains(anchor)) return;
-      const target = anchor.getAttribute("target");
-      if (target !== null && target !== "" && target !== "_self") return;
-      if (event.button !== 0 || event.altKey || event.shiftKey) return;
-      const origin = currentOrigin();
-      if (origin === null) return;
-      const route = resolveRouteHref({
-        currentOrigin: origin,
-        href: anchor.getAttribute("href") ?? "",
-      });
-      if (route === null) return;
-      const content = paneContentForPathname(
-        route.path.split(/[?#]/)[0] ?? route.path,
-      );
+      if (navigation === null || !(event.target instanceof Element)) return;
+      const anchor = event.target.closest<HTMLAnchorElement>("a[href]");
       if (
-        content?.kind === "plugin-detail" &&
-        openPluginDetail?.(content.pluginId)
+        anchor === null ||
+        !event.currentTarget.contains(anchor) ||
+        !canHandleAnchorClick(event, anchor, true)
       ) {
-        event.preventDefault();
         return;
       }
-      const opensBeside =
-        event.metaKey || event.ctrlKey || content?.kind === "plugin-detail";
-      if (opensBeside) {
+      const route = resolveInAppRoute(anchor.getAttribute("href") ?? "");
+      if (route === null) return;
+      if (event.metaKey || event.ctrlKey) {
         if (navigation.openInSplit(route.path)) event.preventDefault();
         return;
       }
       event.preventDefault();
       navigation.navigate(route.path);
     },
-    [navigation, openPluginDetail],
+    [navigation],
   );
 }
 
@@ -227,23 +229,18 @@ export function RouteAnchor({
   ...anchorProps
 }: RouteAnchorProps) {
   const navigation = useContext(RouteNavigationContext);
-  const route = useMemo(() => {
-    const origin = currentOrigin();
-    return origin === null || href === undefined
-      ? null
-      : resolveRouteHref({ currentOrigin: origin, href });
-  }, [href]);
+  const route = useMemo(() => resolveInAppRoute(href), [href]);
+
   const handleClick = useCallback(
-    (event: ReactMouseEvent<HTMLAnchorElement>): void => {
+    (event: ReactMouseEvent<HTMLAnchorElement>) => {
       onClick?.(event);
       if (
         route === null ||
         navigation === null ||
-        !shouldHandleRouteAnchorClick({ event })
+        !canHandleAnchorClick(event, event.currentTarget, false)
       ) {
         return;
       }
-
       event.preventDefault();
       navigation.navigate(route.path);
     },

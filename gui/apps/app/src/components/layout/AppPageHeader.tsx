@@ -19,7 +19,7 @@ import {
 } from "@/lib/room-desktop";
 import { useBrandMark } from "@/hooks/useBrandMark";
 import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
-import { observeSharedResize } from "@/lib/shared-resize-observer";
+import { observeSharedResize } from "@/lib/shell/resize-observer";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { BrandMark } from "./BrandMark";
 

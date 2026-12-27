@@ -13,10 +13,10 @@ interface SourceCliResult {
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, "..", "..", "..");
 const contextEnvKeys: string[] = [
-  "BB_ENVIRONMENT_ID",
-  "BB_PROJECT_ID",
-  "BB_THREAD_ID",
-  "BB_THREAD_STORAGE",
+  "ROOM_ENVIRONMENT_ID",
+  "ROOM_PROJECT_ID",
+  "ROOM_THREAD_ID",
+  "ROOM_THREAD_STORAGE",
   "ROOM_ENVIRONMENT_ID",
   "ROOM_PROJECT_ID",
   "ROOM_THREAD_ID",

@@ -3,9 +3,9 @@ import type { TerminalSession } from "@cloudroom/server-contract";
 import { COARSE_POINTER_COMPACT_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { getBrowserUrlHost } from "@/lib/browser-url";
+import { getBrowserUrlHost } from "@/lib/links/addresses";
 import type { SecondaryFileFixedPanelTab } from "@/components/right-panel/store/tab-model";
-import type { PluginThreadPanelActionSlot } from "@/lib/plugin-slots";
+import type { PluginThreadPanelActionSlot } from "@/lib/plugins/slots";
 import { RightPanelFileTabIcon } from "@/components/right-panel/tabs/file-tab-visuals";
 import type {
   SecondaryPanelPaneRenderContext,

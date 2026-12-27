@@ -1,7 +1,7 @@
 import type { JsonValue } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
-import type { ExperimentalNativeRootsResolveAnswer } from "@get-bb/plugin-sdk/host";
+import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
+import type { ExperimentalNativeRootsResolveAnswer } from "@cloudroom/plugin-sdk/host";
 import { describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../../src/constants.js";
 import { ApiError } from "../../../src/errors.js";

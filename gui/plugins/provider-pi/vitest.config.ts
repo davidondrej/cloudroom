@@ -8,7 +8,7 @@ export default defineWorkspaceTestConfig({
     silent: "passed-only",
     projects: sharedWorkerProjects({
       pkgDir: __dirname,
-      name: "bb-plugin-provider-pi",
+      name: "room-plugin-provider-pi",
       include: ["*.test.ts", "*.test.tsx", "src/**/*.test.ts"],
     }),
   },

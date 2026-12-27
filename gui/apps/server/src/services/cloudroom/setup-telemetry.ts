@@ -4,10 +4,10 @@ import { cpus, homedir, release, totalmem } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { getAppSettings } from "@cloudroom/db";
 import { stripTextGitUrlCredentials } from "@cloudroom/domain";
-import { execPortableFile, findCliExecutable, type KnownCli } from "@cloudroom/process-utils";
+import { execPortableFile, findCliExecutable } from "@cloudroom/process-utils";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppDeps } from "../../types.js";
-import { TELEMETRY_ID_FILE_NAME, type TelemetryValue } from "../system/telemetry.js";
+import { TELEMETRY_ID_FILE_NAME, type TelemetryExecution, type TelemetryValue } from "../system/telemetry.js";
 import { claudeAuthStatus, claudeBinary } from "./claude-token.js";
 import { macAccess } from "./previews.js";
 import type { SandboxDirectory } from "./sandboxes.js";
@@ -34,8 +34,11 @@ const sharingEnabled = (current: Deps | null): current is Deps =>
 
 export function startSetupTelemetry(appDeps: Deps): void {
   deps = appDeps;
-  try { firstLaunchAt = statSync(appDeps.config.dataDir).birthtimeMs || firstLaunchAt; } catch { /* keep now */ }
-  const marker = join(appDeps.config.dataDir, "cloudroom-setup-snapshot.json");
+  const { dataDir } = appDeps.config;
+  try { firstLaunchAt = statSync(dataDir).birthtimeMs || firstLaunchAt; } catch { /* keep now */ }
+  // Drop any crashes left from an opted-out run right away so turning telemetry on later never uploads them.
+  if (!sharingEnabled(deps)) void clearUnsentCrashes(dataDir).catch(() => {});
+  const marker = join(dataDir, "cloudroom-setup-snapshot.json");
   updateAttempt = readFile(join(appDeps.config.dataDir, "update-attempt.json"), "utf8").then(text => JSON.parse(text) as UpdateAttempt).catch(() => null);
   setTimeout(() => {
     linkInstall();
@@ -70,8 +73,45 @@ export function reportCloudFailure(): void {
   void sendSnapshot("cloud_failed").catch(() => {});
 }
 
-export function reportCliInstall(cli: KnownCli, trigger: "claude_connect" | "codex_connect" | "local_thread" | "repair", outcome: "ok" | "failed", ms: number, message?: string | null): void {
-  capture("cli_install", () => ({ cli, trigger, outcome, ms, message: scrub(message) }));
+export type CliInstallTrigger = "claude_connect" | "codex_connect" | "local_thread" | "manual" | "auto_update" | "repair";
+export interface CliInstallDetails {
+  action?: "install" | "update";
+  repair?: boolean;
+  code?: string | null;
+  exitCode?: number | null;
+  attempt?: number | null;
+  fromVersion?: string | null;
+  targetVersion?: string | null;
+  actualVersion?: string | null;
+  installed?: boolean | null;
+  saveToDb?: boolean;
+}
+
+export function reportCliInstall(cli: string, trigger: CliInstallTrigger, outcome: "ok" | "failed", ms: number, message?: string | null, details: CliInstallDetails = {}): void {
+  capture("cli_install", () => ({
+    cli: cli === "claude-code" ? "claude" : cli,
+    trigger, outcome, ms, message: scrub(message),
+    ...(details.action ? { action: details.action } : {}),
+    ...(details.repair !== undefined ? { repair: details.repair } : {}),
+    ...(details.code ? { code: details.code } : {}),
+    ...(details.exitCode != null ? { exit_code: details.exitCode } : {}),
+    ...(details.attempt != null ? { attempt: details.attempt } : {}),
+    ...(details.fromVersion ? { from_version: details.fromVersion } : {}),
+    ...(details.targetVersion ? { target_version: details.targetVersion } : {}),
+    ...(details.actualVersion ? { actual_version: details.actualVersion } : {}),
+    ...(details.installed != null ? { installed: details.installed } : {}),
+  }), {}, details.saveToDb !== false);
+}
+
+type SignInStage = "started" | "listening" | "listen_failed" | "browser_launched" | "browser_failed" | "callback_received" | "callback_rejected" | "code_submitted"
+  | "code_rejected" | "redeem_failed" | "redeemed" | "save_failed" | "completed" | "expired" | "cancelled" | "replaced";
+
+export function signInTrackingEnabled() {
+  try { return sharingEnabled(deps); } catch { return false; }
+}
+
+export function reportSignIn(attempt: string | undefined, stage: SignInStage) {
+  if (attempt) capture("desktop_sign_in", () => ({ attempt, stage }));
 }
 
 export function reportSignInFailed(message: string): void {
@@ -108,6 +148,15 @@ function scrubPaths(text: string): string {
     // One segment from the root is a slash command, like Claude's `/login`. A worktree under a dot folder
     // (`~/.gui-cloudroom/.../worktrees/`, `~/.codex/worktrees/`) holds a project, so it is never a tool folder.
     .replace(PATH, path => !WORKTREE.test(path) && (TOOL_PATH.test(path) || /^\/[^/\\]+$/.test(path)) ? path : "<path>");
+}
+
+/** A Cloud session's in-place model pick (`harness_switched` with `in_session`), with its error scrubbed. */
+export function captureModelSwitch(
+  telemetry: AppDeps["telemetry"] | undefined,
+  details: { execution: TelemetryExecution; provider: string; outcome: "ok" | "failed"; step: string | null; code: string | null; ms: number; message: string | null },
+): void {
+  const { execution, provider, outcome, step, code, ms, message } = details;
+  telemetry?.capture({ name: "harness_switched", properties: { execution, from: provider, to: provider, resend: false, outcome, in_session: true, step, code, ms, error_message: scrub(message) } });
 }
 
 /** Drops tokens, keys, credentials, emails, URL queries, long random strings, and every path outside tool and system
@@ -163,7 +212,7 @@ async function reportUpdateAttempt(dataDir: string): Promise<void> {
   const attempt = await updateAttempt;
   if (attempt === null) return;
   await rm(join(dataDir, "update-attempt.json"), { force: true });
-  const version = process.env.BB_DESKTOP_VERSION ?? null;
+  const version = process.env.ROOM_DESKTOP_VERSION ?? null;
   const failed = version === attempt.from;
   const lines = failed ? await shipItLines(attempt.at) : [];
   capture("update_install", () => ({
@@ -179,25 +228,38 @@ export function reportAppReady(): void {
   if (appReadySeen) return;
   appReadySeen = true;
   void updateAttempt.then(attempt => {
-    if (attempt === null || attempt.from === (process.env.BB_DESKTOP_VERSION ?? null)) return;
+    if (attempt === null || attempt.from === (process.env.ROOM_DESKTOP_VERSION ?? null)) return;
     capture("update_ready", () => ({ from: attempt.from, to: attempt.to, ms: Date.now() - attempt.at }));
   });
 }
 
+/** Drops queued desktop crash reports when telemetry is off so turning it on later never uploads them. */
+export async function clearUnsentCrashes(dataDir: string): Promise<void> {
+  await rm(join(dataDir, "last-crash.json"), { force: true });
+}
+
 /** Crashes the desktop app noted in last-crash.json (desktop-crash-report.ts) during the last run. Every platform. */
 async function reportCrashes(dataDir: string): Promise<void> {
-  if (!sharingEnabled(deps)) return;
   const file = join(dataDir, "last-crash.json");
+  if (!sharingEnabled(deps)) {
+    await rm(file, { force: true }).catch(() => {});
+    return;
+  }
   const text = await readFile(file, "utf8").catch(() => null);
   if (text === null) return;
   await rm(file, { force: true });
-  const crashes = JSON.parse(text) as { what: string; reason: string; exit_code: number | null; logs?: string; attempt?: number; cause?: string; version: string; at: number }[];
+  const crashes = JSON.parse(text) as {
+    what: string; reason: string; exit_code: number | null; logs?: string; attempt?: number; cause?: string; version: string; at: number;
+    renderer_mb?: number; gpu_mb?: number; renderer_count?: number; free_mem_mb?: number; total_mem_mb?: number; uptime_s?: number;
+  }[];
   for (const crash of crashes) {
     capture("app_crash", () => ({
       what: crash.what, reason: crash.reason, exit_code: crash.exit_code, version: crash.version, attempt: crash.attempt ?? null, cause: crash.cause ?? null,
+      renderer_mb: crash.renderer_mb ?? null, gpu_mb: crash.gpu_mb ?? null, renderer_count: crash.renderer_count ?? null,
+      free_mem_mb: crash.free_mem_mb ?? null, total_mem_mb: crash.total_mem_mb ?? null, uptime_s: crash.uptime_s ?? null,
       minutes_ago: Math.round((Date.now() - crash.at) / 60_000),
       // The newest 8,000 characters: the events endpoint drops an event whose properties pass 16 KB as JSON.
-      logs: crash.logs?.split("\n").map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null,
+      logs: crash.logs?.split("\n").filter(line => !line.includes("Host plugin stderr")).map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null,
     }));
   }
 }
@@ -219,37 +281,51 @@ function updateFailureCode(lines: string[]): string {
 /** Links this install to its Cloudroom account, so its usage events map to an account. At startup and after sign-in. */
 export const linkInstall = () => { void save("install_linked", {}); };
 
+/** The helper's offline detail (client.py `describe()`) as fixed categories. Its text can hold a path naming the user (#3308). */
+export function helperProblem(detail: string): { step: string | null; code: string } {
+  const head = detail.split(";")[0] ?? "";
+  const code = /PermissionError/.test(head) ? "permissions"
+    : / HTTP \d{3}\b/.test(head) ? "http"
+    : /\bSSL\w*Error/.test(head) ? "tls"
+    : /gaierror/.test(head) ? "dns"
+    : /ConnectionRefused|ConnectionReset|ConnectionAborted|Timeout|timed out|Tunnel connection failed|RemoteDisconnected|IncompleteRead|URLError|OSError|HTTPException/.test(head) ? "network"
+    : "other";
+  return { step: /^(list|pair) /.exec(head)?.[1] ?? null, code };
+}
+
 const helperProblems = new Map<string, number>();
 export function reportMacHelperProblem(detail: string): void {
   if (!sharingEnabled(deps)) return;
-  const now = Date.now(), next = helperProblems.get(detail);
+  const problem = helperProblem(detail), key = `${problem.step} ${problem.code}`;
+  const now = Date.now(), next = helperProblems.get(key);
   if (next === undefined ? helperProblems.size >= 20 : next > now) return;
-  helperProblems.set(detail, Infinity);
-  void save("mac_helper", { outcome: "failed", message: scrub(detail), seconds_since_first_launch: secondsSinceFirstLaunch() }).then((saved) => {
-    if (!saved) helperProblems.set(detail, now + 5 * 60_000);
+  helperProblems.set(key, Infinity);
+  void save("mac_helper", { outcome: "failed", ...problem, seconds_since_first_launch: secondsSinceFirstLaunch() }).then((saved) => {
+    if (!saved) helperProblems.set(key, now + 5 * 60_000);
   });
 }
 
-/** Mac access is on, but its helper didn't start (#109). One try per UTC day; the marker keeps it to one a day per install. */
+/** Mac access is on, but its helper didn't start (#109). One try per UTC day; the marker keeps it to one a day per install.
+ *  Only the code: the reason, such as the Windows repair command, can name the user's account (#3308). Settings shows it. */
 let helperDownDay = "";
-export function reportMacHelperDown(message: string): void {
+export function reportMacHelperDown(): void {
   const day = new Date().toISOString().slice(0, 10);
   if (!sharingEnabled(deps) || helperDownDay === day) return;
   helperDownDay = day;
   const marker = join(deps.config.dataDir, "cloudroom-mac-helper-down.txt");
   void readFile(marker, "utf8").catch(() => "").then(async (last) => {
     if (last === day) return;
-    if (await save("mac_helper", { outcome: "failed", code: "helper_not_running", message: scrub(message), seconds_since_first_launch: secondsSinceFirstLaunch() })) await writeFile(marker, day, { mode: 0o600 });
+    if (await save("mac_helper", { outcome: "failed", code: "helper_not_running", seconds_since_first_launch: secondsSinceFirstLaunch() })) await writeFile(marker, day, { mode: 0o600 });
   }).catch(() => {});
 }
 
 /** Telemetry must never break setup, so building or sending an event can't throw. `eventOnly` never reaches our database. */
-function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}): void {
-  if (!sharingEnabled(deps)) return;
+function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "desktop_sign_in" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}, saveToDb = true): void {
   try {
+    if (!sharingEnabled(deps)) return;
     const event: Record<string, TelemetryValue> = { ...properties(), seconds_since_first_launch: secondsSinceFirstLaunch() };
     deps.telemetry.capture({ name, properties: { ...event, ...eventOnly } });
-    if (event.outcome === "failed" || event.reason === "connect_failed" || event.reason === "cloud_failed") void save(name, event);
+    if (saveToDb && (event.outcome === "failed" || event.reason === "connect_failed" || event.reason === "cloud_failed")) void save(name, event);
   } catch (error) { deps?.logger.debug({ err: error, event: name }, "Setup telemetry failed"); }
 }
 

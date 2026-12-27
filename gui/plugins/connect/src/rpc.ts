@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineRpcContract, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type PluginRpcHandlers } from "@cloudroom/plugin-sdk";
 import { connectCredentialSchema } from "@cloudroom/connect-client";
 import type { ConnectTunnel } from "./tunnel.js";
 import type { PhoneRelay } from "./phone.js";

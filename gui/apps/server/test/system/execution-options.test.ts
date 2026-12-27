@@ -6,15 +6,18 @@ import {
   updateHost,
 } from "@cloudroom/db";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
+import { captureFirstPartyProviderDeclarations } from "@cloudroom/agent-runtime/test";
 import {
   hostDaemonServerWsMessageSchema,
   type HostDaemonOnlineRpcRequestMessage,
 } from "@cloudroom/host-daemon-contract";
 import {
   appendCustomModels,
+  listInstallableProviderInfos,
   listSystemProviderInfos,
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
+  restartSystemModelDiscovery,
 } from "../../src/services/system/execution-options.js";
 import { ApiError } from "../../src/errors.js";
 import { availableModelFixture } from "../helpers/available-models.js";
@@ -45,7 +48,6 @@ const INSTALLED_ONLY_PROVIDER_IDS = [
   "acp-omp",
   "acp-grok",
   "acp-fx",
-  "acp-hermes-agent",
   "acp-openclaw",
   "acp-devin",
   "acp-droid",
@@ -622,12 +624,15 @@ describe("resolveSystemExecutionOptions", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
+        "acp-dsh",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
         code: "failed",
+        hostUnavailable: "suspended",
       });
       expect(request).not.toHaveBeenCalled();
       expect(warn).not.toHaveBeenCalled();
@@ -935,6 +940,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "codex",
           code: "failed",
+          hostUnavailable: "disconnected",
         });
         const hostLookupWarning = warn.mock.calls.find(
           ([, message]) =>
@@ -985,6 +991,8 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "claude-code",
           code: "failed",
+          canRestart: true,
+          detail: "Provider failed",
         });
         expect(response.models.map((model) => model.model)).toEqual([
           "claude-opus-5-5[1m]",
@@ -1001,7 +1009,7 @@ describe("resolveSystemExecutionOptions", () => {
     );
   });
 
-  it("hides custom models while streamer mode is on and restores them when it is off", async () => {
+  it("lists custom models whether streamer mode is on or off", async () => {
     await withTestHarness(
       {
         customModels: [
@@ -1041,7 +1049,10 @@ describe("resolveSystemExecutionOptions", () => {
           ...getAppSettings(harness.db),
           streamerMode: true,
         });
-        expect(await listModelIds()).toEqual(["claude-opus-5"]);
+        expect(await listModelIds()).toEqual([
+          "claude-opus-5",
+          "claude-example-preview",
+        ]);
 
         setAppSettings(harness.db, {
           ...getAppSettings(harness.db),
@@ -1119,6 +1130,8 @@ describe("resolveSystemExecutionOptions", () => {
       expect(response.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "timeout",
+        canRestart: true,
+        detail: "Model probe timed out",
       });
       expect(response.models.map((model) => model.model)).toEqual([
         "claude-opus-5-5[1m]",
@@ -1325,7 +1338,15 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"],
+          [
+            "claude-code",
+            "codex",
+            "acp-antigravity",
+            "pi",
+            "acp-hermes-agent",
+            "acp-cursor",
+            "acp-dsh",
+          ],
         );
       },
     );
@@ -1413,6 +1434,40 @@ describe("resolveSystemExecutionOptions", () => {
     });
   });
 
+  it("carries Cursor's update steps when it lists no models, on a read, a cached read and a restart (#3177)", async () => {
+    await withTestHarness({}, async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-execution-options-cli-outdated",
+      });
+      const updateHint =
+        "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.";
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        modelErrorsByProviderId: {
+          "acp-cursor": { errorCode: "cli_outdated", errorMessage: updateHint },
+        },
+      });
+      const query = { hostId: host.id, providerId: "acp-cursor" };
+      const expected = {
+        providerId: "acp-cursor",
+        code: "failed",
+        canRestart: true,
+        updateHint,
+      };
+
+      for (const read of [
+        resolveSystemExecutionOptions,
+        resolveSystemExecutionOptions,
+        restartSystemModelDiscovery,
+      ]) {
+        expect((await read(harness.deps, query)).modelLoadError).toEqual(
+          expected,
+        );
+      }
+    });
+  });
+
   it.each([
     ["missing executable", "missing_executable", "missing_executable"],
     ["auth required", "auth_required", "auth_required"],
@@ -1453,6 +1508,10 @@ describe("resolveSystemExecutionOptions", () => {
           expect(response.modelLoadError).toEqual({
             providerId: "acp-broken-agent",
             code: expectedCode,
+            // A launch failure keeps the host's error so it isn't read as signed out (#3519).
+            ...(expectedCode === "failed"
+              ? { canRestart: true, detail: "model list failed" }
+              : {}),
           });
           expect(response.providers).toEqual(
             expect.arrayContaining([
@@ -1731,6 +1790,135 @@ describe("resolveSystemExecutionOptions provider model catalog", () => {
         expect(healthCount()).toBe(2 * probeCount);
       } finally {
         vi.useRealTimers();
+      }
+    });
+  });
+
+  it("filters installable providers by the target host's canInstall, reuses the shared cache, and logs 502 errors without dropping cached results", async () => {
+    await withTestHarness({}, async (harness) => {
+      const warn = vi.fn();
+      harness.deps.logger = { ...harness.deps.logger, warn };
+      const linuxHost = seedHostSession(harness.deps, {
+        id: "host-installable-linux-target",
+      });
+      const windowsHost = seedHostSession(harness.deps, {
+        id: "host-installable-windows-target",
+      });
+      const linuxResponder = registerHostRpcResponder(harness, {
+        hostId: linuxHost.host.id,
+        sessionId: linuxHost.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          return {
+            ok: true,
+            result: {
+              ...providerDiscoveryHealth(false),
+              health: {
+                ...providerDiscoveryHealth(false).health,
+                canInstall: true,
+              },
+            },
+          };
+        },
+      });
+      let failDroid = false;
+      const windowsResponder = registerHostRpcResponder(harness, {
+        hostId: windowsHost.host.id,
+        sessionId: windowsHost.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          if (failDroid && request.command.providerId === "acp-droid") {
+            return {
+              ok: false,
+              errorCode: "host_unavailable",
+              errorMessage: "Host is not connected",
+            };
+          }
+          const canInstall = request.command.providerId !== "acp-fx";
+          return {
+            ok: true,
+            result: {
+              ...providerDiscoveryHealth(false),
+              health: {
+                ...providerDiscoveryHealth(false).health,
+                canInstall,
+              },
+            },
+          };
+        },
+      });
+
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      try {
+        // Windows server targeting a Linux/macOS host still offers fx/a0lite and reuses the shared cache.
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        const a0liteDeclarations =
+          await captureFirstPartyProviderDeclarations("provider-a0lite");
+        expect(a0liteDeclarations[0]?.maintenance?.installation).toBe(true);
+        const fromWindowsServer = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: linuxHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(fromWindowsServer).toContain("acp-fx");
+        expect(fromWindowsServer).toContain("acp-openclaw");
+        expect(fromWindowsServer).toContain("acp-droid");
+        const linuxProbeCount = linuxResponder.requests.length;
+        expect(
+          (
+            await listInstallableProviderInfos(harness.deps, {
+              hostId: linuxHost.host.id,
+            })
+          ).map((provider) => provider.id),
+        ).toEqual(fromWindowsServer);
+        expect(linuxResponder.requests.length).toBe(linuxProbeCount);
+
+        // Linux/macOS server targeting a Windows host hides fx while keeping OpenClaw and Droid.
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "linux",
+        });
+        const fromLinuxServer = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: windowsHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(fromLinuxServer).not.toContain("acp-fx");
+        expect(fromLinuxServer).toContain("acp-openclaw");
+        expect(fromLinuxServer).toContain("acp-droid");
+        const windowsProbeCount = windowsResponder.requests.length;
+
+        // A 502 host_unavailable error on an uncached provider logs a warning while preserving valid cached results.
+        failDroid = true;
+        harness.deps.providerRegistry.forgetInstalledKey({
+          hostId: windowsHost.host.id,
+          providerId: "acp-droid",
+        });
+        const afterPartialFailure = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: windowsHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(afterPartialFailure).toContain("acp-openclaw");
+        expect(afterPartialFailure).not.toContain("acp-droid");
+        expect(afterPartialFailure).not.toContain("acp-fx");
+        expect(windowsResponder.requests.length).toBe(windowsProbeCount + 1);
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            hostId: windowsHost.host.id,
+            providerId: "acp-droid",
+          }),
+          "Failed to resolve installed-only provider status",
+        );
+      } finally {
+        Object.defineProperty(process, "platform", platform);
       }
     });
   });

@@ -1,7 +1,7 @@
 import { promptDraftToInput } from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useFailedPromptMessages } from "@/hooks/usePromptDraftStorage";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { PromptBannerActionButton } from "./prompt-banner-actions";
 
 /** A failed send waits here (it may still have landed if `uncertain`). Nothing is resent on its own. */

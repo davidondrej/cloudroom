@@ -1,67 +1,50 @@
-import readline from "node:readline/promises";
+import { createInterface } from "node:readline/promises";
 import { styleText } from "node:util";
 
-type Formatter = (value: string) => string;
+type TextStyle = Parameters<typeof styleText>[0];
 
-interface ConfirmTypedWordArgs {
+function supportsAnsi(): boolean {
+  if (process.env.NO_COLOR || process.argv.includes("--no-color")) return false;
+  if (process.env.FORCE_COLOR || process.argv.includes("--color")) return true;
+  if (process.platform === "win32" || process.env.CI) return true;
+  return Boolean(process.stdout.isTTY && process.env.TERM !== "dumb");
+}
+
+const useAnsi = supportsAnsi();
+const paint = (style: TextStyle) => (text: string) =>
+  useAnsi ? styleText(style, text, { validateStream: false }) : text;
+
+export const dim = paint("dim");
+export const bold = paint("bold");
+export const green = paint("green");
+export const cyan = paint("cyan");
+export const yellow = paint("yellow");
+
+export function log(symbol: string, text: string): void {
+  process.stdout.write(`  ${symbol}  ${text}\n`);
+}
+
+export function endStep(symbol: string, text: string): void {
+  if (process.stdout.isTTY) process.stdout.write("\x1b[2K");
+  log(symbol, text);
+}
+
+export async function confirmTypedWord(opts: {
   renderIntro: () => void;
   word: string;
-}
-
-// NO_COLOR or --no-color wins; otherwise color when forced, on Windows, on a terminal that isn't "dumb", or in CI.
-const { argv, env, platform, stdout } = process;
-const colorEnabled =
-  !(env.NO_COLOR || argv.includes("--no-color")) &&
-  Boolean(
-    env.FORCE_COLOR ||
-    argv.includes("--color") ||
-    platform === "win32" ||
-    (stdout.isTTY && env.TERM !== "dumb") ||
-    env.CI,
-  );
-
-const color =
-  (format: Parameters<typeof styleText>[0]): Formatter =>
-  (value) =>
-    colorEnabled ? styleText(format, value, { validateStream: false }) : value;
-
-export const dim = color("dim");
-export const bold = color("bold");
-export const green = color("green");
-export const cyan = color("cyan");
-export const yellow = color("yellow");
-
-export function log(icon: string, msg: string): void {
-  process.stdout.write(`  ${icon}  ${msg}\n`);
-}
-
-export function endStep(icon: string, msg: string): void {
-  if (process.stdout.isTTY) {
-    process.stdout.write("\x1b[2K");
-  }
-  log(icon, msg);
-}
-
-export async function confirmTypedWord(
-  args: ConfirmTypedWordArgs,
-): Promise<boolean> {
+}): Promise<boolean> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error(
       "Interactive confirmation requires a TTY. Re-run with --yes to confirm.",
     );
   }
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
-
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    args.renderIntro();
-    const answer = await rl.question(
-      `  ${dim("?")}  Type ${bold(`"${args.word}"`)} to continue: `,
+    opts.renderIntro();
+    const reply = await rl.question(
+      `  ${dim("?")}  Type ${bold(`"${opts.word}"`)} to continue: `,
     );
-    return answer.trim() === args.word;
+    return reply.trim() === opts.word;
   } finally {
     rl.close();
   }

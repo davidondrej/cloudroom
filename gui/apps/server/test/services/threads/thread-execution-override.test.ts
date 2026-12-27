@@ -1,3 +1,4 @@
+import { ACP_AGENT_MANAGED_REASONING_EFFORT } from "@cloudroom/domain";
 import { describe, expect, it } from "vitest";
 import { createTestProviderRegistry } from "../../helpers/provider-registry.js";
 import { resolveThreadExecutionOverrideUpdate } from "../../../src/services/threads/thread-execution-override.js";
@@ -40,6 +41,27 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         fallbackModel: null,
       }),
     ).toThrow(/not available in this thread's claude-code model catalog/);
+  });
+
+  it("names the models the check accepts, default first, so an agent can pick one at once (#4366)", () => {
+    const reject = (models: typeof CATALOG) => () =>
+      resolveThreadExecutionOverrideUpdate(registry, {
+        existing: EMPTY,
+        patch: { model: "gpt-5.5" },
+        models,
+        providerId: "codex",
+        fallbackModel: null,
+      });
+    const many = Array.from({ length: 14 }, (_, index) =>
+      availableModelFixture({ model: `m${index}`, isDefault: index === 3 }),
+    );
+    expect(reject(CATALOG)).toThrow(
+      "Choose one of: claude-opus-4-8, claude-haiku-4-5.",
+    );
+    expect(reject(many)).toThrow(
+      "Choose one of: m3 (default), m0, m1, m2, m4, m5, m6, m7, m8, m9, m10, m11, or 2 more (room-cli provider models codex).",
+    );
+    expect(reject([])).toThrow("Choose a model offered by codex.");
   });
 
   it("accepts an explicit reasoning level supported by the target model", () => {
@@ -183,6 +205,66 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "high",
+    });
+  });
+
+  it("checks an explicit level on an agent-managed ACP model against the provider's levels (#2692)", () => {
+    const managed = {
+      ...availableModelFixture({ model: "opencode/big-pickle" }),
+      supportedReasoningEfforts: [ACP_AGENT_MANAGED_REASONING_EFFORT],
+      defaultReasoningEffort: "medium" as const,
+    };
+
+    expect(
+      resolveThreadExecutionOverrideUpdate(registry, {
+        existing: {
+          modelOverride: "opencode/big-pickle",
+          reasoningLevelOverride: "high",
+        },
+        patch: { reasoningLevel: "low" },
+        models: [managed],
+        providerId: "acp-opencode",
+        fallbackModel: "opencode/big-pickle",
+      }),
+    ).toEqual({
+      modelOverride: "opencode/big-pickle",
+      reasoningLevelOverride: "low",
+    });
+  });
+
+  it("stores acp-default as an explicit ACP override even when concrete models are listed and no fallback exists (#2822)", () => {
+    const models = [
+      availableModelFixture({ model: "openrouter:anthropic/claude-sonnet-5" }),
+    ];
+    expect(
+      resolveThreadExecutionOverrideUpdate(registry, {
+        existing: {
+          modelOverride: "custom:venice:broken",
+          reasoningLevelOverride: null,
+        },
+        patch: { model: "acp-default" },
+        models,
+        providerId: "acp-hermes-agent",
+        fallbackModel: null,
+      }),
+    ).toEqual({
+      modelOverride: "acp-default",
+      reasoningLevelOverride: null,
+    });
+    expect(
+      resolveThreadExecutionOverrideUpdate(registry, {
+        existing: {
+          modelOverride: "custom:venice:broken",
+          reasoningLevelOverride: null,
+        },
+        patch: { model: "acp-default" },
+        models,
+        providerId: "acp-hermes-agent",
+        fallbackModel: "custom:venice:broken",
+      }),
+    ).toEqual({
+      modelOverride: "acp-default",
+      reasoningLevelOverride: null,
     });
   });
 });

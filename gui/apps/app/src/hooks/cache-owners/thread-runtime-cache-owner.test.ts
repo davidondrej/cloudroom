@@ -6,7 +6,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   makeThreadListEntry as makeThreadListEntryFixture,
   makeThreadQueuedMessage as makeThreadQueuedMessageFixture,

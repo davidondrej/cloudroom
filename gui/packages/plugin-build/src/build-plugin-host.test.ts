@@ -57,8 +57,8 @@ describe("plugin host build", () => {
     await writeFile(
       join(dir, "host.ts"),
       [
-        'import { experimental_defineHostEntry, type ExperimentalHostEntry } from "@get-bb/plugin-sdk/host";',
-        'import { defineRpcContract } from "@get-bb/plugin-sdk";',
+        'import { experimental_defineHostEntry, type ExperimentalHostEntry } from "@cloudroom/plugin-sdk/host";',
+        'import { defineRpcContract } from "@cloudroom/plugin-sdk";',
         'const schema = { "~standard": { validate(value: unknown) { return { value }; } } };',
         "const contract = defineRpcContract({ echo: {",
         "  input: schema,",
@@ -84,15 +84,15 @@ describe("plugin host build", () => {
     const metadata = JSON.parse(await readFile(result.metaPath, "utf8")) as {
       pluginId: string;
       pluginVersion: string;
-      builtWith: { bbVersion: string };
+      builtWith: { roomVersion: string };
       artifactDigest: string;
     };
 
-    expect(bundle).not.toMatch(/from\s+["']@get-bb\/plugin-sdk/u);
+    expect(bundle).not.toMatch(/from\s+["']@(?:cloudroom|get-bb)\/plugin-sdk/u);
     expect(metadata).toMatchObject({
       pluginId: "host-build-fixture",
       pluginVersion: "1.2.3",
-      builtWith: { bbVersion: "0.9.0-test" },
+      builtWith: { roomVersion: "0.9.0-test" },
       artifactDigest: result.artifactDigest,
     });
     expect(result.artifactDigest).toBe(
@@ -259,7 +259,7 @@ describe("plugin host build", () => {
     await writeFile(
       join(dir, "host.ts"),
       [
-        'import { experimental_compareVersions, experimental_defineProviderBridge, threadDeltaSchema, threadStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";',
+        'import { experimental_compareVersions, experimental_defineProviderBridge, threadDeltaSchema, threadStartParamsSchema } from "@cloudroom/plugin-sdk/provider-bridge";',
         "export const compareVersions = experimental_compareVersions;",
         "export const experimental_providerBridge = experimental_defineProviderBridge({",
         "  handleLine(line) {",
@@ -309,7 +309,7 @@ describe("plugin host build", () => {
       "  experimental_defineHostEntry,",
       "  experimental_nativeRootsHostContract,",
       "  type ExperimentalHostEntry,",
-      '} from "@get-bb/plugin-sdk/host";',
+      '} from "@cloudroom/plugin-sdk/host";',
       "export default experimental_defineHostEntry({",
       "  contract: experimental_nativeRootsHostContract,",
       "  handlers: { resolveNativeRoots: () => ({ roots: [] }) },",
@@ -334,7 +334,7 @@ describe("plugin host build", () => {
       await expect(
         buildPluginHost(dir, "0.9.0-test", await testToolchain()),
       ).rejects.toThrow(
-        '"@get-bb/plugin-sdk/host" is not installed for this plugin (no node_modules/@get-bb/plugin-sdk); a host entry that imports experimental_nativeRootsHostContract needs the SDK as a dependency',
+        '"@cloudroom/plugin-sdk/host" is not installed for this plugin (no node_modules/@cloudroom/plugin-sdk); a host entry that imports experimental_nativeRootsHostContract needs the SDK as a dependency',
       );
     });
 
@@ -342,17 +342,17 @@ describe("plugin host build", () => {
       const dir = await mkdtemp(join(tmpdir(), "bb-host-unbuilt-sdk-test-"));
       tempDirs.push(dir);
       await writeFixture(dir);
-      const sdkDir = join(dir, "node_modules", "@get-bb", "plugin-sdk");
+      const sdkDir = join(dir, "node_modules", "@cloudroom", "plugin-sdk");
       await mkdir(sdkDir, { recursive: true });
       await writeFile(
         join(sdkDir, "package.json"),
         JSON.stringify({
-          name: "@get-bb/plugin-sdk",
+          name: "@cloudroom/plugin-sdk",
           version: "0.0.0-test",
           type: "module",
           exports: {
             "./host": {
-              types: "./bundled-types/bb-plugin-sdk-host.d.ts",
+              types: "./bundled-types/room-plugin-sdk-host.d.ts",
               import: "./dist/host.js",
               default: "./dist/host.js",
             },
@@ -363,7 +363,7 @@ describe("plugin host build", () => {
       await expect(
         buildPluginHost(dir, "0.9.0-test", await testToolchain()),
       ).rejects.toThrow(
-        `"@get-bb/plugin-sdk/host" is installed for this plugin but its dist is not built: run the SDK build (${join(await realpath(sdkDir), "dist", "host.js")} is missing); a host entry that imports experimental_nativeRootsHostContract needs the built SDK`,
+        `"@cloudroom/plugin-sdk/host" is installed for this plugin but its dist is not built: run the SDK build (${join(await realpath(sdkDir), "dist", "host.js")} is missing); a host entry that imports experimental_nativeRootsHostContract needs the built SDK`,
       );
     });
   });

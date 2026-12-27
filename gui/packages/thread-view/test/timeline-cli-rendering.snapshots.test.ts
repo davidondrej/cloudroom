@@ -2208,6 +2208,30 @@ describe("timeline CLI rendering snapshots", () => {
     `);
   });
 
+  it("reads a system shell's script but shows the agent's own shell in full", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted(),
+      event.commandCompleted({
+        itemId: "read-1",
+        command: "/bin/zsh -lc 'cat src/a.ts'",
+      }),
+      event.commandCompleted({
+        itemId: "own-shell-1",
+        command: "./tools/bash -c 'cat src/b.ts'",
+      }),
+      event.assistantCompleted({
+        itemId: "assistant-1",
+        text: "Done.",
+      }),
+      event.turnCompleted(),
+    ]);
+
+    expect(timeline.text).toContain("Read src/a.ts");
+    expect(timeline.text).toContain("Ran ./tools/bash -c 'cat src/b.ts'");
+    expect(timeline.text).not.toContain("Read src/b.ts");
+  });
+
   it("summarizes file changes by action while preserving repeated change rows", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderIdleTimeline([

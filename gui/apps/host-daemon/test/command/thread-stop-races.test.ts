@@ -492,4 +492,47 @@ describe("thread.stop race semantics", () => {
     ]);
     expect(runtime.hasThread("t-double")).toBe(false);
   });
+
+  it("archive cleanup ends an idle session whose background command still runs (#4194)", async () => {
+    const harness = await createRaceHarness();
+    await dispatchCommand(
+      threadStartCommand(harness, {
+        threadId: "t-bg",
+        inputText: "bg_task",
+        bridgeLaunch: await scriptedEchoDispatchLaunch({
+          scripted: { sessionRestorable: true },
+        }),
+      }),
+      harness.dispatchOptions,
+    );
+    const runtime = harness.requireRuntime();
+    await vi.waitFor(
+      () => {
+        expect(harness.events).toContainEqual(
+          expect.objectContaining({ type: "turn/completed", threadId: "t-bg" }),
+        );
+      },
+      { timeout: 5_000 },
+    );
+    expect(runtime.hasOpenBackgroundWork()).toBe(true);
+    // The idle reaper still keeps it, so Claude wakes when the job ends.
+    await harness.manager.reapIdleProviderSessions({
+      idleForMs: 0,
+      nowMs: Date.now(),
+      threadId: "t-bg",
+    });
+    expect(runtime.hasThread("t-bg")).toBe(true);
+
+    await dispatchCommand(
+      {
+        type: "thread.processes.stop",
+        environmentId: ENVIRONMENT_ID,
+        threadId: "t-bg",
+      },
+      harness.dispatchOptions,
+    );
+
+    expect(recordedThreadStops(harness)).toHaveLength(1);
+    expect(runtime.hasThread("t-bg")).toBe(false);
+  });
 });

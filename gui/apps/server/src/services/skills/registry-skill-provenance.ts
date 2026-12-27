@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 
-export const REGISTRY_SKILL_PROVENANCE_FILE_NAME = ".bb-registry-skill.json";
+export const REGISTRY_SKILL_PROVENANCE_FILE_NAME = ".room-registry-skill.json";
+export const LEGACY_REGISTRY_SKILL_PROVENANCE_FILE_NAME = ".bb-registry-skill.json";
 
 const registrySkillProvenanceSchema = z
   .object({
@@ -30,17 +31,18 @@ export async function writeRegistrySkillProvenance(args: {
 export function readRegistrySkillProvenance(
   skillDirectoryPath: string,
 ): string | null {
-  try {
-    const parsed = registrySkillProvenanceSchema.safeParse(
-      JSON.parse(
-        readFileSync(
-          path.join(skillDirectoryPath, REGISTRY_SKILL_PROVENANCE_FILE_NAME),
-          "utf8",
-        ),
-      ),
-    );
-    return parsed.success ? parsed.data.registrySkillId : null;
-  } catch {
-    return null;
+  for (const fileName of [
+    REGISTRY_SKILL_PROVENANCE_FILE_NAME,
+    LEGACY_REGISTRY_SKILL_PROVENANCE_FILE_NAME,
+  ]) {
+    try {
+      const parsed = registrySkillProvenanceSchema.safeParse(
+        JSON.parse(readFileSync(path.join(skillDirectoryPath, fileName), "utf8")),
+      );
+      return parsed.success ? parsed.data.registrySkillId : null;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }

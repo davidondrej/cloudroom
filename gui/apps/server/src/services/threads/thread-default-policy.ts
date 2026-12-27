@@ -1,6 +1,7 @@
 import { getEnvironmentProvider } from "../plugins/plugin-environment-provider-registry.js";
 import type {
   AvailableModel,
+  LocalPathProjectSource,
   PermissionMode,
   ProjectExecutionDefaults,
   RecordedPermissionMode,
@@ -8,13 +9,14 @@ import type {
   ServiceTier,
   Thread,
 } from "@cloudroom/domain";
-import { getEnvironment, getProjectSourceByHost } from "@cloudroom/db";
+import { getEnvironment } from "@cloudroom/db";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
 import {
   PERSONAL_PROJECT_ID,
   clampPermissionModeToCeiling,
   defaultReasoningLevel,
   isLocalPathProjectSource,
+  permissionModeRank,
   reconcileReasoningLevel,
 } from "@cloudroom/domain";
 import type {
@@ -22,12 +24,21 @@ import type {
   ProviderEnvironmentArgs,
 } from "@cloudroom/server-contract";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
-import { resolveGitCheckoutAvailability } from "../environments/provider-availability.js";
+import {
+  classifyGitCheckoutAvailability,
+  getCachedProjectSourceByHost,
+  gitCheckoutAvailabilityKey,
+  resolveGitCheckoutAvailability,
+  type CheckoutInspectionCache,
+  type GitCheckoutAvailability,
+} from "../environments/provider-availability.js";
 import type { WorkSessionDeps } from "../../types.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import { ApiError } from "../../errors.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
-import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import { requirePrimaryHostId } from "../hosts/primary-host.js";
+import { requireConnectedHostSession } from "../lib/entity-lookup.js";
+import type { HostNotConnectedStep } from "../lib/lifecycle-api-errors.js";
 import { resolveProjectWorkspaceTarget } from "../projects/project-workspace.js";
 import { resolveDefaultWorktreeBaseBranch } from "../projects/worktree-base-branch.js";
 import {
@@ -90,6 +101,8 @@ interface ResolveThreadDefaultPermissionModeArgs {
 }
 
 interface ResolveThreadExecutionPermissionModeArgs {
+  /** Whether the thread is still in Codex's Plan mode; read only before a saved mode narrows (#4368). */
+  isInPlanMode?: () => boolean;
   lastExecutionPermissionMode?: RecordedPermissionMode;
   parentThread?: ParentThread | null;
   parentThreadExecutionPermissionMode?: RecordedPermissionMode;
@@ -102,8 +115,13 @@ interface ResolveThreadExecutionPermissionModeArgs {
 }
 
 interface ResolveCreateThreadEnvironmentArgs {
+  checkoutInspectionCache?: CheckoutInspectionCache;
+  /** How a create refuses a primary machine that isn't connected (#2733). */
+  hostRefusal?: HostNotConnectedStep;
   parentThread: ParentThread | null;
   projectId: string;
+  /** Wakes a host before its checkout is inspected; a suspended host can't answer (#2704). */
+  readyHost?: (hostId: string) => Promise<void>;
   requestedEnvironment: CreateThreadEnvironment;
 }
 
@@ -125,7 +143,7 @@ type ImplicitHostDefaultEnvironment = Extract<
   EnvironmentArgs,
   { type: "host" }
 > & {
-  workspace: { path: null; type: "unmanaged" };
+  workspace: { branch?: undefined; path: null; type: "unmanaged" };
 };
 
 function isImplicitHostDefaultEnvironment(
@@ -134,7 +152,8 @@ function isImplicitHostDefaultEnvironment(
   return (
     environment.type === "host" &&
     environment.workspace.type === "unmanaged" &&
-    environment.workspace.path === null
+    environment.workspace.path === null &&
+    environment.workspace.branch === undefined
   );
 }
 
@@ -276,22 +295,63 @@ function requireDefaultEnvironmentProvider(id: string): string {
   return id;
 }
 
-async function hasUsableGitCheckout(
+async function inspectHostProjectCheckout(
   deps: WorkSessionDeps,
-  args: { hostId: string; projectId: string },
-): Promise<boolean> {
-  const source = getProjectSourceByHost(deps.db, args.projectId, args.hostId);
-  if (source === null || !isLocalPathProjectSource(source)) return true;
+  args: {
+    checkoutInspectionCache?: CheckoutInspectionCache;
+    hostId: string;
+    projectId: string;
+  },
+): Promise<{
+  availability: GitCheckoutAvailability;
+  source: LocalPathProjectSource;
+} | null> {
+  const source = getCachedProjectSourceByHost(deps.db, {
+    ...(args.checkoutInspectionCache !== undefined
+      ? { cache: args.checkoutInspectionCache }
+      : {}),
+    hostId: args.hostId,
+    projectId: args.projectId,
+  });
+  if (source === null || !isLocalPathProjectSource(source)) return null;
   const availability = await resolveGitCheckoutAvailability(deps, {
+    ...(args.checkoutInspectionCache !== undefined
+      ? { cache: args.checkoutInspectionCache }
+      : {}),
     hostId: args.hostId,
     path: source.path,
   });
-  return availability.status === "available";
+  return { availability, source };
+}
+
+async function hasUsableGitCheckout(
+  deps: WorkSessionDeps,
+  args: {
+    checkoutInspectionCache?: CheckoutInspectionCache;
+    hostId: string;
+    projectId: string;
+  },
+): Promise<boolean> {
+  const inspected = await inspectHostProjectCheckout(deps, args);
+  return inspected === null || inspected.availability.status === "available";
+}
+
+function requireConnectedCreateHostId(
+  deps: WorkSessionDeps,
+  refusal: HostNotConnectedStep | undefined,
+): string {
+  const hostId = requirePrimaryHostId(deps);
+  requireConnectedHostSession(deps, hostId, refusal);
+  return hostId;
 }
 
 export async function resolveProjectDefaultThreadEnvironment(
   deps: WorkSessionDeps,
-  args: { projectId: string },
+  args: {
+    checkoutInspectionCache?: CheckoutInspectionCache;
+    hostRefusal?: HostNotConnectedStep;
+    projectId: string;
+  },
 ): Promise<ResolvedCreateThreadEnvironment> {
   if (args.projectId === PERSONAL_PROJECT_ID) {
     return {
@@ -301,13 +361,13 @@ export async function resolveProjectDefaultThreadEnvironment(
       ),
       machine: {
         type: "existing",
-        hostId: requireConnectedPrimaryHostId(deps),
+        hostId: requireConnectedCreateHostId(deps, args.hostRefusal),
       },
       inputs: null,
     };
   }
 
-  const hostId = requireConnectedPrimaryHostId(deps);
+  const hostId = requireConnectedCreateHostId(deps, args.hostRefusal);
   const source = resolveProjectWorkspaceTarget(deps, {
     hostId,
     projectId: args.projectId,
@@ -321,6 +381,10 @@ export async function resolveProjectDefaultThreadEnvironment(
       remoteRefresh: "background",
     },
   });
+  args.checkoutInspectionCache?.gitCheckoutAvailability.set(
+    gitCheckoutAvailabilityKey(hostId, source.path),
+    Promise.resolve(classifyGitCheckoutAvailability(source.path, checkout)),
+  );
   const baseBranch = resolveDefaultWorktreeBaseBranch(checkout);
   if (baseBranch === null) {
     return {
@@ -378,6 +442,9 @@ export async function resolveCreateThreadEnvironment(
     }
     if (
       !(await hasUsableGitCheckout(deps, {
+        ...(args.checkoutInspectionCache !== undefined
+          ? { checkoutInspectionCache: args.checkoutInspectionCache }
+          : {}),
         hostId: parentEnvironment.hostId,
         projectId: args.projectId,
       }))
@@ -396,6 +463,12 @@ export async function resolveCreateThreadEnvironment(
   const environment =
     args.requestedEnvironment.type === "project-default"
       ? await resolveProjectDefaultThreadEnvironment(deps, {
+          ...(args.checkoutInspectionCache !== undefined
+            ? { checkoutInspectionCache: args.checkoutInspectionCache }
+            : {}),
+          ...(args.hostRefusal !== undefined
+            ? { hostRefusal: args.hostRefusal }
+            : {}),
           projectId: args.projectId,
         })
       : args.requestedEnvironment;
@@ -419,20 +492,38 @@ export async function resolveCreateThreadEnvironment(
 
   if (hasLiveParent && isImplicitHostDefaultEnvironment(environment)) {
     const hostId = requireHostEnvironmentId(environment);
-    // An explicit machine that is the parent's own host gets the same
-    // non-Git fallback as project-default: share the parent's folder.
-    const parentEnvironment =
-      parentThread?.projectId === args.projectId && parentThread.environmentId
-        ? getEnvironment(deps.db, parentThread.environmentId)
-        : null;
-    if (
-      parentEnvironment?.hostId === hostId &&
-      !(await hasUsableGitCheckout(deps, {
-        hostId,
-        projectId: args.projectId,
-      }))
-    ) {
-      return { type: "reuse", environmentId: parentEnvironment.id };
+    await args.readyHost?.(hostId);
+    const inspected = await inspectHostProjectCheckout(deps, {
+      ...(args.checkoutInspectionCache !== undefined
+        ? { checkoutInspectionCache: args.checkoutInspectionCache }
+        : {}),
+      hostId,
+      projectId: args.projectId,
+    });
+    if (inspected !== null && inspected.availability.status !== "available") {
+      // An explicit machine that is the parent's own host keeps #822 reuse
+      // whenever git-worktree is unavailable; another host only falls back to
+      // its registered folder when it is a plain directory or unborn repo (#2704).
+      const parentEnvironment =
+        parentThread?.projectId === args.projectId && parentThread.environmentId
+          ? getEnvironment(deps.db, parentThread.environmentId)
+          : null;
+      if (parentEnvironment?.hostId === hostId) {
+        return { type: "reuse", environmentId: parentEnvironment.id };
+      }
+      if (
+        inspected.availability.reason === "non_git_directory" ||
+        inspected.availability.reason === "unborn"
+      ) {
+        return {
+          type: "provider",
+          environmentProviderId: requireDefaultEnvironmentProvider(
+            DEFAULT_ENVIRONMENT_PROVIDER_ID.projectCheckout,
+          ),
+          machine: { type: "existing", hostId },
+          inputs: checkoutProviderInputs(inspected.source.path, undefined),
+        };
+      }
     }
     return {
       type: "provider",
@@ -451,6 +542,9 @@ export async function resolveCreateThreadEnvironment(
     args.requestedEnvironment.type === "project-default" &&
     environment.machine?.type === "existing" &&
     (await hasUsableGitCheckout(deps, {
+      ...(args.checkoutInspectionCache !== undefined
+        ? { checkoutInspectionCache: args.checkoutInspectionCache }
+        : {}),
       hostId: environment.machine.hostId,
       projectId: args.projectId,
     }))
@@ -516,7 +610,11 @@ function resolvePreferredThreadExecutionPermissionMode(
     return args.requestedPermissionMode;
   }
   if (args.lastExecutionPermissionMode) {
-    return normalizeRecordedPermissionMode(args.lastExecutionPermissionMode);
+    return narrowToSupportedPermissionMode(
+      registry,
+      args,
+      normalizeRecordedPermissionMode(args.lastExecutionPermissionMode),
+    );
   }
 
   if (
@@ -534,7 +632,39 @@ function resolvePreferredThreadExecutionPermissionMode(
   const defaultPermissionMode = resolveThreadDefaultPermissionMode(registry, {
     thread: args.thread,
   });
-  return args.projectExecutionPermissionMode ?? defaultPermissionMode;
+  return narrowToSupportedPermissionMode(
+    registry,
+    args,
+    args.projectExecutionPermissionMode ?? defaultPermissionMode,
+  );
+}
+
+/** A saved mode the thread's agent doesn't offer, like Auto after a switch to Antigravity (#4368): the widest mode it
+ *  offers that is no wider. It never widens: with none, the mode stays and the send refuses it. Nor does it run a
+ *  thread still in Plan mode, or one that can't tell, without Plan: no other agent keeps it, and edits would run
+ *  before the plan is approved. */
+function narrowToSupportedPermissionMode(
+  registry: ProviderRegistryService,
+  args: ResolveThreadExecutionPermissionModeArgs,
+  permissionMode: PermissionMode,
+): PermissionMode {
+  const supported = registry.getSupportedPermissionModes(
+    args.thread.providerId,
+  );
+  if (
+    !supported ||
+    supported.includes(permissionMode) ||
+    args.isInPlanMode?.() !== false
+  ) {
+    return permissionMode;
+  }
+  const ceilingRank = permissionModeRank(permissionMode);
+  const narrowed = supported
+    .filter((mode) => permissionModeRank(mode) <= ceilingRank)
+    .sort(
+      (left, right) => permissionModeRank(right) - permissionModeRank(left),
+    )[0];
+  return narrowed ?? permissionMode;
 }
 
 function normalizeRecordedPermissionMode(

@@ -1,9 +1,13 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import {
+  ScanPlanConfirmDialog,
+  type CheapScanPlan,
+} from "@cloudroom/shared-ui/scan-plan-confirm-dialog";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -12,27 +16,34 @@ import { appToast } from "@/components/ui/app-toast";
 import { SettingsWithControl } from "@/components/ui/settings-section";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { oneClickScanStateQueryKey } from "@/hooks/queries/query-keys";
-import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
-import { useChecklistHides, useHiddenUntil } from "@/lib/popups";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { getPluginConfigurationRoutePath, getRootComposeRoutePath, getSkillsRoutePath, getThreadRoutePath, LEGACY_PROJECT_COMPOSE_ROUTE_PATH } from "@/lib/route-paths";
-import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
-import { selectCloudForNewThreads } from "@/components/promptbox/NewThreadComposer";
+import { createBooleanPreferenceAtom } from "@/lib/settings/storage";
+import { openRoomCliAtom, useChecklistHides, useHiddenUntil } from "@/lib/popups";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import {
+  getPluginConfigurationRoutePath,
+  getRootComposeRoutePath,
+  getSkillsRoutePath,
+  getThreadRoutePath,
+  LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
+} from "@cloudroom/client-core";
+import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 
 type Step = "cloud" | "skill" | "loop" | "subagents" | "phone";
 type Activation = { steps: Record<Step, boolean>; started: number; completedStarted?: number | null };
 
+/** Also what "Try it" on the room-cli pop-up puts in the box. */
+export const SUBAGENTS_PROMPT = "Start 3 sub-agents. Tell each of them to check a different part of this repo for security vulnerabilities. Report only.";
 const STEPS: { id: Step; title: string; route?: () => string; prompt?: string }[] = [
   { id: "cloud", title: "Start a Cloud agent", prompt: "Check this repo for security issues found this week. Report only, don't change anything." },
   { id: "skill", title: "Enable a skill", route: getSkillsRoutePath },
   { id: "loop", title: "Set up a daily Loop", prompt: "Create a Cloud loop for this repo that runs every weekday at 9am: check for new security issues and only tell me if you find one." },
-  { id: "subagents", title: "Run 3 agents at once", prompt: "Start 3 sub-agents. Tell each of them to check a different part of this repo for security vulnerabilities. Report only." },
+  { id: "subagents", title: "Run 3 agents at once", prompt: SUBAGENTS_PROMPT },
   { id: "phone", title: "Open Cloudroom on your phone", route: () => getPluginConfigurationRoutePath({ pluginId: "connect" }) },
 ];
 const FREE_LOOP_PROMPT = "Create a Local loop for this repo that runs every weekday at 9am: check for new security issues and only tell me if you find one.";
 const SCANS_WINDOW_THREADS = 10;
-const isChecklistCompleted = (data: Activation) => STEPS.every((step) => data.steps[step.id]);
 // Free plans: each Hide lasts longer, by the account's hides so far (8 hours, 3 days, then 7 days).
 const HIDES = [{ ms: 8 * 3_600_000, label: "8 hours" }, { ms: 3 * 86_400_000, label: "3 days" }, { ms: 7 * 86_400_000, label: "7 days" }];
 const hideFor = (hides: number | null) => HIDES[Math.min(hides ?? 0, HIDES.length - 1)];
@@ -58,7 +69,7 @@ function useActivation() {
 type ScanKind = "workflow" | "cyber";
 type ScanAgent = { id: string; name: string; sessions: number; days: number[] };
 /** Per kind: the last scan's thread on this computer (if it still exists), and whether one ever started here. */
-type ScanState = Record<ScanKind, { thread: string | null; used: boolean }>;
+type ScanState = Record<ScanKind, { thread: string | null; used: boolean }> & { cheapPlan?: CheapScanPlan | null; computerChecks?: boolean };
 const CELL_OFF = "color-mix(in srgb, currentColor 7%, transparent)";
 const BLUE = "#4F9BFF", GREEN = "#34D399", YELLOW = "#F6C945", ORANGE = "#F5873A", RED = "#EF4444";
 /** A fixed scatter, so each square keeps its color between renders. */
@@ -78,7 +89,7 @@ export const ONE_CLICK_SCANS_SETTING_LABEL = "Always show one-click scans";
 export function OneClickScansSetting() {
   const [always, setAlways] = useAtom(alwaysShowScansAtom);
   return (
-    <SettingsWithControl label={ONE_CLICK_SCANS_SETTING_LABEL} description="Keep them under the new-thread box, even before the checklist is done or after 10 threads. Off: for 10 threads after the checklist is done.">
+    <SettingsWithControl label={ONE_CLICK_SCANS_SETTING_LABEL} description="Keep them under the new-thread box after your first 10 threads. Off: shown for your first 10 threads.">
       <Switch checked={always} onCheckedChange={setAlways} aria-label={ONE_CLICK_SCANS_SETTING_LABEL} />
     </SettingsWithControl>
   );
@@ -98,26 +109,40 @@ function useScanState(enabled: boolean) {
 }
 
 /** `plan` is null until the website answers, up to 10 s after launch: no doors before it, so no one sees the
- *  wrong buttons. `onScreen`: the scan call runs only where the doors can show. Hidden until the onboarding
- *  checklist is fully completed (David, 2026-11-26), then shown for the next 10 started threads. */
+ *  wrong buttons. `onScreen`: the scan call runs only where the doors can show. Shown from day 0 for the first
+ *  10 started threads (and for 10 threads after checklist completion on installs that finished it later). */
 function useScansShown(data: Activation | undefined, onScreen = true) {
   const always = useAtomValue(alwaysShowScansAtom);
   const plan = useCloudroomAccount().data?.plan;
-  const checklistDone = data !== undefined && isChecklistCompleted(data);
-  const inScansWindow = data !== undefined && (data.completedStarted != null ? data.started < data.completedStarted + SCANS_WINDOW_THREADS : data.started <= SCANS_WINDOW_THREADS);
-  const wanted = data !== undefined && plan != null && (always || (checklistDone && inScansWindow));
+  const inScansWindow =
+    data !== undefined &&
+    (data.started < SCANS_WINDOW_THREADS ||
+      (data.completedStarted != null &&
+        data.started < data.completedStarted + SCANS_WINDOW_THREADS));
+  const eligible = data !== undefined && (always || inScansWindow);
+  const wanted = eligible && plan != null;
   const agents = useScanAgents(wanted && onScreen);
   const state = useScanState(wanted && onScreen);
-  return { wanted, plan, agents: wanted ? agents.data : undefined, state: wanted ? state.data : undefined, failed: wanted && (agents.isError || state.isError) };
+  return { wanted, pending: eligible && plan == null, plan, agents: wanted ? agents.data : undefined, state: wanted ? state.data : undefined, failed: wanted && (agents.isError || state.isError) };
 }
 
-function ScanDoor({ kind, label, title, cta, color, onClick, disabled, children }: { kind: ScanKind; label: string; title: ReactNode; cta: string; color: string; onClick: () => void; disabled: boolean; children: ReactNode }) {
+// What leaves the computer, shown before the click (user report, 2026-11-28): the readers are Cloud threads.
+const NOTES: Record<ScanKind, (free: boolean) => string> = {
+  workflow: () => "Reads your chats in the cloud.",
+  cyber: (free) => `Clones up to ${free ? 3 : 8} repos to the cloud.`,
+};
+
+function ScanDoor({ kind, label, title, note, cta, color, onClick, disabled, children }: { kind: ScanKind; label: string; title: ReactNode; note: string; cta: string; color: string; onClick: () => void; disabled: boolean; children: ReactNode }) {
   return (
     <button type="button" disabled={disabled} onClick={onClick}
-      className="relative flex h-[176px] cursor-pointer flex-col items-start overflow-hidden rounded-[10px] bg-[#0c0c0c] px-4 pt-[24px] text-left text-[#F5F0E1] ring-1 ring-[#F5F0E1]/15 outline-none ring-inset hover:ring-[#F5F0E1]/30 focus-visible:ring-2 focus-visible:ring-[#F5F0E1]/60 disabled:cursor-default">
+      className="relative flex h-[196px] cursor-pointer flex-col items-start overflow-hidden rounded-[10px] bg-[#0c0c0c] px-4 pt-[24px] text-left text-[#F5F0E1] ring-1 ring-[#F5F0E1]/15 outline-none ring-inset hover:ring-[#F5F0E1]/30 focus-visible:ring-2 focus-visible:ring-[#F5F0E1]/60 disabled:cursor-default">
       <span aria-hidden className="pointer-events-none absolute -right-[30px] -bottom-[22px] flex origin-bottom-right -rotate-[14deg] gap-[3px]">{children}</span>
       <span className="relative block font-mono text-[10px] tracking-[0.16em] uppercase" style={{ color }}>{label}</span>
       <span className="relative mt-2 block text-[27px] leading-[1.05] font-extrabold tracking-[-0.045em]">{title}</span>
+      <span className="relative mt-2 flex max-w-[300px] items-start gap-1.5 text-[11.5px] leading-snug text-[#F5F0E1]/55">
+        <Icon name="Cloud" className="mt-px size-3 shrink-0" aria-hidden />
+        {note}
+      </span>
       <span className={cn("absolute bottom-4 left-4 flex h-8 items-center gap-[7px] rounded-[7px] px-3.5 text-[13px] font-semibold text-[#0a0a0a]", kind === "workflow" ? "bg-[#8C8C8C]" : "bg-[#BFFF00]")}>
         {cta}<Icon name="ArrowRight" className="size-3.5" aria-hidden />
       </span>
@@ -133,6 +158,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const data = useActivation();
   const { wanted, plan, agents, state, failed } = useScansShown(data);
   const [starting, setStarting] = useState<ScanKind | null>(null);
+  const [confirming, setConfirming] = useState<ScanKind | null>(null);
   const free = plan === "free";
   const shown = wanted && agents !== undefined && state !== undefined;
   // The Workflow scan reads past chats, so with none on this computer only the Cyber scan shows.
@@ -140,9 +166,13 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const kinds: ScanKind[] = top ? ["workflow", "cyber"] : ["cyber"];
   const upgrade = (kind: ScanKind) => free && state !== undefined && state[kind].used && !state[kind].thread;
   useUpgradePromptViewed(shown && kinds.some(upgrade) ? "one_click_scan" : null);
-  if (!shown) return data === undefined || (wanted && !failed) || data.started <= SCANS_WINDOW_THREADS ? null : fallback;
+  if (!shown) return data === undefined || (wanted && !failed) || data.started < SCANS_WINDOW_THREADS ? null : fallback;
   const open = (threadId: string) => void navigate(getThreadRoutePath({ projectId: PERSONAL_PROJECT_ID, threadId }));
-  const start = (kind: ScanKind) => {
+  const start = (kind: ScanKind, confirmed = false) => {
+    if (!confirmed && state.cheapPlan) {
+      setConfirming(kind);
+      return;
+    }
     setStarting(kind);
     callPluginRpc(fetch, SCANS_PLUGIN, "scans_start", { kind, source: "new_thread" }).then(
       (result) => {
@@ -156,7 +186,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const door = (kind: ScanKind, label: string) => {
     const thread = state[kind].thread;
     if (thread) return { cta: "Open your scan", onClick: () => open(thread) };
-    if (upgrade(kind)) return { cta: "Upgrade to scan", onClick: () => openUpgrade("one_click_scan") };
+    if (upgrade(kind)) return inNativeApp() ? { cta: "Paid plans only", onClick: () => {} } : { cta: "Upgrade to scan", onClick: () => openUpgrade("one_click_scan") };
     return { cta: starting === kind ? "Starting…" : label, onClick: () => start(kind) };
   };
   const days = top?.days.slice(-63) ?? [], max = Math.max(...(top?.days ?? []), 1);
@@ -164,7 +194,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
     <section aria-label="One-click scans" className="mt-8 px-3.5 max-md:hidden">
       <div className={cn("grid gap-3", top ? "grid-cols-2" : "grid-cols-1")}>
         {top ? (
-          <ScanDoor kind="workflow" label="Workflow · Scan" title={<>See how you<br />actually work.</>} {...door("workflow", "Scan my workflow")} color={BLUE} disabled={starting !== null}>
+          <ScanDoor kind="workflow" label="Workflow · Scan" title={<>See how you<br />actually work.</>} note={NOTES.workflow(free)} {...door("workflow", "Scan my workflow")} color={BLUE} disabled={starting !== null}>
             {Array.from({ length: Math.ceil(days.length / 7) }, (_, week) => (
               <span key={week} className="flex flex-col gap-[3px]">
                 {days.slice(week * 7, week * 7 + 7).map((count, day) => (
@@ -174,7 +204,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
             ))}
           </ScanDoor>
         ) : null}
-        <ScanDoor kind="cyber" label="Cyber · Scan" title={<>Find what's<br />exposed.</>} {...door("cyber", "Cyber scan")} color={RED} disabled={starting !== null}>
+        <ScanDoor kind="cyber" label="Cyber · Scan" title={<>Find what's<br />exposed.</>} note={NOTES.cyber(free)} {...door("cyber", "Cyber scan")} color={RED} disabled={starting !== null}>
           {RISK.map((week, index) => (
             <span key={index} className="flex flex-col gap-[3px]">
               {week.map((color, day) => <span key={day} className="size-[15px] rounded-[2.5px]" style={color ? { background: color, opacity: 0.6 + 0.05 * index } : { background: CELL_OFF }} />)}
@@ -182,19 +212,38 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
           ))}
         </ScanDoor>
       </div>
-      <p className="mt-3 text-center text-xs text-muted-foreground/70">{free && kinds.some((kind) => !state[kind].used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}</p>
+      <p className="mt-3 text-center text-xs text-muted-foreground/70">
+        {free && kinds.some((kind) => !state[kind].used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}
+        {state.computerChecks ? "" : " Cyber computer checks are Mac only."}
+      </p>
+      <ScanPlanConfirmDialog
+        open={confirming !== null}
+        kind={confirming ?? "workflow"}
+        plan={state.cheapPlan ?? null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setConfirming(null);
+        }}
+        onConfirm={() => {
+          if (confirming) start(confirming, true);
+        }}
+      />
     </section>
   );
 }
 
 const onResize = (notify: () => void) => { window.addEventListener("resize", notify); return () => window.removeEventListener("resize", notify); };
 
+/** True on the new-thread page. */
+export function useIsComposing(): boolean {
+  const { pathname } = useLocation();
+  return pathname === getRootComposeRoutePath() || matchPath(LEGACY_PROJECT_COMPOSE_ROUTE_PATH, pathname) !== null;
+}
+
 /** Where a card in the top right corner starts, in pixels: under the header, or below the new-thread composer so it
  *  never covers it. Below the one-click scans too, unless the window is too short for the tallest card (the
  *  checklist, about 265px) to fit under them: then it moves up over the doors' right edge and stays whole. */
 export function useCornerTop(): number {
-  const { pathname } = useLocation();
-  const composing = pathname === getRootComposeRoutePath() || matchPath(LEGACY_PROJECT_COMPOSE_ROUTE_PATH, pathname) !== null;
+  const composing = useIsComposing();
   const { wanted, failed } = useScansShown(useActivation(), composing);
   const height = useSyncExternalStore(onResize, () => window.innerHeight);
   return !composing ? 52 : wanted && !failed ? Math.max(260, Math.min(475, height - 285)) : 260;
@@ -204,11 +253,16 @@ export function ActivationChecklist() {
   const navigate = useNavigate();
   const hidden = useHiddenUntil(HIDDEN_KEY);
   const data = useActivation();
+  const composing = useIsComposing();
+  const scans = useScansShown(data, composing);
   const plan = useCloudroomAccount().data?.plan;
   const paid = Boolean(plan && plan !== "free");
   const [hides, saveHides] = useChecklistHides();
+  const openRoomCli = useSetAtom(openRoomCliAtom);
   const next = data && STEPS.find((step) => !data.steps[step.id]);
-  const wanted = data !== undefined && next !== undefined && !hidden.hidden && data.started < RETIRED_AT && !(paid && (hides === null || hides >= 2));
+  // Keep the new-thread screen uncluttered while one-click scans are shown (or waiting for the plan to show them).
+  const scansOnCompose = composing && ((scans.wanted && !scans.failed) || scans.pending);
+  const wanted = data !== undefined && next !== undefined && !hidden.hidden && data.started < RETIRED_AT && !(paid && (hides === null || hides >= 2)) && !scansOnCompose;
   // The corner module (docs/scopes/corner-cards.md) decides whether it shows: it comes before the promo cards.
   const corner = useCorner("checklist", wanted ? "" : null);
   if (!data || !next || !corner) return null;
@@ -230,6 +284,7 @@ export function ActivationChecklist() {
     void navigate(getRootComposeRoutePath(), {
       state: { focusPrompt: true, initialPrompt: local ? FREE_LOOP_PROMPT : step.prompt, replaceInitialPrompt: true, executionTarget: local ? "local" : "cloud" },
     });
+    if (step.id === "subagents") openRoomCli();
   };
   return (
     <section aria-label="Get started" style={corner.style} className={cn(corner.className, "w-[344px] overflow-hidden rounded-[14px] border border-foreground/10 bg-surface-raised-solid shadow-[0_24px_60px_rgba(0,0,0,.45),0_4px_14px_rgba(0,0,0,.25)]")}>

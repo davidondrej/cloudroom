@@ -144,7 +144,7 @@ describe("resolveSkillScanRoots + discoverSkills", () => {
       name: "proj-bb",
       description: "proj-bb skill",
       filePath: files["proj-bb"],
-      rootKind: "bb-project",
+      rootKind: "room-project",
       linked: false,
     });
     expect(byName(skills, "data-bb")).toBeUndefined();
@@ -167,8 +167,8 @@ describe("resolveSkillScanRoots + discoverSkills", () => {
           namePrefix: "",
           source: "skill",
           origin: "project",
-          identitySeed: "bb-project",
-          rootKind: "bb-project",
+          identitySeed: "room-project",
+          rootKind: "room-project",
         },
       ],
     });
@@ -180,8 +180,8 @@ describe("resolveSkillScanRoots + discoverSkills", () => {
           namePrefix: "",
           source: "skill",
           origin: "project",
-          identitySeed: "bb-project",
-          rootKind: "bb-project",
+          identitySeed: "room-project",
+          rootKind: "room-project",
         },
       ],
     });
@@ -601,7 +601,7 @@ describe("deleteHostSkill", () => {
     const result = await deleteHostSkill(
       {
         type: "host.delete_skill",
-        scope: "bb-user",
+        scope: "room-user",
         name: "doomed",
         cwd: null,
         rootPath: null,
@@ -621,7 +621,7 @@ describe("deleteHostSkill", () => {
     await deleteHostSkill(
       {
         type: "host.delete_skill",
-        scope: "bb-project",
+        scope: "room-project",
         name: "proj-doomed",
         cwd: fixture.cwd,
         rootPath: null,
@@ -658,7 +658,7 @@ describe("deleteHostSkill", () => {
       deleteHostSkill(
         {
           type: "host.delete_skill",
-          scope: "bb-user",
+          scope: "room-user",
           name: "../evil",
           cwd: null,
           rootPath: null,
@@ -680,7 +680,7 @@ describe("deleteHostSkill", () => {
       deleteHostSkill(
         {
           type: "host.delete_skill",
-          scope: "bb-user",
+          scope: "room-user",
           name: "link",
           cwd: null,
           rootPath: null,
@@ -706,7 +706,7 @@ describe("deleteHostSkill", () => {
       deleteHostSkill(
         {
           type: "host.delete_skill",
-          scope: "bb-user",
+          scope: "room-user",
           name: "alias",
           cwd: null,
           rootPath: null,
@@ -726,7 +726,7 @@ describe("deleteHostSkill", () => {
       deleteHostSkill(
         {
           type: "host.delete_skill",
-          scope: "bb-user",
+          scope: "room-user",
           name: "ghost",
           cwd: null,
           rootPath: null,
@@ -746,7 +746,7 @@ describe("deleteHostSkill", () => {
       deleteHostSkill(
         {
           type: "host.delete_skill",
-          scope: "bb-user",
+          scope: "room-user",
           name: "plain",
           cwd: null,
           rootPath: null,
@@ -778,7 +778,7 @@ describe("writeHostSkill", () => {
     const written = await writeHostSkill(
       {
         type: "host.write_skill",
-        scope: "bb-user",
+        scope: "room-user",
         name: "review",
         cwd: null,
         content: "# Updated",
@@ -797,7 +797,7 @@ describe("writeHostSkill", () => {
     const stale = await writeHostSkill(
       {
         type: "host.write_skill",
-        scope: "bb-user",
+        scope: "room-user",
         name: "review",
         cwd: null,
         content: "# Stale overwrite",

@@ -16,7 +16,7 @@ import {
   type ThreadEvent,
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
-import { validatePluginMachineProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import { validatePluginMachineProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sweepMachineLifecycles } from "../../src/services/machines/provider-orchestration.js";

@@ -14,46 +14,46 @@ import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog"
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { COARSE_POINTER_TEXT_SM_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import { recordFeatureUse } from "@/lib/feature-usage";
 import { LAUNCHER_ACTION_ROW_BASE_CLASS } from "@/components/right-panel/tabs/tab-primitives";
 import {
   useAppCommandHandler,
-  useIndexedAppCommandHandlers,
   useAppCommandRunner,
   useAppCommandShortcuts,
 } from "./AppCommandProvider";
 import { AppCommandShortcutPill } from "./AppCommandShortcutHint";
-import type { PaletteAction } from "@/lib/command-palette/palette-action";
+import type { PaletteAction } from "@/lib/shell/palette";
 import {
   buildAppCommandActions,
   PALETTE_COMMAND_IDS,
-} from "@/lib/command-palette/palette-app-commands";
-import {
   rankPaletteActions,
   type RankedPaletteAction,
-} from "@/lib/command-palette/palette-ranking";
-import {
   readPaletteRecents,
   recordPaletteRecent,
-} from "@/lib/command-palette/palette-recents";
-import { buildPluginPaletteActions } from "@/lib/command-palette/palette-plugin-actions";
-import { buildSettingsPaletteActions } from "@/lib/command-palette/palette-settings-actions";
-import { buildPluginPagePaletteActions } from "@/lib/command-palette/palette-plugin-page-actions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+  buildPluginPaletteActions,
+  buildSettingsPaletteActions,
+  buildPluginPagePaletteActions,
+} from "@/lib/shell/palette";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
 import {
   getRootComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+} from "@cloudroom/client-core";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/composer/new-thread";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { flashSidebarSearchResult } from "@/components/sidebar/sidebarThreadShortcuts";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
 import {
   buildPluginSettingsEntries,
   type PluginSettingsCandidate,
 } from "@/components/settings/plugin-settings-entries";
 import { useSettingsNavSections } from "@/components/settings/settings-nav";
-import { appQueryClient } from "@/lib/app-query-client";
-import { sdk } from "@/lib/sdk";
+import { appQueryClient } from "@/lib/net/app-query";
+import { sdk } from "@/lib/net/sdk";
 import {
   ThreadPaletteResults,
   type SearchFilters,
@@ -105,14 +105,28 @@ function invocationTarget(invocation: {
   );
 }
 
+export interface CommandPaletteInitialOpen {
+  mode: PaletteMode;
+  target: EventTarget | null;
+  seq: number;
+}
+
 export interface CommandPaletteProps {
   threadId: string | null;
   projectId: string | null;
+  initialOpen?: CommandPaletteInitialOpen | null;
+  onReady?: () => void;
 }
 
-export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
+export function CommandPalette({
+  threadId,
+  projectId,
+  initialOpen = null,
+  onReady,
+}: CommandPaletteProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const setRootComposeIntent = useSetRootComposeIntent();
   const requestSidebarProjectReveal = useSetAtom(
     requestSidebarProjectRevealAtom,
   );
@@ -168,27 +182,15 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
     readonly PluginSettingsCandidate[]
   >([]);
   const pluginSlots = usePluginSlots();
+  const { commandPaletteActions, composerCommands } = pluginSlots;
   const pluginCommandIds = useMemo(
     () =>
-      pluginSlots.commandPaletteActions.map((command) =>
+      [...commandPaletteActions, ...composerCommands].map((command) =>
         pluginCommandId(command.pluginId, command.id),
       ),
-    [pluginSlots.commandPaletteActions],
+    [commandPaletteActions, composerCommands],
   );
   const pluginShortcuts = useAppCommandShortcuts(pluginCommandIds);
-  useIndexedAppCommandHandlers(pluginCommandIds, (index) => {
-    const slot = pluginSlots.commandPaletteActions[index];
-    if (!slot) return false;
-    const action = buildPluginPaletteActions({
-      slots: [slot],
-      threadId,
-      projectId,
-      openThreadPanel: getActiveThreadPanelOpener(),
-    })[0];
-    if (!action) return false;
-    action.run();
-    return true;
-  });
   const sections = useSettingsNavSections(pluginSlots.fileOpeners);
   const pluginSettingsEntries = useMemo(
     () =>
@@ -236,23 +238,37 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
         dispatch: runner.dispatch,
         shortcuts,
       }),
-      ...buildPluginPaletteActions({
-        slots: pluginSlots.commandPaletteActions,
-        threadId,
-        projectId,
-        openThreadPanel: getActiveThreadPanelOpener(),
-      }).map((action) => ({
+      ...[
+        ...buildPluginPaletteActions({
+          slots: commandPaletteActions,
+          threadId,
+          projectId,
+          openThreadPanel: getActiveThreadPanelOpener(),
+        }),
+        ...composerCommands.flatMap(({ id, pluginId, title }) => {
+          const command = pluginCommandId(pluginId, id);
+          // Picked by hand, it also runs when another text field had the caret.
+          const composer =
+            target instanceof Element
+              ? target.closest("[data-composer-key]")
+              : null;
+          const run = () => void runner.dispatch(command, composer);
+          return runner.isCommandAvailable(command, target)
+            ? { group: "Plugins", id: command, run, shortcut: null, title }
+            : [];
+        }),
+      ].map((action) => ({
         ...action,
         shortcut:
           pluginShortcuts.get(pluginCommandIdSchema.parse(action.id)) ?? null,
       })),
     ],
     [
+      commandPaletteActions,
+      composerCommands,
       projectId,
-      pluginSlots.commandPaletteActions,
       pluginShortcuts,
-      runner.dispatch,
-      runner.isCommandAvailable,
+      runner,
       shortcuts,
       threadId,
     ],
@@ -268,10 +284,23 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
       pickedThreadIdRef.current = null;
       stopDeep();
       setOpen(true);
+      recordFeatureUse("cmd_k", "app");
       loadInstalledPlugins();
     },
     [buildActions, loadInstalledPlugins, stopDeep],
   );
+
+  const consumedInitialSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    onReady?.();
+  }, [onReady]);
+  useEffect(() => {
+    if (!initialOpen || consumedInitialSeqRef.current === initialOpen.seq) {
+      return;
+    }
+    consumedInitialSeqRef.current = initialOpen.seq;
+    openPalette(initialOpen.mode, initialOpen.target);
+  }, [initialOpen, openPalette]);
 
   useAppCommandHandler("palette.open", (invocation) => {
     openPalette("commands", invocationTarget(invocation));
@@ -350,10 +379,10 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
           // Open the composer directly. The legacy /projects/:id route
           // redirects and flashes a loading frame first.
           setRootComposeProjectId(item.projectId);
+          setRootComposeIntent();
           requestSidebarProjectReveal(item.projectId);
-          void navigate(getRootComposeRoutePath(), {
-            state: { focusPrompt: true },
-          });
+          void navigate(getRootComposeRoutePath());
+          flashSidebarSearchResult({ projectId: item.projectId });
           return;
         }
         void navigate(
@@ -370,10 +399,16 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
                 },
               },
         );
+        flashSidebarSearchResult({ threadId: item.threadId });
       };
       setOpen(false);
     },
-    [navigate, requestSidebarProjectReveal, setRootComposeProjectId],
+    [
+      navigate,
+      requestSidebarProjectReveal,
+      setRootComposeIntent,
+      setRootComposeProjectId,
+    ],
   );
 
   const handleAfterCloseAutoFocus = useCallback(() => {
@@ -455,7 +490,8 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
       <DialogContent
         hideCloseButton
         aria-describedby={undefined}
-        className="top-[12%] max-w-xl translate-y-0 gap-0 overflow-hidden p-0"
+        overlayClassName="data-[state=open]:animate-none! data-[state=closed]:animate-none!"
+        className="top-[12%] max-w-xl translate-y-0 gap-0 overflow-hidden p-0 data-[state=open]:animate-none! data-[state=closed]:animate-none!"
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
         data-testid="command-palette"
       >

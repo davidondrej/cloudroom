@@ -15,56 +15,6 @@ export interface BridgeToolCallRequest {
   };
 }
 
-export const bridgeRequestEnvelopeSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number()]),
-  method: z.string(),
-  params: z.record(z.string(), z.unknown()).optional(),
-});
-
-const jsonRpcErrorSchema = z.object({
-  code: z.number(),
-  message: z.string().optional(),
-  data: z.unknown().optional(),
-});
-
-const jsonRpcSuccessResponseSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number()]),
-  result: z.unknown(),
-});
-
-const jsonRpcErrorResponseSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number()]),
-  error: jsonRpcErrorSchema,
-});
-
-export type BridgeJsonRpcResponse =
-  | z.infer<typeof jsonRpcSuccessResponseSchema>
-  | z.infer<typeof jsonRpcErrorResponseSchema>;
-
-function isJsonRpcRequest(input: unknown): boolean {
-  return (
-    typeof input === "object" &&
-    input !== null &&
-    "method" in input &&
-    input.method !== undefined
-  );
-}
-
-export function decodeBridgeJsonRpcResponse(
-  input: unknown,
-): BridgeJsonRpcResponse | null {
-  if (isJsonRpcRequest(input)) return null;
-
-  const error = jsonRpcErrorResponseSchema.safeParse(input);
-  if (error.success) return error.data;
-
-  const success = jsonRpcSuccessResponseSchema.safeParse(input);
-  return success.success ? success.data : null;
-}
-
 export interface BridgeToolCallImage {
   data: string;
   mimeType: string;
@@ -74,18 +24,70 @@ export type BridgeToolCallContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 
-const IMAGE_DATA_URL = /^data:(.+);base64,(.+)$/s;
+const jsonRpcId = z.union([z.string(), z.number()]);
 
-function decodeImageDataUrl(imageUrl: string): BridgeToolCallImage | null {
-  const match = IMAGE_DATA_URL.exec(imageUrl);
-  if (match === null) {
-    return null;
+export const bridgeRequestEnvelopeSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: jsonRpcId,
+  method: z.string(),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+const jsonRpcFailureSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: jsonRpcId,
+  error: z.object({
+    code: z.number(),
+    message: z.string().optional(),
+    data: z.unknown().optional(),
+  }),
+});
+
+const jsonRpcSuccessSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: jsonRpcId,
+  result: z.unknown(),
+});
+
+export type BridgeJsonRpcResponse =
+  | z.infer<typeof jsonRpcSuccessSchema>
+  | z.infer<typeof jsonRpcFailureSchema>;
+
+function hasExplicitMethodField(candidate: unknown): boolean {
+  return (
+    candidate !== null &&
+    typeof candidate === "object" &&
+    Reflect.get(candidate, "method") !== undefined
+  );
+}
+
+export function decodeBridgeJsonRpcResponse(
+  input: unknown,
+): BridgeJsonRpcResponse | null {
+  if (hasExplicitMethodField(input)) return null;
+  for (const schema of [jsonRpcFailureSchema, jsonRpcSuccessSchema] as const) {
+    const attempt = schema.safeParse(input);
+    if (attempt.success) return attempt.data;
   }
-  const [, mimeType, data] = match;
-  if (data.length === 0) {
-    return null;
-  }
-  return { data, mimeType };
+  return null;
+}
+
+const DATA_URI_BASE64_RE = /^data:(.+);base64,(.+)$/s;
+
+function decodeDataUriImage(uri: string): BridgeToolCallImage | null {
+  const parts = DATA_URI_BASE64_RE.exec(uri);
+  if (parts === null) return null;
+  const [, mimeType, data] = parts;
+  return mimeType && data ? { data, mimeType } : null;
+}
+
+function makeTextOnlyOutcome(text: string, isError: boolean) {
+  return {
+    content: text,
+    contentBlocks: [{ type: "text" as const, text }],
+    images: [] as BridgeToolCallImage[],
+    isError,
+  };
 }
 
 export function decodeToolCallResponsePayload(result: unknown): {
@@ -94,51 +96,50 @@ export function decodeToolCallResponsePayload(result: unknown): {
   images: BridgeToolCallImage[];
   isError: boolean;
 } {
-  const parsed = toolCallResultSchema.safeParse(result);
-  if (!parsed.success) {
-    return {
-      content: "Invalid tool call response",
-      contentBlocks: [{ type: "text", text: "Invalid tool call response" }],
-      images: [],
-      isError: true,
-    };
+  const validated = toolCallResultSchema.safeParse(result);
+  if (!validated.success) {
+    return makeTextOnlyOutcome("Invalid tool call response", true);
   }
 
-  const texts: string[] = [];
-  const contentBlocks: BridgeToolCallContent[] = [];
+  const lines: string[] = [];
+  const blocks: BridgeToolCallContent[] = [];
   const images: BridgeToolCallImage[] = [];
-  for (const item of parsed.data.contentItems) {
+
+  for (const item of validated.data.contentItems) {
     if (item.type === "inputText") {
-      texts.push(item.text);
-      if (item.text !== "") {
-        contentBlocks.push({ type: "text", text: item.text });
-      }
+      lines.push(item.text);
+      if (item.text) blocks.push({ type: "text", text: item.text });
       continue;
     }
-    const image = decodeImageDataUrl(item.imageUrl);
-    if (image === null) {
-      texts.push(item.imageUrl);
-      contentBlocks.push({ type: "text", text: item.imageUrl });
-      continue;
+
+    const parsedImage = decodeDataUriImage(item.imageUrl);
+    if (parsedImage !== null) {
+      images.push(parsedImage);
+      blocks.push({
+        type: "image",
+        data: parsedImage.data,
+        mimeType: parsedImage.mimeType,
+      });
+    } else {
+      lines.push(item.imageUrl);
+      blocks.push({ type: "text", text: item.imageUrl });
     }
-    images.push(image);
-    contentBlocks.push({ type: "image", ...image });
   }
 
-  const text = texts.join("\n");
-  const isError = !parsed.data.success;
-  if (contentBlocks.length === 0) {
-    const fallback = isError ? "Tool call failed" : "OK";
+  const isError = !validated.data.success;
+  if (blocks.length === 0) {
+    const label = isError ? "Tool call failed" : "OK";
     return {
-      content: fallback,
-      contentBlocks: [{ type: "text", text: fallback }],
+      content: label,
+      contentBlocks: [{ type: "text", text: label }],
       images,
       isError,
     };
   }
+
   return {
-    content: text,
-    contentBlocks,
+    content: lines.join("\n"),
+    contentBlocks: blocks,
     images,
     isError,
   };
@@ -149,15 +150,13 @@ export function buildBridgeToolCallContent(result: {
   contentBlocks?: BridgeToolCallContent[];
   images?: BridgeToolCallImage[];
 }): BridgeToolCallContent[] {
-  if (result.contentBlocks !== undefined) {
-    return result.contentBlocks;
-  }
-  const blocks: BridgeToolCallContent[] = [];
-  if (result.content !== "") {
-    blocks.push({ type: "text", text: result.content });
-  }
-  for (const image of result.images ?? []) {
-    blocks.push({ type: "image", data: image.data, mimeType: image.mimeType });
-  }
-  return blocks;
+  if (result.contentBlocks !== undefined) return result.contentBlocks;
+
+  const textBlocks: BridgeToolCallContent[] = result.content
+    ? [{ type: "text", text: result.content }]
+    : [];
+  const imageBlocks: BridgeToolCallContent[] = (result.images ?? []).map(
+    ({ data, mimeType }) => ({ type: "image", data, mimeType }),
+  );
+  return [...textBlocks, ...imageBlocks];
 }

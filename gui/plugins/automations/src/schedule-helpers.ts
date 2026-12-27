@@ -1,8 +1,15 @@
 import { CronExpressionParser } from "cron-parser";
+import { INTERVAL_SECONDS_MAX, INTERVAL_SECONDS_MIN } from "./limits.js";
 
 const CRON_FIELD_COUNT = 5;
 
 class ScheduleValidationError extends Error {}
+
+export type TriggerLike =
+  | { triggerType: "schedule"; cron: string; timezone: string }
+  | { triggerType: "interval"; intervalSeconds: number }
+  | { triggerType: "once"; runAt: number }
+  | { triggerType: "webhook" };
 
 function parseExpression(args: {
   cron: string;
@@ -58,6 +65,46 @@ export function computeNextScheduledTime(args: {
   return parseExpression(args).next().getTime();
 }
 
+export function validateIntervalDefinition(intervalSeconds: number): void {
+  if (
+    !Number.isInteger(intervalSeconds) ||
+    intervalSeconds < INTERVAL_SECONDS_MIN ||
+    intervalSeconds > INTERVAL_SECONDS_MAX
+  ) {
+    throw new ScheduleValidationError(
+      `Interval must be an integer between ${INTERVAL_SECONDS_MIN} and ${INTERVAL_SECONDS_MAX} seconds`,
+    );
+  }
+}
+
+export function computeNextIntervalTime(args: {
+  intervalSeconds: number;
+  now: number;
+}): number {
+  validateIntervalDefinition(args.intervalSeconds);
+  return args.now + args.intervalSeconds * 1_000;
+}
+
+export function computeNextRecurringTime(
+  trigger: TriggerLike,
+  now: number,
+): number | null {
+  if (trigger.triggerType === "schedule") {
+    return computeNextScheduledTime({
+      cron: trigger.cron,
+      timezone: trigger.timezone,
+      now,
+    });
+  }
+  if (trigger.triggerType === "interval") {
+    return computeNextIntervalTime({
+      intervalSeconds: trigger.intervalSeconds,
+      now,
+    });
+  }
+  return null;
+}
+
 export function validateOnceDefinition(args: {
   runAt: number;
   now: number;
@@ -70,10 +117,7 @@ export function validateOnceDefinition(args: {
 }
 
 export function computeInitialNextRunAt(args: {
-  trigger:
-    | { triggerType: "schedule"; cron: string; timezone: string }
-    | { triggerType: "once"; runAt: number }
-    | { triggerType: "webhook" };
+  trigger: TriggerLike;
   enabled: boolean;
   now: number;
 }): number | null {
@@ -83,9 +127,5 @@ export function computeInitialNextRunAt(args: {
     validateOnceDefinition({ runAt: args.trigger.runAt, now: args.now });
     return args.trigger.runAt;
   }
-  return computeNextScheduledTime({
-    cron: args.trigger.cron,
-    timezone: args.trigger.timezone,
-    now: args.now,
-  });
+  return computeNextRecurringTime(args.trigger, args.now);
 }

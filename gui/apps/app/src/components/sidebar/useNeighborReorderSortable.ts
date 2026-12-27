@@ -1,15 +1,11 @@
-import { useCallback, useMemo, useState } from "react";
-import { flushSync } from "react-dom";
-import type { DragEndEvent } from "@dnd-kit/core";
 import {
   applyNeighborReorder,
   buildNeighborReorderRequest,
   type NeighborReorderRequest,
 } from "@cloudroom/client-core";
-
-interface NeighborReorderSortableCallbacks {
-  onSettled: () => void;
-}
+import type { DragEndEvent } from "@dnd-kit/core";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 export interface UseNeighborReorderSortableArgs<Item> {
   disabled: boolean;
@@ -17,14 +13,49 @@ export interface UseNeighborReorderSortableArgs<Item> {
   items: readonly Item[];
   onReorder: (
     request: NeighborReorderRequest,
-    callbacks: NeighborReorderSortableCallbacks,
+    callbacks: { onSettled: () => void },
   ) => void;
 }
 
-interface UseNeighborReorderSortableResult<Item> {
+interface NeighborReorderState<Item> {
   handleDragEnd: (event: DragEndEvent) => void;
   itemIds: string[];
   renderedItems: readonly Item[];
+}
+
+function projectOptimisticOrder<Item>(
+  source: readonly Item[],
+  optimisticOrder: readonly string[] | null,
+  getId: (item: Item) => string,
+): readonly Item[] {
+  if (optimisticOrder === null) {
+    return source;
+  }
+
+  const byId = new Map<string, Item>();
+  for (const item of source) {
+    byId.set(getId(item), item);
+  }
+
+  const ordered: Item[] = [];
+  const emitted = new Set<string>();
+  for (const id of optimisticOrder) {
+    const match = byId.get(id);
+    if (match === undefined) {
+      return source;
+    }
+    ordered.push(match);
+    emitted.add(id);
+  }
+
+  // Keep newly arrived items visible instead of hiding them during a pending reorder.
+  for (const item of source) {
+    const id = getId(item);
+    if (!emitted.has(id)) {
+      ordered.push(item);
+    }
+  }
+  return ordered;
 }
 
 export function useNeighborReorderSortable<Item>({
@@ -32,76 +63,56 @@ export function useNeighborReorderSortable<Item>({
   getId,
   items,
   onReorder,
-}: UseNeighborReorderSortableArgs<Item>): UseNeighborReorderSortableResult<Item> {
-  const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
-  const renderedItems = useMemo(() => {
-    if (!optimisticOrder) {
-      return items;
-    }
+}: UseNeighborReorderSortableArgs<Item>): NeighborReorderState<Item> {
+  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
+  const activeTokenRef = useRef(0);
 
-    const itemsById = new Map<string, Item>();
-    for (const item of items) {
-      itemsById.set(getId(item), item);
-    }
+  const renderedItems = useMemo(
+    () => projectOptimisticOrder(items, pendingOrder, getId),
+    [getId, items, pendingOrder],
+  );
 
-    const orderedItems: Item[] = [];
-    for (const id of optimisticOrder) {
-      const item = itemsById.get(id);
-      if (item === undefined) {
-        return items;
-      }
-      orderedItems.push(item);
-    }
-    return orderedItems;
-  }, [getId, items, optimisticOrder]);
   const itemIds = useMemo(
-    () => renderedItems.map((item) => getId(item)),
+    () => renderedItems.map(getId),
     [getId, renderedItems],
   );
+
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
-      if (disabled) {
-        return;
-      }
-
-      const { active, over } = event;
+      if (disabled) return;
       if (
-        !over ||
-        typeof active.id !== "string" ||
-        typeof over.id !== "string"
+        typeof event.active.id !== "string" ||
+        typeof event.over?.id !== "string"
       ) {
         return;
       }
 
-      const orderItems = renderedItems.map((item) => ({ id: getId(item) }));
-      const request = buildNeighborReorderRequest({
-        activeId: active.id,
-        overId: over.id,
-        items: orderItems,
+      const currentDescriptors = itemIds.map((id) => ({ id }));
+      const moveRequest = buildNeighborReorderRequest({
+        activeId: event.active.id,
+        overId: event.over.id,
+        items: currentDescriptors,
       });
-      if (!request) {
-        return;
-      }
+      if (!moveRequest) return;
 
-      const nextOrder = applyNeighborReorder({
-        items: orderItems,
-        request,
-      }).map((item) => item.id);
-      flushSync(() => {
-        setOptimisticOrder(nextOrder);
-      });
-      onReorder(request, {
+      const nextIds = applyNeighborReorder({
+        items: currentDescriptors,
+        request: moveRequest,
+      }).map((entry) => entry.id);
+
+      const token = ++activeTokenRef.current;
+      flushSync(() => setPendingOrder(nextIds));
+
+      onReorder(moveRequest, {
         onSettled: () => {
-          setOptimisticOrder(null);
+          if (activeTokenRef.current === token) {
+            setPendingOrder(null);
+          }
         },
       });
     },
-    [disabled, getId, onReorder, renderedItems],
+    [disabled, itemIds, onReorder],
   );
 
-  return {
-    handleDragEnd,
-    itemIds,
-    renderedItems,
-  };
+  return { handleDragEnd, itemIds, renderedItems };
 }

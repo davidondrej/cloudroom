@@ -55,7 +55,8 @@ describe("environment reprovisioning", () => {
       expect(thrownError).toMatchObject({
         body: {
           code: "host_unavailable",
-          message: "Host is not connected",
+          message: `${host.name} is not connected (its daemon has not connected since Cloudroom started). Nothing was sent to it (step: thread create), so it is safe to retry once it reconnects.`,
+          retryable: true,
         },
         status: 502,
       });

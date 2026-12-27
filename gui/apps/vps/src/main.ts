@@ -74,8 +74,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   const method = request.method ?? "GET";
   if (url.pathname === "/health" && method === "GET") return send(response, 200, await docker.health());
   if (url.pathname === "/pull" && method === "POST") {
-    const { image } = await body<{ image: string }>(request);
-    void docker.pull(image).catch((error: unknown) => console.error(JSON.stringify({ pull_failed: String(error) })));
+    const { image, digest } = await body<{ image: string; digest: string }>(request);
+    void docker.pull(`${image}@${digest}`).catch((error: unknown) => console.error(JSON.stringify({ pull_failed: String(error) })));
     return send(response, 202, {});
   }
   if (url.pathname === "/sandboxes" && method === "GET") return send(response, 200, await docker.list(url.searchParams.get("prefix") ?? "room-"));
@@ -83,8 +83,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   if (!match) throw new HttpError(404, "Not found");
   const [, name = "", action] = match;
   if (!action && method === "PUT") {
-    const { image } = await body<{ image: string }>(request);
-    const result = await docker.create(name, image);
+    const { image, digest } = await body<{ image: string; digest: string }>(request);
+    const result = await docker.create(name, `${image}@${digest}`);
     await refreshPorts();
     return send(response, 200, result);
   }

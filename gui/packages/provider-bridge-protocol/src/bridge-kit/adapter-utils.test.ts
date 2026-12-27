@@ -49,6 +49,15 @@ describe("adapter-utils", () => {
     ).toBe("wrapped result");
   });
 
+  it("extractResultText handles deeply nested objects without crashing", () => {
+    let content: unknown = "done";
+    for (let depth = 0; depth < 10_000; depth++) {
+      content = { nested: content };
+    }
+
+    expect(extractResultText(content)).toBe("[unserializable result]");
+  });
+
   it("extractResultText summarizes Claude tool reference blocks", () => {
     expect(
       extractResultText([

@@ -9,13 +9,14 @@ import {
   type AcpMcpServerConfig,
 } from "./tool-proxy-mcp.js";
 
-const CURSOR_MCP_APPROVAL_FILE = "mcp-approvals.json";
-const CURSOR_APPROVAL_LOCK_STALE_MS = 30_000;
-const CURSOR_APPROVAL_LOCK_TIMEOUT_MS = 5_000;
-const WINDOWS_APPROVAL_LOCK_MAX_WAIT_MS = 15_000;
-// Windows may briefly refuse to replace a file another process has open.
-const WINDOWS_RENAME_ATTEMPTS = 8;
-const WINDOWS_SHARING_ERROR_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
+const APPROVALS_FILENAME = "mcp-approvals.json";
+const LOCK_SUFFIX = ".bb-lock";
+const LOCK_STALE_AGE_MS = 30_000;
+const LOCK_WAIT_BUDGET_MS = 5_000;
+const WIN32_LOCK_HARD_CAP_MS = 15_000;
+const LOCK_POLL_MS = 25;
+const WIN32_RENAME_MAX_TRIES = 8;
+const WIN32_RETRYABLE_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
 
 export interface CursorMcpApproval {
   approval: string;
@@ -23,45 +24,49 @@ export interface CursorMcpApproval {
   path: string;
 }
 
-function errorCode(error: unknown): unknown {
-  return error instanceof Error && "code" in error ? error.code : undefined;
+function getErrnoCode(err: unknown): string | undefined {
+  if (err instanceof Error && "code" in err && typeof err.code === "string") {
+    return err.code;
+  }
+  return undefined;
 }
 
-function cursorAgentCommand(command: string): boolean {
-  return (
-    basename(command)
-      .toLowerCase()
-      .replace(/\.(?:bat|cmd|exe)$/u, "") === "cursor-agent"
-  );
+function isCursorAgentBinary(command: string): boolean {
+  const leaf = basename(command).toLowerCase();
+  return leaf.replace(/\.(?:bat|cmd|exe)$/u, "") === "cursor-agent";
 }
 
-function cursorProjectSlug(projectRoot: string): string {
-  return projectRoot
+function slugifyProjectPath(rootPath: string): string {
+  return rootPath
     .replace(/[^a-zA-Z0-9]/gu, "-")
     .replace(/-+/gu, "-")
     .replace(/^-+|-+$/gu, "");
 }
 
-function cursorDataDirectory(
+function resolveCursorHome(
   env: Readonly<Record<string, string | undefined>>,
 ): string {
-  const configured = env.CURSOR_DATA_DIR?.trim();
-  if (configured) {
-    return configured;
+  const override = env["CURSOR_DATA_DIR"]?.trim();
+  if (override) {
+    return override;
   }
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir();
   return join(home, ".cursor");
 }
 
-function cursorMcpServerConfig(config: AcpMcpServerConfig): {
+function toCursorServerRecord(config: AcpMcpServerConfig): {
   command: string;
   args: string[];
   env: Record<string, string>;
 } {
+  const envRecord: Record<string, string> = {};
+  for (const item of config.env) {
+    envRecord[item.name] = item.value;
+  }
   return {
     command: config.command,
     args: config.args,
-    env: Object.fromEntries(config.env.map(({ name, value }) => [name, value])),
+    env: envRecord,
   };
 }
 
@@ -69,148 +74,170 @@ export function buildCursorMcpApprovalIdentifier(args: {
   config: AcpMcpServerConfig;
   projectRoot: string;
 }): string {
-  const fingerprint = createHash("sha256")
+  // Exact Cursor approval fingerprint key order: path, then server { command, args, env }.
+  const digest = createHash("sha256")
     .update(
       JSON.stringify({
         path: args.projectRoot,
-        server: cursorMcpServerConfig(args.config),
+        server: toCursorServerRecord(args.config),
       }),
     )
     .digest("hex")
     .slice(0, 16);
-  return `${args.config.name}-${fingerprint}`;
+  return `${args.config.name}-${digest}`;
 }
 
-async function resolveCursorProjectRoot(args: {
-  cwd: string;
-  env: Readonly<Record<string, string | undefined>>;
-}): Promise<string> {
-  return new Promise((resolveRoot) => {
+function detectGitRoot(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  return new Promise((resolvePath) => {
     execFile(
       "git",
       ["rev-parse", "--show-toplevel"],
-      { cwd: args.cwd, env: args.env, windowsHide: true },
-      (error, stdout) => {
-        const root = stdout.trim();
-        resolveRoot(error === null && root !== "" ? root : resolve(args.cwd));
+      { cwd, env, windowsHide: true },
+      (err, stdout) => {
+        const trimmed = stdout.trim();
+        resolvePath(!err && trimmed.length > 0 ? trimmed : resolve(cwd));
       },
     );
   });
 }
 
-async function readApprovals(path: string): Promise<string[]> {
-  let text: string;
+async function loadApprovalList(filePath: string): Promise<string[]> {
+  let raw: string;
   try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (getErrnoCode(err) === "ENOENT") {
       return [];
     }
-    throw error;
+    throw err;
   }
-  const value: unknown = JSON.parse(text);
+  const parsed: unknown = JSON.parse(raw);
   if (
-    !Array.isArray(value) ||
-    !value.every((item) => typeof item === "string")
+    !Array.isArray(parsed) ||
+    !parsed.every((entry): entry is string => typeof entry === "string")
   ) {
-    throw new Error(`Cursor MCP approval file is not a string array: ${path}`);
+    throw new Error(
+      `Cursor MCP approval file is not a string array: ${filePath}`,
+    );
   }
-  return value;
+  return parsed;
 }
 
-async function writeApprovals(path: string, approvals: readonly string[]) {
-  await mkdir(dirname(path), { recursive: true });
-  const tempPath = `${path}.bb-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
+async function saveApprovalListAtomic(
+  filePath: string,
+  entries: readonly string[],
+): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const staging = `${filePath}.room-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
   try {
-    await writeFile(tempPath, `${JSON.stringify(approvals, null, 2)}\n`, {
+    await writeFile(staging, `${JSON.stringify(entries, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
-    await rename(tempPath, path);
-  } catch (error) {
-    await rm(tempPath, { force: true });
-    throw error;
+    await rename(staging, filePath);
+  } catch (err) {
+    await rm(staging, { force: true });
+    throw err;
   }
 }
 
-async function acquireApprovalLock(path: string): Promise<() => Promise<void>> {
-  const lockPath = `${path}.bb-lock`;
-  const started = Date.now();
-  let deadline = started + CURSOR_APPROVAL_LOCK_TIMEOUT_MS;
-  let holder = "";
-  await mkdir(dirname(path), { recursive: true });
+async function lockApprovalFile(
+  filePath: string,
+): Promise<() => Promise<void>> {
+  const lockDir = `${filePath}${LOCK_SUFFIX}`;
+  const startTime = Date.now();
+  let deadline = startTime + LOCK_WAIT_BUDGET_MS;
+  let lastOwnerSig = "";
+
+  await mkdir(dirname(filePath), { recursive: true });
+
   for (;;) {
     try {
-      await mkdir(lockPath, { mode: 0o700 });
-      return () => rm(lockPath, { recursive: true, force: true });
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") {
-        throw error;
+      await mkdir(lockDir, { mode: 0o700 });
+      return () => rm(lockDir, { recursive: true, force: true });
+    } catch (err) {
+      if (getErrnoCode(err) !== "EEXIST") {
+        throw err;
       }
     }
 
     try {
-      const lockStat = await stat(lockPath);
-      if (Date.now() - lockStat.mtimeMs > CURSOR_APPROVAL_LOCK_STALE_MS) {
-        await rm(lockPath, { recursive: true, force: true });
+      const info = await stat(lockDir);
+      const now = Date.now();
+      if (now - info.mtimeMs > LOCK_STALE_AGE_MS) {
+        await rm(lockDir, { recursive: true, force: true });
         continue;
       }
-      // Windows saves can retry while holding the lock, so a new holder
-      // restarts the wait, up to a hard cap.
-      const nextHolder = `${lockStat.ino}:${lockStat.mtimeMs}`;
-      if (process.platform === "win32" && holder !== nextHolder) {
-        holder = nextHolder;
+      const ownerSig = `${info.ino}:${info.mtimeMs}`;
+      if (process.platform === "win32" && ownerSig !== lastOwnerSig) {
+        lastOwnerSig = ownerSig;
         deadline = Math.min(
-          Date.now() + CURSOR_APPROVAL_LOCK_TIMEOUT_MS,
-          started + WINDOWS_APPROVAL_LOCK_MAX_WAIT_MS,
+          now + LOCK_WAIT_BUDGET_MS,
+          startTime + WIN32_LOCK_HARD_CAP_MS,
         );
       }
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") {
+    } catch (err) {
+      if (getErrnoCode(err) === "ENOENT") {
         continue;
       }
-      throw error;
+      throw err;
     }
 
     if (Date.now() >= deadline) {
-      throw new Error(`Timed out updating Cursor MCP approvals: ${path}`);
+      throw new Error(`Timed out updating Cursor MCP approvals: ${filePath}`);
     }
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    await new Promise<void>((r) => setTimeout(r, LOCK_POLL_MS));
   }
 }
 
-async function mutateApprovals(
-  path: string,
-  mutate: (approvals: string[]) => string[],
+function listsEqual(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function updateApprovalFile(
+  filePath: string,
+  transform: (current: string[]) => string[],
 ): Promise<void> {
-  const releaseLock = await acquireApprovalLock(path);
+  const unlock = await lockApprovalFile(filePath);
   try {
-    for (let attempt = 1; ; attempt += 1) {
-      // Re-read on every try so edits made between tries are kept.
-      const approvals = await readApprovals(path);
-      const nextApprovals = mutate(approvals);
-      if (
-        approvals.length === nextApprovals.length &&
-        approvals.every((approval, index) => approval === nextApprovals[index])
-      ) {
+    for (let tryNum = 1; ; tryNum += 1) {
+      const before = await loadApprovalList(filePath);
+      const after = transform(before);
+      if (listsEqual(before, after)) {
         return;
       }
       try {
-        await writeApprovals(path, nextApprovals);
+        await saveApprovalListAtomic(filePath, after);
         return;
-      } catch (error) {
-        if (
-          process.platform !== "win32" ||
-          attempt >= WINDOWS_RENAME_ATTEMPTS ||
-          !WINDOWS_SHARING_ERROR_CODES.has(String(errorCode(error)))
-        ) {
-          throw error;
+      } catch (err) {
+        const code = getErrnoCode(err);
+        const canRetryWin32 =
+          process.platform === "win32" &&
+          tryNum < WIN32_RENAME_MAX_TRIES &&
+          code !== undefined &&
+          WIN32_RETRYABLE_CODES.has(code);
+        if (!canRetryWin32) {
+          throw err;
         }
       }
-      await delay(Math.min(25 * 2 ** (attempt - 1), 250));
+      await delay(Math.min(25 * 2 ** (tryNum - 1), 250));
     }
   } finally {
-    await releaseLock();
+    await unlock();
   }
 }
 
@@ -221,31 +248,28 @@ export async function approveCursorSessionMcpServer(args: {
   env: Readonly<Record<string, string | undefined>>;
 }): Promise<CursorMcpApproval | undefined> {
   if (
-    !cursorAgentCommand(args.agentCommand) ||
+    !isCursorAgentBinary(args.agentCommand) ||
     args.config.name !== ACP_BRIDGE_MCP_SERVER_NAME
   ) {
     return undefined;
   }
-  const projectRoot = await resolveCursorProjectRoot({
-    cwd: args.cwd,
-    env: args.env,
-  });
-  const path = join(
-    cursorDataDirectory(args.env),
+  const projectRoot = await detectGitRoot(args.cwd, args.env);
+  const filePath = join(
+    resolveCursorHome(args.env),
     "projects",
-    cursorProjectSlug(projectRoot),
-    CURSOR_MCP_APPROVAL_FILE,
+    slugifyProjectPath(projectRoot),
+    APPROVALS_FILENAME,
   );
   const approval = buildCursorMcpApprovalIdentifier({
     config: args.config,
     projectRoot,
   });
-  let installedByRoom = false;
-  await mutateApprovals(path, (approvals) => {
-    installedByRoom = !approvals.includes(approval);
-    return installedByRoom ? [...approvals, approval] : approvals;
+  let added = false;
+  await updateApprovalFile(filePath, (existing) => {
+    added = !existing.includes(approval);
+    return added ? [...existing, approval] : existing;
   });
-  return { approval, installedByBb: installedByRoom, path };
+  return { approval, installedByBb: added, path: filePath };
 }
 
 export async function revokeCursorSessionMcpServer(
@@ -254,7 +278,7 @@ export async function revokeCursorSessionMcpServer(
   if (!approval.installedByBb) {
     return;
   }
-  await mutateApprovals(approval.path, (approvals) =>
-    approvals.filter((candidate) => candidate !== approval.approval),
+  await updateApprovalFile(approval.path, (existing) =>
+    existing.filter((item) => item !== approval.approval),
   );
 }

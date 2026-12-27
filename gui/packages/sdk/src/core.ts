@@ -1,31 +1,33 @@
+import { createCloudroomArea, type CloudroomArea } from "./areas/cloudroom.js";
+import { createPluginsArea, createSkillsArea, type PluginsArea, type SkillsArea } from "./areas/extensions.js";
+import type { GuideArea } from "./areas/guide.js";
 import {
   createDesktopBrowsersArea,
+  createHostsArea,
+  createProvidersArea,
+  createStatusArea,
+  createSystemArea,
+  createThemeArea,
   type ExperimentalDesktopBrowsersArea,
-} from "./areas/desktop-browsers.js";
-import type { RoomSdkContext, RoomSdkTransport } from "./transport.js";
-import { createCloudroomArea, type CloudroomArea } from "./areas/cloudroom.js";
+  type HostsArea,
+  type ProvidersArea,
+  type StatusArea,
+  type SystemArea,
+  type ThemeArea,
+} from "./areas/platform.js";
+import { createThreadSectionsArea, createThreadsArea, type ThreadSectionsArea, type ThreadsArea } from "./areas/threads.js";
 import {
   createEnvironmentsArea,
+  createFilesArea,
+  createProjectsArea,
+  createTerminalsArea,
   type EnvironmentsArea,
-} from "./areas/environments.js";
-import { createFilesArea, type FilesArea } from "./areas/files.js";
-import type { GuideArea } from "./areas/guide.js";
-import { createHostsArea, type HostsArea } from "./areas/hosts.js";
-import { createProjectsArea, type ProjectsArea } from "./areas/projects.js";
-import { createProvidersArea, type ProvidersArea } from "./areas/providers.js";
-import { createPluginsArea, type PluginsArea } from "./areas/plugins.js";
-import { createRoomRealtimeClient } from "./realtime-client.js";
-import type { RoomRealtime } from "./realtime-types.js";
-import { createStatusArea, type StatusArea } from "./areas/status.js";
-import { createSkillsArea, type SkillsArea } from "./areas/skills.js";
-import { createThemeArea, type ThemeArea } from "./areas/theme.js";
-import { createSystemArea, type SystemArea } from "./areas/system.js";
-import { createTerminalsArea, type TerminalsArea } from "./areas/terminals.js";
-import { createThreadsArea, type ThreadsArea } from "./areas/threads.js";
-import {
-  createThreadSectionsArea,
-  type ThreadSectionsArea,
-} from "./areas/thread-sections.js";
+  type FilesArea,
+  type ProjectsArea,
+  type TerminalsArea,
+} from "./areas/workspace.js";
+import type { RoomSdkContext, RoomSdkTransport } from "./http.js";
+import { createRoomRealtimeClient, type RoomRealtime } from "./ws-realtime.js";
 
 export type * from "./public-types.js";
 export { createBuiltinPlanCommandTextInput } from "@cloudroom/domain";
@@ -63,32 +65,26 @@ export interface RoomSdk extends RoomSdkAreas {
 
 export function createRoomSdk(args: CreateRoomSdkWithGuideArgs): RoomSdk;
 export function createRoomSdk(args: CreateRoomSdkArgs): RoomSdkAreas;
-export function createRoomSdk(
-  args: CreateRoomSdkArgs | CreateRoomSdkWithGuideArgs,
-): RoomSdkAreas | RoomSdk {
-  const sdkContext = { transport: args.transport };
-  const realtime = createRoomRealtimeClient({
-    transport: args.transport,
-  });
+export function createRoomSdk(args: CreateRoomSdkArgs | CreateRoomSdkWithGuideArgs): RoomSdkAreas | RoomSdk {
+  const areaCtx = { transport: args.transport };
+  const realtime = createRoomRealtimeClient(areaCtx);
   const areas: RoomSdkAreas = {
-    cloudroom: createCloudroomArea(sdkContext),
-    experimental_desktopBrowsers: createDesktopBrowsersArea(sdkContext),
-    environments: createEnvironmentsArea(sdkContext),
-    files: createFilesArea(sdkContext),
-    hosts: createHostsArea(sdkContext),
-    subscribe(args) {
-      return realtime.subscribe(args);
-    },
-    projects: createProjectsArea(sdkContext),
-    plugins: createPluginsArea(sdkContext),
-    providers: createProvidersArea(sdkContext),
-    skills: createSkillsArea(sdkContext),
-    status: createStatusArea(sdkContext),
-    system: createSystemArea(sdkContext),
-    terminals: createTerminalsArea(sdkContext),
-    theme: createThemeArea(sdkContext),
-    threadSections: createThreadSectionsArea(sdkContext),
-    threads: createThreadsArea(sdkContext),
+    cloudroom: createCloudroomArea(areaCtx),
+    experimental_desktopBrowsers: createDesktopBrowsersArea(areaCtx),
+    environments: createEnvironmentsArea(areaCtx),
+    files: createFilesArea(areaCtx),
+    hosts: createHostsArea(areaCtx),
+    subscribe: (subArgs) => realtime.subscribe(subArgs),
+    projects: createProjectsArea(areaCtx),
+    plugins: createPluginsArea(areaCtx),
+    providers: createProvidersArea(areaCtx),
+    skills: createSkillsArea(areaCtx),
+    status: createStatusArea(areaCtx),
+    system: createSystemArea(areaCtx),
+    terminals: createTerminalsArea(areaCtx),
+    theme: createThemeArea(areaCtx),
+    threadSections: createThreadSectionsArea(areaCtx),
+    threads: createThreadsArea(areaCtx),
   };
   return "guide" in args ? { ...areas, guide: args.guide } : areas;
 }

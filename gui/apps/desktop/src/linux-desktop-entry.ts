@@ -29,10 +29,13 @@ async function writeIfChanged(
   return current === null ? "created" : "updated";
 }
 
+const VALID_DESKTOP_NAME = /^[A-Za-z0-9._-]+\.desktop$/;
+const DEFAULT_LINUX_DESKTOP_NAME = "dev.cloudroom.gui.desktop";
+
 export async function ensureLinuxDesktopEntry(
   args: EnsureLinuxDesktopEntryArgs,
 ): Promise<LinuxDesktopEntryResult> {
-  if (!/^[A-Za-z0-9._-]+\.desktop$/.test(args.desktopName)) {
+  if (!VALID_DESKTOP_NAME.test(args.desktopName)) {
     return { kind: "skipped", reason: "invalid-desktop-name" };
   }
   const appId = args.desktopName.slice(0, -".desktop".length);
@@ -53,4 +56,25 @@ export async function ensureLinuxDesktopEntry(
     "",
   ].join("\n");
   return { kind: await writeIfChanged(entryPath, entry), entryPath };
+}
+
+export async function setLinuxAutostartEntry(args: {
+  appImagePath: string;
+  applicationName: string;
+  configHome: string;
+  dataHome: string;
+  desktopName?: string;
+  enabled: boolean;
+}): Promise<void> {
+  const name = VALID_DESKTOP_NAME.test(args.desktopName?.trim() ?? "")
+    ? args.desktopName!.trim()
+    : DEFAULT_LINUX_DESKTOP_NAME;
+  const entryPath = join(args.configHome, "autostart", name);
+  if (!args.enabled) {
+    await fs.rm(entryPath, { force: true });
+    return;
+  }
+  const iconTarget = join(args.dataHome, "icons", `${name.slice(0, -".desktop".length)}.png`);
+  const entry = `[Desktop Entry]\nType=Application\nName=${args.applicationName}\nExec=${quoteExecArgument(args.appImagePath)}\nIcon=${iconTarget}\nTerminal=false\nCategories=Development;\nX-GNOME-Autostart-enabled=true\n`;
+  await writeIfChanged(entryPath, entry);
 }

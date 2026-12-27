@@ -5,17 +5,24 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
+  waitFor,
 } from "@testing-library/react";
-import type { AvailableModel, ReasoningLevel } from "@cloudroom/domain";
+import { DSH, dshModels, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsResponse,
+  SystemProviderState,
   SystemProvidersQuery,
+  TerminalSession,
 } from "@cloudroom/server-contract";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { mostUsedModels } from "@/lib/model-usage";
+import { sdk } from "@/lib/net/sdk";
+import { appToast } from "@/components/ui/app-toast";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
@@ -27,6 +34,10 @@ import {
   ModelReasoningPicker,
   type ModelReasoningPickerSelection,
 } from "./ModelReasoningPicker";
+import {
+  cloudroomStatusSchema,
+  resolveCloudFollowUpReasoningOptions,
+} from "@/hooks/queries/cloudroom-queries";
 import type { PickerOption } from "./OptionPicker";
 import type { ProviderPickerOption } from "./model-brand-prefix";
 import type { ModelPickerOption } from "./model-picker-option";
@@ -39,10 +50,11 @@ const commandHandlers = vi.hoisted(
   () => new Map<string, CapturedCommandHandler>(),
 );
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
-    system: { executionOptions: vi.fn() },
+    system: { executionOptions: vi.fn(async () => ({ providers: [], models: [], selectedOnlyModels: [] })), providerStates: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
+    terminals: { create: vi.fn(), close: vi.fn(async () => undefined) },
   },
 }));
 
@@ -56,6 +68,18 @@ vi.mock("@/components/settings/ProviderLoginButton", () => ({
     providerLogin.hostId = hostId;
     providerLogin.onDone = onDone;
     return { start: providerLogin.start, starting: false, drawer: null };
+  },
+}));
+
+const terminalView = vi.hoisted(() => ({
+  onSessionChange: (_: TerminalSession) => {},
+}));
+vi.mock("@/components/thread/terminal/ThreadTerminalView", () => ({
+  ThreadTerminalView: (props: {
+    onSessionChange: (next: TerminalSession) => void;
+  }) => {
+    terminalView.onSessionChange = props.onSessionChange;
+    return null;
   },
 }));
 
@@ -186,6 +210,8 @@ function renderPicker({
   splitPane = false,
   muted = false,
   onSelectModel,
+  providerSwitchDisabledReason,
+  modelSwitchDisabledReason,
 }: {
   onSelectedProviderChange?: ((value: string) => void) | null;
   onModelChange?: (value: string) => void;
@@ -205,6 +231,8 @@ function renderPicker({
   splitPane?: boolean;
   muted?: boolean;
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
+  providerSwitchDisabledReason?: string;
+  modelSwitchDisabledReason?: string;
 } = {}) {
   const { queryClient, wrapper } = createQueryClientTestHarness();
   queryClient.setQueryData(
@@ -247,6 +275,8 @@ function renderPicker({
         muted={muted}
         modal={false}
         onSelectModel={onSelectModel}
+        providerSwitchDisabledReason={providerSwitchDisabledReason}
+        modelSwitchDisabledReason={modelSwitchDisabledReason}
       />
       <button type="button">Composer action</button>
     </div>
@@ -452,6 +482,16 @@ describe("ModelReasoningPicker", () => {
         signInHint: "Run `pi`, type /login, and pick a provider.",
       },
     ];
+    const piState = (
+      state: Pick<SystemProviderState, "status" | "loginCommand" | "loginOptions">,
+    ) => ({
+      providers: [{ providerId: "pi", ...state } as SystemProviderState],
+    });
+    beforeEach(() => {
+      vi.mocked(sdk.system.providerStates).mockResolvedValue(
+        piState({ status: "unauthenticated", loginCommand: "pi" }),
+      );
+    });
     const openEmptyPiPicker = () => {
       renderPicker({
         pickerProviderOptions: piOptions,
@@ -466,17 +506,240 @@ describe("ModelReasoningPicker", () => {
       );
     };
 
-    it("runs the provider's login on the machine that checks its models", () => {
+    it("keeps sign-in and Cloud Credits separate when DeepSeek has no key", async () => {
+      const onSelectModel = vi.fn();
+      renderPicker({
+        pickerProviderOptions: [{ value: DSH.providerId, label: DSH.name, signInCommand: "dsh web" }],
+        selectedProviderId: DSH.providerId, providerRouting: { hostId: "host_dsh" }, modelValue: "", onSelectModel,
+        modelOptions: dshModels([]).map(({ id: value, displayName: label, modelInfo }) =>
+          ({ value, label, ...(modelInfo && { modelInfo }) })),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+      expect(screen.getByText(/1214 · Cloud Credits/)).toBeTruthy();
+      fireEvent.click(screen.getByText("Sign in to DeepSeek"));
+      await waitFor(() => expect(providerLogin.start).toHaveBeenCalledWith(
+        DSH.providerId, "dsh web", DSH.name, "host_dsh", undefined,
+      ));
+      expect(onSelectModel).not.toHaveBeenCalled();
+    });
+
+    it("runs the provider's login on the machine that checks its models", async () => {
       openEmptyPiPicker();
 
-      expect(screen.getByText("Connect Pi in 2 steps")).not.toBeNull();
-      expect(
-        screen.getByText("pi", { selector: "code" }).parentElement?.textContent,
-      ).toBe("Run pi, type /login, and pick a provider.");
+      expect(screen.getByText("Download a local model")).not.toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
 
       expect(providerLogin.hostId).toBe("host_pi");
-      expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi");
+      // Only Pi is checked, not every harness on that machine.
+      expect(sdk.system.providerStates).toHaveBeenCalledWith({
+        hostId: "host_pi",
+        providerId: "pi",
+        signal: expect.any(AbortSignal),
+      });
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "pi", "Pi", "host_pi", undefined),
+      );
+    });
+
+    it("runs that machine's own login command, like the bundled Pi", async () => {
+      const bundled =
+        "/usr/bin/env ELECTRON_RUN_AS_NODE=1 /Applications/Cloudroom.app/Contents/MacOS/Cloudroom /bundle/cli.js";
+      const loginOptions = [{ label: "ChatGPT", command: `${bundled} auth login openai-codex` }];
+      vi.mocked(sdk.system.providerStates).mockResolvedValue(
+        piState({ status: "unauthenticated", loginCommand: bundled, loginOptions }),
+      );
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith(
+          "pi",
+          bundled,
+          "Pi",
+          "host_pi",
+          loginOptions,
+        ),
+      );
+    });
+
+    it("skips the login when Pi isn't installed, and falls back to `pi` when the lookup fails", async () => {
+      vi.mocked(sdk.system.providerStates).mockResolvedValueOnce(
+        piState({ status: "not_installed", loginCommand: null }),
+      );
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await act(async () => {});
+      expect(providerLogin.start).not.toHaveBeenCalled();
+
+      vi.mocked(sdk.system.providerStates).mockRejectedValueOnce(
+        new Error("offline"),
+      );
+      cleanup();
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "pi", "Pi", "host_pi", undefined),
+      );
+    });
+
+    it("starts no login after the picker unmounts during the lookup", async () => {
+      const lookup = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      vi.mocked(sdk.system.providerStates).mockReturnValue(lookup.promise);
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      const { signal } = vi.mocked(sdk.system.providerStates).mock
+        .calls[0]![0]!;
+
+      cleanup();
+      expect(signal?.aborted).toBe(true);
+      await act(async () =>
+        lookup.resolve(
+          piState({ status: "unauthenticated", loginCommand: "pi" }),
+        ),
+      );
+
+      expect(providerLogin.start).not.toHaveBeenCalled();
+    });
+
+    it("starts only the latest lookup's login when Sign in is clicked again", async () => {
+      vi.mocked(sdk.providers.restartModelDiscovery).mockResolvedValue(
+        executionOptions({ models: [] }),
+      );
+      const first = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      const second = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      vi.mocked(sdk.system.providerStates)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise);
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await act(async () =>
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "Provider and model",
+            hidden: true,
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      const [[firstQuery], [secondQuery]] = vi.mocked(sdk.system.providerStates)
+        .mock.calls;
+      expect(firstQuery?.signal?.aborted).toBe(true);
+      expect(secondQuery?.signal?.aborted).toBe(false);
+
+      await act(async () =>
+        second.resolve(
+          piState({ status: "unauthenticated", loginCommand: "latest" }),
+        ),
+      );
+      await act(async () =>
+        first.resolve(
+          piState({ status: "unauthenticated", loginCommand: "stale" }),
+        ),
+      );
+
+      expect(providerLogin.start).toHaveBeenCalledExactlyOnceWith(
+        "pi",
+        "latest",
+        "Pi",
+        "host_pi",
+        undefined,
+      );
+    });
+
+    it("closes a login terminal that opens after a newer login or unmount", async () => {
+      const { useProviderLogin } = await vi.importActual<
+        typeof import("@/components/settings/ProviderLoginButton")
+      >("@/components/settings/ProviderLoginButton");
+      const opens = [0, 1, 2].map(() =>
+        Promise.withResolvers<TerminalSession>(),
+      );
+      for (const open of opens) {
+        vi.mocked(sdk.terminals.create).mockReturnValueOnce(open.promise);
+      }
+      const terminal = (id: string) => ({ id }) as TerminalSession;
+      const closed = () =>
+        vi
+          .mocked(sdk.terminals.close)
+          .mock.calls.map(([input]) => input.terminalId);
+      const { wrapper } = createQueryClientTestHarness();
+      const { result, unmount } = renderHook(
+        () => useProviderLogin("host_pi", vi.fn()),
+        { wrapper },
+      );
+
+      act(() => result.current.start("pi", "pi", "Pi"));
+      act(() => result.current.start("pi", "pi", "Pi"));
+      await act(async () => opens[0]!.resolve(terminal("term_old")));
+      await act(async () => opens[1]!.resolve(terminal("term_new")));
+      expect(closed()).toEqual(["term_old"]);
+
+      act(() => result.current.start("pi", "pi", "Pi"));
+      unmount();
+      await act(async () => opens[2]!.resolve(terminal("term_late")));
+      expect(closed()).toEqual(["term_old", "term_new", "term_late"]);
+    });
+
+    it("says a login that ends by itself was closed early, once per Done or dismiss (#3475)", async () => {
+      const { useProviderLogin } = await vi.importActual<
+        typeof import("@/components/settings/ProviderLoginButton")
+      >("@/components/settings/ProviderLoginButton");
+      const message = vi.spyOn(appToast, "message");
+      const running = { id: "term", status: "running" } as TerminalSession;
+      vi.mocked(sdk.terminals.create).mockResolvedValue(running);
+      // Settings and Connect agents refresh without a result.
+      const onDone = vi.fn();
+      let start: ReturnType<typeof useProviderLogin>["start"] = () => {};
+      function Login() {
+        const login = useProviderLogin("host_win", onDone);
+        useEffect(() => {
+          start = login.start;
+        });
+        return login.drawer;
+      }
+      const { wrapper: Wrapper } = createQueryClientTestHarness();
+      render(
+        <Wrapper>
+          <Login />
+        </Wrapper>,
+      );
+      const signIn = (id = "acp-antigravity", command = "agy acp --login") =>
+        act(async () => start(id, command, "Antigravity"));
+      const done = () =>
+        fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      const exit = (exitCode: number) =>
+        act(async () =>
+          terminalView.onSessionChange({
+            ...running,
+            status: "exited",
+            exitCode,
+          }),
+        );
+
+      await signIn();
+      done();
+      await signIn();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(message).toHaveBeenCalledTimes(2);
+      expect(message).toHaveBeenLastCalledWith(
+        "Antigravity sign-in was closed before it finished. If you're still signed out, sign in again and keep this window open until it closes by itself.",
+      );
+
+      // Ended by itself, or a login that stays open once signed in: nothing new.
+      await signIn();
+      await exit(0);
+      await signIn();
+      await exit(1);
+      done();
+      await signIn("claude-code", "claude /login");
+      done();
+      expect(message).toHaveBeenCalledTimes(2);
+      expect(onDone).toHaveBeenCalledTimes(5);
     });
 
     it("reloads models on that machine when the login ends", async () => {
@@ -695,6 +958,38 @@ describe("ModelReasoningPicker", () => {
     expect(onSelectedProviderChange).toHaveBeenCalledWith("cursor");
   });
 
+  it("offers Persistent on a Cloud model that advertises it", () => {
+    const model = "gpt-6.3-astra";
+    const status = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model,
+      error: null,
+      harnesses: [
+        {
+          id: "codex",
+          reasoning_levels: ["medium"],
+          models: [{ model, reasoning_levels: ["medium", "persistent"] }],
+        },
+      ],
+    });
+    const { onReasoningChange } = renderPicker({
+      pickerReasoningOptions: resolveCloudFollowUpReasoningOptions({
+        status,
+        harness: "codex",
+        model,
+        current: "medium",
+      }),
+    });
+    fireEvent.keyDown(
+      screen.getByRole("button", { name: "Reasoning effort: Medium" }),
+      { key: "Enter" },
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Persistent" }));
+    expect(onReasoningChange).toHaveBeenCalledExactlyOnceWith("persistent");
+  });
+
   it("changes effort from its own menu without touching the model", () => {
     const { onModelChange, onReasoningChange } = renderPicker();
 
@@ -821,7 +1116,7 @@ describe("ModelReasoningPicker", () => {
     expect(onSelectModel).toHaveBeenCalledExactlyOnceWith({
       providerId: "claude-code",
       model: "claude-haiku",
-      reasoningLevel: "high",
+      previewReasoningLevel: "high",
     });
     expect(onModelChange).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -1137,5 +1432,276 @@ describe("buildModelNavRows", () => {
       { kind: "model", option: primary[0] },
       { kind: "model", option: primary[1] },
     ]);
+  });
+
+  it("lists local models first, even ones hidden behind the toggle", () => {
+    const local = { value: "ollama/qwen", label: "Qwen", localOnly: true };
+    const hiddenLocal = { value: "ollama/gemma", label: "Gemma", localOnly: true };
+    const input = {
+      modelOptions: [primary[0]!, local, primary[1]!],
+      moreModelOptions: [more[0]!, hiddenLocal],
+      showMoreModels: false,
+    };
+
+    expect(buildModelNavRows({ ...input, isSearching: false })).toEqual([
+      { kind: "model", option: local },
+      { kind: "model", option: hiddenLocal },
+      { kind: "model", option: primary[0] },
+      { kind: "model", option: primary[1] },
+      { kind: "more-toggle" },
+    ]);
+    expect(
+      buildModelNavRows({ ...input, isSearching: true }).map((row) =>
+        row.kind === "model" ? row.option.value : row.kind,
+      ),
+    ).toEqual(["ollama/qwen", "ollama/gemma", "a", "b", "c"]);
+  });
+
+  it("lists the models picked most first, even from the extra models, and leaves search alone", () => {
+    const allModels = { value: "", label: "All models" };
+    const local = { value: "ollama/qwen", label: "Qwen", localOnly: true };
+    const rare = { value: "d", label: "D" };
+    const input = {
+      modelOptions: [allModels, primary[0]!, local, primary[1]!, rare],
+      moreModelOptions: more,
+      showMoreModels: false,
+      // "gone" leads with 4 picks but is no longer offered, so it takes no top spot.
+      // "a", "c" and "b" tie at 3: the latest pick leads. "d" has 2: too few to move up.
+      mostUsed: mostUsedModels([
+        ...["gone", "gone", "gone", "gone", "d", "d"],
+        ...["a", "a", "a", "c", "c", "c", "b", "b", "b"],
+      ]),
+    };
+    const values = (isSearching: boolean) =>
+      buildModelNavRows({ ...input, isSearching }).map((row) =>
+        row.kind === "model" ? row.option.value : row.kind,
+      );
+
+    expect(values(false)).toEqual(["", "b", "c", "a", "ollama/qwen", "d"]);
+    expect(values(true)).toEqual(["", "ollama/qwen", "a", "b", "d", "c"]);
+  });
+
+  it("keeps the reasoning effort control visible for Codex, Claude Code, and Antigravity Cloud threads even when capabilities are degraded", () => {
+    const local = [
+      { value: "low" as const },
+      { value: "medium" as const },
+      { value: "high" as const },
+      { value: "xhigh" as const },
+    ];
+    const degraded = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model: "gpt-6-astra",
+      error: null,
+      harnesses: [
+        { id: "codex", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+        { id: "claude-code", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+        { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "medium", "high", "xhigh", "max"], models: null },
+      ],
+    });
+    const cases = [
+      { harness: "codex", model: "gpt-6-astra", label: "GPT-6 Astra" },
+      { harness: "claude-code", model: "claude-opus-5-5", label: "Claude Opus 5.5" },
+      { harness: "acp-antigravity", model: "gemini-4-neon", label: "Gemini 4 Neon" },
+    ] as const;
+
+    for (const { harness, model, label } of cases) {
+      for (const status of [degraded, undefined]) {
+        const options = resolveCloudFollowUpReasoningOptions({
+          status,
+          harness,
+          model,
+          current: "xhigh",
+          localOptions: local,
+        });
+        renderPicker({
+          pickerProviderOptions: [{ value: harness, label }],
+          modelOptions: [{ value: model, label }],
+          modelValue: model,
+          pickerReasoningOptions: options,
+          reasoningValue: "xhigh",
+        });
+        expect(screen.getByRole("button", { name: /^Reasoning effort:/u })).toBeTruthy();
+        cleanup();
+      }
+    }
+
+    const healthySingle = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model: "gpt-6-astra",
+      error: null,
+      harnesses: [
+        { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "high"], models: [{ model: "gemini-pro-orchestrator", reasoning_levels: ["none"] }] },
+      ],
+    });
+    renderPicker({
+      pickerProviderOptions: [{ value: "acp-antigravity", label: "Antigravity" }],
+      modelOptions: [{ value: "gemini-pro-orchestrator", label: "Orchestrator" }],
+      modelValue: "gemini-pro-orchestrator",
+      pickerReasoningOptions: resolveCloudFollowUpReasoningOptions({
+        status: healthySingle,
+        harness: "acp-antigravity",
+        model: "gemini-pro-orchestrator",
+        current: "none",
+        localOptions: local,
+      }),
+      reasoningValue: "none",
+    });
+    expect(screen.queryByRole("button", { name: /^Reasoning effort:/u })).toBeNull();
+  });
+
+  it("disables only blocked switches while busy and keeps allowed picks active", () => {
+    const onSelectModel = vi.fn();
+    renderPicker({
+      onSelectedProviderChange: null,
+      onSelectModel,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    const claudeTab = screen.getByRole("button", { name: "Claude Code" });
+    expect((claudeTab as HTMLButtonElement).disabled).toBe(true);
+    expect(claudeTab.getAttribute("title")).toBeNull();
+    fireEvent.click(claudeTab);
+    expect(onSelectModel).not.toHaveBeenCalled();
+
+    // Same-harness model picks stay enabled when modelSwitchDisabledReason is unset.
+    fireEvent.click(screen.getByText("5.2"));
+    expect(onSelectModel).toHaveBeenCalledExactlyOnceWith({
+      providerId: "codex",
+      model: "gpt-5.2",
+    });
+
+    cleanup();
+    onSelectModel.mockClear();
+
+    renderPicker({
+      onSelectedProviderChange: null,
+      onSelectModel,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+      modelSwitchDisabledReason:
+        "Wait until the agent finishes to switch models.",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    expect(
+      screen.getByText("Wait until the agent finishes to switch models."),
+    ).toBeTruthy();
+    const otherModelRow = screen
+      .getByText("5.2")
+      .closest("button") as HTMLButtonElement;
+    expect(otherModelRow.disabled).toBe(true);
+    expect(otherModelRow.getAttribute("title")).toBe(
+      "Wait until the agent finishes to switch models.",
+    );
+    fireEvent.click(otherModelRow);
+    expect(onSelectModel).not.toHaveBeenCalled();
+  });
+
+  it("consumes owned cycle shortcuts without changing selection when switches are blocked", () => {
+    const onModelChange = vi.fn();
+    const onSelectedProviderChange = vi.fn();
+    renderPicker({
+      onModelChange,
+      onSelectedProviderChange,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+      modelSwitchDisabledReason:
+        "Wait until the agent finishes to switch models.",
+    });
+    const target = screen.getByRole("button", { name: "Composer action" });
+
+    expect(commandHandlers.get("modelPicker.cycleModel")?.({ target })).toBe(
+      true,
+    );
+    expect(commandHandlers.get("modelPicker.cycleProvider")?.({ target })).toBe(
+      true,
+    );
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(onSelectedProviderChange).not.toHaveBeenCalled();
+
+    // Outside editable targets are still not owned.
+    const outsideTarget = document.createElement("textarea");
+    document.body.append(outsideTarget);
+    expect(
+      commandHandlers.get("modelPicker.cycleModel")?.({
+        target: outsideTarget,
+      }),
+    ).toBe(false);
+    expect(
+      commandHandlers.get("modelPicker.cycleProvider")?.({
+        target: outsideTarget,
+      }),
+    ).toBe(false);
+    outsideTarget.remove();
+  });
+
+  it("resets stale preview browsing state when the thread becomes busy", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    const alternateModels = [
+      "claude-opus-4-7",
+      "claude-sonnet-4-7",
+      "claude-haiku-4-6",
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+      "claude-haiku-4-5",
+    ].map((value, index) =>
+      availableModel({ value, label: value, isDefault: index === 0 }),
+    );
+    queryClient.setQueryData(
+      systemExecutionOptionsQueryKey({
+        environmentId: null,
+        hostId: null,
+        providerId: "claude-code",
+      }),
+      executionOptions({ models: alternateModels }),
+    );
+    const ui = (providerSwitchDisabledReason?: string) => (
+      <div data-app-composer>
+        <ModelReasoningPicker
+          providerOptions={providerOptions}
+          selectedProviderId="codex"
+          hasMultipleProviders
+          modelValue="gpt-5.5"
+          modelOptions={manyCodexModels}
+          onModelChange={vi.fn()}
+          reasoningValue="medium"
+          reasoningOptions={reasoningOptions}
+          onReasoningChange={vi.fn()}
+          serviceTier="default"
+          onServiceTierChange={vi.fn()}
+          showServiceTiers={false}
+          modal={false}
+          onSelectModel={vi.fn()}
+          providerSwitchDisabledReason={providerSwitchDisabledReason}
+        />
+      </div>
+    );
+
+    const { rerender } = render(ui(undefined), { wrapper });
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Claude Code" }));
+    const search = (await screen.findByRole("combobox", {
+      name: "Search models",
+    })) as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "haiku" } });
+    expect(search.value).toBe("haiku");
+
+    rerender(ui("Wait until the agent finishes to switch agents."));
+    const resetSearch = screen.getByRole("combobox", {
+      name: "Search models",
+    }) as HTMLInputElement;
+    expect(resetSearch.value).toBe("");
+    expect(screen.getByText("5.2")).toBeTruthy();
   });
 });

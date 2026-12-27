@@ -18,13 +18,14 @@ const searchResult = {
   iconUrl: null,
   iconTinted: false,
   category: "Developer tools",
+  tags: [],
   screenshots: [],
   collections: [],
   source: "builtin:linear",
   repositoryUrl: null,
-  marketplace: "bb-official",
+  marketplace: "room-official",
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -81,6 +82,7 @@ const installedPlugin = {
   sourceDisplay: "builtin · linear",
   updateState: {},
   enabled: true,
+  alwaysEnabled: false,
   description: "Linear issue tools",
   name: "Linear",
   screenshots: [],
@@ -388,6 +390,70 @@ describe("room-cli plugin catalog", () => {
     expect(output).toContain(`resolves to commit: ${"b".repeat(40)}`);
   });
 
+  it("names a community catalog listing as not reviewed and pins it to the commit shown", async () => {
+    const communityPlan = {
+      ...thirdPartyPlan,
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+    };
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(json({ plan: communityPlan }))
+      .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
+
+    await runCommand(
+      ["plugin", "install", "notes@bb-community", "--yes"],
+      register,
+    );
+
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      entryId: "notes",
+      marketplace: "bb-community",
+      confirmedSource: communityPlan.resolvedSource,
+    });
+    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(output).toContain(
+      "BB Community — anyone can list a plugin there, not reviewed by Cloudroom",
+    );
+    expect(output).toContain("author: Acme (https://github.com/acme)");
+    expect(output).toContain(`resolves to commit: ${"b".repeat(40)}`);
+  });
+
+  it("never calls a listing reviewed, even when an older server says official", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(
+        json({
+          plan: {
+            ...thirdPartyPlan,
+            marketplace: "bb-community",
+            marketplaceDisplayName: "BB Community",
+            official: true,
+            resolvedSource: {
+              kind: "git",
+              url: "https://github.com/acme/plugins.git",
+              range: "^1.0.0",
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
+
+    await runCommand(
+      ["plugin", "install", "notes@bb-community", "--yes"],
+      register,
+    );
+
+    // An older server refuses confirmedSource for its own catalog, so none is sent.
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      entryId: "notes",
+      marketplace: "bb-community",
+    });
+    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(output).toContain("not reviewed by Cloudroom");
+    expect(output).not.toContain(", reviewed by Cloudroom");
+  });
+
   it("reports an npm listing by package and range", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock
@@ -401,6 +467,8 @@ describe("room-cli plugin catalog", () => {
               package: "bb-plugin-notes",
               tag: "beta",
               registry: "https://npm.acme.test",
+              resolvedVersion: "2.0.0-beta.3",
+              resolvedIntegrity: "sha512-listed",
             },
           },
         }),
@@ -415,6 +483,7 @@ describe("room-cli plugin catalog", () => {
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
     expect(output).toContain("npm package: bb-plugin-notes@beta");
     expect(output).toContain("registry: https://npm.acme.test");
+    expect(output).toContain("resolves to version: 2.0.0-beta.3");
   });
 
   it("says so when a listed git source does not resolve right now", async () => {
@@ -465,12 +534,12 @@ describe("room-cli plugin catalog", () => {
       .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
 
     await runCommand(
-      ["plugin", "install", "linear@bb-official", "--yes"],
+      ["plugin", "install", "linear@room-official", "--yes"],
       register,
     );
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "http://server/api/v1/plugin-catalog/install-plan?entryId=linear&marketplace=bb-official",
+      "http://server/api/v1/plugin-catalog/install-plan?entryId=linear&marketplace=room-official",
     );
   });
 

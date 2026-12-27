@@ -1,0 +1,36 @@
+{
+  "name": "room-plugin-swarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Type /swarm and a task, and a team of agents does it in parallel. Works with every agent.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Swarm",
+    "description": "Type /swarm and a task, and a team of agents does it in parallel. Works with every agent.",
+    "branding": {
+      "icon": "Bot"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

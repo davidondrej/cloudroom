@@ -3,9 +3,9 @@ import { threadScope, turnScope, type ThreadEvent } from "@cloudroom/domain";
 import {
   experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
   experimental_REASONING_PRESENTATION as REASONING_PRESENTATION,
-} from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { DeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@cloudroom/plugin-sdk/provider-bridge";
+import { experimental_createDeltaAssembler as createDeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { DeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
@@ -15,6 +15,8 @@ import {
 } from "./presentation.js";
 import {
   applyCodexRateLimitUpdate,
+  codexMcpStartupReason,
+  codexPluginMcpWarning,
   createCodexEventTranslationState,
 } from "./delta-translation.js";
 import {
@@ -1007,7 +1009,7 @@ describe("codex item translation", () => {
     const harness = createHarness();
     harness.translator.configureInjectedTools([
       {
-        name: "bb_workflow_run",
+        name: "room_workflow_run",
         presentation: {
           label: {
             pending: "Starting workflow",
@@ -1026,7 +1028,7 @@ describe("codex item translation", () => {
           type: "dynamicToolCall",
           id: "dyn-bb-1",
           namespace: null,
-          tool: "bb_workflow_run",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "inProgress",
           contentItems: null,
@@ -1041,8 +1043,8 @@ describe("codex item translation", () => {
         item: {
           type: "toolCall",
           id: harness.itemId("dyn-bb-1"),
-          server: "bb",
-          tool: "bb_workflow_run",
+          server: "room",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "pending",
           presentation: {
@@ -1997,6 +1999,80 @@ describe("codex error and warning translation", () => {
     expect(final(unauthorized)).toMatchObject({ detail: unauthorized });
   });
 
+  it("explains a settings load failure, with file advice only for a local reason (#2888)", () => {
+    const fail = (reason: string) =>
+      createHarness().translate(
+        codexEvent("turn/completed", {
+          threadId: "t1",
+          turn: codexTurn({
+            id: "turn-1",
+            status: "failed",
+            error: {
+              message: `failed to load workspace requirements: ${reason}`,
+              codexErrorInfo: "other",
+              additionalDetails: null,
+            },
+          }),
+        }),
+      );
+    const [shown, failed] = fail("invalid data");
+    expect(shown).toMatchObject({
+      detail: expect.stringContaining(".codex/config.toml"),
+    });
+    if (failed?.type !== "turn/completed") throw new Error("no failed turn");
+    expect(failed.error?.message).toMatch(
+      /^Codex failed to load its settings.*\nfailed to load workspace requirements: invalid data\nCheck your/u,
+    );
+    const [managed] = fail("cloud config: request timed out");
+    if (managed?.type !== "provider/error") throw new Error("no error");
+    expect(managed.detail).toContain("cloud config: request timed out");
+    expect(managed.detail).not.toContain("config.toml");
+    const [parse] = fail("cloud config: could not parse response");
+    if (parse?.type !== "provider/error") throw new Error("no error");
+    expect(parse.detail).not.toContain("config.toml");
+    const [quoted] = createHarness().translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({
+          id: "turn-1",
+          status: "failed",
+          error: {
+            message:
+              "tool failed: failed to load workspace requirements: invalid data",
+            codexErrorInfo: "other",
+            additionalDetails: null,
+          },
+        }),
+      }),
+    );
+    if (quoted?.type !== "provider/error") throw new Error("no error");
+    expect(quoted.detail).toBe(
+      "tool failed: failed to load workspace requirements: invalid data",
+    );
+  });
+
+  it("gives a parent the routing retry hint with the failed turn (#2771)", () => {
+    const message =
+      "Error running remote compact task: workspace routing discovery timed out";
+    const events = createHarness().translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({
+          id: "turn-1",
+          status: "failed",
+          error: { message, codexErrorInfo: "other", additionalDetails: null },
+        }),
+      }),
+    );
+    const failed = events.at(-1);
+    if (failed?.type !== "turn/completed") throw new Error("no failed turn");
+    expect(failed.error?.message).toContain(message);
+    // A batched parent notice keeps under 300 characters, with its marker.
+    expect(failed.error?.message.slice(0, 250)).toContain(
+      "The chat is kept: send again to retry.",
+    );
+  });
+
   it("says plainly when Codex sends only a bare Bad Request", () => {
     const harness = createHarness();
     const events = harness.translate(
@@ -2237,6 +2313,120 @@ describe("codex error and warning translation", () => {
       /SECRET|pw@/,
     );
     expect(readyEvents).toEqual([]);
+  });
+
+  it("names OpenAI plugins with plain ids in one shared MCP warning", () => {
+    expect(
+      codexPluginMcpWarning([
+        "codex-security@openai-curated",
+        "data@openai-curated",
+        "https://user:pw@evil@openai-x",
+      ]),
+    ).toEqual(
+      expect.objectContaining({
+        kind: "provider.warning",
+        summary:
+          "Some OpenAI plugins in Codex (codex-security, data) could not start their tools.",
+      }),
+    );
+    expect(codexPluginMcpWarning(["bad name@openai-x"])).toEqual(
+      expect.objectContaining({
+        summary: "Some OpenAI plugins in Codex could not start their tools.",
+      }),
+    );
+  });
+
+  it("tells a missing MCP error from an access-denied or unrecognized one", () => {
+    const reason = (error: unknown) =>
+      codexMcpStartupReason({ name: "docs", error });
+    expect(reason(undefined)).toBe("Codex did not say why.");
+    expect(reason(" ")).toBe("Codex did not say why.");
+    expect(
+      reason("MCP client for `docs` failed: permission denied (os error 5)"),
+    ).toBe("It was denied access.");
+    expect(reason("Access is denied. (os error 5)")).toBe(
+      "It was denied access.",
+    );
+    expect(
+      codexMcpStartupReason({
+        name: "Access",
+        error:
+          "MCP client for `Access` failed to start: Access is denied. (os error 5)",
+      }),
+    ).toBe("It was denied access.");
+    expect(
+      codexMcpStartupReason({
+        name: "timeout-tools",
+        error:
+          "MCP client for `timeout-tools` failed to start: error sending request for url (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex could not reach it.");
+    expect(
+      codexMcpStartupReason({
+        name: "time",
+        error:
+          "MCP client for `time` failed to start: error sending request for url (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex could not reach it.");
+    expect(
+      codexMcpStartupReason({
+        name: "timeout-tools",
+        error:
+          "MCP client for `timeout-tools` failed to start: 502 Bad Gateway (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      codexMcpStartupReason({
+        name: "time",
+        error:
+          "MCP client for `time` failed to start: 502 Bad Gateway (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      codexMcpStartupReason({
+        name: "proxy-",
+        error:
+          "MCP client for `proxy-` failed to start: 502 Bad Gateway (https://mcp.example.com/mcpproxy-403/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(reason("weird failure token=SECRET8")).toBe(
+      "Codex gave an error that Cloudroom does not show.",
+    );
+  });
+
+  it("names a failed MCP OAuth refresh, but not a server named after OAuth", () => {
+    const reason = (name: string, error: string) =>
+      codexMcpStartupReason({ name, error });
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: failed to refresh OAuth tokens for server docs: OAuth token refresh failed: invalid_grant",
+      ),
+    ).toBe("Its OAuth sign-in failed or expired.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: timed out after 30s refreshing OAuth tokens for server docs",
+      ),
+    ).toBe("It took too long to start.");
+    expect(
+      reason(
+        "docs",
+        'MCP client for `docs` failed to start: handshaking with MCP server failed: unexpected content type text/html: <a href="https://login.example.com/oauth/authorize">',
+      ),
+    ).toBe("It stopped while starting.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: 502 Bad Gateway for url (https://oauth.example.com/mcp)",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      reason(
+        "oauth-proxy",
+        "MCP client for `oauth-proxy` failed to start: 502 Bad Gateway",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
   });
 });
 

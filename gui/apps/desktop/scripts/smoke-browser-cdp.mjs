@@ -134,10 +134,10 @@ try {
     if (capturedBytes <= 2 * 1024 * 1024) output.push(chunk);
     process.stdout.write(chunk);
     outputTail = (outputTail + chunk.toString()).slice(-1024);
-    if (outputTail.includes("BB_CDP_SMOKE_FAILED\n")) checksFailed = true;
+    if (outputTail.includes("ROOM_CDP_SMOKE_FAILED\n")) checksFailed = true;
     if (
-      (outputTail.includes("BB_CDP_SMOKE_COMPLETE\n") ||
-        outputTail.includes("BB_CDP_SMOKE_FAILED\n")) &&
+      (outputTail.includes("ROOM_CDP_SMOKE_COMPLETE\n") ||
+        outputTail.includes("ROOM_CDP_SMOKE_FAILED\n")) &&
       gracefulExitTimer === undefined
     ) {
       gracefulExitTimer = setTimeout(() => {

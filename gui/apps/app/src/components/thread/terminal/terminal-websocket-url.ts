@@ -2,7 +2,7 @@ import {
   buildTerminalWebSocketPath,
   type BuildTerminalWebSocketPathArgs,
 } from "@cloudroom/client-core";
-import { buildBrowserWebSocketUrl } from "@/lib/dev-websocket-url";
+import { buildBrowserWebSocketUrl } from "@/lib/net/socket-url";
 
 type BuildTerminalWebSocketUrlArgs = BuildTerminalWebSocketPathArgs;
 

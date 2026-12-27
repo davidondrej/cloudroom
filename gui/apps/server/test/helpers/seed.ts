@@ -337,6 +337,7 @@ export function seedThreadRuntimeState(
     model?: string;
     providerThreadId: string;
     permissionMode?: RecordedPermissionMode;
+    promptMode?: "plan";
     reasoningLevel?: string;
     sequenceStart?: number;
     serviceTier?: string;
@@ -381,7 +382,7 @@ export function seedThreadRuntimeState(
       senderThreadId: null,
       request: {
         method: "turn/start",
-        params: {},
+        params: args.promptMode ? { promptMode: args.promptMode } : {},
       },
       source: "tell",
     },

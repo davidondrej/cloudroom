@@ -29,7 +29,7 @@ import {
   providerRecoveryKindSchema,
   runBridgeRequest,
   type ProviderRecoveryHint,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { appendFileSync } from "node:fs";
 import { z } from "zod";
 
@@ -246,6 +246,9 @@ interface TurnPlan {
   toolTurnResolved: boolean;
   holdTurn: boolean;
   retryTurn: boolean;
+  heartbeatTurn: boolean;
+  webFetch: boolean;
+  compaction: boolean;
   failure: { text: string; beforeTurn: boolean } | null;
   recoverKind: ProviderRecoveryHint["kind"] | null;
   recoverNowKind: ProviderRecoveryHint["kind"] | null;
@@ -302,6 +305,9 @@ function parseTurnPlan(inputText: string): TurnPlan {
     toolTurnResolved: unresolvedToolMatch === null,
     holdTurn: holdMatch !== null,
     retryTurn: /(?:^|\s)retry_turn(?:\s|$)/u.test(inputText),
+    heartbeatTurn: /(?:^|\s)heartbeat_turn(?:\s|$)/u.test(inputText),
+    webFetch: /(?:^|\s)web_fetch(?:\s|$)/u.test(inputText),
+    compaction: /(?:^|\s)compaction(?:\s|$)/u.test(inputText),
     failure:
       failureText === undefined
         ? null
@@ -481,25 +487,27 @@ function openBackgroundTask(session: Session, providerTurnId: string): void {
   logProcessStep(`bg_task/open:${process.pid}:${session.threadId}`);
 }
 
-function settleBackgroundTasks(session: Session): void {
+/** `updateOnly`: only the terminal update, like Claude's `task_updated` before its `task_notification`. */
+function settleBackgroundTasks(session: Session, updateOnly = false): void {
   const open = openBackgroundTasks.get(session.threadId) ?? [];
-  openBackgroundTasks.delete(session.threadId);
+  if (!updateOnly) openBackgroundTasks.delete(session.threadId);
   emitDeltas(
     session.threadId,
-    open.map((task) => ({
-      kind: "item.close",
-      key: { providerItemId: task.providerItemId },
-      status: "completed",
-      item: {
-        type: "backgroundTask",
+    open.map((task): ThreadDelta => {
+      const key = { providerItemId: task.providerItemId };
+      const item = {
+        type: "backgroundTask" as const,
         familyId: task.familyId,
-        taskType: "workflow",
+        taskType: "workflow" as const,
         description: "scripted background task",
-        status: "completed",
-        taskStatus: "completed",
+        status: "completed" as const,
+        taskStatus: "completed" as const,
         skipTranscript: false,
-      },
-    })),
+      };
+      return updateOnly
+        ? { kind: "item.progress", key, snapshot: item }
+        : { kind: "item.close", key, status: "completed", item };
+    }),
   );
 }
 
@@ -581,9 +589,35 @@ function beginTurn(args: {
   if (plan.settleBackgroundTasks) {
     settleBackgroundTasks(session);
   }
+  if (plan.webFetch || plan.compaction) {
+    emitDeltas(session.threadId, [
+      {
+        kind: "item.open",
+        key: { providerItemId: `open-${session.turnCount}` },
+        item: plan.webFetch
+          ? { type: "webFetch", url: "https://example.test", pattern: null }
+          : { type: "compaction" },
+        providerTurnId,
+      },
+    ]);
+  }
+  // The job ends on its own later, after its turn has finished.
+  const settleIn = /(?:^|\s)bg_task_done_in:(\d+)(?:\s|$)/u.exec(
+    promptText(args.input),
+  );
+  if (settleIn)
+    setTimeout(() => settleBackgroundTasks(session, true), Number(settleIn[1]));
 
   if (plan.holdTurn) {
     emitRecoveryHint(session.threadId, plan.recoverKind);
+    return;
+  }
+  if (plan.heartbeatTurn) {
+    // A running tool's heartbeat: an empty batch, like Claude's tool_progress (#3600).
+    session.activeTurn.timer = setInterval(
+      () => emitDeltas(session.threadId, []),
+      20,
+    );
     return;
   }
   if (plan.retryTurn) {

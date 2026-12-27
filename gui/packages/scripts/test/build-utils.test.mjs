@@ -2,13 +2,19 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { pruneUnreferencedChunks } from "../../../scripts/build-utils.mjs";
+import {
+  pnpmLockedTree,
+  pruneUnreferencedChunks,
+  roomRuntimeHostDependencies,
+} from "../../../scripts/build-utils.mjs";
 
 describe("pruneUnreferencedChunks", () => {
   const tempDirs = [];
@@ -103,5 +109,98 @@ describe("pruneUnreferencedChunks", () => {
       /references no chunk/,
     );
     expect(readdirSync(chunkDir)).toEqual(["chunk-A.mjs"]);
+  });
+});
+
+describe("pnpmLockedTree", () => {
+  // Each snapshot's package gets a sha512 unless `unhashed` names it.
+  const lockedTree = (snapshots, dependencies = { a: "1.0.0" }, unhashed) => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "room-locked-tree-"));
+    const packages = [...snapshots.matchAll(/^ {2}(\S.*?):/gmu)]
+      .filter(([, key]) => key !== unhashed)
+      .map(
+        ([, key]) =>
+          `  ${key}:\n    resolution: {integrity: sha512-${key.replace(/\W/gu, "")}==}`,
+      )
+      .join("\n\n");
+    writeFileSync(
+      join(workspaceRoot, "pnpm-lock.yaml"),
+      `lockfileVersion: '9.0'\n\npackages:\n\n${packages}\n\nsnapshots:\n\n${snapshots}\n`,
+    );
+    return pnpmLockedTree({ dependencies, workspaceRoot }).finally(() =>
+      rmSync(workspaceRoot, { recursive: true, force: true }),
+    );
+  };
+
+  it("lists the tree flat, with what only optional dependencies reach as optional", async () => {
+    // c is first reached through a's optional dependencies, then required by @s/b.
+    const snapshots = [
+      "  a@1.0.0:\n    optionalDependencies:\n      a-linux: 1.0.0\n      c: 3.0.0",
+      "  '@s/b@2.0.0':\n    dependencies:\n      c: 3.0.0",
+      "  a-linux@1.0.0: {}",
+      "  c@3.0.0:\n    dependencies:\n      e: 5.0.0\n    transitivePeerDependencies:\n      - peer",
+      "  e@5.0.0: {}",
+    ].join("\n\n");
+    await expect(
+      lockedTree(snapshots, { a: "1.0.0", "@s/b": "2.0.0" }),
+    ).resolves.toEqual({
+      dependencies: { "@s/b": "2.0.0", a: "1.0.0", c: "3.0.0", e: "5.0.0" },
+      optionalDependencies: { "a-linux": "1.0.0" },
+      integrity: {
+        "@s/b": "sha512-sb200==",
+        a: "sha512-a100==",
+        "a-linux": "sha512-alinux100==",
+        c: "sha512-c300==",
+        e: "sha512-e500==",
+      },
+    });
+  });
+
+  it("refuses a package the lock has no sha512 for", async () => {
+    await expect(
+      lockedTree(
+        "  a@1.0.0:\n    dependencies:\n      c: 3.0.0\n\n  c@3.0.0: {}",
+        undefined,
+        "c@3.0.0",
+      ),
+    ).rejects.toThrow(/no sha512 for c@3.0.0/);
+  });
+
+  it.each([
+    [
+      "two versions of one package",
+      "  a@1.0.0:\n    dependencies:\n      c: 3.0.0\n      d: 1.0.0\n\n  c@3.0.0: {}\n\n  d@1.0.0:\n    dependencies:\n      c: 4.0.0\n\n  c@4.0.0: {}",
+      /locks c at 3.0.0 and 4.0.0/,
+    ],
+    [
+      "a version pnpm resolved with peers",
+      "  a@1.0.0:\n    dependencies:\n      c: 3.0.0(peer@1.0.0)\n\n  c@3.0.0(peer@1.0.0): {}",
+      /no registry package c@3.0.0\(peer@1.0.0\)/,
+    ],
+    [
+      "a version the lock lacks",
+      "  a@1.0.1: {}",
+      /no registry package a@1.0.0/,
+    ],
+  ])("refuses %s", async (_, snapshots, error) => {
+    await expect(lockedTree(snapshots)).rejects.toThrow(error);
+  });
+
+  it("locks room-runtime's host dependencies at their package.json versions", async () => {
+    const packageRoot = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../room-runtime",
+    );
+    const { dependencies } = JSON.parse(
+      readFileSync(join(packageRoot, "package.json"), "utf8"),
+    );
+    const tree = await roomRuntimeHostDependencies(packageRoot);
+    for (const name of [
+      "@parcel/watcher",
+      "fs-native-extensions",
+      "node-pty",
+    ]) {
+      expect(tree.dependencies[name]).toBe(dependencies[name]);
+    }
   });
 });

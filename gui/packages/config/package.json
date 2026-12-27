@@ -147,6 +147,21 @@
       "source": "./src/chat-file-copies.ts",
       "types": "./src/chat-file-copies.ts",
       "default": "./src/chat-file-copies.ts"
+    },
+    "./spawn-request": {
+      "source": "./src/spawn-request.ts",
+      "types": "./src/spawn-request.ts",
+      "default": "./src/spawn-request.ts"
+    },
+    "./mime-types": {
+      "source": "./src/mime-types.ts",
+      "types": "./src/mime-types.ts",
+      "default": "./src/mime-types.ts"
+    },
+    "./site-files": {
+      "source": "./src/site-files.ts",
+      "types": "./src/site-files.ts",
+      "default": "./src/site-files.ts"
     }
   },
   "scripts": {

@@ -1,14 +1,19 @@
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
   appendStoredThreadEventsInTransaction,
   createEventId,
+  events,
   getActiveStoredTurnId,
   getLastStoredProviderThreadId,
   getLastStoredTurnRequestEvent,
   getStoredTurnRequestEventForTurn,
   getThread,
+  hasOpenTurnContextCompaction,
   listStoredTurnStartedKeys,
   noopNotifier,
+  runAfterTransactionCommit,
   updateThread,
+  type LiveStreamBuffer,
   type StoredTurnRequestEventRow,
 } from "@cloudroom/db";
 import {
@@ -18,10 +23,14 @@ import {
   getThreadEventScopeTurnId,
   isStandaloneBuiltinCompactCommand,
   parseStoredThreadEvent,
+  permissionModeSchema,
   resolveSystemErrorReconnectProgress,
   systemErrorEventDataSchema,
+  THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   turnRequestEventDataSchema,
+  turnScope,
   WORKSPACE_PROVISIONING_STEP_KEYS,
 } from "@cloudroom/domain";
 import { randomBytes } from "node:crypto";
@@ -30,6 +39,7 @@ import type {
   ClientTurnRequestId,
   ClientTurnLifecycleEventData,
   PromptInput,
+  PromptMode,
   ProvisioningTranscriptEntry,
   RecordedThreadExecutionOptions,
   SystemThreadProvisioningStatus,
@@ -88,6 +98,8 @@ interface ClientTurnRequestedEventArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** Set when a Codex turn is sent in Plan mode: the next turns stay in it (#3077). */
+  promptMode?: PromptMode;
   requestMethod: "thread/start" | "turn/start";
   senderThreadId: string | null;
   source: "spawn" | "tell";
@@ -165,6 +177,8 @@ interface AppendThreadInterruptedEventArgs {
   reason: SystemThreadInterruptedReason;
   threadId: string;
   memory?: SystemThreadInterruptedEventData["memory"];
+  archived?: true;
+  liveStreamBuffer?: LiveStreamBuffer;
 }
 
 const LEGACY_THREAD_START_TARGET = {
@@ -208,6 +222,14 @@ function buildClientTurnRequestedEventData(
 ): TurnRequestEventData {
   return {
     ...buildClientTurnBaseEventData(args),
+    ...(args.promptMode !== undefined
+      ? {
+          request: {
+            method: args.requestMethod,
+            params: { promptMode: args.promptMode },
+          },
+        }
+      : {}),
     requestId,
     ...(args.retryOf !== undefined
       ? {
@@ -736,10 +758,77 @@ export function buildSystemErrorEventData(
   });
 }
 
+/**
+ * Materializes unfinished streaming deltas from `LiveStreamBuffer` into SQLite inside
+ * the current transaction so interrupted or uncompleted replies survive reload/restart.
+ */
+export function materializeBufferedLiveDeltasInTransaction(
+  tx: DbTransaction,
+  liveBuffer: LiveStreamBuffer | undefined,
+  args: {
+    environmentId?: string | null;
+    skipItemIds?: ReadonlySet<string>;
+    threadId: string;
+    turnId?: string | null;
+  },
+): number {
+  if (!liveBuffer?.hasThread(args.threadId)) return 0;
+  const rows = liveBuffer.getThreadRows(args.threadId, 0).filter((row) => {
+    if (
+      args.turnId !== undefined &&
+      args.turnId !== null &&
+      row.turnId !== args.turnId
+    ) {
+      return false;
+    }
+    if (
+      args.skipItemIds &&
+      row.itemId !== null &&
+      args.skipItemIds.has(row.itemId)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  if (rows.length === 0) return 0;
+  const appends: AppendThreadEventArgs[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.data) as Record<string, unknown>;
+      appends.push({
+        createdAt: row.createdAt,
+        data: parsed,
+        environmentId: args.environmentId ?? null,
+        providerThreadId: row.providerThreadId,
+        scope:
+          row.scopeKind === "turn" && row.turnId !== null
+            ? turnScope(row.turnId)
+            : threadScope(),
+        threadId: row.threadId,
+        type: row.type,
+      } as AppendThreadEventArgs);
+    } catch {
+      // Ignore malformed buffered delta payloads.
+    }
+  }
+  if (appends.length === 0) return 0;
+  appendStoredThreadEventsInTransaction(tx, appends);
+  return appends.length;
+}
+
 export function appendThreadInterruptedEventInTransaction(
   db: DbTransaction,
   args: AppendThreadInterruptedEventArgs,
 ): number {
+  if (args.liveStreamBuffer) {
+    materializeBufferedLiveDeltasInTransaction(db, args.liveStreamBuffer, {
+      threadId: args.threadId,
+    });
+    const buffer = args.liveStreamBuffer;
+    runAfterTransactionCommit(db, () => {
+      buffer.clearThread(args.threadId);
+    });
+  }
   return appendThreadEventInTransaction(db, {
     threadId: args.threadId,
     type: "system/thread/interrupted",
@@ -747,6 +836,7 @@ export function appendThreadInterruptedEventInTransaction(
     data: {
       reason: args.reason,
       ...(args.memory ? { memory: args.memory } : {}),
+      ...(args.archived ? { archived: true } : {}),
     },
   });
 }
@@ -874,6 +964,15 @@ export function isManualCompactionActive(
   }
 
   const activeTurnId = getActiveStoredTurnId(deps.db, thread.id);
+  if (
+    activeTurnId !== null &&
+    hasOpenTurnContextCompaction(deps.db, {
+      threadId: thread.id,
+      turnId: activeTurnId,
+    })
+  ) {
+    return true;
+  }
   const requestRow = activeTurnId
     ? (getStoredTurnRequestEventForTurn(deps.db, {
         threadId: thread.id,
@@ -885,10 +984,10 @@ export function isManualCompactionActive(
   }
 
   const request = parseStoredTurnRequestEvent(requestRow);
-  return (
-    request.target.kind === "new-turn" &&
-    isStandaloneBuiltinCompactCommand(request.input)
-  );
+  const startsNewTurn =
+    request.target.kind === "new-turn" ||
+    (request.target.kind === "auto" && request.target.expectedTurnId === null);
+  return startsNewTurn && isStandaloneBuiltinCompactCommand(request.input);
 }
 
 export function getLastProviderThreadId(
@@ -902,7 +1001,125 @@ export function getLastExecutionOptions(
   deps: Pick<AppDeps, "db">,
   threadId: string,
 ): RecordedThreadExecutionOptions | null {
-  const row = getLastStoredTurnRequestEvent(deps.db, threadId);
+  return getLastTurnExecution(deps, threadId)?.execution ?? null;
+}
 
-  return row ? parseStoredTurnRequestEvent(row).execution : null;
+/** The last turn's execution and request sequence, read in one query. */
+export function getLastTurnExecution(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+): { execution: RecordedThreadExecutionOptions; sequence: number } | null {
+  const row = getLastStoredTurnRequestEvent(deps.db, threadId);
+  return row
+    ? {
+        execution: parseStoredTurnRequestEvent(row).execution,
+        sequence: row.sequence,
+      }
+    : null;
+}
+
+/**
+ * Whether a turn's model belongs to the agent the thread switched away from after its last turn, while the switch
+ * saved another (#3315): the last turn's model or one the old agent lists, and one the new agent doesn't (a list of
+ * only ACP's acp-default offers nothing). The switch's saved model runs instead. A switch back to the last turn's
+ * agent, or a model both agents offer, keeps the pick. `offers` reads stored catalogs only, never the agent.
+ */
+export function isPreSwitchModel(
+  deps: Pick<AppDeps, "db">,
+  args: {
+    threadId: string;
+    providerId: string;
+    model: string | undefined;
+    savedModel: string | null | undefined;
+    lastTurn: { execution: { model: string }; sequence: number } | null;
+    offers: (providerId: string, model: string) => boolean;
+  },
+): boolean {
+  const { model, lastTurn } = args;
+  if (
+    model === undefined ||
+    args.savedModel == null ||
+    model === args.savedModel ||
+    lastTurn === null ||
+    args.offers(args.providerId, model)
+  )
+    return false;
+  const from = firstProviderSwitch(deps, args.threadId, {
+    sequence: lastTurn.sequence,
+  })?.from;
+  return (
+    from != null &&
+    from !== args.providerId &&
+    (model === lastTurn.execution.model || args.offers(from, model))
+  );
+}
+
+/**
+ * Whether the thread moved to another provider after a request's sequence, or after a time in ms (ADR 0211). An
+ * unstarted side chat's switch writes a model pick naming both providers instead (#4018).
+ */
+export function switchedProviderSince(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+  since: { sequence: number } | { at: number },
+): boolean {
+  return firstProviderSwitch(deps, threadId, since) !== undefined;
+}
+
+function providerSwitch(threadId: string) {
+  return and(
+    eq(events.threadId, threadId),
+    eq(events.type, "system/operation"),
+    sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
+    sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
+  );
+}
+
+/** Before the first Local turn, the switch holds the mode the new agent was checked against (#2365). */
+export function initialSwitchPermissionMode(
+  deps: Pick<AppDeps, "db">,
+  thread: Pick<Thread, "id" | "executionTarget" | "providerId" | "status">,
+) {
+  if (thread.executionTarget === "cloud") return undefined;
+  if (thread.status === "pending") return undefined;
+  const row = deps.db
+    .select({
+      mode: sql`json_extract(${events.data}, '$.metadata.permissionMode')`,
+    })
+    .from(events)
+    .where(
+      and(
+        providerSwitch(thread.id),
+        sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        sql`json_type(${events.data}, '$.metadata.from') = 'text'`,
+        sql`json_extract(${events.data}, '$.metadata.to') = ${thread.providerId}`,
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  return permissionModeSchema.safeParse(row?.mode).data;
+}
+
+function firstProviderSwitch(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+  since: { sequence: number } | { at: number },
+): { from: string | null } | undefined {
+  return deps.db
+    .select({
+      from: sql<string | null>`json_extract(${events.data}, '$.metadata.from')`,
+    })
+    .from(events)
+    .where(
+      and(
+        providerSwitch(threadId),
+        "sequence" in since
+          ? gt(events.sequence, since.sequence)
+          : gt(events.createdAt, since.at),
+      ),
+    )
+    .orderBy(events.sequence)
+    .limit(1)
+    .get();
 }

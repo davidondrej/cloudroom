@@ -24,7 +24,6 @@ const HOST_DEPENDENCIES = [
   "@parcel/watcher",
   "fs-native-extensions",
   "node-pty",
-  "pino-roll",
 ] as const;
 const HOST_DAEMON_FILES = [
   "room-cli",
@@ -36,8 +35,14 @@ const HOST_DAEMON_FILES = [
 const HOST_PACKAGE_FILES = ["dist", "host-daemon", "README.md"] as const;
 const HOST_BINS = {
   "room-cli": "dist/room-cli.js",
-  "bb-app": "dist/bb-app.js",
+  "room-runtime": "dist/room-runtime.js",
 } as const;
+const LEGACY_HOST_BINS = {
+  "bb-app": "dist/room-runtime.js",
+  ...HOST_BINS,
+} as const;
+// Installs the package with dependencies checked against the lock (#5437).
+const HOST_INSTALLER = "dist/install-locked.mjs";
 const HOST_EXECUTABLES: ReadonlySet<string> = new Set([
   ...Object.values(HOST_BINS),
   "host-daemon/dist/room-cli",
@@ -49,6 +54,8 @@ const IGNORE_FILES = /^\.(npmignore|gitignore)$/iu;
 const NEVER_PACKED =
   /^(\.npmrc|\.git|\.svn|\.hg|CVS|node_modules|\.DS_Store|npm-debug\.log|\._.*|\..*\.swp|.*\.orig)$/iu;
 
+export type HostArtifactVariant = "room-runtime" | "bb-app";
+
 export interface RoomAppArtifact {
   digest: string;
   path: string;
@@ -56,7 +63,7 @@ export interface RoomAppArtifact {
 }
 
 export interface RoomAppArtifactService {
-  getArtifact(): Promise<RoomAppArtifact>;
+  getArtifact(variant?: HostArtifactVariant): Promise<RoomAppArtifact>;
   getVersion(): Promise<string>;
 }
 
@@ -74,7 +81,7 @@ interface CreateRoomAppArtifactServiceOptions {
 interface RoomAppPackageJson {
   dependencies: Record<string, string>;
   engines: { node: string };
-  name: "bb-app";
+  name: "room-runtime";
   os: string[];
   version: string;
 }
@@ -110,7 +117,7 @@ async function readRoomAppPackageJson(
     parsed === null ||
     typeof parsed !== "object" ||
     !("name" in parsed) ||
-    parsed.name !== "bb-app" ||
+    parsed.name !== "room-runtime" ||
     !("version" in parsed) ||
     typeof parsed.version !== "string" ||
     !("dependencies" in parsed) ||
@@ -124,7 +131,7 @@ async function readRoomAppPackageJson(
     !Array.isArray(parsed.os) ||
     !parsed.os.every((entry) => typeof entry === "string")
   ) {
-    throw new Error(`Expected a bb-app package at ${packageRoot}`);
+    throw new Error(`Expected a room-runtime package at ${packageRoot}`);
   }
   return {
     dependencies: parsed.dependencies,
@@ -149,7 +156,7 @@ export async function resolveRoomAppPackage(
     { layout: "packaged", root: resolve(serverEntryDir, "../..") },
     {
       layout: "repo",
-      root: resolve(serverEntryDir, "../../../packages/bb-app"),
+      root: resolve(serverEntryDir, "../../../packages/room-runtime"),
     },
   ];
   for (const candidate of candidates) {
@@ -159,24 +166,49 @@ export async function resolveRoomAppPackage(
     } catch {}
   }
   throw new Error(
-    `Unable to locate the bb-app package from ${serverEntryDir}; tried ${candidates
+    `Unable to locate the room-runtime package from ${serverEntryDir}; tried ${candidates
       .map((candidate) => candidate.root)
       .join(", ")}`,
   );
 }
 
-function hostPackageJson(packageJson: RoomAppPackageJson): object {
-  const dependencies = Object.fromEntries(
-    HOST_DEPENDENCIES.map((name) => {
-      const version = packageJson.dependencies[name];
-      if (version === undefined) {
-        throw new Error(`bb-app is missing host dependency ${name}`);
-      }
-      return [name, version];
-    }),
+// Every package under HOST_DEPENDENCIES at its pnpm-lock.yaml version, flat,
+// as the room-runtime build listed them: npm then picks no version itself. It
+// ignores an npm-shrinkwrap.json in a local tarball (#5437).
+async function hostPackageJson(
+  packageRoot: string,
+  packageJson: RoomAppPackageJson,
+): Promise<object> {
+  const locked: unknown = JSON.parse(
+    await readFile(join(packageRoot, "dist", "host-dependencies.json"), "utf8"),
   );
+  if (
+    locked === null ||
+    typeof locked !== "object" ||
+    !("dependencies" in locked) ||
+    !isStringRecord(locked.dependencies) ||
+    !("optionalDependencies" in locked) ||
+    !isStringRecord(locked.optionalDependencies) ||
+    !("integrity" in locked) ||
+    !isStringRecord(locked.integrity)
+  ) {
+    throw new Error(
+      `Expected room-runtime's host dependencies in ${packageRoot}`,
+    );
+  }
+  for (const name of HOST_DEPENDENCIES) {
+    const version = packageJson.dependencies[name];
+    if (version === undefined) {
+      throw new Error(`room-runtime is missing host dependency ${name}`);
+    }
+    if (locked.dependencies[name] !== version) {
+      throw new Error(
+        `room-runtime's host dependencies don't lock ${name}@${version}; rebuild room-runtime`,
+      );
+    }
+  }
   return {
-    name: packageJson.name,
+    name: "room-runtime",
     version: packageJson.version,
     description: "Cloudroom enrolled host runtime",
     type: "module",
@@ -184,7 +216,9 @@ function hostPackageJson(packageJson: RoomAppPackageJson): object {
     bin: HOST_BINS,
     files: HOST_PACKAGE_FILES,
     engines: packageJson.engines,
-    dependencies,
+    dependencies: locked.dependencies,
+    optionalDependencies: locked.optionalDependencies,
+    dependencyIntegrity: locked.integrity,
   };
 }
 
@@ -193,13 +227,15 @@ async function materializePackagedHostPackage(
   packageJson: RoomAppPackageJson,
   cacheDir: string,
 ): Promise<string> {
+  // Before the temp folder, which a throw here would leave behind.
+  const manifest = await hostPackageJson(packageRoot, packageJson);
   const hostPackageRoot = await mkdtemp(join(cacheDir, "host-package-"));
   const distDir = join(hostPackageRoot, "dist");
   const hostDaemonSource = join(packageRoot, "host-daemon", "dist");
   const hostDaemonTarget = join(hostPackageRoot, "host-daemon", "dist");
   await mkdir(hostDaemonTarget, { recursive: true });
   await mkdir(distDir, { recursive: true });
-  for (const target of Object.values(HOST_BINS)) {
+  for (const target of [...Object.values(HOST_BINS), HOST_INSTALLER]) {
     await copyFile(join(packageRoot, target), join(hostPackageRoot, target));
   }
   for (const fileName of HOST_DAEMON_FILES) {
@@ -236,7 +272,7 @@ async function materializePackagedHostPackage(
   }
   await writeFile(
     join(hostPackageRoot, "package.json"),
-    `${JSON.stringify(hostPackageJson(packageJson), null, 2)}\n`,
+    `${JSON.stringify(manifest, null, 2)}\n`,
   );
   return hostPackageRoot;
 }
@@ -338,12 +374,19 @@ function paxRecord(key: string, value: string | number): string {
 const padTo512 = (bytes: Buffer) =>
   Buffer.concat([bytes, Buffer.alloc((512 - (bytes.length % 512)) % 512)]);
 
-async function* tarBlocks(root: string, files: string[]) {
+async function* tarBlocks(
+  root: string,
+  files: string[],
+  overrides?: ReadonlyMap<string, Buffer>,
+) {
   for (const file of files) {
-    const stats = await lstat(join(root, file));
-    const data = await readFile(join(root, file));
+    const override = overrides?.get(file);
+    const stats = override === undefined ? await lstat(join(root, file)) : null;
+    const data = override ?? (await readFile(join(root, file)));
     // Windows has no exec bit, so every mode is set explicitly.
-    const executable = HOST_EXECUTABLES.has(file) || (stats.mode & 0o111) !== 0;
+    const executable =
+      HOST_EXECUTABLES.has(file) ||
+      (stats !== null && (stats.mode & 0o111) !== 0);
     const path = `package/${file}`;
     const header = tarHeader(
       path,
@@ -369,11 +412,12 @@ async function* tarBlocks(root: string, files: string[]) {
 
 export async function packHostPackage(
   hostPackageRoot: string,
+  overrides?: ReadonlyMap<string, Buffer>,
 ): Promise<Buffer> {
   const files = await listPackageFiles(hostPackageRoot);
   const chunks: Buffer[] = [];
   await pipeline(
-    tarBlocks(hostPackageRoot, files),
+    tarBlocks(hostPackageRoot, files, overrides),
     createGzip({ level: 9 }),
     async (gzipped: AsyncIterable<Buffer>) => {
       for await (const chunk of gzipped) chunks.push(chunk);
@@ -396,26 +440,38 @@ export function createRoomAppArtifactService(
   const protocolVersion =
     options.protocolVersion ?? HOST_DAEMON_PROTOCOL_VERSION;
   let resolvedPackagePromise: Promise<ResolvedRoomAppPackage> | undefined;
-  let artifactPromise: Promise<RoomAppArtifact> | undefined;
+  let repoBuildPromise: Promise<void> | undefined;
+  const artifactPromises = new Map<HostArtifactVariant, Promise<RoomAppArtifact>>();
 
   function getResolvedPackage(): Promise<ResolvedRoomAppPackage> {
     resolvedPackagePromise ??= resolveRoomAppPackage(options.serverEntryUrl);
     return resolvedPackagePromise;
   }
 
-  async function buildArtifact(): Promise<RoomAppArtifact> {
+  function ensureRepoHostBuilt(packageRoot: string): Promise<void> {
+    repoBuildPromise ??= commandRunner(
+      "pnpm",
+      ["exec", "turbo", "run", "build:host", "--filter=room-runtime"],
+      resolve(packageRoot, "../.."),
+    )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        repoBuildPromise = undefined;
+        throw error;
+      });
+    return repoBuildPromise;
+  }
+
+  async function buildArtifact(
+    variant: HostArtifactVariant,
+  ): Promise<RoomAppArtifact> {
     const resolved = await getResolvedPackage();
     const { packageJson, root: packageRoot } = resolved;
     await mkdir(cacheDir, { recursive: true });
     let temporaryHostPackageRoot: string | undefined;
     let hostPackageRoot: string;
     if (resolved.layout === "repo") {
-      const repoRoot = resolve(packageRoot, "../..");
-      await commandRunner(
-        "pnpm",
-        ["exec", "turbo", "run", "build:host", "--filter=bb-app"],
-        repoRoot,
-      );
+      await ensureRepoHostBuilt(packageRoot);
       hostPackageRoot = join(packageRoot, "host-package");
     } else {
       temporaryHostPackageRoot = await materializePackagedHostPackage(
@@ -427,11 +483,31 @@ export function createRoomAppArtifactService(
     }
 
     try {
-      const bytes = await packHostPackage(hostPackageRoot);
+      // The legacy name and bin alias, with the same locked dependencies.
+      const legacyPackageJson =
+        variant === "bb-app"
+          ? {
+              ...JSON.parse(
+                await readFile(join(hostPackageRoot, "package.json"), "utf8"),
+              ),
+              name: "bb-app",
+              bin: LEGACY_HOST_BINS,
+            }
+          : undefined;
+      const overrides =
+        legacyPackageJson === undefined
+          ? undefined
+          : new Map([
+              [
+                "package.json",
+                Buffer.from(`${JSON.stringify(legacyPackageJson, null, 2)}\n`),
+              ],
+            ]);
+      const bytes = await packHostPackage(hostPackageRoot, overrides);
       const digest = sha256(bytes);
       const artifactPath = join(
         cacheDir,
-        `bb-app-host-${packageJson.version}-protocol-${protocolVersion}-${digest}.tgz`,
+        `${variant}-host-${packageJson.version}-protocol-${protocolVersion}-${digest}.tgz`,
       );
       const temporaryArtifactPath = `${artifactPath}.${process.pid}.tmp`;
       await writeFile(temporaryArtifactPath, bytes);
@@ -445,12 +521,18 @@ export function createRoomAppArtifactService(
   }
 
   return {
-    getArtifact(): Promise<RoomAppArtifact> {
-      artifactPromise ??= buildArtifact().catch((error: unknown) => {
-        artifactPromise = undefined;
-        throw error;
-      });
-      return artifactPromise;
+    getArtifact(
+      variant: HostArtifactVariant = "room-runtime",
+    ): Promise<RoomAppArtifact> {
+      let pending = artifactPromises.get(variant);
+      if (pending === undefined) {
+        pending = buildArtifact(variant).catch((error: unknown) => {
+          artifactPromises.delete(variant);
+          throw error;
+        });
+        artifactPromises.set(variant, pending);
+      }
+      return pending;
     },
     async getVersion(): Promise<string> {
       return (await getResolvedPackage()).packageJson.version;

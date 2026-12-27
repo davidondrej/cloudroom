@@ -7,22 +7,38 @@ export type MachineEnrollmentService = ReturnType<
   typeof createMachineEnrollmentService
 >;
 
-const services = new WeakMap<DbConnection, MachineEnrollmentService>();
+type EnrollmentRegistryDeps = Pick<
+  AppDeps,
+  "db" | "hub" | "logger" | "machineAuth"
+>;
+
+class EnrollmentServicePool {
+  private readonly byDb = new WeakMap<DbConnection, MachineEnrollmentService>();
+
+  obtain(deps: EnrollmentRegistryDeps): MachineEnrollmentService {
+    const cached = this.byDb.get(deps.db);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const { db, hub, machineAuth } = deps;
+    const created = createMachineEnrollmentService({
+      db,
+      isConnected: (id) => hub.hasDaemonForHost(id),
+      machineAuth,
+      serverAccess: {
+        resolve: (grantRequest) => serverAccess.resolve(deps, grantRequest),
+      },
+    });
+    this.byDb.set(db, created);
+    return created;
+  }
+}
+
+const pool = new EnrollmentServicePool();
 
 export function getMachineEnrollmentService(
-  deps: Pick<AppDeps, "db" | "machineAuth" | "hub" | "logger">,
+  deps: EnrollmentRegistryDeps,
 ): MachineEnrollmentService {
-  let service = services.get(deps.db);
-  if (!service) {
-    service = createMachineEnrollmentService({
-      db: deps.db,
-      machineAuth: deps.machineAuth,
-      serverAccess: {
-        resolve: (request) => serverAccess.resolve(deps, request),
-      },
-      isConnected: (hostId) => deps.hub.hasDaemonForHost(hostId),
-    });
-    services.set(deps.db, service);
-  }
-  return service;
+  return pool.obtain(deps);
 }

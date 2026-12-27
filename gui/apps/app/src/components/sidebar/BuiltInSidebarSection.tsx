@@ -1,21 +1,16 @@
+import type { CollapsedChildActivity } from "@cloudroom/client-core";
 import { memo, type ReactNode } from "react";
 import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
-import {
-  type CollapsibleSidebarSectionId,
-  type SidebarSectionId,
+import type { ThreadSplitIndicatorTarget } from "./paneContentSplitIndicator";
+import type {
+  CollapsibleSidebarSectionId,
+  SidebarSectionId,
 } from "./sidebarCollapsedAtoms";
+import { useSidebarSortable } from "./sortableMotion";
 import {
   TopLevelSidebarSection,
   type TopLevelSidebarSectionProps,
 } from "./TopLevelSidebarSection";
-import { useSidebarSortable } from "./sortableMotion";
-import type { CollapsedChildActivity } from "@cloudroom/client-core";
-import type { ThreadSplitIndicatorTarget } from "./paneContentSplitIndicator";
-
-interface SortableSidebarSectionProps extends TopLevelSidebarSectionProps {
-  disabled: boolean;
-  id: SidebarSectionId;
-}
 
 export interface BuiltInSidebarSectionOptions {
   activity?: CollapsedChildActivity;
@@ -28,20 +23,17 @@ export interface BuiltInSidebarSectionOptions {
   label: string;
 }
 
-interface BuiltInSidebarSectionProps extends BuiltInSidebarSectionOptions {
-  consumeClickSuppression?: ConsumeDragClickSuppression;
-  disabled: boolean;
-  id: CollapsibleSidebarSectionId;
-  isCollapsed: boolean;
-  onToggleCollapsed: (id: CollapsibleSidebarSectionId) => void;
-}
-
 export type BuiltInSidebarSectionOptionsById = Record<
   CollapsibleSidebarSectionId,
   BuiltInSidebarSectionOptions
 >;
 
-interface RenderBuiltInSidebarSectionArgs {
+interface SortableSectionProps extends TopLevelSidebarSectionProps {
+  disabled: boolean;
+  id: SidebarSectionId;
+}
+
+interface RenderBuiltInSectionInput {
   collapsedSectionIds: ReadonlySet<CollapsibleSidebarSectionId>;
   consumeClickSuppression?: ConsumeDragClickSuppression;
   disabled: boolean;
@@ -51,87 +43,72 @@ interface RenderBuiltInSidebarSectionArgs {
   showPinnedSection: boolean;
 }
 
-export const SortableSidebarSection = memo(function SortableSidebarSection({
-  id,
-  disabled,
-  ...props
-}: SortableSidebarSectionProps) {
-  const { dragBindings, setNodeRef, style } = useSidebarSortable({
-    id,
-    disabled,
-  });
+export const SortableSidebarSection = memo(function SortableSidebarSection(
+  props: SortableSectionProps,
+) {
+  const { id, disabled, ...sectionProps } = props;
+  const sortable = useSidebarSortable({ id, disabled });
 
   return (
     <TopLevelSidebarSection
-      {...props}
-      dragBindings={dragBindings}
-      sectionRef={setNodeRef}
-      sectionStyle={style}
+      {...sectionProps}
+      dragBindings={sortable.dragBindings}
+      sectionRef={sortable.setNodeRef}
+      sectionStyle={sortable.style}
     />
   );
 });
 
-function BuiltInSidebarSection({
-  actions,
-  actionsOpen,
-  activity,
-  collapsedThreads,
-  collapsedNavigation,
-  consumeClickSuppression,
-  content,
-  disabled,
-  id,
-  isDropTargetActive,
-  isCollapsed,
-  label,
-  onToggleCollapsed,
-}: BuiltInSidebarSectionProps) {
-  return (
-    <SortableSidebarSection
-      id={id}
-      sectionId={id}
-      label={label}
-      disabled={disabled}
-      actions={actions}
-      actionsOpen={actionsOpen}
-      collapsedActivity={activity}
-      collapsedThreads={collapsedThreads}
-      collapsedNavigation={collapsedNavigation}
-      actionsMobileAlways
-      collapseControl={{
-        isCollapsed,
-        onToggleCollapsed: () => onToggleCollapsed(id),
-      }}
-      consumeClickSuppression={consumeClickSuppression}
-      isDropTargetActive={isDropTargetActive}
-    >
-      {content}
-    </SortableSidebarSection>
-  );
+function isCollapsibleBuiltInSection(
+  sectionId: SidebarSectionId,
+): sectionId is CollapsibleSidebarSectionId {
+  return sectionId === "pinned" || sectionId === "threads";
 }
 
-export function renderBuiltInSidebarSection({
-  collapsedSectionIds,
-  consumeClickSuppression,
-  disabled,
-  onToggleCollapsed,
-  sectionId,
-  sections,
-  showPinnedSection,
-}: RenderBuiltInSidebarSectionArgs): ReactNode | undefined {
-  if (sectionId !== "pinned" && sectionId !== "threads") {
+export function renderBuiltInSidebarSection(
+  input: RenderBuiltInSectionInput,
+): ReactNode | undefined {
+  const {
+    collapsedSectionIds,
+    consumeClickSuppression,
+    disabled,
+    onToggleCollapsed,
+    sectionId,
+    sections,
+    showPinnedSection,
+  } = input;
+
+  if (!isCollapsibleBuiltInSection(sectionId)) {
     return undefined;
   }
-  if (sectionId === "pinned" && !showPinnedSection) return undefined;
+  if (sectionId === "pinned" && !showPinnedSection) {
+    return undefined;
+  }
+
+  const descriptor = sections[sectionId];
+  const collapsed = collapsedSectionIds.has(sectionId);
+
   return (
-    <BuiltInSidebarSection
-      {...sections[sectionId]}
+    <SortableSidebarSection
       key={sectionId}
       id={sectionId}
+      sectionId={sectionId}
+      label={descriptor.label}
       disabled={disabled}
-      isCollapsed={collapsedSectionIds.has(sectionId)}
-      onToggleCollapsed={onToggleCollapsed}
+      actions={descriptor.actions}
+      actionsOpen={descriptor.actionsOpen}
+      collapsedActivity={descriptor.activity}
+      collapsedThreads={descriptor.collapsedThreads}
+      collapsedNavigation={descriptor.collapsedNavigation}
+      actionsMobileAlways
+      collapseControl={{
+        isCollapsed: collapsed,
+        onToggleCollapsed: () => onToggleCollapsed(sectionId),
+      }}
       consumeClickSuppression={consumeClickSuppression}
-    />
+      isDropTargetActive={descriptor.isDropTargetActive}
+    >
+      {descriptor.content}
+    </SortableSidebarSection>
   );
 }

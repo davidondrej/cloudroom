@@ -1,20 +1,15 @@
 import fs from "node:fs";
 import type { HostDaemonLogger } from "./logger.js";
 
-interface HostDaemonHealthMonitorTimer {
+const DEFAULT_POLL_INTERVAL_MS = 60_000;
+const DEFAULT_INOTIFY_WARN_LIMIT = 8;
+
+interface IntervalControl {
   clear(): void;
   unref(): void;
 }
 
-type HostDaemonHealthMonitorIntervalFn = (
-  callback: () => void,
-  intervalMs: number,
-) => HostDaemonHealthMonitorTimer;
-
-interface HostDaemonWatchCounts {
-  workspaceWatches: number;
-  threadStorageTargets: number;
-}
+type ScheduleInterval = (tick: () => void, delayMs: number) => IntervalControl;
 
 export interface HostDaemonResourceUsage {
   rssBytes: number;
@@ -23,95 +18,104 @@ export interface HostDaemonResourceUsage {
   threads: number | null;
 }
 
-interface HostDaemonHealthMonitorOptions {
-  logger: Pick<HostDaemonLogger, "warn">;
-  getWatchCounts: () => HostDaemonWatchCounts;
-  readResourceUsage?: () => HostDaemonResourceUsage;
-  setIntervalFn?: HostDaemonHealthMonitorIntervalFn;
-  intervalMs?: number;
-  inotifyInstanceWarnThreshold?: number;
+export interface HostDaemonHealthMonitorOptions {
+  readonly logger: Pick<HostDaemonLogger, "warn">;
+  readonly getWatchCounts: () => {
+    workspaceWatches: number;
+    threadStorageTargets: number;
+  };
+  readonly readResourceUsage?: () => HostDaemonResourceUsage;
+  readonly setIntervalFn?: ScheduleInterval;
+  readonly intervalMs?: number;
+  readonly inotifyInstanceWarnThreshold?: number;
 }
 
-interface HostDaemonHealthMonitor {
+export interface HostDaemonHealthMonitorHandle {
   stop(): void;
 }
 
-const DEFAULT_HEALTH_MONITOR_INTERVAL_MS = 60_000;
-const DEFAULT_INOTIFY_INSTANCE_WARN_THRESHOLD = 8;
-
-function countInotifyInstances(fds: string[]): number {
-  let count = 0;
-  for (const fd of fds) {
-    try {
-      if (fs.readlinkSync(`/proc/self/fd/${fd}`).includes("inotify")) {
-        count += 1;
-      }
-    } catch {}
-  }
-  return count;
-}
-
-function defaultReadResourceUsage(): HostDaemonResourceUsage {
+function sampleProcResources(): HostDaemonResourceUsage {
   const rssBytes = process.memoryUsage().rss;
   let openFds: number | null = null;
   let inotifyInstances: number | null = null;
   let threads: number | null = null;
+
   try {
-    const fds = fs.readdirSync("/proc/self/fd");
-    openFds = fds.length;
-    inotifyInstances = countInotifyInstances(fds);
-  } catch {}
+    const fdNames = fs.readdirSync("/proc/self/fd");
+    openFds = fdNames.length;
+    let inotifyTotal = 0;
+    for (const fdName of fdNames) {
+      try {
+        if (fs.readlinkSync(`/proc/self/fd/${fdName}`).includes("inotify")) {
+          inotifyTotal += 1;
+        }
+      } catch {
+        // FD may have closed between readdir and readlink.
+      }
+    }
+    inotifyInstances = inotifyTotal;
+  } catch {
+    // Non-Linux or restricted procfs.
+  }
+
   try {
     threads = fs.readdirSync("/proc/self/task").length;
-  } catch {}
+  } catch {
+    // Non-Linux or restricted procfs.
+  }
+
   return { rssBytes, openFds, inotifyInstances, threads };
+}
+
+function defaultInterval(tick: () => void, delayMs: number): IntervalControl {
+  const handle = setInterval(tick, delayMs);
+  return {
+    clear() {
+      clearInterval(handle);
+    },
+    unref() {
+      handle.unref();
+    },
+  };
 }
 
 export function startHostDaemonHealthMonitor(
   options: HostDaemonHealthMonitorOptions,
-): HostDaemonHealthMonitor {
-  const intervalMs = options.intervalMs ?? DEFAULT_HEALTH_MONITOR_INTERVAL_MS;
-  const inotifyInstanceWarnThreshold =
-    options.inotifyInstanceWarnThreshold ??
-    DEFAULT_INOTIFY_INSTANCE_WARN_THRESHOLD;
-  const readResourceUsage =
-    options.readResourceUsage ?? defaultReadResourceUsage;
-  const setIntervalFn: HostDaemonHealthMonitorIntervalFn =
-    options.setIntervalFn ??
-    ((callback, ms) => {
-      const timer = setInterval(callback, ms);
-      return {
-        clear: () => clearInterval(timer),
-        unref: () => timer.unref(),
-      };
-    });
+): HostDaemonHealthMonitorHandle {
+  const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const warnThreshold =
+    options.inotifyInstanceWarnThreshold ?? DEFAULT_INOTIFY_WARN_LIMIT;
+  const sampleUsage = options.readResourceUsage ?? sampleProcResources;
+  const schedule = options.setIntervalFn ?? defaultInterval;
 
-  const timer = setIntervalFn(() => {
-    const usage = readResourceUsage();
+  const control = schedule(() => {
+    const snapshot = sampleUsage();
     if (
-      usage.inotifyInstances !== null &&
-      usage.inotifyInstances > inotifyInstanceWarnThreshold
+      snapshot.inotifyInstances === null ||
+      snapshot.inotifyInstances <= warnThreshold
     ) {
-      const watchCounts = options.getWatchCounts();
-      options.logger.warn(
-        {
-          rssBytes: usage.rssBytes,
-          openFds: usage.openFds,
-          inotifyInstances: usage.inotifyInstances,
-          threads: usage.threads,
-          workspaceWatches: watchCounts.workspaceWatches,
-          threadStorageTargets: watchCounts.threadStorageTargets,
-          warnThreshold: inotifyInstanceWarnThreshold,
-        },
-        "Host daemon inotify instance count is high; filesystem watchers are likely leaking (dead backends after poll interruptions)",
-      );
+      return;
     }
+    const counts = options.getWatchCounts();
+    options.logger.warn(
+      {
+        rssBytes: snapshot.rssBytes,
+        openFds: snapshot.openFds,
+        inotifyInstances: snapshot.inotifyInstances,
+        threads: snapshot.threads,
+        workspaceWatches: counts.workspaceWatches,
+        threadStorageTargets: counts.threadStorageTargets,
+        warnThreshold,
+      },
+      "Host daemon inotify instance count is high; filesystem watchers are likely leaking (dead backends after poll interruptions)",
+    );
   }, intervalMs);
-  timer.unref();
+
+  control.unref();
 
   return {
     stop() {
-      timer.clear();
+      control.clear();
     },
   };
 }

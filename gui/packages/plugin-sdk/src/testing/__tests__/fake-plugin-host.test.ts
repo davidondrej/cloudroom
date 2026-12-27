@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   PLUGIN_CLI_OUTPUT_MAX_BYTES,
-  type BbPluginApi,
+  type RoomPluginApi,
   type PluginAgentConfigurationContext,
 } from "../../backend-contract.js";
 import { defineRpcContract } from "../../rpc-contract.js";
-import { RESERVED_BB_CLI_COMMANDS } from "../../internal/host-policy.js";
+import { RESERVED_ROOM_CLI_COMMANDS } from "../../internal/host-policy.js";
 import {
   createFakePluginHost,
   makeHostResponse,
@@ -337,7 +337,7 @@ describe("storage", () => {
 });
 
 describe("settings", () => {
-  function defineSettings(bb: BbPluginApi) {
+  function defineSettings(bb: RoomPluginApi) {
     return bb.settings.define({
       token: { type: "string", label: "Token", secret: true },
       mode: {
@@ -860,7 +860,7 @@ describe("cli", () => {
   });
 
   it("uses the production host's reserved CLI names", () => {
-    for (const name of RESERVED_BB_CLI_COMMANDS) {
+    for (const name of RESERVED_ROOM_CLI_COMMANDS) {
       const reservedHost = createFakePluginHost();
       expect(() =>
         reservedHost.bb.cli.register({
@@ -1399,6 +1399,90 @@ describe("agent tools", () => {
     );
   });
 
+  it("accepts deeply nested acyclic schemas without overflowing the stack", () => {
+    const { bb, harness } = createFakePluginHost();
+    let inputSchema: Record<string, unknown> = { type: "string" };
+    for (let depth = 0; depth < 5_000; depth++) {
+      inputSchema = { type: "object", properties: { value: inputSchema } };
+    }
+    const parameters = {
+      safeParse: (input: unknown) => ({ success: true, data: input }),
+      toJSONSchema: () => inputSchema,
+    };
+
+    expect(() =>
+      bb.agents.registerTool({
+        name: "deep_schema",
+        description: "Deep acyclic schema",
+        parameters: parameters as never,
+        execute: () => "ok",
+      }),
+    ).not.toThrow();
+    expect(harness.registrations.agentTools[0]?.inputSchema).toBe(inputSchema);
+  });
+
+  it("reports recursion before reading later reference getters", () => {
+    const { bb } = createFakePluginHost();
+    const inputSchema = {
+      $ref: "#",
+      get $dynamicRef(): never {
+        throw new Error("later getter should not run");
+      },
+    };
+    const parameters = {
+      safeParse: (input: unknown) => ({ success: true, data: input }),
+      toJSONSchema: () => inputSchema,
+    };
+
+    expect(() =>
+      bb.agents.registerTool({
+        name: "recursive_getter",
+        description: "Recursive schema with a later getter",
+        parameters: parameters as never,
+        execute: () => "ok",
+      }),
+    ).toThrow(
+      'tool "recursive_getter" parameters contains recursive JSON Schema $ref "#"',
+    );
+  });
+
+  it("closes schema iterators when recursive validation fails", () => {
+    const { bb } = createFakePluginHost();
+    const recursive: Record<string, unknown> = { $ref: "#" };
+    const allOf = [recursive];
+    let iterating = false;
+    Object.defineProperty(allOf, Symbol.iterator, {
+      value: function* () {
+        if (iterating) throw new Error("iterator still active");
+        iterating = true;
+        try {
+          yield recursive;
+        } finally {
+          iterating = false;
+        }
+      },
+    });
+    const inputSchema = { allOf };
+    const parameters = {
+      safeParse: (input: unknown) => ({ success: true, data: input }),
+      toJSONSchema: () => inputSchema,
+    };
+    const tool = (name: string) => ({
+      name,
+      description: "Schema with a custom iterator",
+      parameters: parameters as never,
+      execute: () => "ok",
+    });
+
+    expect(() => bb.agents.registerTool(tool("recursive_iterator"))).toThrow(
+      /recursive JSON Schema \$ref/u,
+    );
+    delete recursive.$ref;
+    expect(() =>
+      bb.agents.registerTool(tool("corrected_iterator")),
+    ).not.toThrow();
+  });
+
   it("rejects duplicate keyed registrations like the production host", () => {
     const { bb } = createFakePluginHost();
     const tool = {
@@ -1718,7 +1802,7 @@ describe("realtime and status", () => {
 describe("providers.register", () => {
   function agentDeclaration(
     overrides: Record<string, unknown> = {},
-  ): Parameters<BbPluginApi["providers"]["register"]>[0] {
+  ): Parameters<RoomPluginApi["providers"]["register"]>[0] {
     return {
       id: "my-agent",
       displayName: "My Agent",
@@ -1736,7 +1820,7 @@ describe("providers.register", () => {
       },
       composerActions: ["plan"],
       ...overrides,
-    } as Parameters<BbPluginApi["providers"]["register"]>[0];
+    } as Parameters<RoomPluginApi["providers"]["register"]>[0];
   }
 
   it("rejects malformed declarations with the shared host policy", () => {

@@ -1,16 +1,7 @@
 import { describe, expect, it } from "vitest";
-import {
-  LEGACY_CODEX_GOAL_EXTENSION_KIND,
-  convertLegacyStoredThreadEvent,
-  isLegacyDelegationToolCall,
-  upgradeLegacyToolItem,
-} from "../src/legacy-thread-events.js";
-import {
-  parseStoredThreadEvent,
-  parseThreadEventRow,
-} from "../src/stored-thread-event.js";
-import { threadScope, turnScope } from "../src/thread-event-scope.js";
-import { threadEventSchema } from "../src/provider-event.js";
+import { LEGACY_CODEX_GOAL_EXTENSION_KIND, convertLegacyStoredThreadEvent, isLegacyDelegationToolCall, upgradeLegacyToolItem } from "../src/old-events.js";
+import { parseStoredThreadEvent, parseThreadEventRow } from "../src/event-rows.js";
+import { threadEventSchema, threadScope, turnScope } from "../src/events.js";
 
 describe("legacy thread event conversion", () => {
   it("reads a persisted thread/goal/updated row as the codex goal state", () => {
@@ -390,9 +381,20 @@ describe("legacy tool-item adapter", () => {
       type: "item/completed" as const,
       data: {
         providerThreadId: "provider-1",
-        item: toolItem("Bash", { command: "ls" }),
+        item: toolItem("WebSearch", { query: "ls" }),
       },
     };
     expect(convertLegacyStoredThreadEvent(stored)).toBe(stored);
+    // Cloud Claude's Bash shows as a command row, not "Ran tool Bash { ... }".
+    expect(
+      upgradeLegacyToolItem(toolItem("Bash", { command: "ls", timeout: 5 })),
+    ).toEqual({
+      type: "commandExecution",
+      id: "call-Bash",
+      status: "completed",
+      command: "ls",
+      cwd: "",
+      approvalStatus: null,
+    });
   });
 });

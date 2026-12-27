@@ -13,6 +13,7 @@ import type {
 } from "@cloudroom/server-contract";
 import type { PromptTextMention, ThreadOriginKind } from "@cloudroom/domain";
 import { fileNameFromPath } from "@cloudroom/thread-view";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   MarkdownPreview,
@@ -44,8 +45,10 @@ import {
   buildAttachmentItems,
   type ConversationAttachmentItems,
 } from "./ConversationAttachments.js";
+import { AutoSaveUploadsCard } from "./AutoSaveUploadsCard.js";
 import {
   GeneratedConversationMessage,
+  PluginSenderMessage,
   generatedConversationBodySlice,
 } from "./GeneratedConversationMessage.js";
 import {
@@ -54,10 +57,13 @@ import {
 } from "./ConversationMessageMentions.js";
 import type { MarkdownPromptMentions } from "@/components/ui/markdown-prompt-mentions.js";
 import {
+  EMPTY_MESSAGE_DIRECTIVE_REGISTRY,
   useMessageDirectiveRegistry,
   type MarkdownMessageDirectives,
 } from "@/components/ui/markdown-message-directives.js";
+import { usePluginFences } from "@/components/ui/markdown-plugin-fence";
 import { DraftMessageProvider } from "./DraftEditor";
+import { ChoiceMessageProvider } from "./MessageChoices";
 import {
   boundedMarkdownPreview,
   boundedMarkdownTail,
@@ -88,6 +94,8 @@ import {
   type MessageProseSelection,
 } from "./SelectableMessageProse.js";
 import { MessageContextGroup } from "./MessageContextChip.js";
+import { ReportReplyDialog } from "./ReportReplyDialog.js";
+import { isPhoneApp } from "@/cloud/phone-relay";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import { buildMarkdownMessageLinkRouting } from "@/components/ui/markdown-message-link-routing";
@@ -120,6 +128,8 @@ interface ConversationMessageContentUserProps extends ConversationMessageContent
   senderThreadProjectId?: string;
   senderThreadTitle: string | null;
   senderIsPluginSideChat: boolean;
+  /** Set when a plugin's own thread (the Director) sent it. */
+  senderPluginId?: string | null;
   systemMessageKind: TimelineUserConversationRow["systemMessageKind"];
   systemMessageSubject: TimelineUserConversationRow["systemMessageSubject"];
   threadId?: string;
@@ -165,6 +175,8 @@ interface ConversationMessageContentAssistantProps
   forkDisabled?: boolean;
   onSelectProse?: (selection: MessageProseSelection | null) => void;
   showActions: boolean;
+  isFinalMessage?: boolean;
+  isLatestMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   workspaceRootPath?: string;
@@ -195,6 +207,8 @@ interface UserConversationMessageProps {
   senderThreadProjectId: string | null;
   senderThreadTitle: string | null;
   senderIsPluginSideChat: boolean;
+  /** Set when a plugin's own thread (the Director) sent it. */
+  senderPluginId?: string | null;
   systemMessageKind: TimelineUserConversationRow["systemMessageKind"];
   systemMessageSubject: TimelineUserConversationRow["systemMessageSubject"];
   text: string;
@@ -218,6 +232,8 @@ interface AssistantConversationMessageProps extends AssistantMessageRowIdentity 
   onOpenPluginPanel?: MarkdownMessageDirectives["openThreadPanel"];
   projectId?: string;
   showActions: boolean;
+  isFinalMessage?: boolean;
+  isLatestMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   text: string;
@@ -254,7 +270,7 @@ function MessageMarkdown({
     [mentions],
   );
   if (!parseAsMarkdown) {
-    return <span>{text}</span>;
+    return <div dir="auto">{text}</div>;
   }
   return (
     <MarkdownPreview
@@ -498,6 +514,7 @@ function UserConversationMessage({
   senderThreadProjectId,
   senderThreadTitle,
   senderIsPluginSideChat,
+  senderPluginId = null,
   systemMessageKind,
   systemMessageSubject,
   text,
@@ -570,6 +587,21 @@ function UserConversationMessage({
       rangeStart: body.startOffset,
       rangeEnd: body.startOffset + body.text.length,
     });
+    if (senderPluginId !== null && generatedSource.sourceThreadId !== null) {
+      return (
+        <PluginSenderMessage
+          linkRouting={linkRouting}
+          mentions={bodyMentions}
+          pluginId={senderPluginId}
+          resolveMentionLink={resolveMentionLink}
+          resolveSegmentLinkHref={resolveSegmentLinkHref}
+          sourceName={generatedSource.sourceName}
+          sourceProjectId={generatedSource.sourceProjectId}
+          sourceThreadId={generatedSource.sourceThreadId}
+          text={body.text}
+        />
+      );
+    }
     return (
       <GeneratedConversationMessage
         {...generatedSource}
@@ -607,7 +639,7 @@ function UserConversationMessage({
           </div>
         ) : null}
         <div className="flex w-fit max-w-full flex-col items-end">
-          <div className="max-w-full rounded-xl bg-background px-4 py-2.5 shadow-message dark:bg-surface-recessed text-sm leading-relaxed text-foreground">
+          <div data-user-message-bubble="" className="max-w-full rounded-xl bg-background px-4 py-2.5 shadow-message dark:bg-surface-recessed text-sm leading-relaxed text-foreground">
             {contextParts !== null ? (
               <div className="space-y-2">
                 {contextParts.map((part, index) =>
@@ -665,6 +697,12 @@ function UserConversationMessage({
             onEdit={onEdit}
             pluginActions={pluginActions}
           />
+          {addToChatAttachments.length > 0 ? (
+            <AutoSaveUploadsCard
+              projectId={projectId}
+              paths={addToChatAttachments.map((item) => item.path)}
+            />
+          ) : null}
         </div>
       </div>
     </div>
@@ -687,6 +725,8 @@ function AssistantConversationMessage({
   pluginActions,
   projectId,
   showActions,
+  isFinalMessage,
+  isLatestMessage = false,
   mobileActionDisplay,
   streaming,
   text,
@@ -702,11 +742,21 @@ function AssistantConversationMessage({
     () => (streaming ? null : parseClaudeContextReport(text)),
     [streaming, text],
   );
+  // Only the phone app reports a reply (#4747): its relay takes the report with the Mac on or off.
+  const [reporting, setReporting] = useState(false);
+  const canReport =
+    !streaming && threadId !== undefined && text.trim().length > 0 && isPhoneApp();
   const hasDraft = text.includes("```draft");
   const draftMessage = useMemo(
     () =>
       hasDraft ? { messageId: id, threadId, streaming, onAddToChat } : null,
     [hasDraft, id, onAddToChat, streaming, threadId],
+  );
+  const hasChoices = text.includes("```choices");
+  const choiceMessage = useMemo(
+    () =>
+      hasChoices ? { threadId, streaming, isLatestMessage } : null,
+    [hasChoices, isLatestMessage, streaming, threadId],
   );
   const liveMarkdown = useMemo(() => {
     const tail = streamingSplit?.tail ?? text;
@@ -747,32 +797,38 @@ function AssistantConversationMessage({
       return link === null ? false : onOpenLocalFileLink(link);
     };
   }, [onOpenLocalFileLink, workspaceRootPath]);
+  const message = useMemo(
+    () => ({ id, threadId, turnId, projectId: projectId ?? null }),
+    [id, threadId, turnId, projectId],
+  );
+  const pluginFences = usePluginFences(text, {
+    message,
+    openThreadPanel: onOpenPluginPanel,
+    streaming,
+  });
+  // In two trees, a plugin's code block would lose its state when it settles.
+  const isSplit = streamingSplit !== null && pluginFences === undefined;
+  // Codex citations become links even before (or without) any plugin
+  // registering a directive, e.g. on the phone with the Mac off (#4474).
+  const hasCodexCitation = text.includes(":codex-file-citation");
   const messageDirectives = useMemo<
     MarkdownMessageDirectives | undefined
   >(() => {
-    if (
-      messageDirectiveRegistry === null ||
-      messageDirectiveRegistry.size === 0
-    ) {
+    const hasRegistry =
+      messageDirectiveRegistry !== null && messageDirectiveRegistry.size > 0;
+    if (!hasRegistry && !hasCodexCitation) {
       return undefined;
     }
     return {
-      registry: messageDirectiveRegistry,
-      message: {
-        id,
-        threadId,
-        turnId,
-        projectId: projectId ?? null,
-      },
+      registry: messageDirectiveRegistry ?? EMPTY_MESSAGE_DIRECTIVE_REGISTRY,
+      message,
       openWorkspaceFile: openDirectiveWorkspaceFile,
       openThreadPanel: onOpenPluginPanel ?? null,
     };
   }, [
     messageDirectiveRegistry,
-    id,
-    threadId,
-    turnId,
-    projectId,
+    hasCodexCitation,
+    message,
     openDirectiveWorkspaceFile,
     onOpenPluginPanel,
   ]);
@@ -784,37 +840,39 @@ function AssistantConversationMessage({
         PROSE_COLUMN_INSET_CLASS,
       )}
       data-message-column=""
+      data-assistant-final-message={isFinalMessage ? "" : undefined}
     >
       {contextReport ? (
         <ClaudeContextReportCard report={contextReport} />
       ) : (
         <SelectableMessageProse onSelect={onSelectProse}>
           <DraftMessageProvider value={draftMessage}>
-            <MarkdownPreview
-              className={
-                streamingSplit === null
-                  ? undefined
-                  : STREAMING_SETTLED_MARKDOWN_CLASS_NAME
-              }
-              content={
-                streamingSplit === null ? liveMarkdown : streamingSplit.settled
-              }
-              incrementalBlocks
-              linkRouting={linkRouting}
-              messageDirectives={messageDirectives}
-              threadMentions={ASSISTANT_THREAD_MENTIONS}
-            />
-            {streamingSplit === null ? null : (
+            <ChoiceMessageProvider value={choiceMessage}>
               <MarkdownPreview
-                className={STREAMING_TAIL_MARKDOWN_CLASS_NAME}
-                content={liveMarkdown}
-                sourcePrefix={streamingSplit.settled}
+                className={
+                  isSplit ? STREAMING_SETTLED_MARKDOWN_CLASS_NAME : undefined
+                }
+                content={
+                  (streamingSplit?.settled ?? "") + (isSplit ? "" : liveMarkdown)
+                }
                 incrementalBlocks
                 linkRouting={linkRouting}
                 messageDirectives={messageDirectives}
+                pluginFences={pluginFences}
                 threadMentions={ASSISTANT_THREAD_MENTIONS}
               />
-            )}
+              {isSplit && (
+                <MarkdownPreview
+                  className={STREAMING_TAIL_MARKDOWN_CLASS_NAME}
+                  content={liveMarkdown}
+                  sourcePrefix={streamingSplit.settled}
+                  incrementalBlocks
+                  linkRouting={linkRouting}
+                  messageDirectives={messageDirectives}
+                  threadMentions={ASSISTANT_THREAD_MENTIONS}
+                />
+              )}
+            </ChoiceMessageProvider>
           </DraftMessageProvider>
         </SelectableMessageProse>
       )}
@@ -835,8 +893,26 @@ function AssistantConversationMessage({
           onAddToChat={onAddToChat}
           onFork={onFork}
           onSendToMain={onSendToMain}
+          onReport={canReport ? () => setReporting(true) : undefined}
           disabled={forkDisabled}
           pluginActions={pluginActions}
+        />
+      ) : null}
+      {/* Replies inside a finished turn or a subagent's output hide their actions, but can still be reported. */}
+      {!showActions && canReport ? (
+        <MessageActionBar
+          messageText=""
+          alignment="start"
+          mobileActionDisplay={mobileActionDisplay}
+          onReport={() => setReporting(true)}
+        />
+      ) : null}
+      {canReport && reporting ? (
+        <ReportReplyDialog
+          text={text}
+          threadId={threadId}
+          open
+          onOpenChange={setReporting}
         />
       ) : null}
     </div>
@@ -846,6 +922,7 @@ function AssistantConversationMessage({
 export function ConversationMessageContent(
   props: ConversationMessageContentProps,
 ) {
+  useSlowRenderSpan("markdown");
   const {
     attachments,
     onOpenLocalFileLink,
@@ -891,6 +968,7 @@ export function ConversationMessageContent(
         senderThreadProjectId={props.senderThreadProjectId ?? null}
         senderThreadTitle={props.senderThreadTitle}
         senderIsPluginSideChat={props.senderIsPluginSideChat}
+        senderPluginId={props.senderPluginId}
         systemMessageKind={props.systemMessageKind}
         systemMessageSubject={props.systemMessageSubject}
         text={text}
@@ -918,6 +996,8 @@ export function ConversationMessageContent(
       onOpenPluginPanel={onOpenPluginPanel}
       projectId={projectId}
       showActions={props.showActions}
+      isFinalMessage={props.isFinalMessage}
+      isLatestMessage={props.isLatestMessage}
       mobileActionDisplay={props.mobileActionDisplay}
       streaming={props.streaming}
       text={text}

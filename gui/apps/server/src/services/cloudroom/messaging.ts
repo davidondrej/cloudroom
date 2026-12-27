@@ -1,31 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { cloudroomCommands, cloudroomThreads, type DbQueryConnection } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
 import {
+  LIMITED_NOTE,
+  cliSelectsModel,
   cloudLoginProvider,
   defaultReasoningLevel,
+  isStandaloneBuiltinClearCommand,
   isStandaloneBuiltinCompactCommand,
   PERSONAL_PROJECT_ID,
   promptInputSchema,
   reasoningLevelSchema,
   reconcileReasoningLevel,
-  serviceTierSchema,
   type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
-import type { CreateThreadRequest, EditMessageRequest, EditMessageResponse, SendMessageRequest, SendMessageResponse } from "@cloudroom/server-contract";
+import type { CreateThreadRequest, EditMessageRequest, EditMessageResponse, SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudAccountAuth } from "./account-auth.js";
 import { authRequiredMessages, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
-import { appendStartProgress, isCloudProvider, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
+import { appendStartProgress, isCloudProvider, isPi, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
+import { cloudForkOf, releaseForkThread } from "./fork.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
-  cloudOffersTier,
-  cloudPromptLimit,
+  assertCloudPiModel, assertCodexModel, automaticReasoning, cloudOffersTier, cloudPromptLimit,
   cloudStep,
   commandReasoning,
   connectionFailure,
@@ -44,16 +46,24 @@ import {
   sameStoredPrompt,
   startsWork,
   takesNoEffort,
+  telemetryErrorCode,
   unsentWork,
   validateFollowUpReasoning,
   validateReasoning,
   type Capabilities,
+  type CloudMessageRequest,
 } from "./protocol.js";
+import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
+import { retryHermes } from "./hermes-retry.js";
+import { cancelUnsentCompact, clearContext, compact, keyFields, setGoal, type CloudGoal } from "./session-controls.js";
+import { requireSignedIn } from "./signed-out.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { binding, command, commands, effectivePrompt, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Command } from "./store.js";
+import { cloudThreadStatus } from "./thread-status.js";
+import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { copyLogins } from "./sync.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -74,70 +84,21 @@ export class CloudMessaging {
     private readonly hooks: MessagingHooks,
   ) {}
 
-  /** A new Cloud child or fork gets only the API keys of the sandbox its source runs in (ADR 0342), so a run with
-   *  some keys never hands out more: a --shared-sandbox source runs in its parent's. Without `.env` in that list, it
-   *  gets no `.env` files from this Mac either. Decided once, before it starts, and saved with its first message. */
-  async keyFields(source: string | undefined): Promise<{ key_source?: string; no_env?: true }> {
-    const sandbox = source ? sandboxThread(binding(this.rt.host.db, source)?.coreUrl ?? "") : null;
-    if (!sandbox) return {};
-    const keys = await this.rt.sandboxes.loopSecrets(sandbox);
-    return { key_source: sandbox, ...(keys && !keys.includes(".env") ? { no_env: true as const } : {}) };
-  }
-
-  /** The only API keys the sandbox a thread runs in gets (ADR 0342): null for every key and for threads without a
-   *  sandbox, like a VM's, and undefined when the website has no row for it. A sandbox with a list gets nothing from
-   *  this Mac at its agent's request. */
-  async keyList(threadId: string): Promise<string[] | null | undefined> {
-    const sandbox = sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
-    return sandbox ? this.rt.sandboxes.loopSecrets(sandbox) : null;
-  }
-
   threadStatus(threadId: string) {
-    const saved = binding(this.rt.host.db, threadId);
-    if (!saved) return null;
-    const allCommands = commands(this.rt.host.db, threadId);
-    const prompts: Command[] = [];
-    let transfer: Command | undefined;
-    let pendingDelivery = 0;
-    for (const item of allCommands) {
-      if (item.state === "sending") pendingDelivery++;
-      if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) prompts.push(item);
-      else if (transfer === undefined && item.command === "teleport") transfer = item;
-    }
-    const latestPrompt = prompts.at(-1);
-    const reasoning = this.queue.currentReasoning(threadId, saved, prompts);
-    const input = latestPrompt ? effectivePrompt(this.rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
-    const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
-    const initial = prompts.find((item) => item.id === `first_${threadId}`);
-    const firstCommand = initial ?? allCommands.find((item) => item.id === `first_${threadId}`);
-    const entry = this.rt.peek(threadId);
-    const issues = Object.values(entry?.connectionIssues ?? {});
-    const sandbox = sandboxThread(saved.coreUrl);
-    return {
-      authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
-      starting: !saved.queuePaused && Boolean(initial && ["sending", "accepted"].includes(initial.state)),
-      sessionId: saved.sessionId,
-      paused: saved.queuePaused,
-      failedStart: !saved.sessionId && firstCommand?.state === "failed",
-      model: saved.model,
-      reasoning,
-      serviceTier,
-      error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
-      reconnecting: issues.some((issue) => issue.reconnecting),
-      usageLimit: Boolean(sandbox) && (this.rt.sandboxes.usageLimited() || this.rt.sandboxes.agentLimited(sandbox ?? "")),
-      launchCap: !this.rt.sandboxes.usageLimited() && this.rt.sandboxes.agentLimited(sandbox ?? ""),
-      disk: entry?.disk ?? null,
-      awake: !sandbox || this.rt.sandboxes.isAwake(sandbox ?? ""),
-      vps: this.rt.sandboxes.onVps(sandbox ?? ""),
-      move: this.rt.sandboxes.moveState(sandbox ?? ""),
-      waiting: this.rt.sandboxes.waitNotice(sandbox ?? ""),
-      fromCopy: this.rt.sandboxes.copyChoice(sandbox ?? ""),
-      outOfMemory: Boolean(entry?.outOfMemory),
-      pendingDelivery,
-    };
+    const status = cloudThreadStatus(this.rt, this.queue, threadId);
+    return status && { ...status, codexHealing: this.auth.codexHealing };
   }
 
   async create(request: CreateThreadRequest, awaitingCore = false, fork?: { sourceThreadId: string; endSequence: number }): Promise<Thread> {
+    const limited = request.cloudSecrets !== undefined && request.cloudSecrets !== "all", from = request.parentThreadId ? this.rt.host.getThread(request.parentThreadId) : null;
+    // A fork and a Cloud thread's child also get their source's files from here, and an own Core server has one set of keys.
+    // Signed out, connection() throws its sign-in error first, as without --secrets (#5340).
+    const elsewhere = request.originKind || request.sourceThreadId || (from && isCloudThread(from));
+    if ((limited || request.cloudAllowMac) && (elsewhere || (!await this.rt.newThreadsInSandboxes() && await this.rt.connection()))) {
+      // Only the user's own Core server (a saved token, no account) gets its own code: scans start readers there without it.
+      const ownCore = !elsewhere && !(await this.rt.savedConnection())?.account;
+      throw new ApiError(400, ownCore ? "cloudroom_own_core" : "cloudroom_unsupported", "--secrets and --allow-mac need a new thread in a Cloud sandbox of its own. They don't work for a fork, or on your own Core server. A Cloud thread limits its own children: ask it to start this one.");
+    }
     if (request.originKind === "fork" && request.sourceThreadId && !fork) return this.lifecycle.createFork(request, request.sourceThreadId);
     const parentId = request.originKind || request.sourceThreadId ? undefined : request.parentThreadId;
     const parent = parentId ? this.rt.host.getThread(parentId) : null;
@@ -147,18 +108,19 @@ export class CloudMessaging {
     if (parentId) this.rt.host.assertValidParent(parentId, Boolean(codeFrom));
     const sandbox = await this.rt.newThreadsInSandboxes();
     const connection = sandbox ? null : await this.rt.connection();
-    const keys = await this.keyFields(codeFrom);
+    const envFiles = request.cloudSecrets?.split(",").some((name) => name.trim() === ".env");
+    const keys = { ...await keyFields(this.rt, codeFrom), ...(limited ? { secrets: request.cloudSecrets, ...(envFiles ? {} : { no_env: true }) } : {}), allow_mac: request.cloudAllowMac };
     const project = this.rt.host.getProject(request.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
     if (!isCloudProvider(request.providerId) || (!fork && (request.originKind || request.sourceThreadId)) || request.sendAt || request.pluginSubmission || (request.environment.type !== "project-default" && !codeFrom)) {
-      throw new ApiError(400, "cloudroom_unsupported", "Cloud supports new Codex, Pi, Cursor, fx, opencode, Hermes Agent, Devin, Droid, Kimi Code, Antigravity, OpenClaw, Agent Zero and Claude Code threads in a cloud folder. Forks, scheduling and native machine targets are not supported.");
+      throw new ApiError(400, "cloudroom_unsupported", "Cloud supports new Codex, Pi, Cursor, fx, opencode, Hermes Agent, Devin, Droid, Kimi Code, Antigravity, OpenClaw, Agent Zero, omp, A0 Lite and Claude Code threads in a cloud folder. Forks, scheduling and native machine targets are not supported.");
     }
     if (request.permissionMode && request.permissionMode !== "full") throw new ApiError(400, "cloudroom_unsupported", "Cloud uses the full permission mode; restricted modes are not supported.");
     if (request.startedOnBehalfOf || request.sourceSeqEnd !== undefined) throw new ApiError(400, "cloudroom_unsupported", "Cloud continuation and delegated starts are not enabled.");
     // A new sandbox starts on first delivery, so check against the last known capabilities.
-    let capabilities = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+    let capabilities = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities, slowHealth = false;
     if (!sandbox) {
-      try { capabilities = await this.rt.capabilities(await this.rt.client()); this.rt.lastCapabilities = capabilities; }
+      try { capabilities = await this.rt.capabilities(await this.rt.client(), undefined, { slowHealth: () => { slowHealth = true; } }); this.rt.lastCapabilities = capabilities; }
       catch (error) {
         if (error instanceof ApiError) throw error;
         if (!connectionFailure(error) || (error instanceof CloudroomError && error.code === "storage_blocked")) throw new ApiError(503, "cloudroom_unavailable", publicError(error));
@@ -167,12 +129,13 @@ export class CloudMessaging {
     }
     const profile = capabilities ? harnessProfile(capabilities, request.providerId) : null;
     if (capabilities && !cloudOffersTier(profile ?? undefined, request.serviceTier, request.model)) throw new ApiError(400, "cloudroom_unsupported", "Cloud does not offer this speed for the model");
-    const payload = promptPayload(request.input, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(request.input);
+    const payload = promptPayload(resolvedInput, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const model = request.model;
-    const piDefault = request.providerId === "pi" && !request.reasoningLevel;
-    // A model whose own row takes no effort, such as Claude's Haiku, starts without one; others keep medium (#1059).
-    const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : defaultReasoningLevel(undefined));
+    const piDefault = isPi(request.providerId) && !request.reasoningLevel;
     if (!model) throw new ApiError(400, "model_required", "Select a Codex model");
+    const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : automaticReasoning(request.providerId, model, defaultReasoningLevel(undefined), capabilities));
+    assertCloudPiModel(request.providerId, model);
     const startRequestId = request.requestId ?? randomUUID();
     const existingThread = (db: DbQueryConnection) => {
       const previous = db.select().from(cloudroomThreads).where(eq(cloudroomThreads.startRequestId, startRequestId)).get();
@@ -187,22 +150,24 @@ export class CloudMessaging {
     const previous = existingThread(this.rt.host.db);
     if (previous) {
       this.holdRejectedStart(previous.id);
-      if (command(this.rt.host.db, `first_${previous.id}`)?.state === "failed" && !binding(this.rt.host.db, previous.id)?.sessionId) await this.retryStart(previous.id);
+      if (isFailedStart(this.rt.host.db, previous.id)) await this.retryStart(previous.id);
       else await this.hooks.deliver(previous.id);
       return this.rt.host.getThread(previous.id)!;
     }
     // While the website refuses new starts (credits, a plan cap, the queue, the region), an agent's spawn fails at once
     // with its reason, like a Cloud parent's (#345): one held thread says why, the rest would only wait (F#6505).
     if (sandbox && request.launcherThreadId) {
-      const refusal = await this.rt.sandboxes.startRefusal();
+      const refusal = await this.rt.sandboxes.startRefusal(request.cloudTarget);
       if (refusal) throw new ApiError(429, "cloud_start_refused", refusal);
     }
+    assertCodexModel(request.providerId, model, capabilities);
     const remoteModel = capabilities ? coreModel(request.providerId, model, capabilities) : null;
     // A sleeping sandbox's saved catalog may predate a login or OpenCode config edit; its Core checks the model at start.
-    if (capabilities && remoteModel && !piDefault && !(sandbox && (profile?.models === null || request.providerId === "acp-opencode"))) validateReasoning(request.providerId, remoteModel.model, reasoning, capabilities);
+    // Core skips its model probes on a full disk, so with no disk reading (a slow /health) a missing catalog is Core's call too (#4021).
+    if (capabilities && remoteModel && !piDefault && !((sandbox || slowHealth) && profile?.models === null) && !(sandbox && request.providerId === "acp-opencode")) validateReasoning(request.providerId, remoteModel.model, reasoning, capabilities);
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const providerId = request.providerId;
-    const projectNote = project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id);
+    const projectNote = [project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id), limited && LIMITED_NOTE].filter(Boolean).join("\n\n") || undefined;
     let created = false;
     const titleInput = request.input.filter((part) => part.visibility !== "agent-only");
     const thread = this.rt.host.db.transaction((tx) => {
@@ -213,7 +178,7 @@ export class CloudMessaging {
       const made = this.rt.host.createThread(tx, {
         executionTarget: "cloud", projectId: request.projectId, providerId, status: "pending", parentThreadId: parentId ?? null,
         ...(fork ? { originKind: "fork" as const, sourceThreadId: fork.sourceThreadId } : {}),
-        title: request.title, titleFallback: this.rt.host.deriveTitleFallback(titleInput), sectionId: request.sectionId, visibility: request.visibility,
+        title: request.title, titleFallback: this.rt.host.deriveTitleFallback(titleInput), pinned: request.pinned, sectionId: request.sectionId, visibility: request.visibility,
         originPluginId: request.originPluginId,
         pluginMetadata: request.pluginMetadata && request.originPluginId ? { pluginId: request.originPluginId, metadata: request.pluginMetadata } : null,
       });
@@ -224,15 +189,21 @@ export class CloudMessaging {
           ...payload, ...workspace, provider: remoteModel?.provider,
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
-          system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote),
+          ...(this.rt.host.getAppSettings().codexContextWindow !== null
+            ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! }
+            : {}),
+          ...this.rt.host.snapshotSystemPrompt(tx, made, this.rt.sandboxes, projectNote, !sandbox),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
-          ...(codeFrom ? { code_from: codeFrom } : {}), ...keys,
+          ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),
+          // Keep the default marker for request ID comparisons and pin Uncensored's actual effort for delivery.
           ...(piDefault ? { default_reasoning: true } : {}),
+          ...(piDefault && providerId === "uncensored" ? { reasoning } : {}),
           ...(awaitingCore || this.children.isHeldStart(request.requestId ?? "") ? { awaiting_core: true } : {}),
         })),
         createdAt: Date.now(),
       }).run();
+      this.queue.saveSpeed(made, request.serviceTier ?? "default", tx);
       if (!fork) {
         projectInitialPrompt(tx, made.id);
         appendStartProgress(tx, made.id, [cloudStep(Boolean(sandbox))], "active", true);
@@ -251,7 +222,7 @@ export class CloudMessaging {
       });
     }
     if (created && sandbox) {
-      this.rt.sandboxes.firstWakeHints(thread.id, { ...(request.cloudTarget ? { target: request.cloudTarget } : {}), launch: request.origin, ...(request.launcherThreadId ? { launcher: request.launcherThreadId } : {}) });
+      this.rt.sandboxes.firstWakeHints(thread.id, { ...(request.cloudTarget ? { target: request.cloudTarget } : {}), ...(request.cloudEnvironmentId ? { environment_id: request.cloudEnvironmentId } : {}), launch: request.origin, ...(request.launcherThreadId ? { launcher: request.launcherThreadId } : {}), harness: thread.providerId });
     }
     this.rt.notify(thread.id, ["client/turn/requested", "system/thread-provisioning"]);
     void this.statusPreviews.selectOnboardingProject(project.id).catch(() => {});
@@ -272,13 +243,43 @@ export class CloudMessaging {
       saveBinding(this.rt.host.db, thread.id, { reasoning: reasoningLevel });
     } else if (reasoningLevel !== null) {
       const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-      try { validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, known ?? await this.rt.liveCapabilities(saved)); }
+      let capabilities = known ?? await this.rt.liveCapabilities(saved);
+      try { validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, capabilities); }
       catch (error) {
         if (!known || !(error instanceof ApiError)) throw error;
-        validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, await this.rt.liveCapabilities(saved));
+        validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, capabilities = await this.rt.liveCapabilities(saved));
       }
+      if (this.pickEffort(thread, saved, reasoningLevel, capabilities)) void this.hooks.deliver(thread.id).catch(() => {});
     }
     this.rt.host.setExecutionOverride({ threadId: thread.id, reasoningLevelOverride: reasoningLevel });
+  }
+
+  /** Core owns the thread's effort (`set_effort`), so turns it starts itself (wake-ups, child notices, other agents'
+   *  messages) run at the pick too. An older Core gets it with each message instead. */
+  private pickEffort(thread: Thread, saved: Binding, reasoning: string, capabilities: Capabilities): boolean {
+    // The shown effort can be another device's or the agent's, so going back to the last one told here counts too.
+    const told = reasoning === saved.reasoning && reasoning === this.queue.currentReasoning(thread.id, saved);
+    if (!saved.sessionId || told || !feature(capabilities, "set_effort")) return false;
+    this.pick(thread, reasoningLevelSchema.parse(reasoning));
+    return true;
+  }
+
+  /** Saves a model or effort pick here at once, and queues it for Core ahead of the next work. A newer pick replaces an
+   *  unsent one, and keeps its model and what the thread ran before both. */
+  private pick(thread: Thread, reasoning: ReasoningLevel, model?: string, idleSessionId?: string): string {
+    const { db } = this.rt.host, saved = binding(db, thread.id)!, id = randomUUID();
+    const waiting = commands(db, thread.id, "sending").filter((item) => item.command === "model" && !JSON.parse(item.input).service_tier);
+    const unsent = waiting[0] && modelPickSchema.parse(JSON.parse(waiting[0].input));
+    const before = unsent?.before ?? { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
+    db.transaction((tx) => {
+      for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
+      saveBinding(tx, thread.id, { ...(model ? { model } : {}), reasoning });
+      this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
+      this.queue.insertCommand(tx, thread, id, "model", { model: model ?? unsent?.model, reasoning, before, idleSessionId });
+    });
+    this.rt.notify(thread.id);
+    this.rt.host.notifyThread(thread.id, ["execution-options-changed"], { projectId: thread.projectId });
+    return id;
   }
 
   async switchesModels(coreUrl: string, harness: string, ask: () => Promise<Capabilities>): Promise<boolean> {
@@ -296,64 +297,94 @@ export class CloudMessaging {
   async changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved?.sessionId || thread.archivedAt || thread.deletedAt || this.rt.peek(thread.id)?.switching) return false;
-    await this.rt.requireOwnThread(saved);
-    const sandbox = sandboxThread(saved.coreUrl);
-    const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-    const asleep = sandbox !== null && !this.rt.sandboxes.isAwake(sandbox);
-    const live = async () => this.rt.capabilities(await this.rt.client(saved, false));
-    const catalog = checkIdleSession && !asleep ? await live() : known;
-    if (!catalog) return false;
-    const profile = harnessProfile(catalog, thread.providerId);
-    if (!profile?.set_model) return false;
-    if (checkIdleSession) {
-      if (!profile.idle_set_model) return false;
-      if (!profile.models?.some((item) => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
-      checkIdleSession();
-      const current = binding(this.rt.host.db, thread.id);
-      const entry = this.rt.peek(thread.id);
-      if (current?.sessionId !== saved.sessionId || entry?.switching || (entry?.activeSends ?? 0) > 0) {
-        throw new ApiError(409, "thread_changed", "The thread changed while checking the model. Try again when it is idle.");
+    const startedAt = Date.now();
+    const execution = sandboxThread(saved.coreUrl) ? "cloud_sandbox" : "cloud_vm";
+    let step = "capabilities";
+    let declinedByCore = false;
+    const capture = (outcome: "ok" | "failed", error?: unknown) => {
+      const ms = Math.max(0, Date.now() - startedAt);
+      const code = outcome === "failed" ? telemetryErrorCode(error) : null;
+      const message = error instanceof Error ? error.message : error ? String(error) : null;
+      if (outcome === "ok") {
+        this.rt.host.logger?.info({ threadId: thread.id, execution, provider: thread.providerId, inSession: true, ms }, "Cloud model switched in session");
+      } else {
+        this.rt.host.logger?.warn({ threadId: thread.id, execution, provider: thread.providerId, inSession: true, step, code, ms, err: error }, "Cloud model switch failed");
       }
-      if (current.model === model) return true;
-      if (current.model !== saved.model) throw new ApiError(409, "thread_changed", "Another model was selected. Try again.");
-    } else if (!asleep && !await this.switchesModels(saved.coreUrl, thread.providerId, live).catch(() => false)) return false;
-    const current = this.queue.currentReasoning(thread.id, saved);
-    const levels = reasoningLevels(thread.providerId, model, catalog) as ReasoningLevel[] | undefined;
-    const reasoning = reasoningLevelSchema.parse(reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current));
-    validateReasoning(thread.providerId, model, reasoning, catalog);
-    // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too. A newer
-    // pick replaces an unsent one, and keeps what the thread ran before both.
-    const waiting = commands(this.rt.host.db, thread.id).filter((item) => item.command === "model" && item.state === "sending");
-    const before = waiting[0] ? JSON.parse(waiting[0].input).before : { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
-    const id = randomUUID();
-    this.rt.host.db.transaction((tx) => {
-      for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
-      saveBinding(tx, thread.id, { model, reasoning });
-      this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
-      this.queue.insertCommand(tx, thread, id, "model", { model, reasoning, before, ...(checkIdleSession ? { idleSessionId: saved.sessionId } : {}) });
-    });
-    this.rt.notify(thread.id);
-    if (checkIdleSession && !asleep) {
-      // A dropped connection leaves a durable pick ahead of its prompt. A definitive refusal restores the previous model.
-      await this.hooks.deliver(thread.id).catch(() => {});
-      const state = command(this.rt.host.db, id)?.state;
-      if (!state || !["sending", "accepted", "completed"].includes(state)) throw new ApiError(409, "model_unavailable", "Core declined the model switch. Choose another model.");
-    } else if (!asleep) void this.hooks.deliver(thread.id).catch(() => {});
-    return true;
+      captureModelSwitch(this.rt.host.deps.telemetry, { execution, provider: thread.providerId, outcome, step: outcome === "failed" ? step : null, code, ms, message: outcome === "failed" ? message : null });
+    };
+    try {
+      await this.rt.requireOwnThread(saved);
+      const sandbox = sandboxThread(saved.coreUrl);
+      const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+      const asleep = sandbox !== null && !this.rt.sandboxes.isAwake(sandbox);
+      const live = async () => this.rt.capabilities(await this.rt.client(saved, false));
+      const needsModel = checkIdleSession && !cliSelectsModel(thread.providerId);
+      const cached = known && (!needsModel || harnessProfile(known, thread.providerId)?.models?.some(item => item.model === model));
+      const catalog = cached || asleep ? known : checkIdleSession ? await live() : await live().catch(() => null);
+      if (!catalog) return false;
+      const profile = harnessProfile(catalog, thread.providerId);
+      if (!profile?.set_model) return false;
+      step = "validate";
+      if (checkIdleSession) {
+        if (!profile.idle_set_model) return false;
+        if (needsModel && !profile.models?.some(item => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
+        checkIdleSession();
+        const current = binding(this.rt.host.db, thread.id);
+        const entry = this.rt.peek(thread.id);
+        if (current?.sessionId !== saved.sessionId || entry?.switching || (entry?.activeSends ?? 0) > 0) {
+          throw new ApiError(409, "thread_changed", "The thread changed while checking the model. Try again when it is idle.");
+        }
+        if (current.model === model) return true;
+        if (current.model !== saved.model) throw new ApiError(409, "thread_changed", "Another model was selected. Try again.");
+      }
+      const current = this.queue.currentReasoning(thread.id, saved);
+      const levels = reasoningLevels(thread.providerId, model, catalog) as ReasoningLevel[] | undefined;
+      const reasoning = reasoningLevelSchema.parse(reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current));
+      validateReasoning(thread.providerId, model, reasoning, catalog);
+      // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too.
+      const id = this.pick(thread, reasoning, model, checkIdleSession ? saved.sessionId : undefined);
+      if (checkIdleSession && !asleep) {
+        step = "set_model";
+        // A dropped connection leaves a durable pick ahead of its prompt. A definitive refusal restores the previous model.
+        await this.hooks.deliver(thread.id).catch(() => {});
+        const state = command(this.rt.host.db, id)?.state;
+        if (!state || !["sending", "accepted", "completed"].includes(state)) {
+          declinedByCore = state === "failed";
+          throw new ApiError(409, "model_unavailable", "Core declined the model switch. Choose another model.");
+        }
+      } else if (!asleep) void this.hooks.deliver(thread.id).catch(() => {});
+      capture("ok");
+      return true;
+    } catch (error) {
+      if (!declinedByCore) capture("failed", error);
+      throw error;
+    }
   }
 
-  /** Core didn't take a model pick (`model` command): the thread shows the model it still runs. */
-  keepModel(threadId: string, pick: Command): void {
-    const { before, idleSessionId } = modelPickSchema.parse(JSON.parse(pick.input));
+  /** Core didn't take a pick (`model` command): the thread shows what it still runs. A running Core too old for an
+   *  effort alone (422) gets it with each message instead, so that pick stays. */
+  keepModel(threadId: string, pick: Command, error?: unknown): void {
+    const { before, idleSessionId, model } = modelPickSchema.parse(JSON.parse(pick.input));
+    // A speed Core didn't take goes with each message instead.
+    if (!before) return void saveCommandState(this.rt.host.db, threadId, pick.id, "failed");
+    const tooOld = !model && error instanceof CloudroomError && error.status === 422;
     if (command(this.rt.host.db, pick.id)?.state !== "sending") return;
     this.rt.host.db.transaction((tx) => {
       saveCommandState(tx, threadId, pick.id, "failed");
       if (idleSessionId && binding(tx, threadId)?.sessionId !== idleSessionId) return;
-      saveBinding(tx, threadId, { model: before.model, reasoning: before.reasoning });
-      this.rt.host.setExecutionOverride({ threadId, reasoningLevelOverride: before.override }, tx);
+      saveBinding(tx, threadId, { ...(model ? { model: before.model } : {}), reasoning: before.reasoning });
+      if (!tooOld) this.rt.host.setExecutionOverride({ threadId, reasoningLevelOverride: before.override }, tx);
     });
-    this.rt.host.logger?.warn({ threadId }, "Cloud model pick not taken; the thread keeps its model");
-    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: this.rt.host.getThread(threadId)?.projectId });
+    const thread = this.rt.host.getThread(threadId);
+    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: thread?.projectId });
+    if (!model) return;
+    const saved = binding(this.rt.host.db, threadId);
+    const execution = sandboxThread(saved?.coreUrl ?? "") ? "cloud_sandbox" : "cloud_vm";
+    const provider = thread?.providerId ?? "unknown";
+    const code = error ? telemetryErrorCode(error) : "model_not_taken";
+    const message = error instanceof Error ? error.message : error ? String(error) : "Cloud model pick not taken";
+    this.rt.host.logger?.warn({ threadId, execution, provider, step: "set_model", code, err: error }, "Cloud model pick not taken; the thread keeps its model");
+    captureModelSwitch(this.rt.host.deps.telemetry, { execution, provider, outcome: "failed", step: "set_model", code, ms: Math.max(0, Date.now() - pick.createdAt), message });
   }
 
   /** Check the Mac's saved command before replaying a send whose reply was lost. */
@@ -369,34 +400,37 @@ export class CloudMessaging {
     if (!["sending", "accepted", "running", "delivered", "completed", "interrupted"].includes(stored.state)) {
       throw new ApiError(409, "cloudroom_command_failed", "Check the conversation before sending this message again.");
     }
-    const queued = this.queue.queue(threadId).find((item) => item.id === id);
+    const queued = this.queue.queue(threadId, thread.providerId).find((item) => item.id === id);
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
-  async send(thread: Thread, payload: SendMessageRequest): Promise<SendMessageResponse> {
+  async send(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
     const entry = this.rt.state(thread.id);
-    if (entry.switching) throw new ApiError(409, "thread_busy", "This thread is switching agents. Send again in a moment.");
+    if (entry.switching) throw new ApiError(409, "thread_busy", this.rt.host.busyMessage(thread.id) ?? "This thread is switching agents. Send again in a moment.");
     entry.activeSends += 1;
-    try { return await this.sendNow(thread, payload); }
+    try { return await this.sendNow(thread, payload, options); }
     finally { entry.activeSends = Math.max(0, entry.activeSends - 1); }
   }
 
-  private async sendNow(thread: Thread, payload: SendMessageRequest): Promise<SendMessageResponse> {
+  private async sendNow(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud thread has no core binding; native execution is blocked");
     await this.rt.requireOwnThread(saved);
-    if (!saved.sessionId && command(this.rt.host.db, `first_${thread.id}`)?.state === "failed") {
+    await requireSignedIn(this.rt, saved);
+    if (isFailedStart(this.rt.host.db, thread.id, saved)) {
       throw new ApiError(409, "cloudroom_start_failed", "Retry the rejected cloud start before sending more messages. Your original prompt is saved.");
     }
     if (thread.archivedAt || thread.deletedAt) throw new ApiError(409, "thread_not_writable", "Thread is archived or deleted");
     if (payload.sendAt || payload.pluginSubmission) throw new ApiError(409, "cloudroom_unsupported", "Cloud follow-ups use the core queue. Scheduling is not enabled.");
+    if (payload.hardQueue && (isStandaloneBuiltinCompactCommand(payload.input) || isStandaloneBuiltinClearCommand(payload.input))) {
+      throw new ApiError(409, "cloudroom_unsupported", "Hard Queue needs a prompt. Cloud commands run immediately.");
+    }
     if (isStandaloneBuiltinCompactCommand(payload.input)) { await this.compact(thread); return { ok: true, delivery: "sent" }; }
+    if (isStandaloneBuiltinClearCommand(payload.input)) { await this.clearContext(thread); return { ok: true, delivery: "sent" }; }
     if (payload.model && payload.model !== saved.model) {
       throw new ApiError(409, "cloudroom_launch_settings", `This Cloud thread now runs ${saved.model}. Send again with that model, or to use ${payload.model}, switch first in the model picker or with \`room-cli thread update ${thread.id} --model ${payload.model}\`.`);
     }
-    const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
-      .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const id = await this.rt.requestId(thread.id, payload.requestId);
     const steer = (payload.mode === "steer" || payload.mode === "steer-if-active") && thread.status === "active" && saved.turnId && !unstartedTurn(this.rt.host.db, thread.id);
     const previous = command(this.rt.host.db, id);
@@ -405,6 +439,7 @@ export class CloudMessaging {
       ? this.rt.host.leadingAgentOnlyInput(z.array(promptInputSchema).catch([]).parse(JSON.parse(previous.input).content))
       : this.rt.host.deferredFirstTurnContext(thread)?.input ?? [];
     if (seed.length && payload.input[0]?.visibility !== "agent-only") payload = { ...payload, input: [...seed, ...payload.input] };
+    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input) };
     const reasoning = payload.reasoningLevel ?? (previous ? commandReasoning(previous.input) ?? saved.reasoning : this.queue.currentReasoning(thread.id, saved));
     // live() runs before this send saves anything: say whether the message is saved (maybe by an overlapping attempt
     // with the same request ID while this one waited), so it isn't sent twice.
@@ -429,31 +464,38 @@ export class CloudMessaging {
       parsed = followUpPayload(thread.providerId, saved, payload, validated, capabilities = await live());
     }
     if (steer) {
-      this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}) });
+      this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}), ...(payload.fromComposer === true && !payload.senderThreadId ? { interrupt: true } : {}) });
       await this.hooks.deliver(thread.id);
       return { ok: true, delivery: "sent" };
     }
+    if (!previous) this.pickEffort(thread, saved, reasoning, capabilities);
+    // Your speed is the thread's, so it stays off the message. Another agent's is only for its own message.
+    if (!previous && !payload.senderThreadId) this.queue.saveSpeed(thread, payload.serviceTier);
+    const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
+      .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const stored = {
       ...parsed,
+      ...(payload.hardQueue ? { hard_queue: true } : {}),
       ...(pendingModel && JSON.parse(pendingModel.input).idleSessionId ? { modelPickId: pendingModel.id } : {}),
-      ...(reasoning !== saved.reasoning ? { reasoning } : {}),
-      ...(payload.serviceTier && payload.serviceTier !== "default" ? { service_tier: payload.serviceTier } : {}),
+      ...(reasoning !== saved.reasoning || pendingModel || (thread.providerId === "uncensored" && capabilities.prompt_reasoning && !feature(capabilities, "set_effort")) ? { reasoning } : {}),
+      ...(payload.senderThreadId && payload.serviceTier ? { service_tier: payload.serviceTier } : {}),
       ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}),
     };
     if (previous) {
       if (!sameStoredPrompt(previous, thread.id, stored, reasoning, saved.reasoning)) throw new ApiError(409, "request_conflict", "Request ID was already used with different content");
     } else {
-      const jumpQueue = saved.queuePaused && this.queue.queue(thread.id).length > 0 && feature(capabilities, "queue_reorder");
+      // Hard Queue waits behind the rest and never lifts a Stop, so the stopped messages stay stopped.
+      const jumpQueue = saved.queuePaused && !payload.hardQueue && this.queue.queue(thread.id, thread.providerId).length > 0 && feature(capabilities, "queue_reorder");
       if (thread.status === "error" && saved.sessionId) this.queue.enqueue(thread.id, randomUUID(), "resume", saved.queuePaused ? { keep_paused: true } : {});
       this.queue.enqueue(thread.id, id, "prompt", stored);
       if (jumpQueue) this.queue.enqueue(thread.id, randomUUID(), "reorder", { order: [id] });
-      if (saved.queuePaused) this.queue.enqueue(thread.id, randomUUID(), "resume", {});
+      if (saved.queuePaused && !payload.hardQueue) this.queue.enqueue(thread.id, randomUUID(), "resume", {});
       const sticky = this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride;
       if (payload.reasoningLevel && sticky && sticky !== payload.reasoningLevel) this.rt.host.setExecutionOverride({ threadId: thread.id, reasoningLevelOverride: payload.reasoningLevel });
       if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, thread.id, id))) this.rt.notify(thread.id, ["client/turn/requested"]);
     }
     const delivery = this.hooks.deliver(thread.id);
-    const shown = this.queue.queue(thread.id).find((item) => item.id === id);
+    const shown = this.queue.queue(thread.id, thread.providerId).find((item) => item.id === id);
     if (shown || (thread.status !== "error" && (!previous || binding(this.rt.host.db, thread.id)?.turnId === id))) {
       void delivery.catch(() => {});
       return shown ? { ok: true, delivery: "queued", queuedMessage: shown } : { ok: true, delivery: "sent" };
@@ -463,16 +505,17 @@ export class CloudMessaging {
     if (state && ["failed", "unknown", "unknown_after_restart"].includes(state)) {
       throw new ApiError(409, "cloudroom_command_failed", "The core reports failed or uncertain execution. Check the conversation before submitting again.");
     }
-    const queued = this.queue.queue(thread.id).find((item) => item.id === id);
+    const queued = this.queue.queue(thread.id, thread.providerId).find((item) => item.id === id);
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
   /** `offline`: a stop the website refuses to wake the sandbox for still stops, without it (#553). One that can't reach
    *  the sandbox (no answer, a time-out, a website 5xx) is saved and goes out once it can, only for its turn (#1699). */
-  async control(threadId: string, action: "stop" | "resume", offline = true): Promise<void> {
+  async control(threadId: string, action: "stop" | "resume", offline = true, sendNow?: string): Promise<void> {
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
     if (action === "stop" && this.rt.host.getThread(threadId)?.archivedAt) return;
+    if (action === "stop") cancelUnsentCompact(this.rt, threadId);
     const wake = action === "resume" || unsentWork(this.rt.host.db, threadId) || (!saved.queuePaused && queuedPrompts(this.rt.host.db, threadId).length > 0);
     const holds = action === "stop" && offline && Boolean(saved.sessionId);
     // Work saved before this Stop that never reached Core is cancelled, so it can't run once the sandbox is back, and the
@@ -492,7 +535,7 @@ export class CloudMessaging {
     });
     // The sandbox may still run the agent, so this says the stop is saved, never that it stopped.
     const pending = () => new ApiError(503, "cloudroom_stop_pending", "Couldn't reach this thread's cloud sandbox, so its agent may still be running. Stop is saved and goes out once the sandbox is reachable; messages it hadn't received yet won't be sent.");
-    try { await this.rt.client(saved, wake, undefined, true); }
+    try { await this.rt.client(saved, wake, undefined, true, action !== "stop"); }
     catch (error) {
       if (error instanceof SandboxAsleep) return this.hooks.asleep(threadId);
       // The website refused the wake before starting the sandbox (out of credits, a plan limit, Free's daily budget), so
@@ -512,8 +555,11 @@ export class CloudMessaging {
       if (error instanceof ApiError) throw error;
       throw new ApiError(503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", publicError(error));
     }
+    // A Goal Core turns away while its agent starts or wakes goes out first, again and again, holding this Stop back for
+    // up to 10 minutes (#2628). Like work a held Stop cancels, an unsent one that would run the agent goes.
+    if (action === "stop") for (const item of commands(this.rt.host.db, threadId, "sending")) if (item.command === "goal" && startsWork(item)) saveCommandState(this.rt.host.db, threadId, item.id, "cancelled");
     const id = randomUUID();
-    this.queue.enqueue(threadId, id, action, {});
+    this.queue.enqueue(threadId, id, action, sendNow ? { send_now: sendNow } : {});
     await this.hooks.deliver(threadId).catch((error: unknown) => {
       // Core didn't answer: the saved stop is retried as before.
       if (!holds || !(error instanceof ApiError) || !noAnswer(error.cause) || command(this.rt.host.db, id)?.state !== "sending") throw error;
@@ -523,33 +569,9 @@ export class CloudMessaging {
   }
 
   /** A newer Core (`compact_after_turn`) compacts a busy thread once its turn ends, then sends `then`, saying how it went. */
-  async compact(thread: Thread, then?: string) {
-    if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Compaction is disabled until Teleport finishes.");
-    const saved = binding(this.rt.host.db, thread.id);
-    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
-    await this.rt.requireOwnThread(saved);
-    if (!["idle", "error", "active"].includes(thread.status)) throw new ApiError(409, "invalid_request", `Context can't be compacted while the thread is ${thread.status}.`);
-    const capabilities = await this.rt.capabilities(await this.rt.client(saved));
-    if (!feature(capabilities, "compact") || harnessProfile(capabilities, thread.providerId)?.compact === false) throw new ApiError(409, "cloudroom_unsupported", "Cloud compaction is not enabled for this harness.");
-    if (!feature(capabilities, "compact_after_turn")) {
-      if (thread.status === "active") throw new ApiError(409, "cloudroom_update", "Update the cloud core to compact a thread while it works. Until then, compact it once it is idle.");
-      if (then) throw new ApiError(409, "cloudroom_update", "Update the cloud core to send a follow-up after compaction, or use --no-then.");
-    }
-    this.queue.enqueue(thread.id, randomUUID(), "compact", then ? { then } : {});
-    await this.hooks.deliverWhenAwake(thread.id);
-  }
-
-  /** Goal controls work the same as Local (ADR 0137): pause, resume, replace the objective, or clear. */
-  async goal(thread: Thread, goal: { status?: "active" | "paused"; objective?: string; clear?: boolean }) {
-    const saved = binding(this.rt.host.db, thread.id);
-    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
-    const capabilities = await this.rt.capabilities(await this.rt.client(saved));
-    if (!feature(capabilities, "goal") || harnessProfile(capabilities, thread.providerId)?.goal !== true) {
-      throw new ApiError(409, "cloudroom_unsupported", `Cloud Goal controls need a Codex thread and an updated cloud core (this thread runs ${thread.providerId}).`);
-    }
-    this.queue.enqueue(thread.id, randomUUID(), "goal", goal);
-    await this.hooks.deliverWhenAwake(thread.id);
-  }
+  compact(thread: Thread, then?: string) { return compact(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread, then); }
+  clearContext(thread: Thread) { return clearContext(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread); }
+  goal(thread: Thread, goal: CloudGoal) { return setGoal(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread, goal); }
 
   async editMessage(thread: Thread, payload: EditMessageRequest): Promise<EditMessageResponse> {
     let saved = binding(this.rt.host.db, thread.id);
@@ -558,17 +580,22 @@ export class CloudMessaging {
     const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     const capabilities = known && harnessProfile(known, thread.providerId) && editable(known) ? known : await this.rt.liveCapabilities(saved);
     if (!editable(capabilities)) throw new ApiError(409, "cloudroom_unsupported", "Cloud message editing is not enabled for this harness.");
-    const parsed = promptPayload(payload.input, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const tag = await this.rt.me(), rewindId = appRequestId(tag, `rewind_${payload.operationId}`), promptId = appRequestId(tag, `edit_${payload.operationId}`);
-    const replacement = { request_id: promptId, ...parsed, reasoning: payload.reasoningLevel ?? saved.reasoning, service_tier: payload.serviceTier ?? "default" };
     const previous = command(this.rt.host.db, rewindId);
+    const original = previous && JSON.parse(previous.input);
+    const history = previous ? [] : commands(this.rt.host.db, thread.id);
+    const reasoning = payload.reasoningLevel ?? (thread.providerId === "uncensored"
+      ? original?.replacement?.reasoning ?? this.queue.currentReasoning(thread.id, saved, this.queue.prompts(thread.id, history))
+      : saved.reasoning);
+    const replacement = { request_id: promptId, ...parsed, reasoning, service_tier: payload.serviceTier ?? getThreadSpeed(this.rt.host.db, thread.id) ?? "default" };
     if (previous) {
-      const original = JSON.parse(previous.input);
       if (previous.threadId !== thread.id || original.expected_request_sequence !== payload.expectedRequestSequence || JSON.stringify(original.replacement) !== JSON.stringify(replacement)) {
         throw new ApiError(409, "request_conflict", "This edit operation ID belongs to another edit");
       }
     } else {
-      if (this.queue.queue(thread.id).length) throw new ApiError(409, "invalid_request", "Send or remove queued messages before editing a message");
+      if (queuedPrompts(this.rt.host.db, thread.id, history).length) throw new ApiError(409, "invalid_request", "Send or remove queued messages before editing a message");
       const status = () => this.rt.host.getThread(thread.id)?.status;
       const quiet = () => status() === "idle" || status() === "error";
       if (status() === "active" || status() === "stopping") {
@@ -602,31 +629,62 @@ export class CloudMessaging {
     this.holdRejectedStart(threadId);
     const saved = binding(this.rt.host.db, threadId);
     const thread = this.rt.host.getThread(threadId);
-    const first = command(this.rt.host.db, `first_${threadId}`)?.state;
-    if (saved && !saved.sessionId && (first === "sending" || first === "accepted")) return;
-    if (!saved || !thread || thread.archivedAt || thread.deletedAt || saved.sessionId || first !== "failed") {
+    const latest = initialPromptCommand(this.rt.host.db, threadId);
+    if (saved && !saved.nativeId && (latest?.state === "sending" || latest?.state === "accepted")) return;
+    if (!saved || !thread || thread.archivedAt || thread.deletedAt || !isFailedStart(this.rt.host.db, threadId, saved)) {
       throw new ApiError(409, "cloudroom_retry", "Only a rejected cloud start can be retried here.");
     }
-    const client = await this.rt.client(saved);
-    const capabilities = await this.rt.capabilities(client);
     const harness = thread.providerId;
     if (!isCloudProvider(harness)) throw new ApiError(400, "cloudroom_harness", "Unsupported cloud harness.");
-    validateReasoning(harness, coreModel(harness, saved.model, capabilities).model, saved.reasoning, capabilities);
-    if (harness === "codex" && sandboxThread(saved.coreUrl) && authRequiredMessages.has(saved.error ?? "")) {
+    await this.rt.requireOwnThread(saved);
+    const sandbox = sandboxThread(saved.coreUrl);
+    const opencodeAuthFailure = /opencode auth login|OpenCode can't use|unavailable in Cloud|Authentication required|Invalid credential|API key has expired/i.test(saved.error ?? "");
+    if (harness === "acp-opencode" && sandbox && opencodeAuthFailure && await copyLogins(this.rt.host.deps) === true && !(await this.auth.devProdSyncBlocked())) {
+      await this.rt.sandboxes.copyMacOpencode(threadId).catch((error) => this.rt.host.warn("OpenCode's login could not be copied to the cloud sandbox", error, { threadId }));
+    }
+    const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+    let caps = known && harnessProfile(known, harness) ? known : await this.rt.liveCapabilities(saved);
+    const check = () => validateReasoning(harness, coreModel(harness, saved.model, caps).model, this.queue.retryReasoning(harness, saved, caps), caps);
+    try { check(); }
+    catch (e) { if (caps !== known || !(e instanceof ApiError)) throw e; caps = await this.rt.liveCapabilities(saved); check(); }
+    if (harness === "codex" && sandbox && authRequiredMessages.has(saved.error ?? "")) {
       await this.rt.sandboxes.refreshCodex(threadId).catch((error) => this.rt.host.warn("Cloud Codex login could not be refreshed before the retry", error, { threadId }));
     }
     // A retry can start from the sign-in resume and a click at once; only the first one past the awaits sends.
-    if (command(this.rt.host.db, `first_${threadId}`)?.state !== "failed") return;
+    const current = binding(this.rt.host.db, threadId);
+    const currentInitial = initialPromptCommand(this.rt.host.db, threadId);
+    if (!current || !currentInitial || !isFailedStart(this.rt.host.db, threadId, current)) return;
+    const repair = harness === "uncensored" ? { reasoning: this.queue.retryReasoning(harness, current, caps) } : {};
+    // The user's Retry re-checks a missing VPS container or archived fork source once, as the Reconnect button does.
+    if (sandbox) this.rt.sandboxes.retryNow(sandbox);
+    const forkSource = !current.sessionId ? cloudForkOf(currentInitial.input)?.source_thread_id : undefined;
+    const forkSandbox = forkSource ? sandboxThread(binding(this.rt.host.db, forkSource)?.coreUrl ?? "") ?? forkSource : undefined;
+    if (forkSandbox) this.rt.sandboxes.retryNow(forkSandbox);
+    this.rt.resetStartClocks(threadId);
     this.rt.host.db.transaction((tx) => {
-      saveCommandState(tx, threadId, `first_${threadId}`, "sending");
-      saveBinding(tx, threadId, { error: null });
+      if (!current.sessionId) {
+        saveCommandState(tx, threadId, `first_${threadId}`, "sending");
+        saveBinding(tx, threadId, { error: null, ...repair });
+      } else {
+        const { workspaceContext: _stale, ...rest } = JSON.parse(currentInitial.input) as Record<string, unknown>;
+        const now = Date.now();
+        saveCommandState(tx, threadId, currentInitial.id, "cancelled");
+        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "resume", input: "{}", createdAt: now }).run();
+        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "prompt", input: JSON.stringify({ ...rest, ...repair, retry_of_first: true }), createdAt: now + 1 }).run();
+        saveBinding(tx, threadId, { error: null, turnId: null, queuePaused: false, ...repair });
+      }
       saveStatus(tx, threadId, "pending");
-      appendStartProgress(tx, threadId, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true);
+      // Only a start with no session yet gets a provisioning block: ensureSession() is what closes it.
+      if (!current.sessionId) appendStartProgress(tx, threadId, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true);
     });
     this.rt.notify(threadId, ["system/thread-provisioning"]);
     this.hooks.start();
-    await this.hooks.deliver(threadId);
+    // A cold sandbox still listing its models (#3783) leaves the retry queued, not failed: thread status shows any cutoff.
+    await this.hooks.deliver(threadId).catch((error: unknown) => { if (!(error instanceof ApiError && error.body.code === "model_catalog_unavailable" && !binding(this.rt.host.db, threadId)?.error)) throw error; });
   }
+
+  /** The Hermes login row's retry (ADR 20261109); see hermes-retry.ts. */
+  retryHermes(threadId: string): Promise<void> { return retryHermes(this.rt, this.queue, this.hooks.deliver, (id) => this.retryStart(id), threadId); }
 
   failStart(threadId: string, message: string, cause?: unknown, step = "start"): void {
     // The raw cause (say, a vendor's 404 text) and how long after its creation the start failed, for late notices (#1076).
@@ -639,6 +697,7 @@ export class CloudMessaging {
       saveStatus(tx, threadId, "error");
       appendStartProgress(tx, threadId, [{ key: "error", text: message, status: "failed" }], "failed");
     });
+    releaseForkThread(this.rt, threadId);
     this.rt.notify(threadId, ["system/thread-provisioning"]);
     void this.children.noticeCloudParent(threadId, "not_started", "start", message).catch((error: unknown) => this.rt.host.warn("A child report could not be sent", error, { threadId }));
     // A Local parent hears it too, say a Codex usage limit (#2513).

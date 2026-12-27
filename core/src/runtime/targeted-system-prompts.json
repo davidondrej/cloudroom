@@ -1,0 +1,9 @@
+[
+  {
+    "id": "codex-prefer-code-over-imagegen",
+    "harnesses": ["codex"],
+    "rules": [
+      "For deterministic image edits (padding, centering, cropping, resizing, borders, highlights, or anything that must keep original pixels exact), write a small script instead of using the `imagegen` skill or `image_gen` tool. Use image generation only for new or AI-transformed visuals."
+    ]
+  }
+]

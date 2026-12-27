@@ -1,96 +1,62 @@
 import { useCallback, useEffect, useMemo, type RefObject } from "react";
-import { appToast } from "@/components/ui/app-toast";
-import { useVoiceInput } from "@/hooks/useVoiceInput";
 import {
-  getPromptDraftAccessor,
-  type PromptDraftScope,
-} from "@/hooks/usePromptDraftStorage";
-import { transcribeVoiceInput } from "@/lib/api";
+  HOME_VOICE_TARGET,
+  putVoiceText,
+  saveVoiceText,
+  type PromptVoiceTarget,
+} from "@/hooks/useUnsentVoice";
+import {
+  useVoiceInput,
+  type TranscriptDelivery,
+} from "@/hooks/useVoiceInput";
+import { useLatestRef } from "@/hooks/useLatestRef";
+import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
+import { recordFeatureUse, type FeatureUsageExecution } from "@/lib/feature-usage";
 import type { PromptBoxHandle, PromptVoiceConfig } from "./PromptBoxInternal";
-
-/** The draft a voice recording belongs to. Its text lands there even after the user leaves. */
-export interface PromptVoiceTarget {
-  draftScope: PromptDraftScope;
-  /** Shown in the toast when the text lands while the user is elsewhere, e.g. the thread title. */
-  label?: string;
-  /**
-   * Sends that draft and resolves true once it is sent or queued.
-   * Must read the stored draft when called: it can run after the composer is gone.
-   */
-  send?: () => Promise<boolean>;
-}
-
-async function requestVoiceTranscription({
-  file,
-  promptContext,
-  signal,
-  clientId,
-}: {
-  file: File;
-  promptContext?: string;
-  signal?: AbortSignal;
-  clientId?: string;
-}): Promise<string> {
-  const transcription = await transcribeVoiceInput(
-    file,
-    promptContext,
-    signal,
-    clientId,
-  );
-  return transcription.text;
-}
-
-function createVoiceAbortError(): DOMException {
-  return new DOMException("Voice transcription was cancelled", "AbortError");
-}
-
-/** Sends the draft if asked, then says honestly where the text ended up. */
-async function reportBackgroundDelivery(
-  target: PromptVoiceTarget,
-  submit: boolean,
-): Promise<void> {
-  const sent =
-    submit && target.send ? await target.send().catch(() => false) : false;
-  const description = target.label ? { description: target.label } : {};
-  if (sent) appToast.success("Voice message sent", description);
-  else appToast.message("Voice text saved to draft", description);
-}
-
-/** Adds the text to the end of a stored draft, the way it would have been typed. */
-function appendToDraft(scope: PromptDraftScope, text: string): void {
-  const draft = getPromptDraftAccessor(scope);
-  const current = draft.getCurrent();
-  const separator = current.text === "" || /\s$/.test(current.text) ? "" : " ";
-  draft.setDraft({ ...current, text: current.text + separator + text });
-}
 
 export function usePromptVoice(
   promptBoxRef: RefObject<PromptBoxHandle | null>,
-  target?: PromptVoiceTarget,
+  target: PromptVoiceTarget = HOME_VOICE_TARGET,
+  telemetryExecution: FeatureUsageExecution = "local",
 ): PromptVoiceConfig {
-  const draftKey = target
-    ? getPromptDraftAccessor(target.draftScope).storageKey
-    : null;
+  const { draftScope, label } = target;
+  const draftKey = getPromptDraftAccessor(draftScope).storageKey;
+  const latest = useLatestRef({ draftKey, send: target.send });
 
-  // Captured per recording by useVoiceInput, so `target` is the draft that recording belongs to.
-  const onTranscript = useCallback(
-    (text: string, { submit, shown }: { submit: boolean; shown: boolean }) => {
-      const promptBox = promptBoxRef.current;
-      if (shown && promptBox) {
-        promptBox.insertTextAtCursor(text);
-        if (submit) promptBox.submit();
+  // Kept with each recording by useVoiceInput, so `target` is the chat that recording belongs to.
+  const onTranscript = useCallback<TranscriptDelivery>(
+    async (text, { submit, retry, replace, signal, isShown, finish }) => {
+      // Only the recording this box waits for may fade its voice bar; another may be recording now.
+      if (!retry && isShown()) {
+        await promptBoxRef.current?.playVoiceCompletionTransition();
+        if (signal.aborted) return;
+      }
+      finish();
+      recordFeatureUse("voice", telemetryExecution);
+      // A retry can come much later: by now the chat may have loaded, or its model changed.
+      const { send } = latest.current.draftKey === draftKey ? latest.current : target;
+      const promptBox = isShown() ? promptBoxRef.current : null;
+      if (!promptBox) {
+        await saveVoiceText({ ...target, send }, text, {
+          submit,
+          ...(replace === undefined ? {} : { replace }),
+        });
         return;
       }
-      if (!target) {
-        // Throwing keeps the audio and offers Retry and Download.
-        throw new Error(
-          "The message box closed before transcription finished.",
-        );
+      // Only the first try takes the cursor. A later one goes at the end, so it never lands in the middle of
+      // what the user is typing, or replaces text they selected (#2896).
+      if (!retry || target.inline) {
+        promptBox.insertTextAtCursor(text, { atEnd: retry });
+      } else {
+        putVoiceText(target.draftScope, text, replace);
       }
-      appendToDraft(target.draftScope, text);
-      void reportBackgroundDelivery(target, submit);
+      // An inline edit has no stored draft to compare, so a retry can't tell if the user is still typing.
+      if (!submit || (retry && target.inline)) return;
+      // The box ignores a submit while it checks for open questions, as it does right when the network is back.
+      if (retry && send) await send().catch(() => false);
+      else promptBox.submit();
     },
-    [promptBoxRef, target],
+    [draftKey, latest, promptBoxRef, target, telemetryExecution],
   );
 
   const getPromptContext = useCallback(
@@ -98,29 +64,15 @@ export function usePromptVoice(
     [promptBoxRef],
   );
 
-  const transcribeAfterCompletionTransition = useCallback(
-    async (
-      args: Parameters<typeof requestVoiceTranscription>[0] & {
-        isShown?: () => boolean;
-      },
-    ) => {
-      const text = await requestVoiceTranscription(args);
-      // Only the recording this box shows may fade its voice bar; another may be recording now.
-      if (args.isShown?.()) {
-        await promptBoxRef.current?.playVoiceCompletionTransition();
-      }
-      if (args.signal?.aborted) {
-        throw createVoiceAbortError();
-      }
-      return text;
-    },
-    [promptBoxRef],
+  const recordingMeta = useMemo(
+    () => ({ draftScope, ...(label ? { label } : {}) }),
+    [draftScope, label],
   );
 
   const voiceInput = useVoiceInput({
     onTranscript,
-    onTranscribe: transcribeAfterCompletionTransition,
     getPromptContext,
+    recordingMeta,
   });
 
   // The composer stays mounted when the user opens another thread. Hand the old recording off so
@@ -137,6 +89,8 @@ export function usePromptVoice(
       state: voiceInput.state,
       isSupported: voiceInput.isSupported,
       stream: voiceInput.stream,
+      liveText: voiceInput.liveText,
+      draftScope,
       start: voiceInput.start,
       stop,
       stopAndSend,
@@ -146,6 +100,8 @@ export function usePromptVoice(
       voiceInput.state,
       voiceInput.isSupported,
       voiceInput.stream,
+      voiceInput.liveText,
+      draftScope,
       voiceInput.start,
       stop,
       stopAndSend,

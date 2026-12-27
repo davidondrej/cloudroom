@@ -39,7 +39,7 @@ function readPackageVersion(packageJsonText, label) {
  */
 function readBuildCommit(env) {
   const injected =
-    env.BB_DESKTOP_COMMIT?.trim() ?? env.GITHUB_SHA?.trim() ?? "";
+    env.ROOM_DESKTOP_COMMIT?.trim() ?? env.GITHUB_SHA?.trim() ?? "";
   if (injected.length > 0) {
     return injected;
   }
@@ -55,7 +55,7 @@ function readBuildCommit(env) {
 }
 
 function readBuildDate(env) {
-  const injected = env.BB_DESKTOP_BUILD_DATE?.trim() ?? "";
+  const injected = env.ROOM_DESKTOP_BUILD_DATE?.trim() ?? "";
   if (injected.length > 0) {
     return injected;
   }
@@ -78,16 +78,16 @@ const desktopBuildDate = readBuildDate(process.env);
 const commonOptions = {
   bundle: true,
   define: {
-    "process.env.BB_DESKTOP_BUILD_DATE": JSON.stringify(desktopBuildDate),
-    "process.env.BB_DESKTOP_COMMIT": JSON.stringify(desktopCommit),
-    "process.env.BB_DESKTOP_PLUGIN_SDK_VERSION":
+    "process.env.ROOM_DESKTOP_BUILD_DATE": JSON.stringify(desktopBuildDate),
+    "process.env.ROOM_DESKTOP_COMMIT": JSON.stringify(desktopCommit),
+    "process.env.ROOM_DESKTOP_PLUGIN_SDK_VERSION":
       JSON.stringify(pluginSdkVersion),
-    "process.env.BB_DESKTOP_RELEASE_CHANNEL": JSON.stringify(
+    "process.env.ROOM_DESKTOP_RELEASE_CHANNEL": JSON.stringify(
       desktopReleaseChannel,
     ),
-    "process.env.BB_DESKTOP_VERSION": JSON.stringify(desktopVersion),
-    "process.env.BB_DESKTOP_UPDATE_BASE_URL": JSON.stringify(
-      process.env.BB_DESKTOP_UPDATE_BASE_URL?.trim() ?? "",
+    "process.env.ROOM_DESKTOP_VERSION": JSON.stringify(desktopVersion),
+    "process.env.ROOM_DESKTOP_UPDATE_BASE_URL": JSON.stringify(
+      process.env.ROOM_DESKTOP_UPDATE_BASE_URL?.trim() ?? "",
     ),
   },
   legalComments: "none",
@@ -137,7 +137,7 @@ await Promise.all([
   build({
     ...commonOptions,
     entryPoints: [resolve(packageRoot, "src", "launcher-bridge.ts")],
-    external: ["bb-app", "bb-app/*"],
+    external: ["room-runtime", "room-runtime/*"],
     format: "esm",
     outfile: resolve(distDir, "launcher-bridge.mjs"),
   }),

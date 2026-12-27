@@ -1,11 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import {
-  parseStoredThreadEvent,
-  parseThreadEventRow,
-} from "../src/stored-thread-event.js";
-import { threadScope, turnScope } from "../src/thread-event-scope.js";
-import { systemThreadInterruptedEventDataSchema } from "../src/thread-events.js";
+import { parseStoredThreadEvent, parseThreadEventRow } from "../src/event-rows.js";
+import { threadScope, turnScope } from "../src/events.js";
+import { systemThreadInterruptedEventDataSchema } from "../src/event-data.js";
 
 describe("parseStoredThreadEvent", () => {
   it("rejects assistant deltas without an itemId", () => {

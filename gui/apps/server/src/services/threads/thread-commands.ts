@@ -1,4 +1,4 @@
-import { environments, events, getEnvironment, getThread, threads } from "@cloudroom/db";
+import { environments, events, getAppSettings, getEnvironment, getThread, threads } from "@cloudroom/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   PromptInput,
@@ -17,9 +17,11 @@ import {
   type ThreadStopIntent,
   type TurnSubmitTarget,
 } from "@cloudroom/host-daemon-contract";
+import { ensureLocalEngineForModel } from "@cloudroom/process-utils/local-models";
 import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import { ApiError } from "../../errors.js";
+import { cloudroom } from "../cloudroom/commands.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   countThreadStartsSent,
@@ -43,7 +45,10 @@ import {
 } from "./thread-execution-plan.js";
 import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
-import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
+import {
+  getStickyPlanTurnId,
+  resolveProviderPlanCommand,
+} from "../providers/provider-plan-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   requireBridgeLaunchForProviderId,
@@ -89,7 +94,7 @@ export interface ThreadStartCommandArgs {
 interface PreparedTurnSubmitCommandBuildArgs {
   deps: Pick<
     AppDeps,
-    "config" | "db" | "providerRegistry" | "pluginHostArtifacts"
+    "config" | "db" | "hub" | "providerRegistry" | "pluginHostArtifacts"
   >;
   environmentId: string;
   hostId: string;
@@ -97,7 +102,7 @@ interface PreparedTurnSubmitCommandBuildArgs {
   permissionEscalation: PermissionEscalation;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
-  providerThreadId: string;
+  providerThreadId: string | null;
   runtimeContext: ResolvedThreadRuntimeCommandConfig;
   target: TurnSubmitTarget;
   threadId: string;
@@ -125,7 +130,7 @@ export type PreparedTurnSubmitCommandPayload = Omit<
 >;
 
 interface RuntimeExecutionOptionsArgs {
-  deps: Pick<AppDeps, "db" | "providerRegistry">;
+  deps: Pick<AppDeps, "config" | "db" | "hub" | "providerRegistry">;
   execution: ResolvedThreadExecutionOptions;
   hostId: string;
   input: PromptInput[];
@@ -181,39 +186,60 @@ function providerSupportsThreadArchiveForwarding(
 }
 
 function resolvePromptMode(
-  registry: ProviderRegistryService,
-  args: { input: PromptInput[]; providerId: string },
+  deps: RuntimeExecutionOptionsArgs["deps"],
+  args: { input: PromptInput[]; providerId: string; threadId: string },
 ): PromptMode | undefined {
-  const planCommand = resolveProviderPlanCommand(registry, args.providerId);
+  const planCommand = resolveProviderPlanCommand(
+    deps.providerRegistry,
+    args.providerId,
+  );
   if (planCommand === null) return undefined;
+  // Codex keeps every turn in Plan mode until the user exits it (#3077).
   return promptInputHasCommandMention(args.input, {
     trigger: planCommand.trigger,
     name: planCommand.name,
-  })
+  }) ||
+    getStickyPlanTurnId(deps.db, {
+      id: args.threadId,
+      providerId: args.providerId,
+    }) !== null
     ? "plan"
     : undefined;
 }
 
-function toRuntimeExecutionOptions(
+async function toRuntimeExecutionOptions(
   args: RuntimeExecutionOptionsArgs,
-): RuntimeThreadExecutionOptions {
+): Promise<RuntimeThreadExecutionOptions> {
   const permissionMode = clampPermissionModeToHost(args.deps, {
     hostId: args.hostId,
     permissionMode: args.execution.permissionMode,
     providerId: args.providerId,
   });
-  const promptMode = resolvePromptMode(args.deps.providerRegistry, {
+  const promptMode = resolvePromptMode(args.deps, {
     input: args.input,
     providerId: args.providerId,
+    threadId: args.threadId,
   });
-  const providerOptions =
-    args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
+  const provider = args.deps.providerRegistry.get(args.providerId);
+  const derivedProviderOptions =
+    provider?.deriveProviderOptions({
       threadId: args.threadId,
       projectId: args.projectId,
       model: args.execution.model,
       permissionMode,
       ...(promptMode !== undefined ? { promptMode } : {}),
     }) ?? {};
+  const codexContextWindow =
+    args.providerId === "codex"
+      ? getAppSettings(args.deps.db).codexContextWindow
+      : null;
+  const providerOptions = {
+    ...derivedProviderOptions,
+    ...(codexContextWindow !== null ? { contextWindow: codexContextWindow } : {}),
+    ...(provider?.pluginId === "provider-uncensored"
+      ? { uncensored: await cloudroom(args.deps).sandboxes.uncensoredForTurn() }
+      : {}),
+  };
   const base = {
     model: args.execution.model,
     serviceTier: args.execution.serviceTier,
@@ -249,7 +275,8 @@ function toRuntimeExecutionOptions(
 }
 
 export async function buildExecutionOptions(
-  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry"> &
+    Partial<Pick<AppDeps, "historyStore" | "lifecycleDedupers">>,
   request: ExecutionOptionsRequest,
   args: BuildExecutionOptionsArgs,
 ): Promise<ResolvedThreadExecutionOptions> {
@@ -265,11 +292,28 @@ export async function buildExecutionOptions(
   return plan.resolvedExecution;
 }
 
+async function ensureLocalEngineForThreadTurn(
+  thread: Pick<Thread, "executionTarget">,
+  model: string | null | undefined,
+): Promise<void> {
+  if (thread.executionTarget === "cloud") return;
+  try {
+    await ensureLocalEngineForModel(model);
+  } catch (error) {
+    throw new ApiError(
+      502,
+      "local_engine_start_failed",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
 export async function buildThreadStartCommand(
   deps: LoggedWorkSessionDeps,
   args: ThreadStartCommandArgs,
 ): Promise<Extract<HostDaemonCommand, { type: "thread.start" }>> {
   await deps.providerRegistry.whenRegistrationsSettled();
+  await ensureLocalEngineForThreadTurn(args.thread, args.execution.model);
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
     thread: args.thread,
     environment: args.environment,
@@ -297,7 +341,7 @@ export async function buildThreadStartCommand(
       args,
       true,
     ),
-    options: toRuntimeExecutionOptions({
+    options: await toRuntimeExecutionOptions({
       ...args,
       deps,
       hostId: args.environment.hostId,
@@ -315,9 +359,9 @@ export async function buildThreadStartCommand(
   };
 }
 
-function buildPreparedTurnSubmitCommandPayload(
+async function buildPreparedTurnSubmitCommandPayload(
   args: PreparedTurnSubmitCommandBuildArgs,
-): PreparedTurnSubmitCommandPayload {
+): Promise<PreparedTurnSubmitCommandPayload> {
   const bridgeLaunch = requireBridgeLaunchForProviderId(
     args.deps,
     args.runtimeContext.providerId,
@@ -333,7 +377,7 @@ function buildPreparedTurnSubmitCommandPayload(
       { threadId: args.threadId, projectId: args.runtimeContext.projectId, experimental_execution: { providerId: args.runtimeContext.providerId, model: args.execution.model } },
       args,
     ),
-    options: toRuntimeExecutionOptions({
+    options: await toRuntimeExecutionOptions({
       ...args,
       input: args.input,
       projectId: args.runtimeContext.projectId,
@@ -372,14 +416,19 @@ export async function prepareTurnSubmitCommandPayload(
   args: PrepareTurnSubmitCommandPayloadArgs,
 ): Promise<PreparedTurnSubmitCommandPayload> {
   await deps.providerRegistry.whenRegistrationsSettled();
-  const providerThreadId = requireProviderThreadId(
-    args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id),
-    args.thread.id,
-  );
+  await ensureLocalEngineForThreadTurn(args.thread, args.execution.model);
+  const resolvedProviderThreadId =
+    args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id);
+  const providerThreadId =
+    args.target.mode === "start"
+      ? requireProviderThreadId(resolvedProviderThreadId, args.thread.id)
+      : resolvedProviderThreadId;
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
     thread: args.thread,
     environment: args.environment,
     model: args.execution.model,
+    reuseLastIfSlow:
+      args.thread.status === "active" && args.target.mode !== "start",
   });
   return buildPreparedTurnSubmitCommandPayload({
     deps,

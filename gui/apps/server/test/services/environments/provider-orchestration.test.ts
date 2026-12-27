@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { HostPlatform } from "@cloudroom/host-daemon-contract";
 import { appendThreadProvisioningEvent } from "../../../src/services/threads/thread-events.js";
 import { requestThreadStopForCurrentState } from "../../../src/services/threads/thread-lifecycle.js";
@@ -18,8 +21,8 @@ import {
   createThreadStartup,
 } from "../../../src/services/threads/thread-startup-store.js";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../../src/services/threads/thread-environment-directory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
@@ -27,6 +30,7 @@ import {
   listEvents,
   claimEnvironmentPath,
   createEnvironment,
+  deleteThread,
   environments,
   getEnvironment,
   getPreparingEnvironment,
@@ -40,12 +44,14 @@ import {
 } from "@cloudroom/db";
 import type { JsonValue } from "@cloudroom/domain";
 import { makeHost } from "@cloudroom/test-helpers/domain-fixtures";
-import type { PluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk";
-import { validatePluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import type { PluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk";
+import { validatePluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   advanceEnvironmentProvisioning,
   markProviderEnvironmentAttached,
   cancelProviderEnvironmentCreation,
+  refreshProviderRetirement,
+  startTeleportedWorktreeWait,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
 } from "../../../src/services/environments/environment-engine.js";
@@ -1064,7 +1070,7 @@ describe("core environment orchestration", () => {
       });
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })
@@ -1126,7 +1132,7 @@ describe("core environment orchestration", () => {
       });
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })
@@ -1760,6 +1766,87 @@ describe("core environment orchestration", () => {
       });
     }));
 
+  function personalWorkspace(harness: TestAppHarness) {
+    const dir = mkdtempSync(path.join(tmpdir(), "personal-5382-"));
+    writeFileSync(path.join(dir, "notes.txt"), "only copy");
+    const fixture = setup(harness, {
+      id: "personal-workspace",
+      create: async () => ({ status: "created", path: dir, ownsPath: true }),
+      remove: async () => {
+        rmSync(dir, { recursive: true, force: true });
+        return { status: "removed" };
+      },
+    });
+    return { dir, fixture };
+  }
+
+  it("keeps an archived thread's personal workspace an older version set to go, until its threads are deleted (#5382)", async () =>
+    withTestHarness(async (harness) => {
+      const { dir, fixture } = personalWorkspace(harness);
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      harness.db
+        .update(threads)
+        .set({ environmentId, archivedAt: Date.now() })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      // An older version's 5-minute wait, over by the time the app starts.
+      harness.db
+        .update(environments)
+        .set({ retireAt: Date.now() - 1 })
+        .where(eq(environments.id, environmentId))
+        .run();
+      // The start-up sweep alone keeps it, ready to unarchive.
+      await sweepProviderLifecycles(harness.deps);
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        retireAt: null,
+        status: "ready",
+        teardownStatus: null,
+      });
+      expect(existsSync(path.join(dir, "notes.txt"))).toBe(true);
+
+      // Deleting its thread removes it after main's 5 minutes.
+      deleteThread(harness.db, harness.hub, fixture.thread.id);
+      refreshProviderRetirement(harness.deps, environmentId);
+      expect(
+        getEnvironment(harness.db, environmentId)?.retireAt,
+      ).toBeGreaterThan(Date.now() + 4 * 60_000);
+      harness.db
+        .update(environments)
+        .set({ retireAt: Date.now() - 1 })
+        .where(eq(environments.id, environmentId))
+        .run();
+      await sweepProviderLifecycles(harness.deps);
+      expect(getEnvironment(harness.db, environmentId)?.teardownStatus).toBe(
+        "removed",
+      );
+      expect(existsSync(dir)).toBe(false);
+    }));
+
+  it("keeps a personal workspace for 2 days after its only thread moves to Cloud (#5382)", async () =>
+    withTestHarness(async (harness) => {
+      const { dir, fixture } = personalWorkspace(harness);
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      // Teleport: the thread leaves the folder while its files still upload.
+      harness.db
+        .update(threads)
+        .set({ environmentId: null, executionTarget: "cloud" })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      startTeleportedWorktreeWait(harness.deps, environmentId);
+      refreshProviderRetirement(harness.deps, environmentId);
+      // Directly, like a cleanup queued before the move.
+      await sweepProviderEnvironment(harness.deps, environmentId);
+      expect(
+        getEnvironment(harness.db, environmentId)?.retireAt,
+      ).toBeGreaterThan(Date.now() + 47 * 60 * 60_000);
+      expect(existsSync(path.join(dir, "notes.txt"))).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
+    }));
+
   it("cancels retirement when a live thread returns", async () =>
     withTestHarness(async (harness) => {
       const fixture = setup(harness, { policy: { retireGraceMs: 60_000 } });
@@ -2151,6 +2238,52 @@ it("keeps a shared workspace ready when its preparing owner cancels before attac
   });
 });
 
+it("hands back a cancelled hold on a checkout only archived threads still use (#3496)", async () => {
+  await withTestHarness(async (harness) => {
+    const remove = vi.fn(async () => ({ status: "removed" as const }));
+    const fixture = setup(harness, { remove });
+    const shared = createEnvironment(harness.db, harness.hub, {
+      projectId: fixture.context.project.id,
+      hostId: fixture.host.id,
+      path: "/tmp/shared-archived",
+      status: "ready",
+      providerOwnsPath: false,
+    });
+    const archived = seedThread(harness.deps, {
+      projectId: fixture.context.project.id,
+      environmentId: shared.id,
+      status: "idle",
+    });
+    harness.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, archived.id))
+      .run();
+    // A late "created" reply bound the cancelled setup onto the shared checkout.
+    harness.db
+      .update(environments)
+      .set({
+        environmentProviderId: fixture.record.provider.id,
+        environmentProviderPluginId: fixture.record.pluginId,
+        ownerThreadId: fixture.thread.id,
+        claimPath: "/tmp/shared-archived",
+        teardownStatus: "running",
+        retireAt: Date.now(),
+      })
+      .where(eq(environments.id, shared.id))
+      .run();
+    await sweepProviderEnvironment(harness.deps, shared.id);
+    expect(getEnvironment(harness.db, shared.id)).toMatchObject({
+      status: "ready",
+      ownerThreadId: null,
+      claimPath: null,
+      teardownStatus: null,
+      retireAt: null,
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+});
+
 it("serializes concurrent branchless checkout attaches until the first thread is bound", async () =>
   withTestHarness(async (harness) => {
     const fake = createFakePluginHost({
@@ -2163,7 +2296,7 @@ it("serializes concurrent branchless checkout attaches until the first thread is
     try {
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })

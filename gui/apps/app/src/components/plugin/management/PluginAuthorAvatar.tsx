@@ -1,14 +1,16 @@
-import { Avatar, AvatarFallback, AvatarImage } from "@cloudroom/shared-ui/avatar";
+import {
+  Avatar,
+  AvatarFallback,
+  AvatarImage,
+} from "@cloudroom/shared-ui/avatar";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
-function authorInitials(name: string): string {
-  const initials = name
-    .trim()
-    .split(/\s+/u)
-    .slice(0, 2)
-    .map((part) => part[0]?.toLocaleUpperCase() ?? "")
+function extractInitials(displayName: string): string {
+  const words = displayName.trim().split(/\s+/u).filter(Boolean).slice(0, 2);
+  const letters = words
+    .map((word) => word.charAt(0).toLocaleUpperCase())
     .join("");
-  return initials === "" ? "?" : initials;
+  return letters.length > 0 ? letters : "?";
 }
 
 export function PluginAuthorAvatar({
@@ -20,33 +22,35 @@ export function PluginAuthorAvatar({
   github: string | null;
   size: "detail" | "page";
 }) {
+  const isSmall = size === "detail";
+  const pixelWidth = isSmall ? 40 : 80;
+  const label = github ? `${name}'s GitHub avatar` : `${name}'s avatar`;
+
   return (
     <Avatar
       role="img"
-      aria-label={
-        github === null ? `${name}'s avatar` : `${name}'s GitHub avatar`
-      }
+      aria-label={label}
       className={cn(
         "border border-border bg-muted",
-        size === "detail" ? "size-5" : "size-10",
+        isSmall ? "size-5" : "size-10",
       )}
     >
-      {github === null ? null : (
+      {github ? (
         <AvatarImage
-          src={`https://github.com/${github}.png?size=${size === "detail" ? 40 : 80}`}
+          src={`https://github.com/${github}.png?size=${pixelWidth}`}
           alt=""
           loading="lazy"
           referrerPolicy="no-referrer"
         />
-      )}
+      ) : null}
       <AvatarFallback
         aria-hidden
         className={cn(
           "font-semibold text-subtle-foreground",
-          size === "detail" ? "text-2xs" : "text-xs",
+          isSmall ? "text-2xs" : "text-xs",
         )}
       >
-        {authorInitials(name)}
+        {extractInitials(name)}
       </AvatarFallback>
     </Avatar>
   );

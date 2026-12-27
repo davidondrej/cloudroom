@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { fetchFrontendCandidates } from "@/lib/plugin-frontend";
+import { fetchFrontendCandidates } from "@/lib/plugins/loader";
 import { markEnabledPluginListStale } from "@/hooks/cache-owners/plugin-cache-owner";
 import { pluginListQueryKey } from "./query-keys";
 import {

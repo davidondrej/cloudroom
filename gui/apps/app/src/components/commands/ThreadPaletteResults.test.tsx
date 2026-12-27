@@ -40,7 +40,7 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
   useThreadSearch: vi.fn(),
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { cloudroom: { searchRank: () => new Promise(() => {}) } },
 }));
 

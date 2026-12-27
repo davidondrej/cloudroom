@@ -1,12 +1,12 @@
 import type {
   PluginEnvironmentProviderCreateContext,
   PluginEnvironmentProviderValidateContext,
-} from "@get-bb/plugin-sdk/environment-provider";
+} from "@cloudroom/plugin-sdk/environment-provider";
 import {
   createFakePluginHost,
   makeHostResponse,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 import plugin from "./server.js";
@@ -201,14 +201,14 @@ describe("checkout provider validate", () => {
     });
   });
 
-  it("refuses a branch switch during an in-progress rebase before reporting dirt", async () => {
+  it("refuses a branch switch during an in-progress rebase (detached HEAD) before reporting detached or dirt", async () => {
     const decision = await validateWith({
       environments: [],
       threads: [],
       inputs: { branch: { kind: "existing", name: "release" } },
       inspectCheckout: () => ({
         isGitRepo: true,
-        checkout: { kind: "branch", branchName: "main", headSha: "abc123" },
+        checkout: { kind: "detached", headSha: "abc123" },
         hasUncommittedChanges: true,
         operation: { kind: "rebase", hasConflicts: false },
       }),

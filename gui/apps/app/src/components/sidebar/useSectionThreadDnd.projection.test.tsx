@@ -31,7 +31,7 @@ let updateThreadDeferred: {
   reject: (reason: unknown) => void;
 } | null = null;
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       move: vi.fn(() => new Promise(() => {})),

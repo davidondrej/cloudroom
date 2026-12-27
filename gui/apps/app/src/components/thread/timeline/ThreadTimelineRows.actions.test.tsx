@@ -15,7 +15,7 @@ import { MemoryRouter, useNavigate } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { POINTER_COARSE_QUERY } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import type { PluginMessageActionRegistration } from "@get-bb/plugin-sdk";
+import type { PluginMessageActionRegistration } from "@cloudroom/plugin-sdk";
 import {
   conversationRow,
   delegationRow,
@@ -25,7 +25,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
@@ -1061,7 +1061,7 @@ describe("ThreadTimelineRows actions", () => {
     expect(
       container
         .querySelector('[data-timeline-row-id="side_chat_message"]')
-        ?.classList.contains("bb-search-flash"),
+        ?.classList.contains("room-search-flash"),
     ).toBe(false);
   });
 
@@ -1122,9 +1122,9 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(nestedRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(nestedRow.classList.contains("room-search-flash")).toBe(true),
     );
-    expect(parentRow?.classList.contains("bb-search-flash")).toBe(false);
+    expect(parentRow?.classList.contains("room-search-flash")).toBe(false);
   });
 
   it("cancels the follow-up search reveals when the rows unmount", () => {
@@ -1211,7 +1211,7 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(olderRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(olderRow.classList.contains("room-search-flash")).toBe(true),
     );
   });
 
@@ -1327,7 +1327,7 @@ describe("ThreadTimelineRows actions", () => {
     expect(markup).not.toContain('aria-label="Summarize"');
   });
 
-  it("contains plugin message action errors without breaking the timeline", () => {
+  it("contains plugin message action errors without breaking the timeline", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     setPluginSlotRegistrations(
       "demo",
@@ -1362,11 +1362,13 @@ describe("ThreadTimelineRows actions", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Explodes" }));
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('messageAction "explodes" failed: kaboom'),
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('messageAction "explodes" failed: kaboom'),
+      ),
     );
     fireEvent.click(screen.getByRole("button", { name: "Rejects" }));
-    return waitFor(() =>
+    await waitFor(() =>
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('messageAction "rejects" failed: async kaboom'),
       ),
@@ -1572,7 +1574,7 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(nestedRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(nestedRow.classList.contains("room-search-flash")).toBe(true),
     );
   });
 });
@@ -1720,14 +1722,15 @@ describe("ThreadTimelineRows shared message column width", () => {
       fireEvent.click(trigger);
     };
 
-    reportListWidth(131);
+    // +120 leaves room for the unmeasured send time and its gap.
+    reportListWidth(131 + 120);
     clickTrigger();
     expect(document.body.querySelector('[data-side="top"]')).not.toBeNull();
     expect(
       earlierMessage.querySelector('[aria-label="Copy message"]'),
     ).toBeNull();
 
-    reportListWidth(132);
+    reportListWidth(132 + 120);
     clickTrigger();
     expect(document.body.querySelector('[data-side="top"]')).toBeNull();
     expect(

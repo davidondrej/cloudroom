@@ -1572,6 +1572,11 @@ export function migrate(db: DbConnection, options: MigrateOptions = {}): void {
     }
     applyReorderedCleanupMigrations(db, migrationsFolder);
     applyQueuedMessageGroupingSchema(db);
+    db.$client
+      .prepare(
+        `UPDATE queued_thread_messages SET waiting_on = '{"kind":"thread-busy"}' WHERE json_extract(waiting_on, '$.kind') = 'turn-starting'`,
+      )
+      .run();
     seedKeepAwakePluginConfiguration(db);
   } finally {
     sqlite.pragma("foreign_keys = ON");

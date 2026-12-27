@@ -78,7 +78,8 @@ function expectBridgeSpawn(
   } else {
     expect(moduleArg).toMatch(expected.module);
   }
-  const workerArgs = args.slice(0, -3);
+  const [nurseryCap, ...workerArgs] = args.slice(0, -3);
+  expect(nurseryCap).toBe("--max-semi-space-size=8");
   if (expected.bundleDir === undefined) {
     expect(workerArgs.slice(0, 3)).toEqual([
       "--conditions=source",

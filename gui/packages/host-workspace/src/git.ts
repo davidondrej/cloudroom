@@ -1,12 +1,25 @@
 import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gitSafetyArgs } from "bb-environment-provider-host/git";
+import {
+  credentialArgsWithoutSelector,
+  describeGitFailure,
+  gitSafetyArgs,
+  repoConfigSafety,
+  WorkspaceError as ProviderWorkspaceError,
+} from "room-environment-provider-host/git";
 import {
   createGitBranchQueries,
   resolvePreferredLocalDefaultBranch,
-} from "bb-environment-provider-host/git-branches";
-import type { GitCheckoutRef, WorkspaceGitOperation } from "@cloudroom/domain";
+} from "room-environment-provider-host/git-branches";
+import {
+  GIT_LAUNCH_FAILED_REASON,
+  PLAIN_NON_GIT_DIRECTORY_REASON,
+  type GitCheckoutRef,
+  type WorkspaceGitOperation,
+} from "@cloudroom/domain";
 import {
   killProcessGroup,
   pathExists,
@@ -67,14 +80,13 @@ interface BranchRefsWithDefaults {
   remoteBranches: string[];
 }
 
-
 export interface GitCommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Set when Git never started, such as "spawn git ENOTCONN" (#2972). */
+  launchError?: string;
 }
-
-
 
 type ActiveWorkspaceGitOperationKind = Exclude<
   WorkspaceGitOperation["kind"],
@@ -218,17 +230,14 @@ function createGitCommandCancelledError(
   );
 }
 
-
-
 function createGitCommandFailedError(
   args: string[],
   stderr: string,
   cause?: unknown,
 ): WorkspaceError {
-  const detail = stderr ? `: ${stderr}` : "";
   return new WorkspaceError(
     "git_command_failed",
-    `git ${args.join(" ")} failed${detail}`,
+    describeGitFailure(args, stderr),
     { cause },
   );
 }
@@ -240,15 +249,26 @@ export async function runGit(
   if (options.signal?.aborted) {
     throw createGitCommandCancelledError(args, options.signal.reason);
   }
-  const gitArgs = [...gitSafetyArgs(options.hooks), ...args];
   try {
+    let env = resolveGitProcessEnv({
+      env: options.env,
+      shellPath: options.shellPath,
+    });
+    // A failed config read fails the command below, as Git itself would on that config.
+    if (options.hooks !== true) {
+      ({ env } = await repoConfigSafety(options.cwd, {
+        env,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.timeoutMs !== undefined
+          ? { timeoutMs: options.timeoutMs }
+          : {}),
+      }));
+    }
+    const gitArgs = [...gitSafetyArgs(options.hooks), ...args];
     const processOptions = {
       cwd: options.cwd,
       encoding: "utf8",
-      env: resolveGitProcessEnv({
-        env: options.env,
-        shellPath: options.shellPath,
-      }),
+      env,
       maxBuffer: options.maxBufferBytes ?? DEFAULT_BUFFER_BYTES,
       signal: options.signal,
       timeout: options.timeoutMs,
@@ -282,6 +302,9 @@ export async function runGit(
       exitCode: 0,
     };
   } catch (error) {
+    if (error instanceof ProviderWorkspaceError) {
+      throw new WorkspaceError(error.code, error.message, { cause: error });
+    }
     if (options.signal?.aborted) {
       throw createGitCommandCancelledError(args, error);
     }
@@ -305,21 +328,19 @@ export async function runGit(
         stdout: execError?.stdout ?? "",
         stderr: execError?.stderr ?? "",
         exitCode: getExitCode(execError),
+        ...(execError?.syscall?.startsWith("spawn")
+          ? { launchError: execError.message }
+          : {}),
       };
     }
 
-    const stderr = trimOutput(execError?.stderr ?? "");
-    const detail = stderr ? `: ${stderr}` : "";
-    throw new WorkspaceError(
-      "git_command_failed",
-      `git ${args.join(" ")} failed${detail}`,
-      {
-        cause: error,
-      },
+    throw createGitCommandFailedError(
+      args,
+      trimOutput(execError?.stderr ?? ""),
+      error,
     );
   }
 }
-
 
 export async function getAbsoluteGitDir(
   cwd: string,
@@ -357,8 +378,6 @@ export async function getGitCommonDir(
   return path.resolve(cwd, commonDir);
 }
 
-
-
 async function findWorkspaceGitOperationMarker(
   gitDir: string,
 ): Promise<WorkspaceGitOperationMarker | undefined> {
@@ -374,25 +393,135 @@ async function findWorkspaceGitOperationMarker(
 
 export type GitRepoKind = "work-tree" | "bare" | "none";
 
-export async function detectGitRepoKind(
+function fsErrorCode(error: unknown): string | undefined {
+  return error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+const BARE_GIT_REPOSITORY_REASON = "Path is a bare Git repository";
+
+function isGitRepoFailureStderr(stderr: string): boolean {
+  return /dubious ownership|unsafe repository|gitfile|not a git repository:/iu.test(
+    stderr,
+  );
+}
+
+// Git can refuse a bare repository (`safe.bareRepository=explicit`); its
+// HEAD file and objects folder still mark it as Git storage, not a plain folder.
+async function hasBareGitLayout(dir: string): Promise<boolean> {
+  const [head, objects] = await Promise.all([
+    fs.stat(path.join(dir, "HEAD")).catch(() => null),
+    fs.stat(path.join(dir, "objects")).catch(() => null),
+  ]);
+  return head?.isFile() === true && objects?.isDirectory() === true;
+}
+
+async function describeNonGitPathReason(
+  cwd: string,
+  gitStderr: string,
+  launchError: string | undefined,
+): Promise<string> {
+  let stats;
+  try {
+    stats = await fs.stat(cwd);
+  } catch (error) {
+    const code = fsErrorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return "Path does not exist";
+    }
+    return "Path is not accessible";
+  }
+  if (!stats.isDirectory()) {
+    return "Path is not a directory";
+  }
+  try {
+    await fs.access(cwd, fsConstants.R_OK | fsConstants.X_OK);
+  } catch {
+    return "Path is not accessible";
+  }
+  const startDir = await fs.realpath(cwd).catch(() => path.resolve(cwd));
+  let current = startDir;
+  while (true) {
+    try {
+      await fs.lstat(path.join(current, ".git"));
+      return launchError === undefined
+        ? "Git repository is unreadable or invalid"
+        : `${GIT_LAUNCH_FAILED_REASON}: ${launchError}`;
+    } catch (error) {
+      const code = fsErrorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        if (current === startDir) {
+          return "Path is not accessible";
+        }
+        break;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  if (isGitRepoFailureStderr(gitStderr)) {
+    return "Git repository is unreadable or invalid";
+  }
+  if (await hasBareGitLayout(startDir)) {
+    return BARE_GIT_REPOSITORY_REASON;
+  }
+  return PLAIN_NON_GIT_DIRECTORY_REASON;
+}
+
+async function probeGitRepoKind(
   cwd: string,
   options: GitTimeoutOptions = {},
-): Promise<GitRepoKind> {
+): Promise<{ kind: GitRepoKind; stderr: string; launchError?: string }> {
   const result = await runGit(
     ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
     { cwd, ...options, allowFailure: true },
   );
   if (result.exitCode !== 0) {
-    return "none";
+    return {
+      kind: "none",
+      stderr: result.stderr,
+      launchError: result.launchError,
+    };
   }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split("\n");
+  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
   if (insideWorkTree === "true") {
-    return "work-tree";
+    return { kind: "work-tree", stderr: "" };
   }
   if (bare === "true") {
-    return "bare";
+    return { kind: "bare", stderr: "" };
   }
-  return "none";
+  return { kind: "none", stderr: result.stderr };
+}
+
+export async function detectGitRepoKind(
+  cwd: string,
+  options: GitTimeoutOptions = {},
+): Promise<GitRepoKind> {
+  return (await probeGitRepoKind(cwd, options)).kind;
+}
+
+export async function inspectGitRepoKind(
+  cwd: string,
+  options: GitTimeoutOptions = {},
+): Promise<{ kind: "work-tree" | "bare" } | { kind: "none"; reason: string }> {
+  const probed = await probeGitRepoKind(cwd, options);
+  if (probed.kind !== "none") {
+    return { kind: probed.kind };
+  }
+  return {
+    kind: "none",
+    reason: await describeNonGitPathReason(
+      cwd,
+      probed.stderr,
+      probed.launchError,
+    ),
+  };
 }
 
 export async function detectGitRepo(
@@ -480,8 +609,9 @@ export async function getCheckoutRef(
   cwd: string,
   options: GitTimeoutOptions = {},
 ): Promise<GitCheckoutRef> {
-  if (!(await detectGitSource(cwd, options))) {
-    return { kind: "unknown", reason: "Path is not a git repository" };
+  const repo = await inspectGitRepoKind(cwd, options);
+  if (repo.kind === "none") {
+    return { kind: "unknown", reason: repo.reason };
   }
 
   const [symbolicRef, headSha] = await Promise.all([
@@ -496,7 +626,10 @@ export async function getCheckoutRef(
   const branchName = trimOutput(symbolicRef.stdout);
   if (symbolicRef.exitCode === 0 && branchName) {
     if (headSha === null) {
-      return { kind: "unborn", branchName };
+      // An empty bare repository has no work tree to run in (#2704).
+      return repo.kind === "bare"
+        ? { kind: "unknown", reason: BARE_GIT_REPOSITORY_REASON }
+        : { kind: "unborn", branchName };
     }
     return { kind: "branch", branchName, headSha };
   }
@@ -679,6 +812,7 @@ export async function readWorkspaceGitState(
         "status",
         "--porcelain=v1",
         "--untracked-files=no",
+        "--ignore-submodules=dirty",
       ],
       { cwd, ...options },
     ),
@@ -695,14 +829,6 @@ export async function readWorkspaceGitState(
   };
 }
 
-
-
-
-
-
-
-
-
 const {
   readDefaultBranch,
   readDefaultBranchRefs,
@@ -713,27 +839,53 @@ const {
 
 export { readDefaultBranch, readDefaultBranchRefs, hasRef };
 
+// Keep branch refreshes in this repo even if .gitmodules requests recursive fetches.
+const FETCH_BRANCHES = [
+  "fetch",
+  "--all",
+  "--prune",
+  "--quiet",
+  "--no-recurse-submodules",
+];
+
 async function fetchRemoteBranchesNonInteractively(
   cwd: string,
   options: GitTimeoutOptions,
 ): Promise<FetchRemoteBranchesResult> {
-  const args = [...gitSafetyArgs(), "fetch", "--all", "--prune", "--quiet"];
+  let env = resolveGitProcessEnv({
+    shellPath: options.shellPath,
+    env: {
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_ASKPASS: "false",
+      SSH_ASKPASS: "false",
+      SSH_ASKPASS_REQUIRE: "never",
+      GCM_INTERACTIVE: "never",
+    },
+  });
+  try {
+    ({ env } = await repoConfigSafety(cwd, {
+      env,
+      ...(options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    }));
+  } catch {
+    return { status: "failed" };
+  }
+  // Reads the helpers with the checkout's own already off and keeps their order, so it can't bring one back (#3721).
+  const credentialArgs = await credentialArgsWithoutSelector({
+    cwd,
+    ...options,
+  });
+  if (credentialArgs === null) return { status: "failed" };
+  const args = [...gitSafetyArgs(), ...credentialArgs, ...FETCH_BRANCHES];
   return new Promise((resolve) => {
     const child = spawn("git", args, {
       cwd,
       detached: supportsProcessGroups(),
       windowsHide: true,
       stdio: "ignore",
-      env: resolveGitProcessEnv({
-        shellPath: options.shellPath,
-        env: {
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ASKPASS: "false",
-          SSH_ASKPASS: "false",
-          SSH_ASKPASS_REQUIRE: "never",
-          GCM_INTERACTIVE: "never",
-        },
-      }),
+      env,
     });
     const timeout =
       options.timeoutMs === undefined
@@ -778,7 +930,7 @@ export async function fetchRemoteBranches(
   }
 
   try {
-    const result = await runGit(["fetch", "--all", "--prune", "--quiet"], {
+    const result = await runGit(FETCH_BRANCHES, {
       cwd,
       ...options,
       allowFailure: true,
@@ -797,8 +949,6 @@ export async function fetchRemoteBranches(
 
 /** Agents push straight to GitHub, so a local branch like `main` lags behind; compare against `origin/<branch>` when it
  *  exists. Returns a full ref, so tags can't shadow it and resolving it again changes nothing. */
-
-
 
 interface ReadGitBlobResult {
   contents: Buffer | null;
@@ -881,15 +1031,16 @@ export async function readGitBlob(
   }
 
   const args = [...gitSafetyArgs(), "cat-file", "blob", target];
+  // A partial clone fetches a missing blob, with no transport program the checkout picks (#3721).
+  const { env } = await repoConfigSafety(cwd, {
+    env: resolveGitProcessEnv({ env: undefined, shellPath: options.shellPath }),
+  });
   try {
     const result = await execFileAsync("git", args, {
       cwd,
       windowsHide: true,
       encoding: "buffer",
-      env: resolveGitProcessEnv({
-        env: undefined,
-        shellPath: options.shellPath,
-      }),
+      env,
       maxBuffer: maxBytes,
     });
     const contents = Buffer.from(result.stdout);
@@ -980,9 +1131,9 @@ export async function hasUncommittedChanges(
       "status",
       "--porcelain=v1",
       "--untracked-files=all",
+      "--ignore-submodules=dirty",
     ],
     { cwd, ...options },
   );
   return status.stdout.trim().length > 0;
 }
-

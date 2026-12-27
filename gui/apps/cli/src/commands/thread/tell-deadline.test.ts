@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 // Only the deadline is shortened; the real CLI transport and timeout fetch run.
 vi.mock("@cloudroom/sdk/node", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cloudroom/sdk/node")>()),
-  DEFAULT_BB_REQUEST_TIMEOUT_MS: 300,
+  DEFAULT_ROOM_REQUEST_TIMEOUT_MS: 300,
 }));
 
 import { postThreadMessage } from "./actions.js";

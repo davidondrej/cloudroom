@@ -97,7 +97,7 @@ describe("environment command dispatch", () => {
       expect.arrayContaining([
         expect.objectContaining({
           key: "setup-started",
-          text: "Running .bb-env-setup.sh",
+          text: "Running .room-env-setup.sh",
         }),
         expect.objectContaining({ key: "setup-completed" }),
         expect.objectContaining({ key: "workspace-path" }),

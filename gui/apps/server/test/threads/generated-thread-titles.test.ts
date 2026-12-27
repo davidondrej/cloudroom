@@ -73,20 +73,22 @@ function mockThreadMetadata(metadata: MockThreadMetadata): void {
 }
 
 function pendingThreadMetadata(): (metadata: MockThreadMetadata) => void {
-  let resolveMetadata: (metadata: MockThreadMetadata) => void = () => {
-    throw new Error("Metadata inference was not started");
-  };
+  // Inference loads pi-ai lazily, so the test may answer before `complete` runs.
+  let resolveCompletion: ((metadata: MockThreadMetadata) => void) | null = null;
+  let earlyMetadata: MockThreadMetadata | null = null;
   piAiMocks.getModel.mockReturnValue({ provider: "test" });
   piAiMocks.complete.mockImplementation(
     () =>
       new Promise((resolve) => {
-        resolveMetadata = (metadata) => {
+        resolveCompletion = (metadata) => {
           resolve(mockThreadMetadataCompletion(metadata));
         };
+        if (earlyMetadata !== null) resolveCompletion(earlyMetadata);
       }),
   );
   return (metadata) => {
-    resolveMetadata(metadata);
+    if (resolveCompletion === null) earlyMetadata = metadata;
+    else resolveCompletion(metadata);
   };
 }
 

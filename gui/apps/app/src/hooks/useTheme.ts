@@ -5,9 +5,9 @@ import {
   getMediaQuerySnapshot,
   subscribeMediaQuery,
 } from "@cloudroom/shared-ui/hooks/use-media-query";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
-export const THEME_STORAGE_KEY = "bb.theme";
+export const THEME_STORAGE_KEY = "room.theme";
 
 export type Theme = "light" | "dark";
 export type ThemePreference = Theme | "system";

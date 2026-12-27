@@ -106,24 +106,24 @@ export function applyRoomAppManagedConfig(
   args.targetConfig.sharedSkillRoots =
     args.managedConfig.sharedSkillRoots ?? args.baseConfig.sharedSkillRoots;
   args.targetConfig.inferenceModel =
-    managedConfig.BB_INFERENCE !== undefined
-      ? validateInferenceModel(managedConfig.BB_INFERENCE)
+    managedConfig.ROOM_INFERENCE !== undefined
+      ? validateInferenceModel(managedConfig.ROOM_INFERENCE)
       : args.baseConfig.inferenceModel;
   args.targetConfig.inferenceFallbackModel =
-    managedConfig.BB_INFERENCE_FALLBACK !== undefined
-      ? validateInferenceFallbackModel(managedConfig.BB_INFERENCE_FALLBACK)
+    managedConfig.ROOM_INFERENCE_FALLBACK !== undefined
+      ? validateInferenceFallbackModel(managedConfig.ROOM_INFERENCE_FALLBACK)
       : args.baseConfig.inferenceFallbackModel;
   args.targetConfig.transcriptionModel =
-    managedConfig.BB_TRANSCRIPTION !== undefined
-      ? validateTranscriptionModel(managedConfig.BB_TRANSCRIPTION)
+    managedConfig.ROOM_TRANSCRIPTION !== undefined
+      ? validateTranscriptionModel(managedConfig.ROOM_TRANSCRIPTION)
       : args.baseConfig.transcriptionModel;
   args.targetConfig.openAiApiKey =
     managedEnv.OPENAI_API_KEY ?? args.baseConfig.openAiApiKey;
 
   setOptionalAppUrl(
     args.targetConfig,
-    managedConfig.BB_APP_URL !== undefined
-      ? validateOptionalUrl("BB_APP_URL", managedConfig.BB_APP_URL)
+    managedConfig.ROOM_APP_URL !== undefined
+      ? validateOptionalUrl("ROOM_APP_URL", managedConfig.ROOM_APP_URL)
       : args.baseConfig.appUrl,
   );
 }
@@ -199,7 +199,7 @@ export async function createRoomAppManagedConfigReloader(
     const message = error instanceof Error ? error.message : String(error);
     args.logger.warn(
       { configPath, error: message },
-      "Ignoring invalid bb-app managed config during startup",
+      "Ignoring invalid Cloudroom managed config during startup",
     );
   }
 

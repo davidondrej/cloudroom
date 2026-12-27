@@ -4,8 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import type { ReactNode } from "react";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import type { LayoutNode, PaneContent, SplitLayout } from "@/lib/split-layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import type { LayoutNode, PaneContent, SplitLayout } from "@/lib/split/layout";
 import { usePaneContentSplitIndicator } from "./paneContentSplitIndicator";
 
 const { compactState } = vi.hoisted(() => ({

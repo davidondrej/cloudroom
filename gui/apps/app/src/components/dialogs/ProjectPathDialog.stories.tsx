@@ -6,7 +6,7 @@ import {
   type ProjectPathDialogTarget,
 } from "./ProjectPathDialog";
 import { hostDirectoryQueryKey } from "@/hooks/queries/query-keys";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   HOST_IDS,
   HOST_NAMES,

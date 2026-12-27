@@ -81,6 +81,52 @@ it("reports a refused manual compaction as skipped, after the compaction_end del
   ]);
 }, 30_000);
 
+it("shows Pi's estimate after /compact until the next reply ends (#4322)", async () => {
+  await harness.startThread(THREAD_ID);
+  const mention = {
+    start: 0,
+    end: 8,
+    resource: {
+      kind: "command",
+      trigger: "/",
+      name: "compact",
+      source: "command",
+      origin: "builtin",
+      label: "compact",
+      argumentHint: null,
+    },
+  };
+  const used = () =>
+    harness
+      .deltasOf(THREAD_ID)
+      .filter((d) => d.kind === "contextWindow")
+      .map((d) => d.used);
+  for (const [id, text] of [
+    [3, "hello"],
+    [4, "/compact"],
+    [5, "after"],
+    [6, "/no-usage"],
+  ] as const) {
+    const seen = used().length;
+    await harness.request(id, "turn/start", {
+      threadId: THREAD_ID,
+      providerThreadId: THREAD_ID,
+      clientRequestId: `creq_ringturna${id}`,
+      input: [
+        {
+          type: "text",
+          text,
+          ...(text === "/compact" ? { mentions: [mention] } : {}),
+        },
+      ],
+      options: FULL_PERMISSION_OPTIONS,
+    });
+    await harness.waitFor(() => used().length > seen, `the ring after ${text}`);
+  }
+  // The estimate covers the first reply's null; a later null clears the ring.
+  expect(used()).toEqual([17, 5, 5, null]);
+}, 30_000);
+
 it.each([
   ["/overflow-fail", "failed"],
   ["/overflow-retry", "completed"],

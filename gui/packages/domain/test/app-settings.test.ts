@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  appSettingsSchema,
-  defaultAppSettings,
-  managedBranchPrefixSchema,
-  MANAGED_BRANCH_PREFIX_MAX_LENGTH,
-} from "../src/app-settings.js";
+import { appSettingsSchema, defaultAppSettings, managedBranchPrefixSchema, MANAGED_BRANCH_PREFIX_MAX_LENGTH } from "../src/settings.js";
 
 describe("managedBranchPrefixSchema", () => {
   it("accepts prefixes that start a valid branch name", () => {

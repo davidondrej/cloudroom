@@ -89,10 +89,10 @@ describe("bb-app managed config", () => {
       baseConfig,
       managedConfig: {
         config: {
-          BB_APP_URL: "https://stored-app.example.test",
-          BB_INFERENCE: "anthropic/claude-sonnet-4-5",
-          BB_INFERENCE_FALLBACK: "openai/gpt-5.4-mini",
-          BB_TRANSCRIPTION: "openai/gpt-4o-transcribe",
+          ROOM_APP_URL: "https://stored-app.example.test",
+          ROOM_INFERENCE: "anthropic/claude-sonnet-4-5",
+          ROOM_INFERENCE_FALLBACK: "openai/gpt-5.4-mini",
+          ROOM_TRANSCRIPTION: "openai/gpt-4o-transcribe",
         },
       },
       managedEnvFile: {
@@ -120,7 +120,7 @@ describe("bb-app managed config", () => {
       baseConfig,
       managedConfig: {
         config: {
-          BB_APP_URL: "https://stored-app.example.test",
+          ROOM_APP_URL: "https://stored-app.example.test",
         },
       },
       managedEnvFile: {
@@ -224,13 +224,13 @@ describe("bb-app managed config", () => {
         baseConfig,
         managedConfig: {
           config: {
-            BB_INFERENCE: "gpt-4o-mini",
+            ROOM_INFERENCE: "gpt-4o-mini",
           },
         },
         managedEnvFile: {},
         targetConfig,
       }),
-    ).toThrow(/BB_INFERENCE/u);
+    ).toThrow(/ROOM_INFERENCE/u);
   });
 
   it("rejects invalid inference fallback model config", () => {
@@ -242,13 +242,13 @@ describe("bb-app managed config", () => {
         baseConfig,
         managedConfig: {
           config: {
-            BB_INFERENCE_FALLBACK: "gpt-5.4-mini",
+            ROOM_INFERENCE_FALLBACK: "gpt-5.4-mini",
           },
         },
         managedEnvFile: {},
         targetConfig,
       }),
-    ).toThrow(/BB_INFERENCE_FALLBACK/u);
+    ).toThrow(/ROOM_INFERENCE_FALLBACK/u);
   });
 
   it("reloads config file changes and notifies clients", async () => {
@@ -271,7 +271,7 @@ describe("bb-app managed config", () => {
       writeFileSync(
         formatRoomAppConfigPath(dataDir),
         `${JSON.stringify({
-          config: { BB_INFERENCE_FALLBACK: "codex/gpt-5.4-mini" },
+          config: { ROOM_INFERENCE_FALLBACK: "codex/gpt-5.4-mini" },
         })}\n`,
         "utf8",
       );
@@ -393,12 +393,12 @@ describe("bb-app managed config", () => {
     try {
       writeFileSync(
         formatRoomAppConfigPath(dataDir),
-        `${JSON.stringify({ config: { BB_INFERENCE: "gpt-4o-mini" } })}\n`,
+        `${JSON.stringify({ config: { ROOM_INFERENCE: "gpt-4o-mini" } })}\n`,
         "utf8",
       );
 
       await expect(reloader.reload({ notify: true })).rejects.toThrow(
-        /BB_INFERENCE/u,
+        /ROOM_INFERENCE/u,
       );
       expect(config.inferenceModel).toBe("openai/gpt-4o-mini");
     } finally {

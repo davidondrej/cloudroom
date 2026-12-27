@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { appToast } from "@/components/ui/app-toast";
 import { useSystemVersion } from "@/hooks/queries/system-queries";
+import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 
 const TOAST_ID = "server-updated";
 
@@ -19,7 +20,7 @@ export function useServerUpdateReload(): void {
     if (!version) return;
     loaded.current ??= version;
     if (version === loaded.current) return;
-    if (!composerHasContent()) {
+    if (!composerHasContent() && !isVoiceInputBusy()) {
       window.location.reload();
       return;
     }

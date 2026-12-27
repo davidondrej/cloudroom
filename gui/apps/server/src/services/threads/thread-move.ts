@@ -45,6 +45,12 @@ import { setThreadReadyHook } from "./queued-message-dispatch.js";
 import { historySeed } from "./thread-harness-switch.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import {
+  applyPendingThreadTeleport,
+  installThreadTeleports,
+} from "./thread-teleport.js";
+import {
+  applyPendingDirectorySwitchContinue,
+  cancelDirectorySwitchContinue,
   applyPendingThreadWorktreeMove,
   watchFailedTurnsForWorktreeMoves,
 } from "./thread-worktree-move.js";
@@ -59,10 +65,17 @@ export type MoveRequester = "local" | "cloud-agent";
 
 const AGENT_MOVE_REFUSED =
   `The agent asked to move this thread to another project. Cloudroom didn't move it because ${COMPUTER_TITLE} access isn't Full. Move it from the thread menu.`;
-const AGENT_MOVE_LIMITED =
-  "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for its Cloud loop. Move it from the thread menu.";
-const AGENT_MOVE_UNCHECKED =
-  "The agent asked to move this thread to another project. Cloudroom couldn't confirm this sandbox's API keys, so it didn't move it. Move it from the thread menu.";
+// A move copies the new project's `.env` files from this computer, so only a sandbox with every key in Default may ask.
+const AGENT_MOVE_LIMITED = {
+  keys: "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for it. Move it from the thread menu.",
+  environment:
+    "The agent asked to move this thread to another project. Cloudroom didn't move it because this thread runs in a named Cloud environment, which keeps its API keys apart from this computer's `.env` files. Move it from the thread menu.",
+  unchecked:
+    "The agent asked to move this thread to another project. Cloudroom couldn't confirm this sandbox's API keys, so it didn't move it. Move it from the thread menu.",
+};
+
+const MOVE_BUSY =
+  "This thread is moving to another project. Send again in a moment.";
 
 const pendingMoves = new Map<
   string,
@@ -88,6 +101,8 @@ export async function moveThreadToProject(
       "Unarchive the thread, then move it.",
     );
   }
+  // Any project move, run now or queued, drops a folder switch's continue (#2906).
+  cancelDirectorySwitchContinue(thread.id);
   if (refusal) {
     appendMoveFailure(deps, thread, refusal);
     throw new ApiError(403, "mac_access", refusal);
@@ -119,12 +134,22 @@ export async function moveThreadToProject(
     return { thread, moved: false, previousPath: null };
   }
   pendingMoves.delete(thread.id);
-  const previousPath = await withThreadContextClearGuard(thread.id, () =>
-    local
-      ? moveLocalThread(deps, thread, project, local)
-      : cloudroom(deps).moveProject(thread, project.id, (seeded) =>
-          moveRecord(deps, thread, project, null, thread.environmentId, seeded),
-        ),
+  const previousPath = await withThreadContextClearGuard(
+    thread.id,
+    () =>
+      local
+        ? moveLocalThread(deps, thread, project, local)
+        : cloudroom(deps).moveProject(thread, project.id, (seeded) =>
+            moveRecord(
+              deps,
+              thread,
+              project,
+              null,
+              thread.environmentId,
+              seeded,
+            ),
+          ),
+    MOVE_BUSY,
   );
   return {
     thread: getThread(deps.db, thread.id) ?? thread,
@@ -137,7 +162,10 @@ export function installThreadMoves(deps: AppDeps): void {
   setThreadReadyHook(deps.db, async (threadId) => {
     await applyPendingThreadMove(deps, threadId);
     await applyPendingThreadWorktreeMove(deps, threadId);
+    await applyPendingDirectorySwitchContinue(deps, threadId);
+    await applyPendingThreadTeleport(deps, threadId);
   });
+  installThreadTeleports(deps);
   watchFailedTurnsForWorktreeMoves(deps);
   deps.hub.onThreadChanged((threadId, changes) => {
     if (!changes.includes("status-changed") || !pendingMoves.has(threadId))
@@ -158,11 +186,10 @@ async function agentMoveRefusal(
   threadId: string,
 ): Promise<string | null> {
   if ((await macAccess(deps)) !== "full") return AGENT_MOVE_REFUSED;
-  const keys = await cloudroom(deps)
-    .keyList(threadId)
-    .catch(() => undefined);
-  if (keys === undefined) return AGENT_MOVE_UNCHECKED;
-  return keys ? AGENT_MOVE_LIMITED : null;
+  const limit = await cloudroom(deps)
+    .macLimit(threadId)
+    .catch(() => "unchecked" as const);
+  return limit ? AGENT_MOVE_LIMITED[limit] : null;
 }
 
 function appendMoveFailure(
@@ -348,15 +375,18 @@ async function moveRecord(
     `[Cloudroom] This thread moved from the ${from} project to the ${project.name} project. ${folder} The old project's folder is unchanged.`,
     project.id,
   );
-  return (tx) =>
+  return (tx) => {
+    // Only the server can choose the stored row ID. Bind the move to that row for draft recovery.
+    const eventId = createEventId();
     appendThreadEventInTransaction(tx, {
+      eventId,
       threadId: thread.id,
       environmentId,
       type: "system/operation",
       scope: threadScope(),
       data: {
         operation: THREAD_HARNESS_SWITCH_OPERATION,
-        operationId: createEventId(),
+        operationId: eventId,
         status: "completed",
         message: `Moved from ${from} to ${project.name}.`,
         metadata: {
@@ -368,4 +398,5 @@ async function moveRecord(
         },
       },
     });
+  };
 }

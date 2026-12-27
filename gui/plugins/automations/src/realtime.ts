@@ -1,11 +1,11 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 type AutomationSignalKind = "automations-changed" | "automation-runs-changed";
 
 export const REVIEW_SIGNAL_PROJECT = "review";
 
 export function publishAutomationChange(
-  room: Pick<BbPluginApi, "realtime">,
+  room: Pick<RoomPluginApi, "realtime">,
   projectId: string,
   kinds: AutomationSignalKind | AutomationSignalKind[],
 ): void {

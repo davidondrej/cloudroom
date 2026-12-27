@@ -4,8 +4,10 @@ import { waitForMachineMaintenance } from "../machines/provider-orchestration.js
 import {
   getQueuedThreadMessage,
   getThread,
+  keepQueuedThreadNoticeForUser,
   listDueScheduledQueuedThreadMessages,
   listIdleThreadsWithQueuedMessages,
+  listQueuedThreadMessages,
   listQueuedThreadMessagePluginWaitRefs,
   listQueuedThreadMessagesByWaitHolder,
   listQueuedThreadMessagesWaitingOnKind,
@@ -13,16 +15,22 @@ import {
 } from "@cloudroom/db";
 import {
   QUEUED_MESSAGE_PLUGIN_WAIT_HOLDER_PREFIX,
+  queuedMessageSystemNoticeSchema,
   type QueuedMessageWaitingOnKind,
 } from "@cloudroom/domain";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
+import { runSerialized } from "../lib/async-deduper.js";
 import { deferAfterResponse } from "../lib/response-deferral.js";
 import {
   isCommandTimeoutError,
   runtimeErrorLogFields,
 } from "../lib/error-log-fields.js";
 import { isDispatchRequeuedRecently } from "./dispatch-hooks.js";
-import { recordQueuedMessageDrainFailure } from "./queue-drain-failure.js";
+import { hasChildMovedOn } from "./child-thread-notifications.js";
+import {
+  recordQueuedMessageDrainFailure,
+  tellSendersOfArchivedThreadQueue,
+} from "./queue-drain-failure.js";
 import { parseStoredQueuedThreadMessageWaitingOn } from "./thread-queued-messages.js";
 import {
   clearQueuedMessageWait,
@@ -46,6 +54,7 @@ export type QueuedMessageDispatchWake =
   | { kind: "workspace-ready"; threadId: string }
   | { kind: "provisioning-ended"; threadId: string }
   | { kind: "interaction-settled"; threadId: string }
+  | { kind: "notice-wake"; threadId: string }
   | { kind: "host-connected"; hostId: string }
   | { kind: "time-reached"; now: number }
   | { kind: "plugin-recheck" }
@@ -127,6 +136,7 @@ function dispatchWakeContext(
     case "thread-ready":
     case "turn-started":
     case "interaction-settled":
+    case "notice-wake":
       return { threadId: wake.threadId, wake: wake.kind };
     case "idle-recovery":
       return { now: wake.now, wake: wake.kind };
@@ -310,6 +320,9 @@ async function executePreparedQueuedMessageDispatch(
     case "interaction-settled":
       await runInteractionSettledDispatch(deps, wake.threadId);
       return;
+    case "notice-wake":
+      await runNoticeWakeDispatch(deps, wake.threadId);
+      return;
     case "plugin-recheck":
       await runPluginRecheckDispatch(deps);
       return;
@@ -329,17 +342,22 @@ async function executePreparedQueuedMessageDispatch(
   }
 }
 
+/**
+ * Per thread, a drain and a fresh notice's wake (#2253) run one after the
+ * other, so neither passes the other's notice and neither is dropped.
+ */
+const threadDrains = new Map<string, Promise<unknown>>();
+
 async function runThreadReadyDispatch(
   deps: QueueDispatchDeps,
   threadId: string,
 ): Promise<void> {
   try {
-    await deps.lifecycleDedupers.queuedMessageDispatch.run(
-      threadId,
-      async () => {
+    await deps.lifecycleDedupers.queuedMessageDispatch.run(threadId, () =>
+      runSerialized(threadDrains, threadId, async () => {
         await threadReadyHooks.get(deps.db)?.(threadId);
         await sendNextQueuedMessageIfPresent(deps, { threadId });
-      },
+      }),
     );
   } catch (error) {
     const log = isCommandTimeoutError(error)
@@ -352,33 +370,29 @@ async function runThreadReadyDispatch(
   }
 }
 
+async function runNoticeWakeDispatch(
+  deps: QueueDispatchDeps,
+  threadId: string,
+): Promise<void> {
+  await runSerialized(threadDrains, threadId, () =>
+    sendNextQueuedMessageIfPresent(deps, { threadId, notices: true }),
+  );
+}
+
 async function runTurnStartedDispatch(
   deps: QueueDispatchDeps,
   threadId: string,
 ): Promise<void> {
-  const turnStartingRows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
-    kind: "turn-starting",
-    threadId,
-  });
-  const provisioningRows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
+  const rows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
     kind: "provisioning",
     threadId,
   });
-  for (const row of provisioningRows) {
+  for (const row of rows) {
     clearQueuedMessageWait(deps, {
       queuedMessageId: row.id,
       threadId,
     });
   }
-  const rows = [...turnStartingRows, ...provisioningRows].sort(
-    (left, right) => {
-      if (left.sortKey !== right.sortKey) {
-        return left.sortKey < right.sortKey ? -1 : 1;
-      }
-      if (left.id === right.id) return 0;
-      return left.id < right.id ? -1 : 1;
-    },
-  );
   for (const row of rows) {
     await attemptAutomaticQueuedMessage(deps, row, {
       now: Date.now(),
@@ -420,15 +434,76 @@ async function runInteractionSettledDispatch(
     threadId,
     kind: "interaction",
   });
-  if (rows.length === 0) return;
-  if (getThread(deps.db, threadId)?.status !== "active") {
+  if (rows.length > 0 && getThread(deps.db, threadId)?.status !== "active") {
     await runThreadReadyDispatch(deps, threadId);
     return;
   }
-  // Every held row was on its way into the running turn. Send them all now, in
-  // order, not one per later turn, so a child's completion notice can't pass
-  // its own progress messages (#851).
-  for (const row of rows) {
+  await releaseHeldMessagesNow(
+    deps,
+    threadId,
+    new Set(rows.map((row) => row.id)),
+  );
+}
+
+/**
+ * Reports a parent's running turn holds as repeats of a tell (#2671) go into
+ * that turn once their child had new input since, as without the hold. An
+ * approval-held parent sends them once it clears, among its messages (#851).
+ */
+export function releaseMovedOnChildNotices(
+  deps: QueueDispatchDeps,
+  parentThreadId: string | null,
+): Promise<void> {
+  if (parentThreadId === null) return Promise.resolve();
+  return chainHeldMessageRelease(parentThreadId, () =>
+    releaseHeldMessagesNow(deps, parentThreadId, new Set()),
+  )();
+}
+
+/**
+ * Every row an approval held (`released`) was on its way into the running
+ * turn. Send them all now, in order, not one per later turn, so a child's
+ * completion notice can't pass its own progress messages (#851). A report held
+ * as a repeat of a tell goes among them in queue order once its child moved
+ * on, so it never comes after that child's next task (#2671).
+ */
+async function releaseHeldMessagesNow(
+  deps: QueueDispatchDeps,
+  threadId: string,
+  released: ReadonlySet<string>,
+): Promise<void> {
+  if (deps.pendingInteractions.hasPendingThreadInteraction(threadId)) return;
+  // No report goes past an older one that waits for the turn end (#2253). A
+  // held repeat isn't one: the parent already has its words.
+  let behind = false;
+  for (const row of listQueuedThreadMessages(deps.db, threadId)) {
+    const wait = parseStoredQueuedThreadMessageWaitingOn(row)?.kind;
+    if (!released.has(row.id)) {
+      const notice = queuedMessageSystemNoticeSchema.safeParse(
+        JSON.parse(row.systemNotice ?? "null"),
+      ).data;
+      if (
+        notice?.toldRequest === undefined ||
+        wait !== "thread-busy" ||
+        // Only a running turn takes it now; any other parent drains in order.
+        getThread(deps.db, threadId)?.status !== "active" ||
+        !hasChildMovedOn(deps.db, notice)
+      ) {
+        behind ||=
+          notice !== undefined &&
+          notice.toldRequest === undefined &&
+          row.failureReason === null &&
+          (wait === undefined || wait === "thread-busy" || wait === "stopping");
+        continue;
+      }
+      // Its child moved on, so behind an older report it waits as a report
+      // of its own, not as a repeat the turn end would drop.
+      if (behind) {
+        keepQueuedThreadNoticeForUser(deps.db, row.id);
+        continue;
+      }
+      clearQueuedMessageWait(deps, { queuedMessageId: row.id, threadId });
+    } else if (behind && row.systemNotice !== null) continue;
     await attemptAutomaticQueuedMessage(deps, row, {
       now: Date.now(),
       respectRequeuePacing: false,
@@ -443,9 +518,9 @@ async function runInteractionSettledDispatch(
       parseStoredQueuedThreadMessageWaitingOn(caught)?.kind === "stopping"
     ) {
       clearQueuedMessageWait(deps, { queuedMessageId: row.id, threadId });
-      break;
+      return;
     }
-    if (status === "stopping") break;
+    if (status === "stopping") return;
   }
 }
 
@@ -481,6 +556,7 @@ async function attemptAutomaticQueuedMessage(
       return;
     }
     const currentThread = getThread(deps.db, row.threadId);
+    if (currentThread?.archivedAt) tellSendersOfArchivedThreadQueue(deps, currentThread);
     if (!isQueuedMessageAutoSendCandidate(currentThread)) {
       deps.logger.debug(
         {

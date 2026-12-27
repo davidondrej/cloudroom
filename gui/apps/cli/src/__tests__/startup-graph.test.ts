@@ -29,11 +29,11 @@ export async function resolve(specifier, context, nextResolve) {
 const REGISTER_HOOKS_SOURCE = `
 import { register } from "node:module";
 register(new URL("./resolve-hooks.mjs", import.meta.url), {
-  data: { logPath: process.env.BB_STARTUP_GRAPH_LOG },
+  data: { logPath: process.env.ROOM_STARTUP_GRAPH_LOG },
 });
 `;
 
-const STRIPPED_ENV_KEYS = new Set(["ROOM_CLI", "BB_APP_VERSION"]);
+const STRIPPED_ENV_KEYS = new Set(["ROOM_CLI", "ROOM_APP_VERSION"]);
 
 const cliPackageJsonSchema = z.object({
   scripts: z.object({ build: z.string() }),
@@ -81,7 +81,7 @@ describe("cloudroom startup module graph", () => {
       ),
     );
     env.ROOM_CLI_REEXEC = "1";
-    env.BB_STARTUP_GRAPH_LOG = logPath;
+    env.ROOM_STARTUP_GRAPH_LOG = logPath;
     if (serverUrl !== undefined) env.ROOM_SERVER_URL = serverUrl;
     const entryArgs =
       entry === "source"
@@ -120,7 +120,6 @@ describe("cloudroom startup module graph", () => {
     for (const fragment of [
       "/zod/",
       "/undici/",
-      "/mime-types/",
       "/node_modules/ws/",
       "/packages/config/",
       "/packages/domain/",
@@ -149,7 +148,7 @@ describe("cloudroom startup module graph", () => {
       "/apps/cli/src/commands/project.ts",
       "/packages/plugin-build/",
       "/packages/templates/src/plugin-scaffold",
-      "/mime-types/",
+      "/packages/config/src/mime-types",
     ]) {
       expect(loaded(run, fragment), fragment).toEqual([]);
     }

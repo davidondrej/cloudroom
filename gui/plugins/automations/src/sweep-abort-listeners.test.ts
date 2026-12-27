@@ -1,6 +1,6 @@
 import { getEventListeners } from "node:events";
 import { expect, it } from "vitest";
-import { sleep } from "./sweep.js";
+import { sleep } from "./scheduler.js";
 
 it("does not retain abort listeners from completed sweep waits", async () => {
   const controller = new AbortController();

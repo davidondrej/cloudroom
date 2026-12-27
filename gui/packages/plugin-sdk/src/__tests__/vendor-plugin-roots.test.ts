@@ -595,6 +595,60 @@ describe("experimental_resolveClaudePluginRoots", () => {
     ]);
   });
 
+  it("resolves the signed-in claude.ai account's synced plugins", async () => {
+    const synced = path.join(claudeDir, "plugins", "synced");
+    const org = "0a1b2c3d-0000-4000-8000-00000000000a";
+    const bucket = path.join(synced, `${org}_${org}`);
+    await writeJson(path.join(homeDir, ".claude.json"), {
+      oauthAccount: { organizationUuid: org.toUpperCase(), accountUuid: org },
+    });
+    await writeJson(path.join(bucket, "manifest.json"), {
+      plugins: [
+        { name: "synced-tool", generation: 2 },
+        { name: "local-tool" },
+        { name: "off-tool" },
+        { name: "renamed-tool" },
+      ],
+    });
+    for (const dir of ["synced-tool~g2", "local-tool", "off-tool"]) {
+      await mkdir(path.join(bucket, dir, "skills"), { recursive: true });
+    }
+    // Claude keys a synced plugin by its plugin.json name, not its folder.
+    await writePlugin(path.join(bucket, "renamed-tool"), {
+      name: "Renamed_Tool",
+    });
+    await mkdir(path.join(bucket, "renamed-tool", "skills"), {
+      recursive: true,
+    });
+    await writeJson(path.join(synced, `${org}_unbound`, "manifest.json"), {
+      plugins: [{ name: "other-tool" }],
+    });
+    await mkdir(path.join(synced, `${org}_unbound`, "other-tool", "skills"), {
+      recursive: true,
+    });
+    const userTool = path.join(claudeDir, "skills", "local-tool");
+    await writePlugin(userTool, { name: "local-tool" });
+    await mkdir(path.join(userTool, "skills"), { recursive: true });
+    await writeJson(path.join(claudeDir, "settings.json"), {
+      enabledPlugins: {
+        "off-tool@synced": false,
+        "Renamed_Tool@synced": false,
+      },
+    });
+
+    expect(skillPaths(await resolve(cwd))).toEqual([
+      path.join(userTool, "skills"),
+      path.join(bucket, "synced-tool~g2", "skills"),
+    ]);
+
+    await writeJson(path.join(cwd, ".claude", "settings.local.json"), {
+      syncClaudeAiPlugins: false,
+    });
+    expect(skillPaths(await resolve(cwd))).toEqual([
+      path.join(userTool, "skills"),
+    ]);
+  });
+
   it("answers each path once, first root wins, and ignores malformed vendor files", async () => {
     const pluginRoot = path.join(cwd, "dup-plugin");
     await installed({

@@ -10,7 +10,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SettingsWithControl } from "@/components/ui/settings-section";
-import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
+import { createLocalStorageEnumStorage } from "@/lib/settings/storage";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,
@@ -28,7 +28,7 @@ export type HarnessIconMode = (typeof HARNESS_ICON_MODES)[number]["value"];
 export const HARNESS_ICONS_SETTING_LABEL = "Harness icons";
 
 export const harnessIconModeAtom = atomWithStorage<HarnessIconMode>(
-  "bb.sidebar.harnessIcons",
+  "room.sidebar.harnessIcons",
   "off",
   createLocalStorageEnumStorage<HarnessIconMode>(
     (value): value is HarnessIconMode =>

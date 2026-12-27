@@ -1,6 +1,6 @@
 import { jsonValueSchema, type JsonValue } from "@cloudroom/domain";
-import type { PluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk";
-import type { PluginEnvironmentProviderCreateContext } from "@get-bb/plugin-sdk/environment-provider";
+import type { PluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk";
+import type { PluginEnvironmentProviderCreateContext } from "@cloudroom/plugin-sdk/environment-provider";
 import type { ProviderReadyEnvironmentInput } from "@cloudroom/server-contract";
 
 export type TestProviderDecision =

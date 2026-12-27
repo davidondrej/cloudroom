@@ -9,14 +9,14 @@ export async function resolveInteractiveRequest(
   command: CommandOf<"interactive.resolve">,
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"interactive.resolve">> {
-  if (!options.resolveInteractiveRequest) {
+  const resolver = options.resolveInteractiveRequest;
+  if (!resolver) {
     throw new CommandDispatchError(
       "interactive_request_resolution_unavailable",
       "Interactive request resolution is not available in this daemon",
     );
   }
-
-  await options.resolveInteractiveRequest({
+  await resolver({
     interactionId: command.interactionId,
     providerId: command.providerId,
     providerRequestId: command.providerRequestId,

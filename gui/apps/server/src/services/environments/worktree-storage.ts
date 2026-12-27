@@ -56,6 +56,7 @@ export function localFreeBytes(deps: LocalDiskDeps): number | null {
 
 export function worktreeDiskStatus(
   deps: LocalDiskDeps,
+  options?: { includeUsage?: boolean },
 ): SystemWorktreeStorageResponse {
   const record = getEnvironmentProvider(
     DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
@@ -63,21 +64,25 @@ export function worktreeDiskStatus(
   const dataDir = localHostDataDir(deps);
   if (record === undefined || dataDir === null)
     return { freeBytes: null, usedBytes: null, low: false };
-  refreshUsage(
-    path.join(
-      dataDir,
-      "plugins",
-      safePluginSegment(record.pluginId),
-      "host-data",
-      "worktrees",
-    ),
-  );
   const free = freeBytesAt(dataDir);
+  const low = free !== null && free < LOW_DISK_BYTES;
+  // Avoid background `du -sk` walks across large worktree dirs unless disk is low or Settings asked for it.
+  if (low || options?.includeUsage) {
+    refreshUsage(
+      path.join(
+        dataDir,
+        "plugins",
+        safePluginSegment(record.pluginId),
+        "host-data",
+        "worktrees",
+      ),
+    );
+  }
   const hostId = readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir });
   return {
     computerName: (hostId && getHost(deps.db, hostId)?.name) || null,
     freeBytes: free,
     usedBytes: usage.bytes,
-    low: free !== null && free < LOW_DISK_BYTES,
+    low,
   };
 }

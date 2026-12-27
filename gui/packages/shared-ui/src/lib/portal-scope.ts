@@ -1,3 +1,4 @@
+declare const __ROOM_PLUGIN_ID__: string | undefined;
 declare const __BB_PLUGIN_ID__: string | undefined;
 
 export function usePortalScopeProps(): {
@@ -8,7 +9,11 @@ export function usePortalScopeProps(): {
   "data-bb-plugin"?: string;
 } {
   const pluginId =
-    typeof __BB_PLUGIN_ID__ === "string" ? __BB_PLUGIN_ID__ : undefined;
+    typeof __ROOM_PLUGIN_ID__ === "string"
+      ? __ROOM_PLUGIN_ID__
+      : typeof __BB_PLUGIN_ID__ === "string"
+        ? __BB_PLUGIN_ID__
+        : undefined;
   return {
     "data-room-portaled-overlay": "",
     "data-room-plugin-root": "",

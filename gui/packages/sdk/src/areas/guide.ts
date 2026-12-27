@@ -13,7 +13,7 @@ export interface GuideArea {
   render(args?: GuideRenderArgs): GuideRenderResult;
 }
 
-const guideChapters: Record<string, TemplateId> = {
+const CHAPTER_TEMPLATES: Record<string, TemplateId> = {
   threads: "roomGuideThreads",
   environments: "roomGuideEnvironments",
   "agent-configuration": "roomGuideAgentConfiguration",
@@ -27,35 +27,25 @@ const guideChapters: Record<string, TemplateId> = {
   automations: "roomGuideAutomations",
 };
 
-const templateBodyById = new Map(
-  templateDefinitions.map((template) => [template.id, template.body]),
-);
+const TEMPLATE_TEXT = new Map(templateDefinitions.map((t) => [t.id, t.body]));
 
-function renderStaticTemplate(templateId: TemplateId): string {
-  const body = templateBodyById.get(templateId);
-  if (body === undefined) {
-    throw new Error(`Template '${templateId}' is unavailable.`);
-  }
-  return body;
+function loadTemplate(id: TemplateId): string {
+  const text = TEMPLATE_TEXT.get(id);
+  if (text === undefined) throw new Error(`Template '${id}' is unavailable.`);
+  return text;
 }
 
 export function createGuideArea(): GuideArea {
   return {
-    render(input = {}) {
-      if (!input.chapter) {
-        return { content: renderStaticTemplate("roomGuideOverview") };
-      }
-      const templateId = guideChapters[input.chapter];
+    render({ chapter } = {}) {
+      if (!chapter) return { content: loadTemplate("roomGuideOverview") };
+      const templateId = CHAPTER_TEMPLATES[chapter];
       if (!templateId) {
-        const available = Object.keys(guideChapters).join(", ");
         throw new Error(
-          `Unknown guide chapter '${input.chapter}'. Available: ${available}.`,
+          `Unknown guide chapter '${chapter}'. Available: ${Object.keys(CHAPTER_TEMPLATES).join(", ")}.`,
         );
       }
-      return {
-        chapter: input.chapter,
-        content: renderStaticTemplate(templateId),
-      };
+      return { chapter, content: loadTemplate(templateId) };
     },
   };
 }

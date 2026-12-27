@@ -1,19 +1,18 @@
 import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";
 import { ProviderIcon } from "./ProviderIcon";
 
-export function EnvironmentProviderIcon({
-  provider,
-  className,
-}: {
+interface EnvironmentProviderIconProps {
   provider: SystemEnvironmentProvider;
   className?: string;
-}) {
+}
+
+export function EnvironmentProviderIcon(props: EnvironmentProviderIconProps) {
   return (
     <ProviderIcon
       providerKind="environment"
-      provider={provider}
       fallback="Zap"
-      className={className}
+      provider={props.provider}
+      className={props.className}
     />
   );
 }

@@ -18,29 +18,29 @@ describe("mapSkillScope", () => {
   }> = [
     {
       provider: "claude-code",
-      rootKind: "bb-project",
-      scope: "bb-project",
+      rootKind: "room-project",
+      scope: "room-project",
       listedProvider: null,
       manageable: true,
     },
     {
       provider: "codex",
-      rootKind: "bb-project",
-      scope: "bb-project",
+      rootKind: "room-project",
+      scope: "room-project",
       listedProvider: null,
       manageable: true,
     },
     {
       provider: "claude-code",
-      rootKind: "bb-data-dir",
-      scope: "bb-user",
+      rootKind: "room-data-dir",
+      scope: "room-user",
       listedProvider: null,
       manageable: true,
     },
     {
       provider: "claude-code",
-      rootKind: "bb-builtin",
-      scope: "bb-builtin",
+      rootKind: "room-builtin",
+      scope: "room-builtin",
       listedProvider: null,
       manageable: false,
     },
@@ -148,7 +148,7 @@ describe("assembleSkillList", () => {
   it("de-dupes a bb skill discovered under both providers", () => {
     const room = discovered(
       "shared",
-      "bb-data-dir",
+      "room-data-dir",
       "/data/skills/shared/SKILL.md",
     );
     const result = assembleSkillList([
@@ -159,7 +159,7 @@ describe("assembleSkillList", () => {
     expect(result[0]).toMatchObject({
       name: "shared",
       provider: null,
-      scope: "bb-user",
+      scope: "room-user",
     });
   });
 
@@ -173,7 +173,7 @@ describe("assembleSkillList", () => {
             "provider-user",
             "/home/.claude/skills/zed/SKILL.md",
           ),
-          discovered("alpha", "bb-project", "/cwd/.bb/skills/alpha/SKILL.md"),
+          discovered("alpha", "room-project", "/cwd/.bb/skills/alpha/SKILL.md"),
         ],
       },
       {
@@ -188,7 +188,7 @@ describe("assembleSkillList", () => {
       },
     ]);
     expect(result.map((skill) => [skill.scope, skill.name])).toEqual([
-      ["bb-project", "alpha"],
+      ["room-project", "alpha"],
       ["provider-user", "zed"],
       ["provider-user", "zed"],
     ]);

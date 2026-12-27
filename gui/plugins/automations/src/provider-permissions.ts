@@ -1,10 +1,19 @@
-import { clampPermissionModeToCeiling } from "@cloudroom/domain";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
+import {
+  ACP_AGENT_MANAGED_REASONING_EFFORT,
+  followModel,
+  supportedPermissionMode,
+  unofferedModelMessage,
+} from "@cloudroom/domain";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import type {
+  AgentEnvironment,
+  PermissionMode,
+  ReasoningLevel,
+} from "./rpc-types.js";
 
 type ProviderPermissionApi = {
   sdk: {
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
+    providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
   };
 };
 
@@ -47,14 +56,10 @@ export async function resolvePermissionMode(
   }
   if (requested !== undefined) return requested;
   if (ceiling !== undefined) {
-    const capped = clampPermissionModeToCeiling({
-      ceiling,
-      permissionMode: "full",
-      permissionModes: provider.capabilities.permissionModes,
-    });
+    const capped = supportedPermissionMode(ceiling, provider.capabilities.permissionModes);
     if (capped === null) {
       throw new Error(
-        `Provider ${providerId} has no permission mode at or below ${ceiling}, this thread's.`,
+        `Provider ${providerId} has no permission mode at or below ${ceiling}.`,
       );
     }
     return capped;
@@ -103,4 +108,103 @@ export async function requireServiceTier(
       `Service tier ${serviceTier} is not supported by provider ${providerId}. Clear it with --service-tier none.`,
     );
   }
+}
+
+export type ModelsRoom = {
+  sdk: {
+    system?: Pick<
+      RoomPluginApi["sdk"]["system"],
+      "config" | "executionOptions"
+    >;
+  };
+};
+export type OfferedModelsRead = (
+  providerId: string,
+) => ReturnType<RoomPluginApi["sdk"]["system"]["executionOptions"]>;
+
+/** Each provider's models where a loop's threads start, read once per provider, so a template's fallback and the
+ *  model check share one read (#3907). Null where no model is checked: an unmanaged folder this listing can't read. */
+export function offeredModelsRead(
+  room: ModelsRoom,
+  environment: AgentEnvironment,
+  projectId: string,
+): OfferedModelsRead | null {
+  const { system } = room.sdk;
+  const workspace = environment.type === "host" ? environment.workspace : null;
+  if (
+    system === undefined ||
+    (workspace?.type === "unmanaged" && workspace.path !== null)
+  )
+    return null;
+  const reads = new Map<string, ReturnType<OfferedModelsRead>>();
+  return (providerId) => {
+    const read =
+      reads.get(providerId) ??
+      system.executionOptions({
+        ...providerRoutingForEnvironment(environment),
+        ...(workspace?.type === "personal" ? {} : { projectId }),
+        providerId,
+      });
+    reads.set(providerId, read);
+    return read;
+  };
+}
+
+/** A loop's model must be one its provider offers where its threads start, as a thread's is (#3815): in the project's
+ *  checkout or a worktree of it, a reused folder, or no folder for a personal workspace. A folder this listing can't
+ *  read (an unmanaged path) refuses nothing. */
+export async function requireOfferedModel(
+  room: ModelsRoom,
+  agent: { providerId: string; model: string },
+  environment: AgentEnvironment,
+  projectId: string,
+  models = offeredModelsRead(room, environment, projectId),
+): Promise<void> {
+  if (models === null) return;
+  let listed: string[] = [];
+  const unoffered = await unofferedModelMessage(
+    agent.providerId,
+    agent.model,
+    async () => {
+      const options = await models(agent.providerId);
+      listed = options.models.map((entry) => entry.model);
+      return options;
+    },
+  );
+  // A family name ("astra") or an older version runs as the newest the provider lists (followModel).
+  if (unoffered !== null && followModel(agent.model, listed) === agent.model) throw new Error(unoffered);
+}
+
+/** A loop whose model changes keeps its reasoning level (#4498). One the new model doesn't offer, like Fable's max on
+ *  Haiku, saved silently and its runs didn't start on the model `loop show` named, so it is refused here, as Cloud's
+ *  `room-cli loop update` refuses it. A model or list that can't be read refuses nothing. True when the model's levels
+ *  were checked. */
+export async function requireKeptReasoningLevel(
+  room: ModelsRoom,
+  agent: { providerId: string; model: string; reasoningLevel: ReasoningLevel },
+  environment: AgentEnvironment,
+  projectId: string,
+): Promise<boolean> {
+  const options = await offeredModelsRead(
+    room,
+    environment,
+    projectId,
+  )?.(agent.providerId).catch(() => null);
+  // A failed discovery can list fallback models, whose levels say nothing about this model.
+  if (!options || options.modelLoadError) return false;
+  const listed = [...options.models, ...options.selectedOnlyModels];
+  // A family name ("astra") is checked as the model it runs (followModel).
+  const model = followModel(agent.model, options.models.map((entry) => entry.model));
+  const efforts = listed.find((entry) => entry.model === model)?.supportedReasoningEfforts;
+  const levels = (efforts ?? [])
+    .filter(
+      (effort) =>
+        effort.description !== ACP_AGENT_MANAGED_REASONING_EFFORT.description,
+    )
+    .map((effort) => effort.reasoningEffort);
+  if (levels.length === 0) return false;
+  if (levels.includes(agent.reasoningLevel)) return true;
+  throw new Error(
+    `${agent.model} doesn't offer the ${agent.reasoningLevel} reasoning level this loop keeps from its last model. Add --reasoning with one it offers: ${levels.join(", ")}.`,
+  );
 }

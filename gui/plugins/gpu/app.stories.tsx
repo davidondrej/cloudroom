@@ -1,8 +1,11 @@
 import { useEffect } from "react";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
-import { collectPluginAppRegistrations } from "@/lib/plugin-app-definition";
+import { installTestPluginRuntime } from "@cloudroom/plugin-sdk/testing/app";
+import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
-import { removePluginSlotRegistrations, setPluginSlotRegistrations } from "@/lib/plugin-slots";
+import {
+  removePluginSlotRegistrations,
+  setPluginSlotRegistrations,
+} from "@/lib/plugins/slots";
 import { PluginPendingInteractionComposer } from "@/components/plugin/PluginPendingInteractionComposer";
 
 installTestPluginRuntime();
@@ -26,7 +29,7 @@ export function Approval() {
           title: "Use a GPU?",
           data: {
             gpu: "1x H100 80 GB", name: "H100", count: 1, cpu: 8, memory: 48, disk: 100, hours: 2,
-            purpose: "Fine-tune the support-ticket classifier on data/tickets.csv. About 40 minutes.",
+            purpose: "Fine-tune the ticket classifier",
             credits_per_hour: 10_261, max_credits: 20_522, credits_left: 131_400,
             note: "Also covers new GPU sessions in this thread for 24 hours, within these credits.",
           },

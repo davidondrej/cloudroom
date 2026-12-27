@@ -33,12 +33,12 @@ for (const plugin of selected) {
 
 const roomPackage = JSON.parse(
   await readFile(
-    resolve(repositoryRoot, "packages/bb-app/package.json"),
+    resolve(repositoryRoot, "packages/room-runtime/package.json"),
     "utf8",
   ),
 );
 if (typeof roomPackage.version !== "string") {
-  throw new Error("packages/bb-app/package.json is missing a version");
+  throw new Error("packages/room-runtime/package.json is missing a version");
 }
 
 for (const plugin of selected) {
@@ -53,10 +53,11 @@ for (const plugin of selected) {
     roomPackage.version,
     toolchain,
   );
-  const app = manifest.bb?.app
+  const pluginManifest = manifest.room ?? manifest.bb;
+  const app = pluginManifest?.app
     ? await buildPluginApp(rootDirectory, roomPackage.version, toolchain)
     : null;
-  const host = manifest.bb?.host
+  const host = pluginManifest?.host
     ? await buildPluginHost(rootDirectory, roomPackage.version, toolchain)
     : null;
   const outputs = [server.jsPath, server.metaPath];

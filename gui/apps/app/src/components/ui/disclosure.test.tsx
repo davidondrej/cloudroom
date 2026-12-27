@@ -246,4 +246,46 @@ describe("ExpandablePanel deferred body realization", () => {
     });
     expect(screen.getByText("Expanded body")).toBe(body);
   });
+
+  it("keeps the latest streaming body when content updates between urgent collapse and deferred flush", () => {
+    vi.useFakeTimers();
+    function StreamingPanel({
+      isExpanded,
+      text,
+    }: {
+      isExpanded: boolean;
+      text: string;
+    }) {
+      return (
+        <ExpandablePanel
+          isExpanded={isExpanded}
+          summaryContent="Tool call"
+          headerToneClass="text-foreground"
+        >
+          <span>{text}</span>
+        </ExpandablePanel>
+      );
+    }
+
+    const view = render(<StreamingPanel isExpanded text="BODY1" />);
+    expect(screen.getByText("BODY1")).toBeTruthy();
+
+    // Urgent collapse starts closing, then body updates before deferred flush completes.
+    act(() => {
+      flushSync(() => {
+        view.rerender(<StreamingPanel isExpanded={false} text="BODY1" />);
+      });
+      flushSync(() => {
+        view.rerender(<StreamingPanel isExpanded={false} text="BODY2" />);
+      });
+    });
+
+    expect(screen.getByText("BODY2")).toBeTruthy();
+    expect(screen.queryByText("BODY1")).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.queryByText("BODY2")).toBeNull();
+  });
 });

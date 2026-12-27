@@ -2,7 +2,8 @@ import { useCloudroomSignIn } from "@/hooks/queries/cloudroom-queries";
 import { useQuery } from "@tanstack/react-query";
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { sdk } from "@/lib/net/sdk";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { COMPUTER_TITLE, gitlabRepository, getHostPathComparisonKey, getHostPathDirname } from "@cloudroom/domain";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -22,11 +23,12 @@ import {
   OPTION_INTERACTIVE_CLASS_NAME,
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
+  PICKER_SURFACE_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { folderValue, tildePath } from "./folder-path";
 import {
   COMPACT_PICKER_ROW_CLASS_NAME,
@@ -38,6 +40,7 @@ import {
   type PickedFolder,
 } from "./FolderGroups";
 import { searchPickerOptions } from "./picker-search";
+import { ProjectLogo, useProjectLogos } from "./ProjectLogo";
 import { useFolderPicker } from "./useFolderPicker";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 
@@ -58,11 +61,21 @@ const COMPACT_COMMAND_INPUT_CLASS_NAME =
 export const repoKey = (repo: RepoSuggestion) =>
   repo.source === "mac" ? repo.path : repo.repo;
 
+const GITHUB_LINK = /^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])/i;
+/** `owner/name` from a GitHub link or remote, or from `owner/name` as typed, like `repoFromText` in Cloud settings. Null for anything else. */
+const githubRepoName = (text: string | null | undefined) => {
+  const trimmed = text?.trim() ?? "";
+  const repo = (GITHUB_LINK.test(trimmed) ? trimmed.replace(GITHUB_LINK, "").replace(/[?#].*/, "").split("/").slice(0, 2).join("/") : trimmed).replace(/\.git$/i, "");
+  return /^[\w-]+\/(?!\.\.?$)[\w.-]+$/.test(repo) ? repo : null;
+};
+
 export interface ProjectSelectorOption {
   id: string;
   name: string;
   /** When the project was last used. The list shows the newest first. */
   updatedAt?: number;
+  /** Its repo, so a typed or pasted GitHub link to it selects the project. */
+  gitRemoteUrl?: string | null;
 }
 
 /** Repos on this Mac and GitHub that are not projects yet, newest first. `onAdd` resolves to the new project's id.
@@ -80,6 +93,7 @@ export interface ProjectSelectorSuggestions {
 
 export interface ProjectSelectorCreateProjectConfig {
   onCreate: () => void;
+  onOpen?: () => void;
   disabled?: boolean;
   isCreating?: boolean;
   suggestions?: ProjectSelectorSuggestions;
@@ -120,23 +134,26 @@ export function ProjectSelector({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
   const isCompactViewport = useIsCompactViewport();
+  const [showLogos] = useProjectLogos();
   const disabled = disabledProp || isLoading;
   const suggestions = createProject?.suggestions;
   // With repo suggestions the search box shows from the start, so the menu doesn't jump when repos arrive.
   const showSearch =
     Boolean(suggestions) || projects.length > PROJECT_SEARCH_MIN_OPTIONS;
   const queried = showSearch && searchQuery.trim() !== "";
-  const filteredProjects = useMemo(
-    () =>
-      showSearch
-        ? searchPickerOptions({
-            options: projects,
-            query: searchQuery,
-            getLabel: (project) => project.name,
-          })
-        : projects,
-    [projects, searchQuery, showSearch],
-  );
+  // `owner/name` or a GitHub link: a project or repo suggestion on that repo is picked; otherwise the repo can be added.
+  const typedGithub = suggestions && open ? githubRepoName(searchQuery) : null;
+  const typedKey = typedGithub?.toLowerCase();
+  const typedProject = typedKey ? projects.find((project) => githubRepoName(project.gitRemoteUrl)?.toLowerCase() === typedKey) : undefined;
+  const filteredProjects = useMemo(() => {
+    if (!showSearch) return projects;
+    const found = searchPickerOptions({
+      options: projects,
+      query: searchQuery,
+      getLabel: (project) => project.name,
+    });
+    return typedProject ? [typedProject, ...found.filter((project) => project !== typedProject)] : found;
+  }, [projects, searchQuery, showSearch, typedProject]);
   const folders = useFolderPicker({
     hostId: suggestions?.hostId ?? null,
     query: searchQuery,
@@ -151,6 +168,10 @@ export function ProjectSelector({
       .slice(0, FOLDER_SEARCH_ROWS);
   }, [filteredProjects, folders.results]);
   const pasted = suggestions && open ? gitlabRepository(searchQuery) : null;
+  const typedRepo = useMemo<RepoSuggestion | null>(
+    () => typedGithub ? { source: "github", name: typedGithub.split("/")[1]!, repo: typedGithub, updatedAt: null } : null,
+    [typedGithub],
+  );
   const visibleRepos = useMemo<readonly RepoSuggestion[]>(() => {
     if (pasted) return [{source:"gitlab",repo:pasted,name:pasted.split("/").at(-1)!,updatedAt:null}];
     // A Mac repo found by the folder search shows once, with the folders.
@@ -158,12 +179,25 @@ export function ProjectSelector({
     const repos = (suggestions?.repos ?? []).filter(
       (repo) => !(repo.source === "mac" && found.has(getHostPathComparisonKey(repo.path))),
     );
-    return searchPickerOptions({
+    if (!typedGithub || !typedRepo) {
+      return searchPickerOptions({
+        options: repos,
+        query: searchQuery,
+        getLabel: (repo) => repo.name,
+      }).slice(0, VISIBLE_REPO_SUGGESTIONS);
+    }
+    // The suggestion on the typed repo (a Mac folder or GitHub) first, then others its `owner/name` matches. A link names
+    // one repo only. With neither it nor a project on it, the typed repo comes last, to add from GitHub.
+    const same = repos.find((repo) => repo.repo?.toLowerCase() === typedKey);
+    const matches = GITHUB_LINK.test(searchQuery.trim()) ? [] : searchPickerOptions({
       options: repos,
-      query: searchQuery,
+      query: typedGithub,
       getLabel: (repo) => repo.name,
-    }).slice(0, VISIBLE_REPO_SUGGESTIONS);
-  }, [folderResults, searchQuery, suggestions?.repos, pasted]);
+      getAliases: (repo) => (repo.repo ? [repo.repo] : []),
+    });
+    const listed = [...(same ? [same] : []), ...matches.filter((repo) => repo !== same)].slice(0, VISIBLE_REPO_SUGGESTIONS);
+    return same || typedProject ? listed : [...listed, typedRepo];
+  }, [folderResults, searchQuery, suggestions?.repos, pasted, typedGithub, typedKey, typedRepo, typedProject]);
   const folderRows = pathMode ? folders.matches : folderResults;
   const topFolder = pathMode
     ? folders.leaf
@@ -237,8 +271,10 @@ export function ProjectSelector({
     : (selected?.name ?? fallback?.name ?? "No project");
   const triggerIcon =
     isLoading || selected || fallback ? "Folder" : "FolderPlus";
+  const triggerProject = isLoading ? null : (selected ?? fallback);
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
+    if (nextOpen) createProject?.onOpen?.();
     setChosen({ query: "", value: NO_HIGHLIGHT_VALUE });
     if (!nextOpen) {
       setSearchQuery("");
@@ -314,7 +350,13 @@ export function ProjectSelector({
               : cn(PICKER_ROW_CLASS_NAME, isCurrent && "font-medium")
           }
         >
-          {isCompactViewport ? (
+          {showLogos ? (
+            <ProjectLogo
+              projectId={project.id}
+              name={project.name}
+              className={isCompactViewport ? "size-[19px]" : "size-4"}
+            />
+          ) : isCompactViewport ? (
             <Icon
               name="Folder"
               className={cn(
@@ -347,7 +389,22 @@ export function ProjectSelector({
       onSelect={() => pickFolder(entry)}
     />
   ));
-  const repoRows = visibleRepos.map((repo) => repo.source === "gitlab" ? (
+  const repoRows = visibleRepos.map((repo) => repo === typedRepo && repo.source === "github" ? (
+    // Typed, not listed: it says it comes from GitHub even while highlighted, like a pasted GitLab link.
+    <AddRow
+      key={`repo:${repo.repo}`}
+      value={`repo:${repo.repo}`}
+      name={repo.name}
+      detail={null}
+      repositoryUrl={`github.com/${repo.repo.split("/")[0]}`}
+      compact={isCompactViewport}
+      icon="Github"
+      dim={false}
+      adding={addingKey === repo.repo}
+      disabled={addingKey !== null && addingKey !== repo.repo}
+      onSelect={() => addRepo(repo)}
+    />
+  ) : repo.source === "gitlab" ? (
     <GitlabRepoRow
       key={repo.repo}
       repo={repo}
@@ -452,11 +509,19 @@ export function ProjectSelector({
           )}
         >
           <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME}>
-            <Icon
-              name={triggerIcon}
-              className="size-3.5 shrink-0"
-              aria-hidden
-            />
+            {showLogos && triggerProject ? (
+              <ProjectLogo
+                projectId={triggerProject.id}
+                name={triggerProject.name}
+                className="size-3.5"
+              />
+            ) : (
+              <Icon
+                name={triggerIcon}
+                className="size-3.5 shrink-0"
+                aria-hidden
+              />
+            )}
             <span className="min-w-0 truncate" data-promptbox-full-label="">
               {triggerLabel}
             </span>
@@ -492,7 +557,6 @@ export function ProjectSelector({
             commandRef.current?.focus();
           }
         }}
-        // Gray lines, not the theme's accent-tinted border, and a slightly lifted surface in dark mode.
         className={cn(
           isCompactViewport
             ? cn(
@@ -500,7 +564,8 @@ export function ProjectSelector({
                 COMPACT_SHEET_PADDING_CLASS_NAME,
               )
             : cn(
-                "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] flex-col overflow-hidden rounded-xl border-muted bg-[var(--picker-surface)] p-0 shadow-xl [--picker-surface:var(--popover)] dark:[--picker-surface:color-mix(in_oklch,var(--ink)_4%,var(--canvas))]",
+                "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] flex-col overflow-hidden p-0",
+                PICKER_SURFACE_CLASS_NAME,
                 suggestions ? "w-[18.75rem]" : "w-52",
               ),
         )}
@@ -749,7 +814,9 @@ function AddRow({
         "animate-in fade-in duration-300 motion-reduce:animate-none",
       )}
     >
-      {repositoryUrl ? (
+      {repositoryUrl && icon === "Github" ? (
+        <Icon name="Github" className={cn(compact ? "size-[19px]!" : "size-4!", "shrink-0")} aria-hidden />
+      ) : repositoryUrl ? (
         <img className={cn(compact ? "size-[19px]" : "size-4", "shrink-0")} src="/gitlab.svg" alt="" />
       ) : compact ? (
         <Icon name={icon} className="size-[19px]! shrink-0 text-muted-foreground/60" aria-hidden />
@@ -808,6 +875,18 @@ function GitlabRepoRow({
   useEffect(() => {
     if (connection.error) appToast.error(connection.error);
   }, [connection.error]);
+  // The system browser didn't open (#4251): offer the sign-in link for any other browser.
+  const unopened = signIn.unopened;
+  useEffect(() => {
+    if (unopened)
+      appToast.error("Your browser didn't open", {
+        description: "Copy the sign-in link and paste it into any browser.",
+        action: {
+          label: "Copy link",
+          onClick: () => void copyToClipboardWithToast(unopened),
+        },
+      });
+  }, [unopened]);
   const [settled, setSettled] = useState("");
   useEffect(() => {
     const timer = setTimeout(() => setSettled(repo.repo), 400);

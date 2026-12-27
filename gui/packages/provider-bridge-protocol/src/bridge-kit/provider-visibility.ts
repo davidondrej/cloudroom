@@ -31,11 +31,10 @@ export function createProviderVisibilityMetadata<
 >(
   args: CreateProviderVisibilityMetadataArgs<TRawEvent>,
 ): ProviderVisibilityMetadata<TRawEvent> {
+  const { parseRawEvent, describeParsedRawEvent } = args;
   return {
-    parseRawEvent: args.parseRawEvent,
-    describeParsedRawEvent: args.describeParsedRawEvent,
-    describeRawEvent(event) {
-      return args.describeParsedRawEvent(args.parseRawEvent(event));
-    },
+    parseRawEvent,
+    describeParsedRawEvent,
+    describeRawEvent: (event) => describeParsedRawEvent(parseRawEvent(event)),
   };
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { toolInputSchema } from "./contracts.js";
-import { NOT_UNIQUE_MESSAGE } from "./tool-definition.js";
+import { NOT_UNIQUE_MESSAGE, buildTimeoutMessage } from "./tool-definition.js";
 import {
   MAX_INTERACTION_PAYLOAD_BYTES,
   PreviewTooLargeError,
@@ -329,5 +329,40 @@ describe("buildToolResult", () => {
 
     expect(result.answers).not.toHaveProperty("Which DB?");
     expect(result.answers["Which extras?"]).toBe("Tracing");
+  });
+
+  it("handles prototype-named question ids and prompts safely", () => {
+    const protoPayload = {
+      questions: [
+        {
+          id: "toString",
+          prompt: "__proto__",
+          shortLabel: "Proto",
+          multiSelect: false,
+          allowFreeText: true,
+          options: [
+            { value: "v0", label: "Yes", description: "Pick yes." },
+            { value: "v1", label: "No", description: "Pick no." },
+          ],
+        },
+      ],
+    };
+
+    const empty = buildToolResult(protoPayload, { answers: {} });
+    expect(Object.keys(empty.answers)).toEqual([]);
+
+    const answered = buildToolResult(protoPayload, {
+      answers: { toString: { selected: ["v0"] } },
+    });
+    expect(Object.hasOwn(answered.answers, "__proto__")).toBe(true);
+    expect(answered.answers["__proto__"]).toBe("Yes");
+  });
+});
+
+describe("buildTimeoutMessage", () => {
+  it("clamps negative and non-finite elapsed durations to 0s", () => {
+    expect(buildTimeoutMessage(-5000)).toContain("0s");
+    expect(buildTimeoutMessage(Number.NaN)).toContain("0s");
+    expect(buildTimeoutMessage(61_400)).toContain("61s");
   });
 });

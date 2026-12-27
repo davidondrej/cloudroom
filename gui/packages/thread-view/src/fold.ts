@@ -1,6 +1,5 @@
 import {
   LOCAL_WORKFLOW_TASK_TYPE,
-  isBackgroundAgentTaskType,
   isBackgroundCommandTaskType,
   requireThreadEventScopeTurnId,
   type ActiveThinking,
@@ -34,6 +33,8 @@ import {
   bufferedTextKey,
   buildAcceptedClientRequestById,
   buildRejectedClientRequestById,
+  dropRecoveredHostLossEndings,
+  dropRecoveredStallWarnings,
   getEventParentToolCallId,
   getEventProviderThreadId,
   getEventTurnId,
@@ -45,6 +46,7 @@ import {
   type ThreadEventWithMeta,
 } from "./events.js";
 import {
+  extractActiveTurnStartedAt,
   extractThreadContextWindowUsage,
   extractThreadTimelineActivePromptMode,
   extractThreadTimelineGoal,
@@ -559,27 +561,6 @@ function selectActiveBackgroundLists(
     return undefined;
   };
 
-  // Enrich background agent models across task families (only from native delegation models)
-  const modelByFamily = new Map<string, string>();
-  for (const entry of state.tools.backgroundTasksByItemId.values()) {
-    if (!isBackgroundAgentTaskType(entry.row.taskType)) continue;
-    const genMatch = /#(\d+)$/.exec(entry.row.itemId);
-    const familyKey =
-      entry.familyId !== null
-        ? `family:${entry.familyId}`
-        : genMatch && Number(genMatch[1]) > 1
-          ? entry.row.itemId.slice(0, -genMatch[0].length)
-          : entry.row.itemId;
-    const parentId = state.parentByRow.get(entry.row);
-    const parentModel = parentId
-      ? state.tools.delegationModelByCallId.get(parentId)
-      : undefined;
-    const model =
-      parentModel ?? entry.row.model ?? modelByFamily.get(familyKey) ?? null;
-    entry.row.model = model;
-    if (model !== null) modelByFamily.set(familyKey, model);
-  }
-
   const workflows: TimelineWorkflowWorkRow[] = [];
   const bgCandidates: TimelineWorkflowWorkRow[] = [];
   const representedRoots = new Set<string>();
@@ -694,11 +675,31 @@ function buildPendingSteerRows(
     const accepted = acceptedById.get(event.requestId);
     if (accepted !== undefined) continue;
 
-    const rejMeta =
-      rejectedById.get(event.requestId) ?? legacyRejectedMeta.get(event.requestId);
-    if (rejMeta) {
+    const rejected = rejectedById.get(event.requestId);
+    if (rejected) {
+      if (rejected.reason !== "turn_busy") {
+        out.push(
+          ...buildClientUserRows(
+            event,
+            rejected.meta,
+            "rejected",
+            undefined,
+            threadStatus,
+          ),
+        );
+      }
+      continue;
+    }
+    const legacyMeta = legacyRejectedMeta.get(event.requestId);
+    if (legacyMeta) {
       out.push(
-        ...buildClientUserRows(event, rejMeta, "rejected", undefined, threadStatus),
+        ...buildClientUserRows(
+          event,
+          legacyMeta,
+          "rejected",
+          undefined,
+          threadStatus,
+        ),
       );
       continue;
     }
@@ -732,6 +733,7 @@ export function foldEvents(
 ): {
   rows: TimelineSourceRow[];
   parentByRow: Map<TimelineSourceRow, string>;
+  referencedParents: Set<string>;
   legacyAssistantIds: Set<string>;
   activeThinking: ActiveThinking | null;
   activeWorkflows: TimelineWorkflowWorkRow[];
@@ -881,7 +883,8 @@ export function foldEvents(
       });
       state.closedTurnIds.add(completedId);
       state.openTurnIds.delete(completedId);
-      if (event.status === "interrupted") {
+      // A failed turn won't finish its open tools either, so a later turn must not show them pending again (#2690).
+      if (event.status === "interrupted" || event.status === "failed") {
         state.interruptedTurnCompletedAt.set(completedId, meta.createdAt);
       }
       const rStatus = event.status === "completed" ? "completed" : "interrupted";
@@ -935,6 +938,7 @@ export function foldEvents(
 
     // Rejected client request
     if (event.type === "client/turn/rejected") {
+      if (event.reason === "turn_busy") continue;
       const req = clientReqById.get(event.requestId);
       if (req) {
         for (const r of buildClientUserRows(
@@ -1229,6 +1233,7 @@ export function foldEvents(
           seen.row.title = `${op.row.title} ×${seen.count}`;
         }
       } else {
+        if (effectiveParent) state.parentByRow.set(op.row, effectiveParent);
         state.rows.push(op.row);
       }
       continue;
@@ -1241,13 +1246,17 @@ export function foldEvents(
     }
   }
 
-  // Finalize interrupted turns
-  for (const [turnId, completedAt] of state.interruptedTurnCompletedAt) {
-    const set = new Set([turnId]);
-    interruptPendingTools(state.tools, completedAt, set);
-    interruptPendingFileEdits(state.tools, set);
+  // Finalize interrupted turns in one pass rather than re-scanning all rows per turn.
+  if (state.interruptedTurnCompletedAt.size > 0) {
+    interruptPendingTools(state.tools, null, state.interruptedTurnCompletedAt);
+    interruptPendingFileEdits(state.tools, state.interruptedTurnCompletedAt);
     for (const row of state.rows) {
-      if (row.turnId !== turnId) continue;
+      if (
+        row.turnId === null ||
+        !state.interruptedTurnCompletedAt.has(row.turnId)
+      ) {
+        continue;
+      }
       if (row.kind === "system" && row.systemKind === "operation") {
         interruptOperationRow(row, state.provisioningStateByRow);
       } else if (
@@ -1346,6 +1355,11 @@ export function foldEvents(
   const { activeWorkflows, activeBackgroundCommands } =
     selectActiveBackgroundLists(state, visibleRows);
   unlinkFinishedBackgroundCommands(state, visibleRows);
+  const { referencedParents } = state.tools;
+  for (const parent of state.parentByRow.values()) {
+    referencedParents.add(parent);
+  }
+
   // A running background command shows as a bubble at the end of the chat, not where it started.
   const waiting = new Set(
     activeBackgroundCommands.filter((row) =>
@@ -1361,6 +1375,7 @@ export function foldEvents(
             (row) => !(row.kind === "work" && row.workKind === "workflow" && waiting.has(row)),
           ),
     parentByRow: state.parentByRow,
+    referencedParents,
     legacyAssistantIds: state.legacyAssistantIds,
     activeThinking: opts.includeActiveThinking
       ? buildActiveThinking(state, opts.threadStatus)
@@ -1395,6 +1410,7 @@ export interface BuildThreadTimelineFromEventsArgs {
 export interface ThreadTimelineFromEventsResult {
   activePromptMode: ThreadTimelineActivePromptMode | null;
   activeThinking: ActiveThinking | null;
+  activeTurnStartedAt?: number;
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
   contextWindowUsage: ThreadContextWindowUsage | null;
@@ -1407,12 +1423,15 @@ export interface ThreadTimelineFromEventsResult {
 export function buildThreadTimelineFromEvents(
   args: BuildThreadTimelineFromEventsArgs,
 ): ThreadTimelineFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredStallWarnings(
+    dropRecoveredHostLossEndings(orderEvents(args.events)),
+  );
   const folded =
     ordered.length === 0
       ? {
           rows: [],
           parentByRow: new Map<TimelineSourceRow, string>(),
+          referencedParents: new Set<string>(),
           legacyAssistantIds: new Set<string>(),
           activeThinking: null,
           activeWorkflows: [],
@@ -1429,18 +1448,16 @@ export function buildThreadTimelineFromEvents(
           workspaceRoot: args.options.workspaceRoot,
         });
 
-  const assembled = assembleTimelineRows(
-    {
-      rows: folded.rows,
-      events: ordered,
-      parentByRow: folded.parentByRow,
-      legacyAssistantIds: folded.legacyAssistantIds,
-      completedTurnDisplay: args.options.completedTurnDisplay,
-      includeNestedRows: args.options.includeNestedRows,
-      turnMessageDetail: args.options.turnMessageDetail,
-    },
-    true,
-  );
+  const assembled = assembleTimelineRows({
+    rows: folded.rows,
+    events: ordered,
+    parentByRow: folded.parentByRow,
+    referencedParents: folded.referencedParents,
+    legacyAssistantIds: folded.legacyAssistantIds,
+    completedTurnDisplay: args.options.completedTurnDisplay,
+    includeNestedRows: args.options.includeNestedRows,
+    turnMessageDetail: args.options.turnMessageDetail,
+  });
   const rows = folded.hasUnresolvedClientRequest
     ? [
         ...assembled,
@@ -1462,6 +1479,9 @@ export function buildThreadTimelineFromEvents(
         })
       : null,
     activeThinking: folded.activeThinking,
+    ...(args.options.isLatestPage && args.options.threadStatus === "active"
+      ? { activeTurnStartedAt: extractActiveTurnStartedAt(ordered) }
+      : {}),
     activeWorkflows: folded.activeWorkflows,
     activeBackgroundCommands: folded.activeBackgroundCommands,
     contextWindowUsage: extractThreadContextWindowUsage(args.contextWindowEvents),
@@ -1500,12 +1520,15 @@ export type ThreadTimelineTurnDetailsFromEventsResult =
 export function buildThreadTimelineTurnDetailsFromEvents(
   args: BuildThreadTimelineTurnDetailsFromEventsArgs,
 ): ThreadTimelineTurnDetailsFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredStallWarnings(
+    dropRecoveredHostLossEndings(orderEvents(args.events)),
+  );
   const folded =
     ordered.length === 0
       ? {
           rows: [],
           parentByRow: new Map<TimelineSourceRow, string>(),
+          referencedParents: new Set<string>(),
           legacyAssistantIds: new Set<string>(),
         }
       : foldEvents(ordered, {
@@ -1518,18 +1541,17 @@ export function buildThreadTimelineTurnDetailsFromEvents(
           workspaceRoot: args.options.workspaceRoot,
         });
 
-  const nestedRows = assembleTimelineRows(
-    {
-      rows: folded.rows,
-      events: ordered,
-      parentByRow: folded.parentByRow,
-      legacyAssistantIds: folded.legacyAssistantIds,
-      completedTurnDisplay: args.options.completedTurnDisplay,
-      includeNestedRows: true,
-      turnMessageDetail: "full",
-    },
-    false,
-  ).filter(
+  const nestedRows = assembleTimelineRows({
+    rows: folded.rows,
+    events: ordered,
+    parentByRow: folded.parentByRow,
+    referencedParents: folded.referencedParents,
+    legacyAssistantIds: folded.legacyAssistantIds,
+    completedTurnDisplay: args.options.completedTurnDisplay,
+    includeNestedRows: true,
+    turnMessageDetail: "full",
+    preserveTurns: true,
+  }).filter(
     (r) => !(r.kind === "turn" && r.summaryCount === 0 && r.children === null),
   );
 

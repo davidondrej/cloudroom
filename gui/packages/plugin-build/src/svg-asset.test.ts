@@ -16,7 +16,6 @@ const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 
 const FIRST_PARTY_BRANDING_SVGS = [
   "examples/plugins/echo-provider/icons/receipt.svg",
-  "plugins/plugin-api-docs/icons/ai-generative.svg",
   "plugins/provider-acp/icons/acp.svg",
   "plugins/provider-acp/icons/cursor.svg",
   "plugins/provider-acp/icons/grok.svg",
@@ -259,7 +258,6 @@ describe("assertValidPluginLogoSvg (SVG logos and provider icons, at build)", ()
       expect(() => assertValidPluginLogoSvg(bytes, relative)).not.toThrow();
     },
   );
-
 });
 
 describe("assertValidPluginIconSvg", () => {

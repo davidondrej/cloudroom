@@ -11,7 +11,7 @@ import type { MarkdownLinkRouting } from "./markdown-link-routing";
 import {
   buildThreadStorageRawContentUrl,
   buildThreadWorktreeRawContentUrl,
-} from "@/lib/file-content-urls";
+} from "@/lib/links/content-urls";
 
 afterEach(cleanup);
 

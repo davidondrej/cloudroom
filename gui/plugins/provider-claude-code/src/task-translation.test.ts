@@ -593,6 +593,80 @@ describe("claude-code background task translation", () => {
     });
   });
 
+  it("tracks a shell Claude backgrounds after its tool_result closed the call (#3600)", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_bash_auto",
+        toolName: "Bash",
+        input: { command: "pnpm test" },
+      }),
+      context,
+    );
+    harness.translate(
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_bash_auto",
+              content: "Command running in background with ID: bauto1.",
+              is_error: false,
+            },
+          ],
+        },
+        session_id: "s-1",
+      },
+      context,
+    );
+    const started = collectTaskEvents(
+      harness.translate(
+        {
+          type: "system",
+          subtype: "task_started",
+          task_id: "bauto1",
+          tool_use_id: "toolu_bash_auto",
+          description: "Run the tests",
+          task_type: "local_bash",
+          is_backgrounded: true,
+          uuid: "u-auto-1",
+          session_id: "s-1",
+        },
+        context,
+      ),
+    );
+    expect(started).toHaveLength(1);
+    expect(backgroundTaskItem(started[0]!)).toMatchObject({
+      taskType: "local_bash",
+      status: "pending",
+      parentToolCallId: harness.itemId("toolu_bash_auto", "bb-thread-1"),
+    });
+
+    // The turn's tool uses are forgotten when it ends.
+    harness.translate(
+      { type: "result", subtype: "end_turn", session_id: "s-1" },
+      context,
+    );
+    const late = harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "bauto2",
+        tool_use_id: "toolu_bash_auto",
+        description: "Run the tests again",
+        task_type: "local_bash",
+        uuid: "u-auto-2",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(late).toEqual([]);
+  });
+
   it("ignores tasks spawned by an unforwarded child (workflow agent)", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };

@@ -1,22 +1,24 @@
 //! `room-cli status` and `room-cli provider`, as in Local threads (ADR 20261110-235800): what a Cloud agent reads
 //! about its own thread and the agents it can start. Both answer from what this Core already knows.
 use super::{
-    Manager, relay,
-    thread::{Failure, agent, caller, fail, session_failure},
+    Manager,
+    thread::{Failure, agent, caller, fail, listed, session_failure, website_failure},
 };
 use crate::{preview::Peer, runtime};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
     routing::get,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, sync::Arc, time::Duration};
 
 const USAGE: &str = "room-cli status
 room-cli provider list
-room-cli provider models PROVIDER";
+room-cli provider models PROVIDER
+room-cli project list [--include-personal]";
 
 /// How long `status` waits for the website's list of children in sandboxes of their own before it answers without
 /// them: the thread's own state must come back fast, even while the website is slow (#1977).
@@ -31,6 +33,47 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/thread", get(status))
         .route("/providers", get(providers))
         .route("/providers/{id}/models", get(models))
+        .route("/projects", get(projects))
+}
+
+#[derive(Deserialize)]
+struct ProjectsQuery {
+    #[serde(default)]
+    include_personal: bool,
+}
+
+/// Projects this Cloud thread can spawn into, from the website's synced catalog.
+async fn projects(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Query(query): Query<ProjectsQuery>,
+) -> Result<Json<Value>, Failure> {
+    let session = caller(&m, peer, "project list")?;
+    let Some(api) = &m.history.api else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Projects are listed through Cloudroom's website, which this Cloudroom doesn't use.",
+        ));
+    };
+    let ask = [(
+        "include_personal",
+        if query.include_personal { "1" } else { "0" },
+    )];
+    let answer =
+        match super::history::with_unlock(&m, Some(&session), "list your projects", None, || {
+            api.get("projects", &ask)
+        })
+        .await
+        {
+            Err(super::history::ApiError::Status(404, _)) => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    "Cloudroom's website can't list projects yet. Try again after it updates.",
+                ));
+            }
+            answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
+        };
+    Ok(Json(answer))
 }
 
 /// The calling thread and its open children, under the Local CLI's names.
@@ -39,12 +82,11 @@ async fn status(
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>, Failure> {
     let id = caller(&m, peer, "status")?;
-    let mut children = m.children(&id, None, false).await;
-    relay::own_children(&m, &id, false, &mut children, CHILDREN_WAIT).await;
-    let mut answer = json!({"thread":m.thread(&id),"childThreads":children["children"]});
+    let mut list = listed(&m, &id, false, CHILDREN_WAIT).await;
+    let mut answer = json!({"thread":list["thread"].take(),"childThreads":list["children"].take()});
     // Children in sandboxes of their own are missing while the website can't be reached.
-    if children["note"].is_string() {
-        answer["note"] = children["note"].take();
+    if list["note"].is_string() {
+        answer["note"] = list["note"].take();
     }
     Ok(Json(answer))
 }
@@ -106,13 +148,17 @@ async fn models(
             | runtime::Kind::Claude
             | runtime::Kind::Cursor
             | runtime::Kind::OpenCode
+            | runtime::Kind::Hermes
             | runtime::Kind::Antigravity
     ) {
         return Ok(Json(fallback()));
     }
-    // OpenCode and Antigravity still answer as before when their list can't be read; a missing Antigravity login
+    // OpenCode, Hermes, and Antigravity still answer as before when their list can't be read; a missing Antigravity login
     // says so (#2634).
-    let soft = matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Antigravity);
+    let soft = matches!(
+        kind,
+        runtime::Kind::OpenCode | runtime::Kind::Hermes | runtime::Kind::Antigravity
+    );
     let sign_in = runtime::antigravity::SIGN_IN;
     if kind == runtime::Kind::Antigravity && runtime::antigravity::needs_login(&m.config) {
         return Err(fail(StatusCode::CONFLICT, sign_in));
@@ -127,8 +173,14 @@ async fn models(
         ));
     }
     // A saved list answers at once; the first call asks the agent itself. Antigravity's login and models change
-    // under it, so its list is at most a minute old, as in the app.
-    let lookup = m.catalog(kind, kind != runtime::Kind::Antigravity);
+    // under it, so its list uses the timed catalog (and refreshes immediately when its login/model files change).
+    let lookup = async {
+        if kind == runtime::Kind::Antigravity {
+            m.model_catalog(kind).await
+        } else {
+            m.saved_catalog(kind).await
+        }
+    };
     let found = if soft {
         tokio::time::timeout(MODELS_WAIT, lookup).await.ok()
     } else {
@@ -142,8 +194,15 @@ async fn models(
         _ => return Ok(Json(fallback())),
     };
     let mut list: Vec<Value> = Vec::with_capacity(models.len() + 1);
-    if kind == runtime::Kind::OpenCode && !models.iter().any(|model| model.model == "default") {
-        let efforts: Vec<Value> = runtime::OPENCODE_REASONING_LEVELS
+    if matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Hermes)
+        && !models.iter().any(|model| model.model == "default")
+    {
+        let default_levels = if kind == runtime::Kind::Hermes {
+            runtime::HERMES_REASONING_LEVELS
+        } else {
+            runtime::OPENCODE_REASONING_LEVELS
+        };
+        let efforts: Vec<Value> = default_levels
             .iter()
             .map(|level| json!({"reasoningEffort":level}))
             .collect();
@@ -161,13 +220,12 @@ async fn models(
 }
 
 /// Local commands the app on the user's computer has and a sandbox doesn't.
-pub const LOCAL_ONLY: [&str; 17] = [
+pub const LOCAL_ONLY: [&str; 16] = [
     "cloud",
     "vm",
     "import",
     "browser",
     "settings",
-    "project",
     "machine",
     "updates",
     "terminal",
@@ -227,5 +285,47 @@ pub async fn provider_cli(args: &[String]) -> io::Result<i32> {
             let help = words.iter().any(|word| matches!(*word, "--help" | "-h"));
             Ok(if words.is_empty() || help { 0 } else { 2 })
         }
+    }
+}
+
+/// Core's `/projects` route reads this flag as a `bool`, so it must say `true`, not `1`.
+const PERSONAL_PROJECTS: &str = "/projects?include_personal=true";
+
+/// `room-cli project list [--include-personal]`. Other project subcommands run on the user's computer.
+pub async fn project_cli(args: &[String]) -> io::Result<i32> {
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|word| *word != "--json")
+        .collect();
+    match words.as_slice() {
+        ["list"] => print("/projects", crate::mac::UNLOCK_WAIT).await,
+        ["list", "--include-personal"] | ["--include-personal", "list"] => {
+            print(PERSONAL_PROJECTS, crate::mac::UNLOCK_WAIT).await
+        }
+        [] | ["--help"] | ["-h"] | ["list", "--help"] | ["list", "-h"] => {
+            println!("room-cli project list [--include-personal]");
+            Ok(0)
+        }
+        [sub, ..] if !sub.starts_with('-') && *sub != "list" => {
+            eprintln!("{}", on_computer(&format!("project {sub}")));
+            Ok(2)
+        }
+        _ => {
+            println!("room-cli project list [--include-personal]");
+            Ok(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_personal_path_parses() {
+        let uri = PERSONAL_PROJECTS.parse().unwrap();
+        let Query(query) = Query::<ProjectsQuery>::try_from_uri(&uri).unwrap();
+        assert!(query.include_personal);
     }
 }

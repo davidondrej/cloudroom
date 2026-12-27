@@ -16,7 +16,7 @@ runtimes.
 
 Plugins are on by default. Builtin plugins (`builtin:<name>`) ship with Cloudroom;
 user-installed plugins come from `room-cli plugin install` or the official store.
-Plugin state lives under `<bb-data-dir>/plugins/<id>/` (per-plugin SQLite file,
+Plugin state lives under `<room-data-dir>/plugins/<id>/` (per-plugin SQLite file,
 secrets, logs).
 
 The builtin Custom instructions plugin adds a multiline editor under Settings
@@ -157,7 +157,7 @@ added/updated/unchanged counts.
                                  npm:<package>[@<version|tag|range>]
                                  (installs prompt —
                                  pass --yes to skip). Managed git:/npm:
-                                 installs refuse engines.bb / engines.bbPluginSdk
+                                 installs refuse engines.room / engines.roomPluginSdk
                                  mismatches, manifest/artifact identity
                                  mismatches, and ids reserved by bundled plugins
                                  Omitted npm specs, ranges, dist-tags, omitted
@@ -167,7 +167,7 @@ added/updated/unchanged counts.
                                  --subdirectory <path> installs one plugin
                                  directory of a multi-plugin git:/path:
                                  repository; --plugin <name> installs the
-                                 .bb/plugins.json entry with that name
+                                 .cloudroom/plugins.json entry with that name
                                  (the two flags are mutually exclusive)
                                  --tag-prefix <prefix> resolves a git: semver
                                  range over <prefix>vX.Y.Z tags
@@ -207,7 +207,7 @@ added/updated/unchanged counts.
                                  plugins are refused until it is off
   room-cli plugin config <id> [set <key> <value> | unset <key>]
                                  Show or change a plugin's declared settings
-  room-cli plugin logs <id> [-n N] [-f]  Print (or follow) a plugin's bb.log output
+  room-cli plugin logs <id> [-n N] [-f]  Print (or follow) a plugin's room.log output
   room-cli plugin run <id> [args...]   Run a plugin command explicitly (also works when core owns its name)
   room-cli plugin token <id> [--rotate]  Print the token for auth:"token" HTTP
                                  routes; --rotate generates a new token,
@@ -219,10 +219,10 @@ added/updated/unchanged counts.
   room-cli plugin new <name>           Scaffold a todo-list plugin (server.ts,
                                  app.tsx with a sidebar page, a `room-cli <id>` CLI
                                  command, and a skill) and install its npm
-                                 dependencies, including @get-bb/plugin-sdk
+                                 dependencies, including @cloudroom-dev/plugin-sdk
                                  pinned to this Cloudroom's exact SDK version (no
                                  server required)
-  room-cli plugin types [path]         Sync a plugin's @get-bb/plugin-sdk surface to
+  room-cli plugin types [path]         Sync a plugin's @cloudroom-dev/plugin-sdk surface to
                                  this Cloudroom (default: cwd): repin the npm
                                  devDependency to this Cloudroom's SDK version and
                                  the type-only devDependencies of the packages
@@ -232,7 +232,7 @@ added/updated/unchanged counts.
                                  still carries them; --check writes nothing
                                  and exits non-zero on a mismatch
   room-cli plugin migrate [path]       Switch a plugin that still vendors types/ to
-                                 the @get-bb/plugin-sdk npm package (default:
+                                 the @cloudroom-dev/plugin-sdk npm package (default:
                                  cwd): pin the devDependency, drop the tsconfig
                                  path map, delete the vendored declarations.
                                  Prints the plan and asks first; --yes skips
@@ -241,9 +241,9 @@ added/updated/unchanged counts.
                                  nothing migrates unless you ask
   room-cli plugin build [path]         Compile the plugin into dist/ — the backend
                                  bundle (server.js, server.meta.json); when
-                                 bb.app is declared, the minified frontend
+                                 room.app is declared, the minified frontend
                                  bundle (app.js, app.css, app.meta.json); when
-                                 bb.host is declared, the self-contained Node
+                                 room.host is declared, the self-contained Node
                                  host bundle (host.js, host.js.map,
                                  host.meta.json recording its digest — host
                                  daemons fetch and verify the bundle by that
@@ -253,6 +253,14 @@ added/updated/unchanged counts.
                                  major/version, artifactFormatVersion,
                                  pluginId, pluginVersion, and builtWith (Cloudroom +
                                  plugin SDK versions); no server required
+  room-cli plugin publish [path]       Publish a plugin (default: cwd) for every
+                                 Cloudroom user: build it, pack it, and upload it
+                                 to cloudroom.dev, which hosts it and lists it on
+                                 the Plugins page. Needs a paid Cloudroom account
+                                 (up to 20 publishes/day), the package name
+                                 room-plugin-<name>, and a new version each time
+  room-cli plugin unpublish <id>       Take a plugin you published off the Plugins
+                                 page; publishing a new version brings it back
   room-cli plugin dev [path]           Watch a plugin's sources (default: cwd) and
                                  on every change rebuild its declared frontend
                                  (unminified, for readable stack traces),
@@ -275,17 +283,17 @@ added/updated/unchanged counts.
                                  cached icons are deleted; plugins installed
                                  from it keep running as direct installs and
                                  keep checking for updates from their recorded
-                                 source. bb-official and bb-community cannot
+                                 source. room-official and bb-community cannot
                                  be removed
 
 Multi-plugin repositories
 
 One repository can hold several plugins. Each plugin directory stays an
 ordinary plugin package with its own package.json and cloudroom manifest. An optional
-collection manifest at .bb/plugins.json indexes them:
+collection manifest at .cloudroom/plugins.json indexes them:
 
   {
-    "$schema": "https://getbb.app/schemas/plugins.schema.json",
+    "$schema": "https://www.cloudroom.dev/marketplace/schemas/plugins.schema.json",
     "schemaVersion": 1,
     "name": "acme-plugins",
     "plugins": [
@@ -307,7 +315,7 @@ Install one plugin of the repository:
   room-cli plugin install path:/work/repo --plugin sidebar
 
 --subdirectory is the primitive and works without a collection manifest.
---plugin resolves a name from .bb/plugins.json. Installs from one repository
+--plugin resolves a name from .cloudroom/plugins.json. Installs from one repository
 and commit share a single checkout. When a repository has a collection
 manifest, is not a plugin itself, and neither flag is given, the install fails
 and lists the entry names. cloudroom records the subdirectory, so outdated, update,
@@ -315,7 +323,7 @@ rollback, and remove keep working per plugin.
 
 Cloudroom Official plugins
 
-Cloudroom's official plugins ship inside the app. The reserved `bb-official`
+Cloudroom's official plugins ship inside the app. The reserved `room-official`
 marketplace describes these plugins with the standard v2 format. Its catalog
 uses a local path. It never uses the network. `room-cli marketplace list` shows it
 first. You cannot add or remove it.
@@ -323,15 +331,23 @@ first. You cannot add or remove it.
 The plugins appear in the first Browse shelf, Cloudroom Official. They also appear in
 their category shelves. Install a plugin by its bare name or its qualified name.
 For example, use
-`room-cli plugin install tasks` or `room-cli plugin install tasks@bb-official`. cloudroom copies the
+`room-cli plugin install tasks` or `room-cli plugin install tasks@room-official`. cloudroom copies the
 plugin from the app bundle. An app update also updates the bundled copy.
 
-The BB Marketplace has the reserved name `bb-community`. It lists
-reviewed plugins that live outside the app bundle. cloudroom requests the v2 manifest
-from https://getbb.app/marketplace/v2/marketplace.json. A 404 response makes
-cloudroom request the v1 manifest. Other errors do not cause this fallback. Set
-BB_MARKETPLACE_URL to override the URL. cloudroom reads the manifest at startup and
-every two hours.
+The community catalog has the reserved name `bb-community` (labeled "BB Community").
+It lists compatible plugins from Cloudroom creators and BB Community that live outside
+the app bundle. cloudroom requests the v2 manifest from
+https://marketplace.cloudroom.run/v2/marketplace.json. Set ROOM_MARKETPLACE_URL to
+override the URL. cloudroom reads the manifest at startup and every two hours.
+
+Publish a plugin for every Cloudroom user with `room-cli plugin publish`. Cloudroom hosts
+the package itself:
+1. Name the package `room-plugin-<name>` in `package.json`. The first account to publish a name owns it.
+2. Set `roomMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
+3. Sign in to a paid Cloudroom account in the app and run `room-cli plugin publish` (up to 20 publishes/day; unpublishing works on Free). Every publish needs a new `version`.
+Nobody reviews published plugins, so cloudroom treats every community catalog entry like
+a third-party listing (below): the install shows its author and exact source, and
+installs only the commit or version shown.
 
 cloudroom stores the last catalog that it validated. An invalid manifest keeps that
 catalog. The app also includes a seed snapshot for the first offline start. A
@@ -343,12 +359,11 @@ the short description, and `room-cli plugin search --json` returns it as `overvi
 An install uses the normal git or npm source pipeline. cloudroom records the source
 marketplace.
 
-The BB Marketplace also publishes install counts beside its
-manifest, at https://getbb.app/marketplace/v1/stats.json. cloudroom re-reads that
+Cloudroom also publishes install counts beside the manifest, at
+https://marketplace.cloudroom.run/v2/stats.json. cloudroom re-reads that
 file on every refresh — the counts move while the manifest sits unchanged —
 and shows them in the store and in the Installs column of `room-cli plugin search`.
-BB computes these counts; Cloudroom only displays them. No third-party
-marketplace has counts.
+No third-party marketplace has counts.
 
 Cloudroom Official entries use the same counts. cloudroom finds each count in the Cloudroom
 Community `stats.json` file by the plugin id.
@@ -360,11 +375,11 @@ with git:<url>[@<ref>] (cloudroom reads marketplace.json from the checkout), or 
 path:<directory> on the cloudroom server's machine:
 
   room-cli marketplace add https://plugins.acme.dev/marketplace.json
-  room-cli marketplace add git:github.com/acme/bb-marketplace@main
+  room-cli marketplace add git:github.com/acme/room-marketplace@main
   room-cli marketplace add path:/work/acme-marketplace
 
 The manifest `name` is the marketplace identity. cloudroom refuses a duplicate name.
-The `bb-official` and `bb-community` names are reserved. You cannot add or
+The `room-official` and `bb-community` names are reserved. You cannot add or
 remove them. A third-party marketplace can use manifest v1 or v2. A git or
 path marketplace reads icons
 from its checkout. An HTTPS marketplace resolves relative icon URLs against
@@ -385,12 +400,15 @@ Several matches fail and list the id@marketplace choices. Every other source
 form — Git repository URLs, path:, npm:, git:, builtin:, and path-like
 syntax — is unchanged and still bypasses catalog resolution.
 
-Before an install from a third-party marketplace, cloudroom resolves and
+Before an install from any marketplace listing (every catalog entry that is not
+bundled with the app, bb-community included), cloudroom resolves and
 shows the true source: the npm package with its range or dist-tag, or the git
 URL with its ref or semver range, its subdirectory, and the exact release tag
-and commit that range currently lands on. The confirmation names the
-marketplace and the entry's author. `--yes` skips the prompt, not the
-resolution. The same disclosure appears in the app's install dialog, and
+and commit that range currently lands on (the newest release that runs on this
+Cloudroom). The confirmation names the marketplace and the entry's author, and
+says that Cloudroom did not review the plugin. Only bundled plugins are
+reviewed. `--yes` skips the prompt, not the resolution. The same disclosure
+appears in the app's install dialog, and
 Settings → Plugin marketplaces adds, refreshes, and removes marketplaces with
 the same server routes the CLI uses.
 The install must still match these confirmed source facts. cloudroom refuses the
@@ -402,11 +420,11 @@ resolution, so `room-cli plugin outdated` and `room-cli plugin update` keep work
 the recorded source. Only the catalog rows and the cached icons are deleted.
 
 The Browse tab groups entries by publisher: Cloudroom Official for the plugins
-bundled with the app, BB Marketplace for the curated marketplace's listings, and
+bundled with the app, BB Community for the curated marketplace's listings, and
 each third-party marketplace under its own display name. Grouping keys on the
 marketplace identity, not on the display name, so a marketplace cannot join
 another publisher's group by copying its name. Only the two reserved
-marketplaces can use the Cloudroom Official or BB Marketplace labels. Entry cards show
+marketplaces can use the Cloudroom Official or BB Community labels. Entry cards show
 the author.
 
 For direct git:/npm: installs, updates are manual: `room-cli plugin outdated`
@@ -450,7 +468,7 @@ it has both, the install fails and asks you to choose. Write
 version tags such as `v1` and `v1.2.3` are always the literal tag.
 
 `room-cli plugin search <query>` matches an id, name, description, category, or tag.
-It searches bb-official and each other registered marketplace. The output has a
+It searches room-official and each other registered marketplace. The output has a
 Category column. Status shows installed, compatible, or requires newer Cloudroom.
 Install a bundled plugin by its bare name. Direct
 HTTP(S) Git repository URLs, `path:`, `npm:`, `git:`, and `builtin:`
@@ -486,16 +504,16 @@ it reloads the installed plugin after each rebuild.
 
 The backend half is prebuilt too: when a builtin/official/git/npm install ships
 a dist/server.js built for the running SDK major, the server loads it instead
-of the TypeScript source. A declared `bb.host` is bundled into a self-contained
+of the TypeScript source. A declared `room.host` is bundled into a self-contained
 Node 22 ESM artifact and delivered lazily to the targeted daemon after digest
 verification. Host production code may import public
-`@get-bb/plugin-sdk` entrypoints, Node APIs, and ordinary dependencies, but no
+`@cloudroom-dev/plugin-sdk` entrypoints, Node APIs, and ordinary dependencies, but no
 private `@cloudroom/*` workspace packages; the host build rejects direct, transitive,
 type-only, and relative imports that resolve into those packages.
 Keep the SDK in exact devDependencies: the builder supplies and bundles its
 small host runtime, so managed installs and remote workers do not resolve an
-SDK package at runtime. That covers the bare `@get-bb/plugin-sdk` import. An
-SDK subpath (`@get-bb/plugin-sdk/host`, `/provider-bridge`,
+SDK package at runtime. That covers the bare `@cloudroom-dev/plugin-sdk` import. An
+SDK subpath (`@cloudroom-dev/plugin-sdk/host`, `/provider-bridge`,
 `/provider-bridge/acp`, `/ai-services`) imported from server or host code is
 bundled from the plugin's own installed SDK, so a plugin that imports one
 needs the SDK as a real dependency; the build names the missing install
@@ -512,7 +530,7 @@ frontend bundles re-import and their UI slots remount without a page refresh —
 and replace host worker generations on their next call.
 
 Frontend entries (app.tsx) default-export `definePluginApp` from
-`@get-bb/plugin-sdk/app` and register UI slots: homepageSection (root compose),
+`@cloudroom-dev/plugin-sdk/app` and register UI slots: homepageSection (root compose),
 settingsSection (per-plugin settings page below the host-rendered settings
 form; no props in V1, optional host-rendered title),
 navPanel (own sidebar entry + /plugins/<id>/<path>/* route; the remainder
@@ -543,27 +561,24 @@ same plugin's thread-panel actions). Hooks:
 useRpc, useRealtime, useRealtimeConnectionState (the shared realtime socket's
 connecting/connected/reconnecting lifecycle; reconcile on later connected
 transitions, not the initial connection), useSettings (secrets excluded),
-useBbContext,
-useBbNavigate (including openUrl(url), which applies the current
+useRoomContext,
+useRoomNavigate (including openUrl(url), which applies the current
 client's in-app/external-browser preference, plus
 experimental_openFilePreview({ target, location }) and
 experimental_openFileExternally({ target, location }) for explicit live
-workspace/host/thread-storage files), useComposer
-(read/replace/update/clear scoped composer text,
-apply a class-based text effect, lock input, quote selections, insert mention
-pills, and focus the composer), and useComposerView (reactive bound scope,
-layout, draft, and run state). Plain-text edits preserve attachments and
-reconcile only inline mentions overlapped by the edit. Define RPC methods with `defineRpcContract`
+workspace/host/thread-storage files), and useComposer
+(the composer's reactive draft, scope, and run state, plus replace, insert,
+setSelection, submit, text effects, and input lock). Define RPC methods with `defineRpcContract`
 and Standard Schema-compatible input/output validators (Zod works directly),
-register via `bb.rpc.register(contract, handlers)`, then use a type-only
+register via `room.rpc.register(contract, handlers)`, then use a type-only
 backend contract import with `useRpc<typeof contract>()` for exact frontend
 method/input/result inference. The server validates both schemas and rejects
 non-JSON results (including cyclic and non-finite values) with structured
 error codes. Components are vendored shadcn source the plugin owns (the
 shadcn model): `room-cli plugin new` pre-vendors a starter set into
-components/ui/ and `npx shadcn add @bb/<name>` pulls more from the Cloudroom
-component registry (the full stock shadcn set, version-matched to the
-running Cloudroom via the pinned ref in components.json). Product capabilities are
+components/ui/ and `npx shadcn add @cloudroom/<name>` pulls more from the
+Cloudroom component registry (most of the stock shadcn set, always the newest
+version). For charts, run the stock `npx shadcn add chart`. Product capabilities are
 the exception: UrlLink renders a real anchor whose ordinary
 HTTP(S) activation uses the same client preference as first-party links while
 leaving app routes, modifiers, copying, unsupported schemes, and explicit
@@ -624,41 +639,41 @@ threads the generated `plugin-commands` skill lists the available plugin command
 
 Settings changes do not auto-reload a plugin — run `room-cli plugin reload <id>`
 after configuring. Add --json to plugin commands for machine-readable output.
-Plugin CLI stdout plus stderr is capped at 1,048,576 UTF-8 bytes from the
-shared `@get-bb/plugin-sdk` constant. Results above the ceiling are rejected in
+Plugin CLI stdout plus stderr is capped at 8,388,608 UTF-8 bytes from the
+shared `@cloudroom-dev/plugin-sdk` constant. Results above the ceiling are rejected in
 full with a structured `plugin_cli_output_too_large` error; output is never
 silently clipped. Page growing collections and use file/streaming commands for
 large content.
 
 Authoring a plugin
 
-The loop: `room-cli plugin new <name>` scaffolds `./bb-plugin-<name>` — a working
+The loop: `room-cli plugin new <name>` scaffolds `./room-plugin-<name>` — a working
 todo list with a backend, a sidebar page, a `room-cli <name>` command, and a skill;
 delete what you do not need; `room-cli plugin install .` registers it; `room-cli plugin
 dev` watches and reloads on every save. The manifest is package.json: required
-`bb.name` and `bb.description` human identity, required `bb.branding` with at
-least `icon` or `logo.light`, `bb.server`
-(backend entry, loaded as TypeScript — no build step), optional `bb.app`
-(frontend entry), optional singular `bb.host` (full-trust Node entry run by
-targeted enrolled daemons), optional `bb.skills` (static skill directories auto-imported
-into agent threads unless filtered by `bb.agents.configure`; default
+`room.name` and `room.description` human identity, required `room.branding` with at
+least `icon` or `logo.light`, `room.server`
+(backend entry, loaded as TypeScript — no build step), optional `room.app`
+(frontend entry), optional singular `room.host` (full-trust Node entry run by
+targeted enrolled daemons), optional `room.skills` (static skill directories auto-imported
+into agent threads unless filtered by `room.agents.configure`; default
 `skills/`), `engines.room` (supported cloudroom range),
-and optional `engines.bbPluginSdk` (the lowest plugin SDK you need, read as a
-floor rather than a ceiling; scaffold writes `">=0.4.3"` for SDK 0.4.3). Use
-`bb-plugin-hello` for the package name by
-default. Scoped names such as `@acme/bb-plugin-hello` are also supported. The
-plugin id is the final package-name component minus `bb-plugin-`, so both forms
+and optional `engines.roomPluginSdk` (the lowest plugin SDK you need, read as a
+floor rather than a ceiling; the scaffold writes this Cloudroom's SDK version). Use
+`room-plugin-hello` for the package name by
+default. Scoped names such as `@acme/room-plugin-hello` are also supported. The
+plugin id is the final package-name component minus `room-plugin-`, so both forms
 use `hello`.
 
 The scaffold also writes `PLUGIN_OVERVIEW.md` beside package.json: the
-long-form store listing, shown in an Overview section under `bb.description` on
-the plugin detail page in the app and on getbb.app. It says the same thing as
-`bb.description` at length, so update both together. Keep it under 4000
+long-form store listing, shown in an Overview section under `room.description` on
+the plugin detail page. It says the same thing as
+`room.description` at length, so update both together. Keep it under 4000
 characters, use headings, paragraphs, emphasis, code, blockquotes, lists,
 thematic breaks, and absolute https links only, and do not open with a `#`
-title. A submission to the BB Marketplace requires the file.
+title. `room-cli plugin publish` requires the file.
 
-Plugins can contribute palettes with `bb.themes`: an array of
+Plugins can contribute palettes with `room.themes`: an array of
 `{ id, name, description?, css, codeTheme? }`, where `css` is a
 plugin-relative `.css` file and optional `codeTheme` is
 `{ dark?, light? }` (a bundled Shiki / Pierre name or a plugin-relative
@@ -667,15 +682,15 @@ Appearance and `room-cli theme list`; their selectable id is
 `plugin:<plugin-id>:<theme-id>`. Disabling or removing the owning plugin
 makes cloudroom fall back to the default palette.
 
-Branding is explicit. Declare `bb.branding.icon` as either the plugin's
+Branding is explicit. Declare `room.branding.icon` as either the plugin's
 canonical Cloudroom icon name or a plugin-relative compact SVG such as
 `./assets/icon.svg`. Cloudroom validates and hash-serves path-shaped SVGs, then
 renders them as masks that inherit the surrounding text color. Compact chrome
 prefers the manifest icon, then a contribution's local icon hint, and finally
 Zap. Roomy surfaces reuse the same icon when no logo override is declared.
 
-Add `bb.branding.logo.light` only for intentionally different rich/full-size
-identity artwork; optional `bb.branding.logo.dark` is preferred in dark mode.
+Add `room.branding.logo.light` only for intentionally different rich/full-size
+identity artwork; optional `room.branding.logo.dark` is preferred in dark mode.
 Logo paths must be plugin-relative `.svg`, `.png`, or `.webp` files.
 `room-cli plugin build` refuses an SVG logo that carries a script vector (a
 `script`, `handler` or `listener` element, an `on*` attribute, or a
@@ -690,32 +705,33 @@ the plugin to pick up branding changes.
 
 The backend entry default-exports a factory receiving the full plugin API:
 
-  import type { BbPluginApi } from "@get-bb/plugin-sdk";
-  export default async function plugin(bb: BbPluginApi) { ... }
+  import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+  export default async function plugin(room: RoomPluginApi) { ... }
 
 The import is type-only and erased at load; the scaffold depends on the npm
-package @get-bb/plugin-sdk, pinned to this Cloudroom's exact SDK version, so
+package @cloudroom-dev/plugin-sdk, pinned to this Cloudroom's exact SDK version, so
 `npm install && npx tsc --noEmit` typechecks anywhere — no cloudroom checkout
 needed. The full API lands at
-node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts (plus
+node_modules/@cloudroom-dev/plugin-sdk/bundled-types/room-plugin-sdk.d.ts (plus
 -app.d.ts and -host.d.ts): ordinary readable declarations, not a minified
 bundle — read them
 for an exact signature. Plugins scaffolded before this switch instead vendor
 the root/app declarations in types/, mapped through tsconfig; that layout still
-works for existing entries. Run `room-cli plugin migrate` before adding `bb.host` so
+works for existing entries. Run `room-cli plugin migrate` before adding `room.host` so
 the `/host` and `/testing/host` declaration subpaths are available; migration
 shows every change and asks first.
 The SDK surface grows every release, so `room-cli plugin types` syncs a plugin to
-the running Cloudroom — repinning the SDK devDependency and the shimmed packages'
+the running Cloudroom — repinning the SDK devDependency (or its dependencies
+pin when server or host code imports an SDK subpath) and the shimmed packages'
 type-only devDependencies, or rewriting types/ for a plugin that still
 vendors them. Run it in a cloned or older plugin, and `room-cli
 plugin types --check` in CI. `room-cli plugin build` and `room-cli plugin dev` keep a
 vendored plugin in step for you. Need a symbol the types
 don't explain? Clone the repo: https://github.com/davidondrej/cloudroom. The API in
-one line each — bb.log (plugin-scoped logger behind `room-cli plugin logs`);
-bb.settings.define (declarative settings incl. secrets, editable via
-`room-cli plugin config`); bb.storage.kv (JSON rows ≤256KB) and
-bb.storage.database()+migrate (the plugin's own database); bb.sdk (the full
+one line each — room.log (plugin-scoped logger behind `room-cli plugin logs`);
+room.settings.define (declarative settings incl. secrets, editable via
+`room-cli plugin config`); room.storage.kv (JSON rows ≤256KB) and
+room.storage.database()+migrate (the plugin's own database); room.sdk (the full
 Cloudroom SDK — handlers/services only, not the factory; spawned threads are
 attributed to the plugin; `visibility: "hidden"` creates directly addressable
 background workers omitted from sidebar organization and unread/pending
@@ -723,42 +739,41 @@ favicon attention, with other behavior unchanged; a child thread inherits
 its parent's visibility and still notifies that parent; plugins must archive
 finished hidden workers when appropriate and call `threads.stop` in a
 `finally` block to release each agent runtime promptly);
-bb.events.on (observe thread.created/idle/failed/deleted);
-bb.http.route (routes under /api/v1/plugins/<id>/http/* with
-local/token/none auth); defineRpcContract + bb.rpc.register (Standard
+room.events.on (observe thread.created/idle/failed/deleted);
+room.http.route (routes under /api/v1/plugins/<id>/http/* with
+local/token/none auth); defineRpcContract + room.rpc.register (Standard
 Schema-validated frontend data plane with inferred backend handlers and
 type-only frontend method/input/result inference);
-defineRpcContract + bb.hosts.experimental_client (typed calls, typed ephemeral
+defineRpcContract + room.hosts.experimental_client (typed calls, typed ephemeral
 host signals, and unexpected-worker-exit notifications to the plugin's own
-`bb.host` entry; the host context also provides plugin-scoped data/temp paths
+`room.host` entry; the host context also provides plugin-scoped data/temp paths
 and daemon-owned native file watching; active calls and watches retain the
 lazy worker automatically, while independent background work can hold an
 explicit `experimental_retainWorker()` lease; the host entry uses
 experimental_defineHostEntry from
-`@get-bb/plugin-sdk/host` and can be unit-tested with
+`@cloudroom-dev/plugin-sdk/host` and can be unit-tested with
 experimental_createHostEntryHarness from
-`@get-bb/plugin-sdk/testing/host`);
-bb.realtime.publish (ephemeral signals to open app pages);
-bb.background.service (long-lived, AbortSignal, restart w/ backoff) and
-bb.background.schedule (durable cron rows); bb.cli.register (a top-level
-`room-cli <name>` command agents run through bash, with a shared 1 MiB combined
-stdout/stderr ceiling and atomic structured over-limit errors); bb.agents.registerTool
+`@cloudroom-dev/plugin-sdk/testing/host`);
+room.realtime.publish (ephemeral signals to open app pages);
+room.background.service (long-lived, AbortSignal, restart w/ backoff) and
+room.background.schedule (durable cron rows); room.cli.register (a top-level
+`room-cli <name>` command agents run through bash, with a shared 8 MiB combined
+stdout/stderr ceiling and atomic structured over-limit errors); room.agents.registerTool
 (static native tools with zod or JSON-schema parameters) and
-bb.agents.configure (one synchronous per-resolution callback selecting this
+room.agents.configure (one synchronous per-resolution callback selecting this
 plugin's own tool/skill ids and optional dynamic instructions; tools apply on
 the next provider session start/resume, while busy skill runtimes defer catalog
-changes); bb.ui
+changes); room.ui
 registerMentionProvider (host-rendered UI — no
-frontend bundle needed); bb.status.needsConfiguration (report
-"unconfigured" instead of crashing); bb.onDispose (LIFO cleanup on
+frontend bundle needed); room.status.needsConfiguration (report
+"unconfigured" instead of crashing); room.onDispose (LIFO cleanup on
 reload/disable/shutdown).
 
 Frontend entries register React slots (homepageSection, settingsSection,
 navPanel, threadPanelAction, experimental_newThreadPanelAction, fileOpener,
 messageDirective) and composer
 customizations via `app.composer.customize({ actions, plusMenu, banners,
-richText })`; action/banner components use `useComposer()` and
-`useComposerView()`, while the host renders plus-menu rows and editor
+richText })`; action/banner components use `useComposer()`, while the host renders plus-menu rows and editor
 decorations. The deprecated pre-1.0 `slots.composerAccessory` footer API was
 removed; migrate controls to actions or the plus menu and larger content to
 banners. Register all frontend surfaces via
@@ -779,9 +794,7 @@ The `plugins/` directory contains every bundled plugin: the auto-installed
 builtins and the store-only Cloudroom Official GitHub and Tasks
 plugins. The `examples/plugins/` reference plugins cover slack-bot (webhook
 bot), agent-enrichment (agent surfaces), and composer-customization (all
-composer regions). Thread Hover
-Cards installs from the BB Marketplace (source: the bb-plugins
-repo).
+composer regions).
 
 Contributed commands may accept `--stdin`: the calling CLI transfers up to
 256 KiB of multiline text as `--input-text`, without reading server-local files.

@@ -1,11 +1,7 @@
 import { gzipSync } from "node:zlib";
 import { turnScope, type ThreadEvent } from "@cloudroom/domain";
 import { describe, expect, it } from "vitest";
-import {
-  groupHostDaemonEvents,
-  type HostDaemonEventEnvelope,
-  ungroupHostDaemonEvents,
-} from "../src/session.js";
+import { groupHostDaemonEvents, type HostDaemonEventEnvelope, ungroupHostDaemonEvents } from "../src/daemon-session.js";
 
 interface PayloadSize {
   gzipBytes: number;

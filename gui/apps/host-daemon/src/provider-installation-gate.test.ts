@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { HostDaemonBridgeLaunch } from "@cloudroom/host-daemon-contract";
 import type { ProviderInstallationStatus } from "@cloudroom/provider-bridge-protocol";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
@@ -102,7 +105,7 @@ describe("createProviderInstallationGate", () => {
     expect(probe).toHaveBeenCalledTimes(2);
   });
 
-  it("remembers a not-installed status from a bridge with no minimum version", async () => {
+  it("never remembers a not-installed status, even from a bridge with no minimum version", async () => {
     const gate = createProviderInstallationGate({ ttlMs: 1_000, now: () => 0 });
     const notInstalled = status({
       executableName: "claude",
@@ -119,7 +122,7 @@ describe("createProviderInstallationGate", () => {
     await expect(gate.run("claude", probe)).resolves.toEqual(notInstalled);
     await expect(gate.run("claude", probe)).resolves.toEqual(notInstalled);
 
-    expect(probe).toHaveBeenCalledOnce();
+    expect(probe).toHaveBeenCalledTimes(2);
   });
 
   it("shares one in-flight probe between concurrent callers", async () => {
@@ -295,6 +298,31 @@ describe("createProviderInstallationGate", () => {
     expect(probe).toHaveBeenCalledOnce();
 
     currentTime = 100;
+    await gate.run("codex", probe);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("probes again once the CLI changed on disk, as after an upgrade in a terminal (#5223)", async ({
+    onTestFinished,
+  }) => {
+    const dir = mkdtempSync(join(tmpdir(), "gate-cli-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const cli = join(dir, "codex");
+    writeFileSync(cli, "");
+    const writtenAt = Date.now();
+    // File times are wall-clock times, so move the wall clock.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(writtenAt + 60_000);
+    onTestFinished(() => clock.mockRestore());
+    const gate = createProviderInstallationGate({ ttlMs: 1_000, now: () => 0 });
+    const probe = vi.fn(async () => status({ executablePath: cli }));
+
+    await gate.run("codex", probe);
+    await gate.run("codex", probe);
+    expect(probe).toHaveBeenCalledOnce();
+
+    const upgradedAt = new Date(writtenAt + 120_000);
+    utimesSync(cli, upgradedAt, upgradedAt);
+    clock.mockReturnValue(writtenAt + 180_000);
     await gate.run("codex", probe);
     expect(probe).toHaveBeenCalledTimes(2);
   });

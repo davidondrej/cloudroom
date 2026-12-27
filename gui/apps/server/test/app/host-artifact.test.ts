@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   writeFile,
@@ -25,7 +26,7 @@ const roots: string[] = [];
 const ARTIFACT_LIFECYCLE_TIMEOUT_MS = 15_000;
 const MODES = ["repo-src", "repo-dist", "packaged"] as const;
 const packageJson = {
-  name: "bb-app",
+  name: "room-runtime",
   version: "1.2.3-test",
   type: "module",
   os: ["darwin", "linux"],
@@ -34,14 +35,20 @@ const packageJson = {
     "@parcel/watcher": "2.5.6",
     "fs-native-extensions": "1.5.0",
     "node-pty": "1.2.0-beta.15",
-    "pino-roll": "4.0.0",
   },
   bin: {
     "room-cli": "dist/room-cli.js",
-    "bb-app": "dist/bb-app.js",
+    "room-runtime": "dist/room-runtime.js",
   },
   files: ["dist", "host-daemon", "README.md"],
 };
+// What the room-runtime build locks: dist/host-dependencies.json in a packaged
+// app, host-package/package.json in the repo.
+const hostDependencies = {
+  dependencies: { ...packageJson.dependencies, picomatch: "4.0.4" },
+  optionalDependencies: { "@parcel/watcher-linux-x64-glibc": "2.5.6" },
+};
+const integrity = { "node-pty": "sha512-pty==", picomatch: "sha512-pm==" };
 
 type Mode = (typeof MODES)[number];
 
@@ -49,14 +56,19 @@ function isRepoMode(mode: Mode): boolean {
   return mode !== "packaged";
 }
 
-async function writeHostPackage(root: string, readme: string): Promise<void> {
+async function writeHostPackage(
+  root: string,
+  readme: string,
+  manifest: object = packageJson,
+): Promise<void> {
   await mkdir(join(root, "dist"), { recursive: true });
   await mkdir(join(root, "host-daemon/dist/room-cli-chunks"), {
     recursive: true,
   });
-  await writeFile(join(root, "package.json"), JSON.stringify(packageJson));
-  await writeFile(join(root, "dist/bb-app.js"), "#!/usr/bin/env node\n");
+  await writeFile(join(root, "package.json"), JSON.stringify(manifest));
+  await writeFile(join(root, "dist/room-runtime.js"), "#!/usr/bin/env node\n");
   await writeFile(join(root, "dist/room-cli.js"), "#!/usr/bin/env node\n");
+  await writeFile(join(root, "dist/install-locked.mjs"), "// installer\n");
   await writeFile(join(root, "README.md"), readme);
   for (const fileName of [
     "room-cli",
@@ -74,9 +86,9 @@ async function writeHostPackage(root: string, readme: string): Promise<void> {
 }
 
 async function fixture(mode: Mode) {
-  const root = await mkdtemp(join(tmpdir(), `bb-artifact-${mode}-`));
+  const root = await mkdtemp(join(tmpdir(), `room-artifact-${mode}-`));
   roots.push(root);
-  const packageRoot = isRepoMode(mode) ? join(root, "packages/bb-app") : root;
+  const packageRoot = isRepoMode(mode) ? join(root, "packages/room-runtime") : root;
   const serverEntry =
     mode === "repo-src"
       ? join(root, "apps/server/src/server.ts")
@@ -87,12 +99,19 @@ async function fixture(mode: Mode) {
   await writeFile(serverEntry, "");
   await writeHostPackage(packageRoot, "fixture\n");
   await writeFile(join(packageRoot, "private.txt"), "must not ship\n");
+  if (!isRepoMode(mode)) {
+    await writeFile(
+      join(packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify({ ...hostDependencies, integrity }),
+    );
+  }
 
   const refreshHostPackage = async (): Promise<void> => {
     if (!isRepoMode(mode)) return;
     await writeHostPackage(
       join(packageRoot, "host-package"),
       await readFile(join(packageRoot, "README.md"), "utf8"),
+      { ...packageJson, ...hostDependencies, dependencyIntegrity: integrity },
     );
   };
   await refreshHostPackage();
@@ -141,7 +160,7 @@ async function packedEntries(
 }
 
 async function packageRootFixture(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "bb-artifact-pack-"));
+  const root = await mkdtemp(join(tmpdir(), "room-artifact-pack-"));
   roots.push(root);
   const hostPackageRoot = join(root, "host-package");
   await writeHostPackage(hostPackageRoot, "fixture\n");
@@ -156,8 +175,9 @@ describe("packHostPackage", () => {
     }
     expect(await packedEntries(hostPackageRoot)).toEqual({
       "package/README.md": "644",
-      "package/dist/bb-app.js": "755",
+      "package/dist/room-runtime.js": "755",
       "package/dist/room-cli.js": "755",
+      "package/dist/install-locked.mjs": "644",
       "package/host-daemon/dist/room-parcel-watcher-child.mjs": "644",
       "package/host-daemon/dist/room-plugin-host-worker.mjs": "644",
       "package/host-daemon/dist/room-provider-bridge-worker.mjs": "644",
@@ -226,7 +246,7 @@ describe("packHostPackage", () => {
   });
 });
 
-describe("bb-app artifact service (desktop packaging)", () => {
+describe("room-runtime artifact service (desktop packaging)", () => {
   it(
     "packs the runtime when Electron Builder omits the README",
     async () => {
@@ -245,8 +265,9 @@ describe("bb-app artifact service (desktop packaging)", () => {
       expect(listing).toEqual(
         expect.arrayContaining([
           "package/package.json",
-          "package/dist/bb-app.js",
+          "package/dist/room-runtime.js",
           "package/dist/room-cli.js",
+          "package/dist/install-locked.mjs",
           "package/host-daemon/dist/room-cli",
           "package/host-daemon/dist/room-cli-chunks/chunk-TEST.js",
           "package/host-daemon/dist/room-parcel-watcher-child.mjs",
@@ -282,6 +303,43 @@ describe("bb-app artifact service (desktop packaging)", () => {
     });
   });
 
+  it("rejects a locked tree that no longer matches room-runtime's dependencies", async () => {
+    const test = await fixture("packaged");
+    await writeFile(
+      join(test.packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify({
+        ...hostDependencies,
+        integrity,
+        dependencies: { ...hostDependencies.dependencies, "node-pty": "1.1.0" },
+      }),
+    );
+    const service = createRoomAppArtifactService({
+      dataDir: join(test.root, "data"),
+      serverEntryUrl: pathToFileURL(test.serverEntry).href,
+    });
+
+    await expect(service.getArtifact()).rejects.toThrow(
+      "don't lock node-pty@1.2.0-beta.15",
+    );
+    expect(await readdir(join(test.root, "data/install-cache"))).toEqual([]);
+  });
+
+  it("rejects a locked tree without the lock's sha512 hashes", async () => {
+    const test = await fixture("packaged");
+    await writeFile(
+      join(test.packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify(hostDependencies),
+    );
+    const service = createRoomAppArtifactService({
+      dataDir: join(test.root, "data"),
+      serverEntryUrl: pathToFileURL(test.serverEntry).href,
+    });
+
+    await expect(service.getArtifact()).rejects.toThrow(
+      "Expected room-runtime's host dependencies",
+    );
+  });
+
   it("propagates README copy failures other than a missing file", async () => {
     const test = await fixture("packaged");
     const readmePath = join(test.packageRoot, "README.md");
@@ -299,7 +357,7 @@ describe("bb-app artifact service (desktop packaging)", () => {
   });
 });
 
-describe.each(MODES)("bb-app artifact service (%s)", (mode) => {
+describe.each(MODES)("room-runtime artifact service (%s)", (mode) => {
   it(
     "packs only the enrolled host runtime as an exact-version npm package",
     async () => {
@@ -334,7 +392,7 @@ describe.each(MODES)("bb-app artifact service (%s)", (mode) => {
         await execFileAsync("tar", ["-tzf", artifact.path])
       ).stdout.split("\n");
       expect(listing).toContain("package/package.json");
-      expect(listing).toContain("package/dist/bb-app.js");
+      expect(listing).toContain("package/dist/room-runtime.js");
       expect(listing).toContain("package/dist/room-cli.js");
       expect(listing).toContain("package/host-daemon/dist/daemon-bundle.mjs");
       expect(listing).toContain("package/host-daemon/dist/room-cli");
@@ -355,19 +413,18 @@ describe.each(MODES)("bb-app artifact service (%s)", (mode) => {
         ).stdout,
       );
       expect(packedPackageJson).toMatchObject({
-        name: "bb-app",
+        name: "room-runtime",
         version: "1.2.3-test",
         bin: {
           "room-cli": "dist/room-cli.js",
-          "bb-app": "dist/bb-app.js",
+          "room-runtime": "dist/room-runtime.js",
         },
       });
-      expect(Object.keys(packedPackageJson.dependencies).sort()).toEqual([
-        "@parcel/watcher",
-        "fs-native-extensions",
-        "node-pty",
-        "pino-roll",
-      ]);
+      expect(packedPackageJson).toMatchObject({
+        ...hostDependencies,
+        dependencyIntegrity: integrity,
+      });
+      expect(listing).toContain("package/dist/install-locked.mjs");
       expect(artifact.digest).toMatch(/^[a-f0-9]{64}$/u);
       expect(artifact.path).toContain(artifact.digest);
       expect(artifact.size).toBeGreaterThan(0);
@@ -504,6 +561,44 @@ describe.each(MODES)("bb-app artifact service (%s)", (mode) => {
           ])
         ).stdout,
       ).toBe("updated\n");
+    },
+    ARTIFACT_LIFECYCLE_TIMEOUT_MS,
+  );
+
+  it(
+    "packs the legacy bb-app variant with package name bb-app and a bb-app bin alias",
+    async () => {
+      const test = await fixture(mode);
+      const service = createRoomAppArtifactService({
+        dataDir: join(test.root, "data"),
+        commandRunner: async (command, args, cwd) => {
+          if (command === "pnpm") {
+            await test.refreshHostPackage();
+            return "built";
+          }
+          return (await execFileAsync(command, [...args], { cwd })).stdout;
+        },
+        serverEntryUrl: pathToFileURL(test.serverEntry).href,
+        protocolVersion: 51,
+      });
+
+      const primary = await service.getArtifact("room-runtime");
+      const legacy = await service.getArtifact("bb-app");
+      expect(legacy.digest).not.toBe(primary.digest);
+      const legacyPkg = JSON.parse(
+        (await execFileAsync("tar", ["-xOzf", legacy.path, "package/package.json"]))
+          .stdout,
+      ) as { name: string; bin: Record<string, string> };
+      expect(legacyPkg.name).toBe("bb-app");
+      expect(legacyPkg).toMatchObject({
+        ...hostDependencies,
+        dependencyIntegrity: integrity,
+      });
+      expect(legacyPkg.bin).toEqual({
+        "bb-app": "dist/room-runtime.js",
+        "room-runtime": "dist/room-runtime.js",
+        "room-cli": "dist/room-cli.js",
+      });
     },
     ARTIFACT_LIFECYCLE_TIMEOUT_MS,
   );

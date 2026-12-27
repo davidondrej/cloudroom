@@ -2,7 +2,7 @@
 import { listenForComposerRange } from "./editor/composer-text-range";
 import type { PromptTextMention } from "@cloudroom/domain";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
-import { useEditor, type Editor } from "@tiptap/react";
+import { Editor, type EditorOptions } from "@tiptap/react";
 import {
   useCallback,
   useEffect,
@@ -13,8 +13,12 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
-import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+import {
+  flushPromptDraftNotifies,
+  hasPendingPromptDraftNotifies,
+} from "@/hooks/usePromptDraftStorage";
+import { useRichTextEditingPreference } from "@/lib/settings/preferences";
+import { recordEditorCreate, recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";
 import { removeEmptyBlockquotes } from "./editor/prompt-editor-blockquote";
@@ -25,6 +29,7 @@ import {
 } from "./editor/prompt-decoration-extension";
 import { promptEditorExtensions } from "./editor/prompt-editor-extensions";
 import {
+  pillSpacer,
   promptEditorClipboardTextFromSlice,
   promptEditorContentFromValue,
   promptEditorInlineContentFromValue,
@@ -106,8 +111,10 @@ export function usePromptDocument(
   const revealFrame = useRef<number | null>(null);
   useEffect(
     () => () => {
-      if (revealFrame.current !== null)
+      if (revealFrame.current !== null) {
         cancelAnimationFrame(revealFrame.current);
+        revealFrame.current = null;
+      }
     },
     [],
   );
@@ -138,8 +145,7 @@ export function usePromptDocument(
       },
       reveal: () => {
         if (typeof requestAnimationFrame !== "function") return revealNow();
-        if (revealFrame.current !== null)
-          cancelAnimationFrame(revealFrame.current);
+        if (revealFrame.current !== null) return;
         revealFrame.current = requestAnimationFrame(() => {
           revealFrame.current = null;
           revealNow();
@@ -171,12 +177,33 @@ function scrollCaretIntoView(editor: Editor, container: HTMLElement): void {
   }
 }
 
+const parkedEditors = new Map<Editor, HTMLElement | null>();
+
+function sweepDisconnectedParkedEditors(): void {
+  for (const [editor, host] of parkedEditors) {
+    if (!host || !host.isConnected) {
+      parkedEditors.delete(editor);
+      if (!editor.isDestroyed) editor.destroy();
+    }
+  }
+}
+
+function editorNeedsCaretScroll(editor: Editor): boolean {
+  return editor.state.doc.textContent.length > 0;
+}
+
 export function focusEditorAtEnd(editor: Editor): void {
   const { state, view } = editor;
-  view.dispatch(
-    state.tr.setSelection(TextSelection.atEnd(state.doc)).scrollIntoView(),
-  );
-  view.focus();
+  const end = TextSelection.atEnd(state.doc);
+  const moved = !state.selection.eq(end);
+  if (moved) {
+    const tr = state.tr.setSelection(end);
+    if (editorNeedsCaretScroll(editor)) tr.scrollIntoView();
+    view.dispatch(tr);
+  }
+  if (moved || !view.hasFocus()) {
+    view.focus();
+  }
 }
 
 /** Links inside the prompt are text to edit, never somewhere to go. */
@@ -193,6 +220,7 @@ export function suppressPromptEditorAnchorActivation(event: Event): boolean {
  * on the draft catches React up first, so it sees every typed letter.
  */
 function flushTypedDraftBefore(event: KeyboardEvent): void {
+  if (!hasPendingPromptDraftNotifies()) return;
   const isShortcut = (event.metaKey || event.ctrlKey) && event.key.length === 1;
   if (isShortcut || KEYS_THAT_ACT_ON_THE_DRAFT.has(event.key)) {
     flushSync(flushPromptDraftNotifies);
@@ -238,6 +266,8 @@ export interface PromptEditorOptions {
   onBlur: () => void;
   /** Returns true when it handled the key. */
   onKeyDown: (event: KeyboardEvent, isIPadHardwareEnter: boolean) => boolean;
+  /** Phones: Space in an empty box takes the suggestion. */
+  onEmptySpace: (() => void) | undefined;
   onCaretMove: (editor: Editor) => void;
   onEdit: (transaction: Transaction) => void;
   /** The parent replaced the draft with a value the editor did not produce. */
@@ -282,18 +312,6 @@ export function usePromptEditor(
       }),
     [latest, richText],
   );
-  // Each editor instance starts from the draft as it was when the instance was made.
-  const initial = useMemo(() => {
-    const value = { text, mentions };
-    return {
-      value,
-      content: promptEditorContentFromValue(value, {
-        richTextMarkdown: richText,
-      }),
-    };
-    // oxlint-disable-next-line react/exhaustive-deps -- later changes to the draft reach the editor through the sync effect below, not by remaking it.
-  }, [richText]);
-
   const keyDown = (event: KeyboardEvent, isIPadHardwareEnter: boolean) => {
     const isComposing =
       event.isComposing || event.keyCode === 229 || imeConfirmKeys.has(event);
@@ -302,12 +320,9 @@ export function usePromptEditor(
       : latest.current.onKeyDown(event, isIPadHardwareEnter);
   };
 
-  const editor = useEditor(
-    {
-      extensions,
-      content: initial.content,
-      immediatelyRender: false,
-      editorProps: {
+  const editorOptions = useLatest<Partial<EditorOptions>>({
+    extensions,
+    editorProps: {
         attributes: {
           "data-cloudroom-composer": "",
           "aria-label": placeholder,
@@ -346,6 +361,14 @@ export function usePromptEditor(
                 removeEmptyBlockquotes(current);
             });
             return false;
+          },
+          // Not a key handler: Android keyboards send no Space key.
+          beforeinput: (_view, event) => {
+            const { onEmptySpace } = latest.current;
+            if (!onEmptySpace || event.data !== " " || !doc.ref.current?.isEmpty) return false;
+            event.preventDefault();
+            onEmptySpace();
+            return true;
           },
           compositionend: (view, event) => {
             if (view.composing) imeConfirmedAt.current = event.timeStamp;
@@ -400,12 +423,25 @@ export function usePromptEditor(
           const current = doc.ref.current;
           if (paste.value.text.length === 0 || !current) return true;
 
+          const [onlyMention] = paste.value.mentions;
+          const trailingSpace =
+            paste.kind === "inline" &&
+            paste.value.mentions.length === 1 &&
+            onlyMention !== undefined &&
+            onlyMention.start === 0 &&
+            onlyMention.end === paste.value.text.length
+              ? pillSpacer(view.state.doc, view.state.selection.to)
+              : "";
+          const pasteValue = trailingSpace
+            ? { ...paste.value, text: `${paste.value.text}${trailingSpace}` }
+            : paste.value;
+
           const content =
             paste.kind === "quote"
-              ? (promptEditorContentFromValue(paste.value, {
+              ? (promptEditorContentFromValue(pasteValue, {
                   richTextMarkdown: richText,
                 }).content ?? [])
-              : promptEditorInlineContentFromValue(paste.value);
+              : promptEditorInlineContentFromValue(pasteValue);
           current
             .chain()
             .focus()
@@ -426,7 +462,6 @@ export function usePromptEditor(
       },
       onCreate({ editor: created }) {
         doc.ref.current = created;
-        doc.agreed.current = initial.value;
       },
       onSelectionUpdate({ editor: moved, transaction }) {
         if (transaction.docChanged) return;
@@ -440,14 +475,74 @@ export function usePromptEditor(
         latest.current.onCaretMove(edited);
         if (transaction.getMeta("uiEvent") !== undefined) doc.reveal();
       },
-    },
-    [richText],
-  );
+    });
+
+  // Keep the ProseMirror Editor alive while React <Activity> hides this pane
+  // (its scroll container stays connected in the DOM with display: none) and
+  // destroy it on true unmount or when richText extensions change.
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const persistentRef = useRef<{
+    editor: Editor;
+    richText: boolean;
+    createdValue: PromptValue;
+  } | null>(null);
+  const hostRef = useRef<HTMLElement | null>(null);
+  const destroyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    sweepDisconnectedParkedEditors();
+    if (destroyTimerRef.current !== null) {
+      clearTimeout(destroyTimerRef.current);
+      destroyTimerRef.current = null;
+    }
+    hostRef.current = doc.scrollContainerRef.current;
+    const current = persistentRef.current;
+    if (current && current.richText === richText && !current.editor.isDestroyed) {
+      parkedEditors.delete(current.editor);
+      doc.ref.current = current.editor;
+      setEditor(current.editor);
+    } else {
+      if (current && !current.editor.isDestroyed) {
+        parkedEditors.delete(current.editor);
+        current.editor.destroy();
+      }
+      const createdValue: PromptValue = {
+        text: latest.current.text,
+        mentions: latest.current.mentions,
+      };
+      const editorStartedAt = performance.now();
+      const next = new Editor({
+        ...editorOptions.current,
+        content: promptEditorContentFromValue(createdValue, {
+          richTextMarkdown: richText,
+        }),
+      });
+      recordEditorCreate(editorStartedAt);
+      persistentRef.current = { editor: next, richText, createdValue };
+      doc.ref.current = next;
+      setEditor(next);
+    }
+    return () => {
+      const entry = persistentRef.current;
+      if (!entry || entry.editor.isDestroyed) return;
+      const host = hostRef.current;
+      parkedEditors.set(entry.editor, host);
+      destroyTimerRef.current = setTimeout(() => {
+        destroyTimerRef.current = null;
+        sweepDisconnectedParkedEditors();
+        if (!host || !host.isConnected) {
+          parkedEditors.delete(entry.editor);
+          if (!entry.editor.isDestroyed) entry.editor.destroy();
+          if (persistentRef.current === entry) persistentRef.current = null;
+        }
+      }, 0);
+    };
+  }, [doc, editorOptions, latest, richText]);
 
   useEffect(() => editor ? listenForComposerRange(editor) : undefined, [editor]);
 
   useEffect(() => {
-    doc.ref.current = editor;
+    if (editor) doc.ref.current = editor;
   }, [doc, editor]);
 
   useEffect(() => {
@@ -465,7 +560,12 @@ export function usePromptEditor(
   const focusAtEnd = useCallback(
     (target: Editor) => {
       focusEditorAtEnd(target);
-      doc.reveal();
+      if (
+        editorNeedsCaretScroll(target) ||
+        (doc.scrollContainerRef.current?.scrollTop ?? 0) > 0
+      ) {
+        doc.reveal();
+      }
     },
     [doc],
   );
@@ -482,10 +582,18 @@ export function usePromptEditor(
 
   // The attributes above are set once, at creation. These three follow the props.
   useLayoutEffect(() => {
-    if (!editor) return;
-    editor.view.dom.setAttribute("aria-label", placeholder);
-    editor.view.dom.setAttribute("data-placeholder", placeholder);
-    editor.view.dom.setAttribute("enterkeyhint", enterKeyHint);
+    if (!editor || editor.isDestroyed) return;
+    const dom = editor.view.dom;
+    if (
+      dom.getAttribute("aria-label") === placeholder &&
+      dom.getAttribute("data-placeholder") === placeholder &&
+      dom.getAttribute("enterkeyhint") === enterKeyHint
+    ) {
+      return;
+    }
+    dom.setAttribute("aria-label", placeholder);
+    dom.setAttribute("data-placeholder", placeholder);
+    dom.setAttribute("enterkeyhint", enterKeyHint);
     editor.view.dispatch(editor.state.tr);
   }, [editor, enterKeyHint, placeholder]);
 
@@ -497,26 +605,46 @@ export function usePromptEditor(
     mentions: readonly PromptTextMention[];
   } | null>(null);
   useLayoutEffect(() => {
-    if (!editor) return;
+    if (!editor || editor.isDestroyed) return;
     const applied = appliedProps.current;
-    if (
-      applied?.editor === editor &&
-      applied.text === text &&
-      applied.mentions === mentions
-    ) {
+    const sameEditor = applied?.editor === editor;
+    if (sameEditor && applied.text === text && applied.mentions === mentions) {
       return;
     }
     appliedProps.current = { editor, text, mentions };
     const next = { text, mentions };
-    if (arePromptEditorValuesEqual(doc.agreed.current, next)) return;
+    if (sameEditor && arePromptEditorValuesEqual(doc.agreed.current, next))
+      return;
+    if (
+      !sameEditor &&
+      persistentRef.current?.editor === editor &&
+      arePromptEditorValuesEqual(persistentRef.current.createdValue, next)
+    ) {
+      doc.agreed.current = next;
+      if (next.text.length > 0) {
+        const end = TextSelection.atEnd(editor.state.doc);
+        if (!editor.state.selection.eq(end)) {
+          editor.view.dispatch(editor.state.tr.setSelection(end));
+        }
+        latest.current.onValueReplaced(editor);
+      }
+      return;
+    }
+    const startedAt = performance.now();
     doc.silently(() => {
-      editor.commands.setContent(
-        promptEditorContentFromValue(next, { richTextMarkdown: richText }),
-      );
+      // A new editor's first sync is not an edit: Undo must not bring back its stale start.
+      editor
+        .chain()
+        .setMeta("addToHistory", sameEditor)
+        .setContent(
+          promptEditorContentFromValue(next, { richTextMarkdown: richText }),
+        )
+        .run();
       doc.agreed.current = next;
     });
     latest.current.onValueReplaced(editor);
     doc.reveal();
+    recordSlowWork("composer_sync", startedAt);
   }, [doc, editor, latest, mentions, richText, text]);
 
   const lastFocusEndKey = useRef(focusEndKey);
@@ -529,6 +657,15 @@ export function usePromptEditor(
   }, [editor, focusAtEnd, focusEndKey, isPointerCoarse]);
 
   useLayoutEffect(() => {
+    const current = doc.ref.current;
+    if (
+      !current ||
+      current.isDestroyed ||
+      (!editorNeedsCaretScroll(current) &&
+        (doc.scrollContainerRef.current?.scrollTop ?? 0) === 0)
+    ) {
+      return;
+    }
     doc.reveal();
   }, [doc, minHeight]);
 
@@ -541,14 +678,25 @@ export function usePromptEditor(
     }
     if (avoidSoftKeyboard) return;
     const focusNow = () => {
-      if (!editor.isDestroyed) focusAtEnd(editor);
+      if (editor.isDestroyed) return;
+      const startedAt = performance.now();
+      focusAtEnd(editor);
+      recordSlowWork("composer_focus", startedAt);
     };
     if (typeof window.requestAnimationFrame !== "function") {
       focusNow();
       return;
     }
-    const frame = window.requestAnimationFrame(focusNow);
-    return () => window.cancelAnimationFrame(frame);
+    // Wait until after the thread switch paints, so view.focus() does not force a
+    // synchronous style/layout pass inside the keydown animation frame.
+    let postPaintTimer: number | undefined;
+    const frame = window.requestAnimationFrame(() => {
+      postPaintTimer = window.setTimeout(focusNow, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (postPaintTimer !== undefined) window.clearTimeout(postPaintTimer);
+    };
   }, [autoFocus, avoidSoftKeyboard, editor, focusAtEnd, focusScopeKey]);
 
   const focus = useCallback(() => {
@@ -567,7 +715,7 @@ export function usePromptEditor(
 
   /** Inserts dictated or quoted text at the caret, padded with spaces where words would touch. */
   const insertText = useCallback(
-    (raw: string) => {
+    (raw: string, options?: { atEnd?: boolean }) => {
       const words = raw.replace(/\s+/g, " ").trim();
       if (words.length === 0) return;
       const current = doc.ref.current;
@@ -577,6 +725,10 @@ export function usePromptEditor(
           draft.text.length === 0 || /\s$/.test(draft.text) ? "" : " ";
         draft.change(`${draft.text}${gap}${words}`, [...draft.mentions]);
         return;
+      }
+      if (options?.atEnd) {
+        const { state, view } = current;
+        view.dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
       }
       const { doc: content, selection } = current.state;
       const before = textBeforeCursor(current);

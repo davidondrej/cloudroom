@@ -36,8 +36,8 @@ const wsMocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("./ws", () => ({ wsManager: wsMocks.wsManager }));
-vi.mock("./plugin-sdk-hooks", () => ({
+vi.mock("@/lib/net/socket", () => ({ wsManager: wsMocks.wsManager }));
+vi.mock("@/lib/plugins/sdk-hooks", () => ({
   callPluginRpc: wsMocks.callPluginRpc,
 }));
 

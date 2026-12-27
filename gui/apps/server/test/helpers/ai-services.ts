@@ -3,8 +3,8 @@ import type {
   ExperimentalAiInferenceCompleteOutput,
   ExperimentalAiVoiceTranscribeInput,
   ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
-import type { PluginAiServiceKind } from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk/ai-services";
+import type { PluginAiServiceKind } from "@cloudroom/plugin-sdk";
 import type {
   AiServiceCallOptions,
   AiServiceRegistry,

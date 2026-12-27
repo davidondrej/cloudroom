@@ -3,39 +3,61 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   buildAudioInputConstraints,
   useAudioInputDevicePreferenceValue,
-} from "@/lib/audio-input-device-preference";
+} from "@/lib/settings/preferences";
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
-} from "@/lib/document-visibility";
+} from "@/lib/shell/visibility";
+import {
+  startLiveVoice,
+  type LiveText,
+  type StopLiveVoice,
+} from "@/lib/live-voice";
+import {
+  createRecordingFile,
+  deleteVoiceRecording,
+  releaseVoiceRecording,
+  saveVoiceChunk,
+  saveVoiceRecordingMeta,
+  startVoiceRecording,
+  VOICE_CHUNK_MS,
+  type VoiceRecordingMeta,
+} from "@/lib/voice-recording-backup";
+import { useLatestRef } from "./useLatestRef";
+import {
+  HOME_VOICE_TARGET,
+  holdVoice,
+  transcribeVoice,
+  voiceErrorMessage,
+  type VoiceDelivery,
+  type VoiceRecording,
+} from "./useUnsentVoice";
 import {
   readVoiceSupportEnvironment,
   resolveVoiceSupport,
   voiceUnsupportedMessage,
   type VoiceUnsupportedReason,
 } from "./voice-input-support";
-import { useLatestRef } from "./useLatestRef";
-import { retryTransient } from "@/lib/retry-transient";
-import {
-  createRecordingFile,
-  deleteVoiceRecording,
-  downloadVoiceRecording,
-  loadVoiceRecordings,
-  releaseVoiceRecording,
-  saveVoiceChunk,
-  startVoiceRecording,
-} from "@/lib/voice-recording-backup";
 
-type VoiceInputState = "idle" | "recording" | "transcribing" | "error";
+// "starting": the mic is opening, which can take seconds (Bluetooth, Windows).
+type VoiceInputState =
+  | "idle"
+  | "starting"
+  | "recording"
+  | "transcribing"
+  | "error";
 
 /**
- * Puts one recording's text where it belongs. `submit`: the user tapped send.
- * `shown`: this composer still shows the recording, so the text can go in at the cursor.
+ * `isShown`: this composer still shows the recording, so its text can go straight in.
+ * `finish`: closes its voice bar. The box ignores a submit while that is up, so this comes first.
  */
-type TranscriptDelivery = (
+export type TranscriptDelivery = (
   transcript: string,
-  how: { submit: boolean; shown: boolean },
-) => void;
+  how: Parameters<VoiceDelivery>[1] & {
+    isShown: () => boolean;
+    finish: () => void;
+  },
+) => void | Promise<void>;
 
 interface UseVoiceInputOptions {
   /**
@@ -44,14 +66,8 @@ interface UseVoiceInputOptions {
    * the composer unmounts or switches threads.
    */
   onTranscript: TranscriptDelivery;
-  onTranscribe: (args: {
-    file: File;
-    promptContext?: string;
-    signal?: AbortSignal;
-    clientId?: string;
-    isShown?: () => boolean;
-  }) => Promise<string>;
   getPromptContext?: () => string | undefined;
+  recordingMeta?: VoiceRecordingMeta;
 }
 
 /** The recording this composer is capturing right now. */
@@ -63,41 +79,14 @@ interface ActiveRecording {
 }
 
 const MIN_RECORDING_DURATION_MS = 1_000;
-const CHUNK_TIMESLICE_MS = 2_000;
+// How long an errored, already inactive recorder gets to send its last chunk and stop (#4478).
+const RECORDER_ERROR_STOP_WAIT_MS = 1_000;
 const RECORDING_BITS_PER_SECOND = 24_000;
+// The server and website transcribe at most 25 MiB; the spare MiB covers the last chunk and upload overhead (#3708).
+const MAX_RECORDING_BYTES = 24 * 1024 * 1024;
 
-const HTML_DOCUMENT_PATTERN = /<!doctype html|<html[\s>]/i;
-
-const offeredRecordingIds = new Set<number>();
-// Recordings with a live Retry. Retry sends to their own thread, so a new composer must not re-offer them.
-const retryRecordingIds = new Set<number>();
-const recordingToastId = (id: number) => `voice-recording-backup-${id}`;
-
-function normalizeTranscript(rawText: string): string {
-  return rawText.replace(/\s+/g, " ").trim();
-}
-
-function sanitizeErrorMessage(raw: string): string | null {
-  let normalized = raw.replace(/\s+/g, " ").trim();
-  if (normalized.length === 0) {
-    return null;
-  }
-
-  const htmlDocumentMatch = normalized.search(HTML_DOCUMENT_PATTERN);
-  if (htmlDocumentMatch >= 0) {
-    normalized = normalized.slice(0, htmlDocumentMatch).trim();
-  }
-  if (normalized.length === 0) {
-    return null;
-  }
-
-  normalized = normalized.replace(/^HTTP\s+\d{3}:\s*/i, "").trim();
-  if (normalized.length === 0) {
-    return null;
-  }
-
-  return normalized;
-}
+/** The recorder that has the mic, in any message box or row. A second one can mute it on iPhones. */
+let micRecorder: MediaRecorder | null = null;
 
 function resolveRecordingErrorMessage(
   error: unknown,
@@ -122,13 +111,7 @@ function resolveRecordingErrorMessage(
         return "Failed to start voice recording";
     }
   }
-  if (error instanceof Error && error.message.trim().length > 0) {
-    const message = sanitizeErrorMessage(error.message);
-    if (message) {
-      return message;
-    }
-  }
-  return "Voice input failed";
+  return voiceErrorMessage(error);
 }
 
 function resolvePreferredAudioMimeType(): string | null {
@@ -146,15 +129,12 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const preferredAudioInputDeviceId = useAudioInputDevicePreferenceValue();
   const streamRef = useRef<MediaStream | null>(null);
   const recordingRef = useRef<ActiveRecording | null>(null);
-  const transcriptionRef = useRef<{
-    id: number;
-    file: File;
-    abort: AbortController;
-  } | null>(null);
-  // The recording whose progress this composer shows. Detaching clears it; the recording itself keeps going.
+  // The recording this composer waits for right now.
+  const transcribingRef = useRef<VoiceRecording | null>(null);
+  // This composer's latest recording. Detaching clears it; the recording itself keeps going.
   const shownIdRef = useRef<number | null>(null);
-  // Counts hand-offs, so a mic that finishes opening after the composer let go is closed again.
-  const detachCountRef = useRef(0);
+  // The mic open in flight. Detach and Cancel clear it, so a mic that opens after that is closed again.
+  const openingRef = useRef<object | null>(null);
   const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
   const wakeLockRequestRef = useRef<Promise<void> | null>(null);
   const shouldHoldWakeLockRef = useRef(false);
@@ -164,161 +144,17 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const [unsupportedReason, setUnsupportedReason] =
     useState<VoiceUnsupportedReason | null>("unsupported-browser");
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [liveText, setLiveText] = useState<LiveText | null>(null);
 
-  const showError = useCallback(
-    (
-      message: string,
-      recordingId?: number,
-      retry?: { file: File; run: () => void },
-    ) => {
-      // A recording that finishes in the background must not flag the composer the user moved to.
-      if (recordingId === undefined || shownIdRef.current === recordingId) {
-        setState("error");
-      }
-      appToast.error("Voice input failed", {
-        description: message,
-        ...(retry && recordingId !== undefined
-          ? {
-              id: recordingToastId(recordingId),
-              action: { label: "Retry", onClick: retry.run },
-              extraActions: [
-                {
-                  label: "Download",
-                  onClick: (event) => {
-                    event.preventDefault();
-                    downloadVoiceRecording(retry.file, recordingId);
-                  },
-                },
-              ],
-              cancel: {
-                label: "Discard",
-                onClick: () => {
-                  retryRecordingIds.delete(recordingId);
-                  void deleteVoiceRecording(recordingId);
-                },
-              },
-              duration: Infinity,
-            }
-          : {}),
-      });
-    },
-    [],
-  );
+  const showError = useCallback((message: string, recordingId?: number) => {
+    // A recording that ends in the background must not flag the composer the user moved to.
+    if (recordingId === undefined || shownIdRef.current === recordingId) {
+      setState("error");
+    }
+    appToast.error("Voice input failed", { description: message });
+  }, []);
 
-  const transcribe = useCallback(
-    async function transcribeRecording(
-      recordingId: number,
-      file: File,
-      deliver: (transcript: string, shown: boolean) => void,
-      promptContext?: string,
-    ): Promise<void> {
-      const isShown = () => shownIdRef.current === recordingId;
-      const settle = (next: VoiceInputState) => {
-        if (isShown()) setState(next);
-      };
-      const abortController = new AbortController();
-      if (isShown()) {
-        transcriptionRef.current = {
-          id: recordingId,
-          file,
-          abort: abortController,
-        };
-      }
-      settle("transcribing");
-      try {
-        const transcript = await retryTransient(() =>
-          options.onTranscribe({
-            file,
-            promptContext,
-            signal: abortController.signal,
-            isShown,
-            ...(recordingId > 0 ? { clientId: String(recordingId) } : {}),
-          }),
-        );
-        const normalized = normalizeTranscript(transcript);
-        if (normalized.length === 0) {
-          throw new Error("Voice transcription returned an empty result.");
-        }
-        deliver(normalized, isShown());
-        retryRecordingIds.delete(recordingId);
-        void deleteVoiceRecording(recordingId);
-        settle("idle");
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          settle("idle");
-          return;
-        }
-        offeredRecordingIds.add(recordingId);
-        retryRecordingIds.add(recordingId);
-        // Retry shows progress only if this composer still shows the recording.
-        showError(resolveRecordingErrorMessage(error), recordingId, {
-          file,
-          run: () =>
-            void transcribeRecording(recordingId, file, deliver, promptContext),
-        });
-      } finally {
-        releaseVoiceRecording(recordingId);
-        if (transcriptionRef.current?.abort === abortController) {
-          transcriptionRef.current = null;
-        }
-      }
-    },
-    [options, showError],
-  );
-  const transcribeRef = useLatestRef(transcribe);
   const onTranscriptRef = useLatestRef(options.onTranscript);
-
-  const showUnsentRecordingToast = useCallback(
-    (id: number, file: File) => {
-      offeredRecordingIds.add(id);
-      retryRecordingIds.delete(id);
-      appToast.warning("Unsent voice recording", {
-        id: recordingToastId(id),
-        description:
-          id > 0
-            ? `Recorded ${new Date(id).toLocaleString()}, never transcribed.`
-            : "Your last recording was never transcribed.",
-        duration: Infinity,
-        action: {
-          label: "Transcribe",
-          onClick: () => {
-            // Show progress here only if this composer is free; otherwise transcribe in the background.
-            if (!recordingRef.current && !transcriptionRef.current) {
-              shownIdRef.current = id;
-            }
-            void transcribeRef.current(id, file, (text, shown) =>
-              onTranscriptRef.current(text, { submit: false, shown }),
-            );
-          },
-        },
-        extraActions: [
-          {
-            label: "Download",
-            onClick: (event) => {
-              event.preventDefault();
-              downloadVoiceRecording(file, id);
-            },
-          },
-        ],
-        cancel: {
-          label: "Discard",
-          onClick: () => void deleteVoiceRecording(id),
-        },
-      });
-    },
-    [onTranscriptRef, transcribeRef],
-  );
-
-  useEffect(() => {
-    void loadVoiceRecordings().then((saved) => {
-      for (const { id, file } of saved) {
-        if (retryRecordingIds.has(id)) continue;
-        const toastId = recordingToastId(id);
-        if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
-        showUnsentRecordingToast(id, file);
-      }
-    });
-  }, [showUnsentRecordingToast]);
 
   const stopMediaStream = useCallback((target: MediaStream | null) => {
     target?.getTracks().forEach((track) => track.stop());
@@ -393,9 +229,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
    * Only the user's Cancel throws a recording away.
    */
   const detach = useCallback(() => {
-    detachCountRef.current += 1;
+    openingRef.current = null;
     shownIdRef.current = null;
-    transcriptionRef.current = null;
+    transcribingRef.current = null;
     const recording = recordingRef.current;
     recordingRef.current = null;
     if (recording?.recorder.state === "recording") {
@@ -428,20 +264,31 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       showError(voiceUnsupportedMessage(unsupportedReason));
       return;
     }
-    if (state === "recording" || state === "transcribing") {
+    // A second click while the mic opens must not open another one.
+    if (openingRef.current || (state !== "idle" && state !== "error")) {
       return;
     }
+    if (micRecorder?.state === "recording") return;
 
     const promptContext = options.getPromptContext?.();
-    const detachCount = detachCountRef.current;
+    const opening = {};
+    openingRef.current = opening;
+    setState("starting");
+    setLiveText(null);
     let mediaStream: MediaStream | null = null;
     let recordingId: number | null = null;
+    let stopLiveVoice: StopLiveVoice | null = null;
     try {
-      mediaStream = await navigator.mediaDevices.getUserMedia(
+      const microphone = navigator.mediaDevices.getUserMedia(
         buildAudioInputConstraints(preferredAudioInputDeviceId),
       );
+      stopLiveVoice = startLiveVoice(microphone, promptContext, (text) => {
+        if (shownIdRef.current === recordingId) setLiveText(text);
+      });
+      mediaStream = await microphone;
       const stream = mediaStream;
-      if (detachCountRef.current !== detachCount) {
+      if (openingRef.current !== opening) {
+        void stopLiveVoice?.();
         stopMediaStream(stream);
         return;
       }
@@ -457,6 +304,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       });
       const id = startVoiceRecording();
       recordingId = id;
+      const { recordingMeta } = options;
+      if (recordingMeta) void saveVoiceRecordingMeta(id, recordingMeta);
       const recording: ActiveRecording = {
         recorder,
         deliver: options.onTranscript,
@@ -468,6 +317,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       const chunks: Blob[] = [];
       const startedAtMs = Date.now();
       let chunkSeq = 0;
+      let recordedBytes = 0;
+      let recorderErrored = false;
+      let errorStopTimer: ReturnType<typeof setTimeout> | undefined;
+      let stopped = false;
 
       recorder.onstart = () => {
         if (shownIdRef.current === id) setState("recording");
@@ -477,17 +330,32 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         if (event.data.size > 0) {
           chunks.push(event.data);
           void saveVoiceChunk(id, chunkSeq++, event.data);
+          recordedBytes += event.data.size;
+          // At the limit, stop as the Stop button does, so what was recorded still transcribes.
+          if (
+            recordedBytes >= MAX_RECORDING_BYTES &&
+            recorder.state === "recording"
+          ) {
+            recording.deliver = onTranscriptRef.current;
+            recorder.stop();
+            appToast.warning("Voice recording stopped at the length limit", {
+              description: "What you recorded is saved and being transcribed.",
+            });
+          }
         }
       };
 
-      recorder.onerror = () => {
-        showError("Voice recording failed", id);
-      };
-
-      recorder.onstop = async () => {
+      const handleStop = async () => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(errorStopTimer);
         if (shownIdRef.current === id) releaseRecordingWakeLock();
         stopMediaStream(stream);
         if (recordingRef.current === recording) recordingRef.current = null;
+        const seconds = (Date.now() - startedAtMs) / 1_000;
+        const live = stopLiveVoice?.(
+          recording.transcribe ? seconds : undefined,
+        );
         const discardRecording = () => {
           void deleteVoiceRecording(id);
           releaseVoiceRecording(id);
@@ -498,32 +366,78 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           if (shownIdRef.current === id) setState("idle");
           return;
         }
-        if (Date.now() - startedAtMs < MIN_RECORDING_DURATION_MS) {
-          showError("Recording too short (minimum 1 second)", id);
-          discardRecording();
-          return;
-        }
-        if (chunks.length === 0) {
-          showError("No audio was captured", id);
+        const problem = recorderErrored
+          ? chunks.length === 0 && "Voice recording failed"
+          : Date.now() - startedAtMs < MIN_RECORDING_DURATION_MS
+            ? "Recording too short (minimum 1 second)"
+            : chunks.length === 0 && "No audio was captured";
+        if (problem) {
+          showError(problem, id);
           discardRecording();
           return;
         }
 
-        const recordedMimeType =
-          recorder.mimeType || preferredMimeType || "audio/webm";
-        const audioFile = createRecordingFile(chunks, recordedMimeType);
-        const submit = recording.submit;
-        await transcribe(
+        const isShown = () => shownIdRef.current === id;
+        const finish = () => {
+          if (transcribingRef.current !== finished) return;
+          transcribingRef.current = null;
+          setState("idle");
+        };
+        const finished: VoiceRecording = {
           id,
-          audioFile,
-          (text, shown) => recording.deliver(text, { submit, shown }),
+          file: createRecordingFile(
+            chunks,
+            recorder.mimeType || preferredMimeType || "audio/webm",
+          ),
+          seconds: Math.round(seconds),
+          live,
+          scope: recordingMeta?.draftScope ?? HOME_VOICE_TARGET.draftScope,
           promptContext,
-        );
+          submit: recording.submit,
+          deliver: (text, how) =>
+            recording.deliver(text, { ...how, isShown, finish }),
+        };
+        if (recorderErrored) {
+          holdVoice(
+            finished,
+            "Voice recording was interrupted. Your partial audio was saved.",
+          );
+          if (isShown()) setState("idle");
+          return;
+        }
+        if (isShown()) {
+          transcribingRef.current = finished;
+          setState("transcribing");
+        }
+        await transcribeVoice(finished);
+        // If it failed, its chat shows it now, and this composer is free again.
+        finish();
       };
 
-      recorder.start(CHUNK_TIMESLICE_MS);
+      recorder.onerror = () => {
+        recorderErrored = true;
+        if (recorder.state === "recording") {
+          try {
+            recorder.stop();
+            return;
+          } catch {}
+        }
+        // Per spec the recorder is already inactive, and its last chunk and stop come next: finish on stop.
+        if (!stopped) {
+          errorStopTimer ??= setTimeout(
+            () => void handleStop(),
+            RECORDER_ERROR_STOP_WAIT_MS,
+          );
+        }
+      };
+
+      recorder.onstop = handleStop;
+
+      recorder.start(VOICE_CHUNK_MS);
+      micRecorder = recorder;
     } catch (error) {
-      if (detachCountRef.current !== detachCount) return;
+      void stopLiveVoice?.();
+      if (openingRef.current !== opening) return;
       if (recordingId !== null) releaseVoiceRecording(recordingId);
       stopMediaStream(mediaStream);
       recordingRef.current = null;
@@ -535,9 +449,12 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           preferredAudioInputDeviceId !== null,
         ),
       );
+    } finally {
+      if (openingRef.current === opening) openingRef.current = null;
     }
   }, [
     isSupported,
+    onTranscriptRef,
     options,
     unsupportedReason,
     preferredAudioInputDeviceId,
@@ -546,7 +463,6 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     showError,
     state,
     stopMediaStream,
-    transcribe,
   ]);
 
   /** Stops recording and transcribes. `submit` sends the message once the text lands. */
@@ -569,8 +485,14 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   );
 
   const cancel = useCallback(() => {
-    if (state === "recording") {
+    if (state === "starting" || state === "recording") {
       const recording = recordingRef.current;
+      if (state === "starting" && !recording) {
+        // The mic is still opening: start() closes it once it opens.
+        openingRef.current = null;
+        setState("idle");
+        return;
+      }
       if (recording?.recorder.state === "recording") {
         recording.transcribe = false;
         try {
@@ -583,22 +505,19 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     }
 
     if (state === "transcribing") {
-      const transcription = transcriptionRef.current;
-      transcription?.abort.abort();
-      transcriptionRef.current = null;
-      shownIdRef.current = null;
+      const transcribing = transcribingRef.current;
+      transcribingRef.current = null;
       setState("idle");
-      if (transcription) {
-        showUnsentRecordingToast(transcription.id, transcription.file);
-      }
+      if (transcribing) holdVoice(transcribing);
     }
-  }, [showError, showUnsentRecordingToast, state]);
+  }, [showError, state]);
 
   return {
     state,
     isSupported,
     unsupportedReason,
     stream,
+    liveText,
     isRecording: state === "recording",
     isProcessing: state === "transcribing",
     isListening: state === "recording" || state === "transcribing",

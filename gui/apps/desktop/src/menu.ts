@@ -28,7 +28,7 @@ const EXTRA_ZOOM_ITEMS: MenuItemConstructorOptions[] = [
   { role: "resetZoom", accelerator: "CommandOrControl+num0", visible: false },
 ];
 const SERVER_MENU_LABEL = "Server";
-const SERVER_MENU_ITEM_ID = "bb-server-menu";
+const SERVER_MENU_ITEM_ID = "room-server-menu";
 export const SET_SERVER_URL_MENU_LABEL = "Set Server URL…";
 const OTHER_COMPUTERS = process.platform === "darwin" ? "Macs" : "computers";
 export const CONNECT_SERVERS_SKIPPED_MENU_LABELS: Record<

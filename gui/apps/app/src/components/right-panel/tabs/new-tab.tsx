@@ -42,10 +42,13 @@ import {
   useFileSearchSuggestions,
   type FilePathSearchSuggestion,
 } from "@/hooks/useFileSearchSuggestions";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
-import { formatRelativeTime } from "@/lib/relative-time";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { isDesktopBrowserAvailable } from "@/lib/room-desktop";
-import { arrangeByStoredOrder, reorderStoredOrder } from "@/lib/stored-order";
+import {
+  arrangeByStoredOrder,
+  reorderStoredOrder,
+} from "@/lib/settings/user-order";
 import {
   getFileNameFromPath,
   resolveRightPanelFileIconName,

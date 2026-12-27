@@ -13,11 +13,6 @@ export interface BridgeToolCallResult {
   isError?: boolean;
 }
 
-interface PendingToolCall {
-  resolve: (value: BridgeToolCallResult) => void;
-  scope: object;
-}
-
 export interface ForwardBridgeToolCallArgs {
   arguments: Record<string, unknown>;
   providerThreadId: string;
@@ -34,65 +29,85 @@ export interface PendingToolCallTracker {
   resolvePendingToolCalls: (scope: object, message: string) => void;
 }
 
+interface TrackedToolCall {
+  readonly scope: object;
+  readonly settle: (result: BridgeToolCallResult) => void;
+}
+
+class ToolCallLedger {
+  readonly #pending = new Map<string | number, TrackedToolCall>();
+  #seq = 0;
+
+  constructor(
+    private readonly dispatch: (request: BridgeToolCallRequest) => void,
+  ) {}
+
+  forward(args: ForwardBridgeToolCallArgs): Promise<BridgeToolCallResult> {
+    const requestId = ++this.#seq;
+    const frame: BridgeToolCallRequest = {
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "item/tool/call",
+      params: {
+        threadId: args.threadId,
+        providerThreadId: args.providerThreadId,
+        turnId: null,
+        callId: `call-${requestId}`,
+        tool: args.toolName,
+        arguments: args.arguments,
+      },
+    };
+
+    return new Promise<BridgeToolCallResult>((settle) => {
+      this.#pending.set(requestId, { scope: args.scope, settle });
+      try {
+        this.dispatch(frame);
+      } catch (caught) {
+        this.#pending.delete(requestId);
+        const content =
+          caught instanceof Error ? caught.message : String(caught);
+        settle({ content, isError: true });
+      }
+    });
+  }
+
+  acceptResponse(response: BridgeJsonRpcResponse): boolean {
+    const tracked = this.#pending.get(response.id);
+    if (tracked === undefined) return false;
+    this.#pending.delete(response.id);
+
+    const outcome: BridgeToolCallResult =
+      "error" in response
+        ? {
+            content: response.error.message ?? "Tool call failed",
+            isError: true,
+          }
+        : decodeToolCallResponsePayload(response.result);
+    tracked.settle(outcome);
+    return true;
+  }
+
+  abortScope(scope: object, reason: string): void {
+    const matchedIds: (string | number)[] = [];
+    for (const [id, tracked] of this.#pending) {
+      if (tracked.scope === scope) matchedIds.push(id);
+    }
+    for (const id of matchedIds) {
+      const tracked = this.#pending.get(id);
+      this.#pending.delete(id);
+      tracked?.settle({ content: reason, isError: true });
+    }
+  }
+}
+
 export function createPendingToolCallTracker(options: {
   sendToolCall: (request: BridgeToolCallRequest) => void;
 }): PendingToolCallTracker {
-  const pendingToolCalls = new Map<string | number, PendingToolCall>();
-  let requestIdCounter = 0;
-
+  const ledger = new ToolCallLedger(options.sendToolCall);
   return {
-    forwardToolCall: (args) => {
-      return new Promise<BridgeToolCallResult>((resolve) => {
-        requestIdCounter += 1;
-        const requestId = requestIdCounter;
-        pendingToolCalls.set(requestId, { resolve, scope: args.scope });
-        try {
-          options.sendToolCall({
-            jsonrpc: "2.0",
-            id: requestId,
-            method: "item/tool/call",
-            params: {
-              threadId: args.threadId,
-              providerThreadId: args.providerThreadId,
-              turnId: null,
-              callId: `call-${requestId}`,
-              tool: args.toolName,
-              arguments: args.arguments,
-            },
-          });
-        } catch (error) {
-          pendingToolCalls.delete(requestId);
-          resolve({
-            content: error instanceof Error ? error.message : String(error),
-            isError: true,
-          });
-        }
-      });
-    },
-    handleToolCallResponse: (response) => {
-      const pending = pendingToolCalls.get(response.id);
-      if (!pending) {
-        return false;
-      }
-      pendingToolCalls.delete(response.id);
-      if ("error" in response) {
-        pending.resolve({
-          content: response.error.message ?? "Tool call failed",
-          isError: true,
-        });
-      } else {
-        pending.resolve(decodeToolCallResponsePayload(response.result));
-      }
-      return true;
-    },
-    resolvePendingToolCalls: (scope, message) => {
-      for (const [requestId, pending] of pendingToolCalls) {
-        if (pending.scope !== scope) {
-          continue;
-        }
-        pendingToolCalls.delete(requestId);
-        pending.resolve({ content: message, isError: true });
-      }
-    },
+    forwardToolCall: (args) => ledger.forward(args),
+    handleToolCallResponse: (response) => ledger.acceptResponse(response),
+    resolvePendingToolCalls: (scope, message) =>
+      ledger.abortScope(scope, message),
   };
 }

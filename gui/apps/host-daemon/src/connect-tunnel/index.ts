@@ -204,6 +204,7 @@ export class ConnectTunnelClient {
         redirect: "error",
         headers: {
           "content-type": "application/json",
+          "x-room-connect-machine": credential,
           "x-bb-connect-machine": credential,
         },
         body: JSON.stringify({ desiredName: this.options.hostName }),

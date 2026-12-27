@@ -41,7 +41,7 @@ describe("buildBridgeMcpServer", () => {
     const server = buildBridgeMcpServer(
       [
         {
-          name: "bb_workflow_result",
+          name: "room_workflow_result",
           description: "Return the structured result.",
           inputSchema: RESULT_SCHEMA,
         },
@@ -58,7 +58,7 @@ describe("buildBridgeMcpServer", () => {
     const listed = await client.listTools();
     expect(listed.tools).toHaveLength(2);
     expect(listed.tools[0]).toMatchObject({
-      name: "bb_workflow_result",
+      name: "room_workflow_result",
       description: "Return the structured result.",
       inputSchema: RESULT_SCHEMA,
     });
@@ -72,7 +72,7 @@ describe("buildBridgeMcpServer", () => {
     const server = buildBridgeMcpServer(
       [
         {
-          name: "bb_workflow_result",
+          name: "room_workflow_result",
           description: "Return the structured result.",
           inputSchema: RESULT_SCHEMA,
         },
@@ -85,7 +85,7 @@ describe("buildBridgeMcpServer", () => {
     const client = await connect(server);
 
     const result = await client.callTool({
-      name: "bb_workflow_result",
+      name: "room_workflow_result",
       arguments: { value: { verdict: "merge", blockers: [] } },
     });
     expect(result).toMatchObject({
@@ -94,7 +94,7 @@ describe("buildBridgeMcpServer", () => {
     expect(result.isError).toBeUndefined();
     expect(calls).toEqual([
       {
-        toolName: "bb_workflow_result",
+        toolName: "room_workflow_result",
         args: { value: { verdict: "merge", blockers: [] } },
       },
     ]);

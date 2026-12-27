@@ -27,7 +27,7 @@ import {
   resolveSpawnEnvironmentValue,
 } from "./spawn.js";
 
-interface ThreadForkCommandOptions {
+interface ForkFlags {
   agentContextSeed?: string;
   baseBranch?: string;
   environment?: string;
@@ -43,57 +43,47 @@ interface ThreadForkCommandOptions {
   visibility?: string;
 }
 
-function parseSourceSeqEnd(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 0) {
+function parseSeqEnd(raw?: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 0) {
     throw new Error("--source-seq-end must be a non-negative integer.");
   }
-  return parsed;
+  return num;
 }
 
-function buildForkInput(
-  opts: ThreadForkCommandOptions,
-): PromptInput[] | undefined {
+function assembleForkInput(opts: ForkFlags): PromptInput[] | undefined {
   const files = opts.file ?? [];
   const images = opts.image ?? [];
-  if (opts.prompt === undefined && files.length === 0 && images.length === 0) {
-    return undefined;
-  }
   if (opts.prompt !== undefined) {
     return buildPromptInputs({ message: opts.prompt, files, images });
   }
+  if (files.length === 0 && images.length === 0) return undefined;
   return [
     ...files.map((path): PromptInput => ({ type: "localFile", path })),
     ...images.map((path): PromptInput => ({ type: "localImage", path })),
   ];
 }
 
-async function resolveForkSourceHostId(
+async function lookupSourceHost(
   sdk: ReturnType<typeof createCliRoomSdk>,
   sourceThreadId: string,
 ): Promise<string> {
-  const sourceThread = await sdk.threads.get({ threadId: sourceThreadId });
-  if (sourceThread.executionTarget === "cloud") return resolveLocalHostId();
-  if (sourceThread.environmentId === null) {
+  const src = await sdk.threads.get({ threadId: sourceThreadId });
+  if (src.executionTarget === "cloud") return resolveLocalHostId();
+  if (src.environmentId === null) {
     throw new Error("Source thread has no environment.");
   }
-  const sourceEnvironment = await sdk.environments.get({
-    environmentId: sourceThread.environmentId,
-  });
-  return sourceEnvironment.hostId;
+  const env = await sdk.environments.get({ environmentId: src.environmentId });
+  return env.hostId;
 }
 
-function describeForkEnvironment(
-  environment: EnvironmentArgs | undefined,
-): string {
-  if (environment === undefined) return "source environment";
-  if (environment.type === "reuse") return environment.environmentId;
-  if (environment.workspace.type === "managed-worktree") {
-    return "new worktree";
-  }
-  if (environment.workspace.type === "personal") return "new personal";
-  return environment.workspace.path ?? "host project source";
+function labelForkEnv(env?: EnvironmentArgs): string {
+  if (!env) return "source environment";
+  if (env.type === "reuse") return env.environmentId;
+  if (env.workspace.type === "managed-worktree") return "new worktree";
+  if (env.workspace.type === "personal") return "new personal";
+  return env.workspace.path ?? "host project source";
 }
 
 export function registerForkCommand(
@@ -104,7 +94,10 @@ export function registerForkCommand(
     parent
       .command("fork <source-thread-id>")
       .description("Fork a thread at its tip or a source event sequence")
-      .option("--prompt <prompt>", "Optional first prompt; omit for an idle fork"),
+      .option(
+        "--prompt <prompt>",
+        "Optional first prompt; omit for an idle fork",
+      ),
   )
     .option("--title <title>", "Thread title")
     .option(
@@ -147,134 +140,123 @@ export function registerForkCommand(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(
-        async (sourceThreadIdValue: string, opts: ThreadForkCommandOptions) => {
-          const sourceThreadId = resolveExplicitIdFlag({
-            flagName: "source thread ID",
-            value: sourceThreadIdValue,
-          });
-          if (!sourceThreadId) {
-            throw new Error("Source thread ID is required.");
-          }
-          const requestedInput = buildForkInput(opts);
-          const sourceSeqEnd = parseSourceSeqEnd(opts.sourceSeqEnd);
-          const permissionMode = parsePermissionMode(opts.permissionMode);
-          const visibility =
-            opts.visibility === undefined
-              ? undefined
-              : threadVisibilitySchema.parse(opts.visibility);
-          const environmentValue = resolveSpawnEnvironmentValue(
-            opts.environment,
-          );
-          if (
-            opts.machine !== undefined &&
-            opts.machine !== "local" &&
-            opts.machine !== "cloud"
-          ) {
-            throw new Error("--machine must be local or cloud.");
-          }
-          if (
-            opts.machine === "cloud" &&
-            (environmentValue !== undefined ||
-              opts.newEnvironment !== undefined ||
-              opts.baseBranch !== undefined)
-          ) {
-            throw new Error(
-              "A Cloud fork runs in a new sandbox with its source's code; environment flags cannot be combined with --machine cloud.",
-            );
-          }
+      action(async (rawSourceId: string, opts: ForkFlags) => {
+        const sourceThreadId = resolveExplicitIdFlag({
+          flagName: "source thread ID",
+          value: rawSourceId,
+        });
+        if (!sourceThreadId) {
+          throw new Error("Source thread ID is required.");
+        }
 
-          let thread: Thread;
-          let environment: EnvironmentArgs | undefined;
-          try {
-            const sdk = createCliRoomSdk(getUrl());
-            const input =
-              requestedInput === undefined
-                ? undefined
-                : await uploadClientAttachmentInputs({
-                    input: requestedInput,
-                    resolveProjectId: async () =>
-                      (
-                        await sdk.threads.get({
-                          threadId: sourceThreadId,
-                        })
-                      ).projectId,
-                    sdk,
-                  });
-            const needsHostId =
-              Boolean(opts.newEnvironment) ||
-              (environmentValue !== undefined &&
-                looksLikePath(environmentValue));
-            const hostId = needsHostId
-              ? await resolveForkSourceHostId(sdk, sourceThreadId)
-              : null;
-            if (
-              environmentValue === undefined &&
-              opts.newEnvironment === undefined &&
-              opts.baseBranch === undefined
-            ) {
-              environment = undefined;
-            } else {
-              const builtEnvironment = buildSpawnEnvironment({
-                defaultPersonalWorkspace: false,
-                environmentValue,
-                newEnvironmentKind: opts.newEnvironment,
-                hostId,
-                baseBranch: opts.baseBranch,
-              });
-              if (
-                builtEnvironment.type === "project-default" ||
-                builtEnvironment.type === "provider"
-              ) {
-                throw new Error(
-                  "Fork environment flags resolved no environment",
-                );
-              }
-              environment = builtEnvironment;
-            }
-            thread = await sdk.threads.fork({
-              sourceThreadId,
-              origin: "cli",
-              ...(environment === undefined ? {} : { environment }),
-              ...(opts.machine === "local" || opts.machine === "cloud"
-                ? { executionTarget: opts.machine }
-                : {}),
-              ...(input === undefined ? {} : { input }),
-              ...(sourceSeqEnd === undefined ? {} : { sourceSeqEnd }),
-              ...(opts.title === undefined ? {} : { title: opts.title }),
-              ...(permissionMode === undefined ? {} : { permissionMode }),
-              ...(visibility === undefined ? {} : { visibility }),
-              ...(opts.agentContextSeed === undefined
-                ? {}
-                : {
-                    agentContextSeed: [
-                      {
-                        type: "text",
-                        text: opts.agentContextSeed,
-                        mentions: [],
-                        visibility: "agent-only" as const,
-                      },
-                    ],
-                  }),
+        const initialInput = assembleForkInput(opts);
+        const sourceSeqEnd = parseSeqEnd(opts.sourceSeqEnd);
+        const permissionMode = parsePermissionMode(opts.permissionMode);
+        const visibility =
+          opts.visibility !== undefined
+            ? threadVisibilitySchema.parse(opts.visibility)
+            : undefined;
+        const envFlag = resolveSpawnEnvironmentValue(opts.environment);
+
+        if (
+          opts.machine !== undefined &&
+          opts.machine !== "local" &&
+          opts.machine !== "cloud"
+        ) {
+          throw new Error("--machine must be local or cloud.");
+        }
+        const hasEnvFlags =
+          envFlag !== undefined ||
+          opts.newEnvironment !== undefined ||
+          opts.baseBranch !== undefined;
+        if (opts.machine === "cloud" && hasEnvFlags) {
+          throw new Error(
+            "A Cloud fork runs in a new sandbox with its source's code; environment flags cannot be combined with --machine cloud.",
+          );
+        }
+
+        let forked: Thread;
+        let chosenEnv: EnvironmentArgs | undefined;
+        try {
+          const sdk = createCliRoomSdk(getUrl());
+          const uploadedInput = initialInput
+            ? await uploadClientAttachmentInputs({
+                input: initialInput,
+                resolveProjectId: async () =>
+                  (await sdk.threads.get({ threadId: sourceThreadId }))
+                    .projectId,
+                sdk,
+              })
+            : undefined;
+
+          const requiresHost =
+            Boolean(opts.newEnvironment) ||
+            (envFlag !== undefined && looksLikePath(envFlag));
+          const hostId = requiresHost
+            ? await lookupSourceHost(sdk, sourceThreadId)
+            : null;
+
+          if (hasEnvFlags) {
+            const candidate = buildSpawnEnvironment({
+              defaultPersonalWorkspace: false,
+              environmentValue: envFlag,
+              newEnvironmentKind: opts.newEnvironment,
+              hostId,
+              baseBranch: opts.baseBranch,
             });
-          } catch (error: unknown) {
-            throw prependErrorContext(
-              `Failed to fork thread ${sourceThreadId}`,
-              error,
-            );
+            if (
+              candidate.type === "project-default" ||
+              candidate.type === "provider"
+            ) {
+              throw new Error(
+                "Fork environment flags resolved no environment",
+              );
+            }
+            chosenEnv = candidate;
           }
 
-          if (outputJson(opts, thread)) return;
-          console.log(`Thread forked: ${thread.id}`);
-          console.log(`Source: ${sourceThreadId}`);
-          console.log(`Status: ${thread.status}`);
-          console.log(
-            `Environment: ${thread.executionTarget === "cloud" ? "new cloud sandbox" : describeForkEnvironment(environment)}`,
+          forked = await sdk.threads.fork({
+            sourceThreadId,
+            origin: "cli",
+            ...(chosenEnv !== undefined ? { environment: chosenEnv } : {}),
+            ...(opts.machine === "local" || opts.machine === "cloud"
+              ? { executionTarget: opts.machine }
+              : {}),
+            ...(uploadedInput !== undefined ? { input: uploadedInput } : {}),
+            ...(sourceSeqEnd !== undefined ? { sourceSeqEnd } : {}),
+            ...(opts.title !== undefined ? { title: opts.title } : {}),
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
+            ...(visibility !== undefined ? { visibility } : {}),
+            ...(opts.agentContextSeed !== undefined
+              ? {
+                  agentContextSeed: [
+                    {
+                      type: "text",
+                      text: opts.agentContextSeed,
+                      mentions: [],
+                      visibility: "agent-only" as const,
+                    },
+                  ],
+                }
+              : {}),
+          });
+        } catch (err: unknown) {
+          throw prependErrorContext(
+            `Failed to fork thread ${sourceThreadId}`,
+            err,
           );
-          if (thread.visibility === "hidden") {
-            console.log("Visibility: hidden");
-          }
-        },
-      ),
+        }
+
+        if (outputJson(opts, forked)) return;
+        console.log(`Thread forked: ${forked.id}`);
+        console.log(`Source: ${sourceThreadId}`);
+        console.log(`Status: ${forked.status}`);
+        console.log(
+          `Environment: ${forked.executionTarget === "cloud" ? "new cloud sandbox" : labelForkEnv(chosenEnv)}`,
+        );
+        if (forked.visibility === "hidden") {
+          console.log("Visibility: hidden");
+        }
+      }),
     );
 }

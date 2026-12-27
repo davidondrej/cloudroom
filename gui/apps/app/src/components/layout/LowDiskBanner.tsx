@@ -10,7 +10,7 @@ const gb = (bytes: number) =>
     : `${(bytes / 1e9).toFixed(1)} GB`;
 
 export function WorktreeDiskUse() {
-  const storage = useWorktreeStorage().data;
+  const storage = useWorktreeStorage({ includeUsage: true }).data;
   if (storage === undefined || storage.freeBytes === null) return null;
   return (
     <>

@@ -14,6 +14,8 @@ export interface IdleInstallArgs {
   hasRunningThreads(): Promise<boolean>;
   /** Idle Local threads still waiting on a background command, agent or workflow. */
   hasBackgroundWork?(): Promise<boolean>;
+  /** Synchronous check before install() so an async await can't race with voice starting. */
+  isBusyNow?(): boolean;
   /** False: never install by itself, only when a window asks (`report` returns true). */
   autoInstall?: boolean;
   report?(installAt: number | null): Promise<boolean>;
@@ -42,7 +44,9 @@ export function startIdleInstall(args: IdleInstallArgs): {
         busyAt = now();
         return;
       }
-      const running = await args.hasRunningThreads().catch(() => true);
+      const running =
+        args.isBusyNow?.() === true ||
+        (await args.hasRunningThreads().catch(() => true));
       if (running) busyAt = now();
       const capped = waitingSince !== null && now() - waitingSince >= BACKGROUND_WAIT_MAX_MS;
       let installAt =
@@ -68,6 +72,10 @@ export function startIdleInstall(args: IdleInstallArgs): {
       }
       const requested = (await args.report?.(installAt).catch(() => false)) ?? false;
       if (!requested && (installAt === null || now() < installAt)) return;
+      if (args.isBusyNow?.()) {
+        busyAt = now();
+        return;
+      }
       installing = true;
     } finally {
       checking = false;
@@ -120,6 +128,84 @@ export function shipItRunning(execPath: string): Promise<boolean> {
 
 export function macAppBundle(execPath: string): string | null {
   return /^(.+?\.app)\/Contents\/MacOS\/[^/]+$/u.exec(execPath)?.[1] ?? null;
+}
+
+/**
+ * ShipIt gave up on the last install it ran after `since` (#4305): too many failed tries, the staged update gone, or the
+ * app reopened. A plain quit installs too and writes no update-attempt.json, so only ShipIt's stderr log knows. Its lines
+ * start with local time ("2026-12-10 20:28:45.196 ShipIt[19134:8009766] ..."); a later success wins.
+ */
+export function shipItGaveUp(log: string, since: number): boolean {
+  let gaveUp = false;
+  for (const line of log.split("\n")) {
+    if (!(Date.parse(line.slice(0, 23).replace(" ", "T")) >= since)) continue;
+    const message = /^ShipIt\[\d+:\d+\] (.*)$/u.exec(line.slice(24))?.[1] ?? "";
+    if (message === "Installation completed successfully") gaveUp = false;
+    else if (
+      message.endsWith(", aborting update") ||
+      message.startsWith("Installation cancelled: ")
+    )
+      gaveUp = true;
+  }
+  return gaveUp;
+}
+
+type ShipItFs = Pick<
+  typeof import("node:fs/promises"),
+  "lstat" | "readdir" | "readFile" | "realpath" | "rm"
+>;
+
+/**
+ * The "update.XXXXXXX" folders (Squirrel.Mac's own mkdtemp names) that earlier downloads were unpacked into, in its
+ * "<bundle id>.ShipIt" cache folder. Squirrel prunes them only on its next check: failed installs left 26 (2.2 GB, #4305).
+ * List them before this launch's updater starts, so a folder it stages now is never among them.
+ */
+export async function listShipItStaging(
+  dir: string,
+  fs: ShipItFs,
+): Promise<string[]> {
+  if ((await fs.lstat(dir).catch(() => null))?.isDirectory() !== true)
+    return [];
+  const entries = await fs
+    .readdir(dir, { withFileTypes: true })
+    .catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("update."))
+    .map((entry) => entry.name);
+}
+
+/**
+ * Deletes the listed folders, except the one ShipItState.plist names (a ShipIt about to install reads it again) and
+ * one holding the running app. Electron's fs sees app.asar as a folder, so main.ts passes original-fs. Returns the count.
+ */
+export async function removeShipItStaging(
+  dir: string,
+  names: string[],
+  execPath: string,
+  fs: ShipItFs,
+): Promise<number> {
+  const root = await fs.realpath(dir).catch(() => null);
+  if (root === null) return 0;
+  // JSON written by NSJSONSerialization ("file:\/\/\/Users\/..."): its updateBundleURL is ".../update.XXXXXXX/Cloudroom.app/".
+  const staged = await fs
+    .readFile(join(root, "ShipItState.plist"), "utf8")
+    .then((text) =>
+      String(
+        (JSON.parse(text) as { updateBundleURL?: unknown }).updateBundleURL,
+      ).split("/"),
+    )
+    .catch((): string[] => []);
+  const bundle = macAppBundle(execPath) ?? "";
+  let removed = 0;
+  for (const name of names) {
+    const path = join(root, name);
+    if (staged.includes(name) || bundle.startsWith(`${path}/`)) continue;
+    await fs.rm(path, { force: true, recursive: true }).then(
+      () => (removed += 1),
+      () => undefined,
+    );
+  }
+  return removed;
 }
 
 /** Where the app runs from. Squirrel.Mac can't replace a translocated app (opened from Downloads or the DMG). */

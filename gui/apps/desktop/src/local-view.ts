@@ -43,7 +43,7 @@ function renderErrorView(viewModel: StartupErrorViewModel): string {
   const logs =
     logText.trim().length > 0 ? `<pre>${escapeHtmlText(logText)}</pre>` : "";
   const retry = viewModel.retryable
-    ? '<button type="button" data-testid="bb-startup-retry">Try again</button>'
+    ? '<button type="button" data-testid="room-startup-retry">Try again</button>'
     : "";
   return `
     <main class="shell shell-error">
@@ -263,7 +263,7 @@ function renderLocalView(viewModel: LocalViewModel): string {
   </style>
 </head>
 <body class="${viewModel.kind}-view">
-<div class="titlebar-drag-region" data-testid="bb-local-view-window-drag-region" aria-hidden="true"></div>
+<div class="titlebar-drag-region" data-testid="room-local-view-window-drag-region" aria-hidden="true"></div>
 ${body}
 </body>
 </html>`;

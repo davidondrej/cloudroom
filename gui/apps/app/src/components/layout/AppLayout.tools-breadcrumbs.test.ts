@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  getToolsOwnedCollectionRoutePath,
   resolveAutomationBreadcrumbs,
   resolvePluginsWorkspaceHeaderMeta,
   resolveSkillsWorkspaceHeaderMeta,
@@ -169,5 +170,19 @@ describe("resource workspace headers", () => {
   it("claims nothing outside either resource workspace", () => {
     expect(resolvePluginsWorkspaceHeaderMeta("/")).toBeNull();
     expect(resolveSkillsWorkspaceHeaderMeta("/")).toBeNull();
+  });
+
+  it("handles malformed percent-encoding and owned collection paths", () => {
+    expect(resolveToolsBreadcrumbs("/plugins/%E0%A4%A")).toEqual([
+      { label: "Plugins", to: "/plugins" },
+      { label: "Browse", to: "/plugins" },
+      { label: "%E0%A4%A" },
+    ]);
+    expect(getToolsOwnedCollectionRoutePath("skills")).toBe(
+      "/skills?view=library",
+    );
+    expect(getToolsOwnedCollectionRoutePath("plugins")).toBe(
+      "/settings/plugins",
+    );
   });
 });

@@ -27,10 +27,10 @@ import { useAppCommandKeyDispatch } from "@/components/commands/AppCommandProvid
 import { useAppThemeEpoch } from "@/hooks/useAppTheme";
 import { usePreferredTheme } from "@/hooks/useTheme";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { decodeBase64Bytes } from "@/lib/base64-bytes";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { decodeBase64Bytes } from "@/lib/composer/image-previews";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   anchorPointFromMouseEvent,
   createLiveSelectionRectReader,
@@ -48,6 +48,7 @@ import {
   requestTerminalLinkOpen,
   routeTerminalLinks,
   type TerminalLinkTarget,
+  wrappedUrlLinks,
 } from "./terminal-links";
 
 export const TERMINAL_FONT_FAMILY =
@@ -927,7 +928,7 @@ export function ThreadTerminalView({
           linkHandlers,
         ),
         routeTerminalLinks(
-          new UrlRegexProvider(terminal),
+          wrappedUrlLinks(terminal, UrlRegexProvider),
           "detected-url",
           linkHandlers,
         ),

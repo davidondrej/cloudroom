@@ -15,6 +15,7 @@ import {
   preparePortablePtyCommand,
   resolvePortableCommand,
   sanitizeInheritedChildProcessEnv,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import type { HostDaemonServerTerminalMessage } from "../server-connection-support.js";
 import type { HostDaemonLogger } from "../logger.js";
@@ -24,6 +25,7 @@ import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
 import { ExpectedCommandDispatchError } from "../command-dispatch-support.js";
 import { openCloudPty } from "./cloud-pty.js";
 import { corePtyAdapter } from "./core-pty.js";
+import { accountHomeDirectory, fillAccountHome } from "../host-platform.js";
 import {
   resolveWindowsTerminalShell,
   terminalShellArgs,
@@ -390,32 +392,19 @@ function buildTerminalEnv(args: BuildTerminalEnvArgs): NodeJS.ProcessEnv {
         })
       : baseShellEnv;
   const env: NodeJS.ProcessEnv = {
-    ...sanitizeInheritedChildProcessEnv({ env: process.env }),
+    ...sanitizeInheritedChildProcessEnv({
+      env: withoutSecureTransportCurl(process.env),
+    }),
     ...shellEnv,
-    BB_TERMINAL_SESSION_ID: args.terminalId,
+    ROOM_TERMINAL_SESSION_ID: args.terminalId,
     COLORTERM: "truecolor",
     DISABLE_AUTO_TITLE: "true",
     FORCE_HYPERLINK: "1",
     PROMPT_EOL_MARK: "",
     TERM: "xterm-256color",
   };
-  // A root systemd service starts with no HOME, so installers wrote to
-  // `/.cargo` (#1984). Fill it from this account's passwd entry.
-  if (process.platform !== "win32" && !path.isAbsolute(env.HOME ?? "")) {
-    const home = accountHomeDirectory();
-    if (home !== undefined) env.HOME = home;
-  }
+  fillAccountHome(env);
   return env;
-}
-
-/** This account's home from the OS user database, ignoring `$HOME`. */
-function accountHomeDirectory(): string | undefined {
-  try {
-    const home = os.userInfo().homedir;
-    return path.isAbsolute(home) ? home : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /**

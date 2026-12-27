@@ -5,7 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { PanelGroup } from "react-resizable-panels";
+import { PanelGroup } from "@cloudroom/shared-ui/lib/resizable-panels";
 import {
   ThreadSecondaryPanel,
   type SecondaryPanelFixedTab,

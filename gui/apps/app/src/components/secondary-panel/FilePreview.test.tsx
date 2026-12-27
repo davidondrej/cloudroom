@@ -19,7 +19,7 @@ import { SecondaryPanelFilePreview } from "@/components/right-panel/tabs/file-pr
 import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
-} from "@/lib/pierre-worker-pool-gate";
+} from "@/lib/diffs/worker-gate";
 
 interface MockPierreFileProps {
   file: {
@@ -580,7 +580,7 @@ describe("FilePreview", () => {
     }
   });
 
-  it("hands the desktop shell an absolute preview url", () => {
+  it("hands the desktop shell an absolute lease preview url", () => {
     const openExternalUrl = vi.fn();
     (window as unknown as { roomDesktop: unknown }).roomDesktop = {
       openExternalUrl,
@@ -589,12 +589,12 @@ describe("FilePreview", () => {
     try {
       render(
         <FilePreview
-          path="docs/progress-vis.html"
+          path="/Users/me/report.html"
           state={{
             kind: "iframe",
             sandbox: "allow-scripts",
-            title: "docs/progress-vis.html",
-            url: "/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html",
+            title: "/Users/me/report.html",
+            url: "/api/v1/file-previews/lease_1/report.html",
           }}
         />,
       );
@@ -604,8 +604,65 @@ describe("FilePreview", () => {
       );
 
       expect(openExternalUrl).toHaveBeenCalledWith(
-        `${window.location.origin}/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html`,
+        `${window.location.origin}/api/v1/file-previews/lease_1/report.html`,
       );
+    } finally {
+      delete (window as unknown as { roomDesktop?: unknown }).roomDesktop;
+    }
+  });
+
+  // The system browser has no caller token, so a thread file route would answer it 401 (#4686).
+  it("opens a thread file through a browser lease on desktop, or offers no external browser", () => {
+    const openExternalUrl = vi.fn();
+    const onOpenInBrowser = vi.fn();
+    (window as unknown as { roomDesktop: unknown }).roomDesktop = {
+      openExternalUrl,
+    };
+    const state = {
+      kind: "iframe",
+      sandbox: "allow-scripts",
+      title: "docs/progress-vis.html",
+      url: "/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html",
+    } as const;
+
+    try {
+      const { rerender } = render(
+        <FilePreview
+          path="docs/progress-vis.html"
+          copyPath="/Users/me/repo/docs/progress-vis.html"
+          onOpenInBrowser={onOpenInBrowser}
+          state={state}
+        />,
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open in external browser" }),
+      );
+      expect(onOpenInBrowser).toHaveBeenCalledWith(
+        "/Users/me/repo/docs/progress-vis.html",
+      );
+
+      // A Cloud thread's file is not on this computer.
+      rerender(<FilePreview path="docs/progress-vis.html" state={state} />);
+      expect(
+        screen.queryByRole("button", { name: "Open in external browser" }),
+      ).toBeNull();
+      expect(openExternalUrl).not.toHaveBeenCalled();
+
+      // A Connect Mac's URL opens in a browser signed in to that Mac.
+      const connectUrl = `https://mac-1.cloudroom.run${state.url}`;
+      rerender(
+        <FilePreview
+          path="docs/progress-vis.html"
+          copyPath="/Users/me/repo/docs/progress-vis.html"
+          onOpenInBrowser={onOpenInBrowser}
+          state={{ ...state, url: connectUrl }}
+        />,
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open in external browser" }),
+      );
+      expect(openExternalUrl).toHaveBeenCalledWith(connectUrl);
+      expect(onOpenInBrowser).toHaveBeenCalledTimes(1);
     } finally {
       delete (window as unknown as { roomDesktop?: unknown }).roomDesktop;
     }

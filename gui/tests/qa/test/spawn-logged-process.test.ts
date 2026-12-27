@@ -253,9 +253,9 @@ describe("spawnLoggedProcess", () => {
   });
 
   it("keeps standalone server runtime env isolated from inherited bb and ambient OpenAI env", async () => {
-    vi.stubEnv("BB_APP_URL", "https://inherited-app.example.test");
-    vi.stubEnv("BB_DATA_DIR", "/Users/example/.bb-dev");
-    vi.stubEnv("BB_SERVER_PORT", "3334");
+    vi.stubEnv("ROOM_APP_URL", "https://inherited-app.example.test");
+    vi.stubEnv("ROOM_DATA_DIR", "/Users/example/.bb-dev");
+    vi.stubEnv("ROOM_SERVER_PORT", "3334");
     vi.stubEnv("OPENAI_API_KEY", "ambient-openai-key");
     vi.stubGlobal(
       "fetch",
@@ -267,8 +267,8 @@ describe("spawnLoggedProcess", () => {
       env: buildStandaloneRuntimeEnv({
         baseEnv: process.env,
         overrides: {
-          BB_DATA_DIR: "/tmp/leaked-data-dir",
-          BB_SERVER_PORT: "9999",
+          ROOM_DATA_DIR: "/tmp/leaked-data-dir",
+          ROOM_SERVER_PORT: "9999",
         },
       }),
       logPath: "/tmp/standalone-server.log",
@@ -276,17 +276,17 @@ describe("spawnLoggedProcess", () => {
     });
 
     expect(spawnMockState.invocations[0]?.options.env).toMatchObject({
-      BB_DATA_DIR: "/tmp/standalone-server-data",
-      BB_SERVER_PORT: "4567",
+      ROOM_DATA_DIR: "/tmp/standalone-server-data",
+      ROOM_SERVER_PORT: "4567",
     });
     expect(
       spawnMockState.invocations[0]?.options.env?.OPENAI_API_KEY,
     ).toBeUndefined();
     expect(
-      spawnMockState.invocations[0]?.options.env?.BB_APP_URL,
+      spawnMockState.invocations[0]?.options.env?.ROOM_APP_URL,
     ).toBeUndefined();
     expect(
-      spawnMockState.invocations[0]?.options.env?.BB_EXTERNAL_URL,
+      spawnMockState.invocations[0]?.options.env?.ROOM_EXTERNAL_URL,
     ).toBeUndefined();
   });
 

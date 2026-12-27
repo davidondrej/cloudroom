@@ -12,7 +12,7 @@ import {
   type TransitionEvent,
 } from "react";
 import { useAtomValue } from "jotai";
-import { Panel, type ImperativePanelHandle } from "react-resizable-panels";
+import { Panel, type ImperativePanelHandle } from "@cloudroom/shared-ui/lib/resizable-panels";
 import type { DiffFileEntry } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
@@ -30,7 +30,6 @@ import {
   useDiffFilesCollapseControls,
   type GitDiffTabStatus,
 } from "@/components/diff/diff-store";
-import { usePluginDetailPanelProps } from "@/components/plugin/plugin-detail-navigation";
 import { SIDEBAR_FIXED_INFO_TAB_ID } from "@/components/right-panel/store/split-state";
 import { threadSecondaryPanelResizingAtom } from "@/components/right-panel/store/panel-prefs";
 import type {
@@ -38,7 +37,6 @@ import type {
   SecondaryFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import type {
-  MarketplacePluginDetailPanelTab,
   SecondaryPanelPaneRenderContext,
   SecondaryPanelRenderableTab,
   SecondaryPanelTabReorderHandler,
@@ -47,19 +45,20 @@ import { ImageTabLightboxProvider } from "@/components/right-panel/tabs/image-li
 import { useOptionalIsSidebarShowing } from "@/components/ui/sidebar.js";
 import { useEnvironmentDiffFiles } from "@/hooks/queries/environment-queries";
 import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
+import { useSlowRenderSpan } from "@/lib/perf";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
-} from "@/lib/code-overflow-mode";
-import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
+} from "@/lib/diffs/worker-gate";
+import { IframeDragGuardOverlay } from "@/lib/shell/dom";
 import {
   MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS,
   getRoomDesktopInfo,
   shouldReserveMacosTrafficLights,
   shouldUseMacosDesktopChrome,
 } from "@/lib/room-desktop";
-import type { SplitSide } from "@/lib/split-layout";
+import type { SplitSide } from "@/lib/split/layout";
 import { GitDiffTabContent } from "./diff-tab-host";
 import {
   PanelEdgeResizeHandle,
@@ -119,7 +118,7 @@ export function resolveCollapsedPanelTrafficLightReserveClassName({
 }
 
 export interface ThreadSecondaryPanelProps {
-  activeTab: SecondaryFixedPanelTab | MarketplacePluginDetailPanelTab | null;
+  activeTab: SecondaryFixedPanelTab | null;
   canUseGitUi: boolean;
   gitDiffTabStatus?: GitDiffTabStatus;
   onRetryGitDiffEligibility?: () => void;
@@ -155,12 +154,8 @@ export interface ThreadSecondaryPanelProps {
   renderAsDrawer: boolean;
 }
 
-export function ThreadSecondaryPanel(props: ThreadSecondaryPanelProps) {
-  const merged = usePluginDetailPanelProps(props);
-  return <RightPanelInner {...merged} />;
-}
-
-function RightPanelInner(p: ThreadSecondaryPanelProps) {
+export function ThreadSecondaryPanel(p: ThreadSecondaryPanelProps) {
+  useSlowRenderSpan("right_panel");
   const {
     activeTab,
     canUseGitUi,

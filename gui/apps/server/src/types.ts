@@ -1,6 +1,12 @@
 import type { CallerProofIssuer } from "@cloudroom/config/caller-proof";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
-import type { DbConnection } from "@cloudroom/db";
+import type {
+  AsyncSearchIndex,
+  CloudHistoryCache,
+  DbConnection,
+  LiveStreamBuffer,
+  ThreadHistoryStore,
+} from "@cloudroom/db";
 import type { FeatureFlags, ProviderNativeSkillRoots } from "@cloudroom/domain";
 import type { Logger } from "@cloudroom/logger";
 import type { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -39,7 +45,7 @@ export interface ServerRuntimeConfig {
   openAiApiKey: string;
   serverPort: number;
   sharedSkillRoots: ProviderNativeSkillRoots;
-  /** False when opted out via BB_TELEMETRY=false, CLOUDROOM_TELEMETRY=false, or DO_NOT_TRACK=1. */
+  /** False when opted out via ROOM_TELEMETRY=false, CLOUDROOM_TELEMETRY=false, or DO_NOT_TRACK=1. */
   telemetryAllowed?: boolean;
   transcriptionModel: string;
   /** Cloudroom's own user skills folder, `~/.cloudroom/skills`. */
@@ -67,11 +73,15 @@ export interface AppDeps {
   watchInterests: WatchInterestCoordinator;
   sharedPorts: HostSharedPortCoordinator;
   workspaceReadCaches: WorkspaceReadCaches;
+  historyStore?: ThreadHistoryStore;
+  liveStreamBuffer?: LiveStreamBuffer;
+  cloudHistoryCache?: CloudHistoryCache;
+  searchIndex?: AsyncSearchIndex;
 }
 
 export interface ServerAppDeps extends AppDeps {
   appVersion: AppVersionService;
-  bbAppManagedConfig: RoomAppManagedConfigReloader;
+  roomAppManagedConfig: RoomAppManagedConfigReloader;
   callerProofs: CallerProofIssuer;
 }
 
@@ -88,6 +98,10 @@ export type WorkSessionDeps = Pick<
   | "aiServices"
   | "skillTreeRegistry"
   | "telemetry"
+  | "historyStore"
+  | "liveStreamBuffer"
+  | "cloudHistoryCache"
+  | "searchIndex"
 >;
 
 export type LoggedWorkSessionDeps = WorkSessionDeps & Pick<AppDeps, "logger">;

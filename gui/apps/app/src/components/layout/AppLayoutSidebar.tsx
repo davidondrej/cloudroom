@@ -1,7 +1,22 @@
-import { useState, type MouseEvent as ReactMouseEvent } from "react";
-import { AppSidebar } from "@/components/sidebar/AppSidebar";
-import { SettingsSidebar } from "@/components/settings/SettingsSidebar";
+import {
+  lazy,
+  Suspense,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { Sidebar, useSidebar } from "@/components/ui/sidebar.js";
+
+const LazyAppSidebar = lazy(() =>
+  import("@/components/sidebar/AppSidebar").then((m) => ({
+    default: m.AppSidebar,
+  })),
+);
+
+const LazySettingsSidebar = lazy(() =>
+  import("@/components/settings/SettingsSidebar").then((m) => ({
+    default: m.SettingsSidebar,
+  })),
+);
 
 export type AppLayoutSidebarMode = "app" | "settings";
 
@@ -31,19 +46,23 @@ export function AppLayoutSidebar({
   if (isCompactViewport) {
     return (
       <Sidebar>
-        <AppSidebar
-          onResizeMouseDown={onResizeMouseDown}
-          isResizing={isResizing}
-          settingsRoutePath={settingsRoutePath}
-          mobileHosted={{ hidden: renderedMode !== "app" }}
-        />
-        {renderedMode === "settings" ? (
-          <SettingsSidebar
+        <Suspense fallback={null}>
+          <LazyAppSidebar
             onResizeMouseDown={onResizeMouseDown}
             isResizing={isResizing}
-            appRoutePath={appRoutePath}
-            mobileHosted
+            settingsRoutePath={settingsRoutePath}
+            mobileHosted={{ hidden: renderedMode !== "app" }}
           />
+        </Suspense>
+        {renderedMode === "settings" ? (
+          <Suspense fallback={null}>
+            <LazySettingsSidebar
+              onResizeMouseDown={onResizeMouseDown}
+              isResizing={isResizing}
+              appRoutePath={appRoutePath}
+              mobileHosted
+            />
+          </Suspense>
         ) : null}
       </Sidebar>
     );
@@ -51,19 +70,23 @@ export function AppLayoutSidebar({
 
   if (renderedMode === "settings") {
     return (
-      <SettingsSidebar
-        onResizeMouseDown={onResizeMouseDown}
-        isResizing={isResizing}
-        appRoutePath={appRoutePath}
-      />
+      <Suspense fallback={<Sidebar />}>
+        <LazySettingsSidebar
+          onResizeMouseDown={onResizeMouseDown}
+          isResizing={isResizing}
+          appRoutePath={appRoutePath}
+        />
+      </Suspense>
     );
   }
 
   return (
-    <AppSidebar
-      onResizeMouseDown={onResizeMouseDown}
-      isResizing={isResizing}
-      settingsRoutePath={settingsRoutePath}
-    />
+    <Suspense fallback={<Sidebar />}>
+      <LazyAppSidebar
+        onResizeMouseDown={onResizeMouseDown}
+        isResizing={isResizing}
+        settingsRoutePath={settingsRoutePath}
+      />
+    </Suspense>
   );
 }

@@ -1,0 +1,31 @@
+{
+  "name": "@cloudroom/mobile",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "ios": "expo run:ios",
+    "android": "expo run:android",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/*.test.ts",
+    "test:android": "d=$(mktemp -d) && javac -d \"$d\" node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/CloudroomTopFrame.java scripts/TopFrameTest.java && java -cp \"$d\" TopFrameTest src/top-frame-cases.txt"
+  },
+  "dependencies": {
+    "expo": "~58.0.0",
+    "expo-constants": "~58.0.0",
+    "expo-crypto": "~58.0.0",
+    "expo-haptics": "~58.0.0",
+    "expo-notifications": "~58.0.11",
+    "expo-secure-store": "~58.0.0",
+    "expo-splash-screen": "~58.0.0",
+    "expo-web-browser": "~58.1.0",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-webview": "14.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "~19.3.0",
+    "typescript": "~6.0.3"
+  }
+}

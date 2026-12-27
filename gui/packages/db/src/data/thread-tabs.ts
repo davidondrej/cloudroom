@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
-import { threadTabs } from "../schema.js";
+import { threadTabs as tabsTable } from "../schema.js";
+import { findOneRow, upsertRow } from "./table-ops.js";
 
 export interface StoredThreadTabs {
   revision: number;
@@ -15,55 +16,33 @@ export function getStoredThreadTabs(
   db: DbConnection,
   threadId: string,
 ): StoredThreadTabs | null {
-  return (
-    db
-      .select({
-        revision: threadTabs.revision,
-        tabsJson: threadTabs.tabsJson,
-      })
-      .from(threadTabs)
-      .where(eq(threadTabs.threadId, threadId))
-      .get() ?? null
-  );
+  const row = findOneRow(db, tabsTable, eq(tabsTable.threadId, threadId));
+  return row ? { revision: row.revision, tabsJson: row.tabsJson } : null;
 }
 
 export function replaceStoredThreadTabs(
   db: DbConnection,
-  args: {
-    expectedRevision: number;
-    tabsJson: string;
-    threadId: string;
-  },
+  args: { expectedRevision: number; tabsJson: string; threadId: string },
 ): ReplaceThreadTabsResult {
   return db.transaction((tx) => {
-    const current = tx
-      .select({ revision: threadTabs.revision })
-      .from(threadTabs)
-      .where(eq(threadTabs.threadId, args.threadId))
-      .get();
-    const currentRevision = current?.revision ?? 0;
-    if (currentRevision !== args.expectedRevision) {
-      return { outcome: "conflict", revision: currentRevision };
+    const current =
+      findOneRow(tx, tabsTable, eq(tabsTable.threadId, args.threadId))
+        ?.revision ?? 0;
+    if (current !== args.expectedRevision) {
+      return { outcome: "conflict", revision: current };
     }
-
-    const revision = currentRevision + 1;
+    const revision = current + 1;
     const updatedAt = Date.now();
-    tx.insert(threadTabs)
-      .values({
+    upsertRow(tx, tabsTable, {
+      target: tabsTable.threadId,
+      values: {
         revision,
         tabsJson: args.tabsJson,
         threadId: args.threadId,
         updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: threadTabs.threadId,
-        set: {
-          revision,
-          tabsJson: args.tabsJson,
-          updatedAt,
-        },
-      })
-      .run();
+      },
+      set: { revision, tabsJson: args.tabsJson, updatedAt },
+    });
     return { outcome: "updated", revision };
   });
 }

@@ -1,5 +1,12 @@
 import http from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,6 +18,7 @@ import {
 } from "@cloudroom/host-daemon-contract";
 import {
   CALLER_TOKEN_HEADER,
+  createServerProofFetch,
   DAEMON_CALLER_PROOF_PATH,
   proveLocalCaller,
 } from "@cloudroom/config/caller-proof";
@@ -122,6 +130,33 @@ describe("local API server", () => {
     expect(openInTarget).toHaveBeenCalledTimes(2);
   });
 
+  it("signs every reply for its own port, so the desktop app's checked proof passes (#4455)", async () => {
+    const dataDir = await tempDataDir();
+    server = await startLocalApiServer({
+      dataDir,
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      getConnected: () => true,
+    });
+    const baseUrl = `http://localhost:${server.port}`;
+    // Throws for a reply without this data folder's proof for this port.
+    const checked = createServerProofFetch(() => dataDir);
+
+    expect((await checked(`${baseUrl}/health`)).status).toBe(200);
+    expect(
+      (await checked(`${baseUrl}/open-in-target`, { method: "OPTIONS" })).ok,
+    ).toBe(true);
+    expect(
+      await proveLocalCaller({
+        baseUrl,
+        fetch: checked,
+        proofPath: DAEMON_CALLER_PROOF_PATH,
+      }),
+    ).toEqual(expect.any(String));
+  });
+
   it("allows the exact remote server origin the daemon is enrolled with", async () => {
     server = await startLocalApiServer({
       dataDir: await tempDataDir(),
@@ -230,6 +265,75 @@ describe("local API server", () => {
     const healthResponse = await client.health.$get();
     expect(await healthResponse.text()).toBe("ok");
   });
+
+  // #3134: started here, browser-harness's daemon outlives the agent command's Windows Job Object.
+  it.skipIf(process.platform === "win32")(
+    "starts browser-harness's daemon only from its own Python, for a proven caller",
+    async () => {
+      const dataDir = await tempDataDir();
+      const bin = path.join(dataDir, "browser-harness", "0.1.13", "Scripts");
+      const python = path.join(bin, "python.exe");
+      const started = path.join(dataDir, "started");
+      await mkdir(bin, { recursive: true });
+      const script =
+        'echo "$BU_NAME ${PYTHONPATH:-none} $*" > "$BH_TMP_DIR/started"';
+      await writeFile(python, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      // Inside the install, but another name, or a link that points outside.
+      await writeFile(path.join(bin, "python"), `#!/bin/sh\n${script}\n`, {
+        mode: 0o755,
+      });
+      await mkdir(path.join(bin, "link"));
+      await symlink(process.execPath, path.join(bin, "link", "python.exe"));
+      const listen = async (platform: NodeJS.Platform) => {
+        await server?.close();
+        server = await startLocalApiServer({
+          dataDir,
+          hostId: "host-1",
+          localApiConfig: createLocalApiConfig(),
+          serverUrl: "http://server.test",
+          serverPort: 3334,
+          getConnected: () => true,
+          platform,
+        });
+        return server.port;
+      };
+      // Only browser-harness's own keys from the caller: no PYTHONPATH (#3134).
+      const env = { BU_NAME: "thr_a", BH_TMP_DIR: dataDir, PYTHONPATH: bin };
+      let port = await listen("linux");
+      const start = async (body: unknown, headers = {}) =>
+        fetch(`http://localhost:${port}/browser-harness/daemon`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify(body),
+        });
+
+      // Only Windows needs it.
+      expect((await start({ python, env })).status).toBe(404);
+      port = await listen("win32");
+      expect((await start({ python, env })).status).toBe(401);
+      const caller = await callerHeaders(port);
+      // Never from a browser page, which always sends an Origin.
+      const page = { ...caller, origin: `http://localhost:${port}` };
+      expect((await start({ python, env }, page)).status).toBe(403);
+      const outside = path.join(bin, "..", "..", "..", "python.exe");
+      for (const other of [
+        outside,
+        process.execPath,
+        "python.exe",
+        path.join(bin, "python"),
+        path.join(bin, "link", "python.exe"),
+      ]) {
+        expect((await start({ python: other, env }, caller)).status).toBe(400);
+      }
+      const response = await start({ python, env }, caller);
+      expect(await response.json()).toEqual({ pid: expect.any(Number) });
+      await vi.waitFor(async () =>
+        expect(await readFile(started, "utf8")).toBe(
+          `thr_a ${process.env.PYTHONPATH || "none"} -I -X utf8 -m browser_harness.daemon\n`,
+        ),
+      );
+    },
+  );
 
   it("explains how to resolve a local API port collision", async () => {
     const occupied = createNetServer();

@@ -5,16 +5,20 @@ import {
 } from "@cloudroom/domain";
 import type { TimelineRowPresentation } from "@cloudroom/server-contract";
 import { isSkillReadIntent, primaryTimelineActivityIntent } from "./intents.js";
+import { parseComputerUseRow } from "./computer-use.js";
 import type { TimelineActivityIntentTitle } from "./titles.js";
 import type { TimelineViewWorkRow } from "./view.js";
 
 export type TimelineWorkRowGlyph =
   | "CircleQuestion"
+  | "Cursor"
   | "EditFile"
+  | "Eye"
   | "File"
   | "FileText"
   | "Folder"
   | "Globe"
+  | "Laptop"
   | "ListTodo"
   | "Lock"
   | "Palette"
@@ -78,6 +82,10 @@ export function workRowPresentation(
 function fallbackGlyphForWorkRow(
   row: TimelineViewWorkRow,
 ): TimelineWorkRowGlyph {
+  const cuAction = parseComputerUseRow(row);
+  if (cuAction) {
+    return cuAction.glyph;
+  }
   if (
     row.workKind === "command" ||
     row.workKind === "file-read" ||

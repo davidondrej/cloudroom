@@ -8,16 +8,15 @@ Read this file before you use a script file or depend on the script runtime.
 at the current directory.
 
 Inside a thread, the command reads from the thread environment host. Outside a
-thread, it reads from the server host. Use `--host <name-or-id>` for another
-machine.
+thread, or in a Cloud thread through `room-cli mac run`, it reads from the
+server host. Use `--host <name-or-id>` for another machine.
 
-The plugin stores a private copy under
-`<data dir>/plugins/automations/scripts/<automationId>/`. Runs use this copy.
-Source edits do not apply until an update copies the file again.
+The plugin stores a snapshot of the script directly in its SQLite database and
+materializes a temporary file only while a run executes. Source edits do not
+apply until an update copies the file again.
 
-The create and update commands print the exact refresh command. The create,
-update, and show commands print the stored path on the `Script:` line. JSON
-output returns it as `execution.storedScriptPath`.
+The create and update commands print the exact refresh command. `room-cli loop
+show --json` returns the stored script content as `execution.script`.
 
 ## Variables and CLI lookup
 
@@ -26,14 +25,20 @@ The plugin injects these variables:
 ```text
 ROOM_SERVER_URL        The Cloudroom server API base URL
 ROOM_PROJECT_ID        The automation project
-BB_AUTOMATION_ID       The automation ID
-BB_AUTOMATION_RUN_ID   The run ID
+ROOM_AUTOMATION_ID       The automation ID
+ROOM_AUTOMATION_RUN_ID   The run ID
 ROOM_CLI               The absolute Cloudroom CLI path, when available
+ROOM_CLI_CMD           Windows only: the room-cli.cmd launcher beside ROOM_CLI
 ```
 
-The plugin does not inject `BB_ENVIRONMENT_ID` or `BB_HOST_DAEMON_PORT`.
+On Windows, `ROOM_CLI` is a script Python and PowerShell can't start
+(`WinError 193`). Start `ROOM_CLI_CMD` instead. cmd.exe re-parses its arguments,
+so pass them as JSON in `ROOM_CLI_ARGV`:
+`subprocess.run([os.environ["ROOM_CLI_CMD"]], env={**os.environ, "ROOM_CLI_ARGV": json.dumps(args)})`.
 
-The plugin resolves `room-cli` from `ROOM_CLI`, the internal `BB_CLI_DIR`, `PATH`, and
+The plugin does not inject `ROOM_ENVIRONMENT_ID` or `ROOM_HOST_DAEMON_PORT`.
+
+The plugin resolves `room-cli` from `ROOM_CLI`, the internal `ROOM_CLI_DIR`, `PATH`, and
 common macOS install paths. It adds the selected directory to `PATH`.
 
 If it cannot find `room-cli`, the script still starts with a warning. A later
@@ -43,8 +48,14 @@ If it cannot find `room-cli`, the script still starts with a warning. A later
 
 - An automation has at most one active run. A duplicate tick or manual request
   uses the active run.
-- Failed recurring runs retry after 30 seconds and then 60 seconds. The third
-  consecutive failure pauses the automation.
+- A scheduled run of a recurring Local loop that fails retries after 1 minute, then 15 minutes.
+  Other failed runs (Run now, a run its agent reports failed, Cloud runs)
+  usually wait for the next scheduled time.
+- The third consecutive failure pauses the automation. A Local recurring loop
+  that fails because Cloudroom is down stays on and keeps retrying instead.
+- A loop paused by failures retries on its own after 1 hour, 6 hours, then
+  every 24 hours. One more failure pauses it again. After 10 consecutive
+  failures the timed retries stop. A loop you pause yourself stays off.
 - A successful or skipped run clears the failure count. A resume command also
   clears the count.
 - A missing or deleted target thread disables every automation that targets

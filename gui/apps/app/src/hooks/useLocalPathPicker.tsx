@@ -8,7 +8,7 @@ import {
   useHosts,
   usePrimaryHost,
 } from "@/hooks/queries/host-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import type {
   ProjectPathDialogSubmitHandler,
   ProjectPathDialogTarget,

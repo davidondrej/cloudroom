@@ -1,40 +1,18 @@
-import { hc, type ClientRequestOptions } from "hono/client";
-import type { PublicApiRoutes } from "./public-api.js";
+import type { Hono } from "hono";
+import { hc } from "hono/client";
+// Types only, so apps that call the API don't load the route table.
+import type { PublicApiSchema } from "./public-api.js";
 
-export type PublicApiFetch = (
-  ...args: Parameters<typeof fetch>
-) => ReturnType<typeof fetch>;
-
-export interface PublicApiClientOptions {
-  fetch: PublicApiFetch;
+interface ClientOptions {
+  fetch: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>;
 }
-
-function toHonoClientOptions(
-  options: PublicApiClientOptions | undefined,
-): ClientRequestOptions | undefined {
-  if (options === undefined) {
-    return undefined;
-  }
-  return { fetch: options.fetch as typeof fetch };
-}
-
 export function createPublicApiClient(
   baseUrl: string,
-  options?: PublicApiClientOptions,
+  options?: ClientOptions,
 ) {
-  return hc<PublicApiRoutes>(`${baseUrl}/api/v1`, toHonoClientOptions(options));
+  return hc<Hono<{}, PublicApiSchema, "/">>(`${baseUrl}/api/v1`, options);
 }
-
-export function createApiClient(
-  baseUrl: string,
-  options?: PublicApiClientOptions,
-) {
-  const apiClient = createPublicApiClient(baseUrl, options);
-  return {
-    api: {
-      v1: apiClient,
-    },
-  };
+export function createApiClient(baseUrl: string, options?: ClientOptions) {
+  return { api: { v1: createPublicApiClient(baseUrl, options) } };
 }
-
 export type ApiClient = ReturnType<typeof createApiClient>;

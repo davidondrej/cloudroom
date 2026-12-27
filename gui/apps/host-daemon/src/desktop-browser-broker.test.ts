@@ -13,6 +13,21 @@ import {
   type DesktopBrowserBroker,
 } from "./desktop-browser-broker.js";
 
+const renameFailures = vi.hoisted(() => ({ left: 0 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    rename: (...args: Parameters<typeof actual.rename>) => {
+      if (renameFailures.left <= 0) return actual.rename(...args);
+      renameFailures.left -= 1;
+      return Promise.reject(
+        Object.assign(new Error("operation not permitted"), { code: "EPERM" }),
+      );
+    },
+  };
+});
+
 const scope = {
   instanceId: "window-1",
   generation: "generation-1",
@@ -96,6 +111,20 @@ describe("desktop browser broker", () => {
     );
     await broker.close();
     await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("starts when Windows briefly refuses to replace the descriptor (#2874)", async () => {
+    renameFailures.left = 2;
+    const { broker, dataDir } = await setup();
+    expect(renameFailures.left).toBe(0);
+    expect(
+      JSON.parse(
+        await readFile(
+          join(dataDir, DESKTOP_BROWSER_BROKER_DESCRIPTOR_FILE),
+          "utf8",
+        ),
+      ),
+    ).toEqual(broker.descriptor);
   });
 
   it("rejects unauthenticated, renderer-origin, wrong-server, and offline clients", async () => {

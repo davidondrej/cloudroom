@@ -8,7 +8,7 @@ Stop your computer from going to sleep while agents work. By default, Cloudroom 
 
 ## How it works
 
-The plugin runs on each selected host. While agents work, it keeps the Mac awake and lets the screen sleep. A thread that has waited over an hour on a question or approval stops counting. On Linux, the screen stays on at both levels. Always keeps the Mac and its display awake while Cloudroom is running. On power, both levels also block system sleep. When Cloudroom stops, this stops with it. Closing the lid or choosing Sleep still puts the Mac to sleep. On GNOME, it uses `gnome-session-inhibit` to stop idle sleep and keep the display on, and closing the lid or choosing Suspend still works. On other Linux desktops, it uses `systemd-inhibit` to block idle and system sleep.
+The plugin runs on each selected host. While agents work, it keeps the Mac awake and lets the screen sleep. A thread that has waited over an hour on a question or approval stops counting. On Linux, the screen stays on at both levels. Always keeps the Mac and its display awake while Cloudroom is running. On power, both levels also block system sleep. When Cloudroom stops, this stops with it. Closing the lid or choosing Sleep still puts the Mac to sleep. On Linux, it stops idle sleep and keeps the display on with `gnome-session-inhibit` on GNOME and a `systemd-inhibit` idle lock elsewhere. Closing the lid or choosing Suspend always works.
 
 Use the settings page or the CLI to manage the plugin:
 
@@ -20,4 +20,4 @@ Add `--json` to any command for machine-readable output.
 
 ## Requirements
 
-macOS hosts, Linux hosts with systemd, and Windows hosts are supported. On Windows the plugin holds a system-required execution state from a PowerShell process. On other hosts, the plugin does nothing and writes a warning to the log.
+macOS hosts, Linux hosts with systemd, and Windows hosts are supported. On Windows the plugin holds a system-required execution state from a PowerShell process. On other hosts, the plugin does nothing and writes a warning to the log. If the helper closes right after it starts three times in a row, for example because security software blocks it, Keep Awake stops trying on that host until its state changes and writes a warning to the log.

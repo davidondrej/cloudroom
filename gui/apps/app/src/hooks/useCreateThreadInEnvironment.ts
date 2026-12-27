@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 
 interface UseCreateThreadInEnvironmentArgs {
   projectId: string;

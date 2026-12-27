@@ -10,7 +10,7 @@ import { buildPluginHost, resolvePluginBuildToolchain } from "@cloudroom/plugin-
 import {
   validatePluginProviderDeclaration,
   type NormalizedPluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   EMPTY_PROVIDER_NATIVE_ROOTS,
   EMPTY_PROVIDER_RESOLVED_NATIVE_ROOTS,
@@ -20,7 +20,7 @@ import {
   type ProviderInfo,
   type ProviderNativeRootSet,
 } from "@cloudroom/domain";
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
+import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
 import {
   captureFirstPartyProviderDeclarations,
   firstPartyPluginRootDir,
@@ -69,7 +69,7 @@ async function declaredIcons(pluginId: string): Promise<Map<string, string>> {
       ),
     ),
   );
-  return new Map(Object.entries(manifest.bb.branding.experimental_icons ?? {}));
+  return new Map(Object.entries(manifest.room.branding.experimental_icons ?? {}));
 }
 
 function providerIconSnapshot(args: {
@@ -215,12 +215,15 @@ export async function recordFirstPartyProviderBridgeArtifacts(
 async function hasHostEntry(rootDir: string): Promise<boolean> {
   const raw = await readFile(join(rootDir, "package.json"), "utf8");
   const parsed: unknown = JSON.parse(raw);
-  return (
-    typeof parsed === "object" &&
-    parsed !== null &&
-    typeof (parsed as { bb?: unknown }).bb === "object" &&
-    (parsed as { bb: { host?: unknown } }).bb.host !== undefined
-  );
+  if (typeof parsed !== "object" || parsed === null) return false;
+  const record = parsed as { room?: unknown; bb?: unknown };
+  const manifest =
+    typeof record.room === "object" && record.room !== null
+      ? record.room
+      : typeof record.bb === "object" && record.bb !== null
+        ? record.bb
+        : null;
+  return manifest !== null && (manifest as { host?: unknown }).host !== undefined;
 }
 
 export function declaredNativeRootSet(

@@ -11,12 +11,13 @@
     "skipLibCheck": true,
     "types": ["node", "vitest/globals"],
     "paths": {
-      "@get-bb/plugin-sdk": [
-        "../../packages/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts"
+      "@cloudroom/plugin-sdk": [
+        "../../packages/plugin-sdk/bundled-types/room-plugin-sdk.d.ts"
       ],
-      "@get-bb/plugin-sdk/app": [
-        "../../packages/plugin-sdk/bundled-types/bb-plugin-sdk-app.d.ts"
+      "@cloudroom/plugin-sdk/app": [
+        "../../packages/plugin-sdk/bundled-types/room-plugin-sdk-app.d.ts"
       ],
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"],
       "@/*": ["./*"]
     }
   },

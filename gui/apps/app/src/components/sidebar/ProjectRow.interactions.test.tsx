@@ -69,7 +69,6 @@ function makeThread(overrides: Partial<ThreadListEntry> = {}): ThreadListEntry {
 function renderProjectRow(
   onToggleProjectCollapsed = vi.fn(),
   threadListState: ProjectThreadListState = { status: "ready", threads: [] },
-  isActive = false,
   isCollapsed = false,
 ) {
   const result = render(
@@ -79,7 +78,6 @@ function renderProjectRow(
           <ProjectRow
             project={makeProjectResponse()}
             threadListState={threadListState}
-            isActive={isActive}
             isCollapsed={isCollapsed}
             compareThreads={() => 0}
             progressiveDisclosureEnabled
@@ -139,7 +137,7 @@ describe("ProjectRow interactions", () => {
     const trigger = screen.getByRole("button", {
       name: "Test project actions",
     });
-    const actions = trigger.closest(".bb-sidebar-hover-actions");
+    const actions = trigger.closest(".room-sidebar-hover-actions");
     expect(actions?.getAttribute("data-sidebar-hover-actions-mobile")).toBe(
       "always",
     );
@@ -337,7 +335,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 
@@ -360,7 +357,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 
@@ -390,7 +386,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 

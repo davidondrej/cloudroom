@@ -1,11 +1,11 @@
-import { unlink } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
   PluginContextStaleError,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
+import { setAutomationEnabled } from "./data.js";
 import plugin from "./server.js";
 import { createAutomationService } from "./service.js";
 import {
@@ -41,9 +41,13 @@ const rpcMethods = [
   "cloud_automations",
   "cloud_keys",
   "cloud_template_add",
+  "templates_catalog",
   "templates_usage",
   "account_plan",
   "paused_loops",
+  "wake_events",
+  "running_in_thread",
+  "loop_grant",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",
@@ -128,6 +132,14 @@ async function bootAutomationsPlugin(
         async spawn() {
           return {
             id: "thr_spawned",
+            archivedAt: null,
+            deletedAt: null,
+            status: "idle",
+          };
+        },
+        async update({ threadId }) {
+          return {
+            id: threadId,
             archivedAt: null,
             deletedAt: null,
             status: "idle",
@@ -219,10 +231,7 @@ describe("automations server plugin harness", () => {
     const host = await bootAutomationsPlugin();
     const { harness } = host;
 
-    const created = await createAgentAutomation(harness, {
-      name: "RPC agent",
-      targetThreadId: THREAD_ID,
-    });
+    const created = await createAgentAutomation(harness, { name: "RPC agent" });
     const listed = automationListResponseSchema.parse(
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );
@@ -401,10 +410,6 @@ describe("automations server plugin harness", () => {
     );
     expect(scriptUpdated.execution).toEqual({
       mode: "script",
-      scriptFile: "script.sh",
-      storedScriptPath: expect.stringMatching(
-        new RegExp(`/scripts/${created.id}/script\\.sh$`),
-      ),
       interpreter: "bash",
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
@@ -418,9 +423,6 @@ describe("automations server plugin harness", () => {
     expect(updatedEditable.execution).toEqual({
       mode: "script",
       script: "echo updated",
-      storedScriptPath: expect.stringMatching(
-        new RegExp(`/scripts/${created.id}/script\\.sh$`),
-      ),
       interpreter: "bash",
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
@@ -480,8 +482,9 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
-  it("keeps a valid script row canonical when its stored file is missing", async () => {
-    const { harness } = await bootAutomationsPlugin();
+  it("keeps a valid script row canonical when its stored script is missing", async () => {
+    const host = await bootAutomationsPlugin();
+    const { harness } = host;
     const createdResult = await harness.runCli([
       "create",
       "--project",
@@ -497,13 +500,13 @@ describe("automations server plugin harness", () => {
     const created = automationResponseSchema.parse(
       JSON.parse(createdResult.stdout ?? ""),
     );
-    if (
-      created.execution.mode !== "script" ||
-      created.execution.storedScriptPath === undefined
-    ) {
+    if (created.execution.mode !== "script") {
       throw new Error("Expected a stored script fixture");
     }
-    await unlink(created.execution.storedScriptPath);
+    host.bb.storage
+      .database()
+      .prepare(`UPDATE automations SET script_source = NULL WHERE id = ?`)
+      .run(created.id);
 
     const listed = automationListResponseSchema.parse(
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
@@ -517,7 +520,7 @@ describe("automations server plugin harness", () => {
         projectId: PROJECT_ID,
         automationId: created.id,
       }),
-    ).rejects.toThrow("Script file was not found");
+    ).rejects.toThrow("Script source was not found");
 
     const repaired = await harness.runCli([
       "update",
@@ -1420,10 +1423,23 @@ describe("automations server plugin harness", () => {
   });
 
   it("disables automations targeting a deleted thread", async () => {
-    const { harness } = await bootAutomationsPlugin();
+    const { bb, harness } = await bootAutomationsPlugin();
     const automation = await createAgentAutomation(harness, {
       name: "Thread target",
       targetThreadId: THREAD_ID,
+    });
+    // One waiting for its agent's sign-in stops waiting: signing in later can't wake it with no thread (#609).
+    const held = await createAgentAutomation(harness, {
+      name: "Held",
+      targetThreadId: THREAD_ID,
+    });
+    setAutomationEnabled(bb.storage.database() as never, {
+      projectId: PROJECT_ID,
+      automationId: held.id,
+      enabled: false,
+      nextRunAt: null,
+      pauseReason: "sign_in",
+      pauseMeta: "codex",
     });
 
     await harness.emitThreadEvent("thread.deleted", {
@@ -1443,6 +1459,25 @@ describe("automations server plugin harness", () => {
     expect(disabled).toMatchObject({
       enabled: false,
       nextRunAt: null,
+      lastError: "target thread deleted",
+    });
+    await harness.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        projectId: PROJECT_ID,
+        providerId: "codex",
+      }),
+      lastAssistantText: null,
+    });
+    expect(
+      automationResponseSchema.parse(
+        await harness.callRpc("automations_get", {
+          projectId: PROJECT_ID,
+          automationId: held.id,
+        }),
+      ),
+    ).toMatchObject({
+      enabled: false,
+      pause: { reason: "thread_deleted" },
       lastError: "target thread deleted",
     });
 

@@ -12,7 +12,14 @@ import {
   threadChildSummaryResponseSchema,
   threadListResponseSchema,
 } from "@cloudroom/server-contract";
+import Database from "better-sqlite3";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  createAutomation,
+  migrations,
+} from "../../../../plugins/automations/src/data.js";
 import { waitForQueuedCommand } from "../helpers/commands.js";
 import { readJson } from "../helpers/json.js";
 import {
@@ -589,6 +596,98 @@ describe("public thread parenting routes", () => {
       expect(kept?.parentThreadId).toBeNull();
     });
   });
+
+  it.each([true, false])(
+    "keeps a child waiting for its one-time wake open when its parent is archived (#3458, Loops database readable: %s)",
+    async (readable) => {
+      await withTestHarness(async (harness) => {
+        const { host } = seedHostSession(harness.deps);
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId: host.id,
+          projectId: project.id,
+        });
+        const seed = (parentThreadId?: string) =>
+          seedThread(harness.deps, {
+            environmentId: environment.id,
+            projectId: project.id,
+            ...(parentThreadId ? { parentThreadId } : {}),
+          });
+        const parentThread = seed();
+        const wakingChild = seed(parentThread.id);
+        const idleChild = seed(parentThread.id);
+        // The Loops plugin's own database: a `room-cli wake` in one child, a daily loop (not a wake) in the other.
+        const path = join(
+          harness.deps.config.dataDir,
+          "plugins",
+          "automations",
+          "data.db",
+        );
+        mkdirSync(dirname(path), { recursive: true });
+        if (!readable) writeFileSync(path, "not a database");
+        else {
+          const loops = new Database(path);
+          for (const migration of migrations) loops.exec(migration);
+          for (const [threadId, trigger] of [
+            [
+              wakingChild.id,
+              { triggerType: "once", runAt: Date.now() + 3_600_000 },
+            ],
+            [
+              idleChild.id,
+              { triggerType: "schedule", cron: "0 9 * * *", timezone: "UTC" },
+            ],
+          ] as const)
+            createAutomation(loops, {
+              projectId: project.id,
+              name: "Wake",
+              enabled: true,
+              trigger,
+              runMode: "agent",
+              execution: {
+                mode: "agent",
+                prompt: "check CI",
+                providerId: "codex",
+                model: "gpt-5",
+                reasoningLevel: "medium",
+                permissionMode: "accept-edits",
+                environment: { type: "project-default" },
+                targetThreadId: threadId,
+              },
+              origin: "agent",
+              createdByThreadId: threadId,
+              nextRunAt: Date.now() + 3_600_000,
+            });
+          loops.close();
+        }
+        const archiveAll = async (threadId: string) =>
+          threadArchiveAllResponseSchema.parse(
+            await readJson(
+              await harness.app.request(
+                `/api/v1/threads/${threadId}/archive-all`,
+                { method: "POST" },
+              ),
+            ),
+          );
+
+        // Unreadable, it archives as before.
+        expect(await archiveAll(parentThread.id)).toEqual({
+          ok: true,
+          archivedThreadIds: readable
+            ? [idleChild.id, parentThread.id]
+            : [wakingChild.id, idleChild.id, parentThread.id],
+          keptLiveThreadIds: readable ? [wakingChild.id] : [],
+        });
+        // Archived itself, the kept child goes as before.
+        if (readable)
+          expect((await archiveAll(wakingChild.id)).archivedThreadIds).toEqual([
+            wakingChild.id,
+          ]);
+      });
+    },
+  );
 
   it("archives hierarchy children and hidden source-derived forks", async () => {
     await withTestHarness(async (harness) => {

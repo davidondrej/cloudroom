@@ -4,9 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import type { ReactNode } from "react";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { countPanes, findPaneByThread, listPanes } from "@/lib/split-layout";
-import type { LayoutNode, PaneContent, SplitLayout } from "@/lib/split-layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { countPanes, findPaneByThread, listPanes } from "@/lib/split/layout";
+import type { LayoutNode, PaneContent, SplitLayout } from "@/lib/split/layout";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import { useThreadRowSplitDrag } from "./useThreadRowSplitDrag";
 

@@ -2,9 +2,9 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { wsManager } from "@/lib/ws";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { wsManager } from "@/lib/net/socket";
 
 const PLUGIN = "accounts";
 const PROVIDERS = new Set(["claude-code", "codex", "acp-cursor", "acp-antigravity"]);
@@ -17,6 +17,9 @@ const accountsSchema = z.array(
     email: z.string().nullish(),
     inUse: z.boolean(),
     needsSignIn: z.boolean().optional(),
+    limitedLogin: z.boolean().optional(),
+    localSignedOut: z.boolean().optional(),
+    remoteReady: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
     windows: z.array(
       z.object({
@@ -32,8 +35,12 @@ type AccountView = z.infer<typeof accountsSchema>[number];
 export interface PlanLimitAccount {
   id: string;
   label: string;
+  email?: string | null;
   limitedUntil: number | null;
   windows: AccountView["windows"];
+  limitedLogin?: boolean;
+  localSignedOut?: boolean;
+  remoteReady?: boolean;
 }
 
 /**
@@ -69,9 +76,20 @@ export function nextAccount(
   );
 }
 
-/** The thread agent's accounts (ADR 0194). Every other signed-in account is offered, even at its limit. */
-export function usePlanLimitAccounts(providerId: string) {
-  const enabled = PROVIDERS.has(providerId);
+/**
+ * The thread agent's accounts (ADR 0194). Every other signed-in account is offered, even at its limit. A Local thread
+ * isn't offered one its turn would fail on at once (#2678).
+ */
+export function usePlanLimitAccounts(
+  providerId: string,
+  local: boolean,
+  options?: { enabled?: boolean; fresh?: boolean; remote?: boolean },
+) {
+  const remote = Boolean(options?.remote);
+  const enabled =
+    (options?.enabled ?? true) &&
+    PROVIDERS.has(providerId) &&
+    !(remote && providerId === "acp-antigravity");
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!enabled) return;
@@ -90,7 +108,7 @@ export function usePlanLimitAccounts(providerId: string) {
         }),
       ),
     enabled,
-    staleTime: 60_000,
+    staleTime: options?.fresh ? 0 : 60_000,
     refetchOnWindowFocus: false,
   });
   const accounts = (data ?? [])
@@ -98,14 +116,25 @@ export function usePlanLimitAccounts(providerId: string) {
     .filter(
       (account) =>
         !account.needsSignIn &&
-        (account.inUse || account.id !== "local" || account.email),
+        (account.inUse ||
+          ((!remote ||
+            providerId !== "claude-code" ||
+            Boolean(account.remoteReady ?? account.limitedLogin)) &&
+            !(local && account.localSignedOut) &&
+            (account.id !== "local" || account.email))),
     )
     .map((account) => ({
       id: account.id,
       label: account.name ?? account.email ?? `This ${COMPUTER_TITLE}`,
+      email: account.email ?? null,
       inUse: account.inUse,
       limitedUntil: account.limitedUntil ?? null,
       windows: account.windows,
+      limitedLogin: Boolean(account.limitedLogin),
+      localSignedOut: Boolean(account.localSignedOut),
+      ...(account.remoteReady === undefined
+        ? {}
+        : { remoteReady: account.remoteReady }),
     }));
   return {
     inUse: accounts.find((account) => account.inUse) ?? null,
@@ -136,14 +165,17 @@ export function reportLimitCardViewed(card: {
 export async function switchAccount(args: {
   providerId: string;
   accountId: string;
-  threadId: string;
+  /** Omitted: the pick continues no thread of its own, and none is noted as stopped by a limit. */
+  threadId?: string;
   isCloud: boolean;
+  where?: "limit_card" | null;
 }): Promise<void> {
+  const where = args.where === undefined ? "limit_card" : args.where;
   await callPluginRpc(fetch, PLUGIN, "accounts.use", {
     provider: args.providerId,
     id: args.accountId,
-    where: "limit_card",
+    ...(where ? { where } : {}),
     cloud: args.isCloud,
-    ...(args.isCloud ? {} : { threadId: args.threadId }),
+    ...(args.isCloud || !args.threadId ? {} : { threadId: args.threadId }),
   });
 }

@@ -1,3 +1,8 @@
+import { sendTextMessage } from "../../helpers/api.js";
+import {
+  waitForThreadOutputContaining,
+  waitForThreadStatus,
+} from "../../helpers/assertions.js";
 import {
   createProjectFixture,
   createReadyHostThread,
@@ -14,6 +19,17 @@ export const ACTIVE_TIMEOUT_MS = scaleTimeoutMs(5_000);
 export const STOP_DELAY_TEXT = "delay:5000 recovery turn";
 
 type RecoveryWorkspaceType = "unmanaged" | "managed-worktree";
+
+export async function sendEchoAndWaitForIdle(
+  api: IntegrationHarness["api"],
+  threadId: string,
+  text: string,
+  timeoutMs = TURN_TIMEOUT_MS,
+): Promise<void> {
+  await sendTextMessage(api, threadId, { text });
+  await waitForThreadOutputContaining(api, threadId, text, timeoutMs);
+  await waitForThreadStatus(api, threadId, "idle", timeoutMs);
+}
 
 export function requireSessionId(harness: IntegrationHarness): string {
   const sessionId = harness.daemonApp.connection.sessionId;

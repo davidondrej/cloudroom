@@ -1,9 +1,17 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { and, eq, isNotNull, isNull, ne, notInArray } from "drizzle-orm";
+import { getInstalledPlugin, getPluginKvValue, getPluginSafeMode, threads } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
+import { noteKnowsRoomCli } from "../system/agent-starts.js";
+import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
-import { cloudroom } from "./commands.js";
+import { cloudroom, importedThreadIds } from "./commands.js";
+import { releaseNotesDue, releasesSchema, type Releases } from "./release-notes.js";
+import { promptCount } from "./star-prompt.js";
+import { timeInApp } from "./time-in-app.js";
 
 const STAR_ANSWERS = ["starred", "opened", "dismissed", "already", "closed"] as const;
 type StarAnswer = (typeof STAR_ANSWERS)[number];
@@ -11,9 +19,14 @@ export type StarSurface = "popup" | "card";
 export type StarAsk = { surface: StarSurface; at: number; answer: StarAnswer | null };
 /** One showing of a card at the top right: when it started, and what the user did with it. */
 export type CornerEntry = { card: string; key: string; at: number; answer: string | null; answeredAt: number | null };
+/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), or null when ineligible / in skip cooldown. */
+export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[] };
+/** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
+export type Strike = { at: number; label: string; detail: string; step?: string };
+export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean; releases?: Releases };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -25,22 +38,52 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // (even if that second showing is closed). Only this server checks it, against the account's last 12 showings: the
 // website and the database don't know the rule (ADR 20261126-170245, docs/scopes/corner-cards.md).
 // The call ticket comes back 3 days after it was closed or clicked, while the website still says the account is owed one.
-// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md).
-const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number }> = { invite: {}, call: { everyDays: 3 }, checklist: {}, wrapped: {}, scan: { quiet: true, everyDays: 45 }, partner: { everyDays: 14, afterOpenDays: 30 }, build: {} };
+// `afterOpenWaitDays`: after an `opened` answer, wait that many days before showing again.
+// `maxCloses`: stop showing once the user has closed this card that many times (distinct days).
+// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md). `sites` is a card there
+// too: it offers the Sites & files plugin once (docs/scopes/hosting-offering.md#sites--files).
+// `friend` is the invite ticket above the sidebar's credits (docs/scopes/invites.md). The website shows it twice at most.
+// `apart`: the Partner card and the invite ticket both ask to bring people, so one waits APART_DAYS after the other. Not
+// longer: the Partner card is back after 14 days, and the ticket would never get a turn.
+// `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+// `gift` says free credits landed. The website opens its showing when it adds them, and it stays until closed.
+const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
+  invite: {},
+  gift: {},
+  call: { everyDays: 3 },
+  checklist: {},
+  wrapped: {},
+  loop: { everyDays: 10, afterOpenWaitDays: 14, maxCloses: 4 },
+  scan: { quiet: true, everyDays: 45 },
+  partner: { everyDays: 14, afterOpenDays: 30, apart: "friend" },
+  build: {},
+  sites: {},
+  friend: { everyDays: 14, apart: "partner" },
+  page: {},
+};
 const QUIET_DAYS = 3;
+const APART_DAYS = 7;
 const CORNER_KEPT = 12;
 const RECHECK_MS = 10 * 60_000;
+// A `fresh` read skips that memory, at most this often: the app asks once after an Uncensored turn ends.
+const FRESH_MS = 30_000;
 const MAX_STAR_CARDS = 3;
 const STAR_CARD_EVERY_MS = 3 * DAY;
 const FINAL: ReadonlySet<StarAnswer | null> = new Set(["starred", "opened", "already", "closed"]);
 const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.string(), answer: z.enum(STAR_ANSWERS).nullable() })).catch([]);
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema });
+const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
+const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
+const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false), release_notes: releasesSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
-let cache: { key: string; at: number; value: PopupState } | null = null;
+const EARLY_FREE_PROMPTS = 5;
+const EARLY_FREE_OPEN_DAYS = 2;
+let cache: { key: string; at: number; value: PopupState; freeReady: boolean } | null = null;
+let earlyReload: { key: string; promise: Promise<PopupState | null> } | null = null;
 
 const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   closed: POPUPS.filter((popup) => value.closed.includes(popup)),
@@ -50,10 +93,17 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   starAsks: value.star_asks.map((ask) => ({ ...ask, at: Date.parse(ask.at) })),
   cards: value.cards.map((at) => Date.parse(at)),
   corner: value.corner.map((entry) => ({ card: entry.card, key: entry.key, at: Date.parse(entry.at), answer: entry.answer, answeredAt: entry.answered_at ? Date.parse(entry.answered_at) : null })),
+  planLoops: value.plan_loops ?? null,
+  strike: value.strike ? { ...value.strike, at: Date.parse(value.strike.at) } : null,
+  softStrike: value.soft_strike ? { ...value.soft_strike, at: Date.parse(value.soft_strike.at) } : null,
+  localHandoff: value.local_handoff ? { ...value.local_handoff, at: Date.parse(value.local_handoff.at) } : null,
+  directorTrial: value.director_trial,
+  halfOff: value.half_off,
+  releases: value.release_notes,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false, release_notes: [] });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -80,10 +130,25 @@ export function nextStarAsk(state: PopupState, due: { card: boolean; popup: bool
  *  A showing that is still open may show. An `afterOpenDays` card shows once more that many days after its first
  *  `opened` answer, then stops once that showing is answered. Otherwise a new showing must pass `everyDays` (or once per key). */
 export function cornerMay(log: CornerEntry[], card: CornerCard, key: string, now = Date.now()): boolean {
-  const { quiet, everyDays, afterOpenDays } = CORNER_RULES[card];
+  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses, apart } = CORNER_RULES[card];
   if (quiet && log.some((entry) => entry.answeredAt !== null && now - entry.answeredAt < QUIET_DAYS * DAY)) return false;
+  // An open Partner card is on screen until it's answered. An open ticket may be an old one that went away by itself.
+  if (apart && log.some((entry) => entry.card === apart && ((apart === "partner" && entry.answer === null) || now - (entry.answeredAt ?? entry.at) < APART_DAYS * DAY))) return false;
   const mine = log.filter((entry) => entry.card === card), same = mine.filter((entry) => entry.key === key);
   if (same.some((entry) => entry.answer === null)) return true;
+  if (maxCloses !== undefined) {
+    // Count distinct closes (ignoring same-day duplicate closes from another device that had the same showing open).
+    let closes = 0, lastCloseAt = -Infinity;
+    for (const entry of mine) {
+      if (entry.answer !== "closed") continue;
+      const at = entry.answeredAt ?? entry.at;
+      if (at - lastCloseAt >= DAY) { closes += 1; lastCloseAt = at; }
+    }
+    if (closes >= maxCloses) return false;
+  }
+  if (afterOpenWaitDays !== undefined && mine.some((entry) => entry.answer === "opened" && now - (entry.answeredAt ?? entry.at) < afterOpenWaitDays * DAY)) {
+    return false;
+  }
   if (afterOpenDays !== undefined) {
     const firstOpen = mine.findIndex((entry) => entry.answer === "opened");
     if (firstOpen >= 0) {
@@ -119,23 +184,90 @@ export function applyPopupEvent(state: PopupState, popup: Popup, event: "shown" 
   return { ...state, closed, starAsks };
 }
 
-async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null> {
+async function hasFinishedRepoThread(deps: AppDeps): Promise<boolean> {
+  const first = firstAgentThreadId(deps.db);
+  const imported = await importedThreadIds(deps);
+  return Boolean(
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(
+        and(
+          ne(threads.projectId, PERSONAL_PROJECT_ID),
+          eq(threads.status, "idle"),
+          isNotNull(threads.lastActivityAt),
+          isNull(threads.parentThreadId),
+          isNull(threads.originPluginId),
+          isNull(threads.deletedAt),
+          first ? ne(threads.id, first) : undefined,
+          imported.length ? notInArray(threads.id, imported) : undefined,
+        ),
+      )
+      .limit(1)
+      .get(),
+  );
+}
+
+/** Local traction check for early Free PlanLoops (Day 0/1, ADR 20261215-173300):
+ *  ready after 5+ real prompts, 1+ finished non-Personal repo thread, or a Day-2+ app re-open. */
+export async function freePlanLoopsReady(deps: AppDeps): Promise<boolean> {
+  const [{ days }, sent] = await Promise.all([timeInApp(deps), promptCount(deps)]);
+  if (Object.keys(days).length >= EARLY_FREE_OPEN_DAYS || sent >= EARLY_FREE_PROMPTS) return true;
+  return hasFinishedRepoThread(deps);
+}
+
+/** The Director trial (docs/scopes/director.md#trial): true while the Director is off here and never ran on this
+ *  computer. Its first start saves its own settings, so the trial can switch it on once and never back on. */
+export function directorTrialOpen(deps: AppDeps): boolean {
+  const plugin = getInstalledPlugin(deps.db, DIRECTOR_PLUGIN_ID);
+  return plugin !== undefined && !plugin.enabled && getPluginKvValue(deps.db, DIRECTOR_PLUGIN_ID, "look") === undefined && !getPluginSafeMode(deps.db);
+}
+
+/** `releases`: the answer read earlier. It stays the same while the app runs, so it is asked only once. */
+async function load(deps: AppDeps, signedIn: boolean, releases: Releases = []): Promise<PopupState | null> {
   if (signedIn) {
-    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}).catch(() => null));
-    return parsed.success ? toState(parsed.data) : null;
+    const headers: Record<string, string> = { "x-cloudroom-plan-loops": "2", "x-cloudroom-half-off": "1" };
+    if (directorTrialOpen(deps)) headers["x-cloudroom-director-trial"] = "1";
+    if (!releases.length && await releaseNotesDue(deps)) headers["x-cloudroom-release-notes"] = "1";
+    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, headers).catch(() => null));
+    return parsed.success ? { ...toState(parsed.data), ...(releases.length ? { releases } : {}) } : null;
   }
   return localState(await readLocal(deps));
 }
 
-export async function popupState(deps: AppDeps): Promise<PopupState | null> {
+const cacheKey = (deps: AppDeps, userId: string | null) => userId ? `${userId}:${cloudroom(deps).sandboxes.currentPlan() ?? ""}` : "local";
+
+export async function popupState(deps: AppDeps, fresh = false): Promise<PopupState | null> {
   const account = await cloudroom(deps).sandboxes.account();
-  const key = account?.userId ?? "local";
-  if (cache?.key !== key || Date.now() - cache.at > RECHECK_MS) {
-    const value = await load(deps, account !== null);
-    if (!value) return cache?.key === key ? cache.value : null;
-    cache = { key, at: Date.now(), value };
+  const isFree = account !== null && cloudroom(deps).sandboxes.currentPlan() === "free";
+  const key = cacheKey(deps, account?.userId ?? null);
+  const cached = cache;
+  if (!cached || cached.key !== key || Date.now() - cached.at > (fresh ? FRESH_MS : RECHECK_MS)) {
+    const freeReady = (cached?.key === key && cached.freeReady) || (isFree ? await freePlanLoopsReady(deps) : true);
+    const value = await load(deps, account !== null, cached?.key === key ? cached.value.releases : undefined);
+    if (!value) return cached?.key === key ? cached.value : null;
+    cache = { key, at: Date.now(), value, freeReady };
+    return value;
   }
-  return cache.value;
+  if (earlyReload?.key === key) return (await earlyReload.promise) ?? cached.value;
+  if (isFree && cached.value.planLoops === null && !cached.freeReady && await freePlanLoopsReady(deps)) {
+    if (earlyReload?.key === key) return (await earlyReload.promise) ?? cached.value;
+    if (!cached.freeReady) {
+      // Re-read the website once after Day-0 traction unlocks so the offer doesn't wait 10 minutes.
+      cached.freeReady = true;
+      const promise = load(deps, true, cached.value.releases)
+        .then((value) => {
+          if (value) cache = { key, at: Date.now(), value, freeReady: true };
+          return value;
+        })
+        .finally(() => {
+          if (earlyReload?.promise === promise) earlyReload = null;
+        });
+      earlyReload = { key, promise };
+      return (await promise) ?? cached.value;
+    }
+  }
+  return cached.value;
 }
 
 const iso = (at: number) => new Date(at).toISOString();
@@ -165,7 +297,9 @@ export async function recordPopup(deps: AppDeps, popup: Popup, event: "shown" | 
     ? z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ popup, event, ...answer })).ok
     : await saveLocal(deps, popup, event, detail);
   // A refused show means another device got there first: read the account again instead of guessing.
-  if (cache?.key === (account?.userId ?? "local")) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
+  if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
+  // Seen once is enough here: the account keeps only its last 12 corner showings, this one among them.
+  if (ok && popup === "room_cli") noteKnowsRoomCli(deps.db);
   if (ok) deps.telemetry.capture({ name: "popup", properties: { popup, action: detail ?? (event === "shown" ? "viewed" : "closed") } });
   return ok;
 }
@@ -174,28 +308,72 @@ export async function recordChecklistHide(deps: AppDeps): Promise<number | null>
   const account = await cloudroom(deps).sandboxes.account();
   if (!account) return null;
   const { hides } = z.object({ hides: z.number().int() }).parse(await cloudroom(deps).sandboxes.popups({ checklist: "hidden" }));
-  if (cache?.key === account.userId) cache.value = { ...cache.value, checklistHides: hides };
+  if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, checklistHides: hides };
   return hides;
+}
+
+/** Saves an answer to the 1-click Loops pop-up on the website (ADR 20261201-134030) and clears the cached offer. */
+export async function recordPlanLoops(deps: AppDeps, event: "enabled" | "skipped"): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ plan_loops: event }));
+  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null, shownAt: Date.now() };
+  return ok;
+}
+
+/** Saves "I understand" on the first-strike banner. The banner stays closed here even when the save fails (offline):
+ *  the website shows it again on a later read until the save lands. */
+export async function confirmStrike(deps: AppDeps): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, strike: null, softStrike: null };
+  return z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ strike: "seen" })).ok;
+}
+
+/** Saves dismissal of the Cloud-to-Local handoff band. */
+export async function confirmLocalHandoff(deps: AppDeps): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, localHandoff: null };
+  return z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ local_handoff: "seen" })).ok;
 }
 
 /** The account's call ticket: its booking link, its plan, and whether it had a call before. */
 export type CallTicket = { link: string; plan: string; again: boolean };
 const TICKET_MS = 60 * 60_000;
-const TICKET_CREDITS = 50_000;
 const ticketSchema = z.object({ ticket: z.object({ link: z.string().startsWith("https://cal.com/"), plan: z.string(), again: z.boolean() }).nullable() });
 let ticket: { key: string; at: number; value: CallTicket | null } | null = null;
 
 /** The call ticket at the top right (docs/scopes/calls.md#the-ticket-in-the-app), or null when this account is owed
- *  none. The website decides. It is asked at most once an hour, and only for accounts that pay: a paid plan, or $50
- *  of bought credits not used up yet. So a Free account costs the website nothing, and an older website one call an hour. */
+ *  none. The website decides eligibility (`callEligible` in planUsage) and gives the link; asked at most once an hour
+ *  so ineligible Free accounts cost the website nothing. */
 export async function callTicket(deps: AppDeps): Promise<CallTicket | null> {
   const sandboxes = cloudroom(deps).sandboxes, account = await sandboxes.account(), plan = sandboxes.currentPlan();
-  if (!account || !plan || (plan === "free" && (sandboxes.planUsage(false)?.extraCreditsTotal ?? 0) < TICKET_CREDITS)) return null;
+  const eligible = sandboxes.planUsage(false)?.callEligible ?? (Boolean(plan) && plan !== "free");
+  if (!account || !plan || !eligible) return null;
   if (ticket?.key !== account.userId || Date.now() - ticket.at > TICKET_MS) {
     const parsed = ticketSchema.safeParse(await sandboxes.popups({ call: "ticket" }).catch(() => null));
     ticket = { key: account.userId, at: Date.now(), value: parsed.success ? parsed.data.ticket : null };
   }
   return ticket.value;
+}
+
+export type InviteOffer = { credits: number; friendCredits: number };
+let invite: { key: string; at: number; value: InviteOffer | null } | null = null;
+
+/** The friend invite ticket for this account, or null (docs/scopes/invites.md). The website decides who gets it. It is
+ *  asked at most once a day, and only when the ticket may show, so an account that said "Not now" costs it nothing. */
+export async function inviteTicket(deps: AppDeps): Promise<InviteOffer | null> {
+  const sandboxes = cloudroom(deps).sandboxes, account = await sandboxes.account();
+  const state = account && await popupState(deps);
+  if (!state || !cornerMay(state.corner, "friend", "")) return null;
+  if (invite?.key !== account.userId || Date.now() - invite.at > DAY) {
+    const value = await sandboxes.inviteTicket().catch(() => undefined);
+    // A failed ask is not an answer: the next one tries again.
+    if (value === undefined) return null;
+    invite = { key: account.userId, at: Date.now(), value };
+  }
+  return invite.value;
 }
 
 /** Claims a showing of a card at the top right, or saves the user's answer to it (docs/scopes/corner-cards.md).
@@ -205,6 +383,8 @@ export async function recordCorner(deps: AppDeps, card: CornerCard, key: string,
   const state = await popupState(deps), now = Date.now();
   if (!state) return false;
   if (event === "shown") {
+    // The website hands out the invite ticket for a day at a time, so it may still be on screen.
+    if (card === "partner" && invite?.value && now - invite.at < 2 * DAY) return false;
     if (!cornerMay(state.corner, card, key, now)) return false;
     if (state.corner.some((entry) => entry.card === card && entry.key === key && entry.answer === null)) return true;
   }
@@ -218,7 +398,7 @@ export async function recordCorner(deps: AppDeps, card: CornerCard, key: string,
       return true;
     });
   // A refused show means another device answered first: read the account again instead of guessing.
-  if (cache?.key === (account?.userId ?? "local")) cache = ok ? { ...cache, value: { ...cache.value, corner: applyCornerEvent(cache.value.corner, card, key, event, now) } } : null;
+  if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: { ...cache.value, corner: applyCornerEvent(cache.value.corner, card, key, event, now) } } : null;
   if (ok) deps.telemetry.capture({ name: "corner", properties: { card, key, action: event === "shown" ? "viewed" : event, ...(variant ? { variant } : {}) } });
   return ok;
 }

@@ -161,6 +161,7 @@ async function writeSummary(deps: Deps, projectId: string, name: string, folder:
     maxAttempts: INFERENCE_POLICY.threadPurpose.maxAttempts,
     primaryModel: models.primary,
     fallbackModel: models.fallback,
+    priority: "background",
     prompt: [
       "Describe this software project in one short paragraph: 3 to 5 sentences, at most 600 characters.",
       "Another model reads it to tell which project a coding task belongs to. Say what the product is and its main parts.",

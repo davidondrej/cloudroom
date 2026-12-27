@@ -11,7 +11,7 @@ import {
   useRpc,
   type ExperimentalProviderModelPickerRouting,
   type ExperimentalProviderModelPickerValue,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -29,6 +29,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { failurePause, type FailurePause } from "./lib/paused.js";
+import { loginOf } from "./paused-notice.js";
 import {
   Select,
   SelectContent,
@@ -38,6 +39,7 @@ import {
 } from "@cloudroom/shared-ui/select";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import type {
   CloudAutomation,
   CloudAutomationActions,
@@ -45,6 +47,8 @@ import type {
 } from "./cloud-view.js";
 import {
   formatAutomationTrigger,
+  formatIntervalSeconds,
+  formatModelName,
   formatScheduleRunTime,
   formatTimeUntil,
   isCloudWebhook,
@@ -72,6 +76,14 @@ const SCHEDULE_PRESETS = [
   "0 */8 * * *",
   "0 9 * * *",
 ];
+const INTERVAL_PRESETS = [5, 15, 30, 60] as const;
+const INTERVAL_PREFIX = "interval:";
+
+function parseIntervalValue(value: string): number | null {
+  if (!value.startsWith(INTERVAL_PREFIX)) return null;
+  const seconds = Number(value.slice(INTERVAL_PREFIX.length));
+  return Number.isInteger(seconds) ? seconds : null;
+}
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -81,8 +93,11 @@ const RECENT_RUNS = 4;
 const QUIET_CONTROL =
   "h-8 min-w-0 rounded-md border-0 bg-transparent px-2 shadow-none hover:bg-state-hover dark:bg-transparent [&>svg]:opacity-40";
 
-function scheduleLabel(cron: string, timezone: string): string {
-  return formatAutomationTrigger({ triggerType: "schedule", cron, timezone });
+function scheduleLabel(value: string, timezone: string): string {
+  const seconds = parseIntervalValue(value);
+  return seconds !== null
+    ? formatIntervalSeconds(seconds)
+    : formatAutomationTrigger({ triggerType: "schedule", cron: value, timezone });
 }
 
 export function useMinuteClock(): number {
@@ -130,6 +145,7 @@ export function LoopRunDots({
           (run, index) => (
             <span
               key={index}
+              data-run={run}
               className={cn(
                 "size-1.5 rounded-full",
                 run === null ? "bg-foreground/10" : RUN_DOT[run],
@@ -195,10 +211,15 @@ function cloudAgentValues(
 export type LoopDialogChanges = {
   prompt?: string;
   cron?: string;
+  intervalSeconds?: number;
   agent?: ExperimentalProviderModelPickerValue;
   /** Two or more agents that take turns, one per run; a single one is `agent`. */
   agents?: ExperimentalProviderModelPickerValue[];
   secrets?: string[];
+  allowMac?: boolean;
+  computer?: "this";
+  singlePin?: boolean;
+  fallback?: boolean;
   /** A Jev loop's questions and scripts, saved together; on an agent's loop, they turn it into a Jev loop. */
   jev?: JevLoopFields;
 };
@@ -211,19 +232,37 @@ export type LoopDialogLoop = {
   runs: number;
   prompt?: string;
   cron: string | null;
+  intervalSeconds?: number | null;
+  allowIntervals?: boolean;
   timezone: string;
   webhook: boolean;
   agent: ExperimentalProviderModelPickerValue | null;
   /** Two or more agents that take turns; `agent` is the first. */
   agents?: ExperimentalProviderModelPickerValue[];
   agentEditable: boolean;
+  /** Whether the loop can rotate across multiple agents (fresh-thread loops only); defaults to `agentEditable`. */
+  agentsEditable?: boolean;
   agentRouting?: ExperimentalProviderModelPickerRouting;
+  /** Whether it falls back at its agent's plan limit. Omitted when it never can: agents that take turns, Jev, a script,
+   *  or a one-time run in an existing thread. */
+  fallback?: boolean;
   runsOn: string;
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
-  secrets: { picked: string[] | null } | { fixed: string };
+  secrets: { picked: string[] | null; loop: string } | { fixed: string };
+  /** Whether a Cloud loop's runs may use `room-cli mac`, decoupled from `secrets` (omitted on Local loops). */
+  macAccess?:
+    | { allowed: boolean; computer?: CloudAutomation["computer"] }
+    | { fixed: string };
   usageKey?: { automationId: string } | { cloudId: string };
+  /** Keeps at most one pinned thread for fresh-thread agent loops (--single-pin); omitted when not applicable. */
+  singlePin?: boolean;
+  /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
+  ifChanged?: string | true | null;
+  backoff?: { maxMs: number; streak: number } | null;
   /** Its own failures paused it (not turned off by hand). */
   paused?: FailurePause | null;
+  /** Why a due Local loop hasn't started yet (#4321). */
+  waiting?: string;
   /** Only on a loop that can run Jev instead of an agent (a scheduled fresh-thread Cloud loop): its script, and with
    *  an `action`, a Jev loop's questions and action script. */
   jev?: { questions: string; script: string; action: string | null };
@@ -238,6 +277,9 @@ export type LoopDialogRun = {
   status: ReviewItemStatus;
   text: string;
   threadId: string | null;
+  /** Full script stdout/stderr (or failure detail), shown in the dialog when clicked. */
+  output?: string | null;
+  error?: string | null;
 };
 
 /** What the Loops panel knows about a loop beyond its settings. */
@@ -276,6 +318,26 @@ function useDraft<T>(saved: T, same: (a: T, b: T) => boolean) {
     if (same(draft, base)) setDraft(saved);
   }
   return [draft, setDraft] as const;
+}
+
+/** The agents the account's loops fall back to, in order (Settings → Agents → Limits). None while that is off. */
+function useFallbackAgents() {
+  const rpc = useRpc<typeof automationRpcContract>();
+  const [agents, setAgents] = useState<{ provider: string; model: string }[]>([]);
+  useEffect(() => {
+    let live = true;
+    rpc.call("cloud_automations", { action: "settings" }).then(
+      (value) => {
+        const saved = value as { fallback?: boolean; agents?: typeof agents };
+        if (live && saved.fallback) setAgents(saved.agents ?? []);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [rpc]);
+  return agents;
 }
 
 function PriorityRing({ level }: { level: Priority }) {
@@ -329,16 +391,108 @@ function runTime(at: number, now: number): string {
     : RUN_DAY.format(at);
 }
 
+function RunOutputView({
+  run,
+  backLabel,
+  onBack,
+}: {
+  run: LoopDialogRun;
+  backLabel: string;
+  onBack: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+  const copy = () => {
+    if (!run.output) return;
+    void navigator.clipboard.writeText(run.output).then(() => {
+      setCopied(true);
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1_500);
+    });
+  };
+  return (
+    <>
+      <div className="mt-6 flex items-center gap-2 text-xs font-medium text-subtle-foreground">
+        <span
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            run.status === "running"
+              ? "animate-pulse bg-primary-text"
+              : RUN_DOT[run.status],
+          )}
+        />
+        <span className="truncate">
+          {run.status === "failed" ? "Failed run output" : "Run output"} ·{" "}
+          {formatScheduleRunTime(run.at)}
+        </span>
+        <span aria-hidden className="h-px flex-1 bg-foreground/[0.07]" />
+        <button
+          type="button"
+          onClick={copy}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+        >
+          <Icon
+            name={copied ? "Check" : "Copy"}
+            className="size-3"
+            aria-hidden
+          />
+          {copied ? "Copied" : "Copy"}
+        </button>
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+        >
+          <Icon name="ChevronLeft" className="size-3" aria-hidden />
+          {backLabel}
+        </button>
+      </div>
+      {run.error ? (
+        <p className="mt-3 text-xs font-medium text-destructive-text">
+          {run.error}
+        </p>
+      ) : null}
+      <div
+        role="region"
+        aria-label="Run output"
+        tabIndex={0}
+        className="transient-scrollbar mt-3 max-h-72 overflow-auto rounded-md border border-border bg-background px-3 py-3 md:max-h-none md:min-h-40 md:flex-1"
+      >
+        <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/90">
+          {run.output}
+        </pre>
+      </div>
+      <div className="mt-3 flex h-12 shrink-0 items-center gap-2 border-t border-foreground/[0.07] text-xs text-subtle-foreground">
+        <span className="truncate">Click another run on the right to compare</span>
+        <span className="flex-1" />
+        <Button type="button" variant="ghost" size="sm" onClick={onBack}>
+          {backLabel}
+        </Button>
+      </div>
+    </>
+  );
+}
+
 function RecentRuns({
   total,
   runs,
   now,
+  selectedRunId,
+  onSelectRun,
   onOpenThread,
   onOpenReview,
 }: {
   total: number;
   runs: readonly LoopDialogRun[] | null;
   now: number;
+  selectedRunId?: string | null;
+  onSelectRun?: (runId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenReview?: () => void;
 }) {
@@ -369,17 +523,26 @@ function RecentRuns({
           </div>
           <ul className="-mx-2 mt-1.5">
             {runs.slice(0, RECENT_RUNS).map((run) => {
+              const hasOutput =
+                run.threadId === null && Boolean(run.output?.trim());
+              const selected = hasOutput && selectedRunId === run.id;
               const open =
                 run.threadId !== null && onOpenThread
                   ? () => onOpenThread(run.threadId!)
-                  : undefined;
+                  : hasOutput && onSelectRun
+                    ? () => onSelectRun(run.id)
+                    : undefined;
               return (
                 <li key={run.id}>
                   <button
                     type="button"
                     disabled={!open}
+                    aria-pressed={hasOutput ? selected : undefined}
                     onClick={open}
-                    className="flex h-7 w-full min-w-0 items-center gap-2.5 rounded-md px-2 text-left text-xs enabled:cursor-pointer enabled:hover:bg-state-hover"
+                    className={cn(
+                      "flex h-7 w-full min-w-0 items-center gap-2.5 rounded-md px-2 text-left text-xs enabled:cursor-pointer enabled:hover:bg-state-hover",
+                      selected && "bg-state-hover",
+                    )}
                   >
                     <span
                       className={cn(
@@ -390,14 +553,10 @@ function RecentRuns({
                       )}
                     />
                     <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate",
-                        run.status === "running"
-                          ? "animate-shine text-muted-foreground"
-                          : "text-foreground/85",
-                      )}
+                      title={run.text}
+                      className="min-w-0 flex-1 truncate text-foreground/85"
                     >
-                      {run.text}
+                      <Shine active={run.status === "running"}>{run.text}</Shine>
                     </span>
                     <span className="shrink-0 tabular-nums text-subtle-foreground">
                       {runTime(run.at, now)}
@@ -441,6 +600,12 @@ function nextRunText(loop: LoopDialogLoop, schedule: string, now: number) {
     };
   if (loop.nextRunAt === null)
     return { label: "Next run", big: "Starts soon", small: schedule };
+  if (loop.waiting)
+    return {
+      label: "Next run",
+      big: "Waiting",
+      small: `Due ${formatScheduleRunTime(loop.nextRunAt)}: ${loop.waiting}`,
+    };
   return {
     label: "Next run",
     big: formatTimeUntil(loop.nextRunAt, now),
@@ -455,6 +620,8 @@ export function LoopDialog({
   onPriorityChange,
   onEnabledChange,
   onRun,
+  onFix,
+  fixing = false,
   onDelete,
   onSave,
   onClose,
@@ -466,6 +633,8 @@ export function LoopDialog({
   onPriorityChange: (priority: Priority) => void;
   onEnabledChange: (enabled: boolean) => void;
   onRun: () => void;
+  onFix?: () => void;
+  fixing?: boolean;
   onDelete: () => void;
   onSave: (changes: LoopDialogChanges) => Promise<boolean>;
   onClose: () => void;
@@ -476,7 +645,11 @@ export function LoopDialog({
     b: ExperimentalProviderModelPickerValue | null,
   ) => sameAgent(a, b, !loop.cloud);
   const [prompt, setPrompt] = useDraft(loop.prompt ?? "", Object.is);
-  const [cron, setCron] = useDraft(loop.cron, Object.is);
+  const savedSchedule =
+    loop.intervalSeconds != null
+      ? `${INTERVAL_PREFIX}${loop.intervalSeconds}`
+      : loop.cron;
+  const [scheduleValue, setScheduleValue] = useDraft(savedSchedule, Object.is);
   const sameAgents = (
     a: ExperimentalProviderModelPickerValue[] | null,
     b: ExperimentalProviderModelPickerValue[] | null,
@@ -493,7 +666,24 @@ export function LoopDialog({
     "picked" in loop.secrets ? loop.secrets.picked : null,
     sameSecrets,
   );
+  const [allowMac, setAllowMac] = useDraft(
+    loop.macAccess && "allowed" in loop.macAccess ? loop.macAccess.allowed : false,
+    Object.is,
+  );
+  const home =
+    loop.macAccess && "allowed" in loop.macAccess
+      ? loop.macAccess.computer
+      : undefined;
+  const [here, setHere] = useDraft(home?.here, Object.is);
+  const [singlePin, setSinglePin] = useDraft(loop.singlePin ?? false, Object.is);
+  const [fallback, setFallback] = useDraft(loop.fallback ?? false, Object.is);
+  const fallbackAgents = useFallbackAgents();
+  const fallbackAgent =
+    loop.fallback === undefined
+      ? undefined
+      : fallbackAgents.find((each) => each.provider !== loop.agent?.providerId);
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const [savingAgent, setSavingAgent] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
   const [seenPrompt, setSeenPrompt] = useState(loop.prompt);
   if (seenPrompt !== loop.prompt) {
@@ -503,8 +693,27 @@ export function LoopDialog({
   const basePrompt = savedPrompt ?? loop.prompt?.trim();
   // Picking Jev on an agent's loop only opens its questions and scripts: it is a Jev loop once they are saved.
   const [jevDraft, setJevDraft] = useState(false);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const jev =
     loop.jev && (loop.jev.action !== null || jevDraft) ? loop.jev : null;
+  const selectedRun =
+    selectedRunId && context.runs
+      ? (context.runs.find(
+          (run) =>
+            run.id === selectedRunId &&
+            run.threadId === null &&
+            Boolean(run.output?.trim()),
+        ) ?? null)
+      : null;
+  const latestFailedOutputRun =
+    context.runs?.find(
+      (run) =>
+        run.status === "failed" &&
+        run.threadId === null &&
+        Boolean(run.output?.trim()),
+    ) ?? null;
+  const toggleRun = (runId: string) =>
+    setSelectedRunId((current) => (current === runId ? null : runId));
   const jevChoice =
     loop.jev && loop.agentEditable && agents?.length === 1
       ? { label: "Jev", icon: TypeSafeLogo, onSelect: () => setJevDraft(true) }
@@ -512,29 +721,43 @@ export function LoopDialog({
   const contentRef = useRef<HTMLDivElement>(null);
   const now = useMinuteClock();
 
+  const basePresets = loop.allowIntervals
+    ? [
+        ...INTERVAL_PRESETS.map((seconds) => `${INTERVAL_PREFIX}${seconds}`),
+        ...SCHEDULE_PRESETS,
+      ]
+    : SCHEDULE_PRESETS;
   const scheduleOptions =
-    loop.cron === null || SCHEDULE_PRESETS.includes(loop.cron)
-      ? SCHEDULE_PRESETS
-      : [loop.cron, ...SCHEDULE_PRESETS];
-  const usage = useLoopUsage(loop.usageKey, scheduleOptions);
+    savedSchedule === null || basePresets.includes(savedSchedule)
+      ? basePresets
+      : [savedSchedule, ...basePresets];
+  const usage = useLoopUsage(
+    loop.usageKey,
+    scheduleOptions.filter((option) => parseIntervalValue(option) === null),
+  );
   const trimmed = prompt.trim();
   const promptDirty = basePrompt !== undefined && trimmed !== basePrompt;
   const schedule = loop.webhook
     ? "On webhook"
-    : cron === null
+    : scheduleValue === null
       ? "One time"
-      : scheduleLabel(cron, loop.timezone);
+      : scheduleLabel(scheduleValue, loop.timezone);
   const next = nextRunText(loop, schedule, now);
 
   const apply = (changes: LoopDialogChanges, undo: () => void) =>
     void onSave(changes).then((saved) => saved || undo());
+  const canRotateAgents = loop.agentsEditable ?? loop.agentEditable;
   // One agent is the loop's agent; two or more take turns, one per run, in this order.
   const saveAgents = (next: ExperimentalProviderModelPickerValue[]) => {
+    if (savingAgent) return;
     const previous = agents;
     setAgents(next);
-    apply(next.length > 1 ? { agents: next } : { agent: next[0]! }, () =>
-      setAgents(previous),
-    );
+    setSavingAgent(true);
+    void onSave(next.length > 1 ? { agents: next } : { agent: next[0]! })
+      .then((saved) => {
+        if (!saved) setAgents(previous);
+      })
+      .finally(() => setSavingAgent(false));
   };
 
   const savePrompt = async () => {
@@ -591,7 +814,13 @@ export function LoopDialog({
           <DialogDescription className="sr-only">
             {loop.cloud ? "Cloud" : "Local"} loop. {next.big}.
           </DialogDescription>
-          {jev ? (
+          {selectedRun ? (
+            <RunOutputView
+              run={selectedRun}
+              backLabel={script ? "Back to script" : "Back"}
+              onBack={() => setSelectedRunId(null)}
+            />
+          ) : jev ? (
             <JevDocument
               saved={
                 jev.action === null
@@ -729,6 +958,7 @@ export function LoopDialog({
                 {next.big}
               </div>
               <div
+                title={loop.paused ? next.small : undefined}
                 className={cn(
                   "mt-0.5 text-xs",
                   loop.paused
@@ -738,19 +968,37 @@ export function LoopDialog({
               >
                 {next.small}
               </div>
+              {loop.paused && latestFailedOutputRun ? (
+                <button
+                  type="button"
+                  onClick={() => toggleRun(latestFailedOutputRun.id)}
+                  className="mt-1.5 inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                >
+                  <Icon name="Terminal" className="size-3" aria-hidden />
+                  {selectedRun?.id === latestFailedOutputRun.id
+                    ? "Hide full output"
+                    : "View full output"}
+                </button>
+              ) : null}
             </div>
 
             <div className="mt-4 flex flex-col border-t border-foreground/[0.07] py-2">
               <SettingRow label="Schedule">
-                {loop.webhook || cron === null ? (
+                {loop.webhook || scheduleValue === null ? (
                   <ReadOnlyValue>{schedule}</ReadOnlyValue>
                 ) : (
                   <Select
-                    value={cron}
+                    value={scheduleValue}
                     onValueChange={(value) => {
-                      const previous = cron;
-                      setCron(value);
-                      apply({ cron: value }, () => setCron(previous));
+                      const previous = scheduleValue;
+                      const seconds = parseIntervalValue(value);
+                      setScheduleValue(value);
+                      apply(
+                        seconds !== null
+                          ? { intervalSeconds: seconds }
+                          : { cron: value },
+                        () => setScheduleValue(previous),
+                      );
                     }}
                   >
                     <SelectTrigger
@@ -792,6 +1040,12 @@ export function LoopDialog({
                   </ReadOnlyValue>
                 ) : agents === null ? (
                   <ReadOnlyValue>Set by the loop</ReadOnlyValue>
+                ) : !loop.agentEditable ? (
+                  <ReadOnlyValue>
+                    <span className="truncate">
+                      {agents.map((each) => formatModelName(each.model)).join(" · ")}
+                    </span>
+                  </ReadOnlyValue>
                 ) : (
                   <div className="flex min-w-0 flex-col">
                     {agents.map((value, index) => (
@@ -812,7 +1066,7 @@ export function LoopDialog({
                             : { routing: loop.agentRouting })}
                           allowProviderChange
                           {...(jevChoice ? { extraChoice: jevChoice } : {})}
-                          disabled={!loop.agentEditable}
+                          disabled={savingAgent}
                           className="h-6 max-w-full"
                         />
                         {agents.length > 1 && (
@@ -822,11 +1076,12 @@ export function LoopDialog({
                                 next
                               </span>
                             )}
-                            {loop.agentEditable && (
+                            {canRotateAgents && (
                               <button
                                 type="button"
+                                disabled={savingAgent}
                                 aria-label="Remove this agent"
-                                className="rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                                className="rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
                                 onClick={() =>
                                   saveAgents(agents.filter((_, at) => at !== index))
                                 }
@@ -838,10 +1093,11 @@ export function LoopDialog({
                         )}
                       </div>
                     ))}
-                    {loop.agentEditable && agents.length < MAX_LOOP_AGENTS && (
+                    {canRotateAgents && agents.length < MAX_LOOP_AGENTS && (
                       <button
                         type="button"
-                        className="flex h-7 items-center gap-1.5 rounded-md px-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+                        disabled={savingAgent}
+                        className="flex h-7 items-center gap-1.5 rounded-md px-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground disabled:opacity-50"
                         onClick={() => saveAgents([...agents, agents[agents.length - 1]!])}
                       >
                         <Icon name="Plus" className="size-3.5" aria-hidden />
@@ -851,6 +1107,30 @@ export function LoopDialog({
                   </div>
                 )}
               </SettingRow>
+              {fallbackAgent ? (
+                <SettingRow label="At a limit">
+                  <label className="flex h-8 min-w-0 cursor-pointer items-center gap-2.5 px-2 text-sm">
+                    <Switch
+                      checked={fallback}
+                      aria-label="Fall back to another agent at a limit"
+                      onCheckedChange={(checked) => {
+                        setFallback(checked);
+                        apply({ fallback: checked }, () => setFallback(!checked));
+                      }}
+                    />
+                    <span
+                      className={cn(
+                        "truncate",
+                        fallback ? "text-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      {fallback
+                        ? formatModelName(fallbackAgent.model)
+                        : "Waits for the reset"}
+                    </span>
+                  </label>
+                </SettingRow>
+              ) : null}
               <SettingRow label="Runs on">
                 <ReadOnlyValue>
                   <Icon
@@ -873,6 +1153,7 @@ export function LoopDialog({
                   </ReadOnlyValue>
                 ) : (
                   <SecretsPicker
+                    loop={loop.secrets.loop}
                     picked={secrets}
                     className={QUIET_CONTROL}
                     onChange={(value) => {
@@ -883,6 +1164,96 @@ export function LoopDialog({
                   />
                 )}
               </SettingRow>
+              {loop.macAccess ? (
+                <SettingRow label="Mac access">
+                  {"fixed" in loop.macAccess ? (
+                    <ReadOnlyValue>
+                      <Icon
+                        name="Laptop"
+                        className="size-3.5 shrink-0"
+                        aria-hidden
+                      />
+                      <span className="truncate">{loop.macAccess.fixed}</span>
+                    </ReadOnlyValue>
+                  ) : (
+                    <div className="flex flex-wrap items-center">
+                      <label className="flex h-8 max-w-full cursor-pointer items-center gap-2.5 px-2 text-sm">
+                        <Switch
+                          checked={allowMac}
+                          aria-label="Allow Mac access"
+                          onCheckedChange={(checked) => {
+                            const previous = allowMac;
+                            setAllowMac(checked);
+                            apply({ allowMac: checked }, () =>
+                              setAllowMac(previous),
+                            );
+                          }}
+                        />
+                        <span
+                          className={cn(
+                            "truncate",
+                            !allowMac && "text-muted-foreground",
+                          )}
+                        >
+                          {allowMac ? (home?.name ?? "Allowed") : "Off"}
+                        </span>
+                      </label>
+                      {allowMac && here === false ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setHere(true);
+                            apply({ computer: "this" }, () => setHere(false));
+                          }}
+                        >
+                          Use this Mac
+                        </Button>
+                      ) : null}
+                    </div>
+                  )}
+                </SettingRow>
+              ) : null}
+              {loop.singlePin !== undefined ? (
+                <SettingRow label="Single pin">
+                  <label className="flex h-8 max-w-full cursor-pointer items-center gap-2.5 px-2 text-sm">
+                    <Switch
+                      checked={singlePin}
+                      aria-label="Keep only latest pin"
+                      onCheckedChange={(checked) => {
+                        const previous = singlePin;
+                        setSinglePin(checked);
+                        apply({ singlePin: checked }, () =>
+                          setSinglePin(previous),
+                        );
+                      }}
+                    />
+                    <span
+                      className={cn(
+                        "truncate",
+                        !singlePin && "text-muted-foreground",
+                      )}
+                    >
+                      {singlePin ? "Latest run only" : "Off"}
+                    </span>
+                  </label>
+                </SettingRow>
+              ) : null}
+              {loop.ifChanged ? (
+                <SettingRow label="Only if changed">
+                  <ReadOnlyValue>
+                    {loop.ifChanged === true ? "Default branch" : loop.ifChanged}
+                  </ReadOnlyValue>
+                </SettingRow>
+              ) : null}
+              {loop.backoff ? (
+                <SettingRow label="Backoff">
+                  <ReadOnlyValue>
+                    {`Up to ${loop.backoff.maxMs % 86_400_000 === 0 ? `${loop.backoff.maxMs / 86_400_000}d` : loop.backoff.maxMs % 3_600_000 === 0 ? `${loop.backoff.maxMs / 3_600_000}h` : `${Math.round(loop.backoff.maxMs / 60_000)}m`}${loop.backoff.streak >= 3 ? ` · quiet ×${loop.backoff.streak}` : ""}`}
+                  </ReadOnlyValue>
+                </SettingRow>
+              ) : null}
               <SettingRow label="Priority">
                 <Select
                   value={String(priority)}
@@ -914,6 +1285,8 @@ export function LoopDialog({
                 total={loop.runs}
                 runs={context.runs}
                 now={now}
+                selectedRunId={selectedRun?.id ?? null}
+                onSelectRun={toggleRun}
                 {...(context.onOpenThread
                   ? { onOpenThread: context.onOpenThread }
                   : {})}
@@ -924,17 +1297,33 @@ export function LoopDialog({
             </div>
           </div>
 
-          {loop.webhook ? null : (
-            <div className="pb-1 pt-3 md:px-5 md:pb-5">
-              <Button
-                type="button"
-                variant="secondary"
-                className="w-full"
-                onClick={onRun}
-              >
-                <Icon name="Play" className="size-3.5" aria-hidden />
-                Run now
-              </Button>
+          {loop.webhook && !(loop.paused && onFix && !loginOf({ kind: loop.cloud ? "cloud" : "local", reason: loop.paused.reason })) ? null : (
+            <div className="flex gap-2 pb-1 pt-3 md:px-5 md:pb-5">
+              {loop.paused && onFix && !loginOf({ kind: loop.cloud ? "cloud" : "local", reason: loop.paused.reason }) ? (
+                <Button
+                  type="button"
+                  className={loop.webhook ? "w-full" : "flex-1"}
+                  disabled={fixing}
+                  onClick={onFix}
+                >
+                  {fixing ? "Starting…" : "Fix"}
+                </Button>
+              ) : null}
+              {loop.webhook ? null : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className={
+                    loop.paused && onFix && !loginOf({ kind: loop.cloud ? "cloud" : "local", reason: loop.paused.reason })
+                      ? "flex-1"
+                      : "w-full"
+                  }
+                  onClick={onRun}
+                >
+                  <Icon name="Play" className="size-3.5" aria-hidden />
+                  Run now
+                </Button>
+              )}
             </div>
           )}
         </aside>
@@ -980,6 +1369,8 @@ function useJevRuns(
               ? run.actions.join(" · ")
               : (run.reason ?? "Ran"),
             threadId: null,
+            output: run.outcome === "failed" ? run.reason : null,
+            error: run.outcome === "failed" ? run.reason : null,
           })),
         );
       },
@@ -1001,6 +1392,8 @@ export function CloudLoopDialog({
   priority,
   onPriorityChange,
   actions,
+  onFix,
+  fixing = false,
   onClose,
 }: {
   automation: CloudAutomation;
@@ -1008,6 +1401,8 @@ export function CloudLoopDialog({
   priority: Priority;
   onPriorityChange: (priority: Priority) => void;
   actions: CloudAutomationActions;
+  onFix?: () => void;
+  fixing?: boolean;
   onClose: () => void;
 }) {
   const loop = useMemo<LoopDialogLoop>(
@@ -1028,7 +1423,13 @@ export function CloudLoopDialog({
       ...(cloudAgentValues(automation)
         ? { agents: cloudAgentValues(automation) }
         : {}),
-      agentEditable: automation.new_thread === true,
+      agentEditable: !automation.jev_action,
+      agentsEditable: automation.new_thread === true,
+      ...(automation.jev_action ||
+      (automation.agents?.length ?? 0) > 1 ||
+      !(automation.new_thread || automation.cron)
+        ? {}
+        : { fallback: !automation.fallback?.off }),
       // Jev fits a loop that runs on a schedule or once, in a sandbox of its own (web/lib/automations.ts, checkJev).
       ...(automation.new_thread === true && !isCloudWebhook(automation)
         ? {
@@ -1045,10 +1446,28 @@ export function CloudLoopDialog({
           ? "Cloud · new thread each run"
           : "Cloud · same thread",
       secrets: automation.new_thread
-        ? { picked: automation.secrets ?? null }
+        ? { picked: automation.secrets ?? null, loop: automation.id }
+        : { fixed: "Same as its thread" },
+      macAccess: automation.new_thread
+        ? automation.environment_id
+          ? { fixed: "Off (named environment)" }
+          : {
+              allowed:
+                typeof automation.allow_mac === "boolean"
+                  ? automation.allow_mac
+                  : automation.secrets == null,
+              computer: automation.computer,
+            }
         : { fixed: "Same as its thread" },
       // A Jev loop uses no agent's weekly limit.
       ...(automation.jev_action ? {} : { usageKey: { cloudId: automation.id } }),
+      ...(automation.new_thread === true && !automation.jev_action
+        ? { singlePin: automation.single_pin === true }
+        : {}),
+      ...(automation.if_changed ? { ifChanged: automation.if_changed } : {}),
+      ...(automation.backoff
+        ? { backoff: { maxMs: automation.backoff.max_ms, streak: automation.backoff.streak } }
+        : {}),
       paused: failurePause(
         {
           enabled: automation.enabled,
@@ -1075,6 +1494,7 @@ export function CloudLoopDialog({
         actions.onEnabledChange(automation, enabled)
       }
       onRun={() => actions.onRun(automation)}
+      {...(onFix ? { onFix, fixing } : {})}
       onDelete={() => actions.onDelete(automation)}
       onSave={(changes) => {
         const cloudChanges: CloudAutomationChanges = {};
@@ -1087,6 +1507,14 @@ export function CloudLoopDialog({
         if (changes.cron !== undefined) cloudChanges.cron = changes.cron;
         if (changes.secrets !== undefined)
           cloudChanges.secrets = changes.secrets;
+        if (changes.allowMac !== undefined)
+          cloudChanges.allow_mac = changes.allowMac;
+        if (changes.computer !== undefined)
+          cloudChanges.computer = changes.computer;
+        if (changes.singlePin !== undefined)
+          cloudChanges.single_pin = changes.singlePin;
+        if (changes.fallback !== undefined)
+          cloudChanges.fallback = changes.fallback;
         if (changes.agents !== undefined)
           cloudChanges.agents = changes.agents.map((agent) => ({
             harness: agent.providerId,
@@ -1098,6 +1526,7 @@ export function CloudLoopDialog({
           cloudChanges.model = changes.agent.model;
           if (changes.agent.reasoningLevel)
             cloudChanges.reasoning = changes.agent.reasoningLevel;
+          if (!automation.new_thread) cloudChanges.switch_thread = true;
         }
         return actions.onSave(automation, cloudChanges);
       }}

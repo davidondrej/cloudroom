@@ -20,6 +20,8 @@ every window and client sees the same value.
   `sidebar.threadListProvider`).
 - `sidebar.organizationMode` defaults to By project (`project`) when unset;
   existing server and legacy browser choices are preserved.
+- `sidebar.autoLiftActiveProjects` defaults to `false`. When enabled in By project
+  view, starting a thread or sending a message moves its project to the top.
 - `room-cli settings ui list [--json]` prints every key with its value, revision,
   and description; `room-cli settings ui get <key> [--json]` prints one.
 - `room-cli settings ui set <key> <value> [--json]` takes a plain string for enum
@@ -31,7 +33,7 @@ every window and client sees the same value.
 ## Theme and starting machine
 
 - `appearance.theme` (`light`, `dark`, or `system`) and
-  `defaults.startingMachine` (`last`, the default, or `cloud`) are UI preferences too, so
+  `defaults.startingMachine` (`last`, the default, `cloud`, or `local`) are UI preferences too, so
   `room-cli settings ui set appearance.theme dark` changes every open window.
 
 ## Keyboard shortcuts
@@ -59,7 +61,7 @@ Settings → Defaults → Remove AI co-authors is on by default. Set
 `room-cli settings general stripAiCoAuthorsEnabled <true|false|on|off>`.
 New Local and Cloud sessions drop agent `Co-authored-by` lines from commits and
 keep human ones, and print one stderr line when they remove something. Cloud
-touches only real repositories (the session's own, `/repos/<name>`, and
+touches only real repositories (the session's own, `/repos/<owner>/<name>`, and
 `/code/<name>` in Personal threads), never test fixtures; Local touches every
 repository. Cloud OpenClaw always strips, even with the setting off.
 It needs Git 2.54 or newer. While it is on, pull requests Claude Code opens end
@@ -96,27 +98,26 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 - `streamerMode` defaults to false. Set it with
   `room-cli settings general streamerMode <true|false|on|off>`.
-- When enabled, every `customModels` entry from `~/.bb/config.json` is hidden
-  in all model lists: the pickers, `room-cli provider models`, and
-  `sdk.providers.models`. Use it during a screen share so a private or
-  early-access model id does not appear.
-- The entries stay in `config.json`. A thread request that names a hidden model
-  explicitly still runs with it, and default model resolution for a new thread
-  keeps the full list.
-- A composer whose stored selection is a hidden model falls back to the
-  provider default, and the next send records that default. Select the custom
-  model again after you turn streamer mode off.
+- It belongs to the optional Streamer mode plugin. Turning it on installs the
+  plugin if needed. Disabling or removing the plugin turns it off.
+- When enabled, the app covers API keys, emails, IP addresses, and the user's
+  own "Also hide" list on screen. The list is edited in Settings → General →
+  Streamer mode and stays on that computer; the CLI can't read or change it.
+  Only what is drawn changes: agents, copying, and saved history are the same.
+- Early-access models and `customModels` entries stay in every model list and
+  can be picked. On screen, only the first letter of their names shows. Lists
+  from `room-cli provider models` and `sdk.providers.models` keep the full names.
 
 ## New branch prefix
 
-- `managedBranchPrefix` defaults to `bb/`. Set it with
+- `managedBranchPrefix` defaults to `room/`. Set it with
   `room-cli settings general managedBranchPrefix <prefix>`.
 - cloudroom puts the prefix in front of every branch name it creates for a managed
   worktree or a new checkout branch, so the default gives
-  `bb/fix-login-flow-thr_ab12cd34ef`.
+  `room/fix-login-flow-34ef`.
 - A prefix does not need a trailing slash. `sawyer/wt-` gives
-  `sawyer/wt-fix-login-flow-thr_ab12cd34ef`, and an empty prefix gives
-  `fix-login-flow-thr_ab12cd34ef`.
+  `sawyer/wt-fix-login-flow-34ef`, and an empty prefix gives
+  `fix-login-flow-34ef`.
 - cloudroom rejects a prefix that cannot start a valid git branch name, such as one
   with a space or a leading `-`. The maximum length is 64 characters.
 - The new prefix applies to branches cloudroom creates after the change. It does not
@@ -125,7 +126,8 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 ## Worktree cleanup
 
 - There is no setting. Archiving a thread commits its worktree's unfinished
-  work to the branch and removes the folder.
+  work to the branch and removes the folder. A worktree with over 200 MB of
+  its own ignored files (not dependencies or caches) is kept instead.
 - Unarchiving the thread or sending it a message rebuilds the folder at the
   same path. Saved changes come back uncommitted; reinstall dependencies.
 
@@ -138,29 +140,30 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 ## Finished turns
 
-- When a turn finishes, cloudroom can collapse its work into one `Worked for` row
-  and leave the final answer visible (`collapse`), or keep every step visible
-  (`flat`). Each provider declares a default: Claude Code is `flat`; every
-  other first-party provider is `collapse`.
-- `room-cli settings completed-turns [--json]` lists every provider with its current
-  display and whether it comes from your setting or the provider default.
-- `room-cli settings completed-turns <provider-id> <collapse|flat|default>` sets the
-  display for one provider; `default` removes your setting so the provider
-  default applies again. Settings → Agents → Harness has the same switch per
-  provider.
-- The overrides are stored in `providerCompletedTurnDisplay`, a map of provider
-  ID to `collapse` or `flat`. The setting applies to every thread of that
-  provider, including finished turns in existing threads, the conversation
-  outline, and `room-cli thread log`.
+- When a turn finishes, cloudroom collapses its work into one `Worked for` row
+  and leaves the final answer visible (`collapse`, default), or keeps every step
+  visible (`flat`).
+- `room-cli settings completed-turns [--json]` shows the current setting.
+- `room-cli settings completed-turns <collapse|flat|default>` sets it across all
+  harnesses (`default` restores `collapse`). Settings → General → Threads &
+  editing has the same switch (`collapseFinishedTurns`). The setting applies to
+  existing threads, the conversation outline, and `room-cli thread log`.
 
 ## Message edits
 
 - Eligible accepted root user messages can be edited without enabling an
   experiment. Use `room-cli thread edit-message` or the message editor in the app.
 
+## Lite mode
+
+- Settings → General → Performance. Uses less memory, CPU and graphics on this
+  computer. Off by default, no restart needed.
+- `room-cli settings general liteMode <true|false>` sets it.
+
 ## Provider session release
 
-- Cloudroom releases restorable provider sessions after 30 idle minutes.
+- Cloudroom releases restorable provider sessions after 30 idle minutes, or 3 in
+  Lite mode.
 - Active turns, commands, agents, workflows, and monitors keep sessions loaded.
 
 ## Changelog preview
@@ -194,9 +197,9 @@ This blocks common catastrophic shell commands; it is not a sandbox.
   than five machines.
 
 Machine access: `room-cli settings general machineServerUrl https://cloudroom.example.com`
-sets the server URL reachable by machines. Set `null` to use BB_EXTERNAL_URL.
+sets the server URL reachable by machines. Set `null` to use ROOM_EXTERNAL_URL.
 `room-cli settings general defaultMachineAccess direct` selects direct access;
-`connect` selects bb Cloud; `null` selects the first registered access provider,
+`connect` selects Cloudroom Connect; `null` selects the first registered access provider,
 or direct when none is registered. An unpaired provider remains selected and
 reports setup required. `room-cli settings show --json` includes serverAccess with the
 effective direct URL, its source and provider availability. Availability is refreshed
@@ -221,4 +224,4 @@ Use `room-cli settings ui reset sidebar.hiddenFooterItems` to show everything ag
 
 Disable usage telemetry with `room-cli settings general telemetryEnabled false`
 or Settings → General → Privacy & diagnostics → Share usage data and setup errors. This server-wide preference
-applies immediately and persists across restarts. `CLOUDROOM_TELEMETRY=false`, `BB_TELEMETRY=false`, or `DO_NOT_TRACK=1` overrides it. Details: https://cloudroom.dev/privacy.
+applies immediately and persists across restarts. `CLOUDROOM_TELEMETRY=false`, `ROOM_TELEMETRY=false`, or `DO_NOT_TRACK=1` overrides it. Details: https://cloudroom.dev/privacy.

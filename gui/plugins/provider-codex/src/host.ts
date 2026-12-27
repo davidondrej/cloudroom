@@ -1,15 +1,15 @@
 import os from "node:os";
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import {
   experimental_aiServicesHostContract,
   type ExperimentalAiInferenceCompleteOutput,
   type ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
+} from "@cloudroom/plugin-sdk/ai-services";
 import {
   experimental_defineHostEntry,
   experimental_nativeRootsHostContract,
   type ExperimentalNativeRootsResolveAnswer,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import {
   completeCodexInference,
   transcribeCodexVoice,
@@ -21,47 +21,44 @@ export { experimental_providerBridge } from "./bridge/bridge.js";
 
 export const CODEX_AI_SERVICE_ID = "codex";
 
-const codexHostContract = defineRpcContract({
+const hostRpcContract = defineRpcContract({
   ...experimental_aiServicesHostContract,
   ...experimental_nativeRootsHostContract,
 });
 
+async function runForCodexService<TOutput>(
+  serviceId: string,
+  execute: () => Promise<TOutput>,
+): Promise<TOutput | ReturnType<typeof toAiServiceFailure>> {
+  if (serviceId !== CODEX_AI_SERVICE_ID) {
+    return {
+      ok: false,
+      code: "request_failed",
+      message: `This plugin serves no AI service "${serviceId}".`,
+    };
+  }
+  try {
+    return await execute();
+  } catch (err) {
+    return toAiServiceFailure(err);
+  }
+}
+
 export default experimental_defineHostEntry({
-  contract: codexHostContract,
+  contract: hostRpcContract,
   handlers: {
     resolveNativeRoots: (): Promise<ExperimentalNativeRootsResolveAnswer> =>
       resolveCodexNativeRoots({ homeDir: os.homedir(), env: process.env }),
-    "ai.inference.complete": async (
+    "ai.inference.complete": (
       input,
-    ): Promise<ExperimentalAiInferenceCompleteOutput> => {
-      if (input.serviceId !== CODEX_AI_SERVICE_ID) {
-        return {
-          ok: false,
-          code: "request_failed",
-          message: `This plugin serves no AI service "${input.serviceId}".`,
-        };
-      }
-      try {
-        return await completeCodexInference(input);
-      } catch (error) {
-        return toAiServiceFailure(error);
-      }
-    },
-    "ai.voice.transcribe": async (
+      context,
+    ): Promise<ExperimentalAiInferenceCompleteOutput> =>
+      runForCodexService(input.serviceId, () =>
+        completeCodexInference(input, context.signal),
+      ),
+    "ai.voice.transcribe": (
       input,
-    ): Promise<ExperimentalAiVoiceTranscribeOutput> => {
-      if (input.serviceId !== CODEX_AI_SERVICE_ID) {
-        return {
-          ok: false,
-          code: "request_failed",
-          message: `This plugin serves no AI service "${input.serviceId}".`,
-        };
-      }
-      try {
-        return await transcribeCodexVoice(input);
-      } catch (error) {
-        return toAiServiceFailure(error);
-      }
-    },
+    ): Promise<ExperimentalAiVoiceTranscribeOutput> =>
+      runForCodexService(input.serviceId, () => transcribeCodexVoice(input)),
   },
 });

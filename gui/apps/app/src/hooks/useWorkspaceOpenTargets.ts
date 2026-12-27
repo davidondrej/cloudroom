@@ -8,12 +8,12 @@ import {
   hostDaemonPortAtom,
   localHostDaemonReachableAtom,
   localWorkspaceOpenTargetsAtom,
-} from "@/lib/system-config-atoms";
+} from "@/lib/settings/system-config";
 import {
   fetchWorkspaceOpenTargets,
   openInTarget as daemonOpenInTarget,
-} from "@/lib/api-host-daemon";
-import { useAsyncAtomState } from "@/lib/use-async-atom-value";
+} from "@/lib/net/local-helper";
+import { useAsyncAtomState } from "@/lib/settings/async-atom";
 
 const disabledLocalHostDaemonReachableAtom = atom(false);
 const disabledHostDaemonPortAtom = atom<number | null>(null);

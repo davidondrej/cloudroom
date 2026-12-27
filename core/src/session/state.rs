@@ -3,6 +3,8 @@ use super::*;
 
 /// Bump when `apply` builds state differently, so older snapshots are replayed from the journal instead.
 const SNAPSHOT_VERSION: u32 = 1;
+/// The request IDs of Core's own Stop and resume for a rejected login.
+const LOGIN_PAUSE: &str = "login_";
 /// A busy sandbox wrote up to ~100k records an hour; this bounds the replay after an unplanned stop.
 const SNAPSHOT_EVERY: u64 = 20_000;
 
@@ -117,6 +119,10 @@ struct Saved<S = Session> {
 struct Derived {
     failure: Option<String>,
     has_dispatched: bool,
+    #[serde(default)]
+    fresh_context: bool,
+    #[serde(default)]
+    first_prompt: Option<String>,
     last_activity: Option<u64>,
     last_prompt_state: Option<String>,
     last_prompt_error: Option<String>,
@@ -139,6 +145,10 @@ struct Derived {
     #[serde(default)]
     resume_refused: bool,
     #[serde(default)]
+    awaits: Option<(String, String)>,
+    #[serde(default)]
+    waits: u32,
+    #[serde(default)]
     resume_plan_only: bool,
     #[serde(default)]
     guarded_turn: bool,
@@ -146,10 +156,19 @@ struct Derived {
     replies: Vec<(String, String)>,
     #[serde(default)]
     tokens: tokens::Tokens,
-    /// Missing in snapshots from before token counting: their base is unknown, so a Codex or Pi session's next
-    /// reading only sets it.
+    /// Missing in snapshots from before token counting: their base is unknown, so the next reading only sets it.
     #[serde(default)]
     tokens_restored: Option<bool>,
+    #[serde(default)]
+    auto_compact_window: Option<u64>,
+}
+
+/// Explicit auto-compact window change: `Some(Some(w))` sets `w` (>= 100k), `Some(None)` clears (`0`), `None` inherits.
+pub(super) fn auto_compact_window_update(input: &Value) -> Option<Option<u64>> {
+    input
+        .get("auto_compact_window")
+        .and_then(Value::as_u64)
+        .map(|w| (w >= 100_000).then_some(w))
 }
 
 impl Derived {
@@ -157,6 +176,8 @@ impl Derived {
         Self {
             failure: s.failure.clone(),
             has_dispatched: s.has_dispatched,
+            fresh_context: s.fresh_context,
+            first_prompt: s.first_prompt.clone(),
             last_activity: s.last_activity,
             last_prompt_state: s.last_prompt_state.clone(),
             last_prompt_error: s.last_prompt_error.clone(),
@@ -170,6 +191,8 @@ impl Derived {
             resume_loop: s.resume_loop.clone(),
             resume_spent: s.resume_spent.clone(),
             limit_episode: s.limit_episode,
+            awaits: s.awaits.clone(),
+            waits: s.waits,
             resume_plan_only: s.resume_plan_only,
             guarded_turn: s.guarded_turn,
             limit_resumes: s.limit_resumes,
@@ -177,12 +200,15 @@ impl Derived {
             replies: s.replies.clone(),
             tokens: s.tokens,
             tokens_restored: Some(s.tokens_restored),
+            auto_compact_window: s.auto_compact_window,
         }
     }
 
     fn restore(self, s: &mut Session) {
         s.failure = self.failure;
         s.has_dispatched = self.has_dispatched;
+        s.fresh_context = self.fresh_context;
+        s.first_prompt = self.first_prompt;
         s.last_activity = self.last_activity;
         s.last_prompt_state = self.last_prompt_state;
         s.last_prompt_error = self.last_prompt_error;
@@ -198,13 +224,28 @@ impl Derived {
         s.limit_episode = self.limit_episode;
         s.limit_resumes = self.limit_resumes;
         s.resume_refused = self.resume_refused;
+        s.awaits = self.awaits;
+        s.waits = self.waits;
         s.resume_plan_only = self.resume_plan_only;
         s.guarded_turn = self.guarded_turn;
         s.replies = self.replies;
         s.tokens = self.tokens;
-        s.tokens_restored = self
-            .tokens_restored
-            .unwrap_or(s.harness != runtime::Kind::Claude);
+        s.tokens_restored = self.tokens_restored.unwrap_or(true);
+        s.auto_compact_window = self.auto_compact_window;
+    }
+}
+
+/// A journal write that failed, told apart from a record refused before it (`recover_native`). Same kind and text.
+#[derive(Debug)]
+struct Unwritten(io::Error);
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Unwritten {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
     }
 }
 
@@ -225,6 +266,7 @@ impl Local {
             journal,
             sessions: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
             changed,
             database_available: true,
             report_waits: false,
@@ -254,19 +296,69 @@ impl Local {
             // A first replay of a large journal can outlast the wake's wait, which then restarts Core.
             // Saved progress lets that next start continue from here.
             if sequence >= local.snapshot_at + SNAPSHOT_EVERY {
-                local.snapshot(sequence);
+                local.snapshot(sequence, true);
             }
         }
         Ok(local)
     }
 
-    /// Saves the replayed state. A failure only costs a longer replay at the next start.
-    pub(super) fn save_snapshot(&mut self) {
-        self.snapshot(self.journal.last());
+    /// Saves the native records an agent wrote while Core was stopped. History that can't be read loses the
+    /// conversation; a journal write that fails (a full disk) is Core's, so it fails the start and loses nothing (#4442).
+    pub(super) fn recover_native(
+        &mut self,
+        session: &Session,
+        recover: impl FnOnce(&mut dyn FnMut(runtime::Event) -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut unwritten = None;
+        let Err(error) = recover(&mut |event| {
+            if let runtime::Event::Record { kind, data, native } = event {
+                // Only the journal write is Core's: a record that fails its cursor check is the history's.
+                self.append(&session.session_id, kind, data, native)
+                    .map_err(|error| {
+                        if error.get_ref().is_some_and(|e| e.is::<Unwritten>()) {
+                            io::Error::from(unwritten.insert(error).kind())
+                        } else {
+                            error
+                        }
+                    })?;
+            }
+            Ok(())
+        }) else {
+            return Ok(());
+        };
+        if let Some(error) = unwritten {
+            return Err(error);
+        }
+        let reason = format!("native history missing, changed or unreadable: {error}");
+        self.append(
+            &session.session_id,
+            "native_history_unavailable",
+            json!({"reason":reason}),
+            None,
+        )?;
+        if session.can_resume() {
+            // The reason goes with the state too: apps show a lost session's reason, not this record.
+            self.append(
+                &session.session_id,
+                "state",
+                json!({"state":SessionState::ProcessLost,"reason":format!("The agent's saved conversation could not be reopened, so this thread can't continue ({reason}).")}),
+                None,
+            )?;
+            self.fail_pending(&session.session_id)
+                .map_err(|_| io::Error::other("cannot record native recovery failure"))?;
+        }
+        Ok(())
     }
 
-    /// `sequence` is the last record the state includes.
-    fn snapshot(&mut self, sequence: u64) {
+    /// Saves the replayed state. A failure only costs a longer replay at the next start.
+    pub(super) fn save_snapshot(&mut self) {
+        self.snapshot(self.journal.last(), true);
+    }
+
+    /// `sequence` is the last record the state includes. When `sync_transcripts` is false (live periodic snapshots),
+    /// transcript encoding and fsync run off-lock on a blocking thread; startup/sleep/shutdown flush synchronously.
+    fn snapshot(&mut self, sequence: u64, sync_transcripts: bool) {
+        self.flush_dirty_transcripts(sync_transcripts);
         if sequence == self.snapshot_at {
             return;
         }
@@ -290,6 +382,83 @@ impl Local {
         }
     }
 
+    fn flush_dirty_transcripts(&mut self, synchronous: bool) {
+        let dir = self.journal.directory().to_owned();
+        let mut to_remove = Vec::new();
+        let mut batch: Vec<(String, Option<prompt::Transcript>)> = Vec::new();
+        for (id, state) in self.transcripts.iter_mut() {
+            if !state.dirty {
+                continue;
+            }
+            if state.transcript.exceeds_cap() {
+                to_remove.push(id.clone());
+                batch.push((id.clone(), None));
+            } else {
+                state.dirty = false;
+                state.saved_sequence = state.transcript.sequence;
+                batch.push((id.clone(), Some(state.transcript.clone())));
+            }
+        }
+        for id in to_remove {
+            self.transcripts.remove(&id);
+        }
+        self.enforce_transcript_ram_cap(None);
+        if batch.is_empty() {
+            return;
+        }
+        let write = move || {
+            for (id, transcript) in batch {
+                match transcript {
+                    Some(transcript) => {
+                        if let Err(error) = prompt::save_transcript(&dir, &id, &transcript) {
+                            eprintln!("Cloudroom could not save transcript for {id}: {error}");
+                        }
+                    }
+                    None => prompt::remove_transcript(&dir, &id),
+                }
+            }
+        };
+        if !synchronous && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(write);
+        } else {
+            write();
+        }
+    }
+
+    /// Keeps total cached transcript text across all sessions within `MAX_TOTAL_TRANSCRIPT_BYTES` by evicting the
+    /// oldest clean entries first (their files are already on disk).
+    pub(super) fn enforce_transcript_ram_cap(&mut self, keep: Option<&str>) {
+        let mut total: usize = self
+            .transcripts
+            .values()
+            .map(|state| state.transcript.text_bytes())
+            .sum();
+        if total <= prompt::MAX_TOTAL_TRANSCRIPT_BYTES {
+            return;
+        }
+        let mut candidates: Vec<(u64, String, usize)> = self
+            .transcripts
+            .iter()
+            .filter(|(id, state)| !state.dirty && keep != Some(id.as_str()))
+            .map(|(id, state)| {
+                (
+                    state.transcript.sequence,
+                    id.clone(),
+                    state.transcript.text_bytes(),
+                )
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(seq, _, _)| *seq);
+        for (_, id, bytes) in candidates {
+            if total <= prompt::MAX_TOTAL_TRANSCRIPT_BYTES {
+                break;
+            }
+            if self.transcripts.remove(&id).is_some() {
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
+
     pub(super) fn agent_counts(&self) -> AgentCounts {
         let mut counts = AgentCounts::default();
         for session in self.sessions.values() {
@@ -302,12 +471,26 @@ impl Local {
                 _ => {}
             }
             // An archived thread's leftover jobs, or a low-disk pause, never keep the sandbox awake.
-            if !session.archived && !session.storage_paused && session.has_background_jobs() {
-                counts.background += 1;
+            if !session.archived && !session.storage_paused {
+                if session.has_background_jobs() {
+                    counts.background += 1;
+                }
+                if session.has_awaited_background_jobs() {
+                    counts.awaited += 1;
+                }
             }
             counts.last_activity = counts.last_activity.max(session.last_activity);
         }
         counts
+    }
+
+    /// Core's own Stop or resume for a rejected login, saved like a user's, so it survives a sleep and apps show the
+    /// messages that wait.
+    pub(super) fn settle_pause(&mut self, id: &str, command: &str) -> Result<()> {
+        let request = format!("{LOGIN_PAUSE}{command}_{}", now_ms());
+        let receipt = json!({"request_id":request,"command":command,"state":"accepted","input":{}});
+        self.append(id, "receipt", receipt, None)?;
+        self.finish_receipt(id, &request, "completed")
     }
 
     pub(super) fn finish_receipt(&mut self, id: &str, request: &str, state: &str) -> Result<()> {
@@ -329,7 +512,7 @@ impl Local {
             .ok_or(Error::NotFound)?;
         if matches!(
             receipt.state.as_str(),
-            "completed" | "interrupted" | "failed" | "unknown_after_restart"
+            "completed" | "interrupted" | "failed" | "unknown_after_restart" | "cancelled"
         ) || receipt.state == state
         {
             return Ok(());
@@ -338,13 +521,30 @@ impl Local {
         if error.is_some() {
             receipt.error = error;
         }
+        // A top-level thread's failed prompt tells the phone its error (relay.rs `next_push`), whether the harness
+        // reported it or Core failed it before it started. So does a turn lost with an error (its agent died).
+        let session = &self.sessions[id];
+        let lost = state.starts_with("unknown") && receipt.error.is_some();
+        if (state == "failed" || lost)
+            && receipt.command == "prompt"
+            && receipt.input.get("push").is_none()
+            && session.parent_session.is_none()
+            && session.parent_thread().is_none()
+        {
+            let error = receipt.error.as_deref().unwrap_or("");
+            receipt.input["push"] = json!(super::relay::first_line(error, 180));
+        }
         // A turn its parent hears of keeps when it ended, after any other of its turns, also within a millisecond: the
         // parent's reports keep the order the turns ended in, and a self-started one says when the child went quiet (#217).
-        if matches!(receipt.command.as_str(), "prompt" | "auto") {
+        if matches!(receipt.command.as_str(), "prompt" | "auto") && state != "cancelled" {
             let last = (self.sessions[id].receipts.values())
                 .filter_map(|r| r.input["ended"].as_u64())
                 .max();
             receipt.input["ended"] = json!(now_ms().max(last.map_or(0, |at| at + 1)));
+            // Its parent's report says so even if it is sent once the tasks have ended (F#8425).
+            if state == "completed" && self.sessions[id].has_awaited_background_jobs() {
+                receipt.input["background"] = json!(true);
+            }
         }
         self.append(
             id,
@@ -405,12 +605,14 @@ impl Local {
                 session.native_offset = cursor["offset"].as_u64().unwrap_or(0);
             }
             session.state = SessionState::Suspended;
-            session.tokens_restored = session.harness != runtime::Kind::Claude;
+            session.tokens_restored = true;
+            session.last_usage = None;
             let sequences = self.sequences.entry(record.session_id.clone()).or_default();
             sequences.truncate(before);
             sequences.push(record.sequence);
             return Ok(());
         }
+        let is_new = !self.sessions.contains_key(&record.session_id);
         let session = self
             .sessions
             .entry(record.session_id.clone())
@@ -419,6 +621,10 @@ impl Local {
                 state: SessionState::Starting,
                 ..Session::default()
             });
+        if is_new {
+            self.transcripts
+                .insert(record.session_id.clone(), prompt::TranscriptState::new());
+        }
         session.last_sequence = record.sequence;
         if matches!(record.kind.as_str(), "text_delta" | "thinking_delta")
             && record.data["delta"].as_str().is_some_and(|s| !s.is_empty())
@@ -443,6 +649,7 @@ impl Local {
                     | "native_identity"
                     | "native_history_unavailable"
                     | "parent_report"
+                    | "push_report"
                     | "child_state"
                     | "child_start_state"
                     | "own_child"
@@ -456,6 +663,14 @@ impl Local {
         match record.kind.as_str() {
             "receipt" => {
                 let receipt = serde_json::from_value::<Receipt>(record.data.clone())?;
+                if receipt.command == "prompt" {
+                    session.pending_notices.remove(&receipt.request_id);
+                } else if receipt.command == "steer"
+                    && receipt.state == "completed"
+                    && let Some(request) = receipt.request_id.strip_suffix("_steer")
+                {
+                    session.pending_notices.remove(request);
+                }
                 // Only its first record sets the parent, so a later copy cannot undo a detach.
                 if receipt.command == "start" && !session.receipts.contains_key(&receipt.request_id)
                 {
@@ -514,6 +729,10 @@ impl Local {
                     && !session.receipts.contains_key(&receipt.request_id)
                 {
                     if receipt.command == "stop" {
+                        let agent = super::thread::agent_stop(&receipt.request_id);
+                        session.agent_paused =
+                            agent && (session.agent_paused || !session.queue_paused);
+                        session.login_paused = receipt.request_id.starts_with(LOGIN_PAUSE);
                         session.queue_paused = true;
                     }
                     // Only a resume without `keep_paused` lifts the pause; older journals never have it.
@@ -539,7 +758,8 @@ impl Local {
                             json!({"request_id":receipt.request_id,"sequence":record.sequence}),
                         );
                     }
-                    if super::user_request(&receipt.request_id) {
+                    if super::user_request(&receipt.request_id) || receipt.input["person"] == true {
+                        session.had_user_prompt = true;
                         session
                             .thread_reports
                             .retain(|report| report["kind"] != "archived");
@@ -558,23 +778,24 @@ impl Local {
                             session.queue.push(receipt.request_id.clone());
                         }
                         session.recovery_attempted = false; // A new user request permits one recovery.
-                        session.usage_limited = false;
-                        session.usage_resets_ms = None;
-                        session.resume_plan_only = false;
-                        // Only the resume loop's own prompt counts toward the cap, not a notice, switch, or user's.
-                        if session.resume_loop.as_deref().is_some_and(|id| {
-                            super::accounts::loop_request(id, &receipt.request_id)
-                        }) {
-                            session.limit_resumes += 1;
+                        if let Some(window) = auto_compact_window_update(&receipt.input) {
+                            session.auto_compact_window = window;
                         }
+                        // Only the resume loop's own prompt counts toward the cap, not a notice, switch, or user's.
+                        let resumes = session.resume_loop.as_deref().is_some_and(|id| {
+                            super::accounts::loop_request(id, &receipt.request_id)
+                        });
+                        session.limit_resumes += u32::from(resumes);
                         // Any accepted prompt ends this limit: its loop retires now, so a limit that hits again
                         // at once gets a loop with its own schedule, never this one.
-                        session.resume_spent.extend(session.resume_loop.take());
+                        session.moved_on(&receipt.request_id, resumes);
                     }
                     if !matches!(receipt.state.as_str(), "accepted" | "running" | "delivered") {
                         session.queue.retain(|id| id != &receipt.request_id);
-                        session.last_prompt_state = Some(receipt.state.clone());
-                        session.last_prompt_error = receipt.error.clone();
+                        if receipt.state != "cancelled" {
+                            session.last_prompt_state = Some(receipt.state.clone());
+                            session.last_prompt_error = receipt.error.clone();
+                        }
                     }
                     if matches!(receipt.state.as_str(), "completed" | "interrupted") {
                         session.recovery_attempted = false; // Healthy progress permits a later recovery.
@@ -599,16 +820,28 @@ impl Local {
                         session.reasoning = Some(level.to_owned());
                     }
                 }
+                // A speed pick, or the speed an agent started this child with.
+                if matches!(receipt.command.as_str(), "start" | "model")
+                    && !session.receipts.contains_key(&receipt.request_id)
+                    && let Some(tier) = prompt::service_tier(&receipt.input)
+                {
+                    session.service_tier = Some(tier);
+                }
                 if receipt.command == "reorder"
                     && receipt.state == "accepted"
                     && !session.receipts.contains_key(&receipt.request_id)
                     && let Some(order) = receipt.input["order"].as_array()
                 {
                     // Listed requests go first in the new order. Anything queued since, or
-                    // missing from a stale list, keeps its place after them.
-                    let mut queue: Vec<String> = order
-                        .iter()
-                        .filter_map(Value::as_str)
+                    // missing from a stale list, keeps its place after them. Before any turn ran, the first prompt
+                    // stays first unless listed: apps hide it from the queue they reorder (#2628).
+                    let pinned = (session.queue.first()).filter(|first| {
+                        !session.has_dispatched
+                            && session.first_prompt.as_ref() == Some(*first)
+                            && !order.contains(&json!(first))
+                    });
+                    let mut queue: Vec<String> = (pinned.into_iter().map(String::as_str))
+                        .chain(order.iter().filter_map(Value::as_str))
                         .filter(|id| session.queue.iter().any(|queued| queued == id))
                         .map(str::to_owned)
                         .collect();
@@ -658,6 +891,7 @@ impl Local {
                     session.native_offset = 0;
                 }
                 session.native_id = Some(id.into());
+                session.fresh_context = false;
                 if let Some(capabilities) = record.data.get("capabilities") {
                     session.capabilities = capabilities.clone();
                 }
@@ -696,6 +930,9 @@ impl Local {
                 {
                     session.guarded_turn = receipt.input["plan_only"] == true;
                 }
+                if session.state == SessionState::StartingTurn {
+                    session.last_prompt_error = None;
+                }
                 session.failure = matches!(
                     session.state,
                     SessionState::Failed | SessionState::ProcessLost
@@ -724,6 +961,18 @@ impl Local {
                     session.startup_error = None;
                     session.startup_reason = None;
                 }
+                // The silence notice's clock: when this turn began, kept while its agent sends nothing (ADR 20261128-121637).
+                let request = record.data["request_id"].as_str();
+                session.starting_since = match session.state {
+                    SessionState::StartingTurn if session.current_request.as_deref() == request => {
+                        session.starting_since.or(record.timestamp_ms)
+                    }
+                    SessionState::StartingTurn => record.timestamp_ms,
+                    _ => None,
+                };
+                if request.is_some() && session.current_request.as_deref() != request {
+                    session.turn_progress = (record.timestamp_ms, 0, None);
+                }
                 session.current_request = record.data["request_id"].as_str().map(str::to_owned);
                 session.current_turn = record.data["turn_id"].as_str().map(str::to_owned);
                 // Dispatching a queued prompt removes it from the pending queue.
@@ -734,13 +983,24 @@ impl Local {
                     session.queue.retain(|id| id != request);
                     // A newer turn runs: an earlier turn's limit no longer stops the thread, even if that limit was
                     // recorded after this prompt was accepted (queued behind it). Its loop retires now.
-                    session.usage_limited = false;
-                    session.usage_resets_ms = None;
-                    session.resume_plan_only = false;
-                    session.resume_spent.extend(session.resume_loop.take());
+                    session.moved_on(request, false);
                 }
             }
             "enqueue" => {} // Legacy queue membership is already reconstructed from its receipt.
+            "item_started" => {
+                // Claude and Pi name a tool, ACP agents (Cursor, OpenCode…) title it, Codex's own frame types it.
+                let data = &record.data;
+                let tool = if data["method"] == "item/started" {
+                    codex_tool(record.native.as_deref())
+                } else {
+                    let tool = data["tool_name"].as_str();
+                    tool.or(data["tool"]["title"].as_str()).map(str::to_owned)
+                };
+                if let Some(tool) = tool.filter(|t| !t.is_empty()) {
+                    session.turn_progress.1 += 1;
+                    session.turn_progress.2 = Some(tool.chars().take(200).collect());
+                }
+            }
             "harness" => {
                 session.harness_pid = record.data["pid"].as_u64().map(|pid| pid as u32);
             }
@@ -751,7 +1011,7 @@ impl Local {
                 session.owe("reasoning", &record.data, record.sequence);
             }
             "launch_reasoning" => {
-                if session.reasoning.is_none() {
+                if session.reasoning.is_none() || record.data["clamped"].as_bool() == Some(true) {
                     session.reasoning = record.data["reasoning"].as_str().map(str::to_owned);
                 }
             }
@@ -760,6 +1020,7 @@ impl Local {
             "rewind" => {
                 if let Some(id) = record.data["id"].as_str() {
                     session.native_id = Some(id.into());
+                    session.fresh_context = false;
                 }
                 if let Some(path) = record.data["path"].as_str() {
                     session.native_path = Some(path.into());
@@ -767,7 +1028,8 @@ impl Local {
                 session.native_cursor = record.data["cursor"].clone();
                 session.native_offset = session.native_cursor["offset"].as_u64().unwrap_or(0);
                 session.checkpoint = None;
-                session.tokens_restored = session.harness != runtime::Kind::Claude;
+                session.tokens_restored = true;
+                session.last_usage = None;
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
                 if let Some(request) = record.data["request_id"].as_str()
@@ -778,6 +1040,9 @@ impl Local {
                 if let Some(replacement) = record.data.get("replacement").filter(|v| !v.is_null()) {
                     let receipt: Receipt = serde_json::from_value(replacement.clone())?;
                     if !session.receipts.contains_key(&receipt.request_id) {
+                        if let Some(window) = auto_compact_window_update(&receipt.input) {
+                            session.auto_compact_window = window;
+                        }
                         prompt::apply(&mut session.prompts, &receipt);
                         session.queue.push(receipt.request_id.clone());
                         session.receipts.insert(receipt.request_id.clone(), receipt);
@@ -786,7 +1051,33 @@ impl Local {
             }
             "rewind_failed" => {
                 session.rewind_request = None;
-                session.state = SessionState::Idle;
+                // A rewind settled after its agent died keeps the thread's state (#4166); older records read as idle.
+                session.state = record.data["state"]
+                    .as_str()
+                    .map_or(SessionState::Idle, |state| state.to_owned().into());
+            }
+            "context_cleared" | "session_reset" => {
+                session.fresh_context = true;
+                session.native_id = None;
+                session.native_path = None;
+                session.native_cursor = Value::Null;
+                session.native_offset = 0;
+                session.checkpoint = None;
+                session.has_dispatched = false;
+                if record.kind == "context_cleared" {
+                    session.queue_paused = false;
+                    session.agent_paused = false;
+                } else {
+                    session.current_request = None;
+                    session.current_turn = None;
+                }
+                session.failure = None;
+                session.last_prompt_error = None;
+                session.startup_error = None;
+                session.startup_reason = None;
+                session.recovery_attempted = false;
+                session.tokens_restored = true;
+                session.last_usage = None;
             }
             "archive" => {
                 session.archived = true;
@@ -804,13 +1095,18 @@ impl Local {
                     }
                 }
             }
-            "detach" => session.parent_session = None,
+            "detach" => {
+                session.parent_session = None;
+                session.kept_from = record.data["from"].as_str().map(str::to_owned);
+            }
             "title" => {
                 session.title = record.data["title"].as_str().map(str::to_owned);
+                session.titles += 1;
                 session.owe("title", &record.data, record.sequence);
             }
             "pin" => {
                 session.pinned = true;
+                session.pins += 1;
                 session.owe("pinned", &record.data, record.sequence);
             }
             "thread_report" => session
@@ -826,12 +1122,23 @@ impl Local {
             "continuing" => session.continuing = record.data["session"].as_str().map(str::to_owned),
             "continued" => {
                 session.continued = Some(record.data.clone());
-                session.tokens_restored = session.harness != runtime::Kind::Claude;
+                session.service_tier = prompt::service_tier(&record.data);
+                session.tokens_restored = true;
+                session.last_usage = None;
                 if session.last_app_prompt.is_none() && !record.data["last_app_prompt"].is_null() {
                     session.last_app_prompt = Some(record.data["last_app_prompt"].clone());
                 }
+                if record.data["had_user_prompt"].as_bool() == Some(true) {
+                    session.had_user_prompt = true;
+                }
             }
             "child_state" => {
+                if let Some(notice) = record.data["notice"].as_str() {
+                    let at = record
+                        .timestamp_ms
+                        .unwrap_or_else(crate::observability::now_ms);
+                    session.pending_notices.insert(notice.to_owned(), at);
+                }
                 if let (Some(child), Some(state)) =
                     (record.data["child"].as_str(), record.data["state"].as_str())
                 {
@@ -853,24 +1160,43 @@ impl Local {
                         }
                         None => session.late_reports.remove(child),
                     };
+                    // Its start's refusal, or anything the parent heard of the child since (#2908).
+                    for (request, start) in session.child_starts.iter_mut() {
+                        if start.child.as_deref() == Some(child) {
+                            start.shown = record.data["refused"].as_str() == Some(request.as_str());
+                        }
+                    }
                 }
             }
             "child_start" => {
                 if let Some(request) = record.data["request_id"].as_str() {
                     let at_ms = record.timestamp_ms.unwrap_or_default();
+                    // A start refused only for now goes to the website again, as the same start; a child it named
+                    // shows as starting again (#2908). Any other start stays as it is.
+                    let again = (session.child_starts.get(request).filter(|s| s.again))
+                        .map(|s| (s.child.clone(), s.shown, s.reopened + 1));
                     // Settled starts are forgotten after an hour: the website still finds the same child by request ID.
                     session.child_starts.retain(|_, start| {
                         (!start.done && start.error.is_none())
                             || at_ms.saturating_sub(start.at_ms) < 3_600_000
                     });
-                    session
-                        .child_starts
-                        .entry(request.to_owned())
-                        .or_insert_with(|| super::ChildStart {
+                    if again.is_some() || !session.child_starts.contains_key(request) {
+                        let (child, refused, reopened) = again.unwrap_or_default();
+                        // Only its refusal: a report the child sent since stays.
+                        let shown = (child.as_ref().filter(|_| refused))
+                            .and_then(|c| session.child_states.get_mut(c));
+                        if let Some(shown) = shown.filter(|s| *s == "error") {
+                            *shown = "starting".into();
+                        }
+                        let start = super::ChildStart {
                             body: record.data["body"].clone(),
+                            child,
                             at_ms,
+                            reopened,
                             ..Default::default()
-                        });
+                        };
+                        session.child_starts.insert(request.to_owned(), start);
+                    }
                 }
             }
             "child_start_state" => {
@@ -883,8 +1209,13 @@ impl Local {
                         session.started.insert(child.to_owned());
                     }
                     start.done |= record.data["done"] == true;
+                    start.slow |= record.data["slow"] == true;
                     if let Some(error) = record.data["error"].as_str() {
                         start.error = Some(error.to_owned());
+                        start.again = record.data["again"] == true;
+                    }
+                    if let Some(warning) = record.data["burn_warning"].as_str() {
+                        start.burn_warning = Some(warning.to_owned());
                     }
                     // Its prompt isn't needed once it settled, and sessions are read whole.
                     if start.done || start.error.is_some() {
@@ -910,10 +1241,23 @@ impl Local {
                     session.told_reply = reply.as_str().map(str::to_owned);
                 }
             }
+            "push_report" => {
+                let ended = record.data["ended"].as_u64().unwrap_or(0);
+                session.pushed_until = session.pushed_until.max(ended);
+            }
             "usage_limited" => {
                 session.usage_limited = true;
                 session.resume_plan_only = record.data["plan_only"] == true;
                 session.usage_resets_ms = record.data["resets_at_ms"].as_u64();
+                session.resume_refused = false;
+                session.limit_episode += 1;
+            }
+            // A computer stayed away for three tries (`mac::away`): the thread waits for it. Null once one answered.
+            "computer_wait" => {
+                let text = |key: &str| record.data[key].as_str().map(str::to_owned);
+                session.awaits = text("name").zip(text("device"));
+                session.waits = session.awaits.as_ref().map_or(0, |_| session.waits + 1);
+                session.resume_plan_only |= session.awaits.is_some() && session.guarded_turn;
                 session.resume_refused = false;
                 session.limit_episode += 1;
             }
@@ -923,7 +1267,7 @@ impl Local {
                 let current = record.data["episode"]
                     .as_u64()
                     .is_none_or(|e| e == session.limit_episode)
-                    && session.usage_limited;
+                    && session.stopped();
                 if let Some(gone) = record.data["deleted"].as_str() {
                     session.resume_spent.retain(|id| id != gone);
                     if session.resume_loop.as_deref() == Some(gone) {
@@ -941,6 +1285,7 @@ impl Local {
                 }
             }
             "usage" => {
+                session.last_usage = Some(record.data.clone());
                 if let Some(totals) = tokens::Tokens::of(&record.data, session.harness) {
                     session.tokens = totals;
                     session.tokens_restored = false;
@@ -953,6 +1298,41 @@ impl Local {
                 session.storage_paused = false;
             }
             _ => {}
+        }
+        // A session's first prompt, kept once, even after a Stop ends it (#2628). One with a conversation (a seeded,
+        // imported or resumed session) has no first prompt to pin.
+        if !session.has_dispatched
+            && !session.fresh_context
+            && session.native_id.is_none()
+            && session.first_prompt.is_none()
+        {
+            session.first_prompt = session.queue.first().cloned();
+        }
+        if session.state == SessionState::Closed {
+            self.transcripts.remove(&record.session_id);
+        } else if record.kind == "context_cleared" {
+            self.transcripts.insert(
+                record.session_id.clone(),
+                prompt::TranscriptState::cleared_at(record.sequence),
+            );
+        } else if let Some(state) = self.transcripts.get_mut(&record.session_id) {
+            let changed = state.transcript.apply_fields(
+                record.sequence,
+                &record.kind,
+                &record.data,
+                &session.prompts,
+                &session.receipts,
+            );
+            if state.transcript.exceeds_cap() {
+                self.transcripts.remove(&record.session_id);
+            } else if changed
+                || record.sequence
+                    >= state
+                        .saved_sequence
+                        .saturating_add(prompt::TRANSCRIPT_ADVANCE_EVERY)
+            {
+                state.dirty = true;
+            }
         }
         self.sequences
             .entry(record.session_id.clone())
@@ -968,37 +1348,146 @@ impl Local {
         data: Value,
         native: Option<String>,
     ) -> io::Result<Record> {
-        if kind == "native_record" {
-            let current = self
-                .sessions
-                .get(session)
-                .ok_or_else(|| io::Error::other("native record has no session"))?;
-            runtime::checkpoint(
-                current.harness,
-                &current.native_cursor,
-                &data,
-                native.as_deref(),
-            )?;
-        }
-        let record = Record {
-            sequence: self.journal.last() + 1,
-            session_id: session.into(),
-            kind: kind.into(),
-            timestamp_ms: Some(now_ms()),
-            data,
-            native,
-        };
-        self.journal.append(&serde_json::to_vec(&record)?)?;
-        if kind != "parent_report" {
-            self.loud = record.sequence;
-        }
-        self.apply(&record)?;
-        if record.sequence >= self.snapshot_at + SNAPSHOT_EVERY {
-            self.save_snapshot();
-        }
-        self.changed.send_replace(record.sequence);
-        Ok(record)
+        let mut applied = Vec::with_capacity(1);
+        self.append_batch(session, vec![(kind, data, native)], &mut applied)?;
+        Ok(applied.pop().unwrap())
     }
+
+    /// Validates, writes, fsyncs, applies, and notifies a batch of records for one session in sequence order.
+    /// Chunks on atomic journal boundaries, pushes every applied chunk to `applied` (even if a later chunk fails),
+    /// and saves replay snapshots only after a complete chunk is applied.
+    pub(super) fn append_batch(
+        &mut self,
+        session: &str,
+        items: Vec<(&str, Value, Option<String>)>,
+        applied: &mut Vec<Record>,
+    ) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items
+            .iter()
+            .any(|(kind, _, _)| matches!(*kind, "native_record" | "native_identity"))
+        {
+            let current = self.sessions.get(session);
+            let mut cursor = current.map_or(Value::Null, |s| s.native_cursor.clone());
+            let mut native_id = current.and_then(|s| s.native_id.clone());
+            let mut dispatched = current.is_some_and(|s| s.has_dispatched);
+            for (kind, data, native) in &items {
+                match *kind {
+                    "native_identity" => {
+                        let id = data["id"]
+                            .as_str()
+                            .ok_or_else(|| io::Error::other("missing native identity"))?;
+                        let changed = native_id.as_deref().is_some_and(|old| old != id);
+                        if changed && data["replaced"] != true && dispatched {
+                            return Err(io::Error::other("native identity changed"));
+                        }
+                        if changed {
+                            cursor = Value::Null;
+                        }
+                        native_id = Some(id.into());
+                    }
+                    "rewind" => {
+                        if let Some(id) = data["id"].as_str() {
+                            native_id = Some(id.into());
+                        }
+                        cursor = data["cursor"].clone();
+                    }
+                    "context_cleared" => {
+                        native_id = None;
+                        cursor = Value::Null;
+                        dispatched = false;
+                    }
+                    "state"
+                        if data["state"] == "starting_turn" && data["request_id"].is_string() =>
+                    {
+                        dispatched = true;
+                    }
+                    "native_record" => {
+                        let harness = current
+                            .ok_or_else(|| io::Error::other("native record has no session"))?
+                            .harness;
+                        cursor = runtime::checkpoint(harness, &cursor, data, native.as_deref())?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let now = now_ms();
+        let base = self.journal.last();
+        let mut records = Vec::with_capacity(items.len());
+        let mut encoded = Vec::with_capacity(items.len());
+        for (i, (kind, data, native)) in items.into_iter().enumerate() {
+            let record = Record {
+                sequence: base + 1 + i as u64,
+                session_id: session.into(),
+                kind: kind.into(),
+                timestamp_ms: Some(now),
+                data,
+                native,
+            };
+            encoded.push(serde_json::to_vec(&record)?);
+            records.push(record);
+        }
+        let mut idx = 0;
+        let mut last_applied = None;
+        let all_slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        let mut pending = records.into_iter();
+        while idx < all_slices.len() {
+            let take = self.journal.chunk_len(&all_slices[idx..]);
+            let end = idx + take;
+            if let Err(error) = self.journal.append_batch(&all_slices[idx..end]) {
+                if let Some(seq) = last_applied {
+                    self.changed.send_replace(seq);
+                }
+                return Err(io::Error::new(error.kind(), Unwritten(error)));
+            }
+            for record in pending.by_ref().take(take) {
+                if let Err(error) = self.apply(&record) {
+                    self.journal.disable_writes();
+                    if let Some(seq) = last_applied {
+                        self.changed.send_replace(seq);
+                    }
+                    return Err(error);
+                }
+                if record.kind != "parent_report" && record.kind != "push_report" {
+                    self.loud = record.sequence;
+                }
+                last_applied = Some(record.sequence);
+                applied.push(record);
+            }
+            if let Some(seq) = last_applied
+                && seq >= self.snapshot_at + SNAPSHOT_EVERY
+            {
+                self.snapshot(seq, false);
+            }
+            idx = end;
+        }
+        if let Some(seq) = last_applied {
+            self.changed.send_replace(seq);
+        }
+        Ok(())
+    }
+}
+
+/// The tool a Codex `item/started` frame starts (#4402): its command or tool name, else its type; none for a message.
+fn codex_tool(native: Option<&str>) -> Option<String> {
+    let frame: Value = serde_json::from_str(native?).ok()?;
+    let item = &frame["params"]["item"];
+    let kind = item["type"].as_str()?;
+    let tools = [
+        "commandExecution",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "collabAgentToolCall",
+        "fileChange",
+        "webSearch",
+        "imageView",
+    ];
+    tools.contains(&kind).then_some(())?;
+    let name = item["command"].as_str().or(item["tool"].as_str());
+    Some(name.unwrap_or(kind).to_owned())
 }
 
 #[cfg(test)]
@@ -1032,6 +1521,37 @@ mod tests {
                 "child_start_state",
                 json!({"request_id":"r1","child":"thr_one","done":true}),
             ),
+            // #2908: a start refused only for now, after it named its child, and one refused for good.
+            ("child_start", json!({"request_id":"r3","body":{}})),
+            (
+                "child_start_state",
+                json!({"request_id":"r3","child":"thr_3"}),
+            ),
+            (
+                "child_state",
+                json!({"child":"thr_3","state":"error","refused":"r3"}),
+            ),
+            (
+                "child_start_state",
+                json!({"request_id":"r3","error":"capped","again":true}),
+            ),
+            ("child_start", json!({"request_id":"r4","body":{}})),
+            ("child_start_state", json!({"request_id":"r4","error":"no"})),
+            // One like r3 whose child then reported a failed turn: it really ran.
+            ("child_start", json!({"request_id":"r5","body":{}})),
+            (
+                "child_start_state",
+                json!({"request_id":"r5","child":"thr_5"}),
+            ),
+            (
+                "child_state",
+                json!({"child":"thr_5","state":"error","refused":"r5"}),
+            ),
+            (
+                "child_start_state",
+                json!({"request_id":"r5","error":"capped","again":true}),
+            ),
+            ("child_state", json!({"child":"thr_5","state":"error"})),
         ] {
             local.append("a", kind, data, None).unwrap();
         }
@@ -1041,6 +1561,19 @@ mod tests {
         // A settled start keeps who it started, not its request; an unsettled one keeps its request to repeat.
         assert!(a.child_starts["r1"].body.is_null() && a.started.contains("thr_one"));
         assert_eq!(a.child_starts["r2"].body["prompt"], "two");
+        // A same-ID spawn starts the one refused for now over, as the same child; the other stays refused.
+        for request in ["r3", "r4", "r5"] {
+            let again = json!({"request_id":request,"body":{"prompt":"again"}});
+            local.append("a", "child_start", again, None).unwrap();
+        }
+        let a = &local.sessions["a"];
+        let (r3, r4) = (&a.child_starts["r3"], &a.child_starts["r4"]);
+        assert!(r3.error.is_none() && r3.body["prompt"] == "again");
+        assert_eq!((r3.child.as_deref(), r3.reopened), (Some("thr_3"), 1));
+        assert_eq!(a.child_states["thr_3"], "starting");
+        // r5 starts over too, but its child's own report stays.
+        assert!(a.child_starts["r5"].error.is_none() && a.child_states["thr_5"] == "error");
+        assert!(r4.error.is_some() && r4.body.is_null());
         local
             .append("a", "archive", json!({"archived":true}), None)
             .unwrap();
@@ -1212,6 +1745,73 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_full_disk_during_native_recovery_fails_the_start_and_loses_nothing() {
+        use super::super::outbox::tests::FULL_WRITES;
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-native-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"claude-code"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let prompt = json!({"request_id":"p1","command":"prompt","state":"accepted","input":{}});
+        local.append("s", "receipt", prompt, None).unwrap();
+        local.save_snapshot();
+        let last = local.journal.last();
+        let session = local.sessions["s"].clone();
+        assert!(session.can_resume() && session.queue == ["p1"]);
+        // The freed snapshot is smaller than the record, so its retry fails too (#4442).
+        FULL_WRITES.set(2);
+        let line = "x".repeat(64 << 10);
+        let error = (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"offset":0}),
+                native: Some(line),
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!((FULL_WRITES.get(), local.journal.last()), (0, last));
+        drop(local);
+        let mut local = Local::open(&dir).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state != SessionState::ProcessLost && s.queue == ["p1"]);
+        assert_eq!(s.receipts["p1"].state, "accepted");
+        // History that can't be read still loses the conversation and fails its queued prompt.
+        let session = s.clone();
+        (local.recover_native(&session, |_| Err(io::ErrorKind::NotFound.into()))).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state == SessionState::ProcessLost && s.queue.is_empty());
+        assert_eq!(s.receipts["p1"].state, "failed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pi_entry_without_an_id_still_loses_only_its_own_conversation() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-pi-no-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"pi"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let session = local.sessions["s"].clone();
+        // Its cursor check refuses it before any journal write: the history's fault, so the start goes on.
+        (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"harness":"pi","cursor":{"entry":""}}),
+                native: Some("{}\n".into()),
+            })
+        }))
+        .unwrap();
+        assert_eq!(local.sessions["s"].state, SessionState::ProcessLost);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Today's answers for every state and the side fields they combine with. A type change must keep each one.
     #[test]
     fn a_model_pick_survives_a_restart_and_resumes_on_its_model_and_effort() {
@@ -1303,5 +1903,195 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(actual, expected, "\n{actual}\n");
+    }
+
+    #[test]
+    fn batch_crossing_snapshot_boundary_replays_cleanly_and_reports_partial_prefix() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-snap-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local.journal.set_wal(true);
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "s",
+                "native_identity",
+                json!({"id":"native","path":"/native.jsonl"}),
+                None,
+            )
+            .unwrap();
+        // Fast-forward just short of SNAPSHOT_EVERY in WAL chunks so the next batch straddles 20,000.
+        let fill: Vec<_> = (0..19_993).map(|_| ("tick", json!({}), None)).collect();
+        local.append_batch("s", fill, &mut Vec::new()).unwrap();
+        let line = "{\"x\":1}\n";
+        let step = line.len() as u64;
+        let native_batch: Vec<_> = (0u64..10)
+            .map(|i| {
+                (
+                    "native_record",
+                    json!({"offset": i * step}),
+                    Some(line.to_owned()),
+                )
+            })
+            .collect();
+        let mut applied = Vec::new();
+        local.append_batch("s", native_batch, &mut applied).unwrap();
+        assert_eq!(applied.len(), 10);
+        assert_eq!(local.snapshot_at, local.journal.last());
+        drop(local);
+
+        // Reopening from the snapshot must preserve exact cursor/offset and accept the next native_record.
+        let mut reopened = Local::open(&dir).unwrap();
+        assert_eq!(reopened.snapshot_at, reopened.journal.last());
+        assert_eq!(reopened.sessions["s"].native_offset, 10 * step);
+        reopened
+            .append(
+                "s",
+                "native_record",
+                json!({"offset": 10 * step}),
+                Some(line.to_owned()),
+            )
+            .unwrap();
+
+        // A multi-chunk batch that fails on chunk 2 still returns chunk 1's applied records in `applied`.
+        reopened.journal.started();
+        reopened.journal.set_wal(false);
+        let second_file = dir.join(format!("{:020}.record", reopened.journal.last() + 2));
+        fs::create_dir(&second_file).unwrap();
+        let mut partial = Vec::new();
+        let err = reopened.append_batch(
+            "s",
+            vec![("usage", json!({}), None), ("tick", json!({}), None)],
+            &mut partial,
+        );
+        assert!(err.is_err());
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].kind, "usage");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_validates_native_identity_transitions_and_locks_on_apply_error() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-batch-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        let line = "{\"x\":1}\n";
+        let step = line.len() as u64;
+        local
+            .append("s", "native_identity", json!({"id":"n1","path":"/1"}), None)
+            .unwrap();
+        local
+            .append("s", "native_record", json!({"offset":0}), Some(line.into()))
+            .unwrap();
+
+        // Identity reset inside a batch must reject a stale pre-reset offset before writing to disk.
+        let before = local.journal.last();
+        let stale = local.append_batch(
+            "s",
+            vec![
+                ("native_identity", json!({"id":"n2","path":"/2"}), None),
+                ("native_record", json!({"offset":step}), Some(line.into())),
+            ],
+            &mut Vec::new(),
+        );
+        assert!(stale.is_err());
+        assert_eq!(local.journal.last(), before);
+        assert!(local.journal.writable());
+
+        // Matching reset offset 0 after identity change succeeds and replays cleanly.
+        let mut applied = Vec::new();
+        local
+            .append_batch(
+                "s",
+                vec![
+                    ("native_identity", json!({"id":"n2","path":"/2"}), None),
+                    ("native_record", json!({"offset":0}), Some(line.into())),
+                ],
+                &mut applied,
+            )
+            .unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(local.sessions["s"].native_id.as_deref(), Some("n2"));
+        assert_eq!(local.sessions["s"].native_offset, step);
+
+        // After a turn is dispatched, an unreplaced identity change fails before writing.
+        local
+            .append(
+                "s",
+                "state",
+                json!({"state":"starting_turn","request_id":"p1"}),
+                None,
+            )
+            .unwrap();
+        let before = local.journal.last();
+        assert!(
+            local
+                .append_batch(
+                    "s",
+                    vec![("native_identity", json!({"id":"n3","path":"/3"}), None)],
+                    &mut Vec::new(),
+                )
+                .is_err()
+        );
+        assert_eq!(local.journal.last(), before);
+        assert!(local.journal.writable());
+
+        // An unexpected apply() error after durable disk persistence locks the journal against further writes.
+        assert!(local.append("s", "receipt", json!({}), None).is_err());
+        assert!(!local.journal.writable());
+        assert!(local.append("s", "tick", json!({}), None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn last_prompt_error_clears_when_a_new_turn_starts() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-err-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"p1","command":"prompt","state":"failed","input":{"text":"hi"},"error":"usage limit"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            local.sessions["s"].last_prompt_error.as_deref(),
+            Some("usage limit")
+        );
+        local
+            .append(
+                "s",
+                "state",
+                json!({"state":"starting_turn","request_id":"p2"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(local.sessions["s"].last_prompt_error, None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

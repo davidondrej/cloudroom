@@ -1,5 +1,21 @@
-import { cloudHarness, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
-import { antigravityCloudModels, useAntigravityCloud } from "@/lib/antigravity-cloud";
+import { DSH } from "@cloudroom/domain";
+import { useQuery } from "@tanstack/react-query";
+import { cloudModelOptions } from "@/cloud/cloud-api";
+import { macIsOff } from "@/cloud/cloud-mode";
+import { isPhoneApp } from "@/cloud/phone-relay";
+import { useClaudeConnection } from "@/components/ClaudeConnection";
+import {
+  cloudCanRunHarness,
+  cloudHarness,
+  useCloudroomAccount,
+  useCloudroomConnection,
+} from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/net/sdk";
+import {
+  antigravityCloudModels,
+  antigravityCloudState,
+  useAntigravityCloud,
+} from "@/lib/antigravity-cloud";
 import {
   useCallback,
   useEffect,
@@ -17,6 +33,7 @@ import type {
   ReasoningLevel,
   ServiceTier,
 } from "@cloudroom/domain";
+import { reasoningLevelSchema } from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -35,10 +52,13 @@ import {
   encodeProviderValue,
   parseEnvironmentValue,
 } from "@/components/pickers/environment-picker-value";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { useRootComposeReuseEnvironment } from "@/lib/root-compose-selection";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import { notOffered } from "@/lib/native-app";
+import {
+  PERMISSION_MODE_OPTIONS,
+  fastServiceTierLabel,
+} from "@/lib/composer/labels";
+import { useRootComposeReuseEnvironment } from "@/lib/composer/new-thread";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
@@ -48,7 +68,8 @@ import {
   useKnownProviderModelCatalogScope,
   useSystemProviderStates,
   useSystemConfig,
-  useSystemExecutionOptions,
+  usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "./queries/system-queries";
 import {
   usePromptBoxEnvironmentPreference,
@@ -82,6 +103,7 @@ export { formatModelLabel, resolvePermissionModeSelection };
 
 const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const EMPTY_COMPOSER_ACTIONS: ProviderComposerAction[] = [];
+const NO_HIDDEN_PROVIDER_IDS: readonly string[] = [];
 
 const DEFAULT_SUPPORTED_PERMISSION_MODES: readonly PermissionMode[] = ["full"];
 
@@ -112,7 +134,7 @@ type ProviderModelReasoningSelectionSetter = (
 ) => void;
 
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
-  executionOptionsRouting: SystemExecutionOptionsQuery;
+  executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
@@ -126,6 +148,8 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   serviceTier: ServiceTier | undefined;
   setServiceTier: ServiceTierSelectionSetter;
   reasoningLevel: ReasoningLevel;
+  /** The pick is the self-hosted Core's own Pi model with an untouched effort: start without one. */
+  reasoningLevelIsModelDefault: boolean;
   setReasoningLevel: ReasoningLevelSelectionSetter;
   permissionMode: PermissionMode;
   setPermissionMode: PermissionModeSelectionSetter;
@@ -133,6 +157,7 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   setEnvironmentSelectionValue: StringSelectionSetter;
   clearReuseEnvironment: ClearSelectionHandler;
   activeModel: AvailableModel | undefined;
+  catalogModels: readonly AvailableModel[];
   modelOptions: ModelPickerOption[];
   moreModelOptions: ModelPickerOption[];
   isLoadingModels: boolean;
@@ -191,7 +216,49 @@ const NO_MODEL_LOAD_ERROR: SystemExecutionOptionsModelLoadError | null = null;
 
 type InitialReadyProviderResolution =
   | { status: "unresolved" }
-  | { status: "resolved"; providerId: string | null };
+  | { status: "resolved"; target: "cloud" | "local"; providerId: string | null };
+
+const DEFINITELY_NOT_READY_STATUSES = new Set([
+  "not_installed",
+  "unauthenticated",
+  "expired",
+]);
+
+/** Fallback order when no provider is saved (ADR 20261219-112000):
+ *  Claude (if ready) -> Codex (if ready) -> Cloudroom Agent (only when Claude is definitely not ready).
+ *  Unknown or missing Claude status never falls back to Cloudroom Agent. */
+export function selectPreferredReadyProvider({
+  providers,
+  visibleProvider,
+}: {
+  providers: readonly { providerId: string; status: string }[];
+  visibleProvider: (id: string | null | undefined) => string;
+}): string | undefined {
+  const ready = providers.filter(
+    (provider) =>
+      provider.status === "ready" &&
+      provider.providerId !== "uncensored" &&
+      visibleProvider(provider.providerId) !== "",
+  );
+  if (ready.some((provider) => provider.providerId === "claude-code")) {
+    return "claude-code";
+  }
+  const claude = providers.find((provider) => provider.providerId === "claude-code");
+  if (claude !== undefined && !DEFINITELY_NOT_READY_STATUSES.has(claude.status)) {
+    return undefined;
+  }
+  if (ready.some((provider) => provider.providerId === "codex")) {
+    return "codex";
+  }
+  if (
+    claude !== undefined &&
+    visibleProvider("cloudroom-agent") !== "" &&
+    providers.some((provider) => provider.providerId === "cloudroom-agent")
+  ) {
+    return "cloudroom-agent";
+  }
+  return ready[0]?.providerId;
+}
 
 const LEGACY_MANAGED_WORKTREE_VALUE = /^host:[^:]+:worktree$/;
 const LEGACY_HOST_LOCAL_VALUE = /^host:[^:]+:local$/;
@@ -213,6 +280,8 @@ export function sanitizeStoredEnvironmentValue(stored: string): string {
   if (parsed?.type === "reuse") return "";
   return migrated;
 }
+
+const EMPTY_THREAD_CREATION_OPTIONS: UsePromptModelReasoningOptions = {};
 
 export function useThreadCreationOptions(
   options: UseComponentLocalCreationOptions,
@@ -241,7 +310,7 @@ export function useThreadCreationOptions(
     resolveProviderRouting,
     resetKey,
     scope = "new-thread",
-  } = options ?? {};
+  } = options ?? EMPTY_THREAD_CREATION_OPTIONS;
   const { setValue: setStoredProviderId, value: storedProviderId } =
     usePromptBoxProviderPreference();
   const setStoredProviderModelReasoning =
@@ -273,10 +342,29 @@ export function useThreadCreationOptions(
   const [localProvidersUsingDefaults, setLocalProvidersUsingDefaults] =
     useState<ReadonlySet<string>>(() => new Set());
   const touchedThreadFieldsRef = useRef<Set<ThreadPromptField>>(new Set());
-  // Re-derives sources after a pick that changes no shown value, like Full over a stale Manual (#2166).
-  const [permissionPickCount, setPermissionPickCount] = useState(0);
+  const [touchedThreadFields, setTouchedThreadFields] = useState<
+    ReadonlySet<ThreadPromptField>
+  >(() => new Set());
+  const [threadResetKey, setThreadResetKey] = useState<
+    string | number | null | undefined
+  >(resetKey);
   const threadResetKeyRef = useRef<string | number | null | undefined>(
     resetKey,
+  );
+  const markTouchedFields = useCallback((...fields: ThreadPromptField[]) => {
+    let changed = false;
+    for (const field of fields) {
+      if (!touchedThreadFieldsRef.current.has(field)) {
+        touchedThreadFieldsRef.current.add(field);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setTouchedThreadFields(new Set(touchedThreadFieldsRef.current));
+    }
+  }, []);
+  const prevNextThreadSelectionsRef = useRef<ThreadPromptSelections | null>(
+    null,
   );
   const usesLocalThreadSelections = scope !== "new-thread";
   const usesStoredCreateSelections = scope === "new-thread";
@@ -303,30 +391,36 @@ export function useThreadCreationOptions(
     if (!usesLocalThreadSelections) {
       return nextThreadSelections;
     }
-    if (threadResetKeyRef.current !== resetKey) {
+    if (threadResetKey !== resetKey) {
       return nextThreadSelections;
     }
     return syncUntouchedThreadPromptSelections({
       currentSelections: threadSelections,
       nextSelections: nextThreadSelections,
-      touchedFields: touchedThreadFieldsRef.current,
+      touchedFields: touchedThreadFields,
     });
   }, [
     nextThreadSelections,
     resetKey,
+    threadResetKey,
     threadSelections,
+    touchedThreadFields,
     usesLocalThreadSelections,
   ]);
 
   const systemConfig = useSystemConfig();
   const hiddenProviderIds = usesStoredCreateSelections
-    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? [])
-    : [];
+    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? NO_HIDDEN_PROVIDER_IDS)
+    : NO_HIDDEN_PROVIDER_IDS;
   const visibleProvider = (id: string | null | undefined) =>
-    id && !hiddenProviderIds.includes(id) ? id : "";
+    id && !notOffered(id) && !hiddenProviderIds.includes(id) && (!macIsOff() || cloudCanRunHarness(id)) ? id : "";
+  const savedDefaultProviderId = usesStoredCreateSelections
+    ? visibleProvider(systemConfig.data?.generalSettings.defaultProviderId)
+    : "";
   const selectedProviderIdBeforeReadyFallback = usesStoredCreateSelections
     ? visibleProvider(storedProviderId) ||
-      visibleProvider(renderedThreadSelections.selectedProviderId)
+      visibleProvider(renderedThreadSelections.selectedProviderId) ||
+      savedDefaultProviderId
     : renderedThreadSelections.selectedProviderId;
   const rawPermissionMode = usesStoredCreateSelections
     ? storedPermissionMode || renderedThreadSelections.permissionMode
@@ -341,7 +435,8 @@ export function useThreadCreationOptions(
     selectedProviderIdBeforeReadyFallback,
   );
   const executionOptionsQueryEnabled = enabled;
-  const executionOptionsRouting = resolveProviderRouting
+  const cloudTarget = options?.cloud === true;
+  const computerRouting = resolveProviderRouting
     ? resolveProviderRouting(
         rawEnvironmentSelectionValue,
         selectedProviderIdBeforeReadyFallback,
@@ -355,84 +450,181 @@ export function useThreadCreationOptions(
           : { modelCatalogScope: knownModelCatalogScope }),
         scope,
       });
+  const phoneCloud = cloudTarget && isPhoneApp();
+  const executionOptionsRouting: ExecutionOptionsRouting = cloudTarget
+    ? { ...computerRouting, cloud: true }
+    : computerRouting;
+  const providerStatesRouting = executionOptionsRouting.environmentId
+    ? { environmentId: executionOptionsRouting.environmentId }
+    : executionOptionsRouting.hostId
+      ? { hostId: executionOptionsRouting.hostId }
+      : {};
   const canResolveReadyProvider =
     executionOptionsQueryEnabled &&
     scope === "new-thread" &&
     preferReadyProviderWhenUnset &&
     selectedProviderIdBeforeReadyFallback.length === 0;
+  const readyTarget = cloudTarget ? "cloud" : "local";
+  const hasLatchedReadyProvider =
+    initialReadyProvider.status === "resolved" &&
+    initialReadyProvider.target === readyTarget;
   const shouldResolveReadyProvider =
-    canResolveReadyProvider && initialReadyProvider.status === "unresolved";
+    canResolveReadyProvider && !hasLatchedReadyProvider;
+  const shouldResolveLocalReady = shouldResolveReadyProvider && !cloudTarget;
+  const shouldResolveCloudReady = shouldResolveReadyProvider && cloudTarget;
   const providerStatesQuery = useSystemProviderStates({
-    enabled: shouldResolveReadyProvider,
-    ...executionOptionsRouting,
+    enabled: shouldResolveLocalReady,
+    ...providerStatesRouting,
     poll: false,
   });
-  const queriedReadyProviderId = shouldResolveReadyProvider
-    ? providerStatesQuery.data?.providers.find(
-        (provider) =>
-          provider.status === "ready" &&
-          visibleProvider(provider.providerId) !== "",
-      )?.providerId
+  const cloudAccountForReady = useCloudroomAccount(shouldResolveCloudReady);
+  const cloudAccountId = cloudAccountForReady.data?.account?.id;
+  const cloudSignedIn = Boolean(
+    cloudAccountForReady.data?.ready &&
+      (cloudAccountId || cloudAccountForReady.data?.selfHosted),
+  );
+  const cloudClaudeReadyQuery = useClaudeConnection(
+    { target: "cloud" },
+    shouldResolveCloudReady && cloudSignedIn,
+    true,
+  );
+  const cloudClaudeState = cloudClaudeReadyQuery.data?.state;
+  const cloudClaudeDefinitelyNotReady =
+    cloudClaudeState === "missing" || cloudClaudeState === "expired";
+  const cloudCodexReadyQuery = useQuery({
+    queryKey: ["cloudroom-codex-auth", cloudAccountId],
+    enabled:
+      shouldResolveCloudReady &&
+      cloudSignedIn &&
+      cloudClaudeReadyQuery.isSuccess &&
+      cloudClaudeDefinitelyNotReady,
+    queryFn: ({ signal }) => sdk.cloudroom.codexAuth(signal),
+    retry: false,
+  });
+  // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
+  // never auto-select it without passing UncensoredGateDialog.
+  // Claude (ready) -> Codex (ready) -> Cloudroom Agent (ADR 20261219-112000).
+  const localQueriedReadyProviderId = shouldResolveLocalReady
+    ? selectPreferredReadyProvider({
+        providers: providerStatesQuery.data?.providers ?? [],
+        visibleProvider,
+      })
     : undefined;
-  const readyProviderId =
-    initialReadyProvider.status === "resolved"
-      ? (initialReadyProvider.providerId ?? undefined)
-      : queriedReadyProviderId;
+  const cloudReadySettled =
+    shouldResolveCloudReady &&
+    cloudAccountForReady.isSuccess &&
+    (!cloudSignedIn ||
+      cloudClaudeState === "connected" ||
+      (cloudClaudeDefinitelyNotReady && cloudCodexReadyQuery.isSuccess));
+  const cloudQueriedReadyProviderId = cloudReadySettled
+    ? cloudClaudeState === "connected" &&
+      visibleProvider("claude-code") !== ""
+      ? "claude-code"
+      : cloudCodexReadyQuery.data?.state === "connected" &&
+          visibleProvider("codex") !== ""
+        ? "codex"
+        : visibleProvider("cloudroom-agent") || undefined
+    : undefined;
+  const queriedReadyProviderId = cloudTarget
+    ? cloudQueriedReadyProviderId
+    : localQueriedReadyProviderId;
+  // Only latch once readiness returned a definite provider choice; never lock onto unknown/empty/disconnected probes.
+  const readyQuerySucceeded = cloudTarget
+    ? cloudReadySettled && cloudQueriedReadyProviderId !== undefined
+    : shouldResolveLocalReady &&
+      providerStatesQuery.isSuccess &&
+      localQueriedReadyProviderId !== undefined;
+  const readyProviderId = hasLatchedReadyProvider
+    ? (initialReadyProvider.providerId ?? undefined)
+    : queriedReadyProviderId;
   useEffect(() => {
-    if (!shouldResolveReadyProvider || providerStatesQuery.isPending) {
+    if (!shouldResolveReadyProvider || !readyQuerySucceeded) {
       return;
     }
     setInitialReadyProvider((current) =>
-      current.status === "resolved"
+      current.status === "resolved" && current.target === readyTarget
         ? current
         : {
             status: "resolved",
+            target: readyTarget,
             providerId: queriedReadyProviderId ?? null,
           },
     );
   }, [
-    providerStatesQuery.isPending,
     queriedReadyProviderId,
+    readyQuerySucceeded,
+    readyTarget,
     shouldResolveReadyProvider,
   ]);
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
-  const executionOptionsProviderId = executionOptionsQueryEnabled
-    ? rawSelectedProviderId || undefined
-    : undefined;
-  const cloudStatus = useCloudroomConnection(options?.cloud === true && rawSelectedProviderId === "acp-antigravity");
-  const agyProfile = options?.cloud ? cloudHarness(cloudStatus.data, "acp-antigravity") : undefined;
-  const agySelected = !!agyProfile && rawSelectedProviderId === "acp-antigravity";
-  const executionOptionsQuery = useSystemExecutionOptions({
+  const executionOptionsProviderId = rawSelectedProviderId || undefined;
+  const cloudCatalogProviderId =
+    cloudTarget &&
+    (rawSelectedProviderId === "acp-antigravity" ||
+      rawSelectedProviderId === "acp-hermes-agent" ||
+      rawSelectedProviderId === "pi")
+      ? rawSelectedProviderId
+      : undefined;
+  const cloudStatus = useCloudroomConnection(
+    executionOptionsQueryEnabled && cloudCatalogProviderId !== undefined,
+  );
+  const cloudProfile = cloudHarness(cloudStatus.data, cloudCatalogProviderId);
+  const agySelected = !!cloudProfile && cloudCatalogProviderId === "acp-antigravity";
+  const executionOptionsQuery = usePickerExecutionOptions({
     enabled: executionOptionsQueryEnabled,
     ...executionOptionsRouting,
+    // Hermes keeps its id: the Mac lists an uninstalled Hermes only when asked for it by name.
     providerId: agySelected ? undefined : executionOptionsProviderId,
   });
-  const hostsQuery = useHosts();
-  const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
-  const selfHostedModels = cloudStatus.data?.selfHosted ? agyProfile?.models : undefined;
+  const hostsQuery = useHosts({ enabled: executionOptionsQueryEnabled });
+  const listedProviders = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
+  // A computer leaves out the harnesses the user removed; Cloud doesn't know them.
+  const providers = useMemo(() => {
+    const removed = phoneCloud ? systemConfig.data?.generalSettings.hiddenProviderIds : undefined;
+    return removed?.length ? listedProviders.filter(({ id }) => id === rawSelectedProviderId || !removed.includes(id)) : listedProviders;
+  }, [listedProviders, phoneCloud, rawSelectedProviderId, systemConfig.data]);
+  // Managed sandboxes bundle Hermes. Keep the local catalog when installed, including local-only models.
+  const hermesSelected = cloudCatalogProviderId === "acp-hermes-agent";
+  const hermesProfile = cloudHarness(cloudStatus.data, "acp-hermes-agent");
+  const localError = executionOptionsQuery.data?.modelLoadError;
+  const hermesMissing = localError?.providerId === "acp-hermes-agent" && localError.code === "missing_executable";
+  const preferLocalHermes = hermesSelected && !cloudStatus.data?.selfHosted && !hermesMissing;
+  const hermesModels = useMemo(() => {
+    if (!cloudTarget || preferLocalHermes) return;
+    if (hermesProfile?.models?.length) return cloudModelOptions(hermesProfile.models, "medium");
+    // Before the first sandbox reports its catalog, Core can run its configured default.
+    const levels = hermesProfile?.reasoning_levels;
+    return cloudModelOptions([{ model: "default", reasoning_levels: levels?.length ? levels : ["medium"] }], "medium");
+  }, [cloudTarget, preferLocalHermes, hermesProfile]);
+  const selfHostedModels = cloudStatus.data?.selfHosted ? cloudProfile?.models : undefined;
   const agyAuth = useAntigravityCloud(agySelected && !selfHostedModels);
-  const agyModels = useMemo(() => antigravityCloudModels(selfHostedModels
-    ? selfHostedModels.map(m => [m.model, m.model, m.reasoning_levels.join(","), m.reasoning_levels[0] ?? "none"].join("\t")).join("\n")
-    : agyAuth.data?.catalog ?? ""), [agyAuth.data?.catalog, selfHostedModels]);
-  const isLoadingModels = agySelected ? agyAuth.isLoading :
-    executionOptionsQueryEnabled &&
-    (executionOptionsQuery.isLoading ||
-      (executionOptionsQuery.isPlaceholderData &&
-        (executionOptionsQuery.data?.models.length ?? 0) === 0));
-  const modelLoadError = agySelected ? null :
-    executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
-  const modelLoadFailed = agySelected ? agyAuth.isError :
-    executionOptionsQuery.isError || modelLoadError !== null;
-  const modelCatalogIsVerified = agySelected ? (selfHostedModels !== undefined || agyAuth.data !== undefined) :
-    executionOptionsQuery.data !== undefined &&
-    !executionOptionsQuery.isPlaceholderData &&
-    !executionOptionsQuery.isError &&
-    modelLoadError === null;
-  const permissionModeIsVerified =
-    executionOptionsQuery.data !== undefined &&
-    !executionOptionsQuery.isPlaceholderData &&
-    !executionOptionsQuery.isError;
+  const agyCloudState =
+    agySelected && !selfHostedModels
+      ? antigravityCloudState(cloudStatus, agyAuth)
+      : null;
+  const cloudModels = useMemo(() => {
+    if (cloudTarget && rawSelectedProviderId === DSH.providerId) return DSH.cloudModels;
+    if (!agySelected) return hermesSelected ? hermesModels : undefined;
+    if (selfHostedModels) return cloudModelOptions(selfHostedModels);
+    const saved = antigravityCloudModels(agyAuth.data?.catalog ?? "");
+    // Core asks the signed-in CLI for models released since this login's last refresh.
+    return agyAuth.data?.connected ? cloudModelOptions(cloudProfile?.models ?? [], "high", saved) : saved;
+  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels, rawSelectedProviderId, cloudTarget]);
+  const isLoadingModels = cloudModels
+    ? agySelected && (agyAuth.isLoading || agyCloudState === "checking")
+    : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
+      (executionOptionsQueryEnabled && executionOptionsQuery.isLoading);
+  const agyCloudFailed = agySelected && (agyAuth.isError || agyCloudState === "unavailable");
+  const modelLoadError = cloudModels
+    ? agyCloudFailed && cloudCatalogProviderId
+      ? { providerId: cloudCatalogProviderId, code: "failed" as const }
+      : null
+    : localError ?? NO_MODEL_LOAD_ERROR;
+  const modelLoadFailed = modelLoadError !== null || (!cloudModels && executionOptionsQuery.isError);
+  const modelCatalogIsVerified = cloudModels
+    ? !agySelected || selfHostedModels !== undefined || agyAuth.data !== undefined
+    : executionOptionsQuery.isVerified && modelLoadError === null;
   const hasMultipleProviders = providers.length >= 2;
 
   const effectiveProviderId = useMemo(() => {
@@ -442,9 +634,47 @@ export function useThreadCreationOptions(
     ) {
       return rawSelectedProviderId;
     }
-    return providers[0]?.id ?? "";
+    return (
+      providers.find((provider) => provider.id !== "uncensored")?.id ??
+      providers[0]?.id ??
+      ""
+    );
   }, [providers, rawSelectedProviderId]);
 
+  // A self-hosted Core runs its configured Pi provider and model, so it comes first. The PC's Pi models stay listed:
+  // copying logins (ADR 0130) can make them work there too. Without the PC's levels for it, the Core's Pi levels are
+  // offered, and an untouched effort starts on the model's own default: no one level works for every Pi model.
+  const piCoreModel =
+    cloudCatalogProviderId === "pi" &&
+    effectiveProviderId === "pi" &&
+    cloudStatus.data?.selfHosted === true &&
+    cloudProfile?.provider &&
+    cloudProfile.model
+      ? `${cloudProfile.provider}/${cloudProfile.model}`
+      : undefined;
+  const pcModels = executionOptionsQuery.data?.models;
+  const piCoreLevels =
+    cloudProfile?.reasoning_levels.filter(
+      (level) => reasoningLevelSchema.safeParse(level).success,
+    ).join(",") || "none";
+  const piCoreOnly =
+    !!piCoreModel && !pcModels?.some((model) => model.model === piCoreModel);
+  const hostModels = useMemo(() => {
+    if (!piCoreModel || !pcModels) return pcModels;
+    const own =
+      pcModels.find((model) => model.model === piCoreModel) ??
+      antigravityCloudModels(
+        `${piCoreModel}\t${piCoreModel}\t${piCoreLevels}\tnone`,
+        "medium",
+      )[0];
+    const rest = pcModels
+      .filter((model) => model.model !== piCoreModel)
+      .map((model) => ({ ...model, isDefault: false }));
+    return own ? [{ ...own, isDefault: true }, ...rest] : pcModels;
+  }, [pcModels, piCoreLevels, piCoreModel]);
+  // A pick of the Core-only model and its effort live here, not in the Pi preferences Local threads share.
+  const [corePicked, setCorePicked] = useState(false);
+  const [coreReasoning, setCoreReasoning] = useState<ReasoningLevel>();
   const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
     usePromptBoxModelPreference(effectiveProviderId);
   const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
@@ -455,7 +685,8 @@ export function useThreadCreationOptions(
     effectiveProviderId.length > 0 &&
     effectiveProviderId === renderedThreadSelections.selectedProviderId;
   const rawSelectedModel = usesStoredCreateSelections
-    ? storedSelectedModel ||
+    ? (corePicked && piCoreOnly && piCoreModel) ||
+      storedSelectedModel ||
       (effectiveProviderMatchesInitialProvider
         ? renderedThreadSelections.selectedModel
         : "")
@@ -468,7 +699,9 @@ export function useThreadCreationOptions(
     : renderedThreadSelections.serviceTier;
   const preferredReasoningLevel: ReasoningLevel | undefined =
     usesStoredCreateSelections
-      ? storedReasoningLevel ||
+      ? piCoreOnly && (!rawSelectedModel || rawSelectedModel === piCoreModel)
+        ? coreReasoning
+        : storedReasoningLevel ||
         (effectiveProviderMatchesInitialProvider
           ? initialReasoningLevel
           : undefined)
@@ -481,29 +714,39 @@ export function useThreadCreationOptions(
     [effectiveProviderId, providers],
   );
 
+  const agyCloudSignedOut = agyCloudState === "signed_out";
   const providerOptions = useMemo(
     (): ProviderPickerOption[] =>
-      providers.map((p) => ({
-        value: p.id,
-        label: p.displayName,
-        icon: getProviderIconInfo("agent", p.id, p)?.icon,
-        ...(p.strings?.brandPrefix === undefined
-          ? {}
-          : { brandPrefix: p.strings.brandPrefix }),
-        ...(p.strings?.planModeCopy === undefined
-          ? {}
-          : { planModeCopy: p.strings.planModeCopy }),
-        ...(p.strings?.installUrl === undefined
-          ? {}
-          : { installUrl: p.strings.installUrl }),
-        ...(p.strings?.signInCommand === undefined
-          ? {}
-          : { signInCommand: p.strings.signInCommand }),
-        ...(p.strings?.signInHint === undefined
-          ? {}
-          : { signInHint: p.strings.signInHint }),
-      })),
-    [providers],
+      providers.map((p) => {
+        // Cloud Antigravity signs in via Cloud Google/API-key flow, never the local CLI (`agy acp --login`).
+        const cloudAgy = cloudTarget && p.id === "acp-antigravity";
+        return {
+          value: p.id,
+          label: p.displayName,
+          icon: getProviderIconInfo("agent", p.id, p)?.icon,
+          ...(p.strings?.brandPrefix === undefined
+            ? {}
+            : { brandPrefix: p.strings.brandPrefix }),
+          ...(p.strings?.planModeCopy === undefined
+            ? {}
+            : { planModeCopy: p.strings.planModeCopy }),
+          ...(p.strings?.installUrl === undefined
+            ? {}
+            : { installUrl: p.strings.installUrl }),
+          ...(cloudAgy || p.strings?.signInCommand === undefined
+            ? {}
+            : { signInCommand: p.strings.signInCommand }),
+          ...(cloudAgy || p.strings?.signInHint === undefined
+            ? {}
+            : { signInHint: p.strings.signInHint }),
+          ...(cloudAgy && agyCloudSignedOut ? { cloudSignIn: true } : {}),
+          ...(p.id === DSH.providerId && cloudTarget ? { cloudFallbackModels: DSH.cloudModels } : {}),
+          ...(p.id === "acp-hermes-agent" && hermesModels
+            ? { cloudFallbackModels: hermesModels }
+            : {}),
+        };
+      }),
+    [agyCloudSignedOut, cloudTarget, providers, hermesModels],
   );
 
   const activeProviderCapabilities = selectedProviderInfo?.capabilities;
@@ -532,11 +775,8 @@ export function useThreadCreationOptions(
     hostsQuery.data,
     systemConfig.data?.primaryHostId,
   ]);
-  const routedCeiling = executionOptionsQuery.isPlaceholderData
-    ? undefined
-    : executionOptionsQuery.data?.permissionCeiling;
   const permissionCeiling: PermissionMode =
-    routedCeiling ?? routedHostCeiling ?? "full";
+    executionOptionsQuery.permissionCeiling ?? routedHostCeiling ?? "full";
   const allowedPermissionModes = useMemo(
     () =>
       permissionModes.filter(
@@ -571,6 +811,14 @@ export function useThreadCreationOptions(
   }, [providers]);
   const serviceTierFastLabel = fastServiceTierLabel(selectedProviderInfo);
 
+  const catalogModels = useMemo(
+    () => [
+      ...(cloudModels ?? hostModels ?? []),
+      ...(cloudModels ? [] : (executionOptionsQuery.data?.selectedOnlyModels ?? [])),
+    ],
+    [cloudModels, hostModels, executionOptionsQuery.data?.selectedOnlyModels],
+  );
+
   const {
     selectedModel,
     activeModel,
@@ -578,22 +826,21 @@ export function useThreadCreationOptions(
     moreModelOptions,
     reasoningLevel,
     reasoningOptions,
-    isUnavailableModelRecovery,
   } = useMemo(
     () =>
       resolveModelCatalogSelection({
-        models: agySelected ? agyModels : executionOptionsQuery.data?.models ?? [],
+        models: cloudModels ?? hostModels ?? [],
         selectedOnlyModels:
-          agySelected ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
-        selectedModel: agySelected && agyModels.length === 0 ? "" : rawSelectedModel,
+          cloudModels ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
+        selectedModel: rawSelectedModel,
         preferredReasoningLevel,
         provider: selectedProviderInfo,
-        catalogIsVerified: modelCatalogIsVerified,
+        includeUnlisted: modelCatalogIsVerified,
         formatModelLabel,
       }),
     [
-      agySelected, agyModels,
-      executionOptionsQuery.data?.models,
+      cloudModels,
+      hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
       modelCatalogIsVerified,
       preferredReasoningLevel,
@@ -601,6 +848,11 @@ export function useThreadCreationOptions(
       selectedProviderInfo,
     ],
   );
+  // The Core-only Pi model is never saved as the Pi model or effort Local threads remember.
+  const coreOnlySelected = piCoreOnly && selectedModel === piCoreModel;
+  // Pi picks its own effort when none is sent: `none` (Pi's `off`) fails on reasoning-only models.
+  const reasoningLevelIsModelDefault =
+    usesStoredCreateSelections && coreOnlySelected && coreReasoning === undefined;
   const supportsUltraFast =
     supportsServiceTier &&
     activeModel?.serviceTiers?.includes("ultrafast") === true;
@@ -621,7 +873,7 @@ export function useThreadCreationOptions(
   });
   const environmentSelectionValue = rawEnvironmentSelectionValue;
   const touchedFieldsPendingReset =
-    usesLocalThreadSelections && threadResetKeyRef.current !== resetKey;
+    usesLocalThreadSelections && threadResetKey !== resetKey;
   const effectiveInitialProviderSource: ExecutionInputFieldSource | undefined =
     canResolveReadyProvider &&
     readyProviderId !== undefined &&
@@ -638,7 +890,6 @@ export function useThreadCreationOptions(
           reasoningLevel,
           permissionMode,
         },
-        forceExplicitModel: isUnavailableModelRecovery,
         initialProviderSource: effectiveInitialProviderSource,
         scope,
         storedValues: {
@@ -650,15 +901,12 @@ export function useThreadCreationOptions(
         },
         touchedFields: touchedFieldsPendingReset
           ? new Set<ThreadPromptField>()
-          : touchedThreadFieldsRef.current,
+          : touchedThreadFields,
       }),
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- permissionPickCount re-reads the touched-fields ref
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
-      isUnavailableModelRecovery,
       permissionMode,
-      permissionPickCount,
       reasoningLevel,
       scope,
       selectedModel,
@@ -669,26 +917,84 @@ export function useThreadCreationOptions(
       storedSelectedModel,
       storedServiceTier,
       touchedFieldsPendingReset,
+      touchedThreadFields,
     ],
   );
 
   const permissionModePicked = useMemo(
     () =>
       !touchedFieldsPendingReset &&
-      touchedThreadFieldsRef.current.has("permissionMode"),
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- permissionPickCount re-reads the touched-fields ref
-    [permissionPickCount, touchedFieldsPendingReset],
+      touchedThreadFields.has("permissionMode"),
+    [touchedFieldsPendingReset, touchedThreadFields],
   );
 
   useLayoutEffect(() => {
     if (!usesLocalThreadSelections) return;
     if (threadResetKeyRef.current !== resetKey) {
       threadResetKeyRef.current = resetKey;
+      setThreadResetKey(resetKey);
+      prevNextThreadSelectionsRef.current = nextThreadSelections;
       touchedThreadFieldsRef.current = new Set();
+      setTouchedThreadFields((current) =>
+        current.size === 0 ? current : new Set(),
+      );
       localProviderSelectionsRef.current = new Map();
       setLocalProvidersUsingDefaults(new Set());
       setThreadSelections(nextThreadSelections);
       return;
+    }
+    const prev = prevNextThreadSelectionsRef.current;
+    prevNextThreadSelectionsRef.current = nextThreadSelections;
+    let touchedChanged = false;
+    // A confirmed server-side change (e.g. Director modal, CLI, or another device) overrides prior composer picks.
+    if (prev !== null) {
+      if (
+        prev.selectedProviderId &&
+        nextThreadSelections.selectedProviderId &&
+        prev.selectedProviderId !== nextThreadSelections.selectedProviderId
+      ) {
+        touchedChanged =
+          touchedThreadFieldsRef.current.delete("selectedProviderId") ||
+          touchedChanged;
+        touchedChanged =
+          touchedThreadFieldsRef.current.delete("selectedModel") ||
+          touchedChanged;
+        touchedChanged =
+          touchedThreadFieldsRef.current.delete("reasoningLevel") ||
+          touchedChanged;
+        localProviderSelectionsRef.current.delete(
+          nextThreadSelections.selectedProviderId,
+        );
+        setLocalProvidersUsingDefaults((current) => {
+          if (!current.has(nextThreadSelections.selectedProviderId)) {
+            return current;
+          }
+          const next = new Set(current);
+          next.delete(nextThreadSelections.selectedProviderId);
+          return next;
+        });
+      }
+      if (
+        prev.selectedModel &&
+        nextThreadSelections.selectedModel &&
+        prev.selectedModel !== nextThreadSelections.selectedModel
+      ) {
+        touchedChanged =
+          touchedThreadFieldsRef.current.delete("selectedModel") ||
+          touchedChanged;
+      }
+      if (
+        prev.reasoningLevel &&
+        nextThreadSelections.reasoningLevel &&
+        prev.reasoningLevel !== nextThreadSelections.reasoningLevel
+      ) {
+        touchedChanged =
+          touchedThreadFieldsRef.current.delete("reasoningLevel") ||
+          touchedChanged;
+      }
+    }
+    if (touchedChanged) {
+      setTouchedThreadFields(new Set(touchedThreadFieldsRef.current));
     }
     setThreadSelections((currentSelections) =>
       syncUntouchedThreadPromptSelections({
@@ -701,9 +1007,9 @@ export function useThreadCreationOptions(
 
   const setSelectedProviderId = useCallback(
     (value: string) => {
-      touchedThreadFieldsRef.current.add("selectedProviderId");
       if (usesStoredCreateSelections) {
-        if (effectiveProviderId.length > 0) {
+        markTouchedFields("selectedProviderId");
+        if (effectiveProviderId.length > 0 && !coreOnlySelected) {
           setStoredSelectedModel(selectedModel);
           if (preferredReasoningLevel !== undefined)
             setStoredReasoningLevel(reasoningLevel);
@@ -711,10 +1017,19 @@ export function useThreadCreationOptions(
         setStoredProviderId(value);
         return;
       }
-      touchedThreadFieldsRef.current.add("selectedModel");
-      touchedThreadFieldsRef.current.add("reasoningLevel");
       if (value !== effectiveProviderId) {
-        touchedThreadFieldsRef.current.add("serviceTier");
+        markTouchedFields(
+          "selectedProviderId",
+          "selectedModel",
+          "reasoningLevel",
+          "serviceTier",
+        );
+      } else {
+        markTouchedFields(
+          "selectedProviderId",
+          "selectedModel",
+          "reasoningLevel",
+        );
       }
       if (effectiveProviderId.length > 0) {
         localProviderSelectionsRef.current.set(effectiveProviderId, {
@@ -749,11 +1064,13 @@ export function useThreadCreationOptions(
     [
       preferredReasoningLevel,
       effectiveProviderId,
+      coreOnlySelected,
       reasoningLevel,
       selectedModel,
       setStoredReasoningLevel,
       setStoredSelectedModel,
       setStoredProviderId,
+      markTouchedFields,
       rawServiceTier,
       usesStoredCreateSelections,
     ],
@@ -766,34 +1083,44 @@ export function useThreadCreationOptions(
       reasoningLevel: nextReasoningLevel,
       serviceTier: nextServiceTier,
     }: ProviderModelReasoningSelection) => {
-      touchedThreadFieldsRef.current.add("selectedProviderId");
-      touchedThreadFieldsRef.current.add("selectedModel");
+      const fields: ThreadPromptField[] = [
+        "selectedProviderId",
+        "selectedModel",
+      ];
       if (
         nextReasoningLevel !== undefined ||
         providerId !== effectiveProviderId
-      )
-        touchedThreadFieldsRef.current.add("reasoningLevel");
+      ) {
+        fields.push("reasoningLevel");
+      }
       if (
         nextServiceTier !== undefined ||
         (!usesStoredCreateSelections && effectiveProviderId !== providerId)
       ) {
-        touchedThreadFieldsRef.current.add("serviceTier");
+        fields.push("serviceTier");
       }
+      markTouchedFields(...fields);
       if (usesStoredCreateSelections) {
         if (
           effectiveProviderId.length > 0 &&
-          effectiveProviderId !== providerId
+          effectiveProviderId !== providerId &&
+          !coreOnlySelected
         ) {
           setStoredSelectedModel(selectedModel);
           if (preferredReasoningLevel !== undefined)
             setStoredReasoningLevel(reasoningLevel);
         }
-        setStoredProviderModelReasoning({
-          providerId,
-          model,
-          reasoningLevel: nextReasoningLevel,
-          serviceTier: nextServiceTier,
-        });
+        const toCore =
+          providerId === effectiveProviderId && piCoreOnly && model === piCoreModel;
+        setCorePicked(toCore);
+        setCoreReasoning(toCore ? nextReasoningLevel : undefined);
+        if (!toCore)
+          setStoredProviderModelReasoning({
+            providerId,
+            model,
+            reasoningLevel: nextReasoningLevel,
+            serviceTier: nextServiceTier,
+          });
         setStoredProviderId(providerId);
         return;
       }
@@ -844,12 +1171,16 @@ export function useThreadCreationOptions(
     [
       preferredReasoningLevel,
       effectiveProviderId,
+      coreOnlySelected,
+      piCoreModel,
+      piCoreOnly,
       reasoningLevel,
       selectedModel,
       setStoredProviderId,
       setStoredProviderModelReasoning,
       setStoredReasoningLevel,
       setStoredSelectedModel,
+      markTouchedFields,
       rawServiceTier,
       usesStoredCreateSelections,
     ],
@@ -857,9 +1188,9 @@ export function useThreadCreationOptions(
 
   const setSelectedModel = useCallback(
     (value: string) => {
-      touchedThreadFieldsRef.current.add("selectedModel");
+      markTouchedFields("selectedModel");
       const nextModel =
-        (agySelected ? agyModels : executionOptionsQuery.data?.models)?.find(
+        (cloudModels ?? hostModels)?.find(
           (model) => model.model === value,
         ) ??
         executionOptionsQuery.data?.selectedOnlyModels.find(
@@ -871,6 +1202,9 @@ export function useThreadCreationOptions(
           ? undefined
           : resolveModelReasoningLevel(nextModel, reasoningLevel);
       if (usesStoredCreateSelections) {
+        setCorePicked(piCoreOnly && value === piCoreModel);
+        setCoreReasoning(undefined);
+        if (piCoreOnly && value === piCoreModel) return;
         setStoredProviderModelReasoning({
           providerId: effectiveProviderId,
           model: value,
@@ -898,11 +1232,14 @@ export function useThreadCreationOptions(
     },
     [
       effectiveProviderId,
-      agySelected, agyModels,
-      executionOptionsQuery.data?.models,
+      cloudModels,
+      hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
+      piCoreModel,
+      piCoreOnly,
       preferredReasoningLevel,
       reasoningLevel,
+      markTouchedFields,
       rawServiceTier,
       setStoredProviderModelReasoning,
       usesStoredCreateSelections,
@@ -910,7 +1247,7 @@ export function useThreadCreationOptions(
   );
   const setServiceTier = useCallback(
     (value: ServiceTier | undefined) => {
-      touchedThreadFieldsRef.current.add("serviceTier");
+      markTouchedFields("serviceTier");
       if (usesStoredCreateSelections) {
         setStoredServiceTier(value ?? "");
         return;
@@ -923,13 +1260,14 @@ export function useThreadCreationOptions(
         }),
       );
     },
-    [setStoredServiceTier, usesStoredCreateSelections],
+    [markTouchedFields, setStoredServiceTier, usesStoredCreateSelections],
   );
   const setReasoningLevel = useCallback(
     (value: ReasoningLevel) => {
-      touchedThreadFieldsRef.current.add("reasoningLevel");
+      markTouchedFields("reasoningLevel");
       if (usesStoredCreateSelections) {
-        setStoredReasoningLevel(value);
+        if (coreOnlySelected) setCoreReasoning(value);
+        else setStoredReasoningLevel(value);
         return;
       }
       setLocalProvidersUsingDefaults((current) => {
@@ -952,7 +1290,9 @@ export function useThreadCreationOptions(
       );
     },
     [
+      coreOnlySelected,
       effectiveProviderId,
+      markTouchedFields,
       selectedModel,
       setStoredReasoningLevel,
       rawServiceTier,
@@ -961,8 +1301,7 @@ export function useThreadCreationOptions(
   );
   const setPermissionMode = useCallback(
     (value: PermissionMode) => {
-      touchedThreadFieldsRef.current.add("permissionMode");
-      setPermissionPickCount((count) => count + 1);
+      markTouchedFields("permissionMode");
       if (usesStoredCreateSelections) {
         setStoredPermissionMode(value);
         return;
@@ -975,7 +1314,7 @@ export function useThreadCreationOptions(
         }),
       );
     },
-    [setStoredPermissionMode, usesStoredCreateSelections],
+    [markTouchedFields, setStoredPermissionMode, usesStoredCreateSelections],
   );
   const setEnvironmentSelectionValue = useCallback(
     (value: string) => {
@@ -989,7 +1328,7 @@ export function useThreadCreationOptions(
         setStoredEnvironmentSelectionValue(value);
         return;
       }
-      touchedThreadFieldsRef.current.add("environmentSelectionValue");
+      markTouchedFields("environmentSelectionValue");
       setThreadSelections((currentSelections) =>
         updateThreadPromptSelections({
           currentSelections,
@@ -998,7 +1337,12 @@ export function useThreadCreationOptions(
         }),
       );
     },
-    [scope, setRootComposeReuseValue, setStoredEnvironmentSelectionValue],
+    [
+      markTouchedFields,
+      scope,
+      setRootComposeReuseValue,
+      setStoredEnvironmentSelectionValue,
+    ],
   );
   const clearReuseEnvironment = useCallback(() => {
     if (scope !== "new-thread") return;
@@ -1021,6 +1365,7 @@ export function useThreadCreationOptions(
     serviceTier,
     setServiceTier,
     reasoningLevel,
+    reasoningLevelIsModelDefault,
     setReasoningLevel,
     permissionMode,
     setPermissionMode,
@@ -1028,6 +1373,7 @@ export function useThreadCreationOptions(
     setEnvironmentSelectionValue,
     clearReuseEnvironment,
     activeModel,
+    catalogModels,
     modelOptions,
     moreModelOptions,
     isLoadingModels,
@@ -1037,7 +1383,7 @@ export function useThreadCreationOptions(
     reasoningOptions,
     permissionModeOptions,
     supportsPermissionModeSelection,
-    permissionModeIsVerified,
+    permissionModeIsVerified: executionOptionsQuery.isVerified,
     supportsServiceTier,
     supportsUltraFast,
     serviceTierSupportByProvider,

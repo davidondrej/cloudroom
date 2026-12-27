@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import {
   cleanup,
   fireEvent,
@@ -15,12 +15,12 @@ import {
   PluginComposerViewProvider,
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
-import type { PluginComposerPlusMenuContribution } from "@/components/plugin/PluginComposerActions";
+import type { PluginComposerMenuContribution } from "@/components/plugin/PluginComposerActions";
 import { emptyPromptDraftState } from "@cloudroom/client-core";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import {
   CREATE_PLUGIN_PROMPT_ACTION,
   PromptBoxActionsMenu,
@@ -131,7 +131,7 @@ describe("PromptBoxActionsMenu", () => {
       setDraft,
       focus: () => document.getElementById("composer-focus-target")?.focus(),
     };
-    const pluginItems: readonly PluginComposerPlusMenuContribution[] = [
+    const pluginItems: readonly PluginComposerMenuContribution[] = [
       {
         key: "update-plugin/1/tools/update",
         pluginId: "update-plugin",
@@ -192,7 +192,7 @@ describe("PromptBoxActionsMenu", () => {
       setDraft: vi.fn(),
       focus: vi.fn(),
     };
-    const pluginItems: readonly PluginComposerPlusMenuContribution[] = [
+    const pluginItems: readonly PluginComposerMenuContribution[] = [
       {
         key: "alpha/1/tools/improve",
         pluginId: "alpha",

@@ -16,7 +16,7 @@ const bootstrap: EnrollmentBootstrap = {
 
 it("passes the exact bootstrap and arguments to the installer without shell expansion", () => {
   const script = enrolledInstallerScript(
-    'printf "%s\\n%s\\n%s" "$1" "$2" "$BB_ENROLLMENT"',
+    'printf "%s\\n%s\\n%s" "$1" "$2" "$ROOM_ENROLLMENT"',
     bootstrap,
   );
   const result = spawnSync("sh", ["-c", script], { encoding: "utf8" });
@@ -32,9 +32,9 @@ it("builds the transient curl command from the enrollment bootstrap", () => {
   );
   const plain = { ...bootstrap, serverUrl: "http://192.0.2.10:38886" };
   expect(manualEnrollmentCommand(plain)).toMatch(/' \| sh$/u);
-  vi.stubEnv("BB_ALLOW_INSECURE_SERVER_URL", "1");
+  vi.stubEnv("ROOM_ALLOW_INSECURE_SERVER_URL", "1");
   expect(manualEnrollmentCommand(plain)).toMatch(
-    / \| BB_ALLOW_INSECURE_SERVER_URL=1 sh$/u,
+    / \| ROOM_ALLOW_INSECURE_SERVER_URL=1 sh$/u,
   );
   vi.unstubAllEnvs();
 });

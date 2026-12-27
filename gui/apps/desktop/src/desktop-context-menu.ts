@@ -22,7 +22,12 @@ export interface DesktopContextMenuWebContents {
   send(channel: string, payload: unknown): void;
   session: Pick<
     Session,
-    "addWordToSpellCheckerDictionary" | "setSpellCheckerEnabled"
+    | "addWordToSpellCheckerDictionary"
+    | "availableSpellCheckerLanguages"
+    | "getSpellCheckerLanguages"
+    | "isSpellCheckerEnabled"
+    | "setSpellCheckerEnabled"
+    | "setSpellCheckerLanguages"
   > & {
     once(
       eventName: "will-download",
@@ -92,6 +97,59 @@ function getSpellcheckContextFromParams(
     dictionarySuggestions: params.dictionarySuggestions,
     misspelledWord: params.misspelledWord,
   };
+}
+
+const LANGUAGE_NAMES = new Intl.DisplayNames(["en"], { type: "language" });
+
+// Windows and Linux spellcheck only the OS language by default, so let the user turn it off or pick
+// languages. Electron saves both in the session's Preferences: never force spellcheck back on.
+// macOS picks languages itself.
+function spellcheckMenuItems(
+  session: DesktopContextMenuWebContents["session"],
+): MenuItemConstructorOptions[] {
+  if (process.platform === "darwin") {
+    return [];
+  }
+  const enabled = session.isSpellCheckerEnabled();
+  const items: MenuItemConstructorOptions[] = [
+    { type: "separator" },
+    {
+      label: "Check Spelling",
+      type: "checkbox",
+      checked: enabled,
+      click: () => {
+        session.setSpellCheckerEnabled(!enabled);
+      },
+    },
+  ];
+  if (!enabled) {
+    return items;
+  }
+  const selected = session.getSpellCheckerLanguages();
+  const languages = session.availableSpellCheckerLanguages
+    .map((code) => ({ code, label: LANGUAGE_NAMES.of(code) ?? code }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  items.push({
+    label: "Spelling Languages",
+    submenu: languages.map(({ code, label }) => {
+      const checked = selected.includes(code);
+      return {
+        label,
+        type: "checkbox",
+        checked,
+        // With no language left Electron checks nothing, then falls back to the OS one on restart.
+        enabled: !checked || selected.length > 1,
+        click: () => {
+          session.setSpellCheckerLanguages(
+            checked
+              ? selected.filter((language) => language !== code)
+              : [...selected, code],
+          );
+        },
+      };
+    }),
+  });
+  return items;
 }
 
 export function buildDesktopContextMenuTemplate({
@@ -182,6 +240,7 @@ export function buildDesktopContextMenuTemplate({
       { role: "delete", enabled: editFlags.canDelete },
       { type: "separator" },
       { role: "selectAll", enabled: editFlags.canSelectAll },
+      ...spellcheckMenuItems(webContents.session),
     );
     return trimTrailingSeparator(template);
   }
@@ -215,7 +274,6 @@ function showDesktopContextMenu({
 export function registerDesktopContextMenu({
   webContents,
 }: RegisterDesktopContextMenuArgs): void {
-  webContents.session.setSpellCheckerEnabled(true);
   webContents.on("context-menu", (_event, params) => {
     showDesktopContextMenu({ params, webContents });
   });

@@ -21,14 +21,8 @@
  * of truth; these assertions pin them.
  */
 import { describe, expect, it } from "vitest";
-import {
-  evaluateThreadLifecycleEvent,
-  THREAD_LIFECYCLE,
-  THREAD_LIFECYCLE_EVENT_PREDICATES,
-  type ThreadLifecycleEventType,
-  type ThreadLifecycleRowState,
-} from "../src/thread-lifecycle.js";
-import { threadStatusValues, type ThreadStatus } from "../src/thread-status.js";
+import { evaluateThreadLifecycleEvent, THREAD_LIFECYCLE, THREAD_LIFECYCLE_EVENT_PREDICATES, type ThreadLifecycleEventType, type ThreadLifecycleRowState } from "../src/threads.js";
+import { threadStatusValues, type ThreadStatus } from "../src/thread-basics.js";
 
 const allEventTypes: readonly ThreadLifecycleEventType[] = [
   "run.preparing",

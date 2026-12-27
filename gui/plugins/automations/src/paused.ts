@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { failurePause, QUIET_AFTER_MS } from "../lib/paused.js";
 import { REVIEW_RETENTION_MS, type Db } from "./data.js";
@@ -22,25 +22,39 @@ export type PausedLoop = z.infer<typeof pausedLoopSchema>;
 // The website is read at most every 15 minutes: a loop pauses after 3 failed runs, so a later label loses little.
 const CLOUD_EVERY_MS = 15 * 60_000;
 
-/** The sweep pauses a local loop by turning it off and adding "(loop paused after N consecutive failures)". One waiting
- *  for sign-in says "(loop waits for … sign-in)" and shows until its hold ends. */
+/** Loops paused by their own failures or waiting for a local agent sign-in (#609), read from structured columns. */
 export function pausedLocal(db: Db, now: number): PausedLoop[] {
   const rows = db
     .prepare(
-      `SELECT id, project_id AS projectId, name, last_error AS lastError, updated_at AS at
-       FROM automations
-       WHERE enabled = 0 AND (last_error LIKE '%(loop paused after % consecutive failures)' AND updated_at >= ?
-         OR last_error LIKE '% (loop waits for % sign-in)')`,
+      `SELECT id, project_id AS projectId, name,
+              pause_reason AS pauseReason,
+              consecutive_failures AS consecutiveFailures,
+              last_error AS lastError,
+              updated_at AS at
+         FROM automations
+        WHERE enabled = 0
+          AND ((pause_reason = 'failures' AND updated_at >= ?)
+            OR pause_reason = 'sign_in')`,
     )
     .all(now - QUIET_AFTER_MS) as {
     id: string;
     projectId: string;
     name: string;
-    lastError: string;
+    pauseReason: string;
+    consecutiveFailures: number;
+    lastError: string | null;
     at: number;
   }[];
   return rows.flatMap((row) => {
-    const pause = failurePause({ enabled: false, ...row }, now);
+    const pause = failurePause(
+      {
+        enabled: false,
+        lastError: row.lastError,
+        at: row.at,
+        pause: { reason: row.pauseReason, failures: row.consecutiveFailures },
+      },
+      now,
+    );
     return pause
       ? [
           {
@@ -67,9 +81,9 @@ let reading: Promise<CloudRead> | null = null;
 // Bumped by forgetCloud, so a read that started before a change never caches the old answer.
 let generation = 0;
 
-/** One read of the account's Cloud loops serves the paused label, the loop icon, and the Scan card. A failed read keeps the last answer. */
+/** One read of the account's Cloud loops serves the paused label, the purpose cards' loop names, and the Scan card. A failed read keeps the last answer. */
 async function readCloud(
-  cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">,
+  cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
 ): Promise<CloudRead> {
   if (reading) return reading;
@@ -90,11 +104,11 @@ async function readCloud(
 }
 
 async function fetchCloud(
-  cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">,
+  cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
 ): Promise<CloudRead | null> {
   const result = await cloudroom
-    .automations({ action: "list" })
+    .automations({ action: "list", cached: true })
     .catch(() => null);
   if (!result) return null;
   const all = result.automations ?? [];
@@ -119,13 +133,13 @@ async function fetchCloud(
         ]
       : [];
   });
-  // A fresh-thread loop's `thread_id` is the thread or project it was made from, not one it wakes. A one-time loop
-  // that ran stays listed, turned off: it wakes nothing. A child's loop wakes the child its session belongs to; a
-  // session not synced here yet marks nothing, not the sandbox's root thread.
+  // A fresh-thread loop's `thread_id` is the thread or project it was made from, not one it wakes. A wake event is no
+  // loop. A child's loop wakes the child its session belongs to; a session not synced here yet marks nothing, not the
+  // sandbox's root thread.
   const woken = all.flatMap((loop) =>
     loop.new_thread ||
     loop.thread_id.startsWith("proj_") ||
-    (!loop.enabled && loop.run_at) ||
+    loop.run_at ||
     (loop.session_id && !loop.session_thread_id)
       ? []
       : [
@@ -139,7 +153,7 @@ async function fetchCloud(
   return { loops, newest, woken };
 }
 
-/** The sidebar's loop icon (#1136): hover text for each open thread (`open`, the threads the sidebar shows) a loop
+/** The purpose cards' loop line (#1136): text for each open thread (`open`, the threads the sidebar shows) a loop
  *  started in the last 30 days or wakes (same-thread loops). Looks up only those threads, one row each at most, so the
  *  read never grows with run history. Cloud runs are in the review list, same-thread Cloud loops in `cloudWoken`. */
 export function loopThreads(
@@ -154,7 +168,7 @@ export function loopThreads(
           .prepare(
             `WITH open(id) AS (SELECT value FROM json_each(@open))
              SELECT target_thread_id AS threadId, name, 1 AS woken FROM automations
-             WHERE target_thread_id IN open AND NOT (trigger_type = 'once' AND enabled = 0)
+             WHERE target_thread_id IN open AND trigger_type != 'once'
              UNION ALL
              SELECT m.thread_id, a.name, 0 FROM automation_thread_marks m JOIN automations a ON a.id = m.automation_id
              WHERE m.thread_id IN open AND m.created_at >= @since

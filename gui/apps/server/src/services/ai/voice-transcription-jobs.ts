@@ -3,6 +3,7 @@ import type {
   SystemVoiceTranscriptionJobError,
   SystemVoiceTranscriptionJobResponse,
   SystemVoiceTranscriptionJobStartResponse,
+  SystemVoiceTranscriptionResponse,
 } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
@@ -16,21 +17,23 @@ type VoiceJobRecord =
   | {
       id: string;
       clientId?: string;
+      fileSize: number;
       status: "pending";
       createdAt: number;
       finishedAt: null;
     }
-  | {
+  | (SystemVoiceTranscriptionResponse & {
       id: string;
       clientId?: string;
+      fileSize: number;
       status: "completed";
-      text: string;
       createdAt: number;
       finishedAt: number;
-    }
+    })
   | {
       id: string;
       clientId?: string;
+      fileSize: number;
       status: "failed";
       error: SystemVoiceTranscriptionJobError;
       createdAt: number;
@@ -101,9 +104,10 @@ export function startVoiceTranscriptionJob(
       : undefined;
   if (clientId !== undefined) {
     for (const existing of store.values()) {
-      // Re-attach to an in-flight or already completed job so retries never duplicate upstream calls.
+      // Re-attach to an in-flight or already completed job for the same audio so retries never duplicate upstream calls.
       if (
         existing.clientId === clientId &&
+        existing.fileSize === args.file.size &&
         (existing.status === "pending" || existing.status === "completed")
       ) {
         return { id: existing.id };
@@ -125,9 +129,11 @@ export function startVoiceTranscriptionJob(
   }
 
   const id = randomUUID();
+  const fileSize = args.file.size;
   store.set(id, {
     id,
     clientId,
+    fileSize,
     status: "pending",
     createdAt: now,
     finishedAt: null,
@@ -137,12 +143,13 @@ export function startVoiceTranscriptionJob(
     file: args.file,
     prompt: args.prompt,
   }).then(
-    (text) => {
+    (result) => {
       store.set(id, {
         id,
         clientId,
+        fileSize,
         status: "completed",
-        text,
+        ...result,
         createdAt: now,
         finishedAt: Date.now(),
       });
@@ -151,6 +158,7 @@ export function startVoiceTranscriptionJob(
       store.set(id, {
         id,
         clientId,
+        fileSize,
         status: "failed",
         error: toJobError(error),
         createdAt: now,
@@ -180,7 +188,13 @@ export function getVoiceTranscriptionJob(
     return { id: job.id, status: "pending" };
   }
   if (job.status === "completed") {
-    return { id: job.id, status: "completed", text: job.text };
+    return {
+      id: job.id,
+      status: "completed",
+      text: job.text,
+      source: job.source,
+      ...(job.warn ? { warn: true as const } : {}),
+    };
   }
   return { id: job.id, status: "failed", error: job.error };
 }

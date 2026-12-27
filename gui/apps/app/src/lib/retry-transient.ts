@@ -1,12 +1,13 @@
 export async function retryTransient<T>(
   run: () => Promise<T>,
   attempts = 3,
+  isRetryable: (error: unknown) => boolean = isTransientError,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await run();
     } catch (error) {
-      if (attempt >= attempts || !isTransientError(error)) throw error;
+      if (attempt >= attempts || !isRetryable(error)) throw error;
       await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
     }
   }

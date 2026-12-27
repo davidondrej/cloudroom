@@ -1,5 +1,39 @@
 // Shared by the desktop plugin and the account API. The caller owns storage and permissions.
-import { renderSnippet } from "./template.ts";
+import {
+  hasClipboardPlaceholder,
+  renderSnippet,
+  requiresClipboard,
+} from "./template.ts";
+
+const ORG_READ_ACTIONS = new Set(["list", "search", "get", "render", "export"]);
+// Blocks zero-width/BiDi/Tag/Variation-Supplement spoofing & C0/C1 controls while allowing emoji ZWJ (\u200D).
+const INVISIBLE_TEXT =
+  /(?:[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u{E0100}-\u{E01EF}]|(?!\u200D)\p{Cf})/u;
+
+export const isOrgMutation = (cmd: Command) =>
+  cmd.action === "share" ||
+  (cmd.scope === "organization" && !ORG_READ_ACTIONS.has(cmd.action));
+
+export function assertSafeOrgSnippet(row: {
+  name: string;
+  text: string;
+  keyword: string;
+  tags: string[];
+}) {
+  if (
+    [row.name, row.text, row.keyword, ...row.tags].some((s) =>
+      INVISIBLE_TEXT.test(s),
+    )
+  )
+    throw new Error(
+      "Organization snippets cannot contain invisible or control characters.",
+    );
+  if (hasClipboardPlaceholder(row.text))
+    throw new Error("Organization snippets cannot use {clipboard}.");
+}
+
+export const stripInvisible = (text: string) =>
+  text.replace(new RegExp(INVISIBLE_TEXT.source, "gu"), "");
 
 export interface Snippet {
   id: string;
@@ -172,6 +206,7 @@ export async function applyCommand(
   references: Library = items,
 ): Promise<{ items: Library; result: unknown }> {
   const { action, options, target } = cmd;
+  const isOrg = cmd.scope === "organization";
   let next = items;
   let result: unknown;
   function fresh(
@@ -189,9 +224,12 @@ export async function applyCommand(
       result = items.map(portable);
       break;
     case "create": {
-      const row = fresh(
-        fields({ ...options, tags: JSON.parse(options.tags ?? "[]") }),
-      );
+      const data = fields({
+        ...options,
+        tags: JSON.parse(options.tags ?? "[]"),
+      });
+      if (isOrg) assertSafeOrgSnippet(data);
+      const row = fresh(data);
       next = [...items, row];
       result = row;
       break;
@@ -206,8 +244,9 @@ export async function applyCommand(
       const added: Snippet[] = [];
       const conflicts = new Set<string>();
       for (const raw of data) {
-        const entry = fields(raw),
-          signature = importSignature(entry);
+        const entry = fields(raw);
+        if (isOrg) assertSafeOrgSnippet(entry);
+        const signature = importSignature(entry);
         if (existing.has(signature)) continue;
         const hash = await crypto.subtle.digest(
           "SHA-256",
@@ -241,6 +280,8 @@ export async function applyCommand(
         break;
       }
       if (action === "render") {
+        if (isOrg && requiresClipboard(row.text, references))
+          throw new Error("Organization snippets cannot use {clipboard}.");
         const history =
           options["clipboard-history"] === undefined
             ? undefined
@@ -253,11 +294,12 @@ export async function applyCommand(
           throw new Error(
             "Clipboard history must be a JSON array of strings, newest first.",
           );
-        result = renderSnippet(row.text, references, {
+        const rendered = renderSnippet(row.text, references, {
           clipboardHistory: history,
           values: JSON.parse(options.args ?? "{}"),
           clipboard: options.clipboard ?? "",
         }).text;
+        result = isOrg ? stripInvisible(rendered) : rendered;
         break;
       }
       if (action === "delete") {
@@ -266,6 +308,7 @@ export async function applyCommand(
         break;
       }
       if (action === "duplicate") {
+        if (isOrg) assertSafeOrgSnippet(row);
         const copy = fresh({ ...row, name: row.name + " copy", keyword: "" });
         next = [...items, copy];
         result = copy;
@@ -273,14 +316,16 @@ export async function applyCommand(
       }
       if (!["update", "pin", "unpin", "tag"].includes(action))
         throw new Error("Unavailable command: " + action);
+      const data = fields({
+        ...row,
+        ...options,
+        tags: options.tags === undefined ? row.tags : JSON.parse(options.tags),
+      });
+      if (isOrg && (action === "update" || action === "tag"))
+        assertSafeOrgSnippet(data);
       const updated = {
         ...row,
-        ...fields({
-          ...row,
-          ...options,
-          tags:
-            options.tags === undefined ? row.tags : JSON.parse(options.tags),
-        }),
+        ...data,
         pinned: action === "pin" || (action !== "unpin" && row.pinned),
         revision: crypto.randomUUID(),
       };

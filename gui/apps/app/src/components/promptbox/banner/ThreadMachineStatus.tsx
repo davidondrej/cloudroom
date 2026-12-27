@@ -20,7 +20,7 @@ import {
   PROMPT_STACK_INLAY_INSET_CLASS,
   PROMPT_STACK_INLAY_SEGMENT_CLASS,
 } from "./PromptStackCard";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 
 const MACHINE_STATUS_TOGGLE_ID = "machine-status-toggle";
 const MACHINE_STATUS_BODY_ID = "machine-status-body";

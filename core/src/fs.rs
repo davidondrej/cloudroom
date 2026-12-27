@@ -959,12 +959,12 @@ fn ignored(root: &Path) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Git with the Git panel's read-only settings, killed after `timeout`.
+/// Git with the Git panel's read-only settings, killed after `timeout`: without them, a checkout's `core.fsmonitor`
+/// ran from `ls-files` (#3721). These calls read no file through a filter, check no signature and fire no hook, so
+/// they skip `cloudroom git`'s guard of the checkout's other programs; a call that can do those needs it.
 fn git(dir: &Path, args: &[&str], stdin: Option<&str>, timeout: Duration) -> Result<Output> {
-    let mut child = crate::git::git_command()
+    let mut child = crate::git::read_only_git(dir)
         .args(args)
-        .envs(crate::git::READ_ENV.iter().copied())
-        .current_dir(dir)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -1032,7 +1032,7 @@ fn git(dir: &Path, args: &[&str], stdin: Option<&str>, timeout: Duration) -> Res
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk

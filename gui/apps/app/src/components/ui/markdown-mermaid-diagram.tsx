@@ -1,25 +1,25 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
-  useCallback,
-  type CSSProperties,
-  type ComponentPropsWithoutRef,
   type PointerEventHandler,
-  type Ref,
 } from "react";
 import type { MermaidConfig } from "mermaid";
+import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
-import { Button } from "@cloudroom/shared-ui/button";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useAppThemeEpoch } from "@/hooks/useAppTheme";
+import type { Theme } from "@/hooks/useTheme";
 import { CopyButton } from "./copy-button.js";
-import { Icon } from "@cloudroom/shared-ui/icon";
 import { loadMermaid } from "./markdown-mermaid-loader.js";
 import {
   buildMermaidRenderCacheKey,
@@ -30,139 +30,42 @@ import {
   storeMermaidRenderCache,
   type RenderedMermaidDiagram,
 } from "./markdown-mermaid-render-cache.js";
-import { useAppThemeEpoch } from "@/hooks/useAppTheme";
-import type { Theme } from "@/hooks/useTheme";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 
-interface MarkdownMermaidDiagramProps {
-  preferredTheme: Theme;
-  source: string;
-}
-
-interface MermaidThemePalette {
-  actorBorder: string;
-  actorBkg: string;
-  actorTextColor: string;
-  background: string;
-  clusterBkg: string;
-  clusterBorder: string;
-  edgeLabelBackground: string;
-  labelBoxBkgColor: string;
-  labelBoxBorderColor: string;
-  labelTextColor: string;
-  lineColor: string;
-  loopTextColor: string;
-  mainBkg: string;
-  nodeBorder: string;
-  noteBkgColor: string;
-  noteBorderColor: string;
-  noteTextColor: string;
-  primaryBorderColor: string;
-  primaryColor: string;
-  primaryTextColor: string;
-  secondaryBorderColor: string;
-  secondaryColor: string;
-  secondaryTextColor: string;
-  signalColor: string;
-  signalTextColor: string;
-  tertiaryBorderColor: string;
-  tertiaryColor: string;
-  tertiaryTextColor: string;
-  textColor: string;
-}
-
-type MermaidDiagramOpenChangeHandler = (open: boolean) => void;
-type MermaidDiagramDisplayMode = "preview" | "source";
-
-interface MermaidDiagramDialogProps {
-  diagram: RenderedMermaidDiagram;
-  onOpenChange: MermaidDiagramOpenChangeHandler;
-  open: boolean;
-  source: string;
-}
-
-interface MermaidDiagramPoint {
+interface Point {
   x: number;
   y: number;
 }
 
-interface MermaidDiagramOffset {
-  x: number;
-  y: number;
-}
-
-interface MermaidDiagramView {
-  offset: MermaidDiagramOffset;
+interface DiagramView {
+  offset: Point;
   scale: number;
 }
 
-interface MermaidDiagramDragState {
+interface DragState {
   pointerId: number;
   startClientX: number;
   startClientY: number;
-  startOffset: MermaidDiagramOffset;
+  startOffset: Point;
 }
 
-interface MermaidDiagramPinchState {
-  startCenter: MermaidDiagramPoint;
-  startDistance: number;
-  startView: MermaidDiagramView;
-}
-
-interface MermaidDiagramGestureState {
-  startScale: number;
-  startView: MermaidDiagramView;
-}
-
-interface MermaidDiagramTouchPair {
-  center: MermaidDiagramPoint;
+interface TouchPair {
+  center: Point;
   distance: number;
 }
 
-interface CreateMermaidDialogDiagramStyleArgs {
-  view: MermaidDiagramView;
+interface PinchState {
+  startCenter: Point;
+  startDistance: number;
+  startView: DiagramView;
 }
 
-interface MermaidDialogDiagramStyle extends CSSProperties {
-  transform: string;
-  transformOrigin: string;
-}
-
-interface GetMermaidDiagramPointFromClientPositionArgs {
+interface GestureEventData {
   clientX: number;
   clientY: number;
-  container: HTMLElement;
+  scale: number;
 }
 
-interface GetMermaidDiagramFocalPointArgs {
-  clientX: number;
-  clientY: number;
-  container: HTMLElement;
-}
-
-interface IsMermaidClientPointWithinContainerArgs {
-  clientX: number;
-  clientY: number;
-  container: HTMLElement;
-}
-
-interface GetMermaidTouchPairArgs {
-  container: HTMLElement;
-  touches: TouchList;
-}
-
-interface GetMermaidWheelZoomFactorArgs {
-  deltaMode: number;
-  deltaY: number;
-}
-
-interface GetMermaidWheelZoomDeltaArgs {
-  deltaX: number;
-  deltaY: number;
-  deltaZ: number;
-}
-
-interface MermaidWheelZoomEvent {
+interface WheelZoomEvent {
   cancelable: boolean;
   clientX: number;
   clientY: number;
@@ -174,975 +77,780 @@ interface MermaidWheelZoomEvent {
   stopPropagation(): void;
 }
 
-interface MermaidGestureEventData {
-  clientX: number;
-  clientY: number;
-  scale: number;
-}
+type RenderResultState =
+  | {
+      cacheKey: string;
+      diagram: RenderedMermaidDiagram;
+      kind: "rendered";
+      source: string;
+      themeKey: string;
+    }
+  | { cacheKey: string; kind: "source"; source: string; themeKey: string };
 
-interface GetMermaidGestureEventDataArgs {
-  event: Event;
-}
-
-interface ShouldHandleMermaidWheelZoomArgs {
-  zoomDelta: number;
-}
-
-interface ZoomMermaidDiagramViewArgs {
-  focalPoint: MermaidDiagramPoint;
-  nextScale: number;
-  view: MermaidDiagramView;
-}
-
-interface PinchMermaidDiagramViewArgs {
-  pinchState: MermaidDiagramPinchState;
-  touchPair: MermaidDiagramTouchPair;
-}
-
-interface MermaidPointPairArgs {
-  firstPoint: MermaidDiagramPoint;
-  secondPoint: MermaidDiagramPoint;
-}
-
-type MermaidRenderState =
+type DisplayedState =
   | { kind: "loading" }
-  | { kind: "rendered"; diagram: RenderedMermaidDiagram }
+  | { diagram: RenderedMermaidDiagram; kind: "rendered" }
   | { kind: "source" };
 
-type MermaidTheme = NonNullable<MermaidConfig["theme"]>;
-type MermaidDiagramContainerProps = ComponentPropsWithoutRef<"div"> & {
-  ref?: Ref<HTMLDivElement>;
-};
-type MermaidDiagramPointerHandler = PointerEventHandler<HTMLDivElement>;
+const SCALE_MIN = 0.5;
+const SCALE_MAX = 4;
+const SCALE_STEP = 0.25;
+const WHEEL_PX_BY_MODE = [1, 16, 800] as const;
+const WHEEL_SENSITIVITY = 0.01;
+const WHEEL_FACTOR_MIN = 0.82;
+const WHEEL_FACTOR_MAX = 1.22;
+const ORIGIN: Point = { x: 0, y: 0 };
+const DEFAULT_VIEW: DiagramView = { offset: { x: 0, y: 0 }, scale: 1 };
 
-const MERMAID_THEME: MermaidTheme = "base";
-const MERMAID_RENDER_ID_PREFIX = "bb-mermaid";
-const MERMAID_RENDER_ID_SAFE_CHARACTER_PATTERN = /[^a-zA-Z0-9_-]/gu;
-const MERMAID_DIAGRAM_MIN_SCALE = 0.5;
-const MERMAID_DIAGRAM_MAX_SCALE = 4;
-const MERMAID_DIAGRAM_SCALE_STEP = 0.25;
-const MERMAID_WHEEL_DELTA_LINE_MODE = 1;
-const MERMAID_WHEEL_DELTA_PAGE_MODE = 2;
-const MERMAID_WHEEL_LINE_DELTA_PX = 16;
-const MERMAID_WHEEL_PAGE_DELTA_PX = 800;
-const MERMAID_WHEEL_ZOOM_INTENSITY = 0.01;
-const MERMAID_WHEEL_MIN_ZOOM_FACTOR = 0.82;
-const MERMAID_WHEEL_MAX_ZOOM_FACTOR = 1.22;
-const MERMAID_DIAGRAM_CENTER_POINT: MermaidDiagramPoint = { x: 0, y: 0 };
+const DIALOG_CONTENT_CLASS =
+  "flex h-[min(84dvh,58rem)] w-full max-w-none gap-0 overflow-hidden border-border bg-background p-0 shadow-sm md:w-[min(96vw,88rem)] [&>button]:right-2 [&>button]:top-2 [&>button]:z-20 [&>button]:flex [&>button]:size-8 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:bg-surface-scrim/95 [&>button]:text-muted-foreground [&>button]:opacity-100 [&>button]:backdrop-blur-sm [&>button]:hover:bg-state-hover [&>button]:hover:text-foreground";
 
-const MERMAID_TOKEN = {
-  nodeFill: "--secondary",
-  altFill: "--muted",
-  tertiaryFill: "--accent",
-  border: "--border",
-  text: "--foreground",
-  line: "--primary",
-  background: "--background",
+const MERMAID_THEME_TOKEN_KEYS = {
+  "--secondary": ["actorBkg", "labelBoxBkgColor", "mainBkg", "primaryColor"],
+  "--muted": ["clusterBkg", "noteBkgColor", "secondaryColor"],
+  "--accent": ["tertiaryColor"],
+  "--border": [
+    "actorBorder",
+    "clusterBorder",
+    "labelBoxBorderColor",
+    "nodeBorder",
+    "noteBorderColor",
+    "primaryBorderColor",
+    "secondaryBorderColor",
+    "tertiaryBorderColor",
+  ],
+  "--foreground": [
+    "actorTextColor",
+    "labelTextColor",
+    "loopTextColor",
+    "noteTextColor",
+    "primaryTextColor",
+    "secondaryTextColor",
+    "signalTextColor",
+    "tertiaryTextColor",
+    "textColor",
+  ],
+  "--primary": ["lineColor", "signalColor"],
+  "--background": ["background", "edgeLabelBackground"],
 } as const;
 
-let srgbCanvasContext: CanvasRenderingContext2D | null | undefined;
+let colorProbeCtx: CanvasRenderingContext2D | null | undefined;
 
-function toSrgbColor(color: string): string {
-  if (srgbCanvasContext === undefined) {
-    srgbCanvasContext =
-      document.createElement("canvas").getContext("2d", {
-        willReadFrequently: true,
-      }) ?? null;
+function normalizeToSrgb(cssColor: string): string {
+  if (colorProbeCtx === undefined) {
+    colorProbeCtx =
+      document
+        .createElement("canvas")
+        .getContext("2d", { willReadFrequently: true }) ?? null;
   }
-  const ctx = srgbCanvasContext;
-  if (!ctx) return color;
-  ctx.clearRect(0, 0, 1, 1);
-  ctx.fillStyle = color;
-  ctx.fillRect(0, 0, 1, 1);
-  const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+  if (!colorProbeCtx) return cssColor;
+  colorProbeCtx.clearRect(0, 0, 1, 1);
+  colorProbeCtx.fillStyle = cssColor;
+  colorProbeCtx.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = colorProbeCtx.getImageData(0, 0, 1, 1).data;
   return a === 255
     ? `rgb(${r}, ${g}, ${b})`
     : `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
 }
 
-function resolveThemeColor(probe: HTMLElement, varName: string): string {
-  const raw = getComputedStyle(document.documentElement)
-    .getPropertyValue(varName)
-    .trim();
-  probe.style.color = raw || "currentColor";
-  return toSrgbColor(getComputedStyle(probe).color);
-}
-
-function resolveMermaidThemePalette(): MermaidThemePalette {
+function buildMermaidThemeVariables(): Record<string, string> {
+  const rootStyle = getComputedStyle(document.documentElement);
   const probe = document.createElement("span");
-  probe.style.position = "absolute";
-  probe.style.visibility = "hidden";
-  probe.style.pointerEvents = "none";
+  probe.style.cssText =
+    "position:absolute;visibility:hidden;pointer-events:none";
   document.body.appendChild(probe);
-  const get = (name: string) => resolveThemeColor(probe, name);
-  const palette: MermaidThemePalette = {
-    actorBkg: get(MERMAID_TOKEN.nodeFill),
-    actorBorder: get(MERMAID_TOKEN.border),
-    actorTextColor: get(MERMAID_TOKEN.text),
-    background: get(MERMAID_TOKEN.background),
-    clusterBkg: get(MERMAID_TOKEN.altFill),
-    clusterBorder: get(MERMAID_TOKEN.border),
-    edgeLabelBackground: get(MERMAID_TOKEN.background),
-    labelBoxBkgColor: get(MERMAID_TOKEN.nodeFill),
-    labelBoxBorderColor: get(MERMAID_TOKEN.border),
-    labelTextColor: get(MERMAID_TOKEN.text),
-    lineColor: get(MERMAID_TOKEN.line),
-    loopTextColor: get(MERMAID_TOKEN.text),
-    mainBkg: get(MERMAID_TOKEN.nodeFill),
-    nodeBorder: get(MERMAID_TOKEN.border),
-    noteBkgColor: get(MERMAID_TOKEN.altFill),
-    noteBorderColor: get(MERMAID_TOKEN.border),
-    noteTextColor: get(MERMAID_TOKEN.text),
-    primaryBorderColor: get(MERMAID_TOKEN.border),
-    primaryColor: get(MERMAID_TOKEN.nodeFill),
-    primaryTextColor: get(MERMAID_TOKEN.text),
-    secondaryBorderColor: get(MERMAID_TOKEN.border),
-    secondaryColor: get(MERMAID_TOKEN.altFill),
-    secondaryTextColor: get(MERMAID_TOKEN.text),
-    signalColor: get(MERMAID_TOKEN.line),
-    signalTextColor: get(MERMAID_TOKEN.text),
-    tertiaryBorderColor: get(MERMAID_TOKEN.border),
-    tertiaryColor: get(MERMAID_TOKEN.tertiaryFill),
-    tertiaryTextColor: get(MERMAID_TOKEN.text),
-    textColor: get(MERMAID_TOKEN.text),
-  };
-  probe.remove();
-  return palette;
+
+  try {
+    const variables: Record<string, string> = {};
+    for (const [token, keys] of Object.entries(MERMAID_THEME_TOKEN_KEYS)) {
+      const raw = rootStyle.getPropertyValue(token).trim();
+      probe.style.color = "currentColor";
+      if (raw) probe.style.color = raw;
+      const color = normalizeToSrgb(getComputedStyle(probe).color);
+      for (const key of keys) {
+        variables[key] = color;
+      }
+    }
+    return variables;
+  } finally {
+    probe.remove();
+  }
 }
 
-function buildMermaidConfig(preferredTheme: Theme): MermaidConfig {
+function createMermaidConfig(preferredTheme: Theme): MermaidConfig {
   return {
     darkMode: preferredTheme === "dark",
     fontFamily: "Inter, sans-serif",
     securityLevel: "strict",
     startOnLoad: false,
     suppressErrorRendering: true,
-    theme: MERMAID_THEME,
-    themeVariables: resolveMermaidThemePalette(),
+    theme: "base",
+    themeVariables: buildMermaidThemeVariables(),
   };
-}
-
-function buildMermaidRenderId(reactId: string): string {
-  const safeId = reactId.replace(MERMAID_RENDER_ID_SAFE_CHARACTER_PATTERN, "");
-  return `${MERMAID_RENDER_ID_PREFIX}-${safeId}`;
-}
-
-function createInitialMermaidDiagramView(): MermaidDiagramView {
-  return { offset: { x: 0, y: 0 }, scale: 1 };
 }
 
 export function clampMermaidScale(scale: number): number {
-  return Math.min(
-    MERMAID_DIAGRAM_MAX_SCALE,
-    Math.max(MERMAID_DIAGRAM_MIN_SCALE, scale),
-  );
-}
-
-function getMermaidDiagramPointFromClientPosition({
-  clientX,
-  clientY,
-  container,
-}: GetMermaidDiagramPointFromClientPositionArgs): MermaidDiagramPoint {
-  const containerRect = container.getBoundingClientRect();
-  return {
-    x: clientX - containerRect.left - containerRect.width / 2,
-    y: clientY - containerRect.top - containerRect.height / 2,
-  };
-}
-
-function isMermaidClientPointWithinContainer({
-  clientX,
-  clientY,
-  container,
-}: IsMermaidClientPointWithinContainerArgs): boolean {
-  const containerRect = container.getBoundingClientRect();
-  return (
-    clientX >= containerRect.left &&
-    clientX <= containerRect.right &&
-    clientY >= containerRect.top &&
-    clientY <= containerRect.bottom
-  );
-}
-
-function getMermaidDiagramFocalPoint({
-  clientX,
-  clientY,
-  container,
-}: GetMermaidDiagramFocalPointArgs): MermaidDiagramPoint {
-  if (
-    !isMermaidClientPointWithinContainer({
-      clientX,
-      clientY,
-      container,
-    })
-  ) {
-    return MERMAID_DIAGRAM_CENTER_POINT;
-  }
-
-  return getMermaidDiagramPointFromClientPosition({
-    clientX,
-    clientY,
-    container,
-  });
-}
-
-function getMermaidPointDistance({
-  firstPoint,
-  secondPoint,
-}: MermaidPointPairArgs): number {
-  return Math.hypot(firstPoint.x - secondPoint.x, firstPoint.y - secondPoint.y);
-}
-
-function getMermaidPointMidpoint({
-  firstPoint,
-  secondPoint,
-}: MermaidPointPairArgs): MermaidDiagramPoint {
-  return {
-    x: (firstPoint.x + secondPoint.x) / 2,
-    y: (firstPoint.y + secondPoint.y) / 2,
-  };
-}
-
-function getMermaidTouchPair({
-  container,
-  touches,
-}: GetMermaidTouchPairArgs): MermaidDiagramTouchPair | null {
-  const firstTouch = touches.item(0);
-  const secondTouch = touches.item(1);
-
-  if (firstTouch === null || secondTouch === null) {
-    return null;
-  }
-
-  const firstPoint = getMermaidDiagramPointFromClientPosition({
-    clientX: firstTouch.clientX,
-    clientY: firstTouch.clientY,
-    container,
-  });
-  const secondPoint = getMermaidDiagramPointFromClientPosition({
-    clientX: secondTouch.clientX,
-    clientY: secondTouch.clientY,
-    container,
-  });
-
-  return {
-    center: getMermaidPointMidpoint({ firstPoint, secondPoint }),
-    distance: getMermaidPointDistance({ firstPoint, secondPoint }),
-  };
+  return Math.min(SCALE_MAX, Math.max(SCALE_MIN, scale));
 }
 
 export function getMermaidWheelZoomFactor({
   deltaMode,
   deltaY,
-}: GetMermaidWheelZoomFactorArgs): number {
-  const normalizedDeltaY =
-    deltaMode === MERMAID_WHEEL_DELTA_LINE_MODE
-      ? deltaY * MERMAID_WHEEL_LINE_DELTA_PX
-      : deltaMode === MERMAID_WHEEL_DELTA_PAGE_MODE
-        ? deltaY * MERMAID_WHEEL_PAGE_DELTA_PX
-        : deltaY;
-
-  return Math.min(
-    MERMAID_WHEEL_MAX_ZOOM_FACTOR,
-    Math.max(
-      MERMAID_WHEEL_MIN_ZOOM_FACTOR,
-      Math.exp(-normalizedDeltaY * MERMAID_WHEEL_ZOOM_INTENSITY),
-    ),
-  );
+}: {
+  deltaMode: number;
+  deltaY: number;
+}): number {
+  const scalePx = WHEEL_PX_BY_MODE[deltaMode] ?? 1;
+  const factor = Math.exp(-deltaY * scalePx * WHEEL_SENSITIVITY);
+  return Math.min(WHEEL_FACTOR_MAX, Math.max(WHEEL_FACTOR_MIN, factor));
 }
 
 export function getMermaidWheelZoomDelta({
   deltaX,
   deltaY,
   deltaZ,
-}: GetMermaidWheelZoomDeltaArgs): number {
-  if (deltaY !== 0) {
-    return deltaY;
-  }
-  if (deltaX !== 0) {
-    return deltaX;
-  }
-  return deltaZ;
-}
-
-export function getMermaidGestureEventData({
-  event,
-}: GetMermaidGestureEventDataArgs): MermaidGestureEventData | null {
-  if (
-    !("clientX" in event) ||
-    typeof event.clientX !== "number" ||
-    !("clientY" in event) ||
-    typeof event.clientY !== "number" ||
-    !("scale" in event) ||
-    typeof event.scale !== "number"
-  ) {
-    return null;
-  }
-
-  return {
-    clientX: event.clientX,
-    clientY: event.clientY,
-    scale: event.scale,
-  };
+}: {
+  deltaX: number;
+  deltaY: number;
+  deltaZ: number;
+}): number {
+  return deltaY !== 0 ? deltaY : deltaX !== 0 ? deltaX : deltaZ;
 }
 
 export function shouldHandleMermaidWheelZoom({
   zoomDelta,
-}: ShouldHandleMermaidWheelZoomArgs): boolean {
+}: {
+  zoomDelta: number;
+}): boolean {
   return zoomDelta !== 0;
+}
+
+export function getMermaidGestureEventData({
+  event,
+}: {
+  event: Event;
+}): GestureEventData | null {
+  const gesture = event as Event & Partial<GestureEventData>;
+  if (
+    typeof gesture.clientX !== "number" ||
+    typeof gesture.clientY !== "number" ||
+    typeof gesture.scale !== "number"
+  ) {
+    return null;
+  }
+  return {
+    clientX: gesture.clientX,
+    clientY: gesture.clientY,
+    scale: gesture.scale,
+  };
 }
 
 export function zoomMermaidDiagramView({
   focalPoint,
   nextScale,
   view,
-}: ZoomMermaidDiagramViewArgs): MermaidDiagramView {
-  const clampedNextScale = clampMermaidScale(nextScale);
-  if (clampedNextScale === view.scale) {
-    return view;
-  }
-
-  const scaleRatio = clampedNextScale / view.scale;
+}: {
+  focalPoint: Point;
+  nextScale: number;
+  view: DiagramView;
+}): DiagramView {
+  const scale = clampMermaidScale(nextScale);
+  if (scale === view.scale) return view;
+  const ratio = scale / view.scale;
   return {
     offset: {
-      x: focalPoint.x - scaleRatio * (focalPoint.x - view.offset.x),
-      y: focalPoint.y - scaleRatio * (focalPoint.y - view.offset.y),
+      x: focalPoint.x - ratio * (focalPoint.x - view.offset.x),
+      y: focalPoint.y - ratio * (focalPoint.y - view.offset.y),
     },
-    scale: clampedNextScale,
+    scale,
   };
 }
 
 export function pinchMermaidDiagramView({
   pinchState,
   touchPair,
-}: PinchMermaidDiagramViewArgs): MermaidDiagramView {
-  if (pinchState.startDistance <= 0) {
-    return pinchState.startView;
-  }
-
-  const zoomedView = zoomMermaidDiagramView({
+}: {
+  pinchState: PinchState;
+  touchPair: TouchPair;
+}): DiagramView {
+  if (pinchState.startDistance <= 0) return pinchState.startView;
+  const zoomed = zoomMermaidDiagramView({
     focalPoint: pinchState.startCenter,
     nextScale:
       pinchState.startView.scale *
       (touchPair.distance / pinchState.startDistance),
     view: pinchState.startView,
   });
-
   return {
     offset: {
-      x: zoomedView.offset.x + touchPair.center.x - pinchState.startCenter.x,
-      y: zoomedView.offset.y + touchPair.center.y - pinchState.startCenter.y,
+      x: zoomed.offset.x + touchPair.center.x - pinchState.startCenter.x,
+      y: zoomed.offset.y + touchPair.center.y - pinchState.startCenter.y,
     },
-    scale: zoomedView.scale,
+    scale: zoomed.scale,
   };
 }
 
-function createMermaidDialogDiagramStyle({
-  view,
-}: CreateMermaidDialogDiagramStyleArgs): MermaidDialogDiagramStyle {
+function resolveFocalPoint(
+  container: HTMLElement,
+  clientX: number,
+  clientY: number,
+): Point {
+  const rect = container.getBoundingClientRect();
+  const inside =
+    clientX >= rect.left &&
+    clientX <= rect.right &&
+    clientY >= rect.top &&
+    clientY <= rect.bottom;
+  if (!inside) return ORIGIN;
   return {
-    transform: `translate(${view.offset.x}px, ${view.offset.y}px) scale(${view.scale})`,
-    transformOrigin: "center center",
+    x: clientX - rect.left - rect.width / 2,
+    y: clientY - rect.top - rect.height / 2,
   };
 }
 
-function MermaidDiagramContainer({
-  children,
-  className,
-  ref,
-  ...containerProps
-}: MermaidDiagramContainerProps) {
+function readTouchPair(
+  container: HTMLElement,
+  touches: TouchList,
+): TouchPair | null {
+  const a = touches.item(0);
+  const b = touches.item(1);
+  if (!a || !b) return null;
+  const rect = container.getBoundingClientRect();
+  const midX = rect.left + rect.width / 2;
+  const midY = rect.top + rect.height / 2;
+  const ax = a.clientX - midX;
+  const ay = a.clientY - midY;
+  const bx = b.clientX - midX;
+  const by = b.clientY - midY;
+  return {
+    center: { x: (ax + bx) / 2, y: (ay + by) / 2 },
+    distance: Math.hypot(ax - bx, ay - by),
+  };
+}
+
+function DiagramToolbarButton({
+  ariaLabel,
+  ariaPressed,
+  icon,
+  onClick,
+}: {
+  ariaLabel: string;
+  ariaPressed?: boolean;
+  icon: IconName;
+  onClick: () => void;
+}) {
   return (
-    <div
-      {...containerProps}
-      ref={ref}
-      className={cn(
-        "my-2 overflow-hidden rounded-md border border-border bg-surface-recessed",
-        className,
-      )}
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="size-7 text-muted-foreground"
+      onClick={onClick}
+      aria-label={ariaLabel}
+      aria-pressed={ariaPressed}
     >
-      {children}
-    </div>
+      <Icon name={icon} />
+    </Button>
   );
 }
 
-function MermaidDiagramDialog({
+function MermaidDiagramDialogBody({
   diagram,
-  onOpenChange,
   open,
   source,
-}: MermaidDiagramDialogProps) {
-  const dialogViewportRef = useRef<HTMLDivElement>(null);
-  const dialogDiagramRef = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState<MermaidDiagramView>(
-    createInitialMermaidDiagramView,
-  );
-  const viewRef = useRef<MermaidDiagramView>(view);
-  const pinchStateRef = useRef<MermaidDiagramPinchState | null>(null);
-  const gestureStateRef = useRef<MermaidDiagramGestureState | null>(null);
-  const [dragState, setDragState] = useState<MermaidDiagramDragState | null>(
-    null,
-  );
-  const diagramStyle = createMermaidDialogDiagramStyle({ view });
-  const isDragging = dragState !== null;
-  const zoomFromWheelEvent = useCallback((event: MermaidWheelZoomEvent) => {
-    const viewportElement = dialogViewportRef.current;
-    if (!viewportElement) {
-      return;
-    }
-
-    const zoomDelta = getMermaidWheelZoomDelta({
-      deltaX: event.deltaX,
-      deltaY: event.deltaY,
-      deltaZ: event.deltaZ,
-    });
-
-    if (!shouldHandleMermaidWheelZoom({ zoomDelta })) {
-      return;
-    }
-
-    if (event.cancelable) {
-      event.preventDefault();
-    }
-    event.stopPropagation();
-
-    const focalPoint = getMermaidDiagramFocalPoint({
-      clientX: event.clientX,
-      clientY: event.clientY,
-      container: viewportElement,
-    });
-    const zoomFactor = getMermaidWheelZoomFactor({
-      deltaMode: event.deltaMode,
-      deltaY: zoomDelta,
-    });
-
-    setView((currentView) =>
-      zoomMermaidDiagramView({
-        focalPoint,
-        nextScale: currentView.scale * zoomFactor,
-        view: currentView,
-      }),
-    );
-  }, []);
+}: {
+  diagram: RenderedMermaidDiagram;
+  open: boolean;
+  source: string;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const diagramRef = useRef<HTMLDivElement>(null);
+  const [view, setView] = useState<DiagramView>(DEFAULT_VIEW);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const svgHtml = useMemo(() => ({ __html: diagram.svg }), [diagram.svg]);
+  const viewRef = useRef<DiagramView>(DEFAULT_VIEW);
+  const pinchRef = useRef<PinchState | null>(null);
+  const gestureRef = useRef<{
+    startScale: number;
+    startView: DiagramView;
+  } | null>(null);
 
   useEffect(() => {
     viewRef.current = view;
   }, [view]);
 
   useEffect(() => {
-    if (!open) {
-      const initialView = createInitialMermaidDiagramView();
-      viewRef.current = initialView;
-      setView(initialView);
-      setDragState(null);
-      pinchStateRef.current = null;
-      gestureStateRef.current = null;
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-
-    const diagramElement = dialogDiagramRef.current;
-    if (!diagramElement) {
-      return;
-    }
-
-    diagram.bindFunctions?.(diagramElement);
+    if (!open || !diagramRef.current) return;
+    diagram.bindFunctions?.(diagramRef.current);
   }, [diagram, open]);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
+  const applyWheelZoom = useCallback((event: WheelZoomEvent) => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const zoomDelta = getMermaidWheelZoomDelta(event);
+    if (!shouldHandleMermaidWheelZoom({ zoomDelta })) return;
+    if (event.cancelable) event.preventDefault();
+    event.stopPropagation();
 
-    const viewportElement = dialogViewportRef.current;
-    if (!viewportElement) {
-      return;
-    }
-
-    const handleWheel = (event: WheelEvent) => {
-      zoomFromWheelEvent(event);
-    };
-
-    const handleGestureStart = (event: Event) => {
-      const gestureEventData = getMermaidGestureEventData({ event });
-      if (gestureEventData === null || gestureEventData.scale <= 0) {
-        gestureStateRef.current = null;
-        return;
-      }
-
-      if (event.cancelable) {
-        event.preventDefault();
-      }
-
-      gestureStateRef.current = {
-        startScale: gestureEventData.scale,
-        startView: viewRef.current,
-      };
-      setDragState(null);
-    };
-
-    const handleGestureChange = (event: Event) => {
-      const gestureState = gestureStateRef.current;
-      const gestureEventData = getMermaidGestureEventData({ event });
-      if (
-        gestureState === null ||
-        gestureEventData === null ||
-        gestureState.startScale <= 0 ||
-        gestureEventData.scale <= 0
-      ) {
-        return;
-      }
-
-      if (event.cancelable) {
-        event.preventDefault();
-      }
-
-      const focalPoint = getMermaidDiagramFocalPoint({
-        clientX: gestureEventData.clientX,
-        clientY: gestureEventData.clientY,
-        container: viewportElement,
-      });
-
-      setView(
-        zoomMermaidDiagramView({
-          focalPoint,
-          nextScale:
-            gestureState.startView.scale *
-            (gestureEventData.scale / gestureState.startScale),
-          view: gestureState.startView,
-        }),
-      );
-    };
-
-    const handleGestureEnd = () => {
-      gestureStateRef.current = null;
-    };
-
-    const handleTouchStart = (event: TouchEvent) => {
-      if (event.touches.length < 2) {
-        pinchStateRef.current = null;
-        return;
-      }
-
-      if (event.cancelable) {
-        event.preventDefault();
-      }
-
-      const touchPair = getMermaidTouchPair({
-        container: viewportElement,
-        touches: event.touches,
-      });
-      if (touchPair === null) {
-        return;
-      }
-
-      pinchStateRef.current = {
-        startCenter: touchPair.center,
-        startDistance: touchPair.distance,
-        startView: viewRef.current,
-      };
-      setDragState(null);
-    };
-
-    const handleTouchMove = (event: TouchEvent) => {
-      const pinchState = pinchStateRef.current;
-      if (pinchState === null || event.touches.length < 2) {
-        return;
-      }
-
-      if (event.cancelable) {
-        event.preventDefault();
-      }
-
-      const touchPair = getMermaidTouchPair({
-        container: viewportElement,
-        touches: event.touches,
-      });
-      if (touchPair === null) {
-        return;
-      }
-
-      setView(pinchMermaidDiagramView({ pinchState, touchPair }));
-    };
-
-    const handleTouchEnd = (event: TouchEvent) => {
-      if (event.touches.length < 2) {
-        pinchStateRef.current = null;
-      }
-    };
-
-    window.addEventListener("wheel", handleWheel, {
-      capture: true,
-      passive: false,
+    const focalPoint = resolveFocalPoint(
+      viewport,
+      event.clientX,
+      event.clientY,
+    );
+    const factor = getMermaidWheelZoomFactor({
+      deltaMode: event.deltaMode,
+      deltaY: zoomDelta,
     });
-    window.addEventListener("gesturestart", handleGestureStart, {
-      capture: true,
-      passive: false,
-    });
-    window.addEventListener("gesturechange", handleGestureChange, {
-      capture: true,
-      passive: false,
-    });
-    window.addEventListener("gestureend", handleGestureEnd, {
-      capture: true,
-    });
-    viewportElement.addEventListener("touchstart", handleTouchStart, {
-      passive: false,
-    });
-    viewportElement.addEventListener("touchmove", handleTouchMove, {
-      passive: false,
-    });
-    viewportElement.addEventListener("touchend", handleTouchEnd);
-    viewportElement.addEventListener("touchcancel", handleTouchEnd);
-
-    return () => {
-      window.removeEventListener("wheel", handleWheel, { capture: true });
-      window.removeEventListener("gesturestart", handleGestureStart, {
-        capture: true,
-      });
-      window.removeEventListener("gesturechange", handleGestureChange, {
-        capture: true,
-      });
-      window.removeEventListener("gestureend", handleGestureEnd, {
-        capture: true,
-      });
-      viewportElement.removeEventListener("touchstart", handleTouchStart);
-      viewportElement.removeEventListener("touchmove", handleTouchMove);
-      viewportElement.removeEventListener("touchend", handleTouchEnd);
-      viewportElement.removeEventListener("touchcancel", handleTouchEnd);
-    };
-  }, [open, zoomFromWheelEvent]);
-
-  const zoomOut = () => {
-    setView((currentView) =>
+    setView((current) =>
       zoomMermaidDiagramView({
-        focalPoint: MERMAID_DIAGRAM_CENTER_POINT,
-        nextScale: currentView.scale - MERMAID_DIAGRAM_SCALE_STEP,
-        view: currentView,
+        focalPoint,
+        nextScale: current.scale * factor,
+        view: current,
       }),
     );
-  };
+  }, []);
 
-  const zoomIn = () => {
-    setView((currentView) =>
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!open || !viewport) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    window.addEventListener("wheel", applyWheelZoom, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+
+    window.addEventListener(
+      "gesturestart",
+      (event) => {
+        const data = getMermaidGestureEventData({ event });
+        if (!data || data.scale <= 0) {
+          gestureRef.current = null;
+          return;
+        }
+        if (event.cancelable) event.preventDefault();
+        if (pinchRef.current !== null) {
+          gestureRef.current = null;
+          return;
+        }
+        gestureRef.current = {
+          startScale: data.scale,
+          startView: viewRef.current,
+        };
+        setDrag(null);
+      },
+      { capture: true, passive: false, signal },
+    );
+
+    window.addEventListener(
+      "gesturechange",
+      (event) => {
+        if (pinchRef.current !== null) {
+          if (event.cancelable) event.preventDefault();
+          return;
+        }
+        const state = gestureRef.current;
+        const data = getMermaidGestureEventData({ event });
+        if (!state || !data || state.startScale <= 0 || data.scale <= 0) return;
+        if (event.cancelable) event.preventDefault();
+        setView(
+          zoomMermaidDiagramView({
+            focalPoint: resolveFocalPoint(viewport, data.clientX, data.clientY),
+            nextScale: state.startView.scale * (data.scale / state.startScale),
+            view: state.startView,
+          }),
+        );
+      },
+      { capture: true, passive: false, signal },
+    );
+
+    window.addEventListener(
+      "gestureend",
+      () => {
+        gestureRef.current = null;
+      },
+      { capture: true, signal },
+    );
+
+    viewport.addEventListener(
+      "touchstart",
+      (event) => {
+        if (event.touches.length < 2) {
+          pinchRef.current = null;
+          return;
+        }
+        if (event.cancelable) event.preventDefault();
+        const pair = readTouchPair(viewport, event.touches);
+        if (!pair) return;
+        gestureRef.current = null;
+        pinchRef.current = {
+          startCenter: pair.center,
+          startDistance: pair.distance,
+          startView: viewRef.current,
+        };
+        setDrag(null);
+      },
+      { passive: false, signal },
+    );
+
+    viewport.addEventListener(
+      "touchmove",
+      (event) => {
+        const state = pinchRef.current;
+        if (!state || event.touches.length < 2) return;
+        if (event.cancelable) event.preventDefault();
+        const pair = readTouchPair(viewport, event.touches);
+        if (pair)
+          setView(
+            pinchMermaidDiagramView({ pinchState: state, touchPair: pair }),
+          );
+      },
+      { passive: false, signal },
+    );
+
+    const endTouch = (event: TouchEvent) => {
+      if (event.touches.length < 2) pinchRef.current = null;
+    };
+    viewport.addEventListener("touchend", endTouch, { signal });
+    viewport.addEventListener("touchcancel", endTouch, { signal });
+
+    return () => {
+      controller.abort();
+      pinchRef.current = null;
+      gestureRef.current = null;
+    };
+  }, [applyWheelZoom, open]);
+
+  const stepZoom = (delta: number) => {
+    setView((current) =>
       zoomMermaidDiagramView({
-        focalPoint: MERMAID_DIAGRAM_CENTER_POINT,
-        nextScale: currentView.scale + MERMAID_DIAGRAM_SCALE_STEP,
-        view: currentView,
+        focalPoint: ORIGIN,
+        nextScale: current.scale + delta,
+        view: current,
       }),
     );
   };
 
   const resetView = () => {
-    const initialView = createInitialMermaidDiagramView();
-    viewRef.current = initialView;
-    setView(initialView);
-    setDragState(null);
-    pinchStateRef.current = null;
-    gestureStateRef.current = null;
+    viewRef.current = DEFAULT_VIEW;
+    setView(DEFAULT_VIEW);
+    setDrag(null);
+    pinchRef.current = null;
+    gestureRef.current = null;
   };
 
-  const handlePointerDown: MermaidDiagramPointerHandler = (event) => {
+  const onPointerDown: PointerEventHandler<HTMLDivElement> = (event) => {
     if (
       !event.isPrimary ||
-      pinchStateRef.current !== null ||
+      pinchRef.current !== null ||
       (event.pointerType === "mouse" && event.button !== 0)
     ) {
       return;
     }
-
     event.currentTarget.setPointerCapture(event.pointerId);
-    setDragState({
+    setDrag({
       pointerId: event.pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
-      startOffset: view.offset,
+      startOffset: viewRef.current.offset,
     });
   };
 
-  const handlePointerMove: MermaidDiagramPointerHandler = (event) => {
-    if (dragState === null || dragState.pointerId !== event.pointerId) {
-      return;
-    }
-
-    setView((currentView) => ({
+  const onPointerMove: PointerEventHandler<HTMLDivElement> = (event) => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    setView((current) => ({
       offset: {
-        x: dragState.startOffset.x + event.clientX - dragState.startClientX,
-        y: dragState.startOffset.y + event.clientY - dragState.startClientY,
+        x: drag.startOffset.x + event.clientX - drag.startClientX,
+        y: drag.startOffset.y + event.clientY - drag.startClientY,
       },
-      scale: currentView.scale,
+      scale: current.scale,
     }));
   };
 
-  const handlePointerEnd: MermaidDiagramPointerHandler = (event) => {
-    if (dragState?.pointerId !== event.pointerId) {
-      return;
-    }
-
-    setDragState(null);
+  const onPointerEnd: PointerEventHandler<HTMLDivElement> = (event) => {
+    if (drag?.pointerId !== event.pointerId) return;
+    setDrag(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[min(84dvh,58rem)] w-full max-w-none gap-0 overflow-hidden border-border bg-background p-0 shadow-sm md:w-[min(96vw,88rem)] [&>button]:right-2 [&>button]:top-2 [&>button]:z-20 [&>button]:flex [&>button]:size-8 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:bg-surface-scrim/95 [&>button]:text-muted-foreground [&>button]:opacity-100 [&>button]:backdrop-blur-sm [&>button]:hover:bg-state-hover [&>button]:hover:text-foreground">
-        <DialogTitle className="sr-only">Mermaid diagram</DialogTitle>
-        <DialogDescription className="sr-only">
-          Expanded Mermaid diagram preview with zoom and pan controls.
-        </DialogDescription>
-        <div className="absolute right-2 top-8 z-10 flex h-8 items-center gap-1 rounded-md bg-surface-scrim/95 p-0.5 backdrop-blur-sm md:right-11 md:top-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 text-muted-foreground"
-            onClick={zoomOut}
-            aria-label="Zoom out"
-          >
-            <Icon name="ZoomOut" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 text-muted-foreground"
-            onClick={zoomIn}
-            aria-label="Zoom in"
-          >
-            <Icon name="ZoomIn" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 text-muted-foreground"
-            onClick={resetView}
-            aria-label="Reset view"
-          >
-            <Icon name="RotateCcw" />
-          </Button>
-          <CopyButton
-            text={source}
-            label="Copy Mermaid source"
-            className="size-7 rounded-md hover:bg-state-hover hover:text-foreground"
-            iconClassName="size-4"
+    <>
+      <div className="absolute right-2 top-8 z-10 flex h-8 items-center gap-1 rounded-md bg-surface-scrim/95 p-0.5 backdrop-blur-sm md:right-11 md:top-2">
+        <DiagramToolbarButton
+          ariaLabel="Zoom out"
+          icon="ZoomOut"
+          onClick={() => stepZoom(-SCALE_STEP)}
+        />
+        <DiagramToolbarButton
+          ariaLabel="Zoom in"
+          icon="ZoomIn"
+          onClick={() => stepZoom(SCALE_STEP)}
+        />
+        <DiagramToolbarButton
+          ariaLabel="Reset view"
+          icon="RotateCcw"
+          onClick={resetView}
+        />
+        <CopyButton
+          text={source}
+          label="Copy Mermaid source"
+          className="size-7 rounded-md hover:bg-state-hover hover:text-foreground"
+          iconClassName="size-4"
+        />
+      </div>
+      <div
+        ref={viewportRef}
+        className={cn(
+          "min-h-0 flex-1 touch-none overflow-hidden bg-surface-recessed",
+          drag !== null ? "cursor-grabbing" : "cursor-grab",
+        )}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerEnd}
+        onPointerCancel={onPointerEnd}
+        onWheelCapture={applyWheelZoom}
+      >
+        <div className="flex h-full w-full items-center justify-center p-6">
+          <div
+            ref={diagramRef}
+            className="flex h-full w-full select-none items-center justify-center [&_svg]:block [&_svg]:h-auto [&_svg]:max-h-full [&_svg]:max-w-full"
+            role="img"
+            aria-label="Mermaid diagram"
+            style={{
+              transform: `translate(${view.offset.x}px, ${view.offset.y}px) scale(${view.scale})`,
+              transformOrigin: "center center",
+            }}
+            dangerouslySetInnerHTML={svgHtml}
           />
         </div>
-        <div
-          ref={dialogViewportRef}
-          className={cn(
-            "min-h-0 flex-1 touch-none overflow-hidden bg-surface-recessed",
-            isDragging ? "cursor-grabbing" : "cursor-grab",
-          )}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerEnd}
-          onPointerCancel={handlePointerEnd}
-          onWheelCapture={zoomFromWheelEvent}
-        >
-          <div className="flex h-full w-full items-center justify-center p-6">
-            <div
-              ref={dialogDiagramRef}
-              className="flex h-full w-full select-none items-center justify-center [&_svg]:block [&_svg]:h-auto [&_svg]:max-h-full [&_svg]:max-w-full"
-              role="img"
-              aria-label="Mermaid diagram"
-              style={diagramStyle}
-              dangerouslySetInnerHTML={{ __html: diagram.svg }}
-            />
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+      </div>
+    </>
   );
 }
 
 export function MarkdownMermaidDiagram({
   preferredTheme,
   source,
-}: MarkdownMermaidDiagramProps) {
+}: {
+  preferredTheme: Theme;
+  source: string;
+}) {
   const reactId = useId();
-  const containerElementRef = useRef<HTMLDivElement>(null);
-  const diagramElementRef = useRef<HTMLDivElement>(null);
-  const renderId = useMemo(() => buildMermaidRenderId(reactId), [reactId]);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const diagramRef = useRef<HTMLDivElement>(null);
+  const renderId = useMemo(
+    () => `room-mermaid-${reactId.replace(/[^a-zA-Z0-9_-]/gu, "")}`,
+    [reactId],
+  );
   const appThemeEpoch = useAppThemeEpoch();
-  const [initialCachedDiagram] = useState(() =>
-    peekMermaidRenderCache(
-      buildMermaidRenderCacheKey({ appThemeEpoch, preferredTheme, source }),
-    ),
+  const themeKey = `${preferredTheme}\0${appThemeEpoch}`;
+  const cacheKey = buildMermaidRenderCacheKey({
+    appThemeEpoch,
+    preferredTheme,
+    source,
+  });
+
+  const [initialCacheHit] = useState(() => peekMermaidRenderCache(cacheKey));
+  const [settled, setSettled] = useState<RenderResultState | null>(() =>
+    initialCacheHit === null
+      ? null
+      : {
+          cacheKey,
+          diagram: initialCacheHit,
+          kind: "rendered",
+          source,
+          themeKey,
+        },
   );
-  const [renderState, setRenderState] = useState<MermaidRenderState>(() =>
-    initialCachedDiagram === null
-      ? { kind: "loading" }
-      : { kind: "rendered", diagram: initialCachedDiagram },
+  const [inViewport, setInViewport] = useState(initialCacheHit !== null);
+  const [sourceModeScope, setSourceModeScope] = useState<string | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogSession, setDialogSession] = useState(0);
+  const lastSourceRef = useRef<string | null>(
+    initialCacheHit === null ? null : source,
   );
-  const [isDialogOpen, setIsDialogOpen] = useState(false);
-  const [displayMode, setDisplayMode] =
-    useState<MermaidDiagramDisplayMode>("preview");
-  const [hasEnteredViewport, setHasEnteredViewport] = useState(
-    initialCachedDiagram !== null,
-  );
-  const renderedSourceRef = useRef<string | null>(
-    initialCachedDiagram === null ? null : source,
+  const lastThemeKeyRef = useRef<string | null>(
+    initialCacheHit === null ? null : themeKey,
   );
 
   useEffect(() => {
-    const containerElement = containerElementRef.current;
-    if (hasEnteredViewport || containerElement === null) {
-      return;
-    }
-    return observeMermaidViewportEntry(containerElement, () => {
-      setHasEnteredViewport(true);
-    });
-  }, [hasEnteredViewport]);
+    const container = containerRef.current;
+    if (inViewport || !container) return;
+    return observeMermaidViewportEntry(container, () => setInViewport(true));
+  }, [inViewport]);
 
   useEffect(() => {
-    if (!hasEnteredViewport) {
-      return;
-    }
-    const cacheKey = buildMermaidRenderCacheKey({
-      appThemeEpoch,
-      preferredTheme,
-      source,
-    });
-    const cachedDiagram = readMermaidRenderCache(cacheKey);
+    if (!inViewport) return;
+
+    const cached = readMermaidRenderCache(cacheKey);
     const isSourceUpdate =
-      renderedSourceRef.current !== null &&
-      renderedSourceRef.current !== source;
-    renderedSourceRef.current = source;
-    if (cachedDiagram !== null) {
-      setRenderState((currentState) =>
-        currentState.kind === "rendered" &&
-        currentState.diagram === cachedDiagram
-          ? currentState
-          : { kind: "rendered", diagram: cachedDiagram },
-      );
-      setDisplayMode("preview");
-      return;
+      lastSourceRef.current !== null && lastSourceRef.current !== source;
+    const isThemeChange =
+      lastThemeKeyRef.current !== null && lastThemeKeyRef.current !== themeKey;
+    lastSourceRef.current = source;
+    lastThemeKeyRef.current = themeKey;
+
+    let active = true;
+    if (cached !== null) {
+      queueMicrotask(() => {
+        if (!active) return;
+        setSettled((current) =>
+          current !== null &&
+          current.cacheKey === cacheKey &&
+          current.kind === "rendered" &&
+          current.diagram === cached
+            ? current
+            : { cacheKey, diagram: cached, kind: "rendered", source, themeKey },
+        );
+        setSourceModeScope(null);
+      });
+      return () => {
+        active = false;
+      };
     }
 
-    let isCurrentRender = true;
-    const runRender = () => {
+    if (!isSourceUpdate || isThemeChange) {
+      queueMicrotask(() => {
+        if (active) setSourceModeScope(null);
+      });
+    }
+
+    const executeRender = () => {
       loadMermaid()
         .then((mermaid) => {
-          if (!isCurrentRender) {
-            return null;
-          }
-          mermaid.initialize(buildMermaidConfig(preferredTheme));
+          if (!active) return null;
+          mermaid.initialize(createMermaidConfig(preferredTheme));
           return mermaid.render(renderId, source);
         })
-        .then((renderResult) => {
-          if (!isCurrentRender || renderResult === null) {
-            return;
-          }
+        .then((result) => {
+          if (!active || result === null) return;
           const diagram: RenderedMermaidDiagram = {
-            bindFunctions: renderResult.bindFunctions,
-            svg: renderResult.svg,
+            bindFunctions: result.bindFunctions,
+            svg: result.svg,
           };
           storeMermaidRenderCache(cacheKey, diagram);
-          setRenderState({ kind: "rendered", diagram });
+          setSettled({
+            cacheKey,
+            diagram,
+            kind: "rendered",
+            source,
+            themeKey,
+          });
         })
         .catch(() => {
-          if (!isCurrentRender) {
-            return;
-          }
-          setRenderState({ kind: "source" });
+          if (!active) return;
+          setSettled({ cacheKey, kind: "source", source, themeKey });
         });
     };
 
     if (!isSourceUpdate) {
-      setRenderState({ kind: "loading" });
-      setDisplayMode("preview");
-      runRender();
+      executeRender();
       return () => {
-        isCurrentRender = false;
+        active = false;
       };
     }
-    const timeoutId = window.setTimeout(
-      runRender,
+
+    const timer = window.setTimeout(
+      executeRender,
       MERMAID_SOURCE_RENDER_DEBOUNCE_MS,
     );
     return () => {
-      isCurrentRender = false;
-      window.clearTimeout(timeoutId);
+      active = false;
+      window.clearTimeout(timer);
     };
-  }, [appThemeEpoch, hasEnteredViewport, preferredTheme, renderId, source]);
+  }, [cacheKey, inViewport, preferredTheme, renderId, source, themeKey]);
+
+  let displayed: DisplayedState;
+  if (settled !== null && settled.cacheKey === cacheKey) {
+    displayed = settled;
+  } else if (!inViewport) {
+    displayed = { kind: "loading" };
+  } else {
+    const cached = peekMermaidRenderCache(cacheKey);
+    if (cached !== null) {
+      displayed = { diagram: cached, kind: "rendered" };
+    } else if (
+      settled !== null &&
+      settled.themeKey === themeKey &&
+      settled.source !== source
+    ) {
+      displayed = settled;
+    } else {
+      displayed = { kind: "loading" };
+    }
+  }
+
+  const renderedDiagram =
+    displayed.kind === "rendered" ? displayed.diagram : null;
+  const inlineSvgHtml = useMemo(
+    () => (renderedDiagram ? { __html: renderedDiagram.svg } : null),
+    [renderedDiagram],
+  );
+  const sourceToggleActive = sourceModeScope === themeKey;
+  const showPreview = renderedDiagram !== null && !sourceToggleActive;
+  const showSource =
+    displayed.kind === "source" ||
+    (renderedDiagram !== null && sourceToggleActive);
 
   useEffect(() => {
-    if (renderState.kind !== "rendered" || displayMode !== "preview") {
-      return;
-    }
+    if (!renderedDiagram || !showPreview || !diagramRef.current) return;
+    renderedDiagram.bindFunctions?.(diagramRef.current);
+  }, [renderedDiagram, showPreview]);
 
-    const diagramElement = diagramElementRef.current;
-    if (!diagramElement) {
-      return;
-    }
-
-    renderState.diagram.bindFunctions?.(diagramElement);
-  }, [displayMode, renderState]);
-
-  const isRendered = renderState.kind === "rendered";
-  const showRenderedDiagram = isRendered && displayMode === "preview";
-  const showSource =
-    renderState.kind === "source" || (isRendered && displayMode === "source");
-  const toggleDisplayMode = () => {
-    setDisplayMode((currentDisplayMode) =>
-      currentDisplayMode === "preview" ? "source" : "preview",
-    );
+  const setDialogVisibility = (nextOpen: boolean) => {
+    if (nextOpen) setDialogSession((count) => count + 1);
+    setDialogOpen(nextOpen);
   };
 
   return (
-    <MermaidDiagramContainer ref={containerElementRef}>
+    <div
+      ref={containerRef}
+      className="my-2 overflow-hidden rounded-md border border-border bg-surface-recessed"
+    >
       <div className="flex items-center justify-between pl-3 pr-1.5 pt-1.5">
         <span className="font-mono text-xs uppercase text-muted-foreground">
           mermaid
         </span>
         <div className="flex items-center gap-1">
-          {isRendered ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-7 text-muted-foreground"
-              onClick={toggleDisplayMode}
-              aria-label="Show Mermaid source"
-              aria-pressed={displayMode === "source"}
-            >
-              <Icon name="Code" />
-            </Button>
-          ) : null}
-          {isRendered ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-7 text-muted-foreground"
-              onClick={() => setIsDialogOpen(true)}
-              aria-label="Open Mermaid diagram"
-            >
-              <Icon name="Maximize2" />
-            </Button>
+          {renderedDiagram !== null ? (
+            <>
+              <DiagramToolbarButton
+                ariaLabel="Show Mermaid source"
+                ariaPressed={sourceToggleActive}
+                icon="Code"
+                onClick={() =>
+                  setSourceModeScope((current) =>
+                    current === themeKey ? null : themeKey,
+                  )
+                }
+              />
+              <DiagramToolbarButton
+                ariaLabel="Open Mermaid diagram"
+                icon="Maximize2"
+                onClick={() => setDialogVisibility(true)}
+              />
+            </>
           ) : null}
           <CopyButton text={source} label="Copy Mermaid source" />
         </div>
       </div>
-      {showRenderedDiagram ? (
+      {showPreview && inlineSvgHtml !== null ? (
         <div className="overflow-x-auto px-3 pb-3 pt-2">
           <div
-            ref={diagramElementRef}
+            ref={diagramRef}
             className="min-w-0 [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-w-full"
             role="img"
             aria-label="Mermaid diagram"
-            dangerouslySetInnerHTML={{ __html: renderState.diagram.svg }}
+            dangerouslySetInnerHTML={inlineSvgHtml}
           />
         </div>
       ) : null}
-      {renderState.kind === "loading" ? (
+      {displayed.kind === "loading" ? (
         <div className="flex min-h-24 items-center justify-center px-3 pb-3 pt-2 text-xs text-muted-foreground">
           Rendering diagram...
         </div>
@@ -1152,14 +860,22 @@ export function MarkdownMermaidDiagram({
           <code className="font-mono text-xs language-mermaid">{source}</code>
         </pre>
       ) : null}
-      {isRendered ? (
-        <MermaidDiagramDialog
-          diagram={renderState.diagram}
-          open={isDialogOpen}
-          onOpenChange={setIsDialogOpen}
-          source={source}
-        />
+      {renderedDiagram !== null ? (
+        <Dialog open={dialogOpen} onOpenChange={setDialogVisibility}>
+          <DialogContent className={DIALOG_CONTENT_CLASS}>
+            <DialogTitle className="sr-only">Mermaid diagram</DialogTitle>
+            <DialogDescription className="sr-only">
+              Expanded Mermaid diagram preview with zoom and pan controls.
+            </DialogDescription>
+            <MermaidDiagramDialogBody
+              key={dialogSession}
+              diagram={renderedDiagram}
+              open={dialogOpen}
+              source={source}
+            />
+          </DialogContent>
+        </Dialog>
       ) : null}
-    </MermaidDiagramContainer>
+    </div>
   );
 }

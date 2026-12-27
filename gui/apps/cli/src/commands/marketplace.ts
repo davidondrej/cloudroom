@@ -6,75 +6,65 @@ import { createCliRoomSdk } from "../client.js";
 import { renderBorderlessTable } from "../table.js";
 import { outputJson, type JsonOutputOptions } from "./helpers.js";
 
-function normalizeSource(source: string): string {
-  const trimmed = source.trim();
-  return trimmed.startsWith("path:")
-    ? `path:${resolve(trimmed.slice("path:".length))}`
-    : trimmed;
+function canonicalizeSource(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("path:")) {
+    return `path:${resolve(trimmed.slice(5))}`;
+  }
+  return trimmed;
 }
 
-function formatTimestamp(value: number | null): string {
-  if (value === null) return "never";
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
+function isoOrNever(ts: number | null): string {
+  if (ts === null) return "never";
+  const d = new Date(ts);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : String(ts);
 }
 
-function printMarketplace(marketplace: PluginMarketplace): void {
-  console.log(`${marketplace.name}  ${marketplace.displayName}`);
-  console.log(`  source: ${marketplace.source}`);
-  if (marketplace.resolvedCommit !== null) {
-    console.log(`  commit: ${marketplace.resolvedCommit}`);
-  }
-  console.log(`  entries: ${marketplace.entryCount}`);
-  console.log(`  refreshed: ${formatTimestamp(marketplace.lastRefreshAt)}`);
-  if (marketplace.lastError !== null) {
-    console.log(`  last error: ${marketplace.lastError}`);
-  }
+function renderMarketplaceDetails(mp: PluginMarketplace): void {
+  console.log(`${mp.name}  ${mp.displayName}`);
+  console.log(`  source: ${mp.source}`);
+  if (mp.resolvedCommit !== null) console.log(`  commit: ${mp.resolvedCommit}`);
+  console.log(`  entries: ${mp.entryCount}`);
+  console.log(`  refreshed: ${isoOrNever(mp.lastRefreshAt)}`);
+  if (mp.lastError !== null) console.log(`  last error: ${mp.lastError}`);
 }
 
 export function registerMarketplaceCommands(
   program: Command,
   getUrl: () => string,
 ): void {
-  const marketplace = program
+  const mp = program
     .command("marketplace")
     .description("Manage the plugin marketplaces cloudroom reads catalogs from");
 
-  marketplace
-    .command("add <source>")
+  mp.command("add <source>")
     .description(
       "Add a marketplace from an https manifest URL, git:<url>[@<ref>], or path:<directory> (validates and caches the catalog; installs nothing)",
     )
     .option("--json", "Output JSON")
     .action(
       action(async (source: string, opts: JsonOutputOptions) => {
-        const added = await createCliRoomSdk(getUrl()).plugins.marketplaces.add({
-          source: normalizeSource(source),
-        });
-        if (opts.json) {
-          outputJson(opts, added);
-          return;
-        }
+        const added = await createCliRoomSdk(
+          getUrl(),
+        ).plugins.marketplaces.add({ source: canonicalizeSource(source) });
+        if (outputJson(opts, added)) return;
         console.log(`Added marketplace ${added.name}:`);
-        printMarketplace(added);
+        renderMarketplaceDetails(added);
         console.log(
           `Adding a marketplace installs nothing. Install an entry with \`room-cli plugin install <id>@${added.name}\`.`,
         );
       }),
     );
 
-  marketplace
-    .command("list")
+  mp.command("list")
     .description("List the marketplaces cloudroom reads catalogs from")
     .option("--json", "Output JSON")
     .action(
       action(async (opts: JsonOutputOptions) => {
-        const marketplaces =
-          await createCliRoomSdk(getUrl()).plugins.marketplaces.list();
-        if (opts.json) {
-          outputJson(opts, marketplaces);
-          return;
-        }
+        const rows = await createCliRoomSdk(
+          getUrl(),
+        ).plugins.marketplaces.list();
+        if (outputJson(opts, rows)) return;
         console.log(
           renderBorderlessTable(
             {
@@ -82,49 +72,44 @@ export function registerMarketplaceCommands(
               colWidths: [24, 58, 9, 26],
               trimTrailingWhitespace: true,
             },
-            marketplaces.map((entry) => [
-              entry.official ? `${entry.name} (official)` : entry.name,
-              entry.source,
-              String(entry.entryCount),
-              entry.lastError === null
-                ? formatTimestamp(entry.lastRefreshAt)
-                : `failed: ${entry.lastError}`,
+            rows.map((m) => [
+              m.official ? `${m.name} (official)` : m.name,
+              m.source,
+              String(m.entryCount),
+              m.lastError === null
+                ? isoOrNever(m.lastRefreshAt)
+                : `failed: ${m.lastError}`,
             ]),
           ),
         );
       }),
     );
 
-  marketplace
-    .command("refresh [name]")
+  mp.command("refresh [name]")
     .description(
       "Re-read one marketplace catalog, or every one of them. Discovery metadata and icons only: a refresh never installs, updates, or runs plugin code",
     )
     .option("--json", "Output JSON")
     .action(
       action(async (name: string | undefined, opts: JsonOutputOptions) => {
-        const results = await createCliRoomSdk(
+        const outcomes = await createCliRoomSdk(
           getUrl(),
-        ).plugins.marketplaces.refresh(name === undefined ? {} : { name });
-        if (opts.json) {
-          outputJson(opts, results);
-          return;
-        }
-        for (const result of results) {
+        ).plugins.marketplaces.refresh(name !== undefined ? { name } : {});
+        if (outputJson(opts, outcomes)) return;
+        for (const item of outcomes) {
           console.log(
-            result.ok
-              ? `${result.name}: ${result.marketplace.entryCount} entries`
-              : `${result.name}: refresh failed (${result.error ?? "unknown error"}); keeping the last catalog`,
+            item.ok
+              ? `${item.name}: ${item.marketplace.entryCount} entries`
+              : `${item.name}: refresh failed (${item.error ?? "unknown error"}); keeping the last catalog`,
           );
         }
-        if (results.some((result) => !result.ok)) process.exit(1);
+        if (outcomes.some((o) => !o.ok)) process.exit(1);
       }),
     );
 
-  marketplace
-    .command("remove <name>")
+  mp.command("remove <name>")
     .description(
-      "Forget a marketplace. bb-official and bb-community cannot be removed. Installed plugins keep their direct sources",
+      "Forget a marketplace. room-official and bb-community cannot be removed. Installed plugins keep their direct sources",
     )
     .option("--json", "Output JSON")
     .action(
@@ -132,15 +117,13 @@ export function registerMarketplaceCommands(
         const removed = await createCliRoomSdk(
           getUrl(),
         ).plugins.marketplaces.remove({ name });
-        if (opts.json) {
-          outputJson(opts, removed);
-          return;
-        }
+        if (outputJson(opts, removed)) return;
         console.log(`Removed marketplace ${name}.`);
-        if (removed.convertedPluginIds.length === 0) return;
-        console.log(
-          `Kept as direct installs: ${removed.convertedPluginIds.join(", ")}`,
-        );
+        if (removed.convertedPluginIds.length > 0) {
+          console.log(
+            `Kept as direct installs: ${removed.convertedPluginIds.join(", ")}`,
+          );
+        }
       }),
     );
 }

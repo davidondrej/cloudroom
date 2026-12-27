@@ -1,4 +1,5 @@
 import {
+  getThreadEventScopeTurnId,
   isStreamDeltaEvent,
   joinStreamDeltas,
   type ThreadEvent,
@@ -16,6 +17,16 @@ const DEFAULT_DEBOUNCE_MS = 100;
 // Streamed text waits longer: every save costs the same disk write however little it holds (#1248), and the app
 // shows streamed text a whole line at a time. Any other event still goes within DEFAULT_DEBOUNCE_MS, or at once.
 const STREAM_DELTA_DEBOUNCE_MS = 250;
+
+// A failed POST is tried again even if no new event comes: a reconnect may have told the server a thread
+// still runs until its queued turn end lands (#2636). The wait doubles while posts keep failing.
+const POST_RETRY_DELAY_MS = 5_000;
+const POST_RETRY_MAX_DELAY_MS = 60_000;
+
+// One POST carries at most this much. A backlog after a long disconnect goes in pieces: as one body it passed
+// V8's string limit, so every retry stalled the daemon and failed again (#3528).
+const MAX_BATCH_EVENTS = 1_000;
+const MAX_BATCH_CHARS = 4 * 1024 * 1024;
 
 const QUEUE_DEPTH_WARN_THRESHOLD = 512;
 const QUEUE_DEPTH_WARN_MIN_AGE_MS = 5_000;
@@ -42,6 +53,8 @@ export interface EventSink {
   emit(event: EventSinkInput): void;
   flush(): Promise<void>;
   dispose(): Promise<void>;
+  /** Threads whose turn the server saw start, then completed here unsent. */
+  threadsWithUnsentTurnEnd(): string[];
 }
 
 interface RejectedEventSummary {
@@ -72,6 +85,17 @@ function isWaitingForApprovalItemEvent(event: ThreadEvent): boolean {
   return event.item.approvalStatus === "waiting_for_approval";
 }
 
+function isFirstTurnOutputEvent(event: ThreadEvent): boolean {
+  if (event.type === "item/started") {
+    return event.item.type !== "userMessage";
+  }
+  return (
+    event.type === "item/agentMessage/delta" ||
+    event.type === "item/reasoning/textDelta" ||
+    event.type === "item/reasoning/summaryTextDelta"
+  );
+}
+
 function shouldFlushThreadEventImmediately(event: ThreadEvent): boolean {
   if (event.type === "turn/started" || event.type === "item/completed") {
     return true;
@@ -92,12 +116,26 @@ function shouldFlushThreadEventImmediately(event: ThreadEvent): boolean {
   return isWaitingForApprovalItemEvent(event);
 }
 
+// A batch that can never go: the server refused it, it is too large for the server or relay (413), or too large
+// to serialize at all (#3528). It is split until the one event at fault is dropped.
 function isPermanentPostRejection(error: Error): boolean {
+  if (error instanceof RangeError) {
+    return true;
+  }
   return (
     error instanceof ServerResponseError &&
     !error.retryable &&
-    error.code === "invalid_request"
+    (error.code === "invalid_request" || error.status === 413)
   );
+}
+
+function serializedLength(event: ThreadEvent): number {
+  try {
+    return JSON.stringify(event).length;
+  } catch {
+    // Too large to serialize: it goes alone, and its post fails for good.
+    return Infinity;
+  }
 }
 
 function summarizeRejectedEvents(
@@ -127,6 +165,11 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
   let disposed = false;
   let backedUpSinceMs: number | null = null;
   let backpressureLogged = false;
+  let postRetryDelayMs = POST_RETRY_DELAY_MS;
+  // Each thread's latest own turn, so a sub-agent turn's end isn't taken for it.
+  const rootTurnIdByThreadId = new Map<string, string>();
+  // Threads whose turn just started and have not flushed their first output yet.
+  const awaitingFirstOutput = new Set<string>();
 
   function maybeLogQueuePressure(): void {
     if (backpressureLogged || backedUpSinceMs === null) {
@@ -207,6 +250,14 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
           },
           "Dropped a daemon event the server will never accept",
         );
+        // The server never stored this turn's start, so it would refuse the turn's end too (#2636).
+        if (
+          offending.event.type === "turn/started" &&
+          rootTurnIdByThreadId.get(offending.threadId) ===
+            getThreadEventScopeTurnId(offending.event.scope)
+        ) {
+          rootTurnIdByThreadId.delete(offending.threadId);
+        }
         return 1;
       }
 
@@ -231,11 +282,28 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
     return batch.length;
   }
 
+  // How many of the first queued events fit in one POST. Always at least one, so an oversized event goes alone.
+  function nextBatchLength(): number {
+    let chars = 0;
+    for (const [index, { event }] of queue.entries()) {
+      if (index === MAX_BATCH_EVENTS) {
+        return index;
+      }
+      chars += serializedLength(event);
+      if (index > 0 && chars > MAX_BATCH_CHARS) {
+        return index;
+      }
+    }
+    return queue.length;
+  }
+
   async function drainQueue(): Promise<void> {
     leftWaiting = false;
     waitingDueAtMs = Infinity;
     while (queue.length > 0 && !disposed && options.isSessionOpen()) {
-      const batch = queue.slice();
+      const batch = queue.slice(0, nextBatchLength());
+      // Events this POST had no room for were due with it, so they go next, not after a wait.
+      const leftBehind = batch.length < queue.length;
       postingCount = batch.length;
       waitingDueAtMs = Infinity;
       let delivered = 0;
@@ -244,17 +312,38 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       } finally {
         postingCount = 0;
       }
+      // A turn whose end the server took, or refused for good, has nothing left to report at a reconnect.
+      for (const { event, threadId } of batch.slice(0, delivered)) {
+        if (
+          event.type === "turn/completed" &&
+          rootTurnIdByThreadId.get(threadId) ===
+            getThreadEventScopeTurnId(event.scope)
+        ) {
+          rootTurnIdByThreadId.delete(threadId);
+        }
+      }
       queue.splice(0, delivered);
       if (queue.length === 0) {
         backedUpSinceMs = null;
         backpressureLogged = false;
       }
       if (delivered < batch.length) {
+        waitingDueAtMs = Math.min(waitingDueAtMs, now() + postRetryDelayMs);
+        postRetryDelayMs = Math.min(
+          postRetryDelayMs * 2,
+          POST_RETRY_MAX_DELAY_MS,
+        );
         return;
       }
+      postRetryDelayMs = POST_RETRY_DELAY_MS;
       // Events that arrived during the POST wait as long as they would have without it. Sent at once, they made
       // a busy daemon post back to back, and every POST is one more disk write on the server (#1248).
-      if (queue.length > 0 && !flushAll && waitingDueAtMs > now()) {
+      if (
+        !leftBehind &&
+        queue.length > 0 &&
+        !flushAll &&
+        waitingDueAtMs > now()
+      ) {
         leftWaiting = true;
         return;
       }
@@ -280,11 +369,21 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
   }
 
   async function flush(): Promise<void> {
+    let joinedPost: boolean;
     do {
+      // A session just opened, or a caller needs every event now: a failure retries in 5 s, not after the old wait.
+      postRetryDelayMs = POST_RETRY_DELAY_MS;
       flushAll = true;
+      // A POST already in flight may have gone out on the session that just closed. If it fails, post again now:
+      // the server may count a thread as running until the turn end it carries lands (#2636).
+      joinedPost = flushPromise !== null;
       await deliverDue();
       // A drain that was already ending when this was called may have left events for the timer.
-    } while (leftWaiting && !disposed);
+    } while (
+      (leftWaiting ||
+        (joinedPost && queue.length > 0 && options.isSessionOpen())) &&
+      !disposed
+    );
   }
 
   // Joins a streamed piece onto the piece before it, so a burst of tokens is saved as one row, not one each.
@@ -313,6 +412,13 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       if (backedUpSinceMs === null) {
         backedUpSinceMs = now();
       }
+      const { event } = input;
+      if (event.type === "turn/started" && !event.parentToolCallId) {
+        const turnId = getThreadEventScopeTurnId(event.scope);
+        if (turnId !== undefined) {
+          rootTurnIdByThreadId.set(input.threadId, turnId);
+        }
+      }
       if (!joinOntoWaitingDelta(input)) {
         queue.push({
           threadId: input.threadId,
@@ -320,11 +426,24 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
         });
       }
       maybeLogQueuePressure();
-      const delayMs = shouldFlushThreadEventImmediately(input.event)
-        ? 0
-        : isStreamDeltaEvent(input.event)
-          ? STREAM_DELTA_DEBOUNCE_MS
-          : DEFAULT_DEBOUNCE_MS;
+      if (input.event.type === "turn/started") {
+        awaitingFirstOutput.add(input.threadId);
+      } else if (
+        input.event.type === "turn/completed" ||
+        input.event.type === "system/error" ||
+        input.event.type === "system/thread/interrupted"
+      ) {
+        awaitingFirstOutput.delete(input.threadId);
+      }
+      const flushFirstOutput =
+        isFirstTurnOutputEvent(input.event) &&
+        awaitingFirstOutput.delete(input.threadId);
+      const delayMs =
+        flushFirstOutput || shouldFlushThreadEventImmediately(input.event)
+          ? 0
+          : isStreamDeltaEvent(input.event)
+            ? STREAM_DELTA_DEBOUNCE_MS
+            : DEFAULT_DEBOUNCE_MS;
       waitingDueAtMs = Math.min(waitingDueAtMs, now() + delayMs);
       scheduleFlush();
     },
@@ -332,10 +451,35 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
     async dispose(): Promise<void> {
       disposed = true;
       clearScheduledFlush();
+      awaitingFirstOutput.clear();
+      rootTurnIdByThreadId.clear();
       if (flushPromise !== null) {
         await flushPromise.catch(() => undefined);
       }
       queue.length = 0;
+    },
+    threadsWithUnsentTurnEnd(): string[] {
+      const ended = new Set<string>();
+      // A turn the server never saw start: it would skip that turn's end (#2636).
+      const unseen = new Set<string>();
+      for (const [index, { event, threadId }] of queue.entries()) {
+        if (
+          (event.type !== "turn/started" && event.type !== "turn/completed") ||
+          getThreadEventScopeTurnId(event.scope) !==
+            rootTurnIdByThreadId.get(threadId)
+        ) {
+          continue;
+        }
+        if (event.type === "turn/started") {
+          unseen.add(threadId);
+        } else if (index >= postingCount && event.status === "completed") {
+          // Only a success recovers the turn: an interrupted or failed end would settle a failed thread as idle
+          // and drop its retry while its connection-lost error stays (#2636). Those end as on a plain reconnect.
+          // An end a POST in flight carries can land first: listing it would make the idle thread run again.
+          ended.add(threadId);
+        }
+      }
+      return [...ended].filter((threadId) => !unseen.has(threadId));
     },
   };
 }

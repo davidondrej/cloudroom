@@ -9,7 +9,7 @@ import {
 import {
   applyQueuedMessageReorder,
   type QueuedMessageReorderRequest,
-} from "@/lib/queued-message-reorder";
+} from "@/lib/composer/queue";
 import { QueuedMessagesList } from "@/components/promptbox/banner/QueuedMessagesList";
 import { StoryCard, StoryRow } from "../../../../.ladle/story-card";
 

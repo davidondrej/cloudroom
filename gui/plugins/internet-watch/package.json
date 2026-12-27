@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-internet-watch",
+  "name": "room-plugin-internet-watch",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Resume Local threads that died when your internet dropped, as soon as it is back.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Internet watch",
     "description": "Resume Local threads that died when your internet dropped, as soon as it is back.",
     "branding": {
@@ -16,16 +16,16 @@
     "server": "./server.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^4.1.1"

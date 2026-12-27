@@ -19,6 +19,29 @@ const AMPLITUDE_GAIN = 8;
 const AMPLITUDE_GAMMA = 0.6;
 const IDLE_AMPLITUDE = 0.06;
 
+// One context for all recordings: a new one per recording reopens the audio device, slowly on Windows (#3570).
+let sharedAudioContext: AudioContext | null = null;
+let audioContextUsers = 0;
+
+function acquireAudioContext(): AudioContext {
+  if (!sharedAudioContext || sharedAudioContext.state === "closed") {
+    sharedAudioContext = new AudioContext();
+    // Waveforms still holding the closed context no longer count toward this one.
+    audioContextUsers = 0;
+  }
+  audioContextUsers += 1;
+  return sharedAudioContext;
+}
+
+/** The last waveform suspends it, so it stops rendering until the next recording resumes it. */
+function releaseAudioContext(audioCtx: AudioContext): void {
+  if (audioCtx !== sharedAudioContext) return;
+  audioContextUsers -= 1;
+  if (audioContextUsers === 0 && audioCtx.state !== "closed") {
+    void audioCtx.suspend().catch(() => {});
+  }
+}
+
 export function WaveformVisualizer({
   stream,
   active,
@@ -121,8 +144,8 @@ export function WaveformVisualizer({
       barsRef.current = Array.from({ length: barCount }, () => IDLE_AMPLITUDE);
     }
 
-    const audioCtx = new AudioContext();
-    void audioCtx.resume();
+    const audioCtx = acquireAudioContext();
+    void audioCtx.resume().catch(() => {});
     const analysisTrack = audioTrack.clone();
     const source = audioCtx.createMediaStreamSource(
       new MediaStream([analysisTrack]),
@@ -175,7 +198,7 @@ export function WaveformVisualizer({
       source.disconnect();
       analyser.disconnect();
       analysisTrack.stop();
-      void audioCtx.close();
+      releaseAudioContext(audioCtx);
     };
   }, [stream, active, prefersReducedMotion, isPointerCoarse]);
 

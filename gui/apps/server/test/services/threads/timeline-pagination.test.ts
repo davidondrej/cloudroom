@@ -210,6 +210,79 @@ describe("paginateTimelineRows", () => {
     expect(page.olderRowsSourceSeqEnd).toBe(25);
   });
 
+  it("opens the window's group at a hidden prompt's turn and keeps a cursor (#3624)", () => {
+    const row = (id: string, seq: number, turnId: string): TimelineRow => ({
+      ...userRow({ id, seq, text: id }),
+      turnId,
+      turnRequest: { isGrouped: false, kind: "steer", status: "accepted" },
+    });
+    const page = (rows: TimelineRow[]) =>
+      paginateTimelineRows({
+        contextBoundarySeq: null,
+        knownHasOlderSegments: true,
+        maxLeaves: 1_000,
+        maxBytes: 1_000_000,
+        ownedSequenceStart: 28,
+        ownedSequenceEnd: 40,
+        page: { kind: "latest", segmentLimit: 20 },
+        rows,
+      });
+    const headState = row("head-state", 5, "turn-1");
+    const earlier = row("earlier", 20, "turn-3");
+    const late = row("late", 30, "turn-3");
+    const hidden = row("hidden", 31, "turn-4");
+
+    // The earlier turn's late row stays with that turn.
+    expect(page([headState, earlier, late, hidden])).toMatchObject({
+      rows: [hidden],
+      olderCursor: { anchorSeq: 28, anchorId: "hidden" },
+    });
+    // Steered into the running turn: split it at the first newer row.
+    expect(page([headState, earlier, late])).toMatchObject({
+      rows: [late],
+      olderCursor: { anchorSeq: 28 },
+    });
+    // No rows after the prompt yet: still page back from it.
+    expect(page([headState, earlier])).toMatchObject({
+      rows: [],
+      hasOlderRows: true,
+      olderCursor: { anchorSeq: 28 },
+    });
+  });
+
+  it("keeps a thread-level row after a hidden prompt on the page (#3624)", () => {
+    const row = (
+      id: string,
+      seq: number,
+      turnId: string | null,
+    ): TimelineRow => ({
+      ...userRow({ id, seq, text: id }),
+      turnId,
+      turnRequest: { isGrouped: false, kind: "steer", status: "accepted" },
+    });
+    const page = paginateTimelineRows({
+      contextBoundarySeq: null,
+      knownHasOlderSegments: true,
+      maxLeaves: 1_000,
+      maxBytes: 1_000_000,
+      ownedSequenceStart: 28,
+      ownedSequenceEnd: 40,
+      page: { kind: "latest", segmentLimit: 20 },
+      rows: [
+        row("head-state", 5, "turn-1"),
+        row("interrupted", 20, null),
+        row("error", 29, null),
+        row("hidden", 31, "turn-4"),
+      ],
+    });
+
+    // Older pages read only below the prompt, so the error must land here.
+    expect(page).toMatchObject({
+      rows: [{ id: "error" }, { id: "hidden" }],
+      olderCursor: { anchorSeq: 28, anchorId: "error" },
+    });
+  });
+
   it("keeps rows recorded before the first message as their own group", () => {
     const provisioning: TimelineRow = {
       id: "thread-1:op:thread-provisioning:1",

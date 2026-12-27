@@ -5,7 +5,7 @@ import type { Plugin } from "vite";
 const appDir = dirname(fileURLToPath(import.meta.url));
 
 export function sharedUiEnvSeam(): Plugin {
-  const portalScope = resolve(appDir, "./src/lib/portal-scope.ts");
+  const portalScope = resolve(appDir, "./src/lib/shell/overlay-scope.ts");
   const browserDimming = resolve(
     appDir,
     "./src/hooks/useBrowserDimmingModal.ts",

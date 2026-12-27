@@ -1,17 +1,11 @@
 import { SaxesParser, type SaxesTagNS } from "saxes";
 import { PLUGIN_ICON_MAX_BYTES } from "@cloudroom/domain";
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
-const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
-
-const SCRIPT_ELEMENTS: ReadonlySet<string> = new Set([
-  "script",
-  "handler",
-  "listener",
-]);
-
-const FORBIDDEN_ICON_ELEMENTS: ReadonlySet<string> = new Set([
-  ...SCRIPT_ELEMENTS,
+const SVG_NS = "http://www.w3.org/2000/svg";
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+const EXEC_TAGS = new Set(["script", "handler", "listener"]);
+const BLOCKED_ICON_TAGS = new Set([
+  ...EXEC_TAGS,
   "foreignobject",
   "iframe",
   "image",
@@ -21,174 +15,149 @@ const FORBIDDEN_ICON_ELEMENTS: ReadonlySet<string> = new Set([
   "style",
 ]);
 
-function hasExternalUrlFunction(value: string): boolean {
-  for (const match of value.matchAll(
-    /(?:url|src|image-set|image)\(\s*["']?\s*/giu,
-  )) {
-    if (value[match.index + match[0].length] !== "#") {
-      return true;
-    }
+function containsExternalCssUrl(val: string): boolean {
+  for (const m of val.matchAll(/(?:url|src|image-set|image)\(\s*["']?\s*/giu)) {
+    if (val[m.index + m[0].length] !== "#") return true;
   }
   return false;
 }
 
-function isForbiddenAnimatedAttribute(value: string): boolean {
-  const target = value.trim().toLowerCase();
-  return (
-    target.startsWith("on") || target === "href" || target.endsWith(":href")
-  );
-}
-
-function isJavascriptUrl(value: string): boolean {
-  return value
+const isJsHref = (val: string) =>
+  val
     .replace(/[\t\n\r]/gu, "")
     .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "")
     .toLowerCase()
     .startsWith("javascript:");
-}
 
-function scriptVectorProblem(tag: SaxesTagNS): string | null {
-  if (SCRIPT_ELEMENTS.has(tag.local.toLowerCase())) {
+const isBlockedAnimTarget = (val: string) => {
+  const norm = val.trim().toLowerCase();
+  return norm.startsWith("on") || norm === "href" || norm.endsWith(":href");
+};
+
+function checkLogoTag(tag: SaxesTagNS): string | null {
+  if (EXEC_TAGS.has(tag.local.toLowerCase()))
     return `must not contain a <${tag.name}> element`;
-  }
-  for (const attribute of Object.values(tag.attributes)) {
-    const name = attribute.local.toLowerCase();
-    if (name.startsWith("on")) {
-      return `must not contain a <${tag.name} ${attribute.name}> event handler attribute`;
+  for (const attr of Object.values(tag.attributes)) {
+    const key = attr.local.toLowerCase();
+    if (key.startsWith("on")) {
+      return `must not contain a <${tag.name} ${attr.name}> event handler attribute`;
     }
-    if (name === "href" && isJavascriptUrl(attribute.value)) {
-      return `must not contain a javascript: URL in <${tag.name} ${attribute.name}>`;
+    if (key === "href" && isJsHref(attr.value)) {
+      return `must not contain a javascript: URL in <${tag.name} ${attr.name}>`;
     }
   }
   return null;
 }
 
-function declaredIconProblem(tag: SaxesTagNS): string | null {
-  if (tag.uri !== "" && tag.uri !== SVG_NAMESPACE) {
+function checkDeclaredIconTag(tag: SaxesTagNS): string | null {
+  if (tag.uri !== "" && tag.uri !== SVG_NS) {
     return `contains a <${tag.name}> element outside the SVG namespace`;
   }
-  if (FORBIDDEN_ICON_ELEMENTS.has(tag.local.toLowerCase())) {
+  if (BLOCKED_ICON_TAGS.has(tag.local.toLowerCase())) {
     return `must not contain a <${tag.local}> element`;
   }
-  for (const attribute of Object.values(tag.attributes)) {
-    const name = attribute.local.toLowerCase();
-    if (name.startsWith("on")) {
-      return `must not contain a <${tag.local} ${attribute.name}> event handler attribute`;
+  for (const attr of Object.values(tag.attributes)) {
+    const key = attr.local.toLowerCase();
+    if (key.startsWith("on")) {
+      return `must not contain a <${tag.local} ${attr.name}> event handler attribute`;
     }
-    if (name === "href" && !attribute.value.startsWith("#")) {
-      return `must not reference ${JSON.stringify(attribute.value)} through <${tag.local} ${attribute.name}>; only same-document "#" references are allowed`;
+    if (key === "href" && !attr.value.startsWith("#")) {
+      return `must not reference ${JSON.stringify(attr.value)} through <${tag.local} ${attr.name}>; only same-document "#" references are allowed`;
     }
-    if (attribute.value.includes("\\")) {
-      return `must not contain a CSS escape in <${tag.local} ${attribute.name}>`;
+    if (attr.value.includes("\\")) {
+      return `must not contain a CSS escape in <${tag.local} ${attr.name}>`;
     }
-    if (hasExternalUrlFunction(attribute.value)) {
-      return `must not reference ${JSON.stringify(attribute.value)} through <${tag.local} ${attribute.name}>; only same-document "url(#…)" references are allowed`;
+    if (containsExternalCssUrl(attr.value)) {
+      return `must not reference ${JSON.stringify(attr.value)} through <${tag.local} ${attr.name}>; only same-document "url(#…)" references are allowed`;
     }
-    if (
-      name === "attributename" &&
-      isForbiddenAnimatedAttribute(attribute.value)
-    ) {
-      return `must not animate ${JSON.stringify(attribute.value)} through <${tag.local} ${attribute.name}>`;
+    if (key === "attributename" && isBlockedAnimTarget(attr.value)) {
+      return `must not animate ${JSON.stringify(attr.value)} through <${tag.local} ${attr.name}>`;
     }
-    if (name === "base" && attribute.uri === XML_NAMESPACE) {
-      return `must not contain a <${tag.local} ${attribute.name}> attribute`;
+    if (key === "base" && attr.uri === XML_NS) {
+      return `must not contain a <${tag.local} ${attr.name}> attribute`;
     }
   }
   return null;
 }
 
-interface SvgRules {
-  structure: boolean;
-  elementProblem: ((tag: SaxesTagNS) => string | null) | null;
-}
-
-const COMPACT_ICON_RULES: SvgRules = { structure: true, elementProblem: null };
-
-const LOGO_RULES: SvgRules = {
-  structure: false,
-  elementProblem: scriptVectorProblem,
-};
-
-const DECLARED_ICON_RULES: SvgRules = {
-  structure: true,
-  elementProblem: declaredIconProblem,
-};
-
-function assertValidPluginSvg(
+function validateSvg(
   bytes: Uint8Array,
   subject: string,
-  rules: SvgRules,
+  strictStructure: boolean,
+  inspectTag: ((tag: SaxesTagNS) => string | null) | null,
 ): void {
-  let source: string;
-  if (rules.structure) {
+  let xml: string;
+  if (strictStructure) {
     try {
-      source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      xml = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } catch {
       throw new Error(`${subject} must contain valid UTF-8 SVG bytes`);
     }
   } else {
-    source = new TextDecoder("utf-8").decode(bytes);
+    xml = new TextDecoder("utf-8").decode(bytes);
   }
 
-  const roots: Array<{ local: string; uri: string }> = [];
-  let parseError: string | null = null;
-  let hasDoctype = false;
-  let hasProcessingInstruction = false;
-  let problem: string | null = null;
+  const state: {
+    root: { local: string; uri: string } | null;
+    xmlErr: string | null;
+    sawDoctype: boolean;
+    sawPi: boolean;
+    violation: string | null;
+  } = {
+    root: null,
+    xmlErr: null,
+    sawDoctype: false,
+    sawPi: false,
+    violation: null,
+  };
+
   const parser = new SaxesParser({ xmlns: true });
   parser.on("opentag", (tag) => {
-    if (roots.length === 0) roots.push({ local: tag.local, uri: tag.uri });
-    if (rules.elementProblem !== null) {
-      problem ??= rules.elementProblem(tag);
-    }
+    state.root ??= { local: tag.local, uri: tag.uri };
+    if (inspectTag) state.violation ??= inspectTag(tag);
   });
   parser.on("doctype", () => {
-    hasDoctype = true;
+    state.sawDoctype = true;
   });
   parser.on("processinginstruction", () => {
-    hasProcessingInstruction = true;
+    state.sawPi = true;
   });
-  parser.on("error", (error) => {
-    parseError ??= error.message;
+  parser.on("error", (err) => {
+    state.xmlErr ??= err.message;
   });
-  parser.write(source).close();
+  parser.write(xml).close();
 
-  if (rules.structure) {
-    if (hasDoctype) {
+  if (strictStructure) {
+    if (state.sawDoctype)
       throw new Error(`${subject} must not contain a doctype declaration`);
-    }
-    if (hasProcessingInstruction) {
+    if (state.sawPi)
       throw new Error(`${subject} must not contain processing instructions`);
-    }
-    if (parseError !== null) {
-      throw new Error(`${subject} is not valid SVG XML: ${parseError}`);
-    }
-    const root = roots[0];
+    if (state.xmlErr !== null)
+      throw new Error(`${subject} is not valid SVG XML: ${state.xmlErr}`);
     if (
-      root === undefined ||
-      root.local !== "svg" ||
-      (root.uri !== "" && root.uri !== SVG_NAMESPACE)
+      !state.root ||
+      state.root.local !== "svg" ||
+      (state.root.uri !== "" && state.root.uri !== SVG_NS)
     ) {
       throw new Error(`${subject} must have an <svg> root element`);
     }
   }
-  if (problem !== null) {
-    throw new Error(`${subject} ${problem}`);
-  }
+  if (state.violation !== null)
+    throw new Error(`${subject} ${state.violation}`);
 }
 
 export function assertValidPluginCompactIconSvg(
   bytes: Uint8Array,
   label = "bb.branding.icon",
 ): void {
-  assertValidPluginSvg(bytes, `manifest ${label}`, COMPACT_ICON_RULES);
+  validateSvg(bytes, `manifest ${label}`, true, null);
 }
 
 export function assertValidPluginLogoSvg(
   bytes: Uint8Array,
   subject: string,
 ): void {
-  assertValidPluginSvg(bytes, subject, LOGO_RULES);
+  validateSvg(bytes, subject, false, checkLogoTag);
 }
 
 export function assertValidPluginIconSvg(
@@ -200,5 +169,5 @@ export function assertValidPluginIconSvg(
       `manifest ${label} is ${bytes.byteLength} bytes; the limit is ${PLUGIN_ICON_MAX_BYTES}`,
     );
   }
-  assertValidPluginSvg(bytes, `manifest ${label}`, DECLARED_ICON_RULES);
+  validateSvg(bytes, `manifest ${label}`, true, checkDeclaredIconTag);
 }

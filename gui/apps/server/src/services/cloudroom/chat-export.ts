@@ -10,6 +10,7 @@ import { maskStoredShellEnvValues } from "@cloudroom/domain";
 import { folderOpenerCommand } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import { loadMergedJournalEventRows } from "../threads/history-timeline.js";
 import { threadMessages } from "../threads/thread-transcript.js";
 
 // docs/scopes/chat-export.md owns the file format.
@@ -44,22 +45,26 @@ export function exportableChats(deps: Pick<AppDeps, "db">): { target: "local" | 
 /** A Cloud thread another computer started, never opened here: its history isn't on this computer (#237). */
 const downloaded = (deps: Pick<AppDeps, "db">, thread: ExportedThread) => thread.target !== "cloud" || Boolean(deps.db.select({ id: events.id }).from(events).where(eq(events.threadId, thread.id)).limit(1).get());
 
-function markdown(deps: Pick<AppDeps, "db">, thread: ExportedThread, title: string): string {
+function markdown(deps: Pick<AppDeps, "db" | "historyStore">, thread: ExportedThread, title: string): string {
   const info = `${thread.project ?? "No project"} · ${thread.target === "cloud" ? "Cloud" : "Local"} thread · ${thread.harness} · ${day(thread.createdAt)}`;
-  const messages = threadMessages(deps.db, thread.id).map((message) => `## ${message.role === "user" ? "You" : "Agent"}\n\n${message.text}`);
+  const messages = threadMessages(deps.db, thread.id, {}, deps.historyStore).map((message) => `## ${message.role === "user" ? "You" : "Agent"}\n\n${message.text}`);
   if (!downloaded(deps, thread)) messages.push("Not downloaded on this computer: open it, then export again.");
   return `${[`# ${title}`, info, ...messages].join("\n\n")}\n`;
 }
 
 // The thread's saved history as stored, without streaming deltas (SQLite LIKE ignores case: matches textDelta too).
-function json(deps: Pick<AppDeps, "db">, thread: ExportedThread, title: string): string {
-  const history = deps.db.select({ type: events.type, itemKind: events.itemKind, data: events.data, createdAt: events.createdAt }).from(events)
-    .where(and(eq(events.threadId, thread.id), notLike(events.type, "%delta"))).orderBy(asc(events.sequence)).all();
+function json(deps: Pick<AppDeps, "db" | "historyStore">, thread: ExportedThread, title: string): string {
+  const history = deps.historyStore?.hasHistory(thread.id)
+    ? loadMergedJournalEventRows(deps.db, thread.id, deps.historyStore).rows
+        .filter((row) => !row.type.toLowerCase().endsWith("delta"))
+        .map((row) => ({ type: row.type, itemKind: row.itemKind, data: row.data, createdAt: row.createdAt }))
+    : deps.db.select({ type: events.type, itemKind: events.itemKind, data: events.data, createdAt: events.createdAt }).from(events)
+        .where(and(eq(events.threadId, thread.id), notLike(events.type, "%delta"))).orderBy(asc(events.sequence)).all();
   return JSON.stringify({ ...thread, title, ...(downloaded(deps, thread) ? {} : { downloaded: false }), events: history.map((event) => ({ ...event, data: maskStoredShellEnvValues(event.type, JSON.parse(event.data) as unknown) })) }, null, 2);
 }
 
 /** Writes one file per thread into a new folder in ~/Downloads, one subfolder per project, then opens it. */
-export async function exportChats(deps: Pick<AppDeps, "db">, input: ChatExportInput): Promise<{ folder: string; count: number }> {
+export async function exportChats(deps: Pick<AppDeps, "db" | "historyStore">, input: ChatExportInput): Promise<{ folder: string; count: number }> {
   const list = exportedThreads(deps, input);
   if (!list.length) throw new ApiError(409, "nothing_to_export", "No chats to export.");
   const folder = unique(join(homedir(), "Downloads", `Cloudroom chats ${day(Date.now())}`));

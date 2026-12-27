@@ -1,11 +1,10 @@
 import { CliSkillsSettingsSectionContent } from "@/components/settings/CliSkillsSettingsSection";
 import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router";
+import type { OpenLinksInAppBrowser } from "@/lib/links/link-target";
 import {
   defaultAppTheme,
-  defaultExperiments,
   type AppTheme,
-  type Experiments,
   defaultAppSettings,
   type AppSettings,
 } from "@cloudroom/domain";
@@ -15,7 +14,6 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { VoiceInputSettingsSectionContent } from "@/components/settings/VoiceInputSettingsSection";
 import { ArchivedThreadsSettingsSection } from "@/components/settings/ArchivedThreadsSettingsSection";
-import { CommunitySettingsSection } from "@/components/settings/CommunitySettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { MarketplacesSettingsSection } from "@/components/settings/MarketplacesSettingsSection";
 import { ProjectsSettingsSection } from "@/components/settings/ProjectsSettingsSection";
@@ -24,21 +22,17 @@ import {
   type SettingsStoryRoute,
   useSettingsStoryRoute,
 } from "../../.ladle/story-settings-chrome";
-import {
-  SettingsStoryFixtures,
-  SettingsUpdatesStory,
-} from "../../.ladle/settings-story-fixtures";
+import { SettingsStoryFixtures } from "../../.ladle/settings-story-fixtures";
 import type { ThemePreference } from "@/hooks/useTheme";
 import type { AudioInputDeviceOption } from "@/hooks/useAudioInputDevices";
-import type { PreferredAudioInputDeviceId } from "@/lib/audio-input-device-preference";
+import type { PreferredAudioInputDeviceId } from "@/lib/settings/preferences";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   AppearanceSettingsSection,
   PrivacySettingsSection,
-  ExperimentsSettingsSection,
   GeneralSettingsSection,
   LocalOpenTargetSettingsSection,
   MachinesSettingsPage,
@@ -113,14 +107,15 @@ function useSettingsStoryState() {
     ...defaultAppTheme,
     faviconColor: "red",
   });
+  const [collapseFinishedTurns, setCollapseFinishedTurns] = useState(true);
   const [navigateToThreadAfterCreate, setNavigateToThreadAfterCreate] =
     useState(false);
-  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] = useState(false);
+  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] =
+    useState<OpenLinksInAppBrowser>("localhost");
   const [rewriteLocalhostLinks, setRewriteLocalhostLinks] = useState(true);
   const [richTextEditing, setRichTextEditing] = useState(false);
   const [steerActiveThreadOnEnter, setSteerActiveThreadOnEnter] =
     useState(false);
-  const [streamerMode, setStreamerMode] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(true);
   const [managedBranchPrefix, setManagedBranchPrefix] = useState(
     defaultAppSettings.managedBranchPrefix,
@@ -132,13 +127,11 @@ function useSettingsStoryState() {
     useState<StoredTargetId>("finder");
   const [fileTargetId, setFileTargetId] =
     useState<StoredTargetId>("default-app");
-  const [experiments, setExperiments] =
-    useState<Experiments>(defaultExperiments);
 
   return {
     appearance,
+    collapseFinishedTurns,
     directoryTargetId,
-    experiments,
     fileTargetId,
     managedBranchPrefix,
     navigateToThreadAfterCreate,
@@ -147,13 +140,12 @@ function useSettingsStoryState() {
     rewriteLocalhostLinks,
     richTextEditing,
     steerActiveThreadOnEnter,
-    streamerMode,
     telemetryEnabled,
     setTelemetryEnabled,
     showDiagnosticEvents,
     setAppearance,
+    setCollapseFinishedTurns,
     setDirectoryTargetId,
-    setExperiments,
     setFileTargetId,
     setManagedBranchPrefix,
     setNavigateToThreadAfterCreate,
@@ -162,7 +154,6 @@ function useSettingsStoryState() {
     setRewriteLocalhostLinks,
     setRichTextEditing,
     setSteerActiveThreadOnEnter,
-    setStreamerMode,
     setShowDiagnosticEvents,
     setThemePreference,
     themePreference,
@@ -195,9 +186,11 @@ function GeneralSettingsStory({
   return (
     <>
       <GeneralSettingsSection
+        collapseFinishedTurns={state.collapseFinishedTurns}
         desktopBrowserAvailable={desktopBrowserAvailable}
         generalSettingsDisabled={false}
         managedBranchPrefix={state.managedBranchPrefix}
+        onCollapseFinishedTurnsChange={state.setCollapseFinishedTurns}
         onManagedBranchPrefixChange={state.setManagedBranchPrefix}
         navigateToThreadAfterCreate={state.navigateToThreadAfterCreate}
         onNavigateToThreadAfterCreateChange={
@@ -220,12 +213,10 @@ function GeneralSettingsStory({
       />
       <VoiceInputStory />
       <PrivacySettingsSection
-        onStreamerModeChange={state.setStreamerMode}
         telemetryEnabled={state.telemetryEnabled}
         onTelemetryEnabledChange={state.setTelemetryEnabled}
         bugReportsEnabled
         onBugReportsEnabledChange={() => {}}
-        streamerMode={state.streamerMode}
         disabled={false}
         enabled={state.showDiagnosticEvents}
         onEnabledChange={state.setShowDiagnosticEvents}
@@ -287,20 +278,6 @@ function FilePreferencesStory() {
   );
 }
 
-function ExperimentsStory() {
-  const state = useSettingsStoryState();
-
-  return (
-    <ExperimentsSettingsSection
-      disabled={false}
-      experiments={state.experiments}
-      onExperimentChange={(key, enabled) =>
-        state.setExperiments((current) => ({ ...current, [key]: enabled }))
-      }
-    />
-  );
-}
-
 function ProvidersSettingsStory() {
   const [generalSettings, setGeneralSettings] =
     useState<AppSettings>(defaultAppSettings);
@@ -348,14 +325,8 @@ function SettingsStoryContent({ route }: { route: SettingsStoryRoute }) {
       return <ProjectsSettingsSection />;
     case "machines":
       return <MachinesSettingsPage />;
-    case "updates":
-      return <SettingsUpdatesStory />;
-    case "experiments":
-      return <ExperimentsStory />;
     case "marketplaces":
       return <MarketplacesSettingsSection />;
-    case "community":
-      return <CommunitySettingsSection />;
     case "archived":
       return <ArchivedThreadsSettingsSection />;
     case "general":

@@ -22,6 +22,21 @@
       "source": "./src/socket-type-of-service.ts",
       "types": "./src/socket-type-of-service.ts",
       "default": "./src/socket-type-of-service.ts"
+    },
+    "./local-models": {
+      "source": "./src/local-models.ts",
+      "types": "./src/local-models.ts",
+      "default": "./src/local-models.ts"
+    },
+    "./cloudroom-inference": {
+      "source": "./src/cloudroom-inference.ts",
+      "types": "./src/cloudroom-inference.ts",
+      "default": "./src/cloudroom-inference.ts"
+    },
+    "./windows": {
+      "source": "./src/windows.ts",
+      "types": "./src/windows.ts",
+      "default": "./src/windows.ts"
     }
   },
   "types": "./src/index.ts",
@@ -31,11 +46,10 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "cross-spawn": "^7.0.6"
+    "cross-spawn": "^7.1.2"
   },
   "devDependencies": {
     "@cloudroom/tsconfig": "workspace:*",
-    "@types/cross-spawn": "^6.0.6",
     "@types/node": "^22.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^4.1.1"

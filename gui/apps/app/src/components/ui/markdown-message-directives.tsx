@@ -1,33 +1,27 @@
-import {
-  createContext,
-  useContext,
-  type ComponentType,
-  type ReactNode,
-} from "react";
-import type { Nodes, Parent, RootContent } from "mdast";
+import { createContext, useContext, type ReactNode } from "react";
+import type { Link, Nodes, Parent, RootContent, Text } from "mdast";
 import type {
-  BbNavigate,
   PluginMessageDirectiveProps,
-} from "@get-bb/plugin-sdk";
-import { visit } from "./markdown-visit.js";
+  RoomNavigate,
+} from "@cloudroom/plugin-sdk";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount.js";
 import { PluginThreadPanelNavigationProvider } from "@/components/plugin/plugin-thread-panel-navigation.js";
 import {
   resolveMessageDirectiveRegistry,
   type ResolvedMessageDirective,
-} from "@/lib/plugin-slot-resolvers.js";
-import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots.js";
+} from "@/lib/plugins/resolvers";
+import type { PluginMessageDirectiveSlot } from "@/lib/plugins/slots";
+import { isWindowsDriveLocalFilePath } from "./markdown-local-file-link.js";
 
 export const MESSAGE_DIRECTIVE_MOUNT_LIMIT = 32;
 
-const MESSAGE_DIRECTIVE_HAST_NAME = "bb-message-directive";
-const MESSAGE_DIRECTIVE_INDEX_PROPERTY = "dataDirectiveIndex";
-
-type MessageDirectiveRegistryEntry = ResolvedMessageDirective;
+const NON_NEGATIVE_INT_RE = /^\d+$/u;
+const CODEX_FILE_CITATION = "codex-file-citation";
+const URL_WITH_AUTHORITY_RE = /^[a-z][a-z\d+.-]*:\/\//iu;
 
 export type MessageDirectiveRegistry = ReadonlyMap<
   string,
-  MessageDirectiveRegistryEntry
+  ResolvedMessageDirective
 >;
 
 export interface MountedMessageDirective {
@@ -37,6 +31,12 @@ export interface MountedMessageDirective {
   source: string;
 }
 
+export type MarkdownMessageDirectiveOpenThreadPanel = (
+  options: Parameters<RoomNavigate["openThreadPanel"]>[0] & {
+    pluginId: string;
+  },
+) => boolean;
+
 export interface MarkdownMessageDirectives {
   registry: MessageDirectiveRegistry;
   message: PluginMessageDirectiveProps["message"];
@@ -44,231 +44,34 @@ export interface MarkdownMessageDirectives {
   openThreadPanel: MarkdownMessageDirectiveOpenThreadPanel | null;
 }
 
-export type MarkdownMessageDirectiveOpenThreadPanel = (
-  options: Parameters<BbNavigate["openThreadPanel"]>[0] & {
-    pluginId: string;
-  },
-) => boolean;
+export type BuildMessageDirectiveComponentArgs = Omit<
+  MarkdownMessageDirectives,
+  "registry"
+>;
 
-type DirectiveNodeType = "textDirective" | "leafDirective";
-
-interface DirectiveNode {
-  type: DirectiveNodeType;
-  name?: string;
-  attributes?: Record<string, string | null | undefined> | null;
-  children?: unknown[];
-  position?: {
-    start?: { offset?: number | undefined };
-    end?: { offset?: number | undefined };
-  };
-}
-
-const DIRECTIVE_MARKERS: Record<DirectiveNodeType, string> = {
-  textDirective: ":",
-  leafDirective: "::",
-};
-
-interface RemarkMessageDirectiveFile {
-  value: unknown;
-}
-
-interface MessageDirectiveElementProps {
+export interface MessageDirectiveElementProps {
   "data-directive-index"?: string;
 }
+
+export type MessageDirectiveViewProps = MessageDirectiveElementProps &
+  BuildMessageDirectiveComponentArgs;
 
 declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
-      "bb-message-directive": MessageDirectiveElementProps;
+      "room-message-directive": MessageDirectiveElementProps;
     }
   }
 }
 
-export function buildMessageDirectiveRegistry(
-  slots: readonly PluginMessageDirectiveSlot[],
-  options?: { warn?: (message: string) => void },
-): MessageDirectiveRegistry {
-  const warn = options?.warn ?? defaultCollisionWarn;
-  const registry = resolveMessageDirectiveRegistry(slots);
-  for (const [id, directive] of registry) {
-    if (directive.status === "collision") {
-      warn(
-        `[plugin] message directive "${id}" claimed by multiple plugins (${directive.pluginIds.join(", ")}); rendering as literal text`,
-      );
-    }
-  }
-  return registry;
-}
-
-function defaultCollisionWarn(message: string): void {
-  console.warn(message);
-}
-
-export function normalizeDirectiveAttributes(
-  attributes: Record<string, string | null | undefined> | null | undefined,
-): Record<string, string> {
-  if (attributes === null || attributes === undefined) {
-    return {};
-  }
-  const normalized: Record<string, string> = {};
-  for (const [key, value] of Object.entries(attributes)) {
-    if (typeof value === "string") {
-      normalized[key] = value;
-    }
-  }
-  return normalized;
-}
-
-export function reconstructDirectiveSource(
-  name: string,
-  attributes: Readonly<Record<string, string>>,
-  marker = "::",
-): string {
-  const keys = Object.keys(attributes);
-  if (keys.length === 0) {
-    return `${marker}${name}`;
-  }
-  const body = keys
-    .map((key) => `${key}=${JSON.stringify(attributes[key] ?? "")}`)
-    .join(" ");
-  return `${marker}${name}{${body}}`;
-}
-
-function directiveSourceFromNode(
-  node: DirectiveNode,
-  markdownSource: string,
-  name: string,
-  attributes: Readonly<Record<string, string>>,
-  marker: string,
-): string {
-  const start = node.position?.start?.offset;
-  const end = node.position?.end?.offset;
-  if (
-    typeof start === "number" &&
-    typeof end === "number" &&
-    start >= 0 &&
-    end >= start &&
-    end <= markdownSource.length
-  ) {
-    return markdownSource.slice(start, end);
-  }
-  return reconstructDirectiveSource(name, attributes, marker);
-}
-
-function messageDirectiveMountNode(index: number): RootContent {
-  return {
-    type: "paragraph",
-    children: [],
-    data: {
-      hName: MESSAGE_DIRECTIVE_HAST_NAME,
-      hProperties: { [MESSAGE_DIRECTIVE_INDEX_PROPERTY]: index },
-    },
+interface RawDirectiveNode {
+  type: "textDirective" | "leafDirective";
+  name?: unknown;
+  attributes?: Record<string, string | null | undefined> | null;
+  position?: {
+    start?: { offset?: number | undefined };
+    end?: { offset?: number | undefined };
   };
-}
-
-function spliceLiteralDirective(
-  parent: Parent,
-  index: number,
-  type: DirectiveNodeType,
-  source: string,
-): number {
-  if (type !== "textDirective") {
-    parent.children.splice(index, 1, {
-      type: "paragraph",
-      children: [{ type: "text", value: source }],
-    });
-    return index;
-  }
-
-  const previous = parent.children[index - 1];
-  const next = parent.children[index + 1];
-  if (previous?.type === "text") {
-    previous.value += source;
-    previous.position = undefined;
-    if (next?.type === "text") {
-      previous.value += next.value;
-      parent.children.splice(index, 2);
-    } else {
-      parent.children.splice(index, 1);
-    }
-    return index;
-  }
-  if (next?.type === "text") {
-    next.value = `${source}${next.value}`;
-    next.position = undefined;
-    parent.children.splice(index, 1);
-    return index;
-  }
-  parent.children.splice(index, 1, { type: "text", value: source });
-  return index;
-}
-
-function asDirectiveNode(node: unknown): DirectiveNode | null {
-  if (typeof node !== "object" || node === null) {
-    return null;
-  }
-  const type = (node as { type?: unknown }).type;
-  if (type === "textDirective" || type === "leafDirective") {
-    return node as DirectiveNode;
-  }
-  return null;
-}
-
-export function remarkMessageDirectives(args: {
-  indexBase: number;
-  limit: number;
-  mounts: MountedMessageDirective[];
-  registry: MessageDirectiveRegistry;
-}) {
-  const { indexBase, limit, mounts, registry } = args;
-  return (tree: Nodes, file: RemarkMessageDirectiveFile): void => {
-    const markdownSource =
-      typeof file.value === "string" ? file.value : String(file.value ?? "");
-    mounts.length = 0;
-    visit(tree, (node, index, parent: Parent | undefined) => {
-      const directive = asDirectiveNode(node);
-      if (directive === null || parent === undefined || index === undefined) {
-        return;
-      }
-      const marker = DIRECTIVE_MARKERS[directive.type];
-      const name = typeof directive.name === "string" ? directive.name : "";
-      const attributes = normalizeDirectiveAttributes(directive.attributes);
-      const source = directiveSourceFromNode(
-        directive,
-        markdownSource,
-        name,
-        attributes,
-        marker,
-      );
-
-      const entry = registry.get(name);
-      if (
-        directive.type !== "leafDirective" ||
-        name.length === 0 ||
-        entry === undefined ||
-        entry.status === "collision" ||
-        mounts.length >= limit
-      ) {
-        return spliceLiteralDirective(parent, index, directive.type, source);
-      }
-
-      const mountIndex = indexBase + mounts.length;
-      mounts.push({
-        attributes,
-        index: mountIndex,
-        slot: entry.slot,
-        source,
-      });
-      parent.children.splice(index, 1, messageDirectiveMountNode(mountIndex));
-      return index;
-    });
-  };
-}
-
-export interface BuildMessageDirectiveComponentArgs {
-  message: PluginMessageDirectiveProps["message"];
-  openWorkspaceFile: PluginMessageDirectiveProps["openWorkspaceFile"];
-  openThreadPanel: MarkdownMessageDirectiveOpenThreadPanel | null;
 }
 
 export const EMPTY_MOUNTED_MESSAGE_DIRECTIVES: readonly MountedMessageDirective[] =
@@ -278,57 +81,275 @@ export const MessageDirectiveMountsContext = createContext<
   readonly MountedMessageDirective[]
 >(EMPTY_MOUNTED_MESSAGE_DIRECTIVES);
 
-export function buildMessageDirectiveComponent({
-  message,
-  openWorkspaceFile,
-  openThreadPanel,
-}: BuildMessageDirectiveComponentArgs): ComponentType<MessageDirectiveElementProps> {
-  function MessageDirectiveElement(props: MessageDirectiveElementProps) {
-    const mounts = useContext(MessageDirectiveMountsContext);
-    const rawIndex = props["data-directive-index"];
-    if (rawIndex === undefined) {
-      return null;
-    }
-    const mount = mounts[Number(rawIndex)];
-    if (mount === undefined) {
-      return null;
-    }
-    const { slot, attributes, source } = mount;
-    const Component = slot.component;
-    const element = (
-      <Component
-        attributes={attributes}
-        source={source}
-        message={message}
-        openWorkspaceFile={openWorkspaceFile}
-      />
-    );
-    return (
-      <PluginSlotMount
-        key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
-        pluginId={slot.pluginId}
-        slotKind="messageDirective"
-        slotId={slot.id}
-        crashFallback={source}
-      >
-        {openThreadPanel === null ? (
-          element
-        ) : (
-          <PluginThreadPanelNavigationProvider
-            openThreadPanel={openThreadPanel}
-          >
-            {element}
-          </PluginThreadPanelNavigationProvider>
-        )}
-      </PluginSlotMount>
-    );
-  }
-
-  return MessageDirectiveElement;
-}
+export const EMPTY_MESSAGE_DIRECTIVE_REGISTRY: MessageDirectiveRegistry =
+  new Map();
 
 const MessageDirectiveRegistryContext =
   createContext<MessageDirectiveRegistry | null>(null);
+
+export function buildMessageDirectiveRegistry(
+  slots: readonly PluginMessageDirectiveSlot[],
+  options?: { warn?: (message: string) => void },
+): MessageDirectiveRegistry {
+  const warn = options?.warn ?? ((message: string) => console.warn(message));
+  const registry = resolveMessageDirectiveRegistry(slots);
+  for (const [id, entry] of registry) {
+    if (entry.status === "collision") {
+      warn(
+        `[plugin] message directive "${id}" claimed by multiple plugins (${entry.pluginIds.join(", ")}); rendering as literal text`,
+      );
+    }
+  }
+  return registry;
+}
+
+export function normalizeDirectiveAttributes(
+  attributes: Record<string, string | null | undefined> | null | undefined,
+): Record<string, string> {
+  if (!attributes) return {};
+  return Object.fromEntries(
+    Object.entries(attributes).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
+}
+
+export function reconstructDirectiveSource(
+  name: string,
+  attributes: Readonly<Record<string, string>>,
+  marker = "::",
+): string {
+  const body = Object.entries(attributes)
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+    .join(" ");
+  return body ? `${marker}${name}{${body}}` : `${marker}${name}`;
+}
+
+function readDirectiveSource(
+  node: RawDirectiveNode,
+  markdownSource: string,
+  name: string,
+  attributes: Readonly<Record<string, string>>,
+): string {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (
+    typeof start === "number" &&
+    typeof end === "number" &&
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start >= 0 &&
+    end >= start &&
+    end <= markdownSource.length
+  ) {
+    return markdownSource.slice(start, end);
+  }
+  return reconstructDirectiveSource(
+    name,
+    attributes,
+    node.type === "textDirective" ? ":" : "::",
+  );
+}
+
+function isPlainTextNode(node: unknown): node is Text {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    (node as Text).type === "text" &&
+    (node as Text).data?.hName === undefined
+  );
+}
+
+function asDirectiveNode(node: unknown): RawDirectiveNode | null {
+  if (typeof node !== "object" || node === null) return null;
+  const type = (node as { type?: unknown }).type;
+  return type === "textDirective" || type === "leafDirective"
+    ? (node as RawDirectiveNode)
+    : null;
+}
+
+// Codex cites files and connector outputs (Google Docs, Sheets) as
+// `:codex-file-citation{path="…" purpose="…"}` (#4474). The path becomes the
+// link a Markdown link to it would be; a citation without one shows nothing.
+function codexFileCitationLink(
+  attributes: Readonly<Record<string, string>>,
+): Link | null {
+  const raw = attributes.path?.trim() ?? "";
+  if (raw === "") return null;
+  const path = isWindowsDriveLocalFilePath(raw)
+    ? raw.replaceAll("\\", "/")
+    : raw;
+  // A cited path is literal, but link routing decodes it: keep `%` as is.
+  const url = URL_WITH_AUTHORITY_RE.test(path)
+    ? path
+    : path.replaceAll("%", "%25");
+  return { type: "link", url, children: [{ type: "text", value: path }] };
+}
+
+function appendPlainText(out: Parent["children"], text: string): void {
+  const last = out[out.length - 1];
+  if (isPlainTextNode(last)) {
+    out[out.length - 1] = { type: "text", value: last.value + text };
+  } else {
+    out.push({ type: "text", value: text });
+  }
+}
+
+export function remarkMessageDirectives({
+  indexBase,
+  limit,
+  mounts,
+  registry,
+}: {
+  indexBase: number;
+  limit: number;
+  mounts: MountedMessageDirective[];
+  registry: MessageDirectiveRegistry;
+}) {
+  return (tree: Nodes, file?: { value: unknown }): void => {
+    const markdownSource =
+      typeof file?.value === "string" ? file.value : String(file?.value ?? "");
+    mounts.length = 0;
+
+    const walk = (parent: Parent, inLink = false): void => {
+      const children = parent.children;
+      let out: Parent["children"] | null = null;
+      let mergeNextText = false;
+
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i]!;
+        const directive = asDirectiveNode(child);
+
+        if (directive !== null) {
+          out ??= children.slice(0, i);
+          const name = typeof directive.name === "string" ? directive.name : "";
+          const attributes = normalizeDirectiveAttributes(directive.attributes);
+          const source = readDirectiveSource(
+            directive,
+            markdownSource,
+            name,
+            attributes,
+          );
+          // Without `{…}`, the name is prose or a citation still streaming in.
+          if (name === CODEX_FILE_CITATION && source.trimEnd().endsWith("}")) {
+            mergeNextText = false;
+            const link = codexFileCitationLink(attributes);
+            if (link === null) continue;
+            // A link can't hold another link: inside one, keep the path as text.
+            const node =
+              directive.type === "leafDirective"
+                ? { type: "paragraph", children: [link] }
+                : inLink
+                  ? link.children[0]
+                  : link;
+            out.push(node as Parent["children"][number]);
+            continue;
+          }
+
+          if (directive.type === "textDirective") {
+            appendPlainText(out, source);
+            mergeNextText = true;
+            continue;
+          }
+
+          mergeNextText = false;
+          const entry = name ? registry.get(name) : undefined;
+          let replacement: RootContent;
+          if (entry?.status === "ok" && mounts.length < limit) {
+            const index = indexBase + mounts.length;
+            mounts.push({ attributes, index, slot: entry.slot, source });
+            replacement = {
+              type: "paragraph",
+              children: [],
+              data: {
+                hName: "room-message-directive",
+                hProperties: { dataDirectiveIndex: index },
+              },
+            };
+          } else {
+            replacement = {
+              type: "paragraph",
+              children: [{ type: "text", value: source }],
+            };
+          }
+          out.push(replacement as Parent["children"][number]);
+          continue;
+        }
+
+        if (mergeNextText && isPlainTextNode(child)) {
+          mergeNextText = false;
+          appendPlainText(out!, child.value);
+          continue;
+        }
+
+        mergeNextText = false;
+        if ("children" in child && Array.isArray(child.children)) {
+          walk(
+            child as Parent,
+            inLink || child.type === "link" || child.type === "linkReference",
+          );
+        }
+        if (out !== null) out.push(child);
+      }
+
+      if (out !== null) parent.children = out;
+    };
+
+    if ("children" in tree && Array.isArray(tree.children)) {
+      walk(tree as Parent);
+    }
+  };
+}
+
+function parseDirectiveIndex(raw: unknown): number | null {
+  const value =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && NON_NEGATIVE_INT_RE.test(raw)
+        ? Number(raw)
+        : -1;
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function MessageDirectiveView({
+  message,
+  openWorkspaceFile,
+  openThreadPanel,
+  ...props
+}: MessageDirectiveViewProps) {
+  const mounts = useContext(MessageDirectiveMountsContext);
+  const index = parseDirectiveIndex(props["data-directive-index"]);
+  const mount = index === null ? undefined : mounts[index];
+  if (mount === undefined) return null;
+
+  const { slot, attributes, source } = mount;
+  const Component = slot.component;
+  const content = (
+    <Component
+      attributes={attributes}
+      source={source}
+      message={message}
+      openWorkspaceFile={openWorkspaceFile}
+    />
+  );
+  return (
+    <PluginSlotMount
+      key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
+      pluginId={slot.pluginId}
+      slotKind="messageDirective"
+      slotId={slot.id}
+      crashFallback={source}
+    >
+      {openThreadPanel == null ? (
+        content
+      ) : (
+        <PluginThreadPanelNavigationProvider openThreadPanel={openThreadPanel}>
+          {content}
+        </PluginThreadPanelNavigationProvider>
+      )}
+    </PluginSlotMount>
+  );
+}
 
 export function MessageDirectiveRegistryProvider({
   registry,

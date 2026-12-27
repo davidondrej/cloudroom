@@ -12,137 +12,136 @@ import {
   assertValidPluginLogoSvg,
 } from "./svg-asset.js";
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 
 export async function readPluginPackageJsonFile(
-  packageJsonPath: string,
+  pkgPath: string,
 ): Promise<unknown> {
-  let raw: string;
+  let text: string;
   try {
-    raw = await readFile(packageJsonPath, "utf8");
+    text = await readFile(pkgPath, "utf8");
   } catch {
-    throw new Error(`no readable package.json at ${packageJsonPath}`);
+    throw new Error(`no readable package.json at ${pkgPath}`);
   }
   try {
-    return JSON.parse(raw);
+    return JSON.parse(text);
   } catch {
-    throw new Error(`package.json is not valid JSON at ${packageJsonPath}`);
+    throw new Error(`package.json is not valid JSON at ${pkgPath}`);
   }
 }
 
 export function resolveManifestPath(
   rootDir: string,
-  entry: string,
-  label: string,
+  rel: string,
+  field: string,
 ): string {
-  if (isAbsolute(entry)) {
-    throw new Error(`manifest ${label} must be relative, got "${entry}"`);
+  if (isAbsolute(rel))
+    throw new Error(`manifest ${field} must be relative, got "${rel}"`);
+  const full = resolve(rootDir, rel);
+  if (!isPathWithinDirectory(resolve(rootDir), full)) {
+    throw new Error(`manifest ${field} escapes the plugin directory: "${rel}"`);
   }
-  const resolved = resolve(rootDir, entry);
-  if (!isPathWithinDirectory(resolve(rootDir), resolved)) {
-    throw new Error(
-      `manifest ${label} escapes the plugin directory: "${entry}"`,
-    );
-  }
-  return resolved;
+  return full;
 }
 
 export async function resolveManifestEntryFile(
   rootDir: string,
-  entry: string,
-  label: string,
+  rel: string,
+  field: string,
 ): Promise<string> {
-  const resolved = resolveManifestPath(rootDir, entry, label);
+  const full = resolveManifestPath(rootDir, rel, field);
   try {
-    await stat(resolved);
+    await stat(full);
   } catch {
-    throw new Error(`manifest ${label} points at a missing file: ${entry}`);
+    throw new Error(`manifest ${field} points at a missing file: ${rel}`);
   }
-  return resolved;
+  return full;
 }
 
 export async function resolveManifestAssetFile(
   rootDir: string,
   assetPath: string,
-  label: string,
+  field: string,
 ): Promise<string> {
-  let assetStat;
+  let info: Awaited<ReturnType<typeof stat>>;
   try {
-    assetStat = await stat(assetPath);
+    info = await stat(assetPath);
   } catch {
-    throw new Error(`manifest ${label} points at a missing file`);
+    throw new Error(`manifest ${field} points at a missing file`);
   }
-  if (!assetStat.isFile()) {
-    throw new Error(`manifest ${label} must point at a file`);
-  }
-  const [realRoot, realAsset] = await Promise.all([
+  if (!info.isFile()) throw new Error(`manifest ${field} must point at a file`);
+
+  const [realRoot, realFile] = await Promise.all([
     realpath(rootDir),
     realpath(assetPath),
   ]);
-  if (!isPathWithinDirectory(realRoot, realAsset)) {
+  if (!isPathWithinDirectory(realRoot, realFile)) {
     throw new Error(
-      `manifest ${label} escapes the plugin directory through a symlink`,
+      `manifest ${field} escapes the plugin directory through a symlink`,
     );
   }
-  return realAsset;
+  return realFile;
 }
 
 export async function validatePluginBuildManifest(
-  value: unknown,
+  raw: unknown,
   rootDir: string,
-  packageJsonPath: string,
+  pkgPath: string,
 ): Promise<PluginPackageJson> {
-  const parsed = pluginPackageJsonSchema.safeParse(value);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const path = issue?.path.join(".") ?? "";
+  const res = pluginPackageJsonSchema.safeParse(raw);
+  if (!res.success) {
+    const first = res.error.issues[0];
+    const loc = first?.path.join(".") ?? "";
     throw new Error(
-      `invalid plugin package.json${path ? ` (${path})` : ""} at ${packageJsonPath}: ${issue?.message ?? "unknown error"}`,
+      `invalid plugin package.json${loc ? ` (${loc})` : ""} at ${pkgPath}: ${first?.message ?? "unknown error"}`,
     );
   }
-  const logo = parsed.data.bb.branding.logo;
-  const compactIcon =
-    parsed.data.bb.branding.icon !== undefined &&
-    isPluginOwnedIconPath(parsed.data.bb.branding.icon)
-      ? parsed.data.bb.branding.icon
+
+  const { room, manifestKey } = res.data;
+  const { branding } = room;
+  const ownIcon =
+    branding.icon && isPluginOwnedIconPath(branding.icon)
+      ? branding.icon
       : undefined;
-  for (const [label, entry] of [
-    ["bb.branding.icon", compactIcon],
-    ["bb.branding.logo.light", logo?.light],
-    ["bb.branding.logo.dark", logo?.dark],
-  ] as const) {
-    if (entry === undefined) continue;
-    if (!/\.(svg|png|webp)$/i.test(entry)) {
+
+  const brandAssets: Array<[string, string | undefined]> = [
+    [`${manifestKey}.branding.icon`, ownIcon],
+    [`${manifestKey}.branding.logo.light`, branding.logo?.light],
+    [`${manifestKey}.branding.logo.dark`, branding.logo?.dark],
+  ];
+
+  for (const [field, rel] of brandAssets) {
+    if (!rel) continue;
+    if (!/\.(svg|png|webp)$/i.test(rel)) {
       throw new Error(
-        `manifest ${label} must point at a .svg, .png, or .webp file, got "${entry}"`,
+        `manifest ${field} must point at a .svg, .png, or .webp file, got "${rel}"`,
       );
     }
-    const realAsset = await resolveManifestAssetFile(
+    const realFile = await resolveManifestAssetFile(
       rootDir,
-      resolveManifestPath(rootDir, entry, label),
-      label,
+      resolveManifestPath(rootDir, rel, field),
+      field,
     );
-    if (label === "bb.branding.icon") {
-      assertValidPluginCompactIconSvg(await readFile(realAsset), label);
-    } else if (/\.svg$/iu.test(entry)) {
+    if (field === `${manifestKey}.branding.icon`) {
+      assertValidPluginCompactIconSvg(await readFile(realFile), field);
+    } else if (/\.svg$/iu.test(rel)) {
       assertValidPluginLogoSvg(
-        await readFile(realAsset),
-        `manifest ${label} (${JSON.stringify(entry)})`,
+        await readFile(realFile),
+        `manifest ${field} (${JSON.stringify(rel)})`,
       );
     }
   }
-  for (const [name, entry] of Object.entries(
-    parsed.data.bb.branding.experimental_icons ?? {},
-  )) {
-    const label = `bb.branding.experimental_icons["${name}"]`;
-    const realAsset = await resolveManifestAssetFile(
+
+  for (const [name, rel] of Object.entries(branding.experimental_icons ?? {})) {
+    const field = `${manifestKey}.branding.experimental_icons["${name}"]`;
+    const realFile = await resolveManifestAssetFile(
       rootDir,
-      resolveManifestPath(rootDir, entry, label),
-      label,
+      resolveManifestPath(rootDir, rel, field),
+      field,
     );
-    assertValidPluginIconSvg(await readFile(realAsset), label);
+    assertValidPluginIconSvg(await readFile(realFile), field);
   }
-  return parsed.data;
+
+  return res.data;
 }

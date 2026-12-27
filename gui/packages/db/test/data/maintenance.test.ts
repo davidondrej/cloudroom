@@ -266,7 +266,7 @@ describe("database maintenance", () => {
     expect(getDatabaseAutoVacuumMode(db)).toBe("incremental");
   });
 
-  it("does not schedule incremental vacuum for internal fragmentation without enough freelist pages", () => {
+  it("does not schedule incremental vacuum without enough freelist pages", () => {
     const freelistStats = {
       databaseBytes: 1_000,
       freelistBytes: 0,
@@ -281,63 +281,35 @@ describe("database maintenance", () => {
         stats: freelistStats,
       }),
     ).toBe(false);
-    expect(
-      shouldCompactDatabase({
-        minReclaimableBytes: 100,
-        minReclaimableRatio: 0.2,
-        stats: {
-          ...freelistStats,
-          reclaimableBytes: 250,
-          unusedBytes: 250,
-        },
-      }),
-    ).toBe(true);
   });
 
-  it("requires both reclaimable bytes and ratio before compacting", () => {
+  it("requires both freelist bytes and ratio before compacting", () => {
+    const stats = {
+      databaseBytes: 1_000,
+      freelistBytes: 250,
+      freelistCount: 3,
+      pageCount: 10,
+      pageSize: 100,
+    };
     expect(
       shouldCompactDatabase({
         minReclaimableBytes: 100,
         minReclaimableRatio: 0.2,
-        stats: {
-          databaseBytes: 1_000,
-          freelistBytes: 0,
-          freelistCount: 0,
-          pageCount: 10,
-          pageSize: 100,
-          reclaimableBytes: 250,
-          unusedBytes: 250,
-        },
+        stats,
       }),
     ).toBe(true);
     expect(
       shouldCompactDatabase({
         minReclaimableBytes: 300,
         minReclaimableRatio: 0.2,
-        stats: {
-          databaseBytes: 1_000,
-          freelistBytes: 0,
-          freelistCount: 0,
-          pageCount: 10,
-          pageSize: 100,
-          reclaimableBytes: 250,
-          unusedBytes: 250,
-        },
+        stats,
       }),
     ).toBe(false);
     expect(
       shouldCompactDatabase({
         minReclaimableBytes: 100,
         minReclaimableRatio: 0.3,
-        stats: {
-          databaseBytes: 1_000,
-          freelistBytes: 0,
-          freelistCount: 0,
-          pageCount: 10,
-          pageSize: 100,
-          reclaimableBytes: 250,
-          unusedBytes: 250,
-        },
+        stats,
       }),
     ).toBe(false);
   });

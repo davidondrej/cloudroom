@@ -1,27 +1,34 @@
 import * as React from "react";
-import { type DialogProps } from "@radix-ui/react-dialog";
 import { Command as CommandPrimitive } from "cmdk";
-import { Search } from "../../components/ui/lucide-icons";
-
+import { Search } from "./lucide-icons";
 import { cn } from "../../lib/utils";
-import { Dialog, DialogContent } from "../../components/ui/dialog";
+import { Dialog, DialogContent } from "./dialog";
 
-const Command = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive
-    ref={ref}
-    className={cn(
-      "flex h-full w-full flex-col overflow-hidden rounded-md bg-popover text-popover-foreground",
-      className,
-    )}
-    {...props}
-  />
-));
-Command.displayName = CommandPrimitive.displayName;
+function styledCommandPart<T extends React.ElementType>(
+  Comp: T,
+  baseClass: string,
+  displayName: string,
+) {
+  function CommandPart({ className, ...props }: React.ComponentProps<T>) {
+    return React.createElement(Comp, {
+      ...props,
+      className: cn(baseClass, className),
+    });
+  }
+  CommandPart.displayName = displayName;
+  return CommandPart;
+}
 
-const CommandDialog = ({ children, ...props }: DialogProps) => {
+const Command = styledCommandPart(
+  CommandPrimitive,
+  "flex h-full w-full flex-col overflow-hidden rounded-md bg-popover text-popover-foreground",
+  "Command",
+);
+
+function CommandDialog({
+  children,
+  ...props
+}: React.ComponentProps<typeof Dialog>) {
   return (
     <Dialog {...props}>
       <DialogContent className="overflow-hidden p-0">
@@ -31,26 +38,22 @@ const CommandDialog = ({ children, ...props }: DialogProps) => {
       </DialogContent>
     </Dialog>
   );
-};
+}
 
-type CommandInputProps = React.ComponentPropsWithoutRef<
-  typeof CommandPrimitive.Input
-> & {
+type CommandInputProps = React.ComponentProps<typeof CommandPrimitive.Input> & {
   /** Faint completion right after the typed text, like a shell suggestion. */
   ghost?: string;
 };
 
-const CommandInput = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Input>,
-  CommandInputProps
->(({ className, ghost, ...props }, ref) => {
+function CommandInput({ className, ghost, ...props }: CommandInputProps) {
   const inputClassName = cn(
     "flex h-10 w-full rounded-md bg-transparent py-3 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
     className,
   );
   const input = (
-    <CommandPrimitive.Input ref={ref} className={inputClassName} {...props} />
+    <CommandPrimitive.Input className={inputClassName} {...props} />
   );
+
   return (
     <div className="flex items-center border-b px-3" cmdk-input-wrapper="">
       <Search data-icon-root="" className="mr-2 h-4 w-4 shrink-0 opacity-50" />
@@ -75,95 +78,43 @@ const CommandInput = React.forwardRef<
       )}
     </div>
   );
-});
+}
 
-CommandInput.displayName = CommandPrimitive.Input.displayName;
+const CommandList = styledCommandPart(
+  CommandPrimitive.List,
+  "max-h-[300px] overflow-y-auto overflow-x-hidden",
+  "CommandList",
+);
 
-const CommandList = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.List>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.List>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.List
-    ref={ref}
-    className={cn("max-h-[300px] overflow-y-auto overflow-x-hidden", className)}
-    {...props}
-  />
-));
+const CommandEmpty = styledCommandPart(
+  CommandPrimitive.Empty,
+  "py-6 text-center text-sm",
+  "CommandEmpty",
+);
 
-CommandList.displayName = CommandPrimitive.List.displayName;
+const CommandGroup = styledCommandPart(
+  CommandPrimitive.Group,
+  "overflow-hidden p-1 text-foreground [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground",
+  "CommandGroup",
+);
 
-const CommandEmpty = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Empty>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Empty>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Empty
-    ref={ref}
-    className={cn("py-6 text-center text-sm", className)}
-    {...props}
-  />
-));
+const CommandSeparator = styledCommandPart(
+  CommandPrimitive.Separator,
+  "-mx-1 h-px bg-border",
+  "CommandSeparator",
+);
 
-CommandEmpty.displayName = CommandPrimitive.Empty.displayName;
+const CommandItem = styledCommandPart(
+  CommandPrimitive.Item,
+  "relative flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none data-[disabled=true]:pointer-events-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground data-[disabled=true]:opacity-50 [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0",
+  "CommandItem",
+);
 
-const CommandGroup = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Group>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Group>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Group
-    ref={ref}
-    className={cn(
-      "overflow-hidden p-1 text-foreground [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground",
-      className,
-    )}
-    {...props}
-  />
-));
-
-CommandGroup.displayName = CommandPrimitive.Group.displayName;
-
-const CommandSeparator = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Separator>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Separator>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Separator
-    ref={ref}
-    className={cn("-mx-1 h-px bg-border", className)}
-    {...props}
-  />
-));
-CommandSeparator.displayName = CommandPrimitive.Separator.displayName;
-
-const CommandItem = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Item>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Item>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Item
-    ref={ref}
-    className={cn(
-      "relative flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none data-[disabled=true]:pointer-events-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground data-[disabled=true]:opacity-50 [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0",
-      className,
-    )}
-    {...props}
-  />
-));
-
-CommandItem.displayName = CommandPrimitive.Item.displayName;
-
-const CommandShortcut = ({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLSpanElement>) => {
-  return (
-    <span
-      className={cn(
-        "ml-auto text-xs tracking-widest text-muted-foreground",
-        className,
-      )}
-      {...props}
-    />
-  );
-};
-CommandShortcut.displayName = "CommandShortcut";
+const CommandShortcut = styledCommandPart(
+  "span",
+  "ml-auto text-xs tracking-widest text-muted-foreground",
+  "CommandShortcut",
+);
 
 export {
   Command,

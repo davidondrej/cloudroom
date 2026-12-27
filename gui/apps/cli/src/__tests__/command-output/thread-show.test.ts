@@ -72,10 +72,10 @@ describe("room-cli thread show command output", () => {
     expect(get).toHaveBeenCalledWith({
       param: { id: "thread-archived-1" },
     });
-    expect(timelineGet).toHaveBeenCalledWith({
-      param: { id: "thread-archived-1" },
-      query: { summaryOnly: "true" },
-    });
+    expect(timelineGet).toHaveBeenCalledWith(
+      { param: { id: "thread-archived-1" }, query: { summaryOnly: "true" } },
+      { init: { signal: expect.any(AbortSignal) } },
+    );
     const lines = collectLogLines(vi.mocked(console.log));
     expect(lines.some((line) => line.includes("Archived:"))).toBe(true);
   });
@@ -89,6 +89,16 @@ describe("room-cli thread show command output", () => {
     await runCommand(["thread", "show", "thread-cloud-1"], register);
 
     expect(collectLogLines(vi.mocked(console.log))).toContain(`  Cloud: ${error}`);
+  });
+
+  it("room-cli thread show keeps the saved-message count next to a restore notice (#4202)", async () => {
+    const thread = fixtures.makeThread({ id: "thread-cloud-3", projectId: "proj-1", providerId: "codex", status: "idle", executionTarget: "cloud" });
+    stubServerApi({ "v1.threads.:id.$get": vi.fn(async () => thread), "v1.threads.:id.timeline.$get": fixtures.makeEmptyTimelineGetMock() });
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ model: "m", reasoning: "low", waiting: "Restoring this thread's sandbox.", undelivered: 1 }), { headers: { "Content-Type": "application/json" } }));
+
+    await runCommand(["thread", "show", "thread-cloud-3", "--no-pr"], register);
+
+    expect(collectLogLines(vi.mocked(console.log))).toContain("  Cloud: Restoring this thread's sandbox. 1 message is saved and on the way to the agent; don't resend");
   });
 
   it.each([{ error: null, reconnecting: false }, {}])("room-cli thread show --json adds no cloud key to a healthy Cloud thread (%j)", async (fields) => {
@@ -209,6 +219,107 @@ describe("room-cli thread show command output", () => {
       "Error: Cannot combine a thread ID argument with --self.",
     );
     expect(createClientMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "created",
+      "thr_made",
+      "Request ID req-1 made thread @thread:thr_made (idle). Details: room-cli thread show thr_made",
+    ],
+    [
+      "creating",
+      null,
+      "Cloudroom is still creating the thread for request ID req-1. Check again in a few seconds.",
+    ],
+    [
+      "deleted",
+      "thr_gone",
+      "Request ID req-1 made thread thr_gone, which was deleted. A spawn with this request ID is refused; give the next one a new ID.",
+    ],
+    [
+      "none",
+      null,
+      "Request ID req-1 made no thread in project proj-1, and Cloudroom is not making one.",
+    ],
+  ] as const)(
+    "room-cli thread show --request-id says what a %s request made, without spawning (#3556)",
+    async (state, threadId, line) => {
+      const thread =
+        state === "created"
+          ? fixtures.makeThread({
+              id: "thr_made",
+              projectId: "proj-1",
+              providerId: "codex",
+              status: "idle",
+            })
+          : null;
+      const lookup = vi.fn(async () => ({ state, threadId, thread }));
+      stubServerApi({ "v1.threads.by-request-id.$get": lookup });
+
+      await runCommand(
+        ["thread", "show", "--request-id", "req-1", "--project", "proj-1"],
+        register,
+      );
+
+      expect(lookup).toHaveBeenCalledWith({
+        query: { projectId: "proj-1", requestId: "req-1" },
+      });
+      expect(collectLogLines(vi.mocked(console.log))).toEqual([line]);
+    },
+  );
+
+  it("room-cli thread show --request-id --json prints the lookup (#3556)", async () => {
+    stubServerApi({
+      "v1.threads.by-request-id.$get": vi.fn(async () => ({
+        state: "none",
+        threadId: null,
+        thread: null,
+      })),
+    });
+
+    await runCommand(
+      [
+        "thread",
+        "show",
+        "--request-id",
+        "req-1",
+        "--project",
+        "proj-1",
+        "--json",
+      ],
+      register,
+    );
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual({
+      requestId: "req-1",
+      projectId: "proj-1",
+      state: "none",
+      threadId: null,
+      thread: null,
+    });
+  });
+
+  it.each([
+    [["--request-id", "req-1"], "--request-id requires --project <id>."],
+    [
+      ["thr_x", "--request-id", "req-1", "--project", "proj-1"],
+      "Cannot combine --request-id with a thread ID or --self.",
+    ],
+    [
+      ["thr_x", "--project", "proj-1"],
+      "--project is only used with --request-id.",
+    ],
+  ])("room-cli thread show %j is refused (#3556)", async (args, message) => {
+    await expect(
+      runCommand(["thread", "show", ...args], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      `Error: ${message}`,
+    );
   });
 
   it("room-cli thread show --git-diff uses the environment base branch before the repository default", async () => {
@@ -372,9 +483,10 @@ describe("room-cli thread show command output", () => {
 
     await runCommand(["thread", "show", "thread-show-pr"], register);
 
-    expect(pullRequestGet).toHaveBeenCalledWith({
-      param: { id: "env-show-pr" },
-    });
+    expect(pullRequestGet).toHaveBeenCalledWith(
+      { param: { id: "env-show-pr" } },
+      { init: { signal: expect.any(AbortSignal) } },
+    );
     const output = collectLogLines(vi.mocked(console.log)).join("\n");
     expect(output.indexOf("Environment:")).toBeLessThan(
       output.indexOf("Pull request:"),
@@ -460,6 +572,7 @@ describe("room-cli thread show command output", () => {
       "v1.environments.:id.$get": environmentGet,
       "v1.environments.:id.pull-request.$get": pullRequestGet,
       "v1.threads.:id.$get": get,
+      "v1.threads.:id.default-execution-options.$get": vi.fn(async () => null),
       "v1.threads.:id.timeline.$get": timelineGet,
     });
 
@@ -521,6 +634,65 @@ describe("room-cli thread show command output", () => {
     ).toEqual({ status: "skipped", pullRequest: null });
   });
 
+  it.each(["starting", "active"] as const)(
+    "room-cli thread show prints a %s thread when every detail read stalls (#2446)",
+    async (status) => {
+      const thread = fixtures.makeThread({
+        id: "thread-show-slow",
+        projectId: "proj-1",
+        providerId: "codex",
+        environmentId: "env-show-slow",
+        status,
+      });
+      // Each detail read answers only when its deadline aborts it, like a busy server behind Connect.
+      const stalled = vi.fn(
+        (_args: unknown, options?: { init?: { signal?: AbortSignal } }) =>
+          new Promise<never>((_resolve, reject) =>
+            options?.init?.signal?.addEventListener("abort", () =>
+              reject(options.init?.signal?.reason),
+            ),
+          ),
+      );
+      const deadline = new AbortController();
+      vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      stubServerApi({
+        "v1.threads.:id.$get": vi.fn(async () => thread),
+        "v1.environments.:id.$get": stalled,
+        "v1.environments.:id.pull-request.$get": stalled,
+        "v1.threads.:id.timeline.$get": stalled,
+        "v1.threads.:id.default-execution-options.$get": stalled,
+        "v1.threads.:id.output.$get": stalled,
+      });
+
+      const shown = runCommand(
+        ["thread", "show", "thread-show-slow", "--json"],
+        register,
+      );
+      // All at once, and the environment only once, so the deadline bounds the whole command.
+      await vi.waitFor(() =>
+        expect(stalled).toHaveBeenCalledTimes(status === "active" ? 5 : 4),
+      );
+      deadline.abort(
+        new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+      );
+      await shown;
+
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual({
+        thread,
+        execution: null,
+        // A failed lookup says why instead of passing for a thread with no model (#3764).
+        executionError: expect.stringContaining("timeout"),
+        environment: null,
+        pendingTodos: null,
+      });
+    },
+  );
+
   it("room-cli thread show --json prints the thread in status payload format", async () => {
     const thread: domain.Thread = fixtures.makeThread({
       id: "thread-json-show",
@@ -534,6 +706,13 @@ describe("room-cli thread show command output", () => {
     const timelineGet = fixtures.makeEmptyTimelineGetMock();
     stubServerApi({
       "v1.threads.:id.$get": get,
+      "v1.threads.:id.default-execution-options.$get": vi.fn(async () => ({
+        model: "gpt-5",
+        permissionMode: "accept-edits",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+        source: "client/turn/requested",
+      })),
       "v1.threads.:id.timeline.$get": timelineGet,
     });
 
@@ -546,7 +725,13 @@ describe("room-cli thread show command output", () => {
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual({
       thread,
-      execution: null,
+      // The permission mode a parent or machine limit may have lowered (#3764).
+      execution: {
+        model: "gpt-5",
+        reasoningLevel: "high",
+        permissionMode: "accept-edits",
+        serviceTier: "fast",
+      },
       environment: null,
       pendingTodos: null,
     });

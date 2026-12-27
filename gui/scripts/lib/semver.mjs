@@ -1,5 +1,5 @@
 // Semver parsing, comparison, and bump derivation for scripts/bump-plugin-sdk.mjs
-// (@get-bb/plugin-sdk). Kept dependency-free so the release workflow can run it
+// (@cloudroom/plugin-sdk). Kept dependency-free so the release workflow can run it
 // without an install step.
 const semverPattern =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;

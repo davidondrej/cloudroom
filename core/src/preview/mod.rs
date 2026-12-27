@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     net::IpAddr,
@@ -108,6 +108,44 @@ struct Live {
     task: tokio::task::AbortHandle,
 }
 
+/// Keep the original installation for sign-out and older helpers. Only a known computer ID matches other installs.
+pub(crate) struct Remembered {
+    pub device: String,
+    /// Only when its app tells the website that it is back, so a thread may wait for it (`awaitable`).
+    pub name: Option<String>,
+    /// Its name when the user picked it, for refusals only.
+    pub label: Option<String>,
+    computer: Mutex<Option<String>>,
+}
+
+impl Remembered {
+    fn load(bytes: &[u8]) -> Option<Self> {
+        // Older Cores saved just the installation ID.
+        let data: Value = serde_json::from_slice(bytes).ok()?;
+        let device = data.as_str().or_else(|| data["device"].as_str())?;
+        valid_device(device).then(|| Self {
+            device: device.to_owned(),
+            name: data["name"].as_str().map(str::to_owned),
+            label: data["label"].as_str().map(str::to_owned),
+            // Ignore the former hardware-based field. Keep the installation ID for migration.
+            computer: Mutex::new(data["picker"].as_str().map(str::to_owned)),
+        })
+    }
+
+    pub(crate) fn computer(&self) -> Option<String> {
+        self.computer.lock().unwrap().clone()
+    }
+
+    /// As saved in `pinned.json`, and as a child's start carries its parent's choice (`thread.rs`).
+    pub(crate) fn json(&self) -> Value {
+        json!({"device":self.device, "name":self.name, "label":self.label, "picker":self.computer()})
+    }
+
+    fn save(&self, path: &Path) {
+        let _ = atomic(path, &self.json());
+    }
+}
+
 pub struct Previews {
     directory: PathBuf,
     setup: Mutex<Option<Setup>>,
@@ -126,12 +164,23 @@ pub struct Previews {
     /// Core's start). Monotonic, unlike the reports' own times, so a clock change can't fake a silence.
     reported: Mutex<BTreeMap<u16, Instant>>,
     reset: Mutex<Instant>,
+    /// Ports reopened while their helper reported an error (#2931): the app listens again, so that error is older than
+    /// the reopen. The preview reads pending until the helper's next report for the port.
+    reopened: Mutex<BTreeSet<u16>>,
     /// A pairing just freed for a Mac that asked for jobs waits a few seconds for it, so the device that lost it
     /// can't pair again first (#608).
     reserved: Mutex<Option<(String, Instant)>>,
     /// A hosted Cloud sandbox: the website names each one's Core `room-…` (CLOUDROOM_INSTANCE). Only these move their
     /// pairing on their own; VMs and self-hosted servers, which may use tunnels too, keep theirs (#608).
     sandbox: bool,
+    /// The computer the user picked in the chat (mac::pick, #232). Only it may pair while set.
+    pinned: Mutex<Option<String>>,
+    /// The computer the user picked with Remember, saved in `pinned.json` so a Core restart keeps it (#3007). It pins
+    /// the pairing again only when a Mac command needs it, so until then pairing and previews work as without a pick.
+    /// A plain pick while it is away pins another computer for that task, and this stays.
+    remembered: Mutex<Option<Arc<Remembered>>>,
+    /// The computer whose app last sent this thread a prompt, saved in `used.json`.
+    used: Mutex<Option<Arc<Remembered>>>,
 }
 #[derive(Debug)]
 pub struct Failure(StatusCode, String);
@@ -229,6 +278,22 @@ impl Previews {
         } else {
             Saved::default()
         };
+        // Only a pick with Remember is saved (#3007). Without one, a loop's thread keeps to its loop's computer, which the
+        // website sends at each start.
+        let remembered = (setup.as_ref())
+            .and_then(|_| {
+                let home = || {
+                    std::env::var("CLOUDROOM_COMPUTER")
+                        .ok()
+                        .map(String::into_bytes)
+                };
+                fs::read(directory.join("pinned.json")).ok().or_else(home)
+            })
+            .and_then(|bytes| Remembered::load(&bytes))
+            .map(Arc::new);
+        let used = (fs::read(directory.join("used.json")).ok())
+            .and_then(|bytes| Remembered::load(&bytes))
+            .map(Arc::new);
         Ok(Arc::new(Self {
             directory,
             setup: Mutex::new(setup),
@@ -241,7 +306,11 @@ impl Previews {
             checked_in: Mutex::default(),
             reported: Mutex::default(),
             reset: Mutex::new(Instant::now()),
+            reopened: Mutex::default(),
             reserved: Mutex::default(),
+            pinned: Mutex::default(),
+            remembered: Mutex::new(remembered),
+            used: Mutex::new(used),
             sandbox: config
                 .instance
                 .as_deref()
@@ -259,6 +328,20 @@ impl Previews {
     pub(crate) fn paired(&self, device: &str) -> bool {
         self.saved.lock().unwrap().devices.contains_key(device)
     }
+    pub(crate) fn paired_device(&self) -> Option<String> {
+        self.saved.lock().unwrap().devices.keys().next().cloned()
+    }
+    /// True when no computer is paired and neither a pin nor a reservation blocks `device` from pairing now.
+    pub(crate) fn can_pair_now(&self, device: &str) -> bool {
+        if !self.saved.lock().unwrap().devices.is_empty()
+            || self.pinned().is_some_and(|p| p != device)
+        {
+            return false;
+        }
+        !(self.reserved.lock().unwrap())
+            .as_ref()
+            .is_some_and(|(next, at)| next != device && at.elapsed() < Duration::from_secs(10))
+    }
     /// Frees a hosted sandbox's pairing for `next`, a Mac that asked for jobs (#608), if the paired device has no
     /// preview open and `may_free(device, when it last paired since Core started)` agrees. The registry stays locked
     /// from check to revoke, as in `while_paired` and `track`, so a reconnect or new tunnel can't slip in between.
@@ -271,19 +354,13 @@ impl Previews {
             return false;
         }
         let mut saved = self.saved.lock().unwrap();
+        if self.pinned().is_some_and(|p| p != next) {
+            return false;
+        }
         let Some(holder) = saved.devices.keys().next().cloned() else {
             return false;
         };
-        // Tunnels open per request, so an idle preview tab shows only as the helper's report, about every 10 s.
-        let browsing =
-            self.tunnels
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|live| live.device == holder && !live.task.is_finished())
-                || self.reports.lock().unwrap().values().any(|(at, r)| {
-                    r.device == holder && now().saturating_sub(*at) <= BROWSING_SECONDS
-                });
+        let browsing = self.browsing(&holder);
         let checked_in = self
             .checked_in
             .lock()
@@ -305,6 +382,173 @@ impl Previews {
         let _ = self.disconnect(|live| live.device == holder);
         true
     }
+    /// Whether `holder` has a preview open. Tunnels open per request, so an idle preview tab shows only as the
+    /// helper's report, about every 10 s.
+    fn browsing(&self, holder: &str) -> bool {
+        (self.tunnels.lock().unwrap())
+            .iter()
+            .any(|live| live.device == holder && !live.task.is_finished())
+            || self
+                .reports
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(at, r)| r.device == holder && now().saturating_sub(*at) <= BROWSING_SECONDS)
+    }
+    /// A hosted sandbox's paired device and when it last paired since Core started, for `mac` diagnostics (#2641).
+    pub(crate) fn holder_seen(&self) -> Option<(String, Option<Instant>)> {
+        let holder = self.saved.lock().unwrap().devices.keys().next().cloned()?;
+        let checked_in = self.checked_in.lock().unwrap();
+        let at = (checked_in.as_ref())
+            .filter(|(device, _, _)| *device == holder)
+            .map(|(_, at, _)| *at);
+        self.sandbox.then_some((holder, at))
+    }
+    pub(crate) fn pinned(&self) -> Option<String> {
+        self.pinned.lock().unwrap().clone()
+    }
+    /// The computer the user picked with Remember (#3007).
+    pub(crate) fn remembered(&self) -> Option<Arc<Remembered>> {
+        self.remembered.lock().unwrap().clone()
+    }
+    pub(crate) fn used(&self) -> Option<Arc<Remembered>> {
+        self.used.lock().unwrap().clone()
+    }
+    pub(crate) fn note_used(&self, device: &str, name: Option<String>) {
+        let mut used = self.used.lock().unwrap();
+        if (used.as_ref()).is_none_or(|u| u.device != device || u.name != name) {
+            let now = Remembered {
+                device: device.to_owned(),
+                name,
+                label: None,
+                computer: Mutex::default(),
+            };
+            now.save(&self.directory.join("used.json"));
+            *used = Some(Arc::new(now));
+        }
+    }
+    /// The computer to wait for while it is away (`mac::away`), and its name. Only apps that tell the website when they
+    /// are back send one, so no thread waits for an older app.
+    pub(crate) fn awaitable(&self) -> Option<(String, String)> {
+        let known = [self.remembered(), self.used()];
+        let device = &known.iter().flatten().next()?.device;
+        let mut same = known.iter().flatten().filter(|c| c.device == *device);
+        Some((device.clone(), same.find_map(|c| c.name.clone())?))
+    }
+    /// Only the original installation can upgrade an old pick or refresh it after a cache reset.
+    pub(crate) fn identify_pick(&self, device: &str, computer: &str) {
+        let remembered = self.remembered.lock().unwrap();
+        if let Some(pick) = remembered.as_ref()
+            && pick.device == device
+            && pick.computer().as_deref() != Some(computer)
+        {
+            *pick.computer.lock().unwrap() = Some(computer.to_owned());
+            pick.save(&self.directory.join("pinned.json"));
+        }
+    }
+    /// A fresh pick (even of the same computer) invalidates waits for the previous choice.
+    pub(crate) fn still_remembered(&self, pick: &Arc<Remembered>) -> bool {
+        [self.remembered(), self.used()]
+            .iter()
+            .flatten()
+            .any(|current| Arc::ptr_eq(current, pick))
+    }
+    /// Only expire temporary pins. A concurrent Remember choice must survive.
+    pub(crate) fn unpin(&self, device: &str) {
+        let _saved = self.saved.lock().unwrap();
+        let mut pinned = self.pinned.lock().unwrap();
+        if pinned.as_deref() == Some(device) && self.remembered().is_none() {
+            *pinned = None;
+        }
+    }
+    /// Pins the computer the user picked and frees the pairing from any other device so the picked one pairs on its
+    /// next try. Returns the device it was freed from. The user's pick is the confirmation that replacing a pairing
+    /// needs (docs/scopes/local-access.md), so this applies to VMs too.
+    pub(crate) fn pin(
+        &self,
+        device: &str,
+        remember: bool,
+        computer: Option<String>,
+    ) -> Option<String> {
+        let mut saved = self.saved.lock().unwrap();
+        if remember {
+            self.save_pick(device, computer, None, false);
+        }
+        self.pin_locked(&mut saved, device)
+    }
+    /// A pick with Remember of a computer on its own job stream: commands go there, so the pairing and its previews stay
+    /// with the computer the user is on, and a plain pin ends (ADR 20261221-111250).
+    pub(crate) fn remember(
+        &self,
+        device: &str,
+        computer: Option<String>,
+        label: Option<String>,
+        back: bool,
+    ) {
+        let _saved = self.saved.lock().unwrap();
+        self.save_pick(device, computer, label, back);
+        *self.pinned.lock().unwrap() = None;
+    }
+    /// `remember` for a pick already saved, only while it is still the remembered one.
+    pub(crate) fn follow(&self, pick: &Arc<Remembered>) -> bool {
+        let _saved = self.saved.lock().unwrap();
+        let current = self.remembered().is_some_and(|p| Arc::ptr_eq(&p, pick));
+        if current {
+            *self.pinned.lock().unwrap() = None;
+        }
+        current
+    }
+    fn save_pick(&self, device: &str, computer: Option<String>, label: Option<String>, back: bool) {
+        let mut remembered = self.remembered.lock().unwrap();
+        // An installation that hasn't reconnected since a Core restart keeps its saved computer code and name.
+        let before = remembered.as_ref().filter(|p| p.device == device);
+        let computer = computer.or_else(|| before.and_then(|p| p.computer()));
+        let pick = Remembered {
+            device: device.to_owned(),
+            name: (label.clone().filter(|_| back)).or_else(|| before.and_then(|p| p.name.clone())),
+            label: label.or_else(|| before.and_then(|p| p.label.clone())),
+            computer: Mutex::new(computer),
+        };
+        pick.save(&self.directory.join("pinned.json"));
+        *remembered = Some(Arc::new(pick));
+    }
+
+    /// Automatic restoration never takes a preview or the app sending prompts. Check under the same
+    /// lock as the pairing change so a new preview or a different choice cannot slip in between.
+    pub(crate) fn restore_pick(
+        &self,
+        pick: &Arc<Remembered>,
+        device: &str,
+        protected: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<String>> {
+        let mut saved = self.saved.lock().unwrap();
+        if !self.still_remembered(pick) {
+            return Err(conflict("The remembered computer changed"));
+        }
+        if let Some(holder) = saved.devices.keys().next()
+            && holder != device
+            && (self.browsing(holder) || protected(holder))
+        {
+            return Err(conflict("Another installation is in use"));
+        }
+        Ok(self.pin_locked(&mut saved, device))
+    }
+
+    fn pin_locked(&self, saved: &mut Saved, device: &str) -> Option<String> {
+        *self.pinned.lock().unwrap() = Some(device.to_owned());
+        let holder = saved.devices.keys().next().cloned()?;
+        if holder == device {
+            return None;
+        }
+        let mut after = saved.clone();
+        after.devices.remove(&holder);
+        self.save(&after).ok()?;
+        *saved = after;
+        *self.reserved.lock().unwrap() = None;
+        self.clear_reports();
+        let _ = self.disconnect(|live| live.device == holder);
+        Some(holder)
+    }
     /// Runs `attach` only while `device` is paired, with the registry locked against `release_for`.
     pub(crate) fn while_paired(&self, device: &str, attach: impl FnOnce()) -> bool {
         let saved = self.saved.lock().unwrap();
@@ -316,6 +560,7 @@ impl Previews {
     }
     fn clear_reports(&self) {
         self.reports.lock().unwrap().clear();
+        self.reopened.lock().unwrap().clear();
         *self.reset.lock().unwrap() = Instant::now();
     }
     /// The device that holds this sandbox's pairing, shortened for diagnostics.
@@ -414,6 +659,20 @@ impl Previews {
             )
         })?;
         let mut saved = self.saved.lock().unwrap();
+        // The app listens again, so an error its helper reported is from before: wait for the helper's next check (#2931).
+        let failing = saved.previews.get(&port).is_some_and(|entry| {
+            let reports = self.reports.lock().unwrap();
+            let mut fresh = reports.values().filter(|(at, r)| {
+                r.port == port
+                    && r.generation == entry.generation
+                    && now().saturating_sub(*at) <= FRESH_SECONDS
+            });
+            fresh.clone().all(|(_, r)| r.local_port.is_none())
+                && fresh.any(|(_, r)| r.error.is_some())
+        });
+        if failing {
+            self.reopened.lock().unwrap().insert(port);
+        }
         if !saved.previews.contains_key(&port) {
             let mut next = saved.clone();
             let generation = format!(
@@ -456,6 +715,7 @@ impl Previews {
             .filter(|(_, r)| r.port == port && r.generation == entry.generation);
         let last = mine.clone().map(|(at, _)| now().saturating_sub(*at)).min();
         let active = mine.filter(|(at, _)| now().saturating_sub(*at) <= FRESH_SECONDS);
+        let reopened = self.reopened.lock().unwrap().contains(&port);
         // Say which wait it is (#1060). Reports for an older generation are refused, so none are stored.
         let pending = match last {
             None if saved.devices.is_empty() => {
@@ -466,6 +726,7 @@ impl Previews {
             Some(age) if age > FRESH_SECONDS => format!(
                 "The paired Mac stopped reporting this preview {age} seconds ago, so it may be asleep or offline"
             ),
+            Some(_) if reopened => "The paired Mac hasn't checked this preview since it was reopened (it checks every 10 seconds)".into(),
             Some(_) => "The paired Mac is still opening its tunnel to this preview".into(),
         } + "; check again with room-cli preview status";
         // A helper that kept pairing all along but hasn't reported this preview for SILENT is online (#1839).
@@ -492,7 +753,7 @@ impl Previews {
             None => pending,
         };
         let ready = active.clone().find(|(_, r)| r.local_port.is_some());
-        let error = active.filter_map(|(_, r)| r.error.as_ref()).next();
+        let error = (active.filter_map(|(_, r)| r.error.as_ref()).next()).filter(|_| !reopened);
         let url = ready.map(|(_, r)| {
             format!(
                 "http://p{port}-{}.localhost:{}",
@@ -540,14 +801,21 @@ impl Previews {
             return Err(conflict("This preview device already has a different key"));
         }
         if !saved.devices.contains_key(&device.device) {
-            let reserved = self
-                .reserved
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(next, at)| {
-                    *next != device.device && at.elapsed() < Duration::from_secs(10)
-                });
+            let pinned = self.pinned();
+            if pinned.as_ref().is_some_and(|p| *p != device.device) {
+                return Err(conflict(
+                    "The user picked another of their computers for this sandbox",
+                ));
+            }
+            let reserved = pinned.is_none()
+                && self
+                    .reserved
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(next, at)| {
+                        *next != device.device && at.elapsed() < Duration::from_secs(10)
+                    });
             if !saved.devices.is_empty() || reserved {
                 return Err(conflict(
                     "Previews are paired with another Mac; disconnect its previews first",
@@ -589,6 +857,19 @@ impl Previews {
         next.devices.remove(device);
         self.save(&next)?;
         *saved = next;
+        // A computer that signed out no longer holds the user's pick, so their other computers may pair.
+        let mut pinned = self.pinned.lock().unwrap();
+        let mut remembered = self.remembered.lock().unwrap();
+        if remembered
+            .as_ref()
+            .is_some_and(|pick| pick.device == device)
+        {
+            *remembered = None;
+            *pinned = None;
+            let _ = fs::remove_file(self.directory.join("pinned.json"));
+        } else if pinned.as_deref() == Some(device) {
+            *pinned = None;
+        }
         self.clear_reports();
         self.disconnect(|live| live.device == device)?;
         Ok(json!({"revoked":true}))
@@ -623,6 +904,7 @@ impl Previews {
             .lock()
             .unwrap()
             .insert(input.port, Instant::now());
+        self.reopened.lock().unwrap().remove(&input.port);
         self.reports
             .lock()
             .unwrap()
@@ -1034,6 +1316,92 @@ fn only_the_forwarded_loopback_listener_proves_ownership() {
     assert!(!agent_listener(port, uid + 1).unwrap());
     let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     assert!(agent_listener(wildcard.local_addr().unwrap().port(), uid).unwrap());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn reopening_a_failed_preview_checks_it_again() {
+    // #2931: after a sleep the helper reported the app down; the app listens again and the agent reopens the preview.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let name = format!(
+        "cloudroom-previews-{}-{}",
+        std::process::id(),
+        nanos.as_nanos()
+    );
+    let directory = std::env::temp_dir().join(name);
+    fs::create_dir(&directory).unwrap(); // Fails rather than reuse a folder this test didn't make.
+    let setup = Setup {
+        socket: "/nonexistent/preview.sock".into(),
+        host: None,
+        port: 0,
+        host_key_file: PathBuf::new(),
+        agent_uid: fs::metadata("/proc/self").unwrap().uid(),
+        tunnel: true,
+    };
+    let previews = Previews {
+        directory: directory.clone(),
+        setup: Mutex::new(Some(setup)),
+        saved: Mutex::default(),
+        reports: Mutex::default(),
+        tunnels: Mutex::default(),
+        core_port: 1,
+        active: AtomicU64::new(0),
+        pairing_seen: Mutex::default(),
+        checked_in: Mutex::default(),
+        reported: Mutex::default(),
+        reset: Mutex::new(Instant::now()),
+        reopened: Mutex::default(),
+        reserved: Mutex::default(),
+        sandbox: true,
+        pinned: Mutex::default(),
+        remembered: Mutex::default(),
+        used: Mutex::default(),
+    };
+    let device = "a".repeat(32);
+    let key = format!("ssh-ed25519 {}", "A".repeat(68));
+    previews
+        .saved
+        .lock()
+        .unwrap()
+        .devices
+        .insert(device.clone(), key);
+    let app = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = app.local_addr().unwrap().port();
+    let report = |generation: &Value, error: Option<&str>| {
+        let (local_port, error) = (error.is_none().then_some(4000), error.map(Into::into));
+        let generation = generation.as_str().unwrap().to_owned();
+        let device = device.clone();
+        previews
+            .report(Report {
+                device,
+                generation,
+                port,
+                local_port,
+                error,
+            })
+            .unwrap();
+    };
+    let first = previews.register(port).await.unwrap();
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    // The same preview, pending until the helper checks it again; its next report decides.
+    let reopened = previews.register(port).await.unwrap();
+    assert_eq!(reopened["generation"], first["generation"]);
+    assert_eq!(reopened["state"], "pending", "{reopened}");
+    report(&first["generation"], None);
+    assert_eq!(previews.register(port).await.unwrap()["state"], "ready");
+    // An error the helper confirms after the reopen still reaches the agent.
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    assert_eq!(previews.register(port).await.unwrap()["state"], "pending");
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    let status = previews.view(port).unwrap();
+    assert_eq!(
+        (&status["state"], &status["message"]),
+        (&json!("error"), &json!("Cloud HTTP server unavailable"))
+    );
+    previews.register(port).await.unwrap();
+    previews.close(port).unwrap();
+    assert!(previews.reopened.lock().unwrap().is_empty());
+    fs::remove_dir_all(directory).unwrap();
 }
 
 pub fn authorized_keys(registry: &Path, uid: u32) -> io::Result<()> {

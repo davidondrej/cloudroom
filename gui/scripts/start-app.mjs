@@ -65,7 +65,7 @@ async function buildRuntimeArtifacts() {
       "run",
       "build",
       "--filter=@cloudroom/bundled-plugins",
-      "--filter=@get-bb/plugin-sdk",
+      "--filter=@cloudroom/plugin-sdk",
       "--filter=@cloudroom/app",
       "--filter=@cloudroom/server",
       "--filter=@cloudroom/host-daemon",
@@ -79,7 +79,7 @@ async function buildRuntimeArtifacts() {
     cwd: repoRoot,
     env: {
       ...process.env,
-      BB_BUILD_TOOLCHAIN: `${process.version}-${process.platform}-${process.arch}`,
+      ROOM_BUILD_TOOLCHAIN: `${process.version}-${process.platform}-${process.arch}`,
     },
   });
   if (result.code === 0) {
@@ -144,9 +144,9 @@ export async function main(args = process.argv.slice(2)) {
       "Source startup: --dryrun prepares artifacts and prints resolved paths/ports without starting services. It writes build outputs and may repair native modules.\n\n",
     );
   }
-  const { runApp } = await import("../packages/bb-app/src/start.ts");
+  const { runApp } = await import("../packages/room-runtime/src/start.ts");
   const { resolveWorktreeRuntimePolicy } =
-    await import("../packages/bb-app/src/context.ts");
+    await import("../packages/room-runtime/src/context.ts");
   await runApp(parsedArgs.cliArgs, {
     dryRun,
     beforeServerStart: () => runNativeModulePreflight({ checkOnly: true }),

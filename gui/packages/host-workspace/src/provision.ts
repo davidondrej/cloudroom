@@ -8,7 +8,7 @@ import type {
   WorkspaceStatus,
 } from "@cloudroom/domain";
 import { pathExists } from "@cloudroom/process-utils";
-import { GIT_NO_FETCH_ENV } from "bb-environment-provider-host/git";
+import { GIT_NO_FETCH_ENV } from "room-environment-provider-host/git";
 import { withCheckoutMutationLock } from "./checkout-mutation-lock.js";
 import { coreGit, coreGitTarget } from "./core-git.js";
 import {
@@ -152,12 +152,14 @@ class ProvisionedHostWorkspace implements HostWorkspace {
     const [headSha, porcelain] = await Promise.all([
       this.getHeadSha(),
       // No rename detection: in a blobless clone it can need a missing old file.
+      // Never spawn Git inside a submodule (whose own config repoConfigSafety does not read).
       this.lines([
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "--branch",
         "--untracked-files=normal",
+        "--ignore-submodules=dirty",
         "--no-renames",
       ]).catch(() => null),
     ]);

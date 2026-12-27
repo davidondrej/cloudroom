@@ -245,12 +245,11 @@ describe("project-default thread environment", () => {
         environment: { type: "project-default" },
       });
       expect(response.status).toBe(502);
-      const body = (await readJson(response)) as {
-        code: string;
-        message: string;
-      };
-      expect(body.code).toBe("host_unavailable");
-      expect(body.message).toBe("Host is not connected");
+      expect(await readJson(response)).toMatchObject({
+        code: "host_unavailable",
+        message: `${host.name} is not connected (its daemon has not connected since Cloudroom started). Nothing was sent to it (step: thread create), so it is safe to retry once it reconnects.`,
+        retryable: true,
+      });
     });
   });
 });

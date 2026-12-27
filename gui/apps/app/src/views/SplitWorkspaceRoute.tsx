@@ -1,37 +1,58 @@
-import { lazy, useMemo } from "react";
-import { disableGlobalCursorStyles } from "react-resizable-panels";
-import { matchPath, Navigate, useLocation } from "react-router";
-import { useAtomValue } from "jotai";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { holdsPluginDetailPane } from "@/lib/split-layout/openPaneContentInSplit";
+import { lazy, Suspense, useEffect, useMemo } from "react";
+import { matchPath, Navigate, useLocation, useNavigate } from "react-router";
 import "@cloudroom/shared-ui/icon-extended";
 import {
   APP_ROOT_ROUTE_PATH,
+  getRootComposeRoutePath,
   LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
-  PLUGIN_DETAIL_ROUTE_PATH,
   PLUGIN_PANEL_ROUTE_PATH,
-} from "@/lib/route-paths";
-import type { PaneContent } from "@/lib/split-layout";
+} from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
+import type { PaneContent } from "@/lib/split/layout";
 import { useRouteState } from "@/hooks/useRouteState";
-import { LegacyProjectComposeRedirect } from "./RootComposeView";
-import { SplitThreadArea } from "./thread-detail/SplitThreadArea";
+import { useSplitWorkspaceActive } from "@/hooks/useSplitWorkspaceActive";
+import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";
+import { ThreadDetailWorkerPoolProvider } from "./thread-detail/ThreadDetailWorkerPoolProvider";
 
-disableGlobalCursorStyles();
+const LazySplitThreadArea = lazy(() =>
+  import("./thread-detail/SplitThreadArea").then((m) => ({
+    default: m.SplitThreadArea,
+  })),
+);
+const LazyRootComposeView = lazy(() =>
+  import("./RootComposeView").then((m) => ({
+    default: m.RootComposeView,
+  })),
+);
+const LazyThreadDetailView = lazy(() =>
+  import("./thread-detail/ThreadDetailView").then((m) => ({
+    default: m.ThreadDetailView,
+  })),
+);
 
 const ROOT_COMPOSE_CONTENT = { kind: "new-thread" } as const;
 
-const PluginsView = lazy(() =>
-  import("./ToolsView").then((m) => ({ default: m.PluginsView })),
-);
+function LegacyProjectComposeRedirect({ projectId }: { projectId: string }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const setRootComposeProjectId = useSetRootComposeProjectId();
+
+  useEffect(() => {
+    setRootComposeProjectId(projectId);
+    navigate(getRootComposeRoutePath(), {
+      replace: true,
+      state: location.state,
+    });
+  }, [location.state, navigate, projectId, setRootComposeProjectId]);
+
+  return <RouteLoadingSkeleton isBoundedPane={false} />;
+}
 
 export default function SplitWorkspaceRoute() {
   const location = useLocation();
+  const splitWorkspaceActive = useSplitWorkspaceActive();
   const { projectId, threadId, isThreadView } = useRouteState();
   const pluginMatch = matchPath(PLUGIN_PANEL_ROUTE_PATH, location.pathname);
-  const pluginDetailMatch = matchPath(
-    PLUGIN_DETAIL_ROUTE_PATH,
-    location.pathname,
-  );
   const legacyProjectMatch = matchPath(
     LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
     location.pathname,
@@ -39,7 +60,6 @@ export default function SplitWorkspaceRoute() {
   const pluginId = pluginMatch?.params.pluginId;
   const panelPath = pluginMatch?.params.panelPath;
   const pluginSubPath = pluginMatch?.params["*"] ?? "";
-  const detailPluginId = pluginDetailMatch?.params.pluginId;
 
   const routeContent = useMemo<PaneContent | null>(() => {
     if (location.pathname === APP_ROOT_ROUTE_PATH) {
@@ -47,9 +67,6 @@ export default function SplitWorkspaceRoute() {
     }
     if (isThreadView && projectId && threadId) {
       return { kind: "thread", projectId, threadId };
-    }
-    if (detailPluginId) {
-      return { kind: "plugin-detail", pluginId: detailPluginId };
     }
     if (pluginId && panelPath) {
       return {
@@ -61,7 +78,6 @@ export default function SplitWorkspaceRoute() {
     }
     return null;
   }, [
-    detailPluginId,
     isThreadView,
     location.pathname,
     panelPath,
@@ -71,8 +87,6 @@ export default function SplitWorkspaceRoute() {
     threadId,
   ]);
 
-  const layout = useAtomValue(splitLayoutAtom);
-
   const legacyProjectId = legacyProjectMatch?.params.projectId;
   if (legacyProjectId) {
     return <LegacyProjectComposeRedirect projectId={legacyProjectId} />;
@@ -80,11 +94,25 @@ export default function SplitWorkspaceRoute() {
   if (routeContent === null) {
     return <Navigate to={APP_ROOT_ROUTE_PATH} replace />;
   }
-  if (
-    routeContent.kind === "plugin-detail" &&
-    !holdsPluginDetailPane(layout, routeContent.pluginId)
-  ) {
-    return <PluginsView pluginId={routeContent.pluginId} />;
+  if (!splitWorkspaceActive && routeContent.kind === "new-thread") {
+    return (
+      <Suspense fallback={<RouteLoadingSkeleton isBoundedPane={false} />}>
+        <LazyRootComposeView />
+      </Suspense>
+    );
   }
-  return <SplitThreadArea routeContent={routeContent} />;
+  if (!splitWorkspaceActive && routeContent.kind === "thread") {
+    return (
+      <Suspense fallback={<RouteLoadingSkeleton isBoundedPane={false} />}>
+        <ThreadDetailWorkerPoolProvider>
+          <LazyThreadDetailView surface="page" />
+        </ThreadDetailWorkerPoolProvider>
+      </Suspense>
+    );
+  }
+  return (
+    <Suspense fallback={<RouteLoadingSkeleton isBoundedPane={false} />}>
+      <LazySplitThreadArea routeContent={routeContent} />
+    </Suspense>
+  );
 }

@@ -17,37 +17,38 @@ import {
 } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type {
   PluginComposerApi,
   PluginFileOpenerProps,
   PluginNewThreadPanelProps,
   PluginThreadPanelProps,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { createPluginPanelFixedPanelTab } from "@/components/right-panel/store/tab-model";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginNavPanelSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   AUTOMATIONS_PLUGIN_ID,
   PLUGIN_PANEL_ROUTE_PATH,
   AUTOMATIONS_PLUGIN_PANEL_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   markPluginFrontendsSettled,
   resetPluginFrontendBootStateForTest,
-} from "@/lib/plugin-frontend-boot-state";
-import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+} from "@/lib/plugins/boot-state";
+import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import { PluginPanelView } from "@/views/PluginPanelView";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
 } from "./PluginPanelHeader";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
-import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugin-css";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
+import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugins/styles";
 import { ComposerActionsSlot } from "./PluginComposerActions";
 import { PluginContext } from "./plugin-context";
 import {
@@ -64,9 +65,11 @@ import {
   getComposerInputLock,
   useComposer,
   useComposerView,
-} from "@/lib/plugin-sdk-hooks";
-import { subscribeComposerFocusRequests } from "@/lib/composer-focus-requests";
-import { getComposerTextEffects } from "@/lib/composer-text-effects";
+} from "@/lib/plugins/composer";
+import {
+  subscribeComposerFocusRequests,
+  getComposerTextEffects,
+} from "@/lib/composer/registry";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import {
   PluginPanelTabContent,
@@ -76,7 +79,7 @@ import {
 } from "./PluginPanelActions";
 import { NewTabActions } from "@/components/right-panel/tabs/new-tab";
 import { buildFileOpenerPanelTab } from "./file-opener-tabs";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom } from "@/lib/split/state";
 import type { PromptDraftState } from "@cloudroom/client-core";
 
 function composerTextEffectValues(storageKey: string | null) {
@@ -1327,6 +1330,81 @@ describe("useComposer", () => {
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
+  it("replace keeps host mention fields, skips an unchanged snapshot and takes only uploaded files", () => {
+    let captured: PluginComposerApi | null = null;
+    registerComposerProbe("replace-v2", (composer) => {
+      captured = composer;
+    });
+    const attachment = {
+      type: "localFile" as const,
+      path: "uploads/a.txt",
+      name: "a.txt",
+      sizeBytes: 3,
+    };
+    let draft: PromptDraftState = {
+      text: "/swarm go",
+      mentions: [
+        {
+          start: 0,
+          end: 6,
+          resource: {
+            kind: "command",
+            trigger: "/",
+            name: "swarm",
+            source: "command",
+            origin: "builtin",
+            label: "/swarm",
+            argumentHint: null,
+            harness: "antigravity",
+          },
+        },
+      ],
+      attachments: [attachment],
+    };
+    const setDraft = vi.fn((next: PromptDraftState) => {
+      draft = next;
+    });
+    const host: PluginComposerHost = {
+      scope: { kind: "thread", threadId: "thr_replace" },
+      textEffectKey: "thread:thr_replace",
+      getCurrent: () => draft,
+      subscribeDraft: () => () => {},
+      setDraft,
+      focus: () => {},
+    };
+    render(
+      <MemoryRouter initialEntries={["/threads/thr_replace"]}>
+        <PluginComposerHostProvider value={host}>
+          <ComposerCustomizationMount />
+        </PluginComposerHostProvider>
+      </MemoryRouter>,
+    );
+
+    captured!.replace((current) => current);
+    expect(setDraft).not.toHaveBeenCalled();
+
+    const original = draft;
+    captured!.replace((current) => ({
+      text: `${current.text} now`,
+      mentions: current.mentions,
+    }));
+    expect(draft).toEqual({ ...original, text: "/swarm go now" });
+
+    const before = draft;
+    expect(() =>
+      captured!.replace({
+        text: "x",
+        mentions: [],
+        attachments: [{ ...attachment, path: "/etc/hosts" }],
+      }),
+    ).toThrow(/already in this draft/);
+    expect(draft).toBe(before);
+
+    const uploaded = { ...attachment, path: "1-15-1798232055073-o0q6jq.jpg" };
+    captured!.replace({ text: "x", mentions: [], attachments: [uploaded] });
+    expect(draft.attachments).toEqual([uploaded]);
+  });
+
   it("leaves unsupported composer members undefined so plugins can feature-detect them", () => {
     let captured: Record<string, unknown> | null = null;
     registerComposerProbe("unsupported", (composer) => {
@@ -1338,8 +1416,6 @@ describe("useComposer", () => {
       </MemoryRouter>,
     );
     for (const member of [
-      "replace",
-      "insert",
       "removeMention",
       "experimental_removeMention",
       "onSubmitted",
@@ -1376,11 +1452,13 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
 
   it("keeps the Automations row in the nav list", () => {
     registerAutomationsPanel();
+    const { wrapper } = createQueryClientTestHarness();
 
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
 
     expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
@@ -1401,6 +1479,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         ],
       }),
     );
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter initialEntries={["/"]}>
         <PluginNavSidebarItems />
@@ -1412,6 +1491,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
           />
         </Routes>
       </MemoryRouter>,
+      { wrapper },
     );
     fireEvent.click(screen.getByText("Demo board"));
     expect(screen.getByText("board panel body")).toBeDefined();
@@ -1522,12 +1602,14 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
       },
     });
 
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <Provider store={store}>
         <MemoryRouter initialEntries={["/"]}>
           <PluginNavSidebarItems splitEnabled />
         </MemoryRouter>
       </Provider>,
+      { wrapper },
     );
 
     const splitMap = screen.getByRole("img", {
@@ -1552,6 +1634,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         ],
       }),
     );
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter
         initialEntries={[
@@ -1560,6 +1643,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
       >
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
 
     expect(
@@ -1580,10 +1664,12 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         icon: "columns",
       },
     ]);
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
     const rememberedRow = screen.getByRole("button", { name: "Demo board" });
 
@@ -1620,10 +1706,12 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         icon: "columns",
       },
     ]);
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
     expect(screen.getByRole("button", { name: "Ghost board" })).toBeDefined();
     act(() => markPluginFrontendsSettled());

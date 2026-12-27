@@ -6,12 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { sidebarNavigationProviderAtom } from "@/components/sidebar/sidebarNavigationProvider";
 import {
   AUTOMATIC_REPLACEMENT_PROVIDER,
   BUILT_IN_REPLACEMENT_PROVIDER,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 import { SidebarNavigationSetting } from "./SidebarNavigationSetting";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 

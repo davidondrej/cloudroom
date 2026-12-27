@@ -1,11 +1,14 @@
-import { experimental_killProcessesWithCwdUnder } from "@get-bb/plugin-sdk/host";
+import { experimental_killProcessesWithCwdUnder } from "@cloudroom/plugin-sdk/host";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  credentialArgsWithoutSelector,
   findWorktreeForBranch,
   getCurrentBranch,
   getGitCommonDir,
+  GIT_NO_FETCH_ENV,
   hasRef,
   readDefaultBranch,
   readGitRepositoryState,
@@ -13,14 +16,14 @@ import {
   WorkspaceError,
   type GitCommandResult,
   type GitProcessOptions,
-} from "bb-environment-provider-host/git";
+} from "room-environment-provider-host/git";
 import {
   ProcessLocalQueuedLockTimeoutError,
   runGitWithWorktreeMetadataLock,
   tryWithCheckoutMutationLock,
   withGitRefMutationLock,
   withWorktreeMetadataLock,
-} from "bb-environment-provider-host/locks";
+} from "room-environment-provider-host/locks";
 import {
   createProvisionCancelledError,
   emitCwd,
@@ -30,7 +33,7 @@ import {
   isProvisionAbortError,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 import {
   copyWorktreeIncludeFiles,
   WORKTREE_INCLUDE_FILE_NAME,
@@ -74,6 +77,14 @@ const REMOTE_REF_LOCK_RETRY_TIMEOUT_MS = 2_000;
 const CONFIG_LOCK_RETRY_INTERVAL_MS = 250;
 const CONFIG_LOCK_RETRY_TIMEOUT_MS = 3_000;
 const WORKTREE_INCLUDE_TRANSCRIPT_PATH_LIMIT = 20;
+// A fetch that may finish in the background must never ask for a login. The
+// app's own background fetch uses the same settings.
+const NO_PROMPT = {
+  GIT_ASKPASS: "false",
+  SSH_ASKPASS: "false",
+  SSH_ASKPASS_REQUIRE: "never",
+  GCM_INTERACTIVE: "never",
+};
 
 type ConcurrentRemoteRefUpdateErrorKind = "stale-value" | "lock-file-exists";
 
@@ -109,12 +120,14 @@ function classifyConcurrentRemoteRefUpdateError(
   }
 
   if (
-    /^is at [0-9a-f]+ but expected [0-9a-f]+(?:\n|$)/u.test(lockFailureDetail)
+    /^is at [0-9a-f]+ but expected [0-9a-f]+(?:\r?\n|$)/u.test(
+      lockFailureDetail,
+    )
   ) {
     return "stale-value";
   }
   if (
-    /^Unable to create '.+\.lock': File exists\.(?:\n|$)/u.test(
+    /^Unable to create '.+\.lock': File exists\.(?:\r?\n|$)/u.test(
       lockFailureDetail,
     )
   ) {
@@ -236,6 +249,12 @@ export async function removeCompletionMarker(
     await fs.rm(markerPath, { force: true });
 }
 
+const exists = (file: string) =>
+  fs.access(file).then(
+    () => true,
+    () => false,
+  );
+
 async function realpathOrResolved(target: string): Promise<string> {
   try {
     return await fs.realpath(target);
@@ -273,9 +292,10 @@ async function isRemovableWorktree(
     top.exitCode === 0 ? await realpathOrResolved(top.stdout.trim()) : null;
   if (toplevel !== null && path.relative(toplevel, resolved) === "") {
     const listed = await git(["worktree", "list", "--porcelain"]);
+    if (listed.exitCode !== 0) return false;
     // The first entry is the main checkout.
     const linked = listed.stdout
-      .split("\n")
+      .split(/\r?\n/u)
       .filter((line) => line.startsWith("worktree "))
       .slice(1);
     for (const line of linked) {
@@ -305,10 +325,13 @@ async function removeAbandonedAttemptWorktree(args: {
   branchName: string;
   onProgress: ProgressCallback | undefined;
   signal: AbortSignal | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
   const holder = await findWorktreeForBranch(args.sourcePath, args.branchName);
-  if (holder === null || !(await isPathInside(args.ownWorktreesRoot, holder))) {
-    return;
+  if (holder === null) {
+    return false;
+  }
+  if (!(await isPathInside(args.ownWorktreesRoot, holder))) {
+    return true;
   }
   throwIfProvisionAborted(args.signal);
   // A sibling in this folder is a failed rebuild from before the checkout was
@@ -318,6 +341,18 @@ async function removeAbandonedAttemptWorktree(args: {
     ((await isPathInside(path.dirname(args.targetPath), holder)) &&
       (await hasFilesOfItsOwn(holder, args.sourcePath, args.signal)))
   ) {
+    // A cut-off checkout reads as changed: every file staged for deletion.
+    // Only its own attempt replaces it, so name the real cause.
+    if (
+      typeof (await findCutOffCheckout({
+        targetPath: holder,
+        signal: args.signal,
+      })) === "object"
+    )
+      throw checkoutUnfinished(
+        { targetPath: holder, sourcePath: args.sourcePath },
+        "earlier_attempt",
+      );
     throw new WorkspaceError(
       "abandoned_worktree_dirty",
       `Branch ${args.branchName} is still checked out at ${holder} by an earlier attempt, and that worktree has uncommitted changes or files of its own, so it was left alone. Remove it to retry.`,
@@ -341,8 +376,8 @@ async function removeAbandonedAttemptWorktree(args: {
     ...(args.signal !== undefined ? { signal: args.signal } : {}),
   });
   // Git still records a folder deleted by hand, and keeps its branch taken.
-  if (deletedByHand)
-    await runGitWithWorktreeMetadataLock(
+  if (deletedByHand) {
+    const pruned = await runGitWithWorktreeMetadataLock(
       ["worktree", "remove", "--force", holder],
       {
         cwd: args.sourcePath,
@@ -350,6 +385,8 @@ async function removeAbandonedAttemptWorktree(args: {
         allowFailure: true,
       },
     );
+    if (pruned.exitCode !== 0) return true;
+  }
   emitStep({
     onProgress: args.onProgress,
     key: "abandoned-worktree-completed",
@@ -358,6 +395,7 @@ async function removeAbandonedAttemptWorktree(args: {
     startedAt,
     metadata: { durationMs: Date.now() - startedAt },
   });
+  return false;
 }
 
 async function ensureWorkspaceParentDirectory(
@@ -391,7 +429,7 @@ async function listRemotes(
   return (
     await runGit(["remote"], { cwd: sourcePath, ...signalOptions(signal) })
   ).stdout
-    .split("\n")
+    .split(/\r?\n/u)
     .map((remote) => remote.trim())
     .filter(Boolean);
 }
@@ -442,6 +480,8 @@ export async function fetchRemoteBaseBranch(args: {
   signal: AbortSignal | undefined;
   /** For a fetch that outlives its host call, whose environment is gone by then. */
   env?: NodeJS.ProcessEnv | undefined;
+  /** For a fetch that may finish in the background: it must never ask for a login. */
+  noPrompt?: boolean | undefined;
   /** Checked once this fetch holds the ref lock: another fetch may have just finished. */
   skipIf?: (() => Promise<boolean>) | undefined;
 }): Promise<"fetched" | "local" | "none" | "fresh"> {
@@ -469,6 +509,19 @@ export async function fetchRemoteBaseBranch(args: {
   try {
     throwIfProvisionAborted(args.signal);
     const commonDir = await getGitCommonDir(args.sourcePath, gitProcessOptions);
+    const credentialArgs = args.noPrompt
+      ? await credentialArgsWithoutSelector({
+          cwd: args.sourcePath,
+          ...gitProcessOptions,
+          ...(args.env ? { env: args.env } : {}),
+        })
+      : [];
+    if (credentialArgs === null) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `Couldn't read Git's credential helpers to fetch ${args.baseBranch}`,
+      );
+    }
     let skipped = false;
     const fetchBaseBranch = async (): Promise<void> => {
       try {
@@ -479,12 +532,27 @@ export async function fetchRemoteBaseBranch(args: {
               skipped = true;
               return;
             }
-            await runGit(["fetch", "--quiet", remoteBase.remote, refspec], {
-              cwd: args.sourcePath,
-              ...gitProcessOptions,
-              env: { ...args.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
-              timeoutMs: REMOTE_BASE_FETCH_TIMEOUT_MS,
-            });
+            await runGit(
+              [
+                "fetch",
+                "--quiet",
+                "--no-recurse-submodules",
+                remoteBase.remote,
+                refspec,
+              ],
+              {
+                cwd: args.sourcePath,
+                ...gitProcessOptions,
+                configArgs: credentialArgs,
+                env: {
+                  ...args.env,
+                  ...(args.noPrompt ? NO_PROMPT : {}),
+                  GIT_TERMINAL_PROMPT: "0",
+                  LC_ALL: "C",
+                },
+                timeoutMs: REMOTE_BASE_FETCH_TIMEOUT_MS,
+              },
+            );
           },
           args.signal !== undefined ? { signal: args.signal } : {},
         );
@@ -709,6 +777,245 @@ async function finishWorktreeSetup(args: CreateWorktreeArgs): Promise<void> {
   await fs.writeFile(args.completionPath, `${args.branchName}\n`, "utf8");
 }
 
+/**
+ * Git writes a new worktree's index once its files are checked out. Without
+ * one every file reads as staged for deletion, so no thread starts there
+ * (#2619). Where Git keeps the worktree when it is Cloudroom's own `worktree
+ * add`, cut off; otherwise whether Git finished it. Only reads.
+ */
+async function findCutOffCheckout(args: {
+  targetPath: string;
+  signal?: AbortSignal | undefined;
+}): Promise<"finished" | "no_lock" | { gitDir: string; commonDir: string }> {
+  const resolved = await runGit(
+    ["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    { cwd: args.targetPath, ...signalOptions(args.signal), allowFailure: true },
+  );
+  const [gitDir, commonDir] = resolved.stdout.trim().split(/\r?\n/u);
+  if (
+    resolved.exitCode !== 0 ||
+    gitDir === undefined ||
+    commonDir === undefined
+  )
+    return "no_lock";
+  // Cloudroom only locks a worktree with "initializing" during checkout,
+  // matching Git's own `worktree add` lock in English (#2561). Any other
+  // reason is someone's own lock.
+  const reason = await fs
+    .readFile(path.join(gitDir, "locked"), "utf8")
+    .catch(() => "");
+  // Read last, right before a stop: once Git writes it, its post-checkout
+  // hook may start, which the stop would kill.
+  if (await exists(path.join(gitDir, "index"))) return "finished";
+  if (reason.trim() !== "initializing") return "no_lock";
+  return { gitDir, commonDir: path.resolve(args.targetPath, commonDir) };
+}
+
+/**
+ * For this attempt's own folder only: "removed" when it is a cut-off checkout
+ * holding only files Git wrote, gone as Git removes a failed add, for the
+ * caller to rebuild. "finished" when Git wrote its index. Otherwise, why it
+ * was left alone.
+ */
+async function removeInterruptedCheckout(
+  args: CreateWorktreeArgs,
+): Promise<"finished" | "removed" | "no_lock" | "busy" | "has_work"> {
+  // Only this attempt's own folder, reached through no link: a linked folder
+  // may be someone's checkout elsewhere.
+  const [real, root] = await Promise.all(
+    [args.targetPath, args.ownWorktreesRoot].map((dir) =>
+      fs.realpath(dir).catch(() => null),
+    ),
+  );
+  const inside = path.relative(args.ownWorktreesRoot, args.targetPath);
+  if (
+    real === null ||
+    root === null ||
+    inside === "" ||
+    inside.startsWith("..") ||
+    path.isAbsolute(inside) ||
+    real !== path.join(root, inside)
+  )
+    return "no_lock";
+  const found = await findCutOffCheckout(args);
+  if (typeof found === "string") return found;
+  const { gitDir, commonDir } = found;
+  // A `worktree add` from before a restart may still be checking out. It runs
+  // in the source checkout, but its `reset --hard` and checkout workers run in
+  // the folder, and once they end it deletes the folder and gitdir itself,
+  // racing a rebuild. So they are stopped before any file is judged, and the
+  // folder is left to it.
+  // Windows lists none, but won't delete the index.lock a running Git holds.
+  const stopped = await experimental_killProcessesWithCwdUnder({
+    directory: args.targetPath,
+  });
+  if (stopped.length > 0) return "busy";
+  try {
+    await fs.rm(path.join(gitDir, "index.lock"), { force: true });
+  } catch {
+    return "busy";
+  }
+  // Someone may have opened the failed folder, to add a .env or fix a file.
+  const onlyGitFiles = await holdsOnlyCheckedOutFiles(args);
+  // Its Git may have finished meanwhile: then the worktree is done.
+  if (await exists(path.join(gitDir, "index"))) return "finished";
+  if (!onlyGitFiles) return "has_work";
+  // One Git call, so Git's lock stays until the gitdir is gone: a stop between
+  // an unlock and a removal left the branch taken by a worktree that reads as
+  // changed. Stop cancels the wait for the lock, but never Git halfway.
+  let removed: GitCommandResult | "finished";
+  try {
+    removed = await withWorktreeMetadataLock(
+      commonDir,
+      async () =>
+        // Its Git may have finished while this waited.
+        (await exists(path.join(gitDir, "index")))
+          ? "finished"
+          : runGit(
+              [
+                "--git-dir",
+                commonDir,
+                "worktree",
+                "remove",
+                "--force",
+                "--force",
+                args.targetPath,
+              ],
+              { cwd: commonDir, allowFailure: true },
+            ),
+      args.signal,
+      true,
+    );
+  } catch (error) {
+    if (args.signal?.aborted && !isProvisionAbortError(error))
+      throw createProvisionCancelledError(error);
+    throw error;
+  }
+  if (removed === "finished") return "finished";
+  // Fails when its Git gave up meanwhile, which deletes the gitdir too.
+  return removed.exitCode === 0 || !(await exists(gitDir)) ? "removed" : "busy";
+}
+
+/** Why a cut-off checkout was left alone, and how to retry (#2619). */
+function checkoutUnfinished(
+  args: { targetPath: string; sourcePath: string },
+  found: "no_lock" | "busy" | "has_work" | "earlier_attempt",
+): WorkspaceError {
+  const reason = {
+    no_lock: "Git shows no interrupted Cloudroom setup there",
+    busy: "A Git process may still be writing it",
+    has_work:
+      "It may hold changes, files of its own, or too many files to check",
+    earlier_attempt: "An earlier attempt left it holding this thread's branch",
+  }[found];
+  // Quoted for the user's shell, so a $ or ` in the path stays as it is.
+  const quoted =
+    process.platform === "win32"
+      ? `"${args.targetPath}"`
+      : `'${args.targetPath.replaceAll("'", "'\\''")}'`;
+  const retry =
+    found === "busy"
+      ? "Wait a minute, then try again."
+      : `To retry, copy out any files you need from it, then run \`git worktree remove --force --force ${quoted}\` in ${args.sourcePath}.`;
+  return new WorkspaceError(
+    "worktree_checkout_unfinished",
+    `Git never finished checking out the worktree at ${args.targetPath}, so no thread was started in it. ${reason}, so it was left alone. ${retry}`,
+  );
+}
+
+/**
+ * True when every difference from a throwaway index of HEAD is a file Git
+ * hasn't written yet, or left empty when killed: nothing modified, untracked
+ * or ignored, no nested repository, and nothing in a submodule's folder.
+ */
+async function holdsOnlyCheckedOutFiles(args: {
+  targetPath: string;
+  signal?: AbortSignal | undefined;
+}): Promise<boolean> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudroom-index-"));
+  const options = {
+    cwd: args.targetPath,
+    ...signalOptions(args.signal),
+    // No lazy fetch: a partial clone's missing blobs would come one by one.
+    env: { ...GIT_NO_FETCH_ENV, GIT_INDEX_FILE: path.join(dir, "index") },
+    allowFailure: true,
+  };
+  try {
+    // Status hides a nested repository's own .git, and the commits in it.
+    // File types keep the walk off symlinked folders, which can loop.
+    const walked = await fs.readdir(args.targetPath, {
+      recursive: true,
+      withFileTypes: true,
+    });
+    if (
+      walked.some(
+        (entry) =>
+          // Git ignoring case (macOS, Windows) reads .GIT as one too.
+          entry.name.toLowerCase() === ".git" &&
+          path.resolve(entry.parentPath) !== path.resolve(args.targetPath),
+      )
+    )
+      return false;
+    if ((await runGit(["read-tree", "HEAD"], options)).exitCode !== 0)
+      return false;
+    const status = await runGit(
+      [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      ],
+      options,
+    );
+    const tree = await runGit(["ls-tree", "-r", "-z", "HEAD"], options);
+    if (status.exitCode !== 0 || tree.exitCode !== 0) return false;
+    // "<mode> <type> <object>\t<path>"
+    const entries = new Map<string, string[]>();
+    for (const entry of tree.stdout.split("\0")) {
+      const tab = entry.indexOf("\t");
+      if (tab !== -1)
+        entries.set(entry.slice(tab + 1), entry.slice(0, tab).split(" "));
+    }
+    // Status never looks inside a submodule that isn't set up.
+    for (const [file, [mode]] of entries)
+      if (
+        mode === "160000" &&
+        (await fs.readdir(path.join(args.targetPath, file)).then(
+          (names) => names.length > 0,
+          (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+        ))
+      )
+        return false;
+    for (const entry of status.stdout.split("\0")) {
+      if (entry === "" || entry.startsWith(" D ")) continue;
+      // A killed checkout leaves empty the files its workers had open.
+      const file = entry.slice(3);
+      const object = entries.get(file)?.[2];
+      if (
+        entry.startsWith(" M ") &&
+        object !== undefined &&
+        (await fs.lstat(path.join(args.targetPath, file)).then(
+          (stat) => stat.isFile() && stat.size === 0,
+          () => false,
+        )) &&
+        Number((await runGit(["cat-file", "-s", object], options)).stdout) > 0
+      )
+        continue;
+      return false;
+    }
+    return true;
+  } catch (error) {
+    // Even with allowFailure, Git output past 16 MB throws.
+    if (args.signal?.aborted) throw error;
+    return false;
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function removeCreateTarget(args: CreateWorktreeArgs): Promise<void> {
   await removeCompletionMarker(args.completionPath);
   await removeWorktree({
@@ -749,31 +1056,75 @@ export async function allowLongPaths(
   );
 }
 
+let hookRunSupport: Promise<boolean> | undefined;
+/** True when Git supports `git hook run` (2.36+) and `worktree add --lock --reason` (2.33+). */
+export function canRunHooks(cwd: string): Promise<boolean> {
+  hookRunSupport ??= runGit(["version"], { cwd }).then(
+    ({ stdout }) => {
+      const [, major, minor] = /(\d+)\.(\d+)/u.exec(stdout) ?? [];
+      return Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 36);
+    },
+    () => false,
+  );
+  return hookRunSupport;
+}
+
+async function readWorktreeGitDir(targetPath: string): Promise<string | null> {
+  const dotGit = await fs
+    .readFile(path.join(targetPath, ".git"), "utf8")
+    .catch(() => "");
+  const match = /^gitdir:\s*(.+)$/mu.exec(dotGit);
+  return match?.[1] ? path.resolve(targetPath, match[1].trim()) : null;
+}
+
 /**
  * `worktree add -B` writes the branch's upstream to .git/config, whose lock
  * other Git in the repository takes too, like an agent's `git push -u`. Git
  * fails before it adds the worktree, so the same command runs again (#2561).
+ *
+ * When Git supports `git hook run` (2.36+), register with `--no-checkout`
+ * under the metadata lock and check out files outside it so concurrent creates
+ * do not queue behind each other's full file checkout.
  */
+/** Shared reset flags for split checkouts: parallel workers, no submodule recursion. */
+export const RESET_WORKTREE_ARGS = [
+  "-c",
+  "checkout.workers=0",
+  "reset",
+  "--hard",
+  "--quiet",
+  "--no-recurse-submodules",
+];
+
 async function addWorktree(
   gitArgs: string[],
   args: CreateWorktreeArgs,
 ): Promise<GitCommandResult> {
+  const splitCheckout = await canRunHooks(args.sourcePath);
+  const addArgs = splitCheckout
+    ? [
+        "worktree",
+        "add",
+        "--no-checkout",
+        "--lock",
+        "--reason",
+        "initializing",
+        ...gitArgs.slice(2),
+      ]
+    : ["-c", "checkout.workers=0", ...gitArgs];
+  let addResult: GitCommandResult;
   let retryDeadline: number | undefined;
   while (true) {
     try {
-      // One checkout worker per core; Git's default is one in total.
-      return await runGitWithWorktreeMetadataLock(
-        ["-c", "checkout.workers=0", ...gitArgs],
-        {
-          cwd: args.sourcePath,
-          // The user's post-checkout hook runs, as in their own `git worktree add`.
-          hooks: true,
-          // English messages for the match below; the hook keeps the user's
-          // character set.
-          env: { LC_ALL: "", LC_MESSAGES: "C", LANGUAGE: "C" },
-          ...signalOptions(args.signal),
-        },
-      );
+      addResult = await runGitWithWorktreeMetadataLock(addArgs, {
+        cwd: args.sourcePath,
+        // On the legacy single-step path, the user's post-checkout hook runs here.
+        hooks: !splitCheckout,
+        // English messages for the match below; hooks keep the user's character set.
+        env: { LC_ALL: "", LC_MESSAGES: "C", LANGUAGE: "C" },
+        ...signalOptions(args.signal),
+      });
+      break;
     } catch (error) {
       retryDeadline ??= Date.now() + CONFIG_LOCK_RETRY_TIMEOUT_MS;
       if (
@@ -790,6 +1141,64 @@ async function addWorktree(
       await waitForProvisionRetry(CONFIG_LOCK_RETRY_INTERVAL_MS, args.signal);
     }
   }
+  if (!splitCheckout) return addResult;
+
+  const gitDir = await readWorktreeGitDir(args.targetPath);
+  try {
+    await runGit(RESET_WORKTREE_ARGS, {
+      cwd: args.targetPath,
+      // The rest of the user's `git worktree add`, so the checkout's own smudge filters run (#3721).
+      trustCheckoutConfig: true,
+      ...signalOptions(args.signal),
+    });
+    if (gitDir !== null) {
+      await fs.rm(path.join(gitDir, "locked"), { force: true });
+    }
+  } catch (error) {
+    if (args.signal?.aborted) {
+      // Match `git worktree add` on SIGTERM so retries on a new path key work;
+      // only hard kills (SIGKILL/crash) leave `locked = "initializing"` for #2619.
+      await runGitWithWorktreeMetadataLock(
+        ["worktree", "remove", "--force", "--force", args.targetPath],
+        { cwd: args.sourcePath, allowFailure: true },
+      ).catch(() => undefined);
+    } else if (gitDir !== null) {
+      await fs
+        .rm(path.join(gitDir, "locked"), { force: true })
+        .catch(() => undefined);
+    }
+    throw error;
+  }
+
+  const head = (
+    await runGit(["rev-parse", "HEAD"], {
+      cwd: args.targetPath,
+      ...signalOptions(args.signal),
+    })
+  ).stdout.trim();
+  const hookResult = await runGit(
+    [
+      "hook",
+      "run",
+      "--ignore-missing",
+      "post-checkout",
+      "--",
+      "0".repeat(head.length),
+      head,
+      "1",
+    ],
+    {
+      cwd: args.targetPath,
+      hooks: true,
+      env: { LC_ALL: "", LC_MESSAGES: "C", LANGUAGE: "C" },
+      ...signalOptions(args.signal),
+    },
+  );
+  return {
+    ...addResult,
+    stdout: [addResult.stdout, hookResult.stdout].filter(Boolean).join(""),
+    stderr: [addResult.stderr, hookResult.stderr].filter(Boolean).join(""),
+  };
 }
 
 export async function createWorktree(
@@ -805,17 +1214,40 @@ export async function createWorktree(
     if ((await readCompletedBranch(args.completionPath)) === args.branchName) {
       return { path: args.targetPath };
     }
-    try {
-      await finishWorktreeSetup(args);
-      return { path: args.targetPath };
-    } catch (error) {
-      if (!(await hasUncommittedWork(args.targetPath, args.signal)))
-        await removeCreateTarget(args);
-      throw error;
+    const found = await removeInterruptedCheckout(args);
+    if (found === "finished") {
+      try {
+        await finishWorktreeSetup(args);
+        return { path: args.targetPath };
+      } catch (error) {
+        if (!(await hasUncommittedWork(args.targetPath, args.signal)))
+          await removeCreateTarget(args);
+        throw error;
+      }
     }
+    if (found !== "removed") throw checkoutUnfinished(args, found);
   }
 
-  await removeCreateTarget(args);
+  // Files at the path without a checkout may have been written after a park
+  // (#3333): they are moved aside, never deleted. Git checks out into an empty
+  // folder, so one Windows still holds open (EBUSY) is kept (#3483).
+  const names = await fs.readdir(args.targetPath).catch(() => null);
+  let held = false;
+  if (names?.length === 0)
+    held = await fs.rmdir(args.targetPath).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EBUSY") throw error;
+        return true;
+      },
+    );
+  else if (names !== null && !names.includes(".git")) {
+    const aside = `${args.targetPath}.orphaned-${Date.now()}`;
+    await fs.rename(args.targetPath, aside);
+    console.warn(`Moved files left at ${args.targetPath} to ${aside}`);
+  }
+  if (held) await removeCompletionMarker(args.completionPath);
+  else await removeCreateTarget(args);
 
   throwIfProvisionAborted(args.signal);
   switch (
@@ -836,7 +1268,7 @@ export async function createWorktree(
   }
 
   throwIfProvisionAborted(args.signal);
-  await removeAbandonedAttemptWorktree({
+  const branchHeldElsewhere = await removeAbandonedAttemptWorktree({
     sourcePath: args.sourcePath,
     targetPath: args.targetPath,
     ownWorktreesRoot: args.ownWorktreesRoot,
@@ -900,8 +1332,11 @@ export async function createWorktree(
   });
   let worktreeCreated = false;
   try {
+    // `git worktree move` would put a spare inside a held folder.
     const result =
-      (startPoint === undefined ? null : await args.claimSpare?.(startPoint)) ??
+      (startPoint === undefined || held || branchHeldElsewhere
+        ? null
+        : await args.claimSpare?.(startPoint)) ??
       (await addWorktree(gitArgs, args));
     emitGitOutput(args.onProgress, "git-worktree", result);
     emitStep({
@@ -929,7 +1364,9 @@ export async function createWorktree(
         metadata: { durationMs: Date.now() - worktreeStartedAt },
       });
     }
-    await removeCreateTarget(args);
+    // A held folder was there before: what is in it now stays, and Git's
+    // error is the one reported (#3483).
+    if (!held) await removeCreateTarget(args);
     throw error;
   }
 }
@@ -974,18 +1411,30 @@ export async function removeWorktree(args: RemoveWorktreeArgs): Promise<void> {
   throwIfProvisionAborted(args.signal);
 
   const env = args.env !== undefined ? { env: args.env } : {};
-  const commonDirResult = await runGit(["rev-parse", "--git-common-dir"], {
-    cwd: workspacePath,
-    ...(args.signal !== undefined ? { signal: args.signal } : {}),
-    ...env,
-    allowFailure: true,
-  });
+  const gitDirsResult = await runGit(
+    ["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    {
+      cwd: workspacePath,
+      ...(args.signal !== undefined ? { signal: args.signal } : {}),
+      ...env,
+      allowFailure: true,
+    },
+  );
 
-  if (commonDirResult.exitCode === 0) {
-    const commonDir = path.resolve(
-      workspacePath,
-      commonDirResult.stdout.trim(),
-    );
+  const [rawGitDir, rawCommonDir] =
+    gitDirsResult.exitCode === 0
+      ? gitDirsResult.stdout.trim().split(/\r?\n/u)
+      : [];
+  if (rawGitDir && rawCommonDir) {
+    const commonDir = path.resolve(workspacePath, rawCommonDir);
+    const lockReason = await fs
+      .readFile(path.join(rawGitDir, "locked"), "utf8")
+      .catch(() => "");
+    // Clear leftover Cloudroom `initializing` locks; keep user locks protected.
+    const forceFlags =
+      lockReason.trim() === "initializing"
+        ? ["--force", "--force"]
+        : ["--force"];
     await tryWithCheckoutMutationLock(
       workspacePath,
       () =>
@@ -999,7 +1448,7 @@ export async function removeWorktree(args: RemoveWorktreeArgs): Promise<void> {
                 "worktree",
                 "remove",
                 workspacePath,
-                "--force",
+                ...forceFlags,
               ],
               {
                 cwd: path.dirname(workspacePath),

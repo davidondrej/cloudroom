@@ -11,6 +11,7 @@ import { isWindowsNetworkOrDevicePath } from "@cloudroom/domain";
 import {
   execPortableFile,
   sanitizeInheritedChildProcessEnv,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 
 type ErrorCode =
@@ -110,8 +111,9 @@ async function defaultExecFile(
   args: string[],
   options?: ExecFileOptions,
 ): Promise<{ stdout: string }> {
+  // An editor started here hands this env to its own terminals, so not the app's CURL_SSL_BACKEND (#4556).
   const env = sanitizeInheritedChildProcessEnv({
-    env: options?.env ?? process.env,
+    env: withoutSecureTransportCurl(options?.env ?? process.env),
   });
   if (process.platform === "win32") {
     const result = await execPortableFile(file, args, {

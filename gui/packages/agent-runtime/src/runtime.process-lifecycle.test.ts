@@ -1,15 +1,18 @@
+import type { SpawnOptions } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@cloudroom/domain";
 import { createAgentRuntime } from "./runtime.js";
@@ -39,11 +42,38 @@ import type { AgentRuntimeBridgeLaunch, AgentRuntimeOptions } from "./types.js";
 
 // Set: the next stop acts as a Windows one whose `taskkill /T` ended the tree.
 const windowsStop = vi.hoisted(() => ({ active: false }));
+// On: the first bridge launch throws as when Windows blocks Cloudroom.exe (#2787).
+// The retry's own spawn runs the test's node in place of the node.exe it picked.
+const block = vi.hoisted(() => ({ on: false, commands: [""], shell: [{}] }));
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const spawn = (command: string, args: string[], options: SpawnOptions) => {
+    if (!block.on) return actual.spawn(command, args, options);
+    block.commands.push(command);
+    block.shell.push({ shell: options.shell });
+    Object.defineProperty(process, "platform", realPlatform);
+    return actual.spawn(process.execPath, args, options);
+  };
+  return { ...actual, spawn };
+});
 vi.mock("@cloudroom/process-utils", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@cloudroom/process-utils")>();
   return {
     ...actual,
+    spawnPortablePipedProcess: (
+      request: Parameters<typeof actual.spawnPortablePipedProcess>[0],
+    ) => {
+      if (!block.on) return actual.spawnPortablePipedProcess(request);
+      block.commands.push(request.command);
+      // Windows only between Node's synchronous throw and the retry.
+      Object.defineProperty(process, "platform", {
+        ...realPlatform,
+        value: "win32",
+      });
+      throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+    },
     stopProcessGroupLeaderFirst: async (
       args: Parameters<typeof actual.stopProcessGroupLeaderFirst>[0],
     ) => {
@@ -61,6 +91,7 @@ interface CreateProviderProcessManagerArgs {
   env?: Record<string, string>;
   handleStdoutLine?: (line: string, childPid: number | undefined) => void;
   onStderr?: NonNullable<AgentRuntimeOptions["onStderr"]>;
+  onWarning?: AgentRuntimeOptions["onWarning"];
   onProcessExit: NonNullable<AgentRuntimeOptions["onProcessExit"]>;
   rawScriptPath?: string;
   workspacePath: string;
@@ -152,6 +183,7 @@ describe("createAgentRuntime process lifecycle", () => {
       onProviderThreadDetached: (threadId) =>
         identityRegistry.clearThread(threadId),
       onStderr: args.onStderr,
+      onWarning: args.onWarning,
       skillRoots: [],
       workspacePath: args.workspacePath,
     });
@@ -1069,6 +1101,53 @@ describe("createAgentRuntime process lifecycle", () => {
     }
   });
 
+  it("keeps an idle session a wake will prompt again, until archive's cleanup frees it (#4475)", async () => {
+    const events: ThreadEvent[] = [];
+    const { runtime } = createCodexRuntime({ events });
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "codex",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        clientRequestId: "creq_2222222265",
+        threadId: "t1",
+        input: [promptTextInput({ text: "set a wake" })],
+        options: fullRuntimeOptions,
+      });
+      await waitForThreadAgentMessageText({
+        events,
+        providerId: "codex",
+        runtime,
+        text: "set a wake",
+        threadId: "t1",
+      });
+      const sweep = {
+        idleForMs: 30 * 60 * 1000,
+        keepsSession: (threadId: string) => threadId === "t1",
+        nowMs: Date.now() + 31 * 60 * 1000,
+      };
+      expect(
+        (await runtime.reapIdleProviderSessions(sweep)).reapedSessions,
+      ).toEqual([]);
+      expect(runtime.hasThread("t1")).toBe(true);
+      const freed = await runtime.reapIdleProviderSessions({
+        ...sweep,
+        endBackgroundWork: true,
+        idleForMs: 0,
+        threadId: "t1",
+      });
+      expect(freed.reapedSessions.map((session) => session.threadId)).toEqual([
+        "t1",
+      ]);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("reaps an idle codex session and resumes it on a new process", async () => {
     const events: ThreadEvent[] = [];
     const { processLog, runtime } = createCodexRuntime({ events });
@@ -1252,6 +1331,52 @@ describe("createAgentRuntime process lifecycle", () => {
     }
   });
 
+  it("keeps an idle session whose background job just ended, so Claude's own next turn can start (#1114)", async () => {
+    const events: ThreadEvent[] = [];
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+      },
+      launch: { scripted: { sessionRestorable: true } },
+    });
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        clientRequestId: "creq_bgendidxe2",
+        input: [promptTextInput({ text: "bg_task bg_task_done_in:1000" })],
+        options: fullRuntimeOptions,
+        threadId: "t1",
+      });
+      await waitForRuntimeState({
+        label: "the job ended after its turn",
+        predicate: () =>
+          events.some((event) => event.type === "turn/completed") &&
+          events.some(
+            (event) =>
+              event.type === "item/backgroundTask/progress" &&
+              event.item.status === "completed",
+          ),
+        timeoutMs: 5_000,
+      });
+      // Idle for longer than the reap age, but the job's terminal update only just came (its close comes later).
+      const result = await runtime.reapIdleProviderSessions({
+        idleForMs: 500,
+        nowMs: Date.now(),
+      });
+      expect(result.reapedSessions).toEqual([]);
+      expect(runtime.hasThread("t1")).toBe(true);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("marks a cold-resumed session restorable from the bridge's resume result", async () => {
     const runtime = createScriptedEchoRuntime({
       runtime: { workspacePath: tmpDir, onEvent: () => {} },
@@ -1353,18 +1478,21 @@ describe("createAgentRuntime process lifecycle", () => {
 
   it("scrubs inherited bb runtime env vars before spawning provider processes", async () => {
     vi.stubEnv("ROOM_DATA_DIR", "/tmp/leaked-bb-data");
-    vi.stubEnv("BB_SERVER_PORT", "38886");
+    vi.stubEnv("ROOM_SERVER_PORT", "38886");
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("OPENAI_API_KEY", "external-secret");
+    // The macOS app's, inherited and in the login shell's copy (#4556).
+    vi.stubEnv("CURL_SSL_BACKEND", "secure-transport");
     const envScript = join(tmpDir, "env-provider.cjs");
     writeFileSync(
       envScript,
       `const values = [
         process.env.ROOM_DATA_DIR ?? "missing",
-        process.env.BB_SERVER_PORT ?? "missing",
+        process.env.ROOM_SERVER_PORT ?? "missing",
         process.env.NODE_ENV ?? "missing",
         process.env.OPENAI_API_KEY ?? "missing",
-        process.env.ROOM_THREAD_ID ?? "missing"
+        process.env.ROOM_THREAD_ID ?? "missing",
+        process.env.CURL_SSL_BACKEND ?? "missing"
       ];
       process.stderr.write(values.join("|") + "\\n");
       setInterval(() => {}, 1000);`,
@@ -1372,6 +1500,7 @@ describe("createAgentRuntime process lifecycle", () => {
     const stderrLines: string[] = [];
     const manager = createProviderProcessManager({
       env: {
+        CURL_SSL_BACKEND: "secure-transport",
         ROOM_THREAD_ID: "thr_explicit",
       },
       onProcessExit: vi.fn(),
@@ -1380,6 +1509,11 @@ describe("createAgentRuntime process lifecycle", () => {
       },
       rawScriptPath: envScript,
       workspacePath: tmpDir,
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", {
+      ...platform,
+      value: "darwin",
     });
 
     try {
@@ -1395,11 +1529,71 @@ describe("createAgentRuntime process lifecycle", () => {
         predicate: () => stderrLines.length > 0,
       });
       expect(stderrLines[0]).toBe(
-        "missing|missing|missing|external-secret|thr_explicit",
+        "missing|missing|missing|external-secret|thr_explicit|missing",
       );
       await manager.shutdown();
       await ensure;
     } finally {
+      Object.defineProperty(process, "platform", platform);
+      await manager.shutdown();
+    }
+  });
+
+  it("starts the bridge on PATH's node.exe when Windows blocks Cloudroom.exe (#2787)", async () => {
+    const exe = "C:\\Cloudroom\\Cloudroom.exe";
+    // Workspace node.exe files (relative and absolute PATH entries) and a
+    // node.cmd shim must lose.
+    const files = ["ws/bin/node.exe", "shims/node.cmd", "nodejs/node.exe"];
+    for (const file of files) {
+      mkdirSync(join(tmpDir, dirname(file)), { recursive: true });
+      writeFileSync(join(tmpDir, file), "");
+    }
+    const node = realpathSync(join(tmpDir, "nodejs", "node.exe"));
+    // An external node.exe link into the workspace must lose too.
+    mkdirSync(join(tmpDir, "link"));
+    symlinkSync(join(tmpDir, files[0]!), join(tmpDir, "link", "node.exe"));
+    const adapter = createProviderForId("fake", {
+      additionalWorkspaceWriteRoots: [],
+      bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
+      bridgeNodeExecutablePath: exe,
+    });
+    const warnings: string[] = [];
+    const blockedManager = (...path: string[]) => {
+      Object.assign(block, { on: true, commands: [], shell: [] });
+      return createProviderProcessManager({
+        createAdapter: () => adapter,
+        env: {
+          PATH: [
+            "bin",
+            join(tmpDir, "ws", "bin"),
+            join(tmpDir, "shims"),
+            ...path,
+          ].join(";"),
+        },
+        onProcessExit: vi.fn(),
+        onWarning: (line) => warnings.push(line),
+        workspacePath: join(tmpDir, "ws"),
+      });
+    };
+    const blocked = `Windows blocked Cloudroom.exe from starting provider "fake" (spawn EPERM). Smart App Control or an IT policy can do this`;
+    const manager = blockedManager(join(tmpDir, "nodejs"));
+    try {
+      await manager.ensureProvider(MANAGER_PROVIDER);
+      expect(block.commands).toEqual([exe, node]);
+      expect(block.shell).toEqual([{ shell: false }]);
+      expect(warnings).toEqual([`${blocked}. Trying Node.js instead.`]);
+      const none = `${blocked}, and no usable node.exe was found on PATH to try instead.`;
+      await expect(
+        blockedManager().ensureProvider(MANAGER_PROVIDER),
+      ).rejects.toThrow(none);
+      expect(block.commands).toEqual([exe]);
+      expect(warnings.at(-1)).toBe(none);
+      await expect(
+        blockedManager(join(tmpDir, "link")).ensureProvider(MANAGER_PROVIDER),
+      ).rejects.toThrow(none);
+    } finally {
+      Object.defineProperty(process, "platform", realPlatform);
+      block.on = false;
       await manager.shutdown();
     }
   });
@@ -1722,6 +1916,24 @@ describe("createAgentRuntime process lifecycle", () => {
     ).toHaveLength(1);
     expect(runtime.listRunningProviders()).toEqual(["fake"]);
     await runtime.shutdown();
+  });
+
+  it("reports a missing workspace folder instead of spawn ENOENT (#391)", async () => {
+    const missingDir = join(tmpDir, "deleted-worktree");
+    const manager = createProviderProcessManager({
+      workspacePath: missingDir,
+      onProcessExit: vi.fn(),
+    });
+
+    await expect(
+      manager.ensureProvider(MANAGER_PROVIDER),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof Error &&
+        (error as { code?: unknown }).code === "path_not_found" &&
+        error.message.includes(missingDir) &&
+        !error.message.includes("ENOENT"),
+    );
   });
 });
 

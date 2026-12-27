@@ -1,5 +1,4 @@
-import { and, asc, eq, gt, inArray, isNull } from "drizzle-orm";
-import { environments, listQuietOpenEnvironments } from "@cloudroom/db";
+import { listQuietOpenEnvironments } from "@cloudroom/db";
 import type { ThreadProvisioningDeps } from "../threads/thread-provisioning-environment.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { parkQuietWorktree } from "./environment-engine.js";
@@ -8,8 +7,6 @@ import { localFreeBytes } from "./worktree-storage.js";
 
 const START_BELOW_BYTES = 30e9;
 const STOP_AT_BYTES = 50e9;
-const BATCH_SIZE = 20;
-const DUE_SOON_MS = 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 /**
  * A worktree open threads hold is parked once nobody used it this long: its
@@ -36,7 +33,6 @@ export function runLowDiskWorktreeCleanup(deps: Deps, now: number): void {
   cleaning = free < (cleaning ? STOP_AT_BYTES : START_BELOW_BYTES);
   const hostId = readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir });
   if (hostId === null) return;
-  if (cleaning) removeWaitingWorktrees(deps, hostId, free, now);
   // Windows can't list what runs in a folder, so a park could stop a dev server.
   if (process.platform === "win32") return;
   const lowDisk = cleaning && QUIET_PARK.lowDisk.on;
@@ -46,44 +42,6 @@ export function runLowDiskWorktreeCleanup(deps: Deps, now: number): void {
       ? QUIET_PARK.timer
       : null;
   if (rule !== null) parkQuietWorktrees(deps, hostId, now - rule.afterMs, lowDisk);
-}
-
-function removeWaitingWorktrees(
-  deps: Deps,
-  hostId: string,
-  free: number,
-  now: number,
-): void {
-  const waiting = deps.db
-    .select({ id: environments.id })
-    .from(environments)
-    .where(
-      and(
-        eq(environments.hostId, hostId),
-        eq(
-          environments.environmentProviderId,
-          DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
-        ),
-        isNull(environments.ownerThreadId),
-        isNull(environments.teardownStatus),
-        gt(environments.retireAt, now + DUE_SOON_MS),
-      ),
-    )
-    .orderBy(asc(environments.retireAt))
-    .limit(BATCH_SIZE);
-  const due = deps.db
-    .update(environments)
-    .set({ retireAt: now })
-    .where(inArray(environments.id, waiting))
-    .returning({ id: environments.id })
-    .all();
-  if (due.length === 0) return;
-  for (const { id } of due)
-    deps.hub.notifyEnvironment(id, ["metadata-changed"]);
-  deps.logger.info(
-    { freeBytes: free, worktrees: due.length },
-    "Low disk: removing waiting worktrees now",
-  );
 }
 
 function parkQuietWorktrees(

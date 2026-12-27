@@ -10,6 +10,8 @@ import {
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
 import {
+  getDocumentFileFormat,
+  getMediaFilePreviewType,
   isCsvFilePreview,
   isHtmlFilePreviewPath,
   isMarkdownFilePreview,
@@ -26,14 +28,18 @@ import { CopyButton } from "@/components/ui/copy-button.js";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
 import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
-import { HttpError } from "@/lib/api";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { useFileManagerName } from "@/hooks/useHostDaemon";
+import { HttpError } from "@/lib/net/http";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
-} from "@/lib/code-overflow-mode";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+} from "@/lib/diffs/worker-gate";
+import { getFilePreviewLeaseBaseUrl } from "@/lib/links/content-urls";
+import { isLocalOnlyUrl } from "@/lib/links/addresses";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   CsvFilePreview,
   DownloadFallbackButton,
@@ -54,6 +60,7 @@ import {
   type FilePreviewViewMode,
   type TextFilePreviewKind,
 } from "./file-preview-renderers";
+import { SaveFile, type SaveTarget } from "./SaveFile";
 import { useDocumentFilePreview } from "./useDocumentFilePreview";
 
 export { buildCsvPreviewData, getCsvTruncationNote };
@@ -67,6 +74,19 @@ const VIEW_MODE_BTN_CLASS =
 const HTML_IFRAME_SANDBOX = "allow-scripts" as const;
 // Server HTML preview routes reject bodies above 5 MiB (HTTP 413); reserve 3 bytes for a stripped UTF-8 BOM.
 const HTML_PREVIEW_MAX_BYTES = 5 * 1024 * 1024 - 3;
+
+const DOCUMENT_PATH = /\.(?:csv|html?|markdown|md|pdf|rtf|srt|txt|vtt)$/i;
+
+/** Source code keeps the plain download icon: it lives in Git, and "Save" beside it reads as saving an edit. */
+function isSourceCode(state: FilePreviewState, path: string): boolean {
+  // Any other type that opens is text, shown as code.
+  return (
+    state.kind !== "error" &&
+    !DOCUMENT_PATH.test(path) &&
+    getMediaFilePreviewType(path) === null &&
+    getDocumentFileFormat(path) === null
+  );
+}
 
 export function exceedsHtmlPreviewLimit(content: string): boolean {
   if (content.length * 3 <= HTML_PREVIEW_MAX_BYTES) return false;
@@ -120,14 +140,40 @@ function toAbsoluteUrl(url: string): string {
     : new URL(url, window.location.href).toString();
 }
 
+// Only a preview that can reveal asks this computer's platform, to name its file manager.
+function RevealButton({ onClick }: { onClick: () => void }) {
+  const label = `Open in ${useFileManagerName()}`;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className={cn(
+            HEADER_ICON_BTN_CLASS,
+            "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
+          )}
+          onClick={onClick}
+          aria-label={label}
+        >
+          <Icon name="FolderOpen" aria-hidden />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 function FilePreviewHeader({
   path,
   copyPath,
   rawContents,
-  externalUrl,
+  onOpenExternally,
   onOpenInEditor,
   onRevealInFinder,
   onDownload,
+  saveTarget,
   onRefresh,
   isRefreshing,
   statusLabel,
@@ -141,10 +187,11 @@ function FilePreviewHeader({
   path: string;
   copyPath: string | null;
   rawContents: string | null;
-  externalUrl: string | null;
+  onOpenExternally: (() => void) | null;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
   onDownload?: (path: string) => void;
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing: boolean;
   statusLabel: WorkspaceFilePreviewStatusLabel | null;
@@ -253,7 +300,7 @@ function FilePreviewHeader({
               </Tooltip>
             ) : null}
 
-            {externalUrl !== null ? (
+            {onOpenExternally !== null ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -264,9 +311,7 @@ function FilePreviewHeader({
                       HEADER_ICON_BTN_CLASS,
                       "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
                     )}
-                    onClick={() =>
-                      openUrlInExternalBrowser(toAbsoluteUrl(externalUrl))
-                    }
+                    onClick={onOpenExternally}
                     aria-label="Open in external browser"
                   >
                     <Icon name="Globe" aria-hidden />
@@ -295,7 +340,7 @@ function FilePreviewHeader({
               </>
             ) : null}
 
-            {onDownload ? (
+            {onDownload && !saveTarget ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -317,26 +362,17 @@ function FilePreviewHeader({
             ) : null}
 
             {onRevealInFinder && copyPath ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                    )}
-                    onClick={() => onRevealInFinder(copyPath)}
-                    aria-label="Open in Finder"
-                  >
-                    <Icon name="FolderOpen" aria-hidden />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">Open in Finder</TooltipContent>
-              </Tooltip>
+              <RevealButton onClick={() => onRevealInFinder(copyPath)} />
             ) : null}
           </div>
+
+          {onDownload && saveTarget ? (
+            <SaveFile
+              key={saveTarget.path}
+              {...saveTarget}
+              onDownload={() => onDownload(path)}
+            />
+          ) : null}
 
           {showWrapToggle || toggleKind !== null ? (
             <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -417,7 +453,10 @@ export interface FilePreviewProps {
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
+  /** Lets the file go to cloud storage too. Set for accounts that can store files. */
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing?: boolean;
   markdownLinkRouting?: MarkdownLinkRouting;
@@ -433,7 +472,9 @@ export function FilePreview({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
+  saveTarget,
   onRefresh,
   isRefreshing = false,
   markdownLinkRouting,
@@ -455,6 +496,21 @@ export function FilePreview({
       : state.kind === "html"
         ? state.iframe.url
         : null;
+  // The system browser has no caller token, so this desktop's own server answers a thread file route
+  // 401 (#4686): open it through a short-lived preview lease instead. A lease URL, a browser tab's session, and a
+  // Connect Mac's URL (the browser can sign in to that Mac) keep the URL.
+  const absoluteExternalUrl =
+    externalUrl === null ? null : toAbsoluteUrl(externalUrl);
+  const onOpenExternally =
+    absoluteExternalUrl === null
+      ? null
+      : getRoomDesktopInfo() === null ||
+          getFilePreviewLeaseBaseUrl(absoluteExternalUrl) !== null ||
+          !isLocalOnlyUrl(absoluteExternalUrl)
+        ? () => void openUrlInExternalBrowser(absoluteExternalUrl)
+        : onOpenInBrowser && copyPath
+          ? () => onOpenInBrowser(copyPath)
+          : null;
 
   const [viewMode, setViewMode] = useState<FilePreviewViewMode>(() =>
     resolveInitialViewMode(toggleKind, lineRange),
@@ -507,10 +563,15 @@ export function FilePreview({
           path={path}
           copyPath={copyPath}
           rawContents={rawContents}
-          externalUrl={externalUrl}
+          onOpenExternally={onOpenExternally}
           onOpenInEditor={onOpenInEditor}
           onRevealInFinder={onRevealInFinder}
           onDownload={onDownload}
+          saveTarget={
+            state.kind === "not-found" || isSourceCode(state, path)
+              ? undefined
+              : saveTarget
+          }
           onRefresh={handleRefresh}
           isRefreshing={isRefreshing}
           statusLabel={statusLabel}
@@ -760,7 +821,9 @@ export function SecondaryPanelFilePreview({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
+  saveTarget,
   onRefresh,
   statusLabel = null,
 }: {
@@ -776,7 +839,9 @@ export function SecondaryPanelFilePreview({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   statusLabel?: WorkspaceFilePreviewStatusLabel | null;
 }) {
@@ -808,7 +873,9 @@ export function SecondaryPanelFilePreview({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
+      onOpenInBrowser={onOpenInBrowser}
       onDownload={onDownload}
+      saveTarget={saveTarget}
       onRefresh={onRefresh}
       isRefreshing={isRefreshing}
       markdownLinkRouting={

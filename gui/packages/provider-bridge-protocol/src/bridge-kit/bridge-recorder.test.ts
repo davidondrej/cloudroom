@@ -162,6 +162,7 @@ describe("bridge recorder", () => {
       mode: 0o644,
     });
     const fakeOauth = "fake-oauth-token-0123456789abcdef";
+    const fakeGrant = "fake-loop-grant-0123456789abcdef";
     const fakeAccess = "fake-access-token-0123456789abcdef";
     const fakeBearer = "fakebearer0123456789abcdef";
     const plain = '{"jsonrpc":"2.0", "method":"turn/started","params":{}}';
@@ -175,7 +176,12 @@ describe("bridge recorder", () => {
         params: {
           threadId: "thr_new",
           config: {
-            envVars: { CLAUDE_CODE_OAUTH_TOKEN: fakeOauth, LANG: "C" },
+            envVars: {
+              CLAUDE_CODE_OAUTH_TOKEN: fakeOauth,
+              ROOM_LOOP_GRANT: fakeGrant,
+              LANG: "C",
+            },
+            "shell_environment_policy.set.ROOM_LOOP_GRANT": fakeGrant,
           },
         },
       }),
@@ -210,7 +216,7 @@ describe("bridge recorder", () => {
         readFileSync(join(dir, scope, `${lane}.ndjson`), "utf8"),
       )
       .join("");
-    for (const secret of [fakeOauth, fakeAccess, fakeBearer]) {
+    for (const secret of [fakeOauth, fakeGrant, fakeAccess, fakeBearer]) {
       expect(text).not.toContain(secret);
     }
     expect(text).toContain("LANG");

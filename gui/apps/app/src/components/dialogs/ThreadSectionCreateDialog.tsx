@@ -1,14 +1,4 @@
-import { useId, useState, type FormEvent, type RefObject } from "react";
-import { Button } from "@cloudroom/shared-ui/button";
-import {
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
-import { Input } from "@cloudroom/shared-ui/input";
-import { RenameDialog } from "./RenameDialog";
-import { useNameValidation } from "./useNameValidation.js";
+import { RenameDialog, RenameDialogContent } from "./RenameDialog";
 
 export interface ThreadSectionRenameDialogTarget {
   id: string;
@@ -23,17 +13,6 @@ interface ThreadSectionRenameDialogProps {
   onRename: (id: string, name: string) => void;
 }
 
-interface ThreadSectionDialogContentProps {
-  description: string;
-  errorMessage?: string | null;
-  initialName: string;
-  pending: boolean;
-  submitLabel: string;
-  title: string;
-  onSubmit: (name: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
-}
-
 export function ThreadSectionRenameDialog({
   errorMessage,
   target,
@@ -43,91 +22,17 @@ export function ThreadSectionRenameDialog({
 }: ThreadSectionRenameDialogProps) {
   return (
     <RenameDialog open={target !== null} onOpenChange={onOpenChange}>
-      {(inputRef) =>
-        target ? (
-          <ThreadSectionDialogContent
-            key={target.id}
-            description="Choose a new name for this section."
-            errorMessage={errorMessage}
-            initialName={target.name}
-            pending={pending}
-            submitLabel="Rename section"
-            title="Rename section"
-            onSubmit={(name) => onRename(target.id, name)}
-            inputRef={inputRef}
-          />
-        ) : null
-      }
+      {target ? (
+        <RenameDialogContent
+          key={target.id}
+          entityLabel="section"
+          initialName={target.name}
+          pending={pending}
+          autoCapitalize="sentences"
+          errorMessage={errorMessage}
+          onRename={(name) => onRename(target.id, name)}
+        />
+      ) : null}
     </RenameDialog>
-  );
-}
-
-function ThreadSectionDialogContent({
-  description,
-  errorMessage,
-  initialName,
-  pending,
-  submitLabel,
-  title,
-  onSubmit,
-  inputRef,
-}: ThreadSectionDialogContentProps) {
-  const inputId = useId();
-  const [name, setName] = useState(initialName);
-  const [hiddenErrorMessage, setHiddenErrorMessage] = useState<string | null>(
-    null,
-  );
-  const { validationMessage, validate, clearMessage } = useNameValidation({
-    emptyMessage: "Section name cannot be empty.",
-  });
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (pending) return;
-
-    const trimmedName = validate(name);
-    if (trimmedName === null) return;
-
-    setHiddenErrorMessage(null);
-    onSubmit(trimmedName);
-  };
-  const displayedServerMessage =
-    errorMessage && hiddenErrorMessage !== errorMessage ? errorMessage : null;
-  const displayedMessage = validationMessage ?? displayedServerMessage;
-
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>{description}</DialogDescription>
-      </DialogHeader>
-      <form className="space-y-4" onSubmit={handleSubmit}>
-        <div className="space-y-2">
-          <Input
-            ref={inputRef}
-            id={inputId}
-            aria-label="Section name"
-            value={name}
-            autoCapitalize="sentences"
-            autoCorrect="off"
-            spellCheck={false}
-            disabled={pending}
-            onChange={(event) => {
-              setName(event.target.value);
-              setHiddenErrorMessage(errorMessage ?? null);
-              clearMessage();
-            }}
-          />
-          {displayedMessage ? (
-            <p className="text-sm text-destructive">{displayedMessage}</p>
-          ) : null}
-        </div>
-        <DialogFooter>
-          <Button type="submit" disabled={pending}>
-            {submitLabel}
-          </Button>
-        </DialogFooter>
-      </form>
-    </>
   );
 }

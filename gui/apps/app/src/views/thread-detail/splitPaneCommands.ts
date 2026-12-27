@@ -1,4 +1,4 @@
-import type { PaneNode } from "@/lib/split-layout";
+import type { PaneNode } from "@/lib/split/layout";
 
 export function getAdjacentPaneId(
   panes: readonly PaneNode[],

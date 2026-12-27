@@ -1,4 +1,3 @@
-import { calculateExponentialBackoffDelay } from "@cloudroom/domain";
 import { spawnPortableProcess } from "@cloudroom/process-utils";
 import { resolveSupervisorPidPath } from "./dev-restart-utils.js";
 import {
@@ -9,9 +8,9 @@ import {
 import {
   installTerminationSignalForwarding,
   killProcessIfRunning,
+  waitForProcessExit,
   type ForwardedSignal,
   type ProcessExitResult,
-  waitForProcessExit,
 } from "./process-helpers.js";
 
 export interface DevSupervisorChildSpawnRequest {
@@ -21,11 +20,10 @@ export interface DevSupervisorChildSpawnRequest {
   env?: NodeJS.ProcessEnv;
 }
 
-interface ScheduleForcedKillArgs {
-  child: DevSupervisorChildProcess;
-  forceKillAfterMs: number;
-  runtime: DevSupervisorRuntime;
-  serviceName: string;
+export interface DevSupervisorUnexpectedRestartBackoff {
+  initialDelayMs: number;
+  maxDelayMs: number;
+  stableChildRuntimeMs: number;
 }
 
 export interface DevSupervisorOptions {
@@ -35,12 +33,6 @@ export interface DevSupervisorOptions {
   childEnv?: NodeJS.ProcessEnv;
   unexpectedRestartBackoff: DevSupervisorUnexpectedRestartBackoff;
   serviceName: string;
-}
-
-export interface DevSupervisorUnexpectedRestartBackoff {
-  initialDelayMs: number;
-  maxDelayMs: number;
-  stableChildRuntimeMs: number;
 }
 
 export type DevSupervisorTimerCallback = () => void;
@@ -93,12 +85,6 @@ export interface RunDevSupervisorWithRuntimeArgs {
   runtime: DevSupervisorRuntime;
 }
 
-interface InterruptibleDelay {
-  interrupt(): void;
-  wait(delayMs: number): Promise<void>;
-}
-
-const DEV_SUPERVISOR_FORCE_KILL_AFTER_MS = 5_000;
 export const DEFAULT_UNEXPECTED_RESTART_BACKOFF: DevSupervisorUnexpectedRestartBackoff =
   {
     initialDelayMs: 1_000,
@@ -106,151 +92,55 @@ export const DEFAULT_UNEXPECTED_RESTART_BACKOFF: DevSupervisorUnexpectedRestartB
     stableChildRuntimeMs: 30_000,
   };
 
-function formatExit(code: number, signal: NodeJS.Signals | null): string {
-  if (signal) {
-    return `signal ${signal}`;
-  }
+const FORCE_KILL_MS = 5_000;
 
-  return `exit code ${code}`;
-}
+const backoffDelay = (attempt: number, baseMs: number, maxMs: number): number =>
+  Math.min(maxMs, baseMs * 2 ** Math.max(0, attempt - 1));
 
-function isChildRunning(child: DevSupervisorChildProcess): boolean {
-  return child.exitCode === null && child.signalCode === null;
-}
+const formatDelay = (ms: number): string =>
+  ms % 1_000 === 0 ? `${ms / 1_000}s` : `${ms}ms`;
+const childAlive = (c: DevSupervisorChildProcess): boolean =>
+  c.exitCode === null && c.signalCode === null;
 
-function formatDurationMs(delayMs: number): string {
-  if (delayMs % 1_000 === 0) {
-    return `${delayMs / 1_000}s`;
-  }
-
-  return `${delayMs}ms`;
-}
-
-function scheduleForcedKill(args: ScheduleForcedKillArgs): DevSupervisorTimer {
-  const timeout = args.runtime.setTimeout(() => {
-    if (!isChildRunning(args.child)) {
-      return;
-    }
-
-    args.runtime.writeStderr(
-      `[dev-supervisor:${args.serviceName}] Child did not exit after ${args.forceKillAfterMs}ms. Forcing shutdown.\n`,
-    );
-    args.child.kill("SIGKILL");
-  }, args.forceKillAfterMs);
-  timeout.unref();
-  return timeout;
-}
-
-function createInterruptibleDelay(
-  runtime: DevSupervisorRuntime,
-): InterruptibleDelay {
-  let activeController: AbortController | null = null;
-
-  return {
-    interrupt(): void {
-      activeController?.abort();
-    },
-    async wait(delayMs: number): Promise<void> {
-      const controller = new AbortController();
-      activeController = controller;
-
-      await new Promise<void>((resolvePromise) => {
-        let settled = false;
-        let timeout: DevSupervisorTimer | null = null;
-        const finish = () => {
-          if (settled) {
-            return;
-          }
-
-          settled = true;
-          timeout?.clear();
-          controller.signal.removeEventListener("abort", finish);
-          if (activeController === controller) {
-            activeController = null;
-          }
-          resolvePromise();
-        };
-
-        timeout = runtime.setTimeout(finish, delayMs);
-        controller.signal.addEventListener("abort", finish, { once: true });
-      });
-    },
-  };
-}
-
-function createNodeTimer(
-  callback: DevSupervisorTimerCallback,
-  delayMs: number,
-): DevSupervisorTimer {
-  const timeout = setTimeout(callback, delayMs);
-  return {
-    clear(): void {
-      clearTimeout(timeout);
-    },
-    unref(): void {
-      timeout.unref();
-    },
-  };
-}
-
-function spawnNodeChildProcess(
-  request: DevSupervisorChildSpawnRequest,
-): DevSupervisorChildProcess {
-  const child = spawnPortableProcess({
-    args: request.args,
-    command: request.command,
-    cwd: request.cwd,
-    env: {
-      ...process.env,
-      ...request.env,
-    },
-    stdio: "inherit",
-  });
-
-  return {
-    get exitCode(): number | null {
-      return child.exitCode;
-    },
-    get signalCode(): NodeJS.Signals | null {
-      return child.signalCode;
-    },
-    kill(signal: NodeJS.Signals): void {
-      killProcessIfRunning(child, signal);
-    },
-    waitForExit(): Promise<ProcessExitResult> {
-      return waitForProcessExit(child);
-    },
-  };
-}
-
-function createNodeDevSupervisorRuntime(): DevSupervisorRuntime {
+function defaultNodeRuntime(): DevSupervisorRuntime {
   return {
     currentPid: process.pid,
-    now: () => Date.now(),
-    setTimeout: createNodeTimer,
-    spawnChildProcess: spawnNodeChildProcess,
-    installTerminationSignalForwarding,
-    installRestartSignalHandler(
-      handler: DevSupervisorRestartSignalHandler,
-    ): DevSupervisorSignalHandlerCleanup {
-      process.on("SIGUSR1", handler);
-      return () => {
-        process.off("SIGUSR1", handler);
+    now: Date.now,
+    setTimeout(cb, ms) {
+      const t = setTimeout(cb, ms);
+      return { clear: () => clearTimeout(t), unref: () => void t.unref() };
+    },
+    spawnChildProcess(req) {
+      const child = spawnPortableProcess({
+        args: req.args,
+        command: req.command,
+        cwd: req.cwd,
+        env: { ...process.env, ...req.env },
+        stdio: "inherit",
+      });
+      return {
+        get exitCode() {
+          return child.exitCode;
+        },
+        get signalCode() {
+          return child.signalCode;
+        },
+        kill: (sig) => killProcessIfRunning(child, sig),
+        waitForExit: () => waitForProcessExit(child),
       };
     },
-    registerExitHandler(handler: DevSupervisorExitHandler): void {
-      process.on("exit", handler);
+    installTerminationSignalForwarding,
+    installRestartSignalHandler(handler) {
+      process.on("SIGUSR1", handler);
+      return () => process.off("SIGUSR1", handler);
     },
+    registerExitHandler: (handler) => void process.on("exit", handler),
     resolvePidPath: resolveSupervisorPidPath,
     writePidFile,
     removePidFileSync,
-    writeStdout(message: string): void {
-      process.stdout.write(message);
-    },
-    writeStderr(message: string): void {
-      process.stderr.write(message);
-    },
-    setExitCode(code: number): void {
+    writeStdout: (msg) => void process.stdout.write(msg),
+    writeStderr: (msg) => void process.stderr.write(msg),
+    setExitCode: (code) => {
       process.exitCode = code;
     },
   };
@@ -259,140 +149,132 @@ function createNodeDevSupervisorRuntime(): DevSupervisorRuntime {
 export async function runDevSupervisor(
   options: DevSupervisorOptions,
 ): Promise<void> {
-  await runDevSupervisorWithRuntime({
-    options,
-    runtime: createNodeDevSupervisorRuntime(),
-  });
+  await runDevSupervisorWithRuntime({ options, runtime: defaultNodeRuntime() });
 }
 
-export async function runDevSupervisorWithRuntime(
-  args: RunDevSupervisorWithRuntimeArgs,
-): Promise<void> {
-  const { options, runtime } = args;
-  const pidPath = runtime.resolvePidPath(options.serviceName);
-  const unexpectedRestartBackoff = options.unexpectedRestartBackoff;
-  const restartDelay = createInterruptibleDelay(runtime);
-  let activeChild: DevSupervisorChildProcess | null = null;
-  let forceKillTimeout: DevSupervisorTimer | null = null;
-  let unexpectedRestartAttempt = 0;
-  let stopRequested = false;
-  let restartRequested = false;
+export async function runDevSupervisorWithRuntime({
+  options,
+  runtime,
+}: RunDevSupervisorWithRuntimeArgs): Promise<void> {
+  const { serviceName, unexpectedRestartBackoff: backoff } = options;
+  const tag = `[dev-supervisor:${serviceName}]`;
+  const pidPath = runtime.resolvePidPath(serviceName);
 
-  const cleanupPidFile = () => {
-    runtime.removePidFileSync(pidPath);
+  let child: DevSupervisorChildProcess | null = null;
+  let killTimer: DevSupervisorTimer | null = null;
+  let wakeDelay: (() => void) | null = null;
+  let crashes = 0;
+  let stopping = false;
+  let restarting = false;
+
+  runtime.registerExitHandler(() => runtime.removePidFileSync(pidPath));
+
+  const disarmKill = () => {
+    killTimer?.clear();
+    killTimer = null;
   };
 
-  runtime.registerExitHandler(cleanupPidFile);
-
-  const clearForceKillTimeout = () => {
-    if (!forceKillTimeout) {
-      return;
-    }
-
-    forceKillTimeout.clear();
-    forceKillTimeout = null;
+  const stopChild = (sig: NodeJS.Signals) => {
+    if (!child || !childAlive(child)) return;
+    const target = child;
+    target.kill(sig);
+    disarmKill();
+    killTimer = runtime.setTimeout(() => {
+      if (!childAlive(target)) return;
+      runtime.writeStderr(
+        `${tag} Child did not exit after ${FORCE_KILL_MS}ms. Forcing shutdown.\n`,
+      );
+      target.kill("SIGKILL");
+    }, FORCE_KILL_MS);
+    killTimer.unref();
   };
 
-  const interruptPendingRestartDelay = () => {
-    restartDelay.interrupt();
-  };
-
-  const terminateActiveChild = (signal: NodeJS.Signals) => {
-    if (!activeChild || !isChildRunning(activeChild)) {
-      return;
-    }
-
-    activeChild.kill(signal);
-    clearForceKillTimeout();
-    forceKillTimeout = scheduleForcedKill({
-      child: activeChild,
-      forceKillAfterMs: DEV_SUPERVISOR_FORCE_KILL_AFTER_MS,
-      runtime,
-      serviceName: options.serviceName,
-    });
-  };
-
-  const requestStop = (signal: NodeJS.Signals) => {
-    stopRequested = true;
-    terminateActiveChild(signal);
-    interruptPendingRestartDelay();
-  };
-
-  const removeSignalForwarding =
-    runtime.installTerminationSignalForwarding(requestStop);
-  const handleRestartSignal = () => {
-    if (stopRequested || restartRequested) {
-      return;
-    }
-
-    restartRequested = true;
-    runtime.writeStdout(
-      `[dev-supervisor:${options.serviceName}] Restart requested.\n`,
-    );
-
-    terminateActiveChild("SIGTERM");
-    interruptPendingRestartDelay();
-  };
-  const removeRestartSignalHandler =
-    runtime.installRestartSignalHandler(handleRestartSignal);
-  const removeSignalHandlers = () => {
-    removeSignalForwarding();
-    removeRestartSignalHandler();
-  };
-
-  await runtime.writePidFile({
-    pid: runtime.currentPid,
-    pidPath,
+  const unsubTerm = runtime.installTerminationSignalForwarding((sig) => {
+    stopping = true;
+    stopChild(sig);
+    wakeDelay?.();
   });
 
+  const unsubRestart = runtime.installRestartSignalHandler(() => {
+    if (stopping || restarting) return;
+    restarting = true;
+    runtime.writeStdout(`${tag} Restart requested.\n`);
+    stopChild("SIGTERM");
+    wakeDelay?.();
+  });
+
+  const detachSignals = () => {
+    unsubTerm();
+    unsubRestart();
+  };
+
+  const sleepInterruptible = (ms: number) =>
+    new Promise<void>((done) => {
+      let finished = false;
+      let timer: DevSupervisorTimer | null = null;
+      const settle = () => {
+        if (finished) return;
+        finished = true;
+        timer?.clear();
+        if (wakeDelay === settle) wakeDelay = null;
+        done();
+      };
+      wakeDelay = settle;
+      timer = runtime.setTimeout(settle, ms);
+    });
+
+  await runtime.writePidFile({ pid: runtime.currentPid, pidPath });
+
   while (true) {
-    const childStartedAt = runtime.now();
-    activeChild = runtime.spawnChildProcess({
+    const startedAt = runtime.now();
+    child = runtime.spawnChildProcess({
       args: options.childArgs,
       command: options.childCommand,
       cwd: options.childCwd,
       env: options.childEnv,
     });
 
-    const { code, signal } = await activeChild.waitForExit();
-    clearForceKillTimeout();
-    activeChild = null;
+    const { code, signal } = await child.waitForExit();
+    disarmKill();
+    child = null;
 
-    if (stopRequested) {
+    if (stopping) {
       runtime.setExitCode(0);
-      removeSignalHandlers();
+      detachSignals();
       return;
     }
 
-    if (restartRequested) {
-      restartRequested = false;
-      unexpectedRestartAttempt = 0;
+    if (restarting) {
+      restarting = false;
+      crashes = 0;
       continue;
     }
 
-    const childRuntimeMs = runtime.now() - childStartedAt;
-    unexpectedRestartAttempt =
-      childRuntimeMs >= unexpectedRestartBackoff.stableChildRuntimeMs
+    crashes =
+      runtime.now() - startedAt >= backoff.stableChildRuntimeMs
         ? 1
-        : unexpectedRestartAttempt + 1;
-    const restartDelayMs = calculateExponentialBackoffDelay({
-      attempt: unexpectedRestartAttempt,
-      baseDelayMs: unexpectedRestartBackoff.initialDelayMs,
-      maxDelayMs: unexpectedRestartBackoff.maxDelayMs,
-    });
-    runtime.writeStderr(
-      `[dev-supervisor:${options.serviceName}] Child exited unexpectedly with ${formatExit(code, signal)}. Restarting in ${formatDurationMs(restartDelayMs)}.\n`,
+        : crashes + 1;
+    const delayMs = backoffDelay(
+      crashes,
+      backoff.initialDelayMs,
+      backoff.maxDelayMs,
     );
-    await restartDelay.wait(restartDelayMs);
-    if (stopRequested) {
+    const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+    runtime.writeStderr(
+      `${tag} Child exited unexpectedly with ${reason}. Restarting in ${formatDelay(delayMs)}.\n`,
+    );
+
+    await sleepInterruptible(delayMs);
+
+    if (stopping) {
       runtime.setExitCode(0);
-      removeSignalHandlers();
+      detachSignals();
       return;
     }
 
-    if (restartRequested) {
-      restartRequested = false;
-      unexpectedRestartAttempt = 0;
+    if (restarting) {
+      restarting = false;
+      crashes = 0;
     }
   }
 }

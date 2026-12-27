@@ -34,7 +34,7 @@ import { SecondaryPanelHostLayoutContext } from "@/components/right-panel/shell/
 import { RIGHT_PANEL_TOGGLE_ICON_NAME } from "@/components/right-panel/shell/panel-tokens";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { dimInactiveSplitsAtom } from "@/lib/split-layout/atoms";
+import { dimInactiveSplitsAtom } from "@/lib/split/state";
 import {
   CONTEXT_INACTIVE_TEXT_CLASS,
   CONTEXT_SELECTION_SURFACE_CLASS,
@@ -136,7 +136,7 @@ export function ThreadDetailHeader({
           <p
             className={cn(
               "relative min-w-0 text-xs font-normal text-foreground/70 transition-colors",
-              isEditing ? "overflow-visible" : "bb-thread-title",
+              isEditing ? "overflow-visible" : "room-thread-title",
               usesDesktopChrome && MACOS_WINDOW_NO_DRAG_CLASS,
               isSplitPaneHeader &&
                 !isFocused &&
@@ -173,6 +173,13 @@ export function ThreadDetailHeader({
           {actionsMenu}
         </span>
       )}
+      <span
+        data-thread-header-left-slot={threadId}
+        className={cn(
+          "flex shrink-0 items-center empty:hidden",
+          usesDesktopChrome && MACOS_WINDOW_NO_DRAG_CLASS,
+        )}
+      />
     </>
   );
 

@@ -1,6 +1,6 @@
 import { useLocation, useMatch } from "react-router";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
-import { isSkillsRoutePath, isToolsRoutePath } from "@/lib/route-paths";
+import { isSkillsRoutePath, isToolsRoutePath } from "@/lib/links/routes";
 
 interface RouteState {
   projectId: string | undefined;

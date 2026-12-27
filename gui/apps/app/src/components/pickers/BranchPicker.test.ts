@@ -1,8 +1,50 @@
 import { describe, expect, it } from "vitest";
 import {
   buildBranchPickerOptionGroups,
+  getMergeBaseBranchCandidateGroups,
   orderBranchPickerOptions,
 } from "./BranchPicker";
+
+describe("getMergeBaseBranchCandidateGroups", () => {
+  it("prepends an unlisted local or unclassified branch to options", () => {
+    expect(
+      getMergeBaseBranchCandidateGroups({
+        mergeBaseBranch: "release",
+        mergeBaseBranchOptions: ["main"],
+        remoteMergeBaseBranchOptions: ["origin/main"],
+      }),
+    ).toEqual({
+      options: ["release", "main"],
+      remoteOptions: ["origin/main"],
+    });
+  });
+
+  it("prepends an unlisted remote branch to remoteOptions and skips missing refs", () => {
+    expect(
+      getMergeBaseBranchCandidateGroups({
+        mergeBaseBranch: "origin/release",
+        mergeBaseBranchRef: { name: "origin/release", kind: "remote" },
+        mergeBaseBranchOptions: ["main"],
+        remoteMergeBaseBranchOptions: ["origin/main"],
+      }),
+    ).toEqual({
+      options: ["main"],
+      remoteOptions: ["origin/release", "origin/main"],
+    });
+
+    expect(
+      getMergeBaseBranchCandidateGroups({
+        mergeBaseBranch: "deleted-branch",
+        mergeBaseBranchRef: { name: "deleted-branch", kind: "missing" },
+        mergeBaseBranchOptions: ["main"],
+        remoteMergeBaseBranchOptions: ["origin/main"],
+      }),
+    ).toEqual({
+      options: ["main"],
+      remoteOptions: ["origin/main"],
+    });
+  });
+});
 
 describe("buildBranchPickerOptionGroups", () => {
   it("deduplicates exact remote refs without collapsing local and origin refs", () => {

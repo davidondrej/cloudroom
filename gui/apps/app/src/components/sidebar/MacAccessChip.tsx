@@ -8,9 +8,8 @@ import { Popover, PopoverAnchor, PopoverContent } from "@cloudroom/shared-ui/pop
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
-import { useOnboardingOpen } from "@/components/Onboarding";
 import { appToast } from "@/components/ui/app-toast";
-import { usePopupSlot } from "@/lib/popups";
+import { useOnboardingOpen, usePopupSlot } from "@/lib/popups";
 import { useIsMutating } from "@tanstack/react-query";
 import { MAC_ACCESS_MUTATION_KEY, useCloudroomAccount, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 
@@ -60,7 +59,7 @@ export function MacAccessMenu({ open, onOpenChange }: { open?: boolean; onOpenCh
 }
 
 export function MacAccessMenuItems({ current, select }: Pick<ReturnType<typeof useMacAccessLevel>, "current" | "select">) {
-  // The computer says which levels it supports: Read and Ask need macOS, so other systems list only Off and Full (#958).
+  // The computer says which levels it supports: Read and Ask need macOS or Windows, so Linux lists only Off and Full.
   const supported = useCloudroomAccount().data?.macAccessLevels;
   return MAC_ACCESS_LEVELS.filter((level) => !supported || supported.includes(level.id)).map((level) => {
     const selected = level === current;

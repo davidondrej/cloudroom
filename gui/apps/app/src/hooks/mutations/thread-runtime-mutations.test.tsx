@@ -10,8 +10,8 @@ import type {
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { makeThreadQueuedMessage as makeThreadQueuedMessageFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BbHttpError, sdk } from "@/lib/sdk";
-import { wsManager } from "@/lib/ws";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
+import { wsManager } from "@/lib/net/socket";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   makeThreadResponse as makeThreadResponseFixture,
@@ -33,8 +33,8 @@ import {
   useSendThreadMessage,
 } from "./thread-runtime-mutations";
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {
@@ -55,7 +55,7 @@ vi.mock("@/lib/sdk", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: {
     getConnectionState: vi.fn(() => "connected"),
   },
@@ -175,6 +175,40 @@ describe("thread runtime mutations", () => {
     expect(
       queryClient.getQueryData(threadQueuedMessagesQueryKey("thread-1")),
     ).toEqual([makeQueuedMessage()]);
+  });
+
+  it("reruns a plain create the server refused while its machine was not connected, but not a fork (#2733)", async () => {
+    const body = {
+      code: "host_unavailable",
+      message: "Windows PC is not connected (its daemon is reconnecting).",
+      retryable: true,
+    };
+    const refusal = new RoomHttpError({ ...body, body, status: 502 });
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(() => useCreateThread(), { wrapper });
+    const request = {
+      projectId: "project-1",
+      environment: { type: "project-default" as const },
+      input: [{ type: "text" as const, text: "Work", mentions: [] }],
+    };
+
+    await act(async () => {
+      await result.current.mutateAsync(request);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(2);
+
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          ...request,
+          originKind: "fork",
+          sourceThreadId: "thread-source",
+        }),
+      ).rejects.toBe(refusal);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the existing timeline while an edit is pending and lets connected realtime own success", async () => {
@@ -450,7 +484,7 @@ describe("thread runtime mutations", () => {
       makeQueuedMessage({ id: "qmsg-2" }),
     ]);
     vi.mocked(sdk.threads.queuedMessages.delete).mockRejectedValue(
-      new BbHttpError({
+      new RoomHttpError({
         status: 404,
         code: "invalid_request",
         message: "Queued message not found",
@@ -480,5 +514,185 @@ describe("thread runtime mutations", () => {
         )
         ?.map((queuedMessage) => queuedMessage.id),
     ).toEqual(["qmsg-2"]);
+  });
+
+  it("serializes overlapping sends in order and adopts a newer model switch before dispatch", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    const order: string[] = [];
+    let releaseFirstSend: (() => void) | undefined;
+    let releaseSwitch: (() => void) | undefined;
+
+    vi.mocked(sdk.threads.send).mockImplementation(async (req) => {
+      const text = req.input[0]?.type === "text" ? req.input[0].text : "";
+      order.push(`${text}:${req.model ?? ""}`);
+      if (text === "first") {
+        await new Promise<void>((resolve) => {
+          releaseFirstSend = resolve;
+        });
+      }
+      return { ok: true, delivery: "sent" };
+    });
+
+    const { result } = renderHook(() => useSendThreadMessage(), { wrapper });
+    let firstPromise: Promise<unknown> | undefined;
+    let secondPromise: Promise<unknown> | undefined;
+
+    await act(async () => {
+      firstPromise = result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "model-a",
+        input: [{ type: "text", text: "first", mentions: [] }],
+      });
+    });
+    await vi.waitFor(() => expect(order).toEqual(["first:model-a"]));
+
+    await act(async () => {
+      // Start an overlapping model switch before the second send dispatches.
+      const switchMutation = queryClient.getMutationCache().build(queryClient, {
+        mutationKey: ["thread-update", "thread-1"],
+        mutationFn: async () => {
+          await new Promise<void>((resolve) => {
+            releaseSwitch = resolve;
+          });
+          return makeThreadResponse({ id: "thread-1" });
+        },
+      });
+      void switchMutation.execute({ id: "thread-1", model: "model-b" });
+
+      secondPromise = result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "model-a",
+        input: [{ type: "text", text: "second", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+
+    // Second send must wait behind first send and the pending model switch.
+    expect(order).toEqual(["first:model-a"]);
+
+    await act(async () => {
+      releaseFirstSend?.();
+      await firstPromise;
+      await Promise.resolve();
+    });
+    expect(order).toEqual(["first:model-a"]);
+
+    await act(async () => {
+      releaseSwitch?.();
+      await secondPromise;
+    });
+    expect(order).toEqual(["first:model-a", "second:model-b"]);
+  });
+
+  it("drops stale inherited effort on sends and queued writes waiting on an in-flight Local switch, while keeping explicit picks", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    let releaseSwitch: (() => void) | undefined;
+
+    // Start an in-flight Local harness switch (without explicit reasoningLevel) before submitting.
+    const switchMutation = queryClient.getMutationCache().build(queryClient, {
+      mutationKey: ["thread-update", "thread-1"],
+      mutationFn: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSwitch = resolve;
+        });
+        return makeThreadResponse({ id: "thread-1", providerId: "pi" });
+      },
+    });
+    void switchMutation.execute({
+      id: "thread-1",
+      providerId: "pi",
+      model: "llamacpp/qwen",
+    });
+
+    const sendHook = renderHook(() => useSendThreadMessage(), { wrapper });
+    const queueHook = renderHook(() => useCreateThreadQueuedMessage(), { wrapper });
+    let sendPromise: Promise<unknown> | undefined;
+    let queuePromise: Promise<unknown> | undefined;
+
+    await act(async () => {
+      sendPromise = sendHook.result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        executionInputSources: { reasoningLevel: "client-preference" },
+        input: [{ type: "text", text: "hello", mentions: [] }],
+      });
+      queuePromise = queueHook.result.current.mutateAsync({
+        id: "thread-1",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        executionInputSources: { reasoningLevel: "client-preference" },
+        input: [{ type: "text", text: "queued", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+
+    expect(sdk.threads.send).not.toHaveBeenCalled();
+    expect(sdk.threads.queuedMessages.create).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseSwitch?.();
+      await Promise.all([sendPromise, queuePromise]);
+    });
+
+    expect(sdk.threads.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "llamacpp/qwen",
+        reasoningLevel: undefined,
+      }),
+    );
+    expect(sdk.threads.queuedMessages.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "llamacpp/qwen",
+        reasoningLevel: undefined,
+      }),
+    );
+
+    // Explicit effort on an in-flight switch is preserved on waiting sends.
+    vi.mocked(sdk.threads.send).mockClear();
+    let releaseExplicitSwitch: (() => void) | undefined;
+    const explicitSwitch = queryClient.getMutationCache().build(queryClient, {
+      mutationKey: ["thread-update", "thread-1"],
+      mutationFn: async () => {
+        await new Promise<void>((resolve) => {
+          releaseExplicitSwitch = resolve;
+        });
+        return makeThreadResponse({ id: "thread-1", providerId: "codex" });
+      },
+    });
+    void explicitSwitch.execute({
+      id: "thread-1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+    });
+
+    let explicitSendPromise: Promise<unknown> | undefined;
+    await act(async () => {
+      explicitSendPromise = sendHook.result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "llamacpp/qwen",
+        input: [{ type: "text", text: "explicit", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      releaseExplicitSwitch?.();
+      await explicitSendPromise;
+    });
+
+    expect(sdk.threads.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "gpt-5.4",
+        reasoningLevel: "high",
+      }),
+    );
   });
 });

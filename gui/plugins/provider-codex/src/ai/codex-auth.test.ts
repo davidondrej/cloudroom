@@ -54,6 +54,7 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   await expect(readCodexAuthCredentials()).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_missing",
+    message: expect.stringContaining("Settings → Agents → Harness"),
   });
 
   const codexHome = path.join(homeDir, ".codex");
@@ -62,6 +63,31 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   await expect(readCodexAuthCredentials()).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_invalid",
+    message: expect.stringContaining("Settings → Agents → Harness"),
+  });
+});
+
+it("says to store the login in auth.json when config.toml keeps it in the Keychain (#114)", async () => {
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "bb-codex-home-"));
+  tempDirs.push(codexHome);
+  vi.stubEnv("CODEX_HOME", codexHome);
+  const config = path.join(codexHome, "config.toml");
+  await fs.writeFile(config, "cli_auth_credentials_store = 'keyring'\n");
+  await expect(readCodexAuthCredentials()).rejects.toMatchObject({
+    detailCode: "codex_auth_missing",
+    message: expect.stringContaining(
+      `Set \`cli_auth_credentials_store = "file"\` in ${config}`,
+    ),
+  });
+
+  // Only the top-level key counts, as in Codex.
+  await fs.writeFile(
+    config,
+    '[profiles.work]\ncli_auth_credentials_store = "keyring"\n',
+  );
+  await expect(readCodexAuthCredentials()).rejects.toMatchObject({
+    detailCode: "codex_auth_missing",
+    message: expect.stringContaining("Codex auth file not found"),
   });
 });
 

@@ -200,7 +200,7 @@ describe("section thread pin drop decisions", () => {
         "loose",
         "pinned",
       ),
-    ).toEqual({ kind: "pin", activeId: "loose", detach: false });
+    ).toEqual({ kind: "pin", activeId: "loose" });
   });
 
   it("preserves a projected Pinned destination through self-collision", () => {
@@ -211,7 +211,7 @@ describe("section thread pin drop decisions", () => {
         "loose",
         PINNED_THREAD_PARENT_KEY,
       ),
-    ).toEqual({ kind: "pin", activeId: "loose", detach: false });
+    ).toEqual({ kind: "pin", activeId: "loose" });
   });
 
   it("unpins a pinned thread into Threads and clears its section", () => {
@@ -422,14 +422,18 @@ describe("section thread nest drop decisions", () => {
     });
   });
 
-  it("detaches before pinning a nested thread", () => {
+  it("pins a nested thread with its expected parent", () => {
     expect(
       resolveSectionThreadDropDecision(
         createNestedLookup(),
         "child-a",
         "pinned",
       ),
-    ).toEqual({ kind: "pin", activeId: "child-a", detach: true });
+    ).toEqual({
+      kind: "pin",
+      activeId: "child-a",
+      detachFromParentId: "parent-a",
+    });
   });
 
   it("detaches a child of a pinned thread dropped on the Pinned header", () => {
@@ -450,7 +454,11 @@ describe("section thread nest drop decisions", () => {
     );
     expect(
       resolveSectionThreadDropDecision(lookup, "pinned-child", "pinned"),
-    ).toEqual({ kind: "pin", activeId: "pinned-child", detach: true });
+    ).toEqual({
+      kind: "pin",
+      activeId: "pinned-child",
+      detachFromParentId: "pinned-1",
+    });
     expect(
       resolveSectionThreadDropDecision(lookup, "pinned-child", "threads"),
     ).toEqual({
@@ -514,9 +522,8 @@ describe("pin insert requests", () => {
         placement: "before",
       }),
     ).toEqual({
-      itemId: "loose",
-      previousItemId: "pinned-1",
-      nextItemId: "pinned-2",
+      previousThreadId: "pinned-1",
+      nextThreadId: "pinned-2",
     });
     expect(
       buildPinInsertRequest(lookup, "loose", {
@@ -524,16 +531,15 @@ describe("pin insert requests", () => {
         placement: "after",
       }),
     ).toEqual({
-      itemId: "loose",
-      previousItemId: "pinned-2",
-      nextItemId: null,
+      previousThreadId: "pinned-2",
+      nextThreadId: null,
     });
     expect(
       buildPinInsertRequest(lookup, "loose", {
         threadId: "in-a",
         placement: "after",
       }),
-    ).toBeNull();
+    ).toBeUndefined();
   });
 });
 

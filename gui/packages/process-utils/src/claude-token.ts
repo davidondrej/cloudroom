@@ -8,18 +8,52 @@ const MAX_CURSOR_COORDINATE = 1_000;
 
 export const NO_TERMINAL = "Claude sign-in needs the `script` command, which this computer doesn't have. Install it (on Fedora: `sudo dnf install util-linux-script`) and try again, or use an API key.";
 
+export interface SpawnInTerminalOptions {
+  platform?: NodeJS.Platform;
+  scriptPath?: string;
+  pythonPath?: string;
+}
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
 /**
- * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen. Null when this computer can't make one.
- * macOS and Linux `script` take the command differently, and `script` needs a real pipe as input. `kill 0` ends the `sleep` if Claude exits early.
- * Fedora ships `script` in a separate package (util-linux-script), so Linux without it uses Python's pty module, with its errors on the screen.
+ * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen, and `stdin` stays open so
+ * `script` never sees EOF early and callers can feed a pasted sign-in code if needed.
+ * macOS `/usr/bin/script` rejects Node's Unix socket stdin (`Operation not supported on socket`), so non-Linux Unix
+ * pipes `stdin` through `cat` (giving `script` a real FIFO pipe) and ends `cat` with `kill 0` on exit.
+ * Linux `script` and Python's `pty` module accept the socket directly via `exec`, adding no wrapper shells.
  */
-export function spawnInTerminal(command: string, env: NodeJS.ProcessEnv) {
-  const tty = process.platform !== "linux" ? `/usr/bin/script -q /dev/null /bin/sh -c '${command}'`
-    : existsSync("/usr/bin/script") ? `/usr/bin/script -q -c '${command}' /dev/null`
-    : existsSync("/usr/bin/python3") ? `/usr/bin/python3 -c 'import pty,sys; pty.spawn(sys.argv[1:])' /bin/sh -c '${command}' 2>&1`
-    : null;
+export function spawnInTerminal(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  options: SpawnInTerminalOptions = {},
+) {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") return null;
+  const scriptPath = options.scriptPath ?? "/usr/bin/script";
+  const pythonPath = options.pythonPath ?? "/usr/bin/python3";
+  const tty =
+    platform !== "linux"
+      ? existsSync(scriptPath)
+        ? `${shellQuote(scriptPath)} -q /dev/null /bin/sh -c ${shellQuote(command)}`
+        : null
+      : existsSync(scriptPath)
+        ? `${shellQuote(scriptPath)} -q -c ${shellQuote(command)} /dev/null`
+        : existsSync(pythonPath)
+          ? `${shellQuote(pythonPath)} -c 'import pty,sys; pty.spawn(sys.argv[1:])' /bin/sh -c ${shellQuote(command)}`
+          : null;
   if (tty === null) return null;
-  return spawn("/bin/sh", ["-c", `sleep 600 | { ${tty}; kill 0; }`], { env: { ...env, SHELL: "/bin/sh" }, stdio: ["ignore", "pipe", "ignore"], detached: true });
+  const shellCommand =
+    platform !== "linux"
+      ? `${existsSync("/bin/cat") ? "/bin/cat" : "cat"} | { ${tty}; kill 0; }`
+      : `exec ${tty}`;
+  const child = spawn("/bin/sh", ["-c", shellCommand], {
+    env: { ...env, SHELL: "/bin/sh" },
+    stdio: ["pipe", "pipe", "ignore"],
+    detached: true,
+  });
+  child.stdin?.on("error", () => {});
+  return child;
 }
 
 /** Rebuilds the terminal screen from raw `script` output, applying cursor moves and line clears. `conpty`: Windows'
@@ -49,6 +83,88 @@ export function screenText(output: string, conpty = false): string {
  */
 export const readClaudeToken = (output: string, conpty = false): string | undefined =>
   (screenText(output, conpty).match(TOKEN) ?? output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").match(TOKEN))?.[1];
+
+export type ClaudeExitCode = "cli_outdated" | "cli_broken" | "cli_exited_early";
+export interface ClaudeExitDiagnosis {
+  code: ClaudeExitCode;
+  message: string;
+  /** Scrubbed last error line from Claude Code's output (capped at 200 chars), or null when none. */
+  detail: string | null;
+}
+
+const SIGN_IN_FALLBACK = "Claude sign-in did not finish. Try again.";
+const OUTDATED_CLI =
+  /unknown (?:command|option)\b.*(?:['"`]?auth['"`]?|--claudeai)|unrecognized (?:subcommand|option)\b.*(?:auth|--claudeai)/i;
+const BROKEN_CLI =
+  /env:\s*node:\s*No such file|bad interpreter|ENOEXEC|Exec format error|cannot execute binary|command not found|\d+: \S+: not found|No such file or directory|SyntaxError|ReferenceError|TypeError|Cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|dyld\[|Library not loaded|Killed:\s*9|Segmentation fault/i;
+
+function scrubDetailLine(line: string): string {
+  const scrubbed = line
+    .replace(/\b(Bearer|Basic)\s+\S+/gi, "$1 ***")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/\b(?:ey[A-Za-z0-9_-]{10,}\.){2}[A-Za-z0-9_-]+/g, "jwt-***")
+    .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return scrubbed.length > 200 ? `${scrubbed.slice(0, 199)}…` : scrubbed;
+}
+
+function extractOutputLines(output: string, conpty = false): string[] {
+  return screenText(output, conpty)
+    .split("\n")
+    .map((line) => line.replace(/[✢✳✶✻✽·]/g, "").trim())
+    .filter((line) => line.length > 0 && !/^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼-]+$/.test(line));
+}
+
+/**
+ * Scrubbed tail of Claude Code's output (up to 3 non-empty lines, capped at 300 chars) for timeout diagnostics,
+ * or null when Claude printed nothing useful.
+ */
+export function summarizeClaudeOutput(output: string, conpty = false): string | null {
+  const lines = extractOutputLines(output, conpty)
+    .slice(-3)
+    .map(scrubDetailLine)
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const joined = lines.join(" | ");
+  return joined.length > 300 ? `${joined.slice(0, 299)}…` : joined;
+}
+
+/**
+ * Classifies an unexpected exit of `claude auth login` or `claude setup-token` from its terminal output alone
+ * (macOS/Linux `spawnInTerminal` ends the shell with SIGTERM via `kill 0`, so exit codes aren't reliable).
+ */
+export function diagnoseClaudeExit(output: string, conpty = false): ClaudeExitDiagnosis {
+  const lines = extractOutputLines(output, conpty);
+  // Skip stack frames and Node's `Node.js vX.Y.Z` footer so the detail is the real error line.
+  const nonFrame = [...lines].reverse().find((line) => !/^at\s+\S|^Node\.js v\d/.test(line));
+  const rawDetail = nonFrame ?? lines.at(-1) ?? null;
+  const detail = rawDetail ? scrubDetailLine(rawDetail) || null : null;
+  const joined = lines.join("\n");
+
+  if (OUTDATED_CLI.test(joined)) {
+    return {
+      code: "cli_outdated",
+      message: "Your Claude Code CLI is outdated. Run claude update (or reinstall Claude Code), then try again.",
+      detail,
+    };
+  }
+  if (BROKEN_CLI.test(joined)) {
+    const clean = detail?.replace(/\.+$/, "");
+    return {
+      code: "cli_broken",
+      message: clean
+        ? `Claude Code failed to start: ${clean}. Reinstall Claude Code, then try again.`
+        : "Claude Code failed to start. Reinstall Claude Code, then try again.",
+      detail,
+    };
+  }
+  return {
+    code: "cli_exited_early",
+    message: detail ? `Claude sign-in failed: ${detail}` : SIGN_IN_FALLBACK,
+    detail,
+  };
+}
 
 /**
  * Claude's sign-in opener (`BROWSER`), which saves the link to `open.url` beside it, in a fresh folder in the data

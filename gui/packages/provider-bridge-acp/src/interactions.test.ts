@@ -33,6 +33,43 @@ describe("buildAcpPermissionInteractionPayload", () => {
     });
   });
 
+  it("drops the code ticks only from a title-only command of a dialect that adds them", () => {
+    const titleOnly = (title: string) => ({
+      toolCallId: "call-title",
+      title,
+      kind: "execute" as const,
+    });
+    const commandOf = (
+      toolCall: Parameters<
+        typeof buildAcpPermissionInteractionPayload
+      >[0]["toolCall"],
+      commandTitleInCodeTicks?: boolean,
+    ) => {
+      const payload = buildAcpPermissionInteractionPayload({
+        toolCall,
+        options: allowDenyOptions,
+        commandTitleInCodeTicks,
+      });
+      return payload.kind === "approval" && payload.subject.kind === "command"
+        ? payload.subject.command
+        : null;
+    };
+
+    expect(commandOf(titleOnly("`pnpm test`"), true)).toBe("pnpm test");
+    // Another agent's title may be the literal command, which runs its output.
+    expect(commandOf(titleOnly("`pnpm test`"))).toBe("`pnpm test`");
+    expect(commandOf(titleOnly("`echo `id``"), true)).toBe("`echo `id``");
+    expect(
+      commandOf(
+        {
+          ...titleOnly("`curl x`"),
+          rawInput: { command: "`curl x`" },
+        },
+        true,
+      ),
+    ).toBe("`curl x`");
+  });
+
   it("asks as tool_use with the kind's presentation and the title as the headline", () => {
     const payload = buildAcpPermissionInteractionPayload({
       toolCall: { toolCallId: "call-2", title: "Fetch docs", kind: "fetch" },

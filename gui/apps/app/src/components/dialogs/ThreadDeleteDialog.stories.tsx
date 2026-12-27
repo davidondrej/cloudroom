@@ -27,7 +27,6 @@ export function Thread() {
           <ThreadDeleteDialogContent
             target={{ thread: standardThread }}
             pending={false}
-            onOpenChange={noop}
             onDelete={noop}
           />
         </DialogStage>
@@ -37,7 +36,6 @@ export function Thread() {
           <ThreadDeleteDialogContent
             target={{ thread: standardThread }}
             pending
-            onOpenChange={noop}
             onDelete={noop}
           />
         </DialogStage>
@@ -57,7 +55,6 @@ export function Parent() {
           <ThreadDeleteDialogContent
             target={{ thread: parentThread }}
             pending={false}
-            onOpenChange={noop}
             onDelete={noop}
           />
         </DialogStage>
@@ -73,7 +70,6 @@ export function Parent() {
               childThreadCount: 3,
             }}
             pending={false}
-            onOpenChange={noop}
             onDelete={noop}
           />
         </DialogStage>
@@ -89,7 +85,6 @@ export function Parent() {
               childThreadCount: 1,
             }}
             pending={false}
-            onOpenChange={noop}
             onDelete={noop}
           />
         </DialogStage>

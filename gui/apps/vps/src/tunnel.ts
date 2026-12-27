@@ -68,9 +68,11 @@ export function startTunnel(config: Config, save: (patch: Partial<Config>) => Pr
       session.start();
     });
     socket.on("unexpected-response", (_request, response) => {
-      // A rejected relay credential (say, the relay row was revoked): register again with the VPS token.
-      // `save` updates the config at once, so the reconnect below already registers again.
-      if (response.statusCode === 401 || response.statusCode === 403) void save({ handle: undefined, credential: undefined, baseDomain: undefined });
+      // A rejected or deleted relay row (disconnect, re-pair, or account deletion): register again with the VPS token
+      // (which gets 401 and stops reconnecting if this VPS was disconnected).
+      if (response.statusCode === 401 || response.statusCode === 403 || response.statusCode === 404) {
+        void save({ handle: undefined, credential: undefined, baseDomain: undefined });
+      }
       response.resume();
       socket.terminate();
     });

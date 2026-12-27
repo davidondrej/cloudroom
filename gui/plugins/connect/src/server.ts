@@ -2,7 +2,7 @@ import {
   createServerAccessRecheck,
   registerServerAccess,
 } from "./server-access.js";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { registerConnectCli } from "./cli.js";
 import { createKvCredentialStore } from "./credential.js";
 import { connectRpcContract, createRpcHandlers } from "./rpc.js";
@@ -30,7 +30,7 @@ function recentlyRemote(status: TunnelStatus): boolean {
   );
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const settings = room.settings.define({
     enabled: {
       type: "boolean",
@@ -63,7 +63,7 @@ export default async function plugin(room: BbPluginApi) {
   const getLoopbackBaseUrl = () =>
     resolveLocalCloudLoopbackUrl(
       credential()?.serverUrl,
-      process.env.BB_DEV_APP_PORT,
+      process.env.ROOM_DEV_APP_PORT,
     ) ?? room.server.loopbackBaseUrl;
 
   const status = (base: TunnelStatus = relay.status()): ConnectStatus => ({

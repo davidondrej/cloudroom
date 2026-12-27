@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AgentRuntime, AgentRuntimeOptions } from "@cloudroom/agent-runtime";
 import {
   threadScope,
@@ -26,6 +27,7 @@ import {
 import {
   createHostDaemonApp,
   startIdleProviderSessionReaper,
+  threadAwaitsWake,
   type HostDaemonApp,
 } from "./app.js";
 import type { HostDaemonLogger } from "./logger.js";
@@ -536,7 +538,7 @@ describe("createHostDaemonApp", () => {
     }));
     const resolveRuntimeShellEnv = vi.fn(async () => ({
       PATH: "/shell/bin:/usr/bin",
-      BB_SERVER_URL: "http://127.0.0.1:3334",
+      ROOM_SERVER_URL: "http://127.0.0.1:3334",
     }));
     const app = await createHostDaemonApp({
       dataDir,
@@ -566,6 +568,7 @@ describe("createHostDaemonApp", () => {
         requestId: "provider-models-app-test",
         command: {
           type: "provider.list_models",
+          env: {},
           providerId: "cursor",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         },
@@ -586,7 +589,7 @@ describe("createHostDaemonApp", () => {
           },
           shellEnv: {
             PATH: "/shell/bin:/usr/bin",
-            BB_SERVER_URL: "http://127.0.0.1:3334",
+            ROOM_SERVER_URL: "http://127.0.0.1:3334",
           },
         }),
       );
@@ -603,6 +606,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-app-test-again",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "cursor",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
@@ -637,7 +641,7 @@ describe("createHostDaemonApp", () => {
     }));
     const resolveRuntimeShellEnv = vi.fn(async () => ({
       PATH: "/slow-shell/bin:/usr/bin",
-      BB_SERVER_URL: "http://127.0.0.1:3334",
+      ROOM_SERVER_URL: "http://127.0.0.1:3334",
     }));
     const app = await createHostDaemonApp({
       dataDir,
@@ -651,7 +655,7 @@ describe("createHostDaemonApp", () => {
       localApiConfig: null,
       runtimeShellEnv: {
         PATH: "/startup/bin:/usr/bin",
-        BB_SERVER_URL: "http://127.0.0.1:3334",
+        ROOM_SERVER_URL: "http://127.0.0.1:3334",
       },
       runtimeShellEnvResolvedAtMs: 1_000,
       resolveRuntimeShellEnv,
@@ -671,6 +675,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-startup-env-test",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
@@ -741,7 +746,9 @@ describe("createHostDaemonApp", () => {
       intervalCallback();
     };
 
+    const isMemoryLow = vi.fn(() => Promise.reject<boolean>(new Error("fail")));
     const reaper = startIdleProviderSessionReaper({
+      isMemoryLow,
       logger,
       nowMs: () => nowMs,
       runtimeManager: {
@@ -750,7 +757,7 @@ describe("createHostDaemonApp", () => {
       setIntervalFn,
     });
 
-    expect(setIntervalFn).toHaveBeenCalledWith(expect.any(Function), 300_000);
+    expect(setIntervalFn).toHaveBeenCalledWith(expect.any(Function), 60_000);
     expect(timer.unref).toHaveBeenCalledTimes(1);
 
     triggerTick();
@@ -792,11 +799,12 @@ describe("createHostDaemonApp", () => {
       "Reaped idle provider sessions",
     );
 
+    isMemoryLow.mockResolvedValueOnce(true);
     triggerTick();
     await settleReaperPromiseChain();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
     expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(2, {
-      idleForMs: 1_800_000,
+      idleForMs: 600_000,
       nowMs: 2_000,
     });
     expect(logger.warn).toHaveBeenCalledWith(
@@ -810,6 +818,55 @@ describe("createHostDaemonApp", () => {
     expect(timer.clear).toHaveBeenCalledTimes(1);
     triggerTick();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an idle session while a wake waits to prompt its thread (#4475)", async () => {
+    const dataDir = await makeTempDir("room-host-daemon-wake-");
+    const logger = createLogger();
+    expect(threadAwaitsWake(dataDir, "thr_wake", logger)).toBe(false);
+    await fs.mkdir(path.join(dataDir, "plugins", "automations"), {
+      recursive: true,
+    });
+    const loops = new DatabaseSync(
+      path.join(dataDir, "plugins", "automations", "data.db"),
+    );
+    loops.exec(
+      "CREATE TABLE automations (id TEXT, target_thread_id TEXT, enabled INTEGER, trigger_type TEXT);" +
+        "INSERT INTO automations VALUES ('wake', 'thr_wake', 1, 'once'), ('fired', 'thr_fired', 0, 'once'), ('cron', 'thr_cron', 1, 'schedule');",
+    );
+    loops.close();
+    expect(
+      ["thr_wake", "thr_fired", "thr_cron", "thr_other"].map((id) =>
+        threadAwaitsWake(dataDir, id, logger),
+      ),
+    ).toEqual([true, false, false, false]);
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    let tick = (): void => {};
+    const reapIdleProviderSessions = vi.fn(async () => ({
+      reapedSessions: [],
+    }));
+    const keepsSession = (threadId: string) =>
+      threadAwaitsWake(dataDir, threadId, logger);
+    const reaper = startIdleProviderSessionReaper({
+      isMemoryLow: async () => false,
+      keepsSession,
+      logger,
+      nowMs: () => 1_000,
+      runtimeManager: { reapIdleProviderSessions },
+      setIntervalFn: (callback) => {
+        tick = callback;
+        return { clear: vi.fn(), unref: vi.fn() };
+      },
+    });
+    tick();
+    await settleReaperPromiseChain();
+    reaper.stop();
+    expect(reapIdleProviderSessions).toHaveBeenCalledWith({
+      idleForMs: 1_800_000,
+      keepsSession,
+      nowMs: 1_000,
+    });
   });
 
   it("reconnects through the server connection when event posting sees an inactive session", async () => {

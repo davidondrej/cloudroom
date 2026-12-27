@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAgentRuntime } from "./runtime.js";
+import { createAgentRuntime, slowProviderRpcTimeoutMs } from "./runtime.js";
 import {
   createScriptedEchoLaunch,
   fullRuntimeOptions,
@@ -90,5 +90,51 @@ describe("acp process topology", () => {
     });
     expect(readFileSync(signalFile, "utf8")).toContain("SIGTERM");
     expect(runtime.listRunningProviders()).toEqual([]);
+  }, 30_000);
+
+  it("gives Hermes a 90 s RPC timeout on resume without changing other ACP agents", async () => {
+    expect(slowProviderRpcTimeoutMs("acp-hermes-agent")).toBe(90_000);
+    expect(slowProviderRpcTimeoutMs("acp-cursor")).toBeUndefined();
+    expect(slowProviderRpcTimeoutMs("acp-antigravity")).toBeUndefined();
+
+    const runtime = withBridgeLaunch(
+      createAgentRuntime({
+        workspacePath: workspaceDir,
+        env: {},
+        onEvent: () => {},
+        onProcessExit: () => {},
+        onToolCall: async () => ({ contentItems: [], success: true }),
+        threadCreation: { requestTimeoutMs: 250 },
+      }),
+      createScriptedEchoLaunch({
+        pluginId: "provider-acp",
+        digest: "acp-hermes-timeout",
+        modulePath: acpBridgeModulePath,
+        capabilities: { fork: "tip" },
+        providerOptions: {
+          acpDialect: "hermes",
+          acpLaunchSpec: {
+            displayName: "Hermes Agent",
+            command: process.execPath,
+            args: [fakeAgentPath],
+            env: {
+              FAKE_ACP_SESSION_NEW_DELAY_MS: "1500",
+            },
+          },
+        },
+      }),
+    );
+    runtimes.push(runtime);
+
+    await expect(
+      runtime.resumeThread({
+        environmentId: "env-1",
+        projectId: "p1",
+        providerId: "acp-hermes-agent",
+        providerThreadId: "missing-session",
+        threadId: "t-hermes-resume",
+        options: fullRuntimeOptions,
+      }),
+    ).rejects.toThrow(/timed out/i);
   }, 30_000);
 });

@@ -1,9 +1,9 @@
 import path from "node:path";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginCliContext,
   PluginCliResult,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   SECRET_REQUEST_RENDERER_ID,
@@ -138,7 +138,7 @@ function httpStatus(error: unknown): number | null {
 }
 
 async function readSnapshot(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   args: { hostId: string; path: string },
 ): Promise<FileSnapshot> {
   try {
@@ -153,7 +153,7 @@ async function readSnapshot(
 }
 
 async function runRequest(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   argv: string[],
   ctx: PluginCliContext,
 ): Promise<PluginCliResult> {
@@ -181,7 +181,7 @@ async function runRequest(
     {
       threadId: ctx.threadId,
       rendererId: SECRET_REQUEST_RENDERER_ID,
-      title: `Add secrets to ${destinationPath}`,
+      title: "Add secrets",
       payload: {
         purpose: parsed.purpose,
         destination: {
@@ -239,7 +239,7 @@ async function runRequest(
   throw new Error("Unreachable dotenv write state.");
 }
 
-export default function plugin(room: BbPluginApi) {
+export default function plugin(room: RoomPluginApi) {
   room.cli.register({
     name: "secret",
     summary: "Securely request credentials and write them to a dotenv file.",

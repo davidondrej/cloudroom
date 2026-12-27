@@ -1,21 +1,19 @@
 import type { HostDaemonEntrypointConfig } from "@cloudroom/config/host-daemon-entrypoint";
 
 export interface HostDaemonRuntimeEnvironment extends HostDaemonEntrypointConfig {
-  BB_DATA_DIR: string;
-  BB_HOST_DAEMON_PORT: string;
-  BB_SERVER_URL: string;
+  ROOM_DATA_DIR: string;
+  ROOM_HOST_DAEMON_PORT: string;
+  ROOM_SERVER_URL: string;
   NODE_ENV: "development" | "production";
 }
 
 export function toHostDaemonProcessEnv(
-  environment: HostDaemonRuntimeEnvironment,
+  envMap: HostDaemonRuntimeEnvironment,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const [key, value] of Object.entries(environment)) {
-    if (value === undefined) {
-      continue;
-    }
-    env[key] = typeof value === "boolean" ? (value ? "1" : "0") : value;
+  const merged: NodeJS.ProcessEnv = { ...process.env };
+  for (const [k, v] of Object.entries(envMap)) {
+    if (v !== undefined)
+      merged[k] = typeof v === "boolean" ? (v ? "1" : "0") : v;
   }
-  return env;
+  return merged;
 }

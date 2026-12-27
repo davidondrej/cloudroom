@@ -2,6 +2,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nodeModeExecPath } from "@cloudroom/process-utils";
 import type { ChildToParentMessage, ParentToChildMessage } from "./messages.js";
 import type { ChildChannel } from "./parcel-watcher-proxy.js";
 
@@ -24,16 +25,16 @@ function resolveChildEntry(): string {
 }
 
 export function createChildChannel(child: ChildProcess): ChildChannel {
-  const exitListeners = new Set<() => void>();
+  const exitListeners = new Set<(error?: Error) => void>();
   let gone = false;
 
-  function markGone(): void {
+  function markGone(error?: Error): void {
     if (gone) {
       return;
     }
     gone = true;
     for (const listener of exitListeners) {
-      listener();
+      listener(error);
     }
   }
 
@@ -45,8 +46,8 @@ export function createChildChannel(child: ChildProcess): ChildChannel {
     markGone();
   }
 
-  child.on("error", markGone);
-  child.on("exit", markGone);
+  child.on("error", (error) => markGone(error));
+  child.on("exit", () => markGone());
 
   return {
     send(message: ParentToChildMessage) {
@@ -80,6 +81,7 @@ export function createChildChannel(child: ChildProcess): ChildChannel {
 export function createForkChannel(): ChildChannel {
   return createChildChannel(
     fork(resolveChildEntry(), [], {
+      execPath: nodeModeExecPath(),
       stdio: ["ignore", "inherit", "inherit", "ipc"],
     }),
   );

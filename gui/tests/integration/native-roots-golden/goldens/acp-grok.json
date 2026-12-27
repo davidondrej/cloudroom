@@ -53,13 +53,6 @@
         "argumentHint": null
       },
       {
-        "name": "cwd-skills-dir-plugin-child",
-        "source": "skill",
-        "origin": "project",
-        "description": "cwd-skills-dir-plugin-child skill",
-        "argumentHint": null
-      },
-      {
         "name": "cwd-skills-dir-plugin:cwd-skills-dir-plugin-child",
         "source": "skill",
         "origin": "project",
@@ -127,13 +120,6 @@
         "source": "skill",
         "origin": "user",
         "description": "home-skills-dir-plugin root skill",
-        "argumentHint": null
-      },
-      {
-        "name": "home-skills-dir-plugin-child",
-        "source": "skill",
-        "origin": "user",
-        "description": "home-skills-dir-plugin-child skill",
         "argumentHint": null
       },
       {
@@ -307,10 +293,10 @@
         "linked": false
       },
       {
-        "name": "cwd-skills-dir-plugin-child",
+        "name": "cwd-skills-dir-plugin:cwd-skills-dir-plugin-child",
         "description": "cwd-skills-dir-plugin-child skill",
         "filePath": "<root>/ws/packages/app/.claude/skills/cwd-skills-dir-plugin/skills/cwd-skills-dir-plugin-child/SKILL.md",
-        "rootKind": "provider-project",
+        "rootKind": "plugin",
         "linked": false
       },
       {
@@ -370,10 +356,10 @@
         "linked": false
       },
       {
-        "name": "home-skills-dir-plugin-child",
+        "name": "home-skills-dir-plugin:home-skills-dir-plugin-child",
         "description": "home-skills-dir-plugin-child skill",
         "filePath": "<home>/.claude/skills/home-skills-dir-plugin/skills/home-skills-dir-plugin-child/SKILL.md",
-        "rootKind": "provider-user",
+        "rootKind": "plugin",
         "linked": false
       },
       {
@@ -549,13 +535,6 @@
         "argumentHint": null
       },
       {
-        "name": "home-skills-dir-plugin-child",
-        "source": "skill",
-        "origin": "user",
-        "description": "home-skills-dir-plugin-child skill",
-        "argumentHint": null
-      },
-      {
         "name": "home-skills-dir-plugin:home-skills-dir-plugin-child",
         "source": "skill",
         "origin": "user",
@@ -691,10 +670,10 @@
         "linked": false
       },
       {
-        "name": "home-skills-dir-plugin-child",
+        "name": "home-skills-dir-plugin:home-skills-dir-plugin-child",
         "description": "home-skills-dir-plugin-child skill",
         "filePath": "<home>/.claude/skills/home-skills-dir-plugin/skills/home-skills-dir-plugin-child/SKILL.md",
-        "rootKind": "provider-user",
+        "rootKind": "plugin",
         "linked": false
       },
       {

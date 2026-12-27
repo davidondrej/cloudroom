@@ -7,7 +7,7 @@ import { createDeferredPromise } from "@cloudroom/test-helpers";
 import {
   ProcessLocalQueuedLockTimeoutError,
   withGitRefMutationLock,
-} from "bb-environment-provider-host/process-local-lock";
+} from "room-environment-provider-host/process-local-lock";
 
 const tempDirs: string[] = [];
 

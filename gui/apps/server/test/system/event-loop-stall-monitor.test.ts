@@ -104,7 +104,7 @@ describe("event loop stall monitor", () => {
     vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
 
     expect(perfHooksMock.monitorEventLoopDelay).toHaveBeenCalledWith({
-      resolution: 20,
+      resolution: 100,
     });
     expect(histogram.enable).toHaveBeenCalledTimes(1);
     expect(histogram.percentile).toHaveBeenCalledWith(99);
@@ -115,7 +115,7 @@ describe("event loop stall monitor", () => {
         maxDelayMs: 500,
         meanDelayMs: 25,
         p99DelayMs: 450,
-        resolutionMs: 20,
+        resolutionMs: 100,
         thresholdMs: 500,
         ...EMPTY_WORK_SNAPSHOT,
         cpuMs: expect.any(Number),

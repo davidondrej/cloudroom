@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDebouncedCallbackScheduler } from "../src/debounced-callback-scheduler.js";
+import { createDebouncedCallbackScheduler } from "../src/debounce.js";
 
 describe("createDebouncedCallbackScheduler", () => {
   afterEach(() => {

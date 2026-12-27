@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseLegacyImageGenerationCompletion } from "../src/legacy-image-generation.js";
+import { parseLegacyImageGenerationCompletion } from "../src/old-events.js";
 
 function completion(overrides: Record<string, unknown> = {}) {
   const item = {

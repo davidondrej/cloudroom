@@ -1,6 +1,6 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import { environmentHostProgressSchema } from "bb-environment-provider-host/progress";
+import { environmentHostProgressSchema } from "room-environment-provider-host/progress";
 
 export const worktreeBaseBranchSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("named"), name: z.string().min(1) }).strict(),
@@ -14,6 +14,8 @@ export const worktreeHostContract = defineRpcContract({
       .object({
         operationId: z.string().min(1),
         sourcePath: z.string().min(1),
+        // The thread's own folder, used when sourcePath lacks the named base commit (#2893).
+        threadCheckout: z.string().min(1).optional(),
         pathKey: z.string().min(1),
         branchName: z.string().min(1),
         baseBranch: worktreeBaseBranchSchema,

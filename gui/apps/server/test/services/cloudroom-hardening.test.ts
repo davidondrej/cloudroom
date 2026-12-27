@@ -6,12 +6,13 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { chatFileCopyPath, saveChatFileCopy } from "@cloudroom/config/chat-file-copies";
-import { createThread } from "@cloudroom/db";
+import { createThread, setPluginSettingsValues } from "@cloudroom/db";
 import { CHAT_FILE_COPIES_DIR_NAME, ensureDataPrivateDir } from "@cloudroom/process-utils";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { CloudSync, type SyncHost } from "../../src/services/cloudroom/cloud-sync.js";
 import { CloudThreadStates } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { syncRelayLine } from "../../src/services/cloudroom/previews.js";
 import { isProjectNudgeEnabled, writeSummaries } from "../../src/services/cloudroom/project-nudge.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { cloudFile } from "../../src/services/cloudroom/teleport-local.js";
@@ -107,6 +108,34 @@ describe("Cloud thread deletion hardening", () => {
         { account: "user_a", threadId: "thr_already_gone" },
       ]);
       sync.stop();
+    });
+  });
+
+  it("starts over from a damaged thread sync file instead of rejecting (#3734)", async () => {
+    await withTestHarness(async (harness) => {
+      const stateFile = join(harness.deps.config.dataDir, "cloudroom-thread-sync.json");
+      await writeFile(stateFile, `${"\0".repeat(8)}"title":"MARKER_3734"`);
+      const warn = vi.fn();
+      const sync = new CloudSync({ ...harness.deps, logger: { warn } as never }, { sandboxes: { account: async () => ({ userId: "user_a" }) } } as unknown as SyncHost);
+      await sync.deletedHere("thr_after_crash");
+      expect(warn).toHaveBeenCalledWith({ error: "SyntaxError" }, "Cloud thread list state unreadable: starting over");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("MARKER_3734");
+      expect(JSON.parse(await readFile(stateFile, "utf8"))).toMatchObject({ account: "user_a", deleted: ["thr_after_crash"] });
+    });
+  });
+
+  it("keeps running when a Codex sandbox leaves an empty mode-444 cloudroom.json (#3947)", async () => {
+    await withTestHarness(async (harness) => {
+      await writeFile(join(harness.deps.config.dataDir, "cloudroom.json"), "", { mode: 0o444 });
+      const warn = vi.spyOn(harness.deps.logger, "warn");
+      const service = cloudroom(harness.deps);
+      const auth = (service as unknown as { auth: { syncLogins(): Promise<void>; uploadMacConfig(): Promise<void> } }).auth;
+      // Background copies, never awaited at start or on the 1.5 s timer: they resolve instead of crashing the server.
+      await expect(auth.syncLogins()).resolves.toBeUndefined();
+      await expect(auth.uploadMacConfig()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ error: "The private Cloudroom connection could not be read safely." }), "Logins could not be copied");
+      // A foreground call keeps its clear error.
+      await expect(service.copyLoginsNow()).rejects.toMatchObject({ status: 503, body: { code: "cloudroom_config_invalid" } });
     });
   });
 
@@ -253,6 +282,29 @@ describe("project-nudge plan gating", () => {
       writeUiPreference(harness.deps, { expectedRevision: 1, key: "projectNudge.enabled", value: null });
       planSpy.mockReturnValue("pro");
       expect(isProjectNudgeEnabled(harness.deps)).toBe(true);
+    });
+  });
+});
+
+describe("The background helper's line to our relay (ADR 20261225-220500)", () => {
+  it("uses the relay's own heartbeat and `check`", async () => {
+    const read = (path: string) => readFile(new URL(`../../../../../${path}`, import.meta.url), "utf8");
+    const [helper, relay, contract] = await Promise.all(["core/src/preview/client.py", "gui/apps/connect/src/tunnel-do.ts", "gui/packages/tunnel-contract/src/index.ts"].map(read));
+    const heartbeat = /HEARTBEAT_REQUEST = "(.+)"/.exec(contract!)![1]!;
+    expect(helper).toContain(`HEARTBEAT, QUIET_SECONDS = b'\\x81\\x${(0x80 + heartbeat.length).toString(16)}\\0\\0\\0\\0${heartbeat}'`);
+    expect(helper).toContain("if b'check' in data:");
+    expect(relay).toContain('this.trySend(helper, "check")');
+  });
+
+  it("opens only while Remote access is on", async () => {
+    await withTestHarness(async ({ deps }) => {
+      const folder = join(deps.config.dataDir, "cloudroom-preview");
+      await mkdir(folder, { recursive: true });
+      for (const on of [true, false, true]) {
+        setPluginSettingsValues(deps.db, "connect", { enabled: String(on) });
+        await syncRelayLine(deps);
+        expect(existsSync(join(folder, "relay"))).toBe(on);
+      }
     });
   });
 });

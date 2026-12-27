@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   exceedsPluginMetadataLimit,
   parsePersistedPluginMetadata,
@@ -10,25 +10,33 @@ import type {
   DbTransaction,
 } from "../connection.js";
 import { threadPluginMetadata } from "../schema.js";
+import {
+  allOf,
+  deleteWhere,
+  findProjectedMany,
+  findProjectedOne,
+  insertRow,
+  upsertRow,
+} from "./table-ops.js";
 
 export interface ThreadPluginMetadataPatch {
-  threadId: string;
   pluginId: string;
-  set: JsonObject;
   remove: readonly string[];
+  set: JsonObject;
+  threadId: string;
 }
 
 export interface ThreadPluginMetadataRead {
-  metadata: JsonObject;
   corrupt: boolean;
+  metadata: JsonObject;
 }
 
 export type ThreadPluginMetadataPatchResult =
-  | { ok: true; metadata: JsonObject; replacedCorrupt: boolean }
+  | { metadata: JsonObject; ok: true; replacedCorrupt: boolean }
   | { ok: false; reason: "too_large" };
 
-function namespaceWhere(threadId: string, pluginId: string) {
-  return and(
+function byThreadAndPlugin(threadId: string, pluginId: string) {
+  return allOf(
     eq(threadPluginMetadata.threadId, threadId),
     eq(threadPluginMetadata.pluginId, pluginId),
   );
@@ -39,50 +47,54 @@ export function getThreadPluginMetadata(
   threadId: string,
   pluginId: string,
 ): ThreadPluginMetadataRead {
-  const row = db
-    .select({ metadataJson: threadPluginMetadata.metadataJson })
-    .from(threadPluginMetadata)
-    .where(namespaceWhere(threadId, pluginId))
-    .get();
-  if (row === undefined) return { metadata: {}, corrupt: false };
-  const metadata = parsePersistedPluginMetadata(row.metadataJson);
-  return metadata === undefined
+  const row = findProjectedOne<{ metadataJson: string }>(
+    db,
+    threadPluginMetadata,
+    { metadataJson: threadPluginMetadata.metadataJson },
+    byThreadAndPlugin(threadId, pluginId),
+  );
+  if (!row) {
+    return { metadata: {}, corrupt: false };
+  }
+  const decoded = parsePersistedPluginMetadata(row.metadataJson);
+  return decoded === undefined
     ? { metadata: {}, corrupt: true }
-    : { metadata, corrupt: false };
+    : { metadata: decoded, corrupt: false };
 }
 
 export function listThreadPluginMetadataRows(
   db: DbQueryConnection,
   threadId: string,
   pluginIds: readonly string[],
-): Array<{ pluginId: string; metadataJson: string }> {
-  if (pluginIds.length === 0) return [];
-  return db
-    .select({
+): Array<{ metadataJson: string; pluginId: string }> {
+  if (pluginIds.length === 0) {
+    return [];
+  }
+  return findProjectedMany(
+    db,
+    threadPluginMetadata,
+    {
       pluginId: threadPluginMetadata.pluginId,
       metadataJson: threadPluginMetadata.metadataJson,
-    })
-    .from(threadPluginMetadata)
-    .where(
-      and(
+    },
+    {
+      where: allOf(
         eq(threadPluginMetadata.threadId, threadId),
         inArray(threadPluginMetadata.pluginId, [...pluginIds]),
       ),
-    )
-    .all();
+    },
+  );
 }
 
 export function insertThreadPluginMetadata(
   db: DbConnection | DbTransaction,
-  input: { threadId: string; pluginId: string; metadata: JsonObject },
+  input: { metadata: JsonObject; pluginId: string; threadId: string },
 ): void {
-  db.insert(threadPluginMetadata)
-    .values({
-      threadId: input.threadId,
-      pluginId: input.pluginId,
-      metadataJson: JSON.stringify(input.metadata),
-    })
-    .run();
+  insertRow(db, threadPluginMetadata, {
+    threadId: input.threadId,
+    pluginId: input.pluginId,
+    metadataJson: JSON.stringify(input.metadata),
+  });
 }
 
 export function patchThreadPluginMetadata(
@@ -91,38 +103,40 @@ export function patchThreadPluginMetadata(
 ): ThreadPluginMetadataPatchResult {
   return db.transaction(
     (tx) => {
-      const existing = getThreadPluginMetadata(
-        tx,
-        input.threadId,
-        input.pluginId,
-      );
-      const metadata: JsonObject = { ...existing.metadata, ...input.set };
-      for (const key of input.remove) delete metadata[key];
-      if (Object.keys(metadata).length === 0) {
-        tx.delete(threadPluginMetadata)
-          .where(namespaceWhere(input.threadId, input.pluginId))
-          .run();
-        return { ok: true, metadata, replacedCorrupt: existing.corrupt };
+      const prior = getThreadPluginMetadata(tx, input.threadId, input.pluginId);
+      const next: JsonObject = { ...prior.metadata, ...input.set };
+      for (const key of input.remove) {
+        delete next[key];
       }
-      const metadataJson = JSON.stringify(metadata);
-      if (exceedsPluginMetadataLimit(metadataJson)) {
+
+      if (Object.keys(next).length === 0) {
+        deleteWhere(
+          tx,
+          threadPluginMetadata,
+          byThreadAndPlugin(input.threadId, input.pluginId),
+        );
+        return { ok: true, metadata: next, replacedCorrupt: prior.corrupt };
+      }
+
+      const serialized = JSON.stringify(next);
+      if (exceedsPluginMetadataLimit(serialized)) {
         return { ok: false, reason: "too_large" };
       }
-      tx.insert(threadPluginMetadata)
-        .values({
+
+      upsertRow(tx, threadPluginMetadata, {
+        target: [
+          threadPluginMetadata.threadId,
+          threadPluginMetadata.pluginId,
+        ],
+        values: {
           threadId: input.threadId,
           pluginId: input.pluginId,
-          metadataJson,
-        })
-        .onConflictDoUpdate({
-          target: [
-            threadPluginMetadata.threadId,
-            threadPluginMetadata.pluginId,
-          ],
-          set: { metadataJson },
-        })
-        .run();
-      return { ok: true, metadata, replacedCorrupt: existing.corrupt };
+          metadataJson: serialized,
+        },
+        set: { metadataJson: serialized },
+      });
+
+      return { ok: true, metadata: next, replacedCorrupt: prior.corrupt };
     },
     { behavior: "immediate" },
   );

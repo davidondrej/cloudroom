@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { commandLabel, commandSpans, splitCredits, type StartedCommand } from "../../src/services/cloudroom/thread-credits.js";
+import { cloudItemEvent, turnScope } from "@cloudroom/domain";
+import { commandLabel, commandOf, commandSpans, readCommands, splitCredits, type StartedCommand } from "../../src/services/cloudroom/thread-credits.js";
+import { seedEvent, seedHost, seedProjectWithSource, seedThread } from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
 
 const MIN = 60_000, T = 1_800_000_000_000;
 const commands = (started: StartedCommand[], ended: [string, number][] = [], turnEnds: [string, number][] = [], currentTurn: string | null = null) =>
@@ -49,4 +52,49 @@ it("labels a command by its program and what it runs, never its other arguments"
   expect(commandLabel("API_KEY=secret timeout 60 node scripts/run.js --token abc")).toBe("node run.js");
   expect(commandLabel("corepack pnpm install --frozen-lockfile")).toBe("pnpm install");
   expect(commandLabel("curl -H 'Authorization: Bearer xyz' https://example.com")).toBe("curl");
+});
+
+it("extracts shell commands across harness argument shapes (Antigravity CommandLine, command, cmd) and ignores non-shell tools", () => {
+  expect(commandOf(JSON.stringify({ item: { type: "commandExecution", command: "cargo test" } }))).toBe("cargo test");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "Bash", arguments: { command: "pnpm test" } } }))).toBe("pnpm test");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "run_command", arguments: { CommandLine: "python3 train.py" } } }))).toBe("python3 train.py");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "run_command", arguments: { command: "  ", CommandLine: "pytest -q" } } }))).toBe("pytest -q");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "exec", arguments: { commandLine: "go test ./..." } } }))).toBe("go test ./...");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "exec", arguments: { command_line: "make build" } } }))).toBe("make build");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "exec_command", arguments: { cmd: "git status" } } }))).toBe("git status");
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "read_file", arguments: { Path: "/code/a.ts" } } }))).toBeNull();
+  expect(commandOf(JSON.stringify({ item: { type: "toolCall", tool: "bad", arguments: ["not", "object"] } }))).toBeNull();
+  expect(commandOf("not json")).toBeNull();
+});
+
+it("reads Antigravity CommandLine and late-arriving completed arguments from stored events", async () => {
+  await withTestHarness(async (harness) => {
+    const host = seedHost(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = seedThread(harness.deps, { projectId: project.id, providerId: "acp-antigravity" });
+    const base = { threadId: thread.id, providerThreadId: "native-1", scope: turnScope("req_1") };
+    const put = (seq: number, at: number, event: Record<string, unknown>) =>
+      seedEvent(harness.deps, { threadId: thread.id, sequence: seq, createdAt: at, scope: turnScope("req_1"), type: event.type as never, data: event as never });
+    // Antigravity run_command with CommandLine on item/started.
+    put(1, T, cloudItemEvent("item_started", { harness: "antigravity", request_id: "req_1", item_id: "c1", tool: { toolCallId: "c1", title: "Run tests", kind: "execute", status: "in_progress", rawInput: { CommandLine: "pnpm exec vitest run src" } } }, base, "req_1:c1")!);
+    put(2, T + MIN, cloudItemEvent("item_completed", { harness: "antigravity", request_id: "req_1", item_id: "c1", tool: { toolCallId: "c1", title: "Run tests", kind: "execute", status: "completed", rawInput: { CommandLine: "pnpm exec vitest run src" } } }, base, "req_1:c1")!);
+    // Streamed-args ACP tool (e.g. Kimi): arguments absent on item/started, present on item/completed.
+    put(3, T + MIN, cloudItemEvent("item_started", { harness: "kimi", request_id: "req_1", item_id: "c2", tool: { toolCallId: "c2", title: "Bash", kind: "execute", status: "in_progress" } }, base, "req_1:c2")!);
+    put(4, T + 2 * MIN, cloudItemEvent("item_completed", { harness: "kimi", request_id: "req_1", item_id: "c2", tool: { toolCallId: "c2", title: "Bash", kind: "execute", status: "completed", rawInput: { command: "cargo test" } } }, base, "req_1:c2")!);
+    // Non-shell tool call: ignored.
+    put(5, T + 2 * MIN, cloudItemEvent("item_started", { harness: "antigravity", request_id: "req_1", item_id: "c3", tool: { toolCallId: "c3", title: "Read file", kind: "read", status: "in_progress", rawInput: { Path: "/code/x.ts" } } }, base, "req_1:c3")!);
+    put(6, T + 3 * MIN, cloudItemEvent("item_completed", { harness: "antigravity", request_id: "req_1", item_id: "c3", tool: { toolCallId: "c3", title: "Read file", kind: "read", status: "completed", rawInput: { Path: "/code/x.ts" } } }, base, "req_1:c3")!);
+
+    const spans = commandSpans(readCommands(harness.db, thread.id, T - MIN), false, T + 3 * MIN);
+    expect(spans).toEqual([
+      { start: T, end: T + MIN, name: "vitest" },
+      { start: T + MIN, end: T + 2 * MIN, name: "cargo test" },
+    ]);
+    const split = splitCredits(30, [[T + MIN, 60_000], [T + 2 * MIN, 60_000], [T + 3 * MIN, 60_000]], spans);
+    expect(split.rows).toEqual([
+      { name: "vitest", credits: 10, ms: MIN },
+      { name: "cargo test", credits: 10, ms: MIN },
+      { name: "No command running", credits: 10, ms: null },
+    ]);
+  });
 });

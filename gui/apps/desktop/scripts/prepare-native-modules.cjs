@@ -241,7 +241,7 @@ async function prepareParcelWatcherPackageDirectory(packageDirectory, options) {
       );
     const workspaceWatcherDirectory = resolveFrom(
       PARCEL_WATCHER_PACKAGE_NAME,
-      path.join(desktopPackageRoot, NODE_MODULES_DIRECTORY, "bb-app"),
+      path.join(desktopPackageRoot, NODE_MODULES_DIRECTORY, "room-runtime"),
     );
     await cp(
       resolveFrom(platformPackageName, workspaceWatcherDirectory),
@@ -349,10 +349,12 @@ function resolveArchName(context) {
   return process.arch;
 }
 
-async function stampBbAppVersion(appOutDir, version) {
-  const directories = (await findPackageDirectories(appOutDir, ["bb-app"])).get("bb-app");
+async function stampRoomRuntimeVersion(appOutDir, version) {
+  const directories = (
+    await findPackageDirectories(appOutDir, ["room-runtime"])
+  ).get("room-runtime");
   if (directories.length === 0) {
-    throw new Error(`Unable to find bb-app under ${appOutDir}`);
+    throw new Error(`Unable to find room-runtime under ${appOutDir}`);
   }
   for (const directory of directories) {
     const packageJsonPath = path.join(directory, "package.json");
@@ -361,14 +363,14 @@ async function stampBbAppVersion(appOutDir, version) {
   }
 }
 
-// bb-app depends on these only for its SDK's type declarations; the app's code has them bundled.
+// room-runtime depends on these only for its SDK's type declarations; the app's code has them bundled.
 const BUNDLED_PACKAGE_NAMES = new Set(["hono", "zod"]);
 
-// Deletes top-level packages that nothing reaches from bb-app's runtime dependencies: ones bundled into dist
+// Deletes top-level packages that nothing reaches from room-runtime's runtime dependencies: ones bundled into dist
 // (the desktop's own, zod, hono) and, on Windows, a second copy of npm's bundled packages. Each file costs the
 // Windows installer time, because Defender scans it on install and on every update.
-async function pruneUnreachablePackages(bbAppDirectory) {
-  const root = path.dirname(bbAppDirectory);
+async function pruneUnreachablePackages(roomRuntimeDirectory) {
+  const root = path.dirname(roomRuntimeDirectory);
   const resolvePackage = (from, name) => {
     for (let directory = from; directory.startsWith(root + path.sep); directory = path.dirname(directory)) {
       const candidate = path.join(directory, NODE_MODULES_DIRECTORY, name);
@@ -378,7 +380,7 @@ async function pruneUnreachablePackages(bbAppDirectory) {
     return existsSync(path.join(candidate, "package.json")) ? candidate : undefined;
   };
   const reached = new Set();
-  const pending = [bbAppDirectory];
+  const pending = [roomRuntimeDirectory];
   while (pending.length > 0) {
     const directory = pending.pop();
     if (reached.has(directory)) continue;
@@ -386,7 +388,7 @@ async function pruneUnreachablePackages(bbAppDirectory) {
     const manifest = JSON.parse(await readFile(path.join(directory, "package.json"), "utf8"));
     const names = Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies });
     for (const name of names) {
-      if (directory === bbAppDirectory && BUNDLED_PACKAGE_NAMES.has(name)) continue;
+      if (directory === roomRuntimeDirectory && BUNDLED_PACKAGE_NAMES.has(name)) continue;
       const found = resolvePackage(directory, name);
       if (found !== undefined) pending.push(found);
     }
@@ -440,8 +442,8 @@ async function afterPack(context) {
   if (platform !== process.platform || arch !== process.arch) {
     throw new Error("Packaged npm verification requires a native target host");
   }
-  await stampBbAppVersion(context.appOutDir, context.packager.appInfo.version);
-  for (const directory of (await findPackageDirectories(context.appOutDir, ["bb-app"])).get("bb-app")) {
+  await stampRoomRuntimeVersion(context.appOutDir, context.packager.appInfo.version);
+  for (const directory of (await findPackageDirectories(context.appOutDir, ["room-runtime"])).get("room-runtime")) {
     await pruneUnreachablePackages(directory);
   }
   if (platform === "win32") await pruneNativeBuildFiles(context.appOutDir, `${platform}-${arch}`);

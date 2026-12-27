@@ -3,7 +3,7 @@ import {
   definePluginApp,
   type ExperimentalSidebarNavigationItem,
   type ExperimentalSidebarNavigationProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 
 const HOST_ICON: Record<
   Extract<ExperimentalSidebarNavigationItem["icon"], { kind: "host" }>["name"],

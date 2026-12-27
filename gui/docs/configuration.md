@@ -19,6 +19,7 @@ Cloudroom supplies these automatically to Local agent shells and thread-scoped t
 - `ROOM_CLI`, `ROOM_CLI_REEXEC`: runtime-matched executable and internal re-execution guard. Do not set the guard manually.
 - `ROOM_PROJECT_ID`, `ROOM_THREAD_ID`, `ROOM_ENVIRONMENT_ID`, `ROOM_THREAD_STORAGE`: current Local thread context. Explicit thread IDs can target either Local or Cloud threads. Machine-only and environment-only terminals do not inherit thread context.
 - `ROOM_DATA_DIR`: the selected Cloudroom profile for CLI-local files.
+- `ROOM_LOOP_GRANT`: the thread's loop grant, so a sandboxed loop run can `loop report` and archive itself ([security scope](../../docs/scopes/security.md)). Never print it.
 
 The CLI ignores the corresponding `BB_*` variables. Service launchers still use their existing `BB_*` configuration below; package names, database files, and workspace hooks have not been renamed. No new credentials or cloud VM permissions are involved.
 
@@ -26,7 +27,7 @@ From `gui/`, use `pnpm room -- status --json` for the installed app or `pnpm roo
 
 ## Packaged Cloudroom desktop
 
-The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. Source/dev launchers retain their `BB_*` configuration.
+The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. The app trusts a local server only when its replies are signed with the key in that `ROOM_DATA_DIR`, so the app and the server must share it. Source/dev launchers retain their `BB_*` configuration.
 
 Startup failures show the service log path and recent output. An occupied Cloudroom port is reported; the app does not kill its owner or silently pick another port.
 
@@ -77,7 +78,7 @@ than `https://cloudroom.run`, for development. Dev copies (`pnpm dev`) connect
 only when it is set, because they serve no app for phones to open.
 
 After editing `config.json` or `env.json`, restart the app. Changing or removing
-`BB_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
+`ROOM_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
 
 ## The runtime record
 
@@ -92,17 +93,17 @@ signals it, so a stale file left by a crash cannot stop an unrelated process.
 
 | Key                            | Command                                            | When to set             | Used for                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------------ | -------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BB_APP_URL`                   | `config.json`                                      | Optional for remote use | Human-facing app URL used for generated links and allowed browser origins. Leave empty for local-only use.                                                                                                                                                                                                                                                                                                     |
-| `BB_INFERENCE`                 | `config.json`                                      | Optional                | Primary server-side helper model in `<service>/<model>` format, where `<service>` is an AI service a loaded plugin registers (`bb settings ai-services` lists them; `codex` comes with the codex plugin and uses the codex CLI's credentials with no reasoning) or a pi-ai provider the server calls directly with its API key. Defaults to `codex/gpt-5.6-luna`.                                              |
-| `BB_INFERENCE_FALLBACK`        | `config.json`                                      | Optional                | Helper model used after a transient primary timeout, rate limit, or service-unavailable failure. Defaults to `codex/gpt-5.6-luna`.                                                                                                                                                                                                                                                                             |
-| `BB_TRANSCRIPTION`             | `config.json`                                      | Optional                | Voice transcription model in `<service>/<model>` format: a plugin-registered AI service (`codex` with the codex plugin; audio up to 5MB) or `openai/<model>` with `OPENAI_API_KEY`. Defaults to `codex/gpt-transcribe`.                                                                                                                                                                                        |
-| `BB_MARKETPLACE_URL`           | `env.json`, or environment                         | Startup-only testing    | Manifest URL of the reserved `bb-community` plugin marketplace. It defaults to `https://getbb.app/marketplace/v2/marketplace.json`. If the default v2 request returns 404, the server requests v1. Set another URL to test catalog refreshes. The server requests that URL without fallback. It changes only `bb-community`. Add other marketplaces with `bb marketplace add`. Restart the app after a change. |
-| `BB_SERVER_URL`                | `config.json`                                      | Remote CLI/host use     | Server URL for standalone `bb` CLI and `host-daemon` commands on the current machine. The CLI defaults to `http://127.0.0.1:38886` when unset.                                                                                                                                                                                                                                                                 |
-| `BB_ALLOW_INSECURE_SERVER_URL` | `env.json`, or environment                         | Compatibility only      | Set to `1` to allow a non-loopback `http://` server URL: on the server, for machine install commands; on a machine, for enrollment and its host daemon. Keys and session traffic then travel unencrypted, so use it only on a trusted network. Without it they refuse. |
-| `BB_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts only `127.0.0.1` or `0.0.0.0`. A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
-| `BB_SERVER_PORT`               | `env.json`, environment, or `--server-port`        | Startup-only            | HTTP listener port. Defaults to `38886`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                                   |
-| `BB_HOST_DAEMON_PORT`          | `env.json`, environment, or `--host-daemon-port`   | Startup-only            | Local host-daemon API port. Defaults to `38887`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                           |
-| `BB_LOG_LEVEL`                 | `config.json`                                      | Startup-only debugging  | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. A full launcher or desktop app restart is required.                                                                                                                                                                                                                                                                                          |
+| `ROOM_APP_URL`                   | `config.json`                                      | Optional for remote use | Human-facing app URL used for generated links and allowed browser origins. Leave empty for local-only use.                                                                                                                                                                                                                                                                                                     |
+| `ROOM_INFERENCE`                 | `config.json`                                      | Optional                | Primary server-side helper model in `<service>/<model>` format, where `<service>` is an AI service a loaded plugin registers (`bb settings ai-services` lists them; `codex` comes with the codex plugin and uses the codex CLI's credentials with no reasoning) or a pi-ai provider the server calls directly with its API key. Defaults to `codex/gpt-5.6-luna`.                                              |
+| `ROOM_INFERENCE_FALLBACK`        | `config.json`                                      | Optional                | Helper model used after a transient primary timeout, rate limit, or service-unavailable failure. Defaults to `codex/gpt-5.6-luna`.                                                                                                                                                                                                                                                                             |
+| `ROOM_TRANSCRIPTION`             | `config.json`                                      | Optional                | Voice transcription model in `<service>/<model>` format: a plugin-registered AI service (`codex` with the codex plugin; audio up to 5MB) or `openai/<model>` with `OPENAI_API_KEY`. Defaults to `codex/gpt-transcribe`.                                                                                                                                                                                        |
+| `ROOM_MARKETPLACE_URL`           | `env.json`, or environment                         | Startup-only testing    | Manifest URL of the reserved `bb-community` plugin marketplace. It defaults to `https://getbb.app/marketplace/v2/marketplace.json`. If the default v2 request returns 404, the server requests v1. Set another URL to test catalog refreshes. The server requests that URL without fallback. It changes only `bb-community`. Add other marketplaces with `bb marketplace add`. Restart the app after a change. |
+| `ROOM_SERVER_URL`                | `config.json`                                      | Remote CLI/host use     | Server URL for standalone `bb` CLI and `host-daemon` commands on the current machine. The CLI defaults to `http://127.0.0.1:38886` when unset.                                                                                                                                                                                                                                                                 |
+| `ROOM_ALLOW_INSECURE_SERVER_URL` | `env.json`, or environment                         | Compatibility only      | Set to `1` to allow a non-loopback `http://` server URL: on the server, for machine install commands; on a machine, for enrollment and its host daemon. Keys and session traffic then travel unencrypted, so use it only on a trusted network. Without it they refuse. |
+| `ROOM_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts only `127.0.0.1` or `0.0.0.0`. A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
+| `ROOM_SERVER_PORT`               | `env.json`, environment, or `--server-port`        | Startup-only            | HTTP listener port. Defaults to `38886`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                                   |
+| `ROOM_HOST_DAEMON_PORT`          | `env.json`, environment, or `--host-daemon-port`   | Startup-only            | Local host-daemon API port. Defaults to `38887`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                           |
+| `ROOM_LOG_LEVEL`                 | `config.json`                                      | Startup-only debugging  | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. A full launcher or desktop app restart is required.                                                                                                                                                                                                                                                                                          |
 | `OPENAI_API_KEY`               | `env.json`                                         | OpenAI opt-in routes    | Required only when selecting explicit OpenAI provider routes such as `openai/gpt-4o-mini` or `openai/gpt-transcribe`.                                                                                                                                                                                                                                                                                          |
 
 By default, helper inference and voice transcription use Codex credentials from
@@ -114,7 +115,7 @@ With a ChatGPT subscription login, `codex/` voice transcription posts to a
 networks Cloudflare challenges that request; bb retries, then reports
 "Voice transcription is temporarily unavailable" and logs the Cloudflare
 challenge on the server. If that happens often, route transcription through an
-API key instead: `codex login --with-api-key`, or set `BB_TRANSCRIPTION` to
+API key instead: `codex login --with-api-key`, or set `ROOM_TRANSCRIPTION` to
 `openai/gpt-transcribe` with `OPENAI_API_KEY`.
 
 The microphone picker in Settings → Voice Input is client-local. It stores the
@@ -164,9 +165,11 @@ adds a Git config hook to every process it starts, so commits drop agent
 keep human ones. It also turns off Claude Code's own commit attribution, and
 ends the pull requests Claude Code opens with `Built with [Cloudroom](https://cloudroom.dev)`
 in place of Claude's own line ([ADR](../../docs/adr/20261117-113618-built-with-cloudroom-pr-footer.md)).
-The hook needs Git 2.54 or newer; older Git ignores it. When it removes a line,
+The hook needs Git 2.54 or newer; older Git ignores it. Local agents use the
+login shell's Git, so with an older one the first non-Claude Code session after
+the app starts shows one configuration warning to update Git. When it removes a line,
 it prints one line to stderr naming the setting below. In Cloud it only touches
-real repositories: the session's own (any worktree or submodule), `/repos/<name>`,
+real repositories: the session's own (any worktree or submodule), `/repos/<owner>/<name>`,
 and `/code/<name>` in a Personal thread. Test fixture repos in `/tmp` or nested in
 a project keep their trailers. Local still touches every repository, and Cloud
 OpenClaw sessions always strip, even with the setting off. Use
@@ -174,7 +177,7 @@ OpenClaw sessions always strip, even with the setting off. Use
 session after changing it. Cloud threads need a core with `strip_ai_co_authors`
 support.
 
-The **Command Guard** toggle in Settings → Agents → Command Guard defaults to on. It blocks a
+The **Command Guard** toggle in Settings → Agents → Defaults defaults to on. It blocks a
 small set of catastrophic shell-command patterns in new Local Codex/Pi/Claude
 Code sessions and Cloud Codex/Pi sessions. Use
 `room-cli settings general commandGuardEnabled <true|false>` or the existing
@@ -204,17 +207,22 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
-The "Streamer mode" toggle in Settings → General hides every `customModels`
-entry from `~/.bb/config.json` in all model lists: the web and mobile pickers,
-`bb provider models`, and `sdk.providers.models`. Turn it on before a screen
-share so a private or early-access model id does not appear. It defaults to
-off. The entries stay in `config.json`, and a thread that names a hidden model
-explicitly still runs with it. Default model resolution for a new thread also
-keeps the full list, so a provider whose only models are custom still starts.
-A composer whose stored selection is a hidden model treats it as unavailable
-and falls back to the provider default; the next send records that default, so
-select the custom model again after you turn streamer mode off. Set it with
-`bb settings general streamerMode <true|false>`.
+The optional Streamer mode plugin hides private things on screen while you record
+or share your screen: API keys, passwords, emails, IP addresses, and your own list
+under "Also hide" (kept on this computer). Install it on the Plugins page, then
+click the mask next to the settings gear to hide or show everything. Its settings
+are in Settings → General → Streamer mode. A hidden value shows what it is, like
+"API key", and a click copies the real one. Only what is drawn changes. It does
+not cover images, PDFs, the terminal, or the built-in browser.
+
+Models that aren't public yet, and every `customModels` entry from
+`~/.bb/config.json`, stay in every model list and can be picked. On screen, only
+the first letter of their names shows. `bb provider models` and
+`sdk.providers.models` keep the full names.
+
+`bb settings general streamerMode <true|false>` is the same switch. It defaults to
+off. Turning it on installs the plugin if needed, and turning the plugin off or
+removing it turns it off.
 
 The "New branch prefix" field in Settings → General sets the text bb
 puts in front of every branch name it creates for a managed worktree or a new
@@ -244,31 +252,30 @@ Each provider row also shows its login on this Mac and in the Cloud (Log in or
 Connect when missing), its CLI version, the Auto-update switch
 (`providerAutoUpdate`), and its update status.
 With Auto-update on, Cloudroom checks connected machines on startup, on
-reconnect, and every two minutes. It installs updates as soon as it finds them,
+reconnect, and every two minutes. A check skips an agent that answered in the
+last 30 minutes: each answer can run npm and `claude doctor` on the machine.
+Opening Settings → Updates still asks the machine right away. Cloudroom
+installs updates as soon as it finds them,
 even while threads run. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their
-own release channels.
+own release channels. On Windows, a Cursor build such as `2026.12.10-bbb5732`
+counts as newer only on a later day: Cursor's launcher there picks builds by
+date (#4235).
 The switch is off by default and shows for agents whose newest version
 Cloudroom can read: npm CLIs and Cursor (from its install script).
 Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.
 
-The "Collapse finished turns" switches in Settings → Agents → Harness choose, per
-provider, how a finished turn appears in the thread timeline. Collapsed, the
-turn's work folds into one "Worked for" row and the final answer stays
-visible. Flat, every step of the finished turn stays visible, as it was while
-the turn ran, under a "Worked for" row that only shows the duration. Each provider declares its default (`completedTurnDisplay` on
-its registration): Claude Code defaults to flat, and every other first-party
-provider defaults to collapsed. Your choice is stored in
-`providerCompletedTurnDisplay`, a map of provider id to `collapse` or `flat`;
-a provider without an entry uses its default. The display applies to existing
-threads as well as new ones, and to the conversation outline and
-`bb thread log`. Set it with
-`bb settings completed-turns <provider-id> <collapse|flat|default>`, where
-`default` removes your entry, and list every provider's current display with
-`bb settings completed-turns`.
+The "Collapse finished turns" switch in Settings → General → Threads & editing
+chooses how finished turns appear in the thread timeline across all harnesses
+(stored in `collapseFinishedTurns`, default `true`). Collapsed, a turn's work
+folds into one "Worked for" row and the final answer stays visible. Flat, every
+step stays visible under a "Worked for" row that only shows the duration. The
+setting applies to existing threads as well as new ones, and to the conversation
+outline and `room-cli thread log`. Inspect or change it with
+`room-cli settings completed-turns [collapse|flat|default]`.
 
 Each provider's own options live on its plugin: Codex memory and native
 subagents under the Codex provider plugin, and Claude Code memory, native
@@ -291,7 +298,7 @@ above for a connected Magic Keyboard.
 ## Themes
 
 `bb theme` controls CSS-variable overrides for the app palette and typography.
-Custom themes live at `<bb-data-dir>/theme/<name>/theme.css`; use `bb theme dir`
+Custom themes live at `<room-data-dir>/theme/<name>/theme.css`; use `bb theme dir`
 to find the directory and `bb theme show [id] --css` to inspect resolved CSS.
 
 The typography tokens are mode-independent and belong in the `:root, .light`
@@ -394,7 +401,7 @@ The desktop application menu uses the same resolved bindings for New Thread,
 New Window, New Tab, Archive Thread, Close, and Settings. There is no separate
 menu shortcut configuration.
 
-`BB_SERVER_URL` does not change where full `npx bb-app` startup binds locally.
+`ROOM_SERVER_URL` does not change where full `npx bb-app` startup binds locally.
 It is for commands that need to target an already-running server, such as the
 bundled `bb` CLI or a standalone host daemon. The CLI can omit it when targeting
 the default local packaged server at `http://127.0.0.1:38886`; set it for remote
@@ -438,7 +445,7 @@ CLI is on PATH and can be launched as `grok agent stdio`, and
 Devin's `devin` CLI is on PATH, `acp-droid` when Factory's `droid` CLI is on PATH
 (launched as `droid exec --output-format acp`), `acp-kilo` when Kilo Code's `kilo` CLI is on PATH
 (launched as `kilo acp`), `acp-cline` when the `cline` CLI is on PATH (launched as
-`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-cursor` is always listed.
+`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-a0lite` (A0 Lite) has its own plugin, `provider-a0lite`. `acp-cursor` is always listed.
 
 Add your own agent through the ACP providers plugin's `customAgents` setting,
 which holds a JSON array. In the app it is the multi-line editor on the
@@ -517,9 +524,8 @@ an invalid entry with a warning and keeps the rest of the config.
 
 Each entry appears in `bb provider models <providerId>` and in the model
 picker after the provider's own catalog. The provider catalog wins on a model
-id collision. The "Streamer mode" General setting
-(`bb settings general streamerMode true`) hides every entry from these lists
-until you turn it off again.
+id collision. While Streamer mode is on, only the first letter of an entry's name
+shows on screen.
 
 A `customModels` entry only makes the id selectable; the provider must still
 accept it. Built-in providers such as `claude-code` and `codex` accept
@@ -534,41 +540,31 @@ OpenCode agents; set the default agent in the OpenCode config instead.
 
 ## Agent Instructions
 
-bb can inject user-level and workspace-level agent instructions into every
-provider-backed thread's system prompt, alongside the skills convention.
+When a Local thread starts a provider session, Cloudroom appends user and
+workspace instructions to the system prompt after any plugin instructions.
 
-For user-level defaults across projects, create `AGENTS.md` in the bb data dir:
+1. `<dataDir>/AGENTS.md` sets defaults across projects. The packaged app uses
+   `~/.gui-cloudroom/AGENTS.md` by default.
+2. `<workspace>/.cloudroom/AGENTS.md` adds repo-specific instructions.
+   If it's missing, Cloudroom falls back to `<workspace>/.bb/AGENTS.md`.
 
-```
-<dataDir>/AGENTS.md
-```
+This applies to all providers. Empty or whitespace-only files add no instructions.
 
-For repo-specific guidance, create `.bb/AGENTS.md` at the workspace root:
-
-```
-<workspace>/.bb/AGENTS.md
-```
-
-The file contents are appended alongside enabled plugin instructions when a
-provider session starts, so the guidance applies regardless of which provider
-runs. When both files exist, `<dataDir>/AGENTS.md` is appended first and
-`<workspace>/.bb/AGENTS.md` second. An empty or whitespace-only file is treated
-as absent.
-
-No agent loads `.bb/AGENTS.md` natively, and provider-native instruction files
-(`CLAUDE.md` for Claude Code, a repo-root `AGENTS.md` for Codex) remain
-provider-specific. bb reads the files above itself and injects them, so use them
-for guidance you want every bb thread to receive regardless of provider.
+For Cloud threads, Cloudroom skips these files and workspace skills in
+`.cloudroom/` and `.bb/`. For project instructions, commit the harness's own
+file at the repo root (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex).
+Run `room-cli guide agent-configuration` on the desktop for details.
 
 ## Skills
 
 User-level skills live under `~/.cloudroom/skills/<name>/SKILL.md`, shared by
 every Cloudroom instance on the computer. Older versions kept them in
-`<dataDir>/skills`; the server moves them on start. Project skills live under
-`<workspace>/.bb/skills/<name>/SKILL.md` and override same-named user or plugin
-skills. Running plugins contribute another tier: `skills/<name>/SKILL.md`
-files in an installed plugin (relocatable via the manifest's `bb.skills` field)
-are imported while the plugin is loaded, subject to its agent configuration.
+`<dataDir>/skills`; the server moves them on start. Local project skills live
+under `<workspace>/.cloudroom/skills/<name>/SKILL.md` (or the older
+`.bb/skills/`) and override same-named user or plugin skills. Running plugins
+contribute another tier: `skills/<name>/SKILL.md` files in an installed plugin
+(relocatable via the manifest's `bb.skills` field) are imported while the
+plugin is loaded, subject to its agent configuration.
 Project and user skills override plugin skills by name. BB guide owns the
 four bundled core skills and can disable them together or individually.
 
@@ -590,6 +586,7 @@ table lists what the shipped plugins declare and resolve.
 | omp          | The active `~/.omp/.../agent` roots and supported Pi, Agents, Claude, Codex, and OpenCode roots          | `.omp/skills` and the supported compatibility roots from the repository root to the current directory        |
 | Grok Build   | `$GROK_HOME/skills` or `~/.grok/skills`, plus `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills` | The same four roots from the repository root to the current directory                                        |
 | Hermes Agent | `$HERMES_HOME/skills` or `~/.hermes/skills`                                                              | None                                                                                                         |
+| A0 Lite      | `~/.a0lite/config/.a0lite/skills`, `~/.agents/skills`                                                    | `.a0lite/skills` and `.agents/skills` from the repository root to the current directory                      |
 
 OpenCode also uses `$OPENCODE_CONFIG_DIR/skills` when that variable exists.
 Pi and omp use `$PI_CODING_AGENT_DIR` when that variable exists. omp also uses
@@ -646,14 +643,14 @@ machine. The current value is readable through the host API and
 
 Machine installation and daemon protocol repair use the owning server as the
 distribution source: `/install/version` reports the server package/protocol and
-`/install/bb-app.tgz` serves its exact host-only package with a SHA-256 digest
+`/install/room-runtime.tgz` serves its exact host-only package with a SHA-256 digest
 and strong ETag. That package contains the daemon, its workers and native
 dependencies, and the bundled `bb` CLI; it omits the server and web app. The
 installer verifies the digest and skips the download and npm install when its
 recorded installed digest receives `304 Not Modified`. If the package route
 fails, installation stops with an error and prints the server's reason (`503
 host_package_unavailable` when the server can't build the package); it never
-falls back to npm or a `bb-app` on PATH. It installs the package under
+falls back to npm or a `room-runtime` on PATH. It installs the package under
 the machine's bb data directory rather than npm's system-wide prefix, so
 enrollment needs neither `sudo` nor a global npm configuration.
 Installed services enable `--auto-update`; remove that flag from the launchd
@@ -670,6 +667,8 @@ every window, device, and the CLI read the same value. Each key has a typed
 schema, a default, and a revision that increments on every write. Writes name
 the revision they expect and receive `409 ui_preference_conflict` when another
 client wrote first, so a stale window cannot silently clobber a newer value.
+A change whose save fails stays on screen. The app sends it again with the next
+change or when new values arrive, unless another client has saved that key since.
 
 | Key                               | Value                                               |
 | --------------------------------- | --------------------------------------------------- |
@@ -677,6 +676,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.chronologicalSort`       | `updated`, `created`, `alpha`, or `none`            |
 | `sidebar.sectionSorts`            | Sort per section id; falls back to the global sort  |
 | `sidebar.sectionOrder`            | Section id list for **By project**                  |
+| `sidebar.autoLiftActiveProjects`  | Move active projects to the top (default `false`)    |
 | `sidebar.manualSectionOrder`      | Section id list for **Manually**                    |
 | `sidebar.machineSectionOrder`     | Section id list for **By machine**                  |
 | `sidebar.harnessSectionOrder`     | Section id list for **By harness**                  |
@@ -697,7 +697,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.threadListProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `appearance.theme`                | `light`, `dark`, or `system` (default)              |
 | `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
-| `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours) or `cloud` |
+| `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours), `cloud`, or `local` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
 
 By project (`project`) is the default for `sidebar.organizationMode` when no
@@ -797,10 +797,8 @@ newly opened panes, closing the maximized pane restores the surviving layout,
 and both the split tree and maximized pane restore after reload. Compact
 viewports show the ordinary single-page surface while preserving that desktop
 layout state.
-It also enables explicit split placement through
-`bb thread open <thread-id> --split right|down|left|top|replace` and the matching
-SDK request, plus pane presentation controls through
-`bb thread pane maximize|restore|toggle|spotlight|clear-spotlight [thread-id]` and
+It also enables pane presentation controls through
+`room-cli thread pane maximize|restore|toggle|spotlight|clear-spotlight [thread-id]` and
 `sdk.threads.paneAction({ threadId, action })`. Pane actions apply only when the
 target thread is already open in a multi-pane app window; the response reports
 how many connected clients received the broadcast. `spotlight` focuses the
@@ -907,8 +905,9 @@ The `mobileApp` experiment turns on pairing for the bb mobile app: the
 `bb connect machine-code` command (see "Pairing the bb mobile app" above). It
 is off by default while the app is in early access.
 
-BB releases restorable provider sessions after 30 idle minutes. The daemon
-checks for these sessions every five minutes. Active turns, commands, agents,
+Cloudroom releases restorable provider sessions after 30 idle minutes, or 3 in
+Lite mode (Settings → General → Performance, `liteMode`). The daemon checks for
+these sessions every minute. Active turns, commands, agents,
 workflows, and monitors keep their sessions loaded.
 
 The `sidebarProgressiveDisclosure` experiment is off by default. In **By
@@ -918,7 +917,7 @@ click. Revealed groups stay visible through activity and sort-order changes.
 **Manually** is unchanged. Toggle it with `bb settings experiment
 sidebarProgressiveDisclosure <true|false>`.
 
-The `timelineWindowing` experiment is off by default. When enabled, long
+The `timelineWindowing` experiment is on by default. When enabled, long
 timelines and large expanded timeline details retain stable height-preserving
 wrappers while mounting only rows near their active scrollport. Toggle it with
 `bb settings experiment timelineWindowing <true|false>`.
@@ -932,7 +931,7 @@ machines. Toggle it with `bb settings experiment multiMachinePicker
 ## Thread Timeline Window
 
 Timeline pages select conversation groups using user-message anchors. The
-`BB_FF_TIMELINE_WINDOW_EVENT_BUDGET` setting (default 1500) guides the number
+`ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET` setting (default 1500) guides the number
 of groups selected and limits the number of content leaves returned. Grouping
 loads complete selected turns, their delegation descendants, and lifecycle
 context. The setting is not a hard limit on query bytes, event count, or CPU:
@@ -962,7 +961,7 @@ operator setting, not an app preference.
 Timeline builds slower than 150ms log `Thread timeline build blocked the event
 loop` with a per-stage breakdown, and event-loop stalls over 500ms log `Event
 loop stalled`. Both log at `info`, so they are visible in `~/.bb/logs/` without
-raising `BB_LOG_LEVEL`.
+raising `ROOM_LOG_LEVEL`.
 
 ## Plugins
 
@@ -975,8 +974,9 @@ Plugin state lives under the data dir:
 ```
 <dataDir>/plugins/<id>/data.db     Per-plugin SQLite database
 <dataDir>/plugins/<id>/secrets/    Secret settings and the plugin HTTP token
-<dataDir>/plugins/<id>/logs/       bb.log output (plugin.log, JSONL, rotated
-                                   at 5MB; read with `bb plugin logs <id>`)
+<dataDir>/plugins/<id>/logs/       bb.log output and handler failures (plugin.log,
+                                   JSONL, rotated at 5MB; the same failure at most
+                                   once a minute; read with `bb plugin logs <id>`)
 <dataDir>/plugins/git/, npm/       Managed installs for git:/npm: sources
 <dataDir>/marketplaces/staging/    Throwaway checkouts a git: marketplace
                                    refresh reads its manifest from, deleted
@@ -997,7 +997,7 @@ path installs remain available directly through `bb plugin install ./path` or
 Marketplace catalogs and their validated icon bytes live in the bb database,
 not on disk. `bb marketplace add|list|refresh|remove` and Settings → Plugin
 marketplaces manage them; the reserved `bb-community` marketplace comes from
-`BB_MARKETPLACE_URL` and cannot be added or removed. Adding a marketplace
+`ROOM_MARKETPLACE_URL` and cannot be added or removed. Adding a marketplace
 installs nothing, and removing one keeps its installed plugins as direct
 installs.
 
@@ -1083,8 +1083,8 @@ bb plugin config provider-retry set maximumWait "24 hours"
 A pending retry is a queued row on the thread, not an in-process timer, so it
 survives a restart and shows its reason and time on the queue card above the
 composer — the one surface that narrates the wait. Inspect them with
-`bb provider-retry status`, cancel one on that card or with
-`bb provider-retry cancel <thread-id>` (stopping the thread also cancels it), or run
+`bb provider-retry status`, cancel one on that card, cancel all of a thread's with
+`bb provider-retry cancel <thread-id>` (stopping the thread also cancels them), or run
 `bb provider-retry retry <thread-id>` to send it now instead of waiting. Limits
 that do not reset on a clock — credit and spend-control exhaustion — schedule
 nothing, because waiting does not fix them.
@@ -1169,7 +1169,7 @@ npx bb-app --data-dir ~/.bb-test --server-port 48886 --host-daemon-port 48887
 ```
 
 The server listens on `127.0.0.1` by default. Set
-`--server-bind-host 0.0.0.0` (or `BB_SERVER_BIND_HOST=0.0.0.0`) only when a
+`--server-bind-host 0.0.0.0` (or `ROOM_SERVER_BIND_HOST=0.0.0.0`) only when a
 trusted network boundary must reach the listener directly. The public API is
 unauthenticated and permits command execution and file reads, so never expose a
 wildcard-bound server to an untrusted network. The only accepted bind hosts are
@@ -1217,12 +1217,12 @@ described above.
 The standard [dotenv-cli](https://github.com/entropitor/dotenv-cli) cascade
 applies to source development. `pnpm dev` loads `.env`, `.env.local`,
 `.env.development`, and `.env.development.local`, then overrides the instance
-selectors (`BB_DATA_DIR`, server URL/port, host-daemon local API port, and Vite
+selectors (`ROOM_DATA_DIR`, server URL/port, host-daemon local API port, and Vite
 port) with deterministic values derived from the checkout path. The SQLite
-database path is always derived from `BB_DATA_DIR`. Both the main server and
-Vite app bind to loopback by default; an explicit `BB_DEV_APP_HOST` still
-overrides the Vite listener. Remote HTTP dev via `BB_DEV_APP_HOST` also requires
-`BB_SERVER_BIND_HOST=0.0.0.0` for realtime updates; the Tailscale Serve HTTPS
+database path is always derived from `ROOM_DATA_DIR`. Both the main server and
+Vite app bind to loopback by default; an explicit `ROOM_DEV_APP_HOST` still
+overrides the Vite listener. Remote HTTP dev via `ROOM_DEV_APP_HOST` also requires
+`ROOM_SERVER_BIND_HOST=0.0.0.0` for realtime updates; the Tailscale Serve HTTPS
 path avoids this because WebSocket traffic goes through the Vite proxy.
 `pnpm start:worktree` loads the same development dotenv cascade and uses the
 same checkout-specific data directory, server port, and host-daemon port. It
@@ -1248,7 +1248,7 @@ port with a trusted network boundary such as Tailscale and a host firewall.
 Production startup from source uses the same launcher policy as the packaged
 app while reading build outputs directly from `apps/app`, `apps/server`, and
 `apps/host-daemon`. `pnpm start:host-daemon` continues to run the packaged
-`packages/bb-app/dist/bb-app.js host-daemon` entrypoint. Source-only scripts do
+`packages/room-runtime/dist/bb-app.js host-daemon` entrypoint. Source-only scripts do
 not own production ports or data-dir defaults.
 
 Source checkout commands such as `pnpm bb`, `pnpm bb:dev`, and `pnpm reset`
@@ -1258,7 +1258,7 @@ intended mode so ambient shell state does not silently retarget bb.
 Use `pnpm reset` or `pnpm reset:dev` to clear a data directory. These only
 remove bb-managed state, not provider credentials.
 
-`BB_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in the host daemon's environment turns
+`ROOM_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in the host daemon's environment turns
 on bridge record mode: every provider bridge writes the lines that cross its
 runtime and provider wires as NDJSON under `<dir>/<providerId>/<threadId>/`.
 It is a development and diagnostics knob, off by default, and never reaches a
@@ -1302,10 +1302,10 @@ Machines settings expose **Server URL reachable by machines** (`machineServerUrl
 and **Default machine access** (`defaultMachineAccess`). The URL must be HTTP
 or HTTPS without embedded credentials. A non-loopback `http://` URL would send
 machine keys unencrypted, so adding a machine fails unless the server's
-`env.json` sets `BB_ALLOW_INSECURE_SERVER_URL=1` (trusted networks only). Its
+`env.json` sets `ROOM_ALLOW_INSECURE_SERVER_URL=1` (trusted networks only). Its
 install commands then pass the opt-in on, and the machine saves it in its own
 `env.json`. An unset URL falls back to
-`BB_EXTERNAL_URL`. The URL input appears when Manual is selected. An unset access provider selects
+`ROOM_EXTERNAL_URL`. The URL input appears when Manual is selected. An unset access provider selects
 bb connect, even when unpaired; Machines settings links to its setup. Choose
 Manual (`direct`) explicitly to use your own URL. An explicit provider must
 be installed and available. Configure these with `bb settings general
@@ -1321,12 +1321,12 @@ credentials and cover enrollment, HTTP, WebSocket, and runtime proxy requests.
 Direct grants omit headers. Legacy `machineCredential` configuration is translated
 into the corresponding request header when loading an existing machine.
 
-For machine enrollment, `BB_DATA_DIR` selects isolated machine state instead of
-`~/.bb-machines/<server-host>`. `bb machine enroll` refuses the default `~/.bb`
+For machine enrollment, `ROOM_DATA_DIR` selects isolated machine state instead of
+`~/.cloudroom-machines/<server-host>`. `bb machine enroll` refuses the default `~/.bb`
 directory and a conflicting host or server identity. Local `bb machine
-start|stop|uninstall --host-id <id>` treats `BB_DATA_DIR` (or `--data-dir`) as an
+start|stop|uninstall --host-id <id>` treats `ROOM_DATA_DIR` (or `--data-dir`) as an
 ownership assertion, not permission to act on arbitrary files: lifecycle commands
-require a canonical installer-owned directory under `~/.bb-machines` and verify
+require a canonical installer-owned directory under `~/.cloudroom-machines` and verify
 identity and service/process ownership. Optional `--server-url` asserts the server.
 Without an explicit directory, lifecycle commands locate the unique matching host.
 
@@ -1416,5 +1416,5 @@ Usage telemetry can be disabled in Settings → General → Privacy & diagnostic
 or with `room-cli settings general telemetryEnabled false`. The saved server-wide preference
 takes effect immediately and persists across restarts. SDK callers can use
 `system.updateGeneralSettings` with `telemetryEnabled`. `CLOUDROOM_TELEMETRY=false`,
-`BB_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
+`ROOM_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
 preference is enabled. Details: https://cloudroom.dev/privacy.

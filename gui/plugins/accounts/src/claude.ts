@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { PluginClaudeSetupTokenRun } from "@get-bb/plugin-sdk";
+import type {
+  PluginClaudeSetupTokenRun,
+  PluginTurnFailedEvent,
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   execPortableFile,
@@ -15,21 +18,148 @@ import {
 } from "@cloudroom/process-utils";
 import {
   createBrowserOpener,
+  diagnoseClaudeExit,
   NO_TERMINAL,
   readClaudeToken,
   readOpenedUrl,
   spawnInTerminal,
+  summarizeClaudeOutput,
+  type ClaudeExitCode,
 } from "@cloudroom/process-utils/claude-token";
 import type { UsageWindow } from "./contract.js";
 import { readLogin } from "./profile.js";
-import { readReset, SignInAgainError, type Secret } from "./tokens.js";
+import { readReset, SignInAgainError } from "./tokens.js";
 
 const YEAR_MS = 365 * 24 * 60 * 60_000;
-const LIMITS = "anthropic-ratelimit-unified";
 const windows = process.platform === "win32";
+const USAGE_THROTTLE_MIN_MS = 15_000;
+const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
+const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
+const FALLBACK_CLAUDE_VERSION = "2.1.280";
 
 // The same lookup as Harness detection, so every install it finds (~/.npm-global/bin, #1686) works here too.
-const claudeBinary = () => findCliExecutable("claude");
+export const claudeBinary = () => findCliExecutable("claude");
+
+const cliVersionCacheSchema = z.object({
+  command: z.string().min(1),
+  mtimeMs: z.number().finite(),
+  version: z.string().min(1),
+});
+const usageThrottleSchema = z.object({
+  tokenHash: z.string().min(1),
+  until: z.number().finite(),
+  streak: z.number().int().positive(),
+});
+type UsageThrottleState = z.infer<typeof usageThrottleSchema>;
+
+export class ClaudeThrottledError extends Error {}
+
+let cachedClaudeUserAgent: {
+  binary: string;
+  mtimeMs: number | undefined;
+  value: string;
+} | null = null;
+
+function uidSuffix(): string {
+  const uid = process.getuid?.();
+  return uid === undefined ? "" : `-${uid}`;
+}
+
+function cliVersionCachePath(): string {
+  return path.join(os.tmpdir(), `cloudroom-claude-cli-version${uidSuffix()}.json`);
+}
+
+function throttleFilePath(tokenHash: string): string {
+  return path.join(
+    os.tmpdir(),
+    `cloudroom-claude-usage-throttle${uidSuffix()}-${tokenHash.slice(0, 16)}.json`,
+  );
+}
+
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function formatClaudeUserAgent(version: string | null): string {
+  return `claude-cli/${version ?? FALLBACK_CLAUDE_VERSION} (external, cli)`;
+}
+
+async function readUsageThrottle(tokenHash: string): Promise<UsageThrottleState | null> {
+  try {
+    const raw = await fs.readFile(throttleFilePath(tokenHash), "utf8");
+    const parsed = usageThrottleSchema.safeParse(JSON.parse(raw));
+    if (parsed.success && parsed.data.tokenHash === tokenHash) return parsed.data;
+  } catch {}
+  return null;
+}
+
+async function writeUsageThrottle(next: UsageThrottleState): Promise<void> {
+  const target = throttleFilePath(next.tokenHash);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(next), { mode: 0o600 });
+    await fs.rename(tmp, target);
+  } catch {
+    await fs.unlink(tmp).catch(() => {});
+  }
+}
+
+async function clearUsageThrottle(tokenHash: string): Promise<void> {
+  await fs.unlink(throttleFilePath(tokenHash)).catch(() => {});
+}
+
+async function claudeUserAgent(): Promise<string> {
+  const binary = claudeBinary();
+  if (!binary) return formatClaudeUserAgent(null);
+  const mtimeMs = (await fs.stat(binary).catch(() => null))?.mtimeMs;
+  if (
+    cachedClaudeUserAgent?.binary === binary &&
+    cachedClaudeUserAgent.mtimeMs === mtimeMs
+  ) {
+    return cachedClaudeUserAgent.value;
+  }
+  if (mtimeMs !== undefined) {
+    try {
+      const raw = await fs.readFile(cliVersionCachePath(), "utf8");
+      const parsed = cliVersionCacheSchema.safeParse(JSON.parse(raw));
+      if (
+        parsed.success &&
+        parsed.data.command === binary &&
+        parsed.data.mtimeMs === mtimeMs
+      ) {
+        const value = formatClaudeUserAgent(parsed.data.version);
+        cachedClaudeUserAgent = { binary, mtimeMs, value };
+        return value;
+      }
+    } catch {}
+  }
+  const version = await execClaude(binary, ["--version"])
+    .then(({ stdout }) => /\b(\d+\.\d+\.\d+)\b/.exec(stdout)?.[1] ?? null)
+    .catch(() => null);
+  const value = formatClaudeUserAgent(version);
+  if (version) {
+    cachedClaudeUserAgent = { binary, mtimeMs, value };
+    if (mtimeMs !== undefined) {
+      await fs
+        .writeFile(
+          cliVersionCachePath(),
+          JSON.stringify({ command: binary, mtimeMs, version }),
+          { mode: 0o600 },
+        )
+        .catch(() => {});
+    }
+  }
+  return value;
+}
+
+function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.min(USAGE_THROTTLE_MAX_MS, Math.max(USAGE_THROTTLE_MIN_MS, ms));
+}
 
 // A stray token or API key would win over the account's own login. No profile means the Mac's own login.
 export function profileEnv(profile?: string): NodeJS.ProcessEnv {
@@ -44,62 +174,149 @@ export function profileEnv(profile?: string): NodeJS.ProcessEnv {
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_SUBSCRIPTION_TYPE",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDECODE",
   ])
     delete env[key];
   return env;
 }
 
+function withoutClaudeCode(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  delete env.CLAUDECODE;
+  return env;
+}
+
+export class ClaudeSignInError extends Error {
+  constructor(
+    message: string,
+    readonly telemetryCode: ClaudeExitCode,
+    readonly openedUrl: boolean,
+    readonly detail: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+const URL_TIMEOUT_MS = 15_000;
+const URL_POLL_MS = 250;
+const NO_SIGN_IN_PAGE = "Claude did not open its sign-in page.";
+
 interface Run {
   url: string | null;
   result: string | null;
   error: string | null;
+  code: ClaudeExitCode | null;
+  detail: string | null;
+  checkUrl?: () => void;
   stop: () => void;
 }
 
-function windowsLogin(binary: string, profile: string, dataDir: string): Run {
+interface LoginSession {
+  run: Run;
+  stopped: boolean;
+}
+
+// Safe single-token email for `claude auth login --email`: skips whitespace, control chars, and leading dashes.
+const loginEmail = (email?: string | null) => {
+  const trimmed = email?.trim();
+  return trimmed && /^[^\s\x00-\x1f-][^\s\x00-\x1f]*@[^\s\x00-\x1f]+$/.test(trimmed)
+    ? trimmed
+    : undefined;
+};
+
+function windowsLogin(
+  binary: string,
+  profile: string,
+  dataDir: string,
+  options: {
+    email?: string;
+    urlTimeoutMs: number;
+    onWarn: (message: string) => void;
+    onSettled?: (run: Run) => void;
+  },
+): Run {
   const { dir, browser } = createBrowserOpener(dataDir);
+  const urlFile = path.join(dir, "open.url");
   const child = spawnPortableProcess({
     command: binary,
-    args: ["auth", "login", "--claudeai"],
+    args: ["auth", "login", "--claudeai", ...(options.email ? ["--email", options.email] : [])],
+    cwd: os.homedir(),
     env: { ...profileEnv(profile), BROWSER: browser },
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
-  const run: Run = { url: null, result: null, error: null, stop: () => {} };
+  const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
   let done = false;
-  const finish = (error: string | null) => {
-    if (run.result === null) run.error ??= error;
+  let output = "";
+  const finish = (
+    error: string | null,
+    code: ClaudeExitCode | null = null,
+    detail: string | null = null,
+  ) => {
+    if (run.result === null && run.error === null && error !== null) {
+      run.error = error;
+      run.code = code;
+      run.detail = detail;
+    }
     if (done) return;
     done = true;
     clearTimeout(timer);
+    clearTimeout(urlTimer);
     clearInterval(poll);
     void killPortableProcess(child, "SIGKILL").finally(() =>
       rmSync(dir, { recursive: true, force: true }),
     );
+    options.onSettled?.(run);
   };
   run.stop = () => finish("Claude sign-in was cancelled.");
   const timer = setTimeout(
     () => finish("Claude sign-in timed out. Try again."),
     10 * 60_000,
   );
-  const poll = setInterval(() => {
-    run.url ??= readOpenedUrl(dir);
-  }, 250);
-  let output = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
+  const checkUrl = () => {
+    if (run.url !== null) return true;
+    const found = readOpenedUrl(dir);
+    if (!found) return false;
+    run.url = found;
+    clearTimeout(urlTimer);
+    clearInterval(poll);
+    return true;
+  };
+  run.checkUrl = () => {
+    if (!done) checkUrl();
+  };
+  const poll = setInterval(checkUrl, URL_POLL_MS);
+  const urlTimer = setTimeout(() => {
+    if (done || checkUrl() || run.result !== null || run.error !== null) return;
+    const opener = existsSync(urlFile) ? "unparsed" : "missing";
+    const summary = summarizeClaudeOutput(output);
+    options.onWarn(
+      `Claude sign-in did not open a URL within ${Math.round(options.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=login, opener=${opener}): ${summary ?? "<no output>"}`,
+    );
+    finish(NO_SIGN_IN_PAGE);
+  }, options.urlTimeoutMs);
+  const append = (chunk: Buffer) => {
     output = (output + chunk.toString()).slice(-65536);
-  });
+  };
+  child.stdout?.on("data", append);
+  child.stderr?.on("data", append);
   child.on("error", () => finish("Could not start Claude Code."));
-  child.on("close", (code) => {
-    if (code === 0 || output.includes("Login successful"))
+  child.on("close", (exitCode) => {
+    if (!done) checkUrl();
+    if (exitCode === 0 || output.includes("Login successful"))
       run.result ??= profile;
-    finish("Claude sign-in did not finish. Try again.");
+    if (run.result === null && run.error === null) {
+      const diagnosis = diagnoseClaudeExit(output);
+      finish(diagnosis.message, diagnosis.code, diagnosis.detail);
+      return;
+    }
+    finish(null);
   });
   return run;
 }
 
 export class ClaudeLogin {
-  private readonly runs = new Map<string, Run>();
+  private readonly runs = new Map<string, LoginSession>();
 
   /** `dataDir` holds the sign-in opener: Claude runs it outside any sandbox, so it never goes in the OS temp folder. */
   constructor(
@@ -107,11 +324,36 @@ export class ClaudeLogin {
     private readonly setupToken: () =>
       | PluginClaudeSetupTokenRun
       | undefined = () => undefined,
+    private readonly onWarn: (message: string) => void = () => {},
+    private readonly urlTimeoutMs: number = URL_TIMEOUT_MS,
   ) {}
 
   private windowsToken(): Run {
     const token = this.setupToken();
     if (!token) throw new Error("Update Cloudroom, then try again.");
+    let timedOut: string | null = null;
+    let done = false;
+    const clearTimers = () => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      clearTimeout(urlTimer);
+    };
+    const poll = setInterval(() => {
+      if (token.url || token.token || token.error) clearTimers();
+    }, URL_POLL_MS);
+    const urlTimer = setTimeout(() => {
+      if (done || token.url || token.token || token.error) {
+        clearTimers();
+        return;
+      }
+      timedOut = NO_SIGN_IN_PAGE;
+      clearTimers();
+      this.onWarn(
+        `Claude sign-in did not open a URL within ${Math.round(this.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=token)`,
+      );
+      token.stop();
+    }, this.urlTimeoutMs);
     return {
       get url() {
         return token.url;
@@ -120,45 +362,43 @@ export class ClaudeLogin {
         return token.token;
       },
       get error() {
-        return token.error;
+        return timedOut ?? token.error;
       },
-      stop: () => token.stop(),
+      code: null,
+      detail: null,
+      stop: () => {
+        clearTimers();
+        token.stop();
+      },
     };
   }
 
-  private async startWindows(
+  private launch(
     binary: string,
-    profile?: string,
-  ): Promise<{ sessionId: string; authorizeUrl: string }> {
-    const run = profile
-      ? windowsLogin(binary, profile, this.dataDir)
-      : this.windowsToken();
-    const sessionId = randomUUID();
-    this.runs.set(sessionId, run);
-    for (
-      let waited = 0;
-      !run.url && !run.error && waited < 15_000;
-      waited += 250
-    )
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    if (run.url) return { sessionId, authorizeUrl: run.url };
-    const error = run.error ?? "Claude did not open its sign-in page.";
-    run.stop();
-    this.runs.delete(sessionId);
-    throw new Error(error);
-  }
-
-  async start(
-    profile?: string,
-  ): Promise<{ sessionId: string; authorizeUrl: string }> {
-    const binary = claudeBinary();
-    if (!binary)
-      throw new Error("Install Claude Code on this computer, then try again.");
-    if (windows) return this.startWindows(binary, profile);
+    profile: string | undefined,
+    email: string | undefined,
+    onSettled?: (run: Run) => void,
+  ): Run {
+    if (windows) {
+      return profile
+        ? windowsLogin(binary, profile, this.dataDir, {
+            email,
+            urlTimeoutMs: this.urlTimeoutMs,
+            onWarn: this.onWarn,
+            onSettled,
+          })
+        : this.windowsToken();
+    }
     const { dir, browser } = createBrowserOpener(this.dataDir);
-    const command = `stty cols 1000; exec "$CLAUDE_BIN" ${profile ? "auth login --claudeai" : "setup-token"}`;
+    const urlFile = `${browser}.url`;
+    const command = profile
+      ? email
+        ? 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai --email "$CLAUDE_LOGIN_EMAIL"'
+        : 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai'
+      : 'stty cols 1000; exec "$CLAUDE_BIN" setup-token';
     const child = spawnInTerminal(command, {
-      ...(profile ? profileEnv(profile) : process.env),
+      ...(profile ? profileEnv(profile) : withoutClaudeCode(process.env)),
+      ...(email ? { CLAUDE_LOGIN_EMAIL: email } : {}),
       CLAUDE_BIN: binary,
       BROWSER: browser,
     });
@@ -166,24 +406,67 @@ export class ClaudeLogin {
       rmSync(dir, { recursive: true, force: true });
       throw new Error(NO_TERMINAL);
     }
-    const sessionId = randomUUID();
-    const run: Run = { url: null, result: null, error: null, stop: () => {} };
-    const finish = (error: string | null) => {
-      if (run.result === null) run.error ??= error;
+    const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
+    let done = false;
+    let output = "";
+    let signedIn = false;
+    const finish = (
+      error: string | null,
+      code: ClaudeExitCode | null = null,
+      detail: string | null = null,
+    ) => {
+      if (run.result === null && run.error === null && error !== null) {
+        run.error = error;
+        run.code = code;
+        run.detail = detail;
+      }
+      if (done) return;
+      done = true;
       clearTimeout(timer);
-      try {
-        process.kill(-child.pid!);
-      } catch {}
+      clearTimeout(urlTimer);
+      clearInterval(poll);
+      child.stdin?.destroy();
+      if (child.pid && child.pid > 0) {
+        try {
+          process.kill(-child.pid);
+        } catch {}
+      }
       rmSync(dir, { recursive: true, force: true });
+      onSettled?.(run);
     };
     run.stop = () => finish("Claude sign-in was cancelled.");
     const timer = setTimeout(
       () => finish("Claude sign-in timed out. Try again."),
       10 * 60_000,
     );
-    let output = "";
-    let signedIn = false;
+    const checkUrl = () => {
+      if (run.url !== null) return true;
+      try {
+        const found = readFileSync(urlFile, "utf8").trim() || null;
+        if (!found) return false;
+        run.url = found;
+        clearTimeout(urlTimer);
+        clearInterval(poll);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    run.checkUrl = () => {
+      if (!done) checkUrl();
+    };
+    const poll = setInterval(checkUrl, URL_POLL_MS);
+    const urlTimer = setTimeout(() => {
+      if (done || checkUrl() || run.result !== null || run.error !== null) return;
+      const opener = existsSync(urlFile) ? "unparsed" : "missing";
+      const summary = summarizeClaudeOutput(output);
+      this.onWarn(
+        `Claude sign-in did not open a URL within ${Math.round(this.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=${profile ? "login" : "token"}, opener=${opener}): ${summary ?? "<no output>"}`,
+      );
+      finish(NO_SIGN_IN_PAGE);
+    }, this.urlTimeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
+      if (done) return;
       output = (output + chunk.toString()).slice(-65536);
       if (profile) {
         signedIn ||= output.includes("Login successful");
@@ -197,39 +480,85 @@ export class ClaudeLogin {
     });
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
+      if (done) return;
+      checkUrl();
       if (profile && signedIn) run.result ??= profile;
-      finish("Claude sign-in did not finish. Try again.");
+      if (run.result === null && run.error === null) {
+        const diagnosis = diagnoseClaudeExit(output);
+        finish(diagnosis.message, diagnosis.code, diagnosis.detail);
+        return;
+      }
+      finish(null);
     });
-    this.runs.set(sessionId, run);
-    for (
-      let waited = 0;
-      !run.url && !run.error && waited < 15_000;
-      waited += 250
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      try {
-        run.url = readFileSync(`${browser}.url`, "utf8").trim() || null;
-      } catch {}
-    }
-    if (!run.url) {
-      run.stop();
-      throw new Error(run.error ?? "Claude did not open its sign-in page.");
-    }
-    return { sessionId, authorizeUrl: run.url };
+    return run;
   }
 
-  poll(sessionId: string): string | null {
-    const run = this.runs.get(sessionId);
-    if (!run) throw new Error("This sign-in expired. Start again.");
+  /** Starts Claude sign-in without waiting for its browser link; `poll()` delivers the link once Claude opens it. */
+  start(
+    profile?: string,
+    email?: string | null,
+  ): { sessionId: string; authorizeUrl: string | null } {
+    const binary = claudeBinary();
+    if (!binary)
+      throw new Error("Install Claude Code on this computer, then try again.");
+    const hint = profile ? loginEmail(email) : undefined;
+    const sessionId = randomUUID();
+    const logEarlyExit = (run: Run) => {
+      if (!run.url && run.code && run.detail)
+        this.onWarn(`Claude sign-in exited before opening a URL (${run.code}): ${run.detail}`);
+    };
+    const session: LoginSession = {
+      run: undefined as unknown as Run,
+      stopped: false,
+    };
+    const onFirstSettled = (run: Run) => {
+      if (session.stopped || session.run !== run) return;
+      // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
+      if (hint && !run.url && run.code && run.result === null) {
+        try {
+          session.run = this.launch(binary, profile, undefined, logEarlyExit);
+          return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          session.run = { url: null, result: null, error: message, code: null, detail: null, stop: () => {} };
+          return;
+        }
+      }
+      logEarlyExit(run);
+    };
+    session.run = this.launch(binary, profile, hint, hint ? onFirstSettled : logEarlyExit);
+    this.runs.set(sessionId, session);
+    return { sessionId, authorizeUrl: session.run.url };
+  }
+
+  poll(sessionId: string): { result: string | null; url: string | null } {
+    const session = this.runs.get(sessionId);
+    if (!session) throw new Error("This sign-in expired. Start again.");
+    const { run } = session;
+    run.checkUrl?.();
     if (run.result) {
       this.runs.delete(sessionId);
-      return run.result;
+      return { result: run.result, url: run.url };
     }
     if (run.error) {
       this.runs.delete(sessionId);
-      throw new Error(run.error);
+      throw run.code
+        ? new ClaudeSignInError(run.error, run.code, Boolean(run.url), run.detail)
+        : new Error(run.error);
     }
-    return null;
+    return { result: null, url: run.url };
+  }
+
+  stop(sessionId: string): void {
+    const session = this.runs.get(sessionId);
+    if (!session) return;
+    session.stopped = true;
+    this.runs.delete(sessionId);
+    session.run.stop();
+  }
+
+  stopAll(): void {
+    for (const sessionId of [...this.runs.keys()]) this.stop(sessionId);
   }
 }
 
@@ -257,6 +586,104 @@ export function claudeWindowKey(window: UsageWindow): string | undefined {
   if (window.label === "Five-hour limit") return "five_hour";
   if (window.label === "Weekly limit") return "seven_day";
   return undefined;
+}
+
+/** Converts a live `rate_limit_event` snapshot from a real Claude turn into `ClaudeUsage` (no API ping). */
+export function rateLimitsToClaudeUsage(
+  rateLimits: NonNullable<PluginTurnFailedEvent["rateLimits"]>,
+): ClaudeUsage | null {
+  if (rateLimits.providerId !== "claude-code") return null;
+  const windows: UsageWindow[] = [];
+  const allowedWindows: string[] = [];
+  let includedPercent: number | undefined;
+  const addWindow = (label: string, usedPercent: number, resetsAt: number | null, model?: string) => {
+    if (windows.some((window) => window.label === label)) return;
+    windows.push({
+      label,
+      usedPercent: Math.min(100, Math.max(0, usedPercent)),
+      resetsAt,
+      ...(model ? { model } : {}),
+    });
+  };
+  for (const win of rateLimits.windows) {
+    if (
+      win.providerKey &&
+      (win.status === "allowed" || win.status === "warning") &&
+      !allowedWindows.includes(win.providerKey)
+    ) {
+      allowedWindows.push(win.providerKey);
+    }
+    if (win.usedPercent === undefined) continue;
+    if (win.providerKey === "five_hour") {
+      addWindow("Five-hour limit", win.usedPercent, win.resetsAtMs);
+    } else if (win.providerKey === "seven_day") {
+      addWindow("Weekly limit", win.usedPercent, win.resetsAtMs);
+    } else if (win.providerKey === "seven_day_overage_included") {
+      includedPercent = win.usedPercent;
+    } else if (win.model) {
+      const label =
+        win.label ?? `Weekly · ${win.model.charAt(0).toUpperCase()}${win.model.slice(1)}`;
+      addWindow(label, win.usedPercent, win.resetsAtMs, win.model);
+    }
+  }
+  const overageAllowed =
+    rateLimits.overageStatus === "allowed" ||
+    rateLimits.overageStatus === "warning";
+  if (overageAllowed && !allowedWindows.includes("overage")) {
+    allowedWindows.push("overage");
+  }
+  if (windows.length === 0 && allowedWindows.length === 0 && includedPercent === undefined) {
+    return null;
+  }
+  const rejected = rateLimits.status === "blocked";
+  const credits =
+    rateLimits.isUsingOverage === true ||
+    (overageAllowed &&
+      (rejected || windows.some((window) => window.usedPercent >= 100)));
+  return {
+    windows,
+    credits: credits ? { detail: null } : null,
+    allowedWindows,
+    ...(includedPercent !== undefined ? { includedPercent } : {}),
+    ...(rejected || credits ? { unconfirmed: true as const } : {}),
+  };
+}
+
+/** Merges live turn windows into saved account windows without wiping per-model bars or letting older frames overwrite newer ones. */
+export function mergeClaudeTurnWindows(
+  previous: readonly UsageWindow[],
+  incoming: readonly UsageWindow[],
+  observedAtMs: number,
+  now = Date.now(),
+): UsageWindow[] {
+  const byLabel = new Map<string, UsageWindow>();
+  for (const window of previous) {
+    if (window.resetsAt !== null && window.resetsAt <= now) continue;
+    byLabel.set(window.label, window);
+  }
+  for (const next of incoming) {
+    if (next.resetsAt !== null && next.resetsAt <= now) continue;
+    const prev = byLabel.get(next.label);
+    if (prev) {
+      // Ignore a frame from an earlier reset window or an older parallel turn.
+      if (
+        prev.resetsAt !== null &&
+        next.resetsAt !== null &&
+        prev.resetsAt - next.resetsAt > 1_000
+      ) {
+        continue;
+      }
+      const sameWindow =
+        prev.resetsAt === null ||
+        next.resetsAt === null ||
+        Math.abs(prev.resetsAt - next.resetsAt) <= 1_000;
+      if (sameWindow && observedAtMs < (prev.checkedAt ?? 0)) {
+        continue;
+      }
+    }
+    byLabel.set(next.label, { ...next, checkedAt: observedAtMs });
+  }
+  return [...byLabel.values()];
 }
 
 const usageWindowSchema = z
@@ -302,19 +729,23 @@ const loginSchema = z.object({
     expiresAt: z.number().nullish(),
     refreshToken: z.string().nullish().catch(null),
     refreshTokenExpiresAt: z.number().nullish().catch(null),
+    scopes: z.array(z.string()).nullish().catch(null),
   }),
 });
 
-// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, or its access token has
-// expired and Claude Code renews it on the account's next turn (#1206). False when Claude Code can't use or renew it:
-// its tokens saved as "", or both expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
+// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, lacks the `user:profile`
+// scope these reads need (a long-lived setup token, #4667), or its access token has expired and Claude Code renews it
+// on the account's next turn (#1206). False when Claude Code can't use or renew it: its tokens saved as "", or both
+// expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
 async function profileToken(profile?: string): Promise<string | null | false> {
   const login = loginSchema.safeParse(await readLogin(profile)).data?.claudeAiOauth;
   if (!login) return null;
   if (!login.accessToken || login.refreshToken === "") return false;
   const now = Date.now();
   if (login.expiresAt == null || now < login.expiresAt)
-    return login.accessToken;
+    return login.scopes && !login.scopes.includes("user:profile")
+      ? null
+      : login.accessToken;
   return login.refreshToken &&
     (login.refreshTokenExpiresAt == null || now < login.refreshTokenExpiresAt)
     ? null
@@ -328,19 +759,36 @@ export async function profileUsage(profile?: string): Promise<ClaudeUsage | null
   const token = await profileToken(profile);
   if (token === false) return { windows: [], credits: null, loginEnded: true };
   if (!token) return null;
+  const tokenHash = hashToken(token);
+  const throttled = await readUsageThrottle(tokenHash);
+  if (throttled && Date.now() < throttled.until) {
+    throw new ClaudeThrottledError("Claude usage failed (HTTP 429).");
+  }
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/json",
       "anthropic-beta": "oauth-2025-04-20",
-      "user-agent": "claude-code/2.1.0",
+      "user-agent": await claudeUserAgent(),
     },
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
     await response.body?.cancel();
     if (response.status === 401 || response.status === 403) return null;
+    if (response.status === 429) {
+      const now = Date.now();
+      const streak = (throttled?.streak ?? 0) + 1;
+      const retryAfterMs =
+        parseRetryAfterMs(response.headers?.get?.("retry-after"), now) ??
+        Math.min(USAGE_THROTTLE_BASE_MS * 2 ** (streak - 1), USAGE_THROTTLE_MAX_MS);
+      await writeUsageThrottle({ tokenHash, until: now + retryAfterMs, streak });
+      throw new ClaudeThrottledError("Claude usage failed (HTTP 429).");
+    }
     throw new Error(`Claude usage failed (HTTP ${response.status}).`);
+  }
+  if (throttled !== null) {
+    await clearUsageThrottle(tokenHash);
   }
   const usage = usageSchema.parse(await response.json());
   const hasWindows = "five_hour" in usage || "seven_day" in usage || Array.isArray(usage.limits);
@@ -444,7 +892,7 @@ export async function profilePlan(
       authorization: `Bearer ${token}`,
       accept: "application/json",
       "anthropic-beta": "oauth-2025-04-20",
-      "user-agent": "claude-code/2.1.0",
+      "user-agent": await claudeUserAgent(),
     },
     signal: AbortSignal.timeout(15_000),
   });
@@ -466,98 +914,64 @@ export async function profilePlan(
   return { plan, tier, org: organization.uuid ?? null };
 }
 
-// One-year setup tokens can't read /api/oauth/usage (it needs user:profile),
-// but every Claude reply carries the account's limits in its headers, even a 429.
-// OAuth replies need the Claude Code system prompt, or Anthropic answers 429.
-// An account with a full login (`profile`) reads /api/oauth/usage first.
-// A short error there keeps the last bars (`previous`): this check would drop each model's row.
-// A full login Claude Code can't renew still gets this check's bars, with `loginEnded`.
+// Full logins (`profile`) read /api/oauth/usage (including per-model limits like Fable).
+// Setup-token-only logins (no `profile`) and expired full logins never send fake /v1/messages pings:
+// their bars update passively from real turns (`rate_limit_event`) and keep saved bars in between.
 export async function claudeUsage(
-  secret: Secret,
   profile?: string,
   previous?: ClaudeUsage,
-): Promise<ClaudeUsage> {
-  const full: ClaudeUsage | null = profile
-    ? await profileUsage(profile).catch(() =>
-        previous ? { windows: previous.windows, credits: previous.credits, unconfirmed: true as const } : null,
-      )
-    : null;
-  if (full && !full.loginEnded) return full;
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${secret.accessToken}`,
-      "anthropic-beta": "oauth-2025-04-20",
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "claude-haiku-5-5",
-      max_tokens: 1,
-      system: "You are Claude Code, Anthropic's official CLI for Claude.",
-      messages: [{ role: "user", content: "hi" }],
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  await response.body?.cancel();
-  if (response.status === 401)
-    throw new SignInAgainError("Claude rejected this login. Sign in again.");
-  const windows = (
-    [
-      ["Five-hour limit", "5h"],
-      ["Weekly limit", "7d"],
-    ] as const
-  ).flatMap(([label, key]) => {
-    const used = response.headers.get(`${LIMITS}-${key}-utilization`);
-    if (!used?.trim() || !Number.isFinite(Number(used))) return [];
-    return [
-      {
-        label,
-        usedPercent: Number(used) * 100,
-        resetsAt: readReset(response.headers.get(`${LIMITS}-${key}-reset`)),
-      },
-    ];
-  });
-  const overage = response.headers.get(`${LIMITS}-overage-status`);
-  const allowedWindows = response.ok
-    ? (
-        [
-          ["five_hour", "5h"],
-          ["seven_day", "7d"],
-          ["seven_day_overage_included", "7d_oi"],
-          ["overage", "overage"],
-        ] as const
-      ).flatMap(([windowKey, header]) => {
-        const status = response.headers.get(`${LIMITS}-${header}-status`);
-        return status === "allowed" || status === "allowed_warning" ? [windowKey] : [];
-      })
-    : [];
-  if (windows.length === 0 && !allowedWindows.length)
-    throw new Error(`Claude usage failed (HTTP ${response.status}).`);
-  const rejected = response.headers.get(`${LIMITS}-status`) === "rejected";
-  const credits =
-    response.headers.get(`${LIMITS}-overage-in-use`) === "true" ||
-    ((overage === "allowed" || overage === "allowed_warning") &&
-      (rejected || windows.some((window) => window.usedPercent >= 100)));
-  return {
-    windows,
-    credits: credits ? { detail: null } : null,
-    allowedWindows,
-    ...(!response.ok || rejected || credits ? { unconfirmed: true as const } : {}),
-    ...(full?.loginEnded ? { loginEnded: true as const } : {}),
-  };
+): Promise<ClaudeUsage | null> {
+  if (!profile) return null;
+  try {
+    return await profileUsage(profile);
+  } catch (error) {
+    if (previous) {
+      return {
+        windows: previous.windows,
+        credits: previous.credits,
+        unconfirmed: true as const,
+      };
+    }
+    if (error instanceof ClaudeThrottledError) throw error;
+    return null;
+  }
 }
 
 export type MacClaude = { email: string; org: string | null };
+
+let macAccountCache: {
+  file: string;
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  value: MacClaude | null;
+} | null = null;
 
 /** The Mac's own Claude login: null when signed out, undefined when Claude is mid-write and the file can't be read. */
 export async function localClaudeAccount(): Promise<
   MacClaude | null | undefined
 > {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json");
+  let stat: { ino: number; mtimeMs: number; size: number };
+  try {
+    stat = await fs.stat(file);
+  } catch {
+    macAccountCache = null;
+    return null;
+  }
+  if (
+    macAccountCache &&
+    macAccountCache.file === file &&
+    macAccountCache.ino === stat.ino &&
+    macAccountCache.mtimeMs === stat.mtimeMs &&
+    macAccountCache.size === stat.size
+  )
+    return macAccountCache.value;
   let text: string;
   try {
-    text = await fs.readFile(path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json"), "utf8");
+    text = await fs.readFile(file, "utf8");
   } catch {
+    macAccountCache = null;
     return null;
   }
   try {
@@ -569,12 +983,20 @@ export async function localClaudeAccount(): Promise<
         }),
       })
       .safeParse(JSON.parse(text));
-    return login.success
+    const value = login.success
       ? {
           email: login.data.oauthAccount.emailAddress,
           org: login.data.oauthAccount.organizationUuid ?? null,
         }
       : null;
+    macAccountCache = {
+      file,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      value,
+    };
+    return value;
   } catch {
     return undefined;
   }

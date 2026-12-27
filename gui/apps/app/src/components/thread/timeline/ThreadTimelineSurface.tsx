@@ -1,5 +1,11 @@
 import { MessageEditBlockedContext } from "./MessageActionBar.js";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   ActiveThinking,
   ThreadOriginKind,
@@ -13,13 +19,18 @@ import { HeightTransition } from "@/components/ui/height-transition.js";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { toUserAttachmentImageSrc } from "@/lib/user-attachment-images";
+import { useLiteMode } from "@/hooks/useLiteMode";
+import { getLocalAttachmentPreviewSrc } from "@/lib/composer/image-previews";
+import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
 import { ThreadTimelineRows } from "./ThreadTimelineRows.js";
 import { useAutoLoadOlderRows } from "./useAutoLoadOlderRows.js";
 import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
 import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
 import { TimelineReasoningExpansionProvider } from "./TimelineReasoningExpansion.js";
 import { TimelineWorkingIndicator } from "./TimelineWorkingIndicator.js";
+import { UnsentVoiceMessages } from "./UnsentVoiceMessages.js";
+import { LoopOffer } from "./LoopOffer.js";
+import { WaitingWakes } from "./WaitingWakes.js";
 import type {
   ThreadTimelineForkMessageHandler,
   ThreadTimelineEditMessageHandler,
@@ -40,6 +51,7 @@ export interface HostConnectionNotice {
 
 export interface ThreadTimelineSurfaceProps {
   activeThinking: ActiveThinking | null;
+  activeTurnStartedAt?: number;
   canSpawnChild?: boolean;
   contextBoundarySeq: number | null;
   threadOriginKind?: ThreadOriginKind | null;
@@ -146,6 +158,7 @@ function useTimelineRowsWithPendingStop({
 
 export function ThreadTimelineSurface({
   activeThinking,
+  activeTurnStartedAt,
   canSpawnChild,
   contextBoundarySeq,
   threadOriginKind = null,
@@ -188,8 +201,14 @@ export function ThreadTimelineSurface({
   workspaceRootPath,
 }: ThreadTimelineSurfaceProps) {
   const systemConfigQuery = useSystemConfig();
+  const resolveUserAttachmentImageSrc = useCallback(
+    (path: string, attachmentProjectId?: string) =>
+      getLocalAttachmentPreviewSrc(path) ??
+      toUserAttachmentImageSrc(path, attachmentProjectId, threadId),
+    [threadId],
+  );
   const timelineWindowingEnabled =
-    systemConfigQuery.data?.experiments.timelineWindowing ?? false;
+    systemConfigQuery.data?.experiments.timelineWindowing ?? true;
   const showActiveThinking =
     activeThinking !== null && ongoingIndicatorLabel === undefined;
   const activeThinkingText = activeThinking?.text.trim() ?? "";
@@ -201,6 +220,8 @@ export function ThreadTimelineSurface({
     showActiveThinking && activeThinking
       ? activeThinking.id
       : (ongoingIndicatorLabel ?? "working");
+  // Nothing spins in Lite mode, so a timer shows that the agent isn't stuck.
+  const workingSince = useLiteMode() ? activeTurnStartedAt : undefined;
   const timelineRowsWithPendingStop = useTimelineRowsWithPendingStop({
     rows: timelineRows,
     isStopping,
@@ -253,7 +274,7 @@ export function ThreadTimelineSurface({
               onTitleAction={onTitleAction}
               projectId={projectId}
               resolveMentionLink={resolveMentionLink}
-              resolveUserAttachmentImageSrc={toUserAttachmentImageSrc}
+              resolveUserAttachmentImageSrc={resolveUserAttachmentImageSrc}
               hasOlderTimelineRows={hasOlderTimelineRows}
               isLoadingOlderTimelineRows={isLoadingOlderTimelineRows}
               onLoadOlderRows={onLoadOlderRows}
@@ -269,6 +290,17 @@ export function ThreadTimelineSurface({
           </MessageEditBlockedContext.Provider>
         ) : null}
         {isThreadTimelinePending || timelineError ? null : trailingContent}
+        {isThreadTimelinePending ? null : (
+          <UnsentVoiceMessages threadId={threadId} />
+        )}
+        {!isThreadTimelinePending && ["idle", "error"].includes(threadRuntimeDisplayStatus) ? (
+          <WaitingWakes threadId={threadId} />
+        ) : null}
+        {/* Plugins draw one quiet line under the last message here (the Director's "can handle this"). */}
+        <div className="contents" data-thread-timeline-end-slot={threadId} />
+        {!isThreadTimelinePending && threadRuntimeDisplayStatus === "idle" ? (
+          <LoopOffer key={threadId} threadId={threadId} />
+        ) : null}
         {hostConnectionNotice ? (
           <TimelineStatusIndicator
             label={hostConnectionNotice.label}
@@ -287,6 +319,7 @@ export function ThreadTimelineSurface({
             isThinking={showActiveThinking}
             label={ongoingIndicatorLabel}
             shimmer={ongoingIndicatorShimmer}
+            startedAt={workingSince}
           />
         </HeightTransition>
       </ConversationTimeline>

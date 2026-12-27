@@ -2,7 +2,7 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PanelGroup } from "react-resizable-panels";
+import { PanelGroup } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { LazyThreadSecondaryPanel } from "@/components/right-panel/shell/lazy-chunks";
 
 vi.mock("@/components/right-panel/shell/panel-shell", () => new Promise(() => {}));

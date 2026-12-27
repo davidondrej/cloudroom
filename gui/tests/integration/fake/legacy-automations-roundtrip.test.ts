@@ -13,6 +13,7 @@ import { createConnection } from "@cloudroom/db";
 import { exportLegacyAutomationsForPluginImport } from "../../../apps/server/src/legacy-automations-export.js";
 import {
   getAutomation,
+  getAutomationScriptSource,
   listAutomationRuns,
   migrations as automationMigrations,
   parseAutomationExecution,
@@ -239,12 +240,9 @@ describe("legacy automation export/import round trip", () => {
         scriptFile: "check.sh",
         timeoutMs: 120_000,
       });
-      expect(
-        await readFile(
-          join(pluginDataDir, "scripts", "auto_script", "check.sh"),
-          "utf8",
-        ),
-      ).toBe("echo migrated\n");
+      expect(getAutomationScriptSource(pluginDb.$client, "auto_script")).toBe(
+        "echo migrated\n",
+      );
       expect(
         listAutomationRuns(pluginDb.$client, {
           automationId: "auto_script",

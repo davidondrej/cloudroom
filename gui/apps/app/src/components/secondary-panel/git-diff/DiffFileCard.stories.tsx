@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import type { DiffFileEntry } from "@cloudroom/server-contract";
 import type { DiffPresentation } from "@/components/code/code-rendering";
 import type { RequestDiffFileContents } from "@/components/diff/diff-store";
-import { DEFAULT_CODE_OVERFLOW_MODE } from "@/lib/code-overflow-mode";
+import { DEFAULT_CODE_OVERFLOW_MODE } from "@/lib/diffs/worker-gate";
 import type { DiffPatchState } from "@/hooks/queries/use-environment-diff-patches";
 import { appToast } from "@/components/ui/app-toast";
 import { StoryCard, StoryRow } from "../../../../.ladle/story-card";

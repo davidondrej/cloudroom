@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, sync::mpsc};
+mod a0lite;
 mod agent_zero;
 pub(crate) mod antigravity;
 pub(crate) mod auth;
@@ -18,6 +19,7 @@ pub(crate) mod claude_auth;
 pub(crate) mod claude_login;
 mod claude_skills;
 pub(crate) mod claude_version;
+pub(crate) mod cloudroom_inference;
 mod codex;
 mod command_guard;
 pub(crate) mod cursor;
@@ -26,16 +28,19 @@ pub(crate) mod cursor_models;
 pub mod cursor_print;
 mod devin;
 mod droid;
+mod dsh;
 mod files;
 mod fx;
-mod hermes;
+pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
+mod omp;
 mod openclaw;
 pub(crate) mod opencode;
-mod pi;
+pub(crate) mod pi;
 pub(crate) mod pi_auth;
 mod process;
+mod targeted_prompts;
 pub mod terminal;
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
@@ -75,12 +80,28 @@ pub enum Kind {
     OpenClaw,
     #[serde(rename = "agent-zero")]
     AgentZero,
+    Omp,
+    Dsh,
+    #[serde(rename = "a0lite")]
+    A0Lite,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
     pub fn named(name: &str) -> Option<Kind> {
         let name = name.strip_prefix("acp-").unwrap_or(name);
         serde_json::from_value(json!(name.strip_suffix("-agent").unwrap_or(name))).ok()
+    }
+    /// Whether this harness is an ACP agent whose GUI default sentinel is `acp-default`.
+    pub fn is_acp(self) -> bool {
+        !matches!(self, Kind::Codex | Kind::Pi | Kind::Claude)
+    }
+    /// Translates the GUI's `acp-default` sentinel to Core's `default` for ACP harnesses.
+    pub fn normalize_model(self, model: &str) -> &str {
+        if self.is_acp() && model == "acp-default" {
+            "default"
+        } else {
+            model
+        }
     }
     /// Harnesses that accept a per-turn `fast` service tier. Claude Fast stays off (ADR 0133).
     pub fn fast(self) -> bool {
@@ -98,13 +119,72 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Model {
     pub model: String,
+    /// The agent's own label for it, when it gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub reasoning_levels: Vec<String>,
     /// Speeds beside the standard one: `fast`, `ultrafast`. Codex only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<String>,
+    /// Kept out of pickers: a model Codex hides (older or internal), or a Claude alias beside the exact model it means.
+    /// It runs when asked, never as a newest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+/// Model IDs a session start accepts. The limit is in UTF-8 bytes.
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+/// A model ID's family, version and 1M flag: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra`
+/// (no version). A Claude ID's date is not part of its version.
+fn family(id: &str) -> Option<(&str, Vec<u32>, bool)> {
+    let (name, wide) = id
+        .strip_suffix("[1m]")
+        .map_or((id, false), |name| (name, true));
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    let version = |parts: &[&str]| {
+        let numbers = parts
+            .iter()
+            .filter(|part| part.len() != 8 || !part.bytes().all(|b| b.is_ascii_digit()))
+            .flat_map(|part| part.split('.'));
+        numbers
+            .map(str::parse)
+            .collect::<Result<Vec<u32>, _>>()
+            .ok()
+            .filter(|v| !v.is_empty())
+    };
+    match name.split('-').collect::<Vec<_>>()[..] {
+        [family] if word(family) => Some((family, Vec::new(), wide)),
+        ["gpt" | "gemini", number, family] if word(family) => {
+            Some((family, version(&[number])?, wide))
+        }
+        ["claude", family, ref numbers @ ..] if word(family) => {
+            Some((family, version(numbers)?, wide))
+        }
+        _ => None,
+    }
+}
+
+/// What a family name (`astra`) or a loop's followed pick runs (ADR 20261214-222358), as the app's `followModel`: a
+/// bare family is the newest of it the catalog lists; a version moves only up, to a newer one in the same context
+/// size, because catalogs leave out models that still run. None when nothing newer is listed.
+pub fn follow_model(models: &[Model], model: &str) -> Option<String> {
+    let (name, current, wide) = family(model)?;
+    let listed = models.iter().filter_map(|entry| {
+        let (other, version, size) = family(&entry.model)?;
+        let fits = size == wide || (current.is_empty() && !wide);
+        (other == name && fits && version > current && !entry.hidden).then_some((
+            version,
+            size,
+            &entry.model,
+        ))
+    });
+    listed.max().map(|(.., id)| id.clone())
 }
 
 /// Effort levels the catalog allows for `model`, or `None` when the model is not offered.
@@ -112,8 +192,8 @@ pub struct Model {
 /// accepts what Local accepts (ADR 0133) and Claude itself reports an unknown model.
 pub fn reasoning_levels<'a>(kind: Kind, models: &'a [Model], model: &str) -> Option<Vec<&'a str>> {
     let model = match kind {
-        Kind::Cursor => cursor_models::catalog_name(model),
-        _ => model,
+        Kind::Cursor => cursor_models::catalog_name(kind.normalize_model(model)),
+        _ => kind.normalize_model(model),
     };
     if let Some(entry) = models.iter().find(|entry| entry.model == model) {
         return Some(entry.reasoning_levels.iter().map(String::as_str).collect());
@@ -171,16 +251,20 @@ pub const PI_REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "
 pub fn pi_reasoning_accepted(level: &str) -> bool {
     level == "max" || PI_REASONING_LEVELS.contains(&level)
 }
+pub use a0lite::REASONING_LEVELS as A0LITE_REASONING_LEVELS;
 pub use agent_zero::REASONING_LEVELS as AGENT_ZERO_REASONING_LEVELS;
+pub use claude::keep_sessions as keep_claude_sessions;
 pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
 pub use droid::REASONING_LEVELS as DROID_REASONING_LEVELS;
+pub use dsh::REASONING_LEVELS as DSH_REASONING_LEVELS;
 pub use hermes::REASONING_LEVELS as HERMES_REASONING_LEVELS;
 pub use kimi::REASONING_LEVELS as KIMI_REASONING_LEVELS;
+pub use omp::REASONING_LEVELS as OMP_REASONING_LEVELS;
 pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
 
-/// Readies what a harness shares between sessions before one starts: OpenClaw's Gateway.
+/// Readies what a harness shares between sessions before one starts (OpenClaw, Hermes v0.23+ gateways).
 pub async fn prepare(
     config: &Config,
     kind: Kind,
@@ -188,6 +272,7 @@ pub async fn prepare(
 ) -> io::Result<()> {
     match kind {
         Kind::OpenClaw => openclaw::prepare(config, storage).await,
+        Kind::Hermes => hermes::prepare(config, storage).await,
         Kind::Antigravity => antigravity::prepare(config, storage).await,
         _ => Ok(()),
     }
@@ -196,12 +281,16 @@ pub async fn prepare(
 /// Stops what `prepare` started, once every session has closed.
 pub async fn shutdown() {
     openclaw::stop().await;
+    hermes::stop().await;
 }
 
+pub use hermes::gateway_pid as hermes_gateway_pid;
 pub use openclaw::gateway_pid as openclaw_gateway_pid;
 
 pub async fn claude_auth_ready(config: &Config) -> io::Result<bool> {
-    claude::auth_ready(config).await.map_err(io::Error::other)
+    claude::auth_ready(config, 10)
+        .await
+        .map_err(io::Error::other)
 }
 
 pub async fn codex_models(config: &Config) -> (io::Result<Vec<Model>>, Option<Event>) {
@@ -344,9 +433,12 @@ pub enum Event {
     Compacted {
         status: String,
     },
-    /// Whether Claude lists a background Bash task as running (#1216).
+    /// Whether Claude lists a background Bash task as running (#1216), and its Bash and Monitor task IDs (#2268).
     Background {
-        running: bool,
+        bash: bool,
+        tasks: Vec<String>,
+        /// Core asked this process to stop: Claude is killing its tasks, which all end with it.
+        closing: bool,
     },
     Exited {
         reason: &'static str,
@@ -379,6 +471,7 @@ impl ExitDetails {
 #[derive(Clone, Default)]
 struct Progress {
     native: Option<String>,
+    native_path: Option<PathBuf>,
     request: Option<String>,
     native_turn: Option<String>,
     started: bool,
@@ -423,7 +516,14 @@ trait Adapter: Send {
     fn validate(&self, _method: &str, _params: &Value) -> io::Result<()> {
         Ok(())
     }
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value;
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        progress: &mut Progress,
+    ) -> Value;
     fn receive(
         &mut self,
         value: &Value,
@@ -432,6 +532,10 @@ trait Adapter: Send {
     ) -> io::Result<Vec<Event>>;
     fn response(&self, value: &Value) -> Option<(u64, io::Result<Value>)>;
     fn respond(&self, _value: &Value) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Runs every 250 ms: ends a turn the agent started itself once it goes quiet.
+    fn tick(&mut self, _progress: &mut Progress) -> Vec<Event> {
         Vec::new()
     }
     fn capture(&mut self) -> io::Result<Vec<Event>>;
@@ -446,6 +550,10 @@ trait Adapter: Send {
     }
     fn clean_exit(&self, code: Option<i32>) -> bool {
         code == Some(0)
+    }
+    /// ACP harnesses can leak plain-text diagnostics onto stdout; skip non-JSON lines instead of killing the turn.
+    fn ignores_non_json_stdout(&self) -> bool {
+        false
     }
 }
 
@@ -501,6 +609,10 @@ pub struct Handle {
     baseline: Arc<Mutex<Option<String>>>,
     /// The model Claude runs now: its launch model, then each one a prompt switched it to (`set_model`).
     live_model: Arc<Mutex<String>>,
+    /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applied to Claude via `apply_flag_settings`, to clear/log only changes.
+    auto_compact_window: Arc<Mutex<Option<u64>>>,
+    /// Optional Codex CLI `model_context_window` override (100k–872k) passed to `thread/start|resume|fork`.
+    codex_context_window: Option<u64>,
     /// ACP agent capabilities from `initialize`; empty for other harnesses.
     acp: Arc<Mutex<Value>>,
     /// The ACP session's latest config options (model, effort); only fx and Antigravity keep them.
@@ -511,10 +623,12 @@ pub struct Handle {
     system_prompt: Option<String>,
     room_env: RoomEnv,
     controls: Arc<tokio::sync::Mutex<()>>,
-    /// Claude's login when it started; it reads the login only then.
+    /// Claude's, Antigravity's or Codex's login when it started; each keeps that login until it restarts.
     login: Option<u64>,
     /// Claude's cloud MCP sign-ins when it started; it connects MCP servers only then.
     mcp_login: Option<u64>,
+    /// Added to Claude's "started or resumed" note: the background tasks the last process's exit ended (#2268).
+    start_note: Option<String>,
 }
 impl Handle {
     pub fn spawn(
@@ -614,9 +728,21 @@ impl Handle {
                 profile.provider = saved.provider.clone();
             }
         }
+        // Older desktop apps sent the GUI sentinel `acp-default` verbatim for ACP harnesses (e.g. Hermes).
+        if kind.normalize_model(&profile.model) != profile.model {
+            profile.model = "default".into();
+        }
+        let resolved_prompt = system_prompt.as_deref().map(|base| {
+            targeted_prompts::append(base, kind, profile.provider.as_deref(), &profile.model)
+        });
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
-        let login = matches!(kind, Kind::Claude).then(|| claude::login(config));
+        let login = match kind {
+            Kind::Claude => Some(claude::login(config)),
+            Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
+            _ => None,
+        };
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
         let (command, adapter, session_file, context_file): (_, Box<dyn Adapter>, _, _) = match kind
         {
@@ -627,7 +753,7 @@ impl Handle {
                     resume.as_ref(),
                     fork,
                     (command_guard_enabled, strip_ai_co_authors),
-                    system_prompt.as_deref(),
+                    resolved_prompt.as_deref(),
                     probe,
                 )?;
                 let saved = resume.as_ref().filter(|_| fork.is_none());
@@ -734,6 +860,28 @@ impl Handle {
                 None,
                 None,
             ),
+            Kind::Dsh => (
+                dsh::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), dsh::DSH)),
+                None,
+                None,
+            ),
+            Kind::Omp => (
+                omp::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), omp::OMP)),
+                None,
+                None,
+            ),
+            Kind::A0Lite => (
+                a0lite::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(
+                    &profile,
+                    resume.as_ref(),
+                    a0lite::A0LITE,
+                )),
+                None,
+                None,
+            ),
             Kind::OpenClaw => (
                 openclaw::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(
@@ -750,7 +898,7 @@ impl Handle {
                     &profile,
                     resume.as_ref(),
                     command_guard_enabled,
-                    system_prompt.as_deref(),
+                    resolved_prompt.as_deref(),
                 )?;
                 (
                     command,
@@ -788,6 +936,8 @@ impl Handle {
                 reasoning: resume.as_ref().and_then(|saved| saved.reasoning.clone()),
                 baseline: Arc::new(Mutex::new(None)),
                 live_model,
+                auto_compact_window: Arc::new(Mutex::new(None)),
+                codex_context_window: None,
                 acp: Arc::new(Mutex::new(Value::Null)),
                 acp_config: Arc::new(Mutex::new(Value::Null)),
                 rpc_timeout: config.rpc_timeout,
@@ -798,6 +948,7 @@ impl Handle {
                 controls: Arc::new(tokio::sync::Mutex::new(())),
                 login,
                 mcp_login,
+                start_note: None,
                 resume,
                 session_file,
                 context_file,
@@ -808,6 +959,24 @@ impl Handle {
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning;
         self
+    }
+    pub fn with_codex_context_window(mut self, window: Option<u64>) -> Self {
+        self.codex_context_window = window;
+        self
+    }
+    pub fn with_start_note(mut self, note: Option<String>) -> Self {
+        self.start_note = note;
+        self
+    }
+    pub(super) fn resolved_system_prompt(&self) -> Option<String> {
+        self.system_prompt.as_deref().map(|base| {
+            targeted_prompts::append(
+                base,
+                self.kind,
+                self.profile.provider.as_deref(),
+                &self.profile.model,
+            )
+        })
     }
     pub(super) fn remember_baseline(&self, level: &str) {
         *self.baseline.lock().unwrap() = Some(level.to_owned());
@@ -821,14 +990,35 @@ impl Handle {
     pub(super) fn set_live_model(&self, model: &str) {
         *self.live_model.lock().unwrap() = model.to_owned();
     }
+    pub(super) fn auto_compact_window(&self) -> Option<u64> {
+        *self.auto_compact_window.lock().unwrap()
+    }
+    pub(super) fn note_auto_compact_window(&self, window: Option<u64>) -> bool {
+        let mut current = self.auto_compact_window.lock().unwrap();
+        if *current == window {
+            return false;
+        }
+        *current = window;
+        true
+    }
 
     pub fn pid(&self) -> u32 {
         self.process.pid()
     }
-    /// A new Claude sign-in or API key was saved after this agent started.
+    /// Snapshot of recent harness stderr for classifying opaque startup errors. Never emit raw.
+    pub(super) fn stderr_tail(&self) -> String {
+        self.process.stderr_tail()
+    }
+    /// A new Claude, Antigravity or Codex sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
-        self.login
-            .is_some_and(|login| login != claude::login(config))
+        let current = match self.kind {
+            Kind::Claude => Some(claude::login(config)),
+            Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
+            _ => return false,
+        };
+        // Only a known login that differs counts; an unknown one (Codex mid-write) is no switch.
+        self.login.zip(current).is_some_and(|(old, new)| old != new)
     }
     /// A new cloud MCP sign-in was saved after this agent started.
     pub fn mcp_login_changed(&self, config: &Config) -> bool {
@@ -837,6 +1027,9 @@ impl Handle {
     }
     pub fn process_count(&self) -> Option<usize> {
         self.process.process_count()
+    }
+    pub async fn clear(&self) -> io::Result<()> {
+        self.process.clear().await
     }
     pub fn same_process(&self, other: &Self) -> bool {
         self.process.progress.same_channel(&other.process.progress)
@@ -874,6 +1067,9 @@ impl Handle {
                 | Kind::Antigravity
                 | Kind::OpenClaw
                 | Kind::AgentZero
+                | Kind::Dsh
+                | Kind::Omp
+                | Kind::A0Lite
         ) {
             return cursor::capabilities(self.kind);
         }
@@ -898,6 +1094,9 @@ impl Handle {
             Kind::Antigravity => antigravity::start(&startup).await,
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
+            Kind::Dsh => dsh::start(&startup).await,
+            Kind::Omp => omp::start(&startup).await,
+            Kind::A0Lite => a0lite::start(&startup).await,
         }
     }
     /// Starts a `spawn_fork` harness and returns the side chat's new native ID.
@@ -909,11 +1108,14 @@ impl Handle {
         startup.rpc_timeout = self.rpc_timeout * STARTUP_RPC_MULTIPLIER;
         codex::start(&startup, Some(fork)).await
     }
-    /// Pi confirms the turn's thinking level; fx and Antigravity switch their effort before the prompt.
+    /// Pi confirms the turn's thinking level; fx, Antigravity, and A0 Lite switch their effort before the prompt.
     /// Codex sends effort with turn/start.
     pub async fn prepare_turn(&self) -> io::Result<()> {
         if self.kind == Kind::OpenClaw {
             return openclaw::refresh(self).await;
+        }
+        if self.kind == Kind::Hermes {
+            return hermes::refresh(self).await;
         }
         if self.kind == Kind::Fx {
             return fx::prepare_turn(self).await;
@@ -921,10 +1123,16 @@ impl Handle {
         if self.kind == Kind::Antigravity {
             return antigravity::prepare_turn(self).await;
         }
+        if self.kind == Kind::Dsh {
+            return dsh::prepare_turn(self).await;
+        }
+        if self.kind == Kind::A0Lite {
+            return a0lite::prepare_turn(self).await;
+        }
         if self.kind == Kind::Pi
             && let Some(reasoning) = &self.reasoning
         {
-            return pi::apply_thinking(self, reasoning).await;
+            return pi::apply_thinking(self, reasoning, false).await.map(drop);
         }
         Ok(())
     }
@@ -939,21 +1147,26 @@ impl Handle {
             Kind::Codex => codex::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Pi => pi::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Claude => claude::send(self, request, input).await,
+            Kind::Hermes => hermes::send(self, request, input)
+                .await
+                .map(|()| Vec::new()),
             Kind::Cursor
             | Kind::OpenCode
-            | Kind::Hermes
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::send(self, request, input)
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::send(self, request, input)
                 .await
                 .map(|()| Vec::new()),
             Kind::Fx => fx::send(self, request, input).await.map(|()| Vec::new()),
         }
     }
-    pub async fn steer(&self, request: &str, text: &str) -> io::Result<()> {
+    pub async fn steer(&self, request: &str, text: &str, interrupt: bool) -> io::Result<()> {
         let state = self.process.progress.borrow().clone();
         if state.request.as_deref() != Some(request) || state.finished {
             return Err(io::Error::new(
@@ -964,7 +1177,7 @@ impl Handle {
         match self.kind {
             Kind::Codex => codex::steer(self, state, text).await,
             Kind::Pi => pi::steer(self, request, text).await,
-            Kind::Claude => claude::steer(self, request, text).await,
+            Kind::Claude => claude::steer(self, request, text, interrupt).await,
             Kind::Cursor
             | Kind::OpenCode
             | Kind::Hermes
@@ -973,7 +1186,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::steer(self, request, text).await,
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
         }
     }
@@ -982,6 +1198,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
+            Kind::Antigravity | Kind::Omp | Kind::A0Lite => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -989,8 +1206,8 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
-            | Kind::Antigravity
             | Kind::OpenClaw
+            | Kind::Dsh
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP compaction is not supported",
@@ -1006,6 +1223,12 @@ impl Handle {
                 "goal controls are only supported for Codex",
             )),
         }
+    }
+    /// The speed of turns Codex starts itself, like a goal's. Prompts carry their own.
+    pub async fn set_service_tier(&self, tier: &str) -> io::Result<Value> {
+        let tier = codex::service_tier_for_turn(&json!({"service_tier":tier}));
+        let params = json!({"threadId":self.native()?,"serviceTier":tier});
+        self.call("thread/settings/update", params).await
     }
     pub async fn rewind(&self, input: &Value) -> io::Result<Value> {
         match self.kind {
@@ -1023,7 +1246,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP rewind is not supported",
             )),
@@ -1034,26 +1260,56 @@ impl Handle {
         config: &Config,
         input: &Value,
     ) -> io::Result<Option<(Self, mpsc::Receiver<Event>)>> {
-        if self.kind != Kind::Claude {
+        if self.kind == Kind::Claude {
+            let (saved, parent) = match input["before"].as_str() {
+                Some(before) => claude::fork_source(self, before)?,
+                None if input["fork"] == true => claude::fork_tip(self)?,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Claude requires a user-message checkpoint",
+                    ));
+                }
+            };
+            return Self::spawn_inner(
+                config,
+                self.kind,
+                Some(saved),
+                (self.command_guard_enabled, self.strip_ai_co_authors),
+                (self.system_prompt.clone(), self.room_env.clone()),
+                Some(&parent),
+                false,
+            )
+            .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)));
+        }
+        if !self.kind.is_acp() {
             return Ok(None);
         }
-        let (saved, parent) = match input["before"].as_str() {
-            Some(before) => claude::fork_source(self, before)?,
-            None if input["fork"] == true => claude::fork_tip(self)?,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Claude requires a user-message checkpoint",
-                ));
-            }
-        };
+        if input["fork"] == true {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP native fork is not supported",
+            ));
+        }
+        if input["before"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP rewind requires a message checkpoint",
+            ));
+        }
+        let mut next = config.clone();
+        next.harnesses.insert(self.kind, self.profile.clone());
         Self::spawn_inner(
-            config,
+            &next,
             self.kind,
-            Some(saved),
+            None,
             (self.command_guard_enabled, self.strip_ai_co_authors),
             (self.system_prompt.clone(), self.room_env.clone()),
-            Some(&parent),
+            None,
             false,
         )
         .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)))
@@ -1061,6 +1317,13 @@ impl Handle {
     pub fn native_location(&self) -> io::Result<PathBuf> {
         match self.kind {
             Kind::Claude => claude::transcript(&self.profile, &self.native()?),
+            kind if kind.is_acp() => self
+                .process
+                .progress
+                .borrow()
+                .native_path
+                .clone()
+                .ok_or_else(|| io::Error::other("ACP session path not yet recorded")),
             _ => Err(io::Error::other(
                 "native location is delivered by the adapter",
             )),
@@ -1115,7 +1378,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Ok(None),
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Ok(None),
         }
     }
     pub async fn interrupt(&self, request: &str) -> io::Result<()> {
@@ -1139,7 +1405,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::interrupt(self, state).await,
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::interrupt(self, state).await,
         }
     }
     pub async fn system_message(&self, text: &str) -> io::Result<()> {
@@ -1156,7 +1425,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP context-only notices are unavailable",
             )),
@@ -1209,6 +1481,9 @@ pub fn check_resume_history(
         Kind::Kimi => return kimi::validate(profile, saved, identity),
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
+        Kind::Dsh => return dsh::validate(profile, saved, identity),
+        Kind::Omp => return omp::validate(profile, saved, identity),
+        Kind::A0Lite => return a0lite::validate(profile, saved, identity),
         _ => {}
     }
     let file = files::open(
@@ -1260,6 +1535,11 @@ pub fn recover_records(
         }
         Kind::AgentZero => {
             agent_zero::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
+        }
+        Kind::Dsh => dsh::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::A0Lite => {
+            a0lite::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
         Kind::Codex => codex::recover(
             profile,
@@ -1332,7 +1612,10 @@ pub fn checkpoint(
         | Kind::Kimi
         | Kind::Antigravity
         | Kind::OpenClaw
-        | Kind::AgentZero => Err(io::Error::other("ACP stream has no native records")),
+        | Kind::AgentZero
+        | Kind::Dsh
+        | Kind::Omp
+        | Kind::A0Lite => Err(io::Error::other("ACP stream has no native records")),
     }
 }
 
@@ -1398,6 +1681,21 @@ pub async fn reconcile(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
+/// True when `/bin/ps` confirms `pid` no longer exists or is already a zombie.
+pub fn process_exited(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+    else {
+        return false;
+    };
+    (output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty())
+        || (output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z'))
+}
+
 /// Unprotected tests never signal a saved PID: ownership cannot be proved after restart.
 pub async fn wait_for_exit(pid: u32) -> io::Result<()> {
     tokio::time::timeout(SHUTDOWN_GRACE, async {
@@ -1429,6 +1727,8 @@ pub async fn wait_for_exit(pid: u32) -> io::Result<()> {
 
 /// Every plan-limit error says this, so a parent's notice can tell it from a crash.
 pub(crate) const PLAN_LIMIT: &str = "plan limit (not Cloudroom's).";
+/// Every rejected-login error says this, so the app offers sign-in instead of the provider's raw words.
+pub(crate) const LOGIN_REJECTED: &str = "login was rejected (not Cloudroom's).";
 /// Core resumes a limited thread at the reset only if it is this soon (provider-retry's rule).
 pub(crate) const RESUME_WITHIN_MS: u64 = 6 * 60 * 60 * 1000;
 
@@ -1451,10 +1751,16 @@ fn plan_credits(harness: &str, resets: Option<u64>) -> Event {
     }
 }
 
+/// Claude Code's login file paths (API key, then token).
+pub(crate) fn claude_login_paths(config: &Config) -> [PathBuf; 2] {
+    [claude::key_path(config), claude::token_path(config)]
+}
+
 /// Claude Code's login files (API key, then token), so a credits hold can tell its login changed (ADR 0292).
 pub(crate) fn claude_login(config: &Config) -> Vec<u8> {
-    let mut bytes = std::fs::read(claude::key_path(config)).unwrap_or_default();
-    bytes.extend(std::fs::read(claude::token_path(config)).unwrap_or_default());
+    let [key, token] = claude_login_paths(config);
+    let mut bytes = std::fs::read(key).unwrap_or_default();
+    bytes.extend(std::fs::read(token).unwrap_or_default());
     bytes
 }
 
@@ -1497,6 +1803,45 @@ fn plan_limit_error(provider: &str, resets: Option<u64>, said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_followed_model_moves_only_up_to_a_visible_one() {
+        // Real lists (2026-12-14), plus a hidden newer Astra: a catalog leaves out models that still run (ADR
+        // 20261214-222358), and Codex hides ones it doesn't offer in pickers.
+        let list = |ids: &[&str]| -> Vec<super::Model> {
+            let model = |id: &&str| super::Model {
+                model: (*id).into(),
+                hidden: *id == "gpt-6.4-astra",
+                ..Default::default()
+            };
+            ids.iter().map(model).collect()
+        };
+        let claude = list(&[
+            "claude-opus-5-5[1m]",
+            "claude-opus-4-8[1m]",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+        ]);
+        let codex = list(&[
+            "gpt-6.4-astra",
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-reserve",
+            "gpt-6-astra",
+        ]);
+        let follow = |models: &[super::Model], id| super::follow_model(models, id);
+        assert_eq!(follow(&claude, "claude-opus-5-5"), None);
+        assert_eq!(follow(&claude, "claude-sonnet-5-5"), None);
+        let opus = Some("claude-opus-5-5[1m]".to_owned());
+        assert_eq!(follow(&claude, "claude-opus-4-8[1m]"), opus);
+        assert_eq!(
+            follow(&codex, "gpt-6-astra").as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        assert_eq!(follow(&codex, "astra").as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(follow(&codex, "gpt-6.3-astra"), None);
+        assert_eq!(follow(&codex, "gpt-reserve"), None);
+    }
+
     #[test]
     fn co_author_hook_strips_real_repositories_and_keeps_fixtures() {
         let root =

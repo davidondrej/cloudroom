@@ -11,9 +11,9 @@ import {
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
-  PluginComposerPlusMenuEntry,
-  type PluginComposerPlusMenuContribution,
-  type PluginComposerPlusMenuSelection,
+  PluginComposerMenuEntry,
+  type PluginComposerMenuContribution,
+  type PluginComposerMenuSelection,
 } from "@/components/plugin/PluginComposerActions";
 import { useResolvedComposerPlusMenuItems } from "@/components/plugin/composer-slot-hooks";
 import { useOptionalPluginComposerView } from "@/components/plugin/plugin-composer-host";
@@ -51,7 +51,7 @@ interface PromptBoxActionsMenuProps {
   /** Attaches the copied image. Shown only where a keyboard paste cannot do it. */
   onPasteImage?: () => void;
   onAction: (action: PromptBoxAction) => void;
-  pluginItems?: readonly PluginComposerPlusMenuContribution[];
+  pluginItems?: readonly PluginComposerMenuContribution[];
 }
 
 export function ComposerPlusMenuSlot({
@@ -143,7 +143,7 @@ export function PromptBoxActionsMenu({
 }: PromptBoxActionsMenuProps) {
   const selectedItemRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const pluginSelectionRef = useRef<PluginComposerPlusMenuSelection | null>(
+  const pluginSelectionRef = useRef<PluginComposerMenuSelection | null>(
     null,
   );
   const visibleActions = orderedPromptActions(actions).filter(
@@ -161,7 +161,7 @@ export function PromptBoxActionsMenu({
     setTimeout(clear, 0);
   }, []);
   const restorePluginComposerFocus = useCallback(
-    (selection: PluginComposerPlusMenuSelection) => {
+    (selection: PluginComposerMenuSelection) => {
       const activeElement = document.activeElement;
       const pluginMovedFocus =
         activeElement !== null &&
@@ -183,7 +183,7 @@ export function PromptBoxActionsMenu({
   }
 
   const pluginEntries = pluginItems.map((contribution) => (
-    <PluginComposerPlusMenuEntry
+    <PluginComposerMenuEntry
       key={contribution.key}
       contribution={contribution}
       className={isCompactViewport ? COMPACT_PLUGIN_ROW_CLASS_NAME : undefined}

@@ -1,5 +1,5 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
-export default function plugin(room: BbPluginApi) {
+export default function plugin(room: RoomPluginApi) {
   void room;
 }

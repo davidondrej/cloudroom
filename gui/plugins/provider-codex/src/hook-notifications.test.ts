@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { experimental_createDeltaAssembler as createDeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import { createCodexEventTranslator } from "./translator.js";
 
 function createHarness() {
@@ -66,13 +66,17 @@ describe("Codex lifecycle notification diagnostics", () => {
   );
 
   it.each([
-    ["failed", "error"],
-    ["blocked", "feedback"],
-    ["stopped", "stop"],
+    ["failed", "error", "thread"],
+    ["blocked", "feedback", "turn"],
+    ["stopped", "stop", "thread"],
   ])(
     "shows a %s hook as one warning with its raw notification",
-    (status, kind) => {
+    (status, kind, scope) => {
       const translate = createHarness();
+      translate("turn/started", {
+        threadId: "thread-test",
+        turn: { id: "turn-1", items: [], status: "inProgress", error: null },
+      });
       const run = {
         status,
         eventName: "preToolUse",
@@ -85,17 +89,19 @@ describe("Codex lifecycle notification diagnostics", () => {
       };
       const timing = { id: "r1", startedAt: 1, completedAt: 2, durationMs: 1 };
       const [event] = translate("hook/completed", {
+        turnId: "turn-1",
         run: { ...run, ...timing },
       });
       expect(event).toMatchObject({
         type: "provider/warning",
+        scope: { kind: scope },
         summary: `preToolUse hook in hooks.json ${status}: lint-guard: not found`,
       });
       expect(
         JSON.parse(event?.type === "provider/warning" ? event.details! : ""),
       ).toEqual({
         method: "hook/completed",
-        params: { run },
+        params: { turnId: "turn-1", run },
       });
     },
   );

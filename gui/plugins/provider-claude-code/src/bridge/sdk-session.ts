@@ -1,4 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { access, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   query,
@@ -8,17 +10,20 @@ import {
   type OnElicitation,
   type Options,
   type Query,
+  type SdkPluginConfig,
   type SDKMessage,
   type SDKUserMessage,
   type SpawnedProcess,
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  experimental_describeProcessLimitHits,
   experimental_isProviderBridgeRecording,
   experimental_killPortableProcess,
+  experimental_readProcessLimitCounters,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import {
   claudeCliGuidance,
@@ -26,6 +31,7 @@ import {
 } from "./missing-cli-error.js";
 import {
   readProjectInstructions,
+  readProjectSkills,
   withProjectInstructions,
 } from "./session-options.js";
 
@@ -43,14 +49,16 @@ export interface SdkSessionOptions {
   projectSettings?: boolean;
   sandbox?: Options["sandbox"];
   hooks?: Options["hooks"];
-  mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
+  /** Builds each Claude its own in-process MCP servers: one serves a single Claude, and a replaced Claude can still hold its own while it stops (#2597). */
+  mcpServers?: () => Record<string, McpSdkServerConfigWithInstance>;
   allowedTools?: string[];
   disallowedTools?: string[];
   canUseTool?: CanUseTool;
   onElicitation?: OnElicitation;
   env?: NodeJS.ProcessEnv;
   pathToClaudeCodeExecutable?: Options["pathToClaudeCodeExecutable"];
-  plugins?: Options["plugins"];
+  /** `project`: the repo's own skills, loaded only with `projectSettings` (#4258). */
+  plugins?: (SdkPluginConfig & { project?: true })[];
   thinking?: Options["thinking"];
   settings?: Options["settings"];
   extraArgs?: Options["extraArgs"];
@@ -69,6 +77,7 @@ export type ClaudeMutableFlagSettings = {
   enableWorkflows: boolean;
   effortLevel?: ClaudeSdkReasoningEffort;
   ultracode: boolean;
+  env?: Record<string, string>;
 };
 
 type SdkSessionMessageHandler = (message: SDKMessage) => void;
@@ -97,12 +106,48 @@ interface AppendBoundedTextArgs {
 
 interface BuildSdkDoneErrorMessageArgs {
   error: unknown;
+  /** A short line on what ended Claude, first so a cut notice keeps it. */
+  lead: string | null;
+  limitHits: string | null;
   stderrTail: string;
 }
 
 const SDK_STDERR_TAIL_MAX_CHARS = 4_000;
 const MCP_RECONNECT_MIN_COOLDOWN_MS = 60_000;
+const MCP_NEEDS_AUTH_COOLDOWNS_MS = [
+  60_000,
+  5 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+] as const;
+const MCP_RECONNECT_MAX_COOLDOWN_MS = 30 * 60_000;
 const MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER = 10;
+
+type ClaudeMcpConfigFile = {
+  mcpServers?: Record<string, unknown>;
+  projects?: Record<string, { disabledMcpServers?: unknown }>;
+};
+
+/**
+ * Server names in Claude's global `mcpServers`. Null when a reload might start
+ * a server the user disabled: Claude's reload skips `disabledMcpServers` for
+ * servers it didn't start with, so any disabled list blocks it.
+ */
+async function readGlobalMcpServers(env: NodeJS.ProcessEnv): Promise<string[] | null> {
+  const home = env.HOME || homedir();
+  const [legacy, config] = await Promise.all([
+    // Claude reads a legacy `.config.json` instead when one exists.
+    access(join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), ".config.json")).then(() => true, () => false),
+    readFile(join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"), "utf8")
+      .then((text) => JSON.parse(text) as ClaudeMcpConfigFile)
+      .catch(() => null),
+  ]);
+  if (legacy || !config) return null;
+  const disabled = Object.values(config.projects ?? {}).some(
+    (project) => Array.isArray(project?.disabledMcpServers) && project.disabledMcpServers.length > 0,
+  );
+  return disabled ? null : Object.keys(config.mcpServers ?? {});
+}
 
 function isCurrentProcessRoot(): boolean {
   return process.getuid?.() === 0;
@@ -121,8 +166,35 @@ function getErrorMessage(error: unknown): string {
   return claudeCliGuidance(message) ?? message;
 }
 
+/** The SDK's tags for a Claude killed by a signal, directly or behind a shell (128 + n). */
+function diedBySignal(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { errorClass, exitCode } = error as Record<string, unknown>;
+  return (
+    errorClass === "process_killed_by_signal" ||
+    (errorClass === "process_exited_nonzero" &&
+      typeof exitCode === "number" &&
+      exitCode > 128)
+  );
+}
+
+/** Claude exits 143 on SIGTERM; the SDK tags a bare SIGTERM death by name. */
+function diedBySigterm(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { exitCode, signal } = error as Record<string, unknown>;
+  return exitCode === 143 || signal === "SIGTERM";
+}
+
+// This session's own stops abort first, so its SIGTERM never reads as an exit
+// error. Who sent another one is unknown (#3071). It leads the error: a
+// parent's notice for several children keeps only the first 300 characters.
+const UNSENT_SIGTERM_NOTE =
+  "Claude Code was ended by a SIGTERM signal that this thread didn't send (another program or a command on this computer may have sent it). Send a message to continue.";
+
 function buildSdkDoneErrorMessage(args: BuildSdkDoneErrorMessageArgs): string {
-  const errorMessage = getErrorMessage(args.error);
+  const errorMessage = [args.lead, getErrorMessage(args.error), args.limitHits]
+    .filter((part) => part)
+    .join("\n\n");
   const stderrTail = args.stderrTail.trim();
   if (stderrTail.length === 0 || errorMessage.includes(stderrTail)) {
     return errorMessage;
@@ -329,6 +401,8 @@ export class SdkSession {
   private readonly completion: Promise<void>;
   private complete: (() => void) | null = null;
   private stderrTail = "";
+  /** Process limit and OOM counters when Claude started, to name one a signal exit hit (#2432). */
+  private limitsAtStart: Readonly<Record<string, number>> = {};
   /** Windows only: Claude's launcher, whose tree a stop ends first. */
   private windowsChild: ChildProcess | null = null;
   private windowsSpawnedAt = 0;
@@ -337,6 +411,10 @@ export class SdkSession {
   private stopping = false;
   private mcpReconnecting = false;
   private readonly mcpRetryAt = new Map<string, number>();
+  private readonly mcpFailureCount = new Map<string, number>();
+  private mcpRefreshing = false;
+  private mcpRefresh: Promise<unknown> | null = null;
+  private mcpReloads = 0;
 
   constructor(
     private readonly options: SdkSessionOptions,
@@ -362,6 +440,25 @@ export class SdkSession {
     );
   }
 
+  /**
+   * Windows only: Claude's own process is seen to have exited. Only when the
+   * file launched was Claude itself: a wrapper, or a configured
+   * ROOM_CLAUDE_CODE_EXECUTABLE that may be one, can exit while Claude lives on
+   * (#3108).
+   */
+  claudeExited(): boolean {
+    const child = this.windowsChild;
+    if (child === null) return true;
+    return (
+      !this.isRunning() &&
+      ![process.env, this.options.env].some((env) =>
+        env?.ROOM_CLAUDE_CODE_EXECUTABLE?.trim() ||
+        env?.BB_CLAUDE_CODE_EXECUTABLE?.trim(),
+      ) &&
+      /(?:^|[\\/])claude\.exe$/iu.test(child.spawnfile ?? "")
+    );
+  }
+
   canPushInput(): boolean {
     return !this.inputDone && !this.stopping;
   }
@@ -380,21 +477,68 @@ export class SdkSession {
     this.options.model = model;
   }
 
+  /**
+   * Adds a server added to Claude's global `mcpServers` mid-thread (#2144).
+   * Loaded servers are untouched, and claude.ai connectors never load this way.
+   */
+  async refreshMcpServers(): Promise<void> {
+    const q = this.query;
+    if (!q || this.mcpRefreshing) return;
+    this.mcpRefreshing = true;
+    try {
+      // At most 2 reloads per Claude: a first try, and a retry if Claude hadn't seen the edit yet (~0.5 s).
+      if (this.mcpReloads >= 2) return;
+      const servers = await readGlobalMcpServers(this.options.env ?? process.env);
+      if (!servers?.length) return;
+      const loaded = new Set((await q.mcpServerStatus()).map((server) => server.name));
+      if (servers.every((name) => loaded.has(name))) return;
+      if (this.query !== q || this.stopping || this.inputDone) return;
+      this.mcpReloads += 1;
+      this.mcpRefresh = q.reloadPlugins().finally(() => {
+        this.mcpRefresh = null;
+      });
+      await this.mcpRefresh;
+    } finally {
+      this.mcpRefreshing = false;
+    }
+  }
+
+  /** Waits, at most `timeoutMs`, for a running refresh: until it ends, Claude reads no interrupt. */
+  async mcpRefreshSettled(timeoutMs: number): Promise<void> {
+    if (!this.mcpRefresh) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.mcpRefresh.catch(() => {}),
+      new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs))),
+    ]);
+    clearTimeout(timer);
+  }
+
   /** Retries `failed` and `needs-auth` servers, so a sign-in made after the thread started connects (#661). */
   async reconnectMcpServers(): Promise<void> {
     const q = this.query;
-    if (!q || this.mcpReconnecting) return;
+    if (!q || this.mcpReconnecting || this.stopping || this.inputDone) return;
     this.mcpReconnecting = true;
     let reconnects: Promise<void>[] = [];
     try {
       const now = Date.now();
-      reconnects = (await q.mcpServerStatus())
+      const servers = await q.mcpServerStatus();
+      if (!Array.isArray(servers)) return;
+      for (const server of servers) {
+        if (server.status === "connected") {
+          this.mcpRetryAt.delete(server.name);
+          this.mcpFailureCount.delete(server.name);
+        }
+      }
+      reconnects = servers
         .filter(
           (server) =>
             (server.status === "failed" || server.status === "needs-auth") &&
             now >= (this.mcpRetryAt.get(server.name) ?? 0),
         )
-        .map((server) => this.reconnectMcpServer(q, server.name));
+        .map((server) =>
+          this.reconnectMcpServer(q, server.name, server.status),
+        );
     } finally {
       void Promise.all(reconnects).then(() => {
         this.mcpReconnecting = false;
@@ -402,21 +546,37 @@ export class SdkSession {
     }
   }
 
-  private async reconnectMcpServer(q: Query, name: string): Promise<void> {
+  private async reconnectMcpServer(
+    q: Query,
+    name: string,
+    status: string,
+  ): Promise<void> {
     const startedAt = Date.now();
     try {
       await q.reconnectMcpServer(name);
       this.mcpRetryAt.delete(name);
+      this.mcpFailureCount.delete(name);
     } catch {
       const failedAt = Date.now();
-      this.mcpRetryAt.set(
-        name,
-        failedAt +
-          Math.max(
-            MCP_RECONNECT_MIN_COOLDOWN_MS,
-            MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER * (failedAt - startedAt),
-          ),
+      const failures = (this.mcpFailureCount.get(name) ?? 0) + 1;
+      this.mcpFailureCount.set(name, failures);
+      const baseCooldown =
+        status === "needs-auth"
+          ? MCP_NEEDS_AUTH_COOLDOWNS_MS[
+              Math.min(failures - 1, MCP_NEEDS_AUTH_COOLDOWNS_MS.length - 1)
+            ]!
+          : Math.min(
+              MCP_RECONNECT_MAX_COOLDOWN_MS,
+              MCP_RECONNECT_MIN_COOLDOWN_MS * 2 ** (failures - 1),
+            );
+      const cooldown = Math.min(
+        MCP_RECONNECT_MAX_COOLDOWN_MS,
+        Math.max(
+          baseCooldown,
+          MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER * (failedAt - startedAt),
+        ),
       );
+      this.mcpRetryAt.set(name, failedAt + cooldown);
     }
   }
 
@@ -426,7 +586,7 @@ export class SdkSession {
   }): Promise<void> {
     await this.query?.applyFlagSettings(args.settings);
     this.options.effort = args.effort;
-    const { effortLevel: _effortLevel, ...sessionSettings } = args.settings;
+    const { effortLevel: _effortLevel, env: _env, ...sessionSettings } = args.settings;
     const currentSettings =
       typeof this.options.settings === "object" ? this.options.settings : {};
     this.options.settings = {
@@ -443,6 +603,7 @@ export class SdkSession {
     }
 
     this.stderrTail = "";
+    this.limitsAtStart = experimental_readProcessLimitCounters();
     const permissionOptions = buildSdkPermissionOptions({
       permissionMode: this.options.permissionMode,
       approvedPlanPermissionMode: this.options.approvedPlanPermissionMode,
@@ -456,16 +617,31 @@ export class SdkSession {
     const recordThreadId = this.options.recordThreadId;
     const env = this.options.env ?? process.env;
     const projectSettings = this.options.projectSettings === true;
+    const projectContext = projectSettings
+      ? ""
+      : [
+          readProjectInstructions(
+            this.options.cwd,
+            env,
+            this.options.systemPrompt,
+          ),
+          readProjectSkills(this.options.cwd, env),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+    // A repo's own skills can run `!` shell commands as the user, before any
+    // approval, so like its settings they load only in Full access (#4258).
+    const plugins = this.options.plugins?.flatMap(({ project, ...plugin }) =>
+      project && !projectSettings ? [] : [plugin],
+    );
     const sdkOptions: Options = {
       abortController: this.abortController,
       cwd: this.options.cwd,
-      // Without the folder's settings Claude skips its CLAUDE.md too, so it gets them as text.
+      // Without the folder's settings Claude skips its CLAUDE.md and skills too,
+      // so it gets them as plain text (without hooks, helper commands, or MCP servers).
       systemPrompt: projectSettings
         ? this.options.systemPrompt
-        : withProjectInstructions(
-            this.options.systemPrompt,
-            readProjectInstructions(this.options.cwd, env),
-          ),
+        : withProjectInstructions(this.options.systemPrompt, projectContext),
       ...permissionOptions,
       ...claudeSpawnOptions({
         onSpawn: (child) => {
@@ -482,7 +658,7 @@ export class SdkSession {
       env,
       stderr: onStderr,
       ...(this.options.mcpServers
-        ? { mcpServers: this.options.mcpServers }
+        ? { mcpServers: this.options.mcpServers() }
         : {}),
       ...(this.options.allowedTools
         ? { allowedTools: this.options.allowedTools }
@@ -524,7 +700,7 @@ export class SdkSession {
             pathToClaudeCodeExecutable: this.options.pathToClaudeCodeExecutable,
           }
         : {}),
-      ...(this.options.plugins ? { plugins: this.options.plugins } : {}),
+      ...(plugins ? { plugins } : {}),
       ...(this.options.thinking ? { thinking: this.options.thinking } : {}),
       ...(this.options.settings ? { settings: this.options.settings } : {}),
       ...(this.options.extraArgs ? { extraArgs: this.options.extraArgs } : {}),
@@ -672,14 +848,30 @@ export class SdkSession {
   }
 
   /**
-   * Ends the running turn and keeps Claude alive. False when Claude still
-   * holds a message that would start a turn of its own afterwards, or is too
-   * old to say.
+   * Ends the running turn and keeps Claude alive. With `cancelQueued` (default,
+   * for Stop), also cancels Claude's queued prompts and returns false if any
+   * survive or the CLI is too old to confirm. Without `cancelQueued` (for
+   * human steers), aborts only the active turn and keeps earlier queued items.
    */
-  async interrupt(): Promise<boolean> {
-    this.rejectQueuedInputs("Claude turn stopped before input consumed");
-    const receipt = await this.query?.interrupt();
-    return receipt !== undefined && receipt.still_queued.length === 0;
+  async interrupt(options?: { cancelQueued?: boolean }): Promise<boolean> {
+    const cancelQueued = options?.cancelQueued ?? true;
+    if (cancelQueued) {
+      this.rejectQueuedInputs("Claude turn stopped before input consumed");
+    }
+    const queryWithOptions = this.query as
+      | (Query & {
+          interrupt(opts?: {
+            cancelQueued?: boolean;
+          }): Promise<{ still_queued: string[] } | undefined>;
+        })
+      | undefined;
+    if (!queryWithOptions) return false;
+    const receipt = await queryWithOptions.interrupt(
+      cancelQueued ? { cancelQueued: true } : undefined,
+    );
+    return cancelQueued
+      ? receipt !== undefined && receipt.still_queued.length === 0
+      : true;
   }
 
   /** Ends one command, agent, or workflow Claude runs. Fine if it already ended. */
@@ -790,6 +982,18 @@ export class SdkSession {
         new Error(
           buildSdkDoneErrorMessage({
             error,
+            lead:
+              diedBySigterm(error) &&
+              !this.stopping &&
+              !this.abortController.signal.aborted
+                ? UNSENT_SIGTERM_NOTE
+                : null,
+            limitHits: diedBySignal(error)
+              ? experimental_describeProcessLimitHits(
+                  this.limitsAtStart,
+                  experimental_readProcessLimitCounters(),
+                )
+              : null,
             stderrTail: this.stderrTail,
           }),
         ),

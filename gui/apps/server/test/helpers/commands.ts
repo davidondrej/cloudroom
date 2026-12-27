@@ -118,11 +118,16 @@ export interface TestHostRpcSocket {
 
 function isRuntimeWorkspaceFileCommand(command: HostDaemonRpcCommand): boolean {
   if (command.type === "host.list_files") {
-    return command.path.endsWith(path.join(".bb", "skills"));
+    return (
+      command.path.endsWith(path.join(".cloudroom", "skills")) ||
+      command.path.endsWith(path.join(".bb", "skills"))
+    );
   }
   if (command.type !== "host.read_file") return false;
   return (
+    command.path.endsWith(path.join(".cloudroom", "AGENTS.md")) ||
     command.path.endsWith(path.join(".bb", "AGENTS.md")) ||
+    command.path.includes(`${path.sep}.cloudroom${path.sep}skills${path.sep}`) ||
     command.path.includes(`${path.sep}.bb${path.sep}skills${path.sep}`)
   );
 }
@@ -230,6 +235,14 @@ function respondToProviderModelListCommand(
             defaultReasoningLevel: "medium",
             isDefault: true,
           }),
+          // Models tests start or send with: a create refuses one its provider doesn't list (#3815).
+          ...["gpt-5", "gpt-5-mini", "requested-model"].map((model) =>
+            availableModelFixture({
+              model,
+              reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+              defaultReasoningLevel: "medium",
+            }),
+          ),
         ],
         selectedOnlyModels: [],
       },

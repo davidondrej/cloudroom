@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   cp,
@@ -12,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createConnection,
@@ -24,6 +26,8 @@ import {
 import { PLUGIN_SDK_MAJOR, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
 import type { Logger } from "@cloudroom/logger";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { registerInternalPluginHostArtifactRoutes } from "../../../src/internal/plugin-host-artifacts.js";
+import { PluginHostArtifactRegistry } from "../../../src/services/plugins/plugin-host-artifact-registry.js";
 import {
   createPluginService,
   dispatchPluginSourceWatchChange,
@@ -171,10 +175,14 @@ function createService(args: {
   builtinName?: string;
   autoInstall?: boolean;
   defaultEnabled?: boolean;
+  official?: boolean;
   includeBuiltin?: boolean;
   pluginId?: string;
   rootDir?: string;
   watchBuiltinPluginSources?: boolean;
+  pluginHostArtifacts?: PluginHostArtifactRegistry;
+  restoreOnWindows?: boolean;
+  platform?: NodeJS.Platform;
 }): PluginService {
   return createPluginService({
     aiServices: createAiServiceRegistry(),
@@ -188,6 +196,7 @@ function createService(args: {
     logger,
     dataDir: args.dataDir,
     appVersion: "0.9.0",
+    ...(args.platform ? { platform: args.platform } : {}),
     bundledPlugins:
       args.includeBuiltin === false
         ? []
@@ -198,9 +207,14 @@ function createService(args: {
               autoInstall: args.autoInstall ?? true,
               rootDir: args.rootDir ?? fixtureRoot,
               defaultEnabled: args.defaultEnabled ?? true,
+              ...(args.official === undefined
+                ? {}
+                : { official: args.official }),
+              ...(args.restoreOnWindows ? { restoreOnWindows: true } : {}),
             },
           ],
     watchBuiltinPluginSources: args.watchBuiltinPluginSources,
+    pluginHostArtifacts: args.pluginHostArtifacts,
     loadTimeoutMs: 2000,
   });
 }
@@ -258,28 +272,51 @@ describe("builtin plugin reconciliation", () => {
 
   it("keeps official plugins bundled but out of the auto-install builtins", () => {
     const optionalNames = OFFICIAL_PLUGINS.map((plugin) => plugin.name);
-    expect(optionalNames).toEqual([
-      "github",
-      "tasks",
-      "theme-preview",
-    ]);
+    expect(optionalNames).toEqual(["editor-3d", "github", "skill-cleanup", "streamer-mode", "tasks", "theme-preview", "video-review"]);
     for (const name of optionalNames) {
       expect(BUILTIN_PLUGINS.map((plugin) => plugin.name)).not.toContain(name);
     }
     expect(OFFICIAL_PLUGINS.every((plugin) => !plugin.autoInstall)).toBe(true);
+    const backupLogin = BUILTIN_PLUGINS.find(
+      (plugin) => plugin.name === "backup-login",
+    );
+    expect(backupLogin).toMatchObject({
+      pluginId: "backup-login",
+      autoInstall: true,
+      defaultEnabled: false,
+      official: false,
+    });
+  });
+
+  it("omits the Cloudroom Official publisher label for non-official bundled plugins", async () => {
+    service = createService({
+      dataDir: join(workDir, "data"),
+      db,
+      defaultEnabled: false,
+      official: false,
+    });
+    await service.start();
+    const listed = service.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: "builtin-fixture",
+      enabled: false,
+      publisherLabel: null,
+    });
   });
 
   it("gives every builtin plugin a deliberate settings icon", async () => {
     const expectedIcons = new Map([
       ["cloudroom-guide", "Explore"],
       ["accounts", "Layers"],
+      ["backup-login", "DataTransfer"],
       ["ask-user-question", "MessageQuestion"],
+      ["auto-compact", "CircleArrowShrink"],
       ["automations", "Repeat"],
       ["connect", "Smartphone"],
       ["computer-use", "Cursor"],
       ["custom-instructions", "EditFile"],
       ["director", "Target"],
-      ["plugin-api-tester", "Beaker"],
       ["inline-vis", "AppWindow"],
       ["gpu", "Zap"],
       ["keep-awake", "Coffee"],
@@ -289,12 +326,13 @@ describe("builtin plugin reconciliation", () => {
       ["pdf-preview", "FileText"],
       ["environment-project-checkout", "Laptop"],
       ["environment-personal-workspace", "Folder"],
+      ["provider-a0lite", "./icons/a0lite.svg"],
       ["provider-acp", "./icons/acp.svg"],
-      ["plugin-api-docs", "./icons/ai-generative.svg"],
       ["provider-claude-code", "./icons/claude-code.svg"],
       ["provider-codex", "./icons/codex.svg"],
       ["provider-pi", "./icons/pi.svg"],
       ["provider-cloudroom-agent", "Cloud"],
+      ["provider-uncensored", "./icons/uncensored.svg"],
       ["provider-retry", "ArrowReloadHorizontal"],
       ["internet-watch", "WifiOff"],
       ["provider-usage", "ChartColumn"],
@@ -306,6 +344,8 @@ describe("builtin plugin reconciliation", () => {
       ["side-chat", "SideChat"],
       ["organization", "UserRound"],
       ["shared-projects", "UserRoundPlus"],
+      ["sites", "Globe"],
+      ["swarm", "Bot"],
       ["time-in-cloudroom", "Clock"],
       ["wallpaper", "Image"],
       ["workflows", "Workflow"],
@@ -364,24 +404,34 @@ describe("builtin plugin reconciliation", () => {
     await service.start();
     expect(service.list()[0]?.isOrphanedBuiltin).toBe(false);
     await service.stop();
-    // Docs shipped with the app until 2026-11-11.
-    upsertInstalledPlugin(db, {
-      id: "simple-notes",
-      source: "builtin:docs",
-      provenance: { kind: "catalog", marketplace: "bb-official", entryId: "docs" },
-      sourceIntent: { kind: "builtin", name: "docs" },
-      exactResolution: { kind: "builtin" },
-      updateState: {
-        lastCheckAt: null,
-        availableCompatibleVersion: null,
-        newestIncompatibleVersion: null,
-        statusDetail: null,
-      },
-      activeArtifactId: null,
-      rootDir: join(workDir, "gone"),
-      version: "0.2.2",
-      enabled: true,
-    });
+    // Retired bundled plugins that shipped with older builds.
+    for (const retired of [
+      { id: "simple-notes", name: "docs", version: "0.2.2" },
+      { id: "plugin-api-docs", name: "plugin-api-docs", version: "0.1.0" },
+      { id: "plugin-api-tester", name: "plugin-api-tester", version: "0.1.0" },
+    ]) {
+      upsertInstalledPlugin(db, {
+        id: retired.id,
+        source: `builtin:${retired.name}`,
+        provenance: {
+          kind: "catalog",
+          marketplace: "room-official",
+          entryId: retired.name,
+        },
+        sourceIntent: { kind: "builtin", name: retired.name },
+        exactResolution: { kind: "builtin" },
+        updateState: {
+          lastCheckAt: null,
+          availableCompatibleVersion: null,
+          newestIncompatibleVersion: null,
+          statusDetail: null,
+        },
+        activeArtifactId: null,
+        rootDir: join(workDir, "gone"),
+        version: retired.version,
+        enabled: true,
+      });
+    }
 
     service = createService({
       db,
@@ -393,10 +443,12 @@ describe("builtin plugin reconciliation", () => {
     expect(service.list()).toMatchObject([
       { id: "builtin-fixture", isOrphanedBuiltin: true },
     ]);
-    expect(getInstalledPlugin(db, "simple-notes")).toBeUndefined();
-    expect(
-      getInstalledPluginRegistration(db, "simple-notes")?.removedAt,
-    ).toEqual(expect.any(Number));
+    for (const id of ["simple-notes", "plugin-api-docs", "plugin-api-tester"]) {
+      expect(getInstalledPlugin(db, id)).toBeUndefined();
+      expect(getInstalledPluginRegistration(db, id)?.removedAt).toEqual(
+        expect.any(Number),
+      );
+    }
   });
 
   it("backfills every legacy source form once while preserving registration state", async () => {
@@ -548,45 +600,12 @@ describe("builtin plugin reconciliation", () => {
     expect(loadCount()).toBe(0);
   });
 
-  it("ships Plugin API Tester disabled on a fresh database", () => {
-    const pluginApiTester = BUILTIN_PLUGINS.find(
-      (builtin) => builtin.name === "plugin-api-tester",
-    );
-
-    expect(pluginApiTester?.defaultEnabled).toBe(false);
-  });
-
   it("ships the File Editor (monaco-editor) enabled on a fresh database", () => {
     const monacoEditor = BUILTIN_PLUGINS.find(
       (builtin) => builtin.name === "monaco-editor",
     );
 
     expect(monacoEditor?.defaultEnabled).toBe(true);
-  });
-
-  it("ships the Plugin Guide disabled on a fresh database", async () => {
-    const pluginGuide = BUILTIN_PLUGINS.find(
-      (builtin) => builtin.name === "plugin-api-docs",
-    );
-    expect(pluginGuide?.defaultEnabled).toBe(false);
-
-    service = createService({
-      db,
-      dataDir: join(workDir, "data"),
-      builtinName: "plugin-api-docs",
-      defaultEnabled: pluginGuide?.defaultEnabled,
-      rootDir: resolveBuiltinPluginRootPath("plugin-api-docs"),
-    });
-    await service.start();
-
-    expect(service.list()).toMatchObject([
-      {
-        id: "plugin-api-docs",
-        source: "builtin:plugin-api-docs",
-        enabled: false,
-        status: "disabled",
-      },
-    ]);
   });
 
   it("ships Workflows disabled on a fresh database", async () => {
@@ -740,6 +759,39 @@ describe("builtin plugin reconciliation", () => {
 
     expect(service.list()).toEqual([]);
     expect(loadCount()).toBe(1);
+  });
+
+  it("restores a builtin that Windows once hid, only on Windows", async () => {
+    service = createService({ db, dataDir: join(workDir, "data") });
+    await service.start();
+    await expect(service.remove("builtin-fixture")).resolves.toBe(true);
+    await service.stop();
+
+    for (const platform of ["darwin", "linux"] as const) {
+      service = createService({
+        db,
+        dataDir: join(workDir, "data"),
+        restoreOnWindows: true,
+        platform,
+      });
+      await service.start();
+      expect(service.list()).toEqual([]);
+      await service.stop();
+    }
+
+    service = createService({
+      db,
+      dataDir: join(workDir, "data"),
+      restoreOnWindows: true,
+      platform: "win32",
+    });
+    await service.start();
+    expect(service.list()).toMatchObject([
+      { id: "builtin-fixture", enabled: true, status: "running" },
+    ]);
+    expect(
+      getInstalledPluginRegistration(db, "builtin-fixture")?.removedAt,
+    ).toBeNull();
   });
 
   it("refreshes the builtin row when the bundled package version changes", async () => {
@@ -1079,6 +1131,47 @@ describe("builtin plugin reconciliation", () => {
     expect(packagedLoadCount()).toBe(before);
   });
 
+  it("serves a packaged builtin's loaded host artifact after an update swaps the file (#3275)", async () => {
+    const { targetRoot } = await copyPackagedBuiltinRuntime(workDir, [
+      "automations",
+    ]);
+    const root = join(targetRoot, "automations");
+    const packageJsonPath = join(root, "package.json");
+    const packageJson = JSON.parse(await readFile(packageJsonPath, "utf8"));
+    packageJson.room.host = "./dist/host.js";
+    await writeFile(packageJsonPath, JSON.stringify(packageJson));
+    const bytes = Buffer.from(
+      "export default { experimental_apiVersion: 1 };\n",
+    );
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    await writeFile(join(root, "dist", "host.js"), bytes);
+    await writeFile(
+      join(root, "dist", "host.meta.json"),
+      JSON.stringify({
+        sdkMajor: PLUGIN_SDK_MAJOR,
+        sdkVersion: PLUGIN_SDK_VERSION,
+        artifactDigest: digest,
+      }),
+    );
+    const pluginHostArtifacts = new PluginHostArtifactRegistry();
+    service = createService({
+      db,
+      dataDir: join(workDir, "data"),
+      builtinName: "automations",
+      rootDir: root,
+      pluginHostArtifacts,
+    });
+    await service.start();
+    await writeFile(join(root, "dist", "host.js"), "// next version\n");
+    const app = new Hono();
+    registerInternalPluginHostArtifactRoutes(app, { pluginHostArtifacts });
+
+    const response = await app.request(`/plugins/automations/host/${digest}`);
+
+    expect(response.status).toBe(200);
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+  });
+
   it("explicitly installs a packaged builtin without rebuilding its app bundle", async () => {
     const { targetRoot } = await copyPackagedBuiltinRuntime(workDir, [
       "automations",
@@ -1127,7 +1220,7 @@ describe("builtin plugin packaging", () => {
       await readFile(join(copiedRoot, "package.json"), "utf8"),
     );
     expect(packageJson).toMatchObject({
-      bb: {
+      room: {
         server: "./dist/server.js",
         app: "./dist/app.js",
         skills: ["skills"],

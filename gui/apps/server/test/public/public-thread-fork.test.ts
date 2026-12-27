@@ -19,7 +19,11 @@ import {
   threadResponseSchema,
   threadTimelineResponseSchema,
 } from "@cloudroom/server-contract";
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { appendClientTurnEventInTransaction } from "../../src/services/threads/thread-events.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
@@ -795,6 +799,60 @@ describe("public thread fork route", () => {
     });
   });
 
+  it("refuses a model the provider doesn't offer before snapshotting the source's work to a branch (#3815)", async () => {
+    await withTestHarness(async (harness) => {
+      const repo = mkdtempSync(join(tmpdir(), "fork-unoffered-"));
+      onTestFinished(() => rmSync(repo, { recursive: true, force: true }));
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+      git("init", "-q");
+      git("config", "user.name", "t");
+      git("config", "user.email", "t@t");
+      git("commit", "-q", "--allow-empty", "-m", "base");
+      writeFileSync(join(repo, "work.txt"), "uncommitted");
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: repo,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: repo,
+      });
+      const source = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "codex",
+      });
+
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          origin: "cli",
+          originKind: "fork",
+          projectId: project.id,
+          sourceThreadId: source.id,
+          providerId: "codex",
+          model: "gpt-nope",
+          input: [{ type: "text", text: "Go" }],
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: {
+              type: "managed-worktree",
+              baseBranch: { kind: "default" },
+            },
+          },
+        }),
+      });
+
+      expect(response.status).toBe(400);
+      expect(git("branch", "--list", "cloudroom/fork-*")).toBe("");
+    });
+  });
+
   it("inherits the source's recorded model, reasoning level, and service tier", async () => {
     await withTestHarness(async (harness) => {
       const { sourceThread } = seedForkSource(harness, {
@@ -920,6 +978,7 @@ function seedHistoryUserRequest(
   harness: TestAppHarness,
   args: {
     environmentId: string;
+    model?: string | undefined;
     requestId: ClientTurnRequestId;
     sequence: number;
     text: string;
@@ -938,7 +997,7 @@ function seedHistoryUserRequest(
       input: [{ type: "text", text: args.text }],
       target: { kind: "new-turn" },
       execution: {
-        model: "gpt-5",
+        model: args.model ?? "gpt-5",
         serviceTier: "default",
         reasoningLevel: "medium",
         permissionMode: "full",
@@ -954,7 +1013,11 @@ function seedHistoryUserRequest(
 
 function seedConversationForkSource(
   harness: TestAppHarness,
-  args: { providerId?: string; runningThirdTurn?: boolean } = {},
+  args: {
+    model?: string;
+    providerId?: string;
+    runningThirdTurn?: boolean;
+  } = {},
 ) {
   const { host } = seedHostSession(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, {
@@ -1010,6 +1073,7 @@ function seedConversationForkSource(
   });
   seedHistoryUserRequest(harness, {
     ...base,
+    model: args.model,
     requestId: secondRequestId,
     sequence: 6,
     text: "Reply only with the word second.",
@@ -1062,6 +1126,7 @@ function seedConversationForkSource(
   }
   seedHistoryUserRequest(harness, {
     ...base,
+    model: args.model,
     requestId: thirdRequestId,
     sequence: 12,
     text: "Reply only with the word third.",
@@ -1346,7 +1411,12 @@ describe("fork branch point and inherited history", () => {
 
   it("forks a harness without native fork as text, and a retry sends the chat once", async () => {
     await withTestHarness({}, async (harness) => {
-      const { sourceThread } = seedConversationForkSource(harness, { providerId: "acp-cursor", runningThirdTurn: false });
+      // The fork keeps its source's model, which Cursor doesn't list, and still starts (#3815).
+      const { sourceThread } = seedConversationForkSource(harness, {
+        model: "cursor-legacy",
+        providerId: "acp-cursor",
+        runningThirdTurn: false,
+      });
       const preview = await harness.app.request(`/api/v1/threads/${sourceThread.id}/fork-point/10`);
       expect(await readJson(preview)).toEqual({ exact: true, sequence: 11 });
 

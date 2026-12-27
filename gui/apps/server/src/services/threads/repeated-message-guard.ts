@@ -84,7 +84,7 @@ export function checkRepeatedMessage(
     senderThreadId === null
       ? raw
       : visibleText(
-          formatAgentThreadInput({ input: [...args.input], senderThreadId }),
+          formatAgentThreadInput({ db, input: [...args.input], senderThreadId }),
         );
   const recent = listRecentNewTurnRequestRows(db, {
     threadId,

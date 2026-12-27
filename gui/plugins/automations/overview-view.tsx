@@ -12,7 +12,7 @@ import {
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders as useProviders,
   type PluginProvidersState,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type {
   AutomationAgentSummary,
   AutomationReadProblem,
@@ -69,10 +69,12 @@ import {
   LoopSideMenu,
   type LoopMenuItem,
 } from "./templates-view.js";
+import { EmptyLoopsOverview } from "./empty-overview.js";
 import {
   LoopLimitSwitch,
   type CloudAutomation,
   type CloudAutomationActions,
+  type CloudAutomationList,
 } from "./cloud-view.js";
 import {
   CloudLoopDialog,
@@ -479,7 +481,7 @@ function FailedBadge({
 function NeedsYouBadge({ count }: { count: number }) {
   if (count === 0) return null;
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning-text">
+    <span className="loop-needs-you inline-flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning-text">
       <span className="size-1.5 rounded-full bg-warning" aria-hidden />
       {count} need{count === 1 ? "s" : ""} you
     </span>
@@ -556,31 +558,43 @@ function OrbitStat({
       onClick={onClick}
       className="min-w-0 rounded-lg text-left enabled:cursor-pointer enabled:hover:opacity-80"
     >
-      <div className="truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground">
+      <div className="text-[10.5px] font-bold uppercase tracking-[0.105em] text-muted-foreground @max-sm:text-[9px] @max-sm:tracking-normal">
         {label}
       </div>
-      <div className="mt-1 font-mono text-[19px] font-semibold tabular-nums leading-tight">
+      <div className="mt-1 truncate text-[20px] font-semibold tabular-nums leading-[1.1] tracking-[-0.045em] @xl:text-[24px]">
         {value}
       </div>
-      <div className="mt-2 h-1 overflow-hidden rounded-full bg-foreground/10">
+      <div className="loop-meter mt-2 h-1.5 overflow-hidden bg-foreground/10">
         {bar}
       </div>
-      <div className="mt-1.5 truncate text-[11.5px] text-muted-foreground">{hint}</div>
+      <div className="mt-1.5 text-[11.5px] text-muted-foreground @max-sm:text-[10px]">{hint}</div>
     </button>
   );
 }
 
-function OrbitRing({ ring, radius }: { ring: OrbitRingData; radius: number }) {
+function OrbitRing({
+  ring,
+  radius,
+  ready,
+}: {
+  ring: OrbitRingData;
+  radius: number;
+  /** Run history has loaded. Until then, `last` isn't news. */
+  ready: boolean;
+}) {
   const center = ORBIT_SIZE / 2;
   const span = 360 / ORBIT_TICKS;
   const group = useRef<SVGGElement>(null);
   const newest = useRef<SVGPathElement>(null);
   const ripple = useRef<SVGCircleElement>(null);
-  const seen = useRef(ring.last);
+  const seen = useRef<number | null>(null);
   // A run just finished: the ring steps forward one tick and the new tick pops in white.
+  // The first history the ring sees, and a run that disappears, never pop.
   useEffect(() => {
-    if (ring.last === seen.current) return;
-    seen.current = ring.last;
+    if (!ready) return;
+    const previous = seen.current;
+    seen.current = Math.max(previous ?? 0, ring.last);
+    if (previous === null || ring.last <= previous) return;
     if (
       typeof group.current?.animate !== "function" ||
       window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -610,16 +624,18 @@ function OrbitRing({ ring, radius }: { ring: OrbitRingData; radius: number }) {
       ],
       { duration: 900, easing: "ease-out" },
     );
-  }, [ring.last, span]);
+  }, [ready, ring.last, span]);
   const radians = (((ORBIT_TICKS - 0.5) * span - 90) * Math.PI) / 180;
   return (
     <>
       <g ref={group} style={{ transformOrigin: `${center}px ${center}px` }}>
         {ring.ticks.map((tick, index) => {
           const opacity =
-            tick === null ? 0.08 : 0.3 + (0.7 * index) / (ORBIT_TICKS - 1);
+            tick === null ? 0.08 : 0.4 + (0.6 * index) / (ORBIT_TICKS - 1);
           const color =
             tick === null ? "var(--foreground)" : ORBIT_TICK_COLOR[tick];
+          const width = tick === "done" ? 7 : 6;
+          const lit = tick === "done" ? "var(--loop-orbit-pop)" : color;
           return (
             <path
               key={index}
@@ -627,17 +643,16 @@ function OrbitRing({ ring, radius }: { ring: OrbitRingData; radius: number }) {
               className="loop-orbit-tick"
               d={orbitArc(radius, index * span + 1.5, (index + 1) * span - 1.5)}
               fill="none"
-              strokeWidth={6}
+              strokeWidth={width}
               stroke={color}
               strokeOpacity={opacity}
               style={
                 {
                   // The sweep lights an empty tick lime, so a circle with no runs still moves in colour.
                   "--loop-orbit-rest": opacity,
+                  "--loop-orbit-width": width,
                   "--loop-orbit-rest-stroke": color,
-                  "--loop-orbit-lit": tick === null ? 0.8 : 1,
-                  "--loop-orbit-lit-stroke":
-                    tick === null ? "var(--primary)" : color,
+                  "--loop-orbit-lit-stroke": tick === null ? "var(--primary)" : lit,
                   "--loop-orbit-at": (index + 0.5) / ORBIT_TICKS,
                 } as CSSProperties
               }
@@ -661,6 +676,92 @@ function OrbitRing({ ring, radius }: { ring: OrbitRingData; radius: number }) {
   );
 }
 
+function OrbitDial({
+  rings,
+  runsPerDay,
+  ready,
+}: {
+  rings: OrbitRingData[];
+  runsPerDay: number;
+  ready: boolean;
+}) {
+  const center = ORBIT_SIZE / 2;
+  const svg = useRef<SVGSVGElement>(null);
+  // Off screen, the CSS pauses the sweep. Set on the element, so scrolling never re-renders.
+  useEffect(() => {
+    const element = svg.current;
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) =>
+      element.toggleAttribute("data-offscreen", !entry?.isIntersecting),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className="loop-dial relative mx-auto size-[168px] shrink-0">
+      <svg
+        ref={svg}
+        viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
+        className="loop-orbit size-full overflow-visible"
+        aria-hidden
+      >
+        {[
+          ...rings,
+          // Always five tracks, so one loop doesn't sit alone in the circle.
+          ...Array.from(
+            { length: Math.max(0, 5 - rings.length) },
+            (_, index) => ({
+              key: `empty-${index}`,
+              last: 0,
+              ticks: Array<OrbitTick>(ORBIT_TICKS).fill(null),
+            }),
+          ),
+        ].map((ring, index) => (
+          <OrbitRing
+            key={ring.key}
+            ring={ring}
+            radius={center - 12 - index * 13}
+            ready={ready}
+          />
+        ))}
+        <g
+          className="loop-orbit-comet"
+          style={{ transformOrigin: `${center}px ${center}px` }}
+        >
+          {Array.from({ length: 14 }, (_, index) => (
+            <path
+              key={index}
+              className="loop-orbit-tail"
+              d={orbitArc(center - 2, -(index + 1) * 5, -index * 5 + 0.4)}
+              fill="none"
+              strokeWidth={2.5}
+              stroke="var(--primary)"
+              strokeOpacity={0.75 * (1 - index / 14) ** 1.6}
+            />
+          ))}
+          <circle
+            cx={center}
+            cy={2}
+            r={4}
+            fill="var(--primary)"
+            style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
+          />
+        </g>
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">
+        <div className="loop-dial-center">
+          <div className="font-mono text-[19px] font-semibold tracking-tighter tabular-nums">
+            {Math.round(runsPerDay).toLocaleString("en-US")}
+          </div>
+          <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
+            Runs a day
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function LoopOrbit({
   rings,
   running,
@@ -672,6 +773,7 @@ function LoopOrbit({
   failedToday,
   next,
   now,
+  ready,
   onReview,
 }: {
   rings: OrbitRingData[];
@@ -684,83 +786,28 @@ function LoopOrbit({
   failedToday: number;
   next: { name: string; at: number } | null;
   now: number;
+  ready: boolean;
   onReview?: () => void;
 }) {
-  const center = ORBIT_SIZE / 2;
   return (
     <section
       aria-label="Loops at a glance"
-      className="relative flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/10 bg-linear-to-b from-foreground/[0.035] to-foreground/[0.012] px-6 pt-[18px] pb-9 @max-lg:flex-col @max-lg:items-stretch"
+      className="loop-orbit-panel relative isolate flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/15 px-4 pt-[18px] pb-9 @max-xl:flex-col @max-xl:items-stretch @xl:px-6 @2xl:gap-[42px] @2xl:pr-[34px] @2xl:pl-10"
     >
-      <div className="relative mx-auto size-[168px] shrink-0">
-        <svg
-          viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
-          className="loop-orbit size-full overflow-visible"
-          aria-hidden
-        >
-          {[
-            ...rings,
-            // Always five tracks, so one loop doesn't sit alone in the circle.
-            ...Array.from({ length: Math.max(0, 5 - rings.length) }, (_, index) => ({
-              key: `empty-${index}`,
-              last: 0,
-              ticks: Array<OrbitTick>(ORBIT_TICKS).fill(null),
-            })),
-          ].map((ring, index) => (
-            <OrbitRing
-              key={ring.key}
-              ring={ring}
-              radius={center - 12 - index * 13}
-            />
-          ))}
-          <g
-            className="loop-orbit-comet"
-            style={{ transformOrigin: `${center}px ${center}px` }}
-          >
-            {Array.from({ length: 14 }, (_, index) => (
-              <path
-                key={index}
-                className="loop-orbit-tail"
-                d={orbitArc(center - 2, -(index + 1) * 5, -index * 5 + 0.4)}
-                fill="none"
-                strokeWidth={2.5}
-                stroke="var(--primary)"
-                strokeOpacity={0.75 * (1 - index / 14) ** 1.6}
-              />
-            ))}
-            <circle
-              cx={center}
-              cy={2}
-              r={4}
-              fill="var(--primary)"
-              style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
-            />
-          </g>
-        </svg>
-        <div className="absolute inset-0 grid place-items-center text-center">
-          <div>
-            <div className="font-mono text-[18px] font-semibold tabular-nums">
-              {Math.round(runsPerDay).toLocaleString("en-US")}
-            </div>
-            <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
-              Runs a day
-            </div>
-          </div>
-        </div>
-      </div>
+      <OrbitDial rings={rings} runsPerDay={runsPerDay} ready={ready} />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.08em] text-primary-text">
-          <span className="size-1.5 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
+        <div className="flex items-center gap-2 text-[10.5px] font-bold tracking-[0.105em] text-primary-text">
+          <span className="loop-live size-1.5 rounded-full bg-primary" />
           LIVE
         </div>
-        <div className="mt-2 text-[26px] font-semibold leading-none tracking-[-0.03em]">
+        <div className="mt-1.5 text-[26px] font-bold leading-none tracking-[-0.045em] @lg:text-[32px]">
           {running} {running === 1 ? "loop" : "loops"} running
         </div>
-        <div className="mt-1.5 text-[12.5px] text-muted-foreground">
+        <div className="mt-1.5 text-[13px] text-muted-foreground">
           {cloud} in Cloud · {running - cloud} on this Mac · every ring is a
           loop, every tick a run
         </div>
-        <div className="mt-3.5 grid grid-cols-3 gap-5">
+        <div className="mt-[18px] grid grid-cols-3 items-start gap-3 @xl:gap-5 @2xl:gap-8">
           <OrbitStat
             label="Runs so far"
             value={totalRuns.toLocaleString("en-US")}
@@ -771,11 +818,15 @@ function LoopOrbit({
           />
           <OrbitStat
             label="On their own"
-            value={ownPercent === null ? "—" : `${ownPercent}%`}
+            value={
+              ownPercent === null ? "—" : (
+                <span className="text-primary-text">{ownPercent}%</span>
+              )
+            }
             hint="No human needed"
             bar={
               <div
-                className="h-full rounded-full bg-primary"
+                className="h-full bg-primary"
                 style={{ width: `${ownPercent ?? 0}%` }}
               />
             }
@@ -794,7 +845,7 @@ function LoopOrbit({
             }
             bar={
               <div
-                className="h-full rounded-full bg-warning-text"
+                className="h-full bg-warning-text"
                 style={{
                   width: `${ownPercent === null ? 0 : 100 - ownPercent}%`,
                 }}
@@ -804,15 +855,15 @@ function LoopOrbit({
           />
         </div>
         {next ? (
-          <div className="mt-3.5 truncate border-t border-foreground/10 pt-2.5 text-[12.5px] text-muted-foreground">
+          <div className="mt-3.5 truncate border-t border-foreground/10 pt-2.5 font-mono text-xs text-muted-foreground">
             Next up:{" "}
-            <span className="font-medium text-foreground">
+            <span className="font-sans text-[13px] font-medium text-foreground">
               {next.name} {formatTimeUntil(next.at, now)}
             </span>
           </div>
         ) : null}
       </div>
-      <div className="absolute bottom-3 left-6 flex gap-3.5 text-[10.5px] text-muted-foreground">
+      <div className="absolute bottom-3 left-4 flex gap-3 text-[10.5px] text-muted-foreground @lg:left-6">
         {(
           [
             ["On its own", "bg-primary"],
@@ -835,7 +886,7 @@ function LoopLocation({ cloud }: { cloud: boolean }) {
     <>
       <span
         className={cn(
-          "flex shrink-0 items-center gap-1",
+          "flex shrink-0 items-center gap-1 font-medium",
           cloud ? "text-primary-text" : "text-muted-foreground",
         )}
       >
@@ -857,10 +908,12 @@ function LoopRepoTag({
   projectId,
   label,
   github,
+  hidden,
 }: {
   projectId: string | null | undefined;
   label: string;
   github: string | null;
+  hidden: boolean;
 }) {
   return (
     <>
@@ -879,6 +932,9 @@ function LoopRepoTag({
         title={github ?? label}
       >
         {label}
+        {hidden ? (
+          <span className="text-subtle-foreground"> (hidden)</span>
+        ) : null}
       </AutomationMetadataItem>
     </>
   );
@@ -904,6 +960,22 @@ function LoopBadges({
     </span>
   );
 }
+
+export type FixLoopTarget = {
+  key: string;
+  id: string;
+  name: string;
+  cloud: boolean;
+  projectId: string | null;
+  reason: string;
+};
+
+type PausedCardActions = FailurePause & {
+  repair?: ReturnType<NonNullable<LoopTemplatesState["repair"]>>;
+  onResume: () => void;
+  onFix?: () => void;
+  fixing?: boolean;
+};
 
 function LoopCard({
   name,
@@ -936,8 +1008,8 @@ function LoopCard({
   actions?: ReactNode;
   toggle: ReactNode;
   onOpen: () => void;
-  /** Its own failures paused it: the card shows only its name, why, and the one button that fixes it. */
-  paused?: FailurePause & { onResume: () => void };
+  /** Its own failures paused it: the card shows its name, full-width error, and Resume / Fix (or Reconnect). */
+  paused?: PausedCardActions;
 }) {
   if (paused) {
     return (
@@ -954,15 +1026,15 @@ function LoopCard({
     <div
       data-loop-card=""
       className={cn(
-        "group/card relative flex min-w-0 flex-col rounded-xl border border-foreground/10 bg-surface-raised px-3.5 pt-3 pb-2.5 transition-colors hover:border-foreground/20 [contain-intrinsic-size:auto_150px] [content-visibility:auto]",
+        "loop-tile group/card relative flex min-w-0 flex-col rounded-xl border border-foreground/10 bg-surface-raised px-3.5 pt-3.5 pb-3 transition-colors hover:border-foreground/25 @2xl:px-[18px] [contain-intrinsic-size:auto_175px] [content-visibility:auto]",
         muted && "opacity-60",
       )}
     >
-      <div className="flex items-start gap-3">
+      <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={onOpen}
-          className="min-w-0 flex-1 cursor-pointer text-left text-[14px] font-semibold leading-[1.35] tracking-[-0.005em] text-foreground after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-ring"
+          className="min-w-0 flex-1 cursor-pointer text-left text-[16px] font-semibold leading-[1.35] tracking-tight text-foreground after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-ring"
         >
           <span className="line-clamp-2">{name}</span>
         </button>
@@ -976,14 +1048,14 @@ function LoopCard({
         </div>
       </div>
       <div className="mt-2 flex min-w-0 items-center gap-2">
-        <span className="inline-flex min-w-0 items-center rounded-full border border-foreground/10 bg-foreground/[0.06] py-0.5 pr-2 pl-1.5 text-[11.5px] font-medium text-foreground/85">
+        <span className="inline-flex min-w-0 items-center rounded-full border border-foreground/10 bg-linear-to-b from-foreground/[0.06] to-foreground/[0.025] py-0.5 pr-2 pl-1.5 text-[11.5px] font-medium text-foreground/85 shadow-xs">
           {agent}
         </span>
         {badges}
       </div>
       <p
         className={cn(
-          "mt-2 line-clamp-2 text-[12.5px] leading-normal",
+          "mt-2.5 line-clamp-2 text-[13px] leading-[1.45]",
           report === null
             ? "italic text-subtle-foreground"
             : "text-muted-foreground",
@@ -992,19 +1064,19 @@ function LoopCard({
         {report ?? "No reviewed runs yet."}
       </p>
       <div className="flex-1" />
-      <div className="mt-2 flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle-foreground">
+      <div className="mt-2.5 flex min-w-0 items-center gap-1.5 text-xs text-subtle-foreground @2xl:gap-2">
         <LoopLocation cloud={cloud} />
         <span className="min-w-0 truncate">{schedule}</span>
         {repo}
       </div>
-      <div className="mt-2 flex items-center gap-2 border-t border-foreground/[0.06] pt-2 text-[11.5px] text-subtle-foreground">
+      <div className="loop-history mt-[9px] flex items-center gap-2 border-t border-foreground/10 pt-[9px] text-[11.5px] text-subtle-foreground">
         <LoopRunDots runs={runs} />
         <span
           className={cn(
-            "relative ml-auto whitespace-nowrap font-mono tabular-nums",
+            "relative ml-auto whitespace-nowrap font-mono font-medium tabular-nums",
             nextRun === "Running"
               ? "font-sans font-medium text-primary-text"
-              : "text-muted-foreground",
+              : "text-foreground/85",
           )}
           title={
             nextRunAt === null ? undefined : formatScheduleRunTime(nextRunAt)
@@ -1017,8 +1089,8 @@ function LoopCard({
   );
 }
 
-/** A paused loop: name, why it stopped, and one button. A loop Cloud refused for an agent's login gets Reconnect, which
- *  fixes every loop waiting on it; Resume can't. No agent, schedule, runs, or retry time (David, 2026-11-09). */
+/** A paused loop (Design 1, David 2026-11-27): name, full-width 2-line error, and footer actions. A loop Cloud refused
+ *  for an agent's login keeps Reconnect; every other paused loop shows quiet Resume and lime Fix. */
 function PausedLoopCard({
   name,
   cloud,
@@ -1028,16 +1100,19 @@ function PausedLoopCard({
 }: {
   name: string;
   cloud: boolean;
-  paused: FailurePause & { onResume: () => void };
+  paused: PausedCardActions;
   actions?: ReactNode;
   onOpen: () => void;
 }) {
   const login = loginOf({ kind: cloud ? "cloud" : "local", reason: paused.reason });
   const { waiting, code, error } = useReconnectState(login);
+  const [switching, setSwitching] = useState(false);
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
-    "relative flex h-[26px] shrink-0 items-center gap-1.5 rounded-md border border-primary/35 px-2.5 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:opacity-60";
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
+  const quietButton =
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/30 hover:bg-state-hover hover:text-foreground disabled:cursor-default disabled:opacity-60";
   return (
     <div
       data-loop-card=""
@@ -1057,15 +1132,24 @@ function PausedLoopCard({
           </span>
         ) : null}
       </div>
-      <div className="mt-2.5 flex min-w-0 items-center gap-2.5">
-        <p
-          className={cn("min-w-0 flex-1 truncate text-[12.5px] font-medium", waiting && code ? "text-foreground" : "text-destructive-text")}
-          title={error ?? paused.reason}
-        >
-          {line}
-        </p>
+      <p
+        className={cn("mt-1.5 line-clamp-2 text-[12.5px] font-medium leading-snug", waiting && code ? "text-foreground" : "text-destructive-text")}
+        title={error ?? paused.reason}
+      >
+        {line}
+      </p>
+      <div className="mt-auto flex items-center justify-end gap-2 pt-3">
+        {paused.repair && (
+          <button type="button" disabled={switching || waiting} className={quietButton}
+            onClick={() => {
+              setSwitching(true);
+              void paused.repair!.switchAgent().finally(() => setSwitching(false));
+            }}>
+            {switching ? "Starting…" : paused.repair.label}
+          </button>
+        )}
         {login ? (
-          <button type="button" disabled={waiting} onClick={() => reconnect(login)} className={button}>
+          <button type="button" disabled={waiting || switching} onClick={() => reconnect(login)} className={button}>
             {waiting ? (
               <>
                 <Icon name="Spinner" className="size-3 animate-spin" aria-hidden />
@@ -1076,10 +1160,17 @@ function PausedLoopCard({
             )}
           </button>
         ) : (
-          <button type="button" onClick={paused.onResume} className={button}>
-            <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
-            Resume
-          </button>
+          <>
+            <button type="button" onClick={paused.onResume} className={paused.onFix ? quietButton : button}>
+              <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
+              Resume
+            </button>
+            {paused.onFix ? (
+              <button type="button" disabled={paused.fixing} onClick={paused.onFix} className={button}>
+                {paused.fixing ? "Starting…" : "Fix"}
+              </button>
+            ) : null}
+          </>
         )}
       </div>
     </div>
@@ -1097,6 +1188,8 @@ export function OverviewRow({
   runs = [],
   report = null,
   paused,
+  onFix,
+  fixing = false,
   onNavigate,
   onEnabledChange,
 }: {
@@ -1109,7 +1202,9 @@ export function OverviewRow({
   repo?: ReactNode;
   runs?: readonly RunTick[];
   report?: string | null;
-  paused?: FailurePause | null;
+  paused?: (FailurePause & Pick<PausedCardActions, "repair">) | null;
+  onFix?: () => void;
+  fixing?: boolean;
   onNavigate: (route: AutomationDetailRoute) => void;
   onEnabledChange: (
     enabled: boolean,
@@ -1138,7 +1233,11 @@ export function OverviewRow({
       cloud={false}
       paused={
         paused
-          ? { ...paused, onResume: () => setEnabled(true) }
+          ? {
+              ...paused,
+              onResume: () => setEnabled(true),
+              ...(onFix ? { onFix, fixing } : {}),
+            }
           : undefined
       }
       agent={
@@ -1151,8 +1250,14 @@ export function OverviewRow({
       }
       badges={
         <LoopBadges
-          status={automation.lastRunStatus}
-          lastError={automation.lastError}
+          status={
+            automation.waitingReason ? "skipped" : automation.lastRunStatus
+          }
+          lastError={
+            automation.waitingReason
+              ? `Waiting: ${automation.waitingReason}`
+              : automation.lastError
+          }
           needsYou={needsYou}
         />
       }
@@ -1194,6 +1299,8 @@ export function CloudAutomationRow({
   runs = [],
   report = null,
   paused,
+  onFix,
+  fixing = false,
   actions,
 }: {
   automation: CloudAutomation;
@@ -1204,7 +1311,9 @@ export function CloudAutomationRow({
   repo?: ReactNode;
   runs?: readonly RunTick[];
   report?: string | null;
-  paused?: FailurePause | null;
+  paused?: (FailurePause & Pick<PausedCardActions, "repair">) | null;
+  onFix?: () => void;
+  fixing?: boolean;
   actions: CloudAutomationActions;
 }) {
   const nextRunAt =
@@ -1215,7 +1324,11 @@ export function CloudAutomationRow({
       cloud
       paused={
         paused
-          ? { ...paused, onResume: () => actions.onEnabledChange(automation, true) }
+          ? {
+              ...paused,
+              onResume: () => actions.onEnabledChange(automation, true),
+              ...(onFix ? { onFix, fixing } : {}),
+            }
           : undefined
       }
       agent={
@@ -1444,6 +1557,29 @@ function sortByName(
   );
 }
 
+function isCompletedLocalOneShot({ automation }: OverviewEntry, now: number): boolean {
+  if ("problem" in automation) return false;
+  return (
+    getOneShotLifecycle({
+      enabled: automation.enabled,
+      trigger: automation.trigger,
+      runCount: automation.runCount,
+      lastRunStatus: automation.lastRunStatus,
+      now,
+    }) === "completed"
+  );
+}
+
+function isCompletedCloudOneShot(automation: CloudAutomation): boolean {
+  return (
+    !automation.enabled &&
+    automation.cron === null &&
+    !isCloudWebhook(automation) &&
+    automation.runs > 0 &&
+    !automation.last_error
+  );
+}
+
 function cloudLifecycleSortRank(automation: CloudAutomation): number {
   const once = automation.cron === null && !isCloudWebhook(automation);
   if (!automation.enabled) return once && automation.runs > 0 ? 3 : 2;
@@ -1468,7 +1604,7 @@ function NewLoopMenu({
           type="button"
           size="sm"
           aria-label="New loop"
-          className="ml-1 h-8 gap-1.5 px-2.5"
+          className="loop-new ml-1 h-8 gap-1.5 px-2.5"
         >
           <Icon name="Plus" className="size-3.5" aria-hidden />
           New
@@ -1506,6 +1642,8 @@ function NewLoopMenu({
 
 type LoopScope = "all" | "off" | `repo:${string}`;
 
+const CLOUD_WAIT_MS = 3_000;
+
 const repoScope = (projectId: string | null | undefined): LoopScope =>
   `repo:${projectId ?? "none"}`;
 
@@ -1516,6 +1654,8 @@ export function AutomationOverviewView({
   onOpenDetail,
   onEnabledChange,
   onPriorityChange,
+  onFixLoop,
+  fixingKey = null,
   onCreateViaChat,
   activeMode,
   onModeChange,
@@ -1540,14 +1680,12 @@ export function AutomationOverviewView({
     route: AutomationDetailRoute,
     priority: LoopPriority,
   ) => Promise<void>;
+  onFixLoop?: (target: FixLoopTarget) => void;
+  fixingKey?: string | null;
   onCreateViaChat: (prompt?: string) => void;
   activeMode: AutomationCollectionMode;
   onModeChange: (mode: AutomationCollectionMode) => void;
-  cloud?: {
-    rows: readonly CloudAutomation[];
-    loaded?: boolean;
-    actions: CloudAutomationActions;
-  };
+  cloud?: CloudAutomationList & { actions: CloudAutomationActions };
   review?: LoopReviewState;
   templates?: LoopTemplatesState;
   localDialog?: {
@@ -1684,7 +1822,9 @@ export function AutomationOverviewView({
   );
 
   const repoOf = (projectId: string | null | undefined, fallback?: string) => {
-    const project = templates?.projects?.find((item) => item.id === projectId);
+    const visible = templates?.projects?.find((item) => item.id === projectId);
+    const hidden = visible ? undefined : templates?.hiddenProjects?.find((item) => item.id === projectId);
+    const project = visible ?? hidden;
     const github = project?.github ?? null;
     return {
       label:
@@ -1693,6 +1833,7 @@ export function AutomationOverviewView({
         fallback ??
         (projectId === PERSONAL_PROJECT_ID ? "Personal" : "Other"),
       github,
+      hidden: hidden !== undefined,
     };
   };
   const dialogContext = (
@@ -1739,6 +1880,7 @@ export function AutomationOverviewView({
             enabled: automation.enabled,
             lastError: automation.lastError,
             at: automation.updatedAt,
+            pause: automation.pause ?? null,
           },
           now,
         );
@@ -1766,7 +1908,7 @@ export function AutomationOverviewView({
     const repo = repoOf(projectId, fallback);
     repos.set(id, {
       id,
-      label: repo.label,
+      label: repo.hidden ? `${repo.label} (hidden)` : repo.label,
       icon: repo.github ? "GithubLogo" : "Laptop",
       count: 1,
       title: repo.github ?? repo.label,
@@ -1775,30 +1917,47 @@ export function AutomationOverviewView({
   for (const entry of entries ?? []) {
     if (isActiveEntry(entry) || localPause(entry.automation))
       countRepo(entry.project.id, entry.project.name);
-    else offCount += 1;
+    else if (!isCompletedLocalOneShot(entry, now)) offCount += 1;
   }
   for (const automation of cloudRows) {
     if (automation.enabled || cloudPause(automation))
       countRepo(automation.project_id);
-    else offCount += 1;
+    else if (!isCompletedCloudOneShot(automation)) offCount += 1;
   }
   const repoItems = [...repos.values()].sort(
     (left, right) =>
       right.count - left.count || left.label.localeCompare(right.label),
   );
+  const visibleLoopCount =
+    repoItems.reduce((sum, item) => sum + item.count, 0) + offCount;
   const activeScope =
     scope === "all" || scope === "off" || repos.has(scope) ? scope : "all";
+  // A picked repo that left the menu stays on All, so turning its loop back on doesn't hide the rest (#2869).
+  useEffect(() => {
+    if (entries !== null && scope !== activeScope) setScope(activeScope);
+  }, [activeScope, entries, scope]);
   const inScope = (projectId: string | null | undefined) =>
     activeScope === "all" ||
     activeScope === "off" ||
     activeScope === repoScope(projectId);
 
+  // Waits briefly for Cloud so both lists show together, but a slow website never hides Local loops for long.
+  const cloudPending = cloud?.status === "loading";
+  const [cloudWaitOver, setCloudWaitOver] = useState(false);
+  useEffect(() => {
+    if (!cloudPending || cloudWaitOver) return;
+    const timer = setTimeout(() => setCloudWaitOver(true), CLOUD_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [cloudPending, cloudWaitOver]);
+  const loading =
+    entries === null ||
+    (cloudPending && (!cloudWaitOver || entries.length === 0));
   let body: ReactNode;
   if (error !== null) {
     body = (
       <ResourceListState state="error" message={error} onRetry={onRetry} />
     );
-  } else if (entries === null) {
+  } else if (loading) {
     body = (
       <DelayedLoading>
         <ResourceListState state="loading" message="Loading loops" />
@@ -1844,15 +2003,20 @@ export function AutomationOverviewView({
       automation,
       project,
       scriptAgents,
-    }: OverviewEntry) =>
-      "problem" in automation ? (
-        <AutomationProblemRow
-          key={automation.id}
-          automation={automation}
-          project={project}
-          onNavigate={onOpenDetail}
-        />
-      ) : (
+    }: OverviewEntry) => {
+      if ("problem" in automation) {
+        return (
+          <AutomationProblemRow
+            key={automation.id}
+            automation={automation}
+            project={project}
+            onNavigate={onOpenDetail}
+          />
+        );
+      }
+      const pause = localPause(automation);
+      const fixKey = `local:${automation.id}`;
+      return (
         <OverviewRow
           key={automation.id}
           automation={automation}
@@ -1862,7 +2026,21 @@ export function AutomationOverviewView({
           needsYou={needsYou.get(automation.id) ?? 0}
           runs={history.get(automation.id)}
           report={reports.get(automation.id) ?? null}
-          paused={localPause(automation)}
+          paused={pause && { ...pause, repair: templates?.repair?.(automation) }}
+          {...(pause && onFixLoop
+            ? {
+                onFix: () =>
+                  onFixLoop({
+                    key: fixKey,
+                    id: automation.id,
+                    name: automation.name,
+                    cloud: false,
+                    projectId: automation.projectId,
+                    reason: pause.reason,
+                  }),
+                fixing: fixingKey === fixKey,
+              }
+            : {})}
           repo={repoTag(project.id, project.name)}
           leading={
             <LoopPriorityMenu
@@ -1886,6 +2064,7 @@ export function AutomationOverviewView({
           onEnabledChange={onEnabledChange}
         />
       );
+    };
     const localItem = (entry: OverviewEntry): ListItem => ({
       name: entry.automation.name,
       nextRunAt:
@@ -1900,38 +2079,56 @@ export function AutomationOverviewView({
       }),
       node: renderEntry(entry),
     });
-    const cloudItem = (automation: CloudAutomation): ListItem => ({
-      name: automation.name,
-      nextRunAt: cloudNextRunAt(automation),
-      rank: cloudLifecycleSortRank(automation),
-      priority: cloudPriority(automation),
-      node: cloud ? (
-        <CloudAutomationRow
-          key={automation.id}
-          automation={automation}
-          providers={providers}
-          now={now}
-          needsYou={needsYou.get(cloudKey(automation)) ?? 0}
-          runs={history.get(cloudKey(automation))}
-          report={reports.get(cloudKey(automation)) ?? null}
-          paused={cloudPause(automation)}
-          repo={repoTag(automation.project_id)}
-          leading={
-            <LoopPriorityMenu
-              priority={cloudPriority(automation)}
-              name={automation.name}
-              onChange={(priority) => setCloudPriority(automation, priority)}
-            />
-          }
-          actions={{
-            ...cloud.actions,
-            onOpen: (a) => setOpenCloudId(a.id),
-          }}
-        />
-      ) : null,
-    });
+    const cloudItem = (automation: CloudAutomation): ListItem => {
+      const pause = cloudPause(automation);
+      const fixKey = `cloud:${automation.id}`;
+      return {
+        name: automation.name,
+        nextRunAt: cloudNextRunAt(automation),
+        rank: cloudLifecycleSortRank(automation),
+        priority: cloudPriority(automation),
+        node: cloud ? (
+          <CloudAutomationRow
+            key={automation.id}
+            automation={automation}
+            providers={providers}
+            now={now}
+            needsYou={needsYou.get(cloudKey(automation)) ?? 0}
+            runs={history.get(cloudKey(automation))}
+            report={reports.get(cloudKey(automation)) ?? null}
+            paused={pause && { ...pause, repair: templates?.repair?.(automation) }}
+            {...(pause && onFixLoop
+              ? {
+                  onFix: () =>
+                    onFixLoop({
+                      key: fixKey,
+                      id: automation.id,
+                      name: automation.name,
+                      cloud: true,
+                      projectId: automation.project_id ?? null,
+                      reason: pause.reason,
+                    }),
+                  fixing: fixingKey === fixKey,
+                }
+              : {})}
+            repo={repoTag(automation.project_id)}
+            leading={
+              <LoopPriorityMenu
+                priority={cloudPriority(automation)}
+                name={automation.name}
+                onChange={(priority) => setCloudPriority(automation, priority)}
+              />
+            }
+            actions={{
+              ...cloud.actions,
+              onOpen: (a) => setOpenCloudId(a.id),
+            }}
+          />
+        ) : null,
+      };
+    };
     const grid = (items: readonly ListItem[]) => (
-      <div className="grid grid-cols-1 gap-2.5 @xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3.5 @xl:grid-cols-2">
         {items.map((item) => item.node)}
       </div>
     );
@@ -1940,11 +2137,19 @@ export function AutomationOverviewView({
       const offRest = [
         ...visibleEntries
           .filter(
-            (entry) => !isActiveEntry(entry) && !localPause(entry.automation),
+            (entry) =>
+              !isActiveEntry(entry) &&
+              !localPause(entry.automation) &&
+              !isCompletedLocalOneShot(entry, now),
           )
           .map(localItem),
         ...visibleCloud
-          .filter((automation) => !automation.enabled && !cloudPause(automation))
+          .filter(
+            (automation) =>
+              !automation.enabled &&
+              !cloudPause(automation) &&
+              !isCompletedCloudOneShot(automation),
+          )
           .map(cloudItem),
       ];
       const offItems =
@@ -2022,11 +2227,13 @@ export function AutomationOverviewView({
       const orbitLoops = [
         ...activeLocal.map((automation) => ({
           key: automation.id,
-          perDay: cronRunsPerDay(
+          perDay:
             automation.trigger.triggerType === "schedule"
-              ? automation.trigger.cron
-              : null,
-          ),
+              ? cronRunsPerDay(automation.trigger.cron)
+              : automation.trigger.triggerType === "interval" &&
+                  automation.execution.mode === "agent"
+                ? 86_400 / automation.trigger.intervalSeconds
+                : 0,
         })),
         ...activeCloud.map((automation) => ({
           key: cloudKey(automation),
@@ -2053,6 +2260,7 @@ export function AutomationOverviewView({
         <>
           <LoopOrbit
             rings={rings}
+            ready={review?.data != null}
             running={activeItems.length}
             cloud={activeCloud.length}
             runsPerDay={orbitLoops.reduce((sum, loop) => sum + loop.perDay, 0)}
@@ -2136,8 +2344,8 @@ export function AutomationOverviewView({
       );
     }
     body = (
-      <div className="@container">
-        <div className="grid items-start gap-7 pb-6 @2xl:grid-cols-[10rem_minmax(0,1fr)]">
+      <div className="loop-overview @container/templates">
+        <div className="grid items-start gap-5 pb-6 @[32rem]/templates:grid-cols-[10rem_minmax(0,1fr)] @[32rem]/templates:gap-7">
           <LoopSideMenu
             label="Repos"
             heading="Repos"
@@ -2165,13 +2373,13 @@ export function AutomationOverviewView({
       </div>
     );
   }
-  // With no loops at all, Overview shows the templates. Only after both lists loaded without an error.
-  const templatesInOverview =
+  // With no loops at all, Overview shows the Orbit starter view. Only after both lists loaded without an error.
+  const emptyOverview =
     activeMode === "installed" &&
     error === null &&
     entries !== null &&
     entries.length === 0 &&
-    cloud?.loaded === true &&
+    cloud?.status === "loaded" &&
     cloudRows.length === 0;
   return (
     <ResourceCollectionPage
@@ -2181,8 +2389,7 @@ export function AutomationOverviewView({
         {
           id: "installed",
           label: "Overview",
-          count:
-            entries === null ? undefined : entries.length + cloudRows.length,
+          count: loading ? undefined : visibleLoopCount,
         },
         {
           id: "review",
@@ -2196,9 +2403,9 @@ export function AutomationOverviewView({
       onModeChange={onModeChange}
       actions={
         <>
-          {activeMode === "installed" && !templatesInOverview ? (
+          {activeMode === "installed" && !emptyOverview ? (
             <>
-              <div className="relative w-44 sm:w-56">
+              <div className="relative w-44 min-w-0 sm:w-56">
                 <Icon
                   name="Search"
                   className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -2209,7 +2416,7 @@ export function AutomationOverviewView({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="Search loops"
                   aria-label="Search loops"
-                  className="h-8 border-0 bg-muted/50 pl-8 text-sm"
+                  className="h-8 border-foreground/10 bg-foreground/5 pl-8 text-sm"
                 />
               </div>
               <ResourceSortMenu
@@ -2268,11 +2475,23 @@ export function AutomationOverviewView({
             onMark={review.onMark}
           />
         </ResourceCollectionViewport>
-      ) : (activeMode === "templates" || templatesInOverview) && templates ? (
+      ) : activeMode === "templates" && templates ? (
         <ResourceCollectionViewport scrollId="automations-templates">
-          <LoopTemplatesView
+          {/* Until the projects load, a card can't tell which repos run it, so it would wrongly offer Add. */}
+          {templates.projects === null ? (
+            <DelayedLoading>
+              <ResourceListState state="loading" message="Loading templates" />
+            </DelayedLoading>
+          ) : <LoopTemplatesView
             entries={entries}
             cloudRows={cloudRows}
+            templates={templates}
+          />}
+        </ResourceCollectionViewport>
+      ) : emptyOverview && templates ? (
+        <ResourceCollectionViewport scrollId="automations-empty-overview">
+          <EmptyLoopsOverview
+            orbit={<OrbitDial rings={[]} runsPerDay={0} ready={false} />}
             templates={templates}
             renderAgent={(agent) => (
               <AutomationAgentLine
@@ -2281,6 +2500,8 @@ export function AutomationOverviewView({
                 compact
               />
             )}
+            onOpenTemplates={() => onModeChange("templates")}
+            onOpenScans={() => onModeChange("scans")}
           />
         </ResourceCollectionViewport>
       ) : (
@@ -2298,6 +2519,24 @@ export function AutomationOverviewView({
           priority={cloudPriority(openCloud)}
           onPriorityChange={(priority) => setCloudPriority(openCloud, priority)}
           actions={cloud.actions}
+          {...(cloudPause(openCloud) && onFixLoop
+            ? {
+                onFix: () => {
+                  const pause = cloudPause(openCloud);
+                  if (!pause) return;
+                  setOpenCloudId(null);
+                  onFixLoop({
+                    key: `cloud:${openCloud.id}`,
+                    id: openCloud.id,
+                    name: openCloud.name,
+                    cloud: true,
+                    projectId: openCloud.project_id ?? null,
+                    reason: pause.reason,
+                  });
+                },
+                fixing: fixingKey === `cloud:${openCloud.id}`,
+              }
+            : {})}
           onClose={() => setOpenCloudId(null)}
         />
       ) : null}

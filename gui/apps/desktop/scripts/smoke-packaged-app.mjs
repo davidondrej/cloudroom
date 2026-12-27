@@ -1,8 +1,9 @@
 import { sleep, waitForChildExit } from "./child-process-helpers.mjs";
 import { appendOutput, formatProcessOutput } from "./smoke-output.mjs";
 import { spawn } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -132,7 +133,22 @@ async function startSmokeServer({
   const preloadReady = new Promise((resolvePromise) => {
     resolvePreloadReady = resolvePromise;
   });
+  // The app trusts only replies signed with the key in its data folder, like the real server's (isServerProofValid in
+  // @cloudroom/config/caller-proof): HMAC-SHA256 of "<challenge> <local address> <local port>", base64url.
+  const proofDir = join(dataDir, "caller-proofs");
+  const serverKey = randomBytes(32).toString("hex");
+  await mkdir(proofDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(proofDir, "server-key"), serverKey, { mode: 0o600 });
   const server = createServer((request, response) => {
+    const challenge = request.headers["x-cloudroom-server-challenge"];
+    if (typeof challenge === "string") {
+      response.setHeader(
+        "x-cloudroom-server-proof",
+        createHmac("sha256", Buffer.from(serverKey, "hex"))
+          .update(`${challenge} ${request.socket.localAddress} ${request.socket.localPort}`)
+          .digest("base64url"),
+      );
+    }
     if (request.url === "/health") {
       writeJson(response, { ok: true });
       return;
@@ -339,13 +355,13 @@ async function runPackagedSmoke(appBinary, smokeRoot) {
     // The smoke server answers the bb probe, so a packaged build treats it as a
     // foreign bb and asks before attaching. No one is here to click, so opt out
     // and keep exercising the real attach path.
-    BB_DESKTOP_ATTACH_WITHOUT_PROMPT: "1",
-    BB_DESKTOP_OPEN_DEVTOOLS: "0",
-    BB_DESKTOP_VERSION_FEED_URL: `${serverUrl}/desktop-version.json`,
+    ROOM_DESKTOP_ATTACH_WITHOUT_PROMPT: "1",
+    ROOM_DESKTOP_OPEN_DEVTOOLS: "0",
+    ROOM_DESKTOP_VERSION_FEED_URL: `${serverUrl}/desktop-version.json`,
     ROOM_SERVER_URL: serverUrl,
   };
-  delete childEnv.BB_DESKTOP_APP_URL;
-  delete childEnv.BB_DESKTOP_NODE_EXEC_PATH;
+  delete childEnv.ROOM_DESKTOP_APP_URL;
+  delete childEnv.ROOM_DESKTOP_NODE_EXEC_PATH;
   delete childEnv.ELECTRON_RUN_AS_NODE;
 
   const child = spawn(

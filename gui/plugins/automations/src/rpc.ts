@@ -10,7 +10,9 @@ import {
   createAutomationInputSchema,
   linkThreadInputSchema,
   listAutomationsInputSchema,
+  loopAgentSchema,
   loopPrioritySchema,
+  MAX_LOOP_AGENTS,
   projectAutomationInputSchema,
   reasoningLevelSchema,
   reviewMarkInputSchema,
@@ -20,13 +22,25 @@ import {
 } from "./rpc-types.js";
 import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
-import type { Db } from "./data.js";
+import {
+  getStartingRun,
+  hasTargetAutomation,
+  isAutomationSpawnedThread,
+  listRunningAutomationRunsByThread,
+  listWaitingWakes,
+  type Db,
+} from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
-import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
+import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
+import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
+import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
+import { offeredAgent } from "../templates.js";
+import { readyAgents, UNCENSORED_DEEPSEEK_1214 } from "../lib/template-agents.js";
+import { cloudWakes, wakeText, type CloudWakeRow } from "../wake-events.js";
 import {
   forgetCloud,
   loopThreads,
@@ -39,7 +53,7 @@ import {
 const cloudAutomationInputSchema = z
   .object({
     // "history": a Jev loop's runs for its dialog; they start no thread, so Review has none of them.
-    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history"]),
+    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history", "experimental_agents"]),
   })
   .passthrough();
 
@@ -63,6 +77,63 @@ const cloudTemplateInputSchema = z
     reasoningLevel: reasoningLevelSchema,
     priority: loopPrioritySchema,
     secrets: z.array(z.string().min(1)).optional(),
+    agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
+    ifChanged: z.union([z.literal(true), z.string().min(1).max(200)]).optional(),
+    backoff: z.literal(true).optional(),
+    maxInterval: z.string().min(1).max(40).optional(),
+  })
+  .strict();
+
+const templatesCatalogOutputSchema = z
+  .object({
+    catalog: z
+      .object({
+        version: z.literal(1),
+        categories: z
+          .array(
+            z.object({ id: z.string(), label: z.string(), icon: z.string(), color: z.string() }).strict(),
+          )
+          .readonly(),
+        collections: z
+          .object({
+            starter: z.array(z.string()).readonly(),
+            featured: z.array(z.string()).readonly(),
+            essential: z.array(z.string()).readonly(),
+            planPopup: z.array(z.string()).readonly(),
+          })
+          .strict(),
+        templates: z
+          .array(
+            z
+              .object({
+                id: z.string(),
+                name: z.string(),
+                description: z.string(),
+                category: z.string(),
+                priority: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+                icon: z.string(),
+                cron: z.string(),
+                providerId: z.string(),
+                model: z.string(),
+                reasoningLevel: reasoningLevelSchema,
+                prompt: z.string(),
+                badge: z.string().optional(),
+                previousNames: z.array(z.string()).readonly().optional(),
+                tokensPerRun: z.number().optional(),
+                localOnly: z.literal(true).optional(),
+                secrets: z.array(z.string()).readonly().optional(),
+                agents: z.array(loopAgentSchema).readonly().optional(),
+                ifChanged: z.union([z.literal(true), z.string()]).optional(),
+                backoff: z.literal(true).optional(),
+                maxInterval: z.string().optional(),
+                minAppVersion: z.string().optional(),
+              })
+              .strict(),
+          )
+          .readonly(),
+      })
+      .strict(),
+    refreshing: z.boolean(),
   })
   .strict();
 
@@ -71,10 +142,19 @@ const cloudTemplateInputSchema = z
 const scanSourceSchema = z.literal("new_thread").optional();
 const scanKindSchema = z.enum(["workflow", "cyber"]);
 const scanStartInputSchema = z.object({ kind: scanKindSchema, source: scanSourceSchema }).strict().nullable();
-/** Per kind: the last scan thread started on this computer, if it still exists, and whether one ever started here. */
-const scanStateSchema = z.object({ thread: z.string().nullable(), used: z.boolean() }).strict();
+/** Per kind: the last scan thread started on this computer, if it still exists, whether it is still running,
+ *  and whether one ever started here. */
+const scanStateSchema = z.object({ thread: z.string().nullable(), running: z.boolean(), used: z.boolean() }).strict();
 
 export const automationRpcContract = defineRpcContract({
+  running_in_thread: { input: z.object({ threadId: z.string() }), output: z.boolean() },
+  loop_grant: {
+    input: z.object({
+      threadId: z.string(),
+      route: z.enum(["report", "archive"]),
+    }),
+    output: z.boolean(),
+  },
   automations_overview: {
     input: z.null(),
     output: automationsOverviewResponseSchema,
@@ -137,9 +217,9 @@ export const automationRpcContract = defineRpcContract({
     input: cloudAutomationInputSchema,
     output: z.unknown(),
   },
-  // The API key names in Settings → Cloud environment, for a Cloud loop's Secrets picker (ADR 0342).
+  // The API key names of the Cloud environment a loop's runs start in, for its Secrets picker (ADR 0342, #5425).
   cloud_keys: {
-    input: z.null(),
+    input: z.object({ id: z.string().min(1) }).strict(),
     output: z.object({ names: z.array(z.string()) }).strict(),
   },
   // Loops their own failures paused, local and Cloud, for the sidebar's paused label (ADR 20261101-191413).
@@ -147,9 +227,9 @@ export const automationRpcContract = defineRpcContract({
     input: z
       .object({
         fresh: z.literal(true).optional(),
-        // The open threads the sidebar shows: only they are looked up for the loop icon (#1136).
+        // The open threads the sidebar shows: only they are looked up for loop names (#1136).
         threads: z.array(z.string()).optional(),
-        // Only the icons, when those threads changed: the paused loops aren't read again (no `loops` back).
+        // Only the loop names, when those threads changed: the paused loops aren't read again (no `loops` back).
         iconsOnly: z.literal(true).optional(),
       })
       .strict()
@@ -157,10 +237,17 @@ export const automationRpcContract = defineRpcContract({
     output: z
       .object({
         loops: z.array(pausedLoopSchema).optional(),
-        // Hover text for the sidebar's loop icon, per thread (#1136).
+        // Loop names for the purpose cards, per thread (#1136).
         threads: z.record(z.string(), z.string()),
       })
       .strict(),
+  },
+  // A thread's wake events still waiting, for the line under its last message (docs/scopes/wake-events.md).
+  wake_events: {
+    input: z.object({ threadId: z.string() }).strict(),
+    output: z.array(
+      z.object({ id: z.string(), projectId: z.string().nullable(), at: z.number().nullable(), text: z.string() }).strict(),
+    ),
   },
   // Usage estimates (docs/scopes/loops.md): each schedule's rough share of the weekly Claude or Codex limit.
   automations_usage: {
@@ -169,6 +256,10 @@ export const automationRpcContract = defineRpcContract({
       .object({ limit: z.string(), percents: z.record(z.string(), z.number()) })
       .strict()
       .nullable(),
+  },
+  templates_catalog: {
+    input: z.object({ refresh: z.boolean().optional() }).strict().nullable(),
+    output: templatesCatalogOutputSchema,
   },
   templates_usage: {
     input: z.null(),
@@ -188,7 +279,7 @@ export const automationRpcContract = defineRpcContract({
   },
   scans_start: {
     input: scanStartInputSchema,
-    output: z.object({ threadId: z.string() }).strict(),
+    output: z.object({ threadId: z.string(), readersReason: z.enum(["region", "quota"]).optional() }).strict(),
   },
   scans_upgrade_clicked: {
     input: z.null(),
@@ -196,19 +287,28 @@ export const automationRpcContract = defineRpcContract({
   },
   scans_state: {
     input: z.null(),
-    output: z.object({ workflow: scanStateSchema, cyber: scanStateSchema }).strict(),
+    output: z
+      .object({
+        workflow: scanStateSchema,
+        cyber: scanStateSchema,
+        cheapPlan: cheapScanPlanSchema.nullable().optional(),
+        /** Whether the Cyber scan checks this computer too: collect.py's computer checks run on macOS only (#3758). */
+        computerChecks: z.boolean().optional(),
+      })
+      .strict(),
   },
   scans_card: {
     input: z.null(),
     output: z.object({ show: z.boolean() }).strict(),
   },
   // The pop-up after buying a plan (plan-loops.ts): what it shows or null, turning its loops on, and its stats.
-  plan_loops: { input: z.null(), output: planLoopsSchema.nullable() },
+  plan_loops: { input: planLoopsInputSchema, output: planLoopsSchema.nullable() },
   plan_loops_enable: { input: planLoopsEnableInputSchema, output: planLoopsEnableOutputSchema },
   plan_loops_event: { input: planLoopsEventInputSchema, output: z.null() },
 });
 
-type Sdk = Pick<BbPluginApi["sdk"], "cloudroom" | "system" | "threads">;
+type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system" | "threads"> &
+  Partial<Pick<RoomPluginApi["sdk"], "plugins">>;
 type Cloud = Sdk["cloudroom"];
 type CloudAutomation = NonNullable<
   Awaited<ReturnType<Cloud["automations"]>>["automation"]
@@ -236,7 +336,8 @@ async function cloudThreadAgent(
 
 async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
   const { automations = [] } = result as {
-    automations?: (Pick<CloudAutomation, "thread_id" | "agent" | "agents"> & {
+    automations?: (Pick<CloudAutomation, "kind" | "thread_id" | "agent" | "agents"> & {
+      thread_agent?: CloudAutomation["agent"];
       project_id?: string | null;
     })[];
   };
@@ -244,7 +345,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
     ...(result as object),
     // A fresh-thread loop's own saved agent; otherwise its thread's, which it uses. Its project is its thread's, or the website's once that thread is deleted.
     automations: await Promise.all(
-      automations.map(async (automation) => {
+      // The Loops panel shows only loops.
+      automations.filter((automation) => automation.kind !== "wake").map(async (automation) => {
         const summary = (agent: NonNullable<CloudAutomation["agent"]>) => ({
           providerId: agent.provider,
           model: agent.model,
@@ -266,8 +368,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
           ...(automation.agents?.length
             ? { agents: automation.agents.map(summary) }
             : {}),
-          agent: automation.agent
-            ? summary(automation.agent)
+          agent: (automation.agent ?? automation.thread_agent)
+            ? summary((automation.agent ?? automation.thread_agent)!)
             : thread
               ? await cloudThreadAgent(threads, thread)
               : null,
@@ -280,7 +382,7 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
 const connected = (auth: { state: string } | null) =>
   auth?.state === "connected" || auth?.state === "limited";
 
-type Kv = BbPluginApi["storage"]["kv"];
+type Kv = RoomPluginApi["storage"]["kv"];
 const SCAN_TITLE = "Workflow scan";
 /** Cloud readers a Free plan's scan may start: about 300 chats, leaving most of its 10 threads a month (#2645). */
 const FREE_SCAN_READERS = 3;
@@ -297,8 +399,9 @@ const scanThreadKey = (kind: ScanKind) => `scans.thread.${kind}`;
 
 async function scanState(sdk: Sdk, kv: Kv, kind: ScanKind): Promise<z.output<typeof scanStateSchema>> {
   const id = await kv.get<string>(scanThreadKey(kind)).catch(() => undefined);
-  if (typeof id !== "string") return { thread: null, used: false };
-  return { thread: await sdk.threads.get({ threadId: id }).then(() => id, () => null), used: true };
+  if (typeof id !== "string") return { thread: null, running: false, used: false };
+  const status = await sdk.threads.get({ threadId: id }).then((thread) => thread.status, () => null);
+  return { thread: status === null ? null : id, running: status === "starting" || status === "active", used: true };
 }
 
 /** When the last Workflow scan started on this computer, or 0. A scan from before this was saved is found once, by its thread. */
@@ -308,7 +411,7 @@ async function lastScanAt(sdk: Sdk, kv: Kv, pluginId: string): Promise<number> {
   const threads = z
     .array(z.object({ title: z.string().nullable(), createdAt: z.number() }).passthrough())
     .catch([])
-    .parse(await sdk.threads.list({ projectId: PERSONAL_PROJECT_ID, originPluginId: pluginId, sort: "created", limit: 50 }).catch(() => []));
+    .parse(await sdk.threads.list({ projectId: PERSONAL_PROJECT_ID, originPluginId: pluginId, executionTarget: "local", sort: "created", limit: 50 }).catch(() => []));
   const found = threads.find((thread) => thread.title === SCAN_TITLE)?.createdAt ?? 0;
   await kv.set(LAST_SCAN_KEY, found).catch(() => {});
   return found;
@@ -321,17 +424,38 @@ export function createRpcHandlers(
   trackScan: TrackScan = () => {},
   scans?: { kv: Kv; pluginId: string },
   plan?: PlanLoopsDeps,
+  catalog: TemplatesCatalogReader = bundledTemplatesCatalog,
 ) {
   return {
-    async plan_loops() {
-      return plan ? planLoops(plan) : null;
+    async running_in_thread({ threadId }: { threadId: string }) {
+      return !!db && listRunningAutomationRunsByThread(db, threadId).length > 0;
+    },
+    // The server's loop grant (#5023): a report exactly when `loop report` finds a Local run here; an archive only
+    // while the run that started this thread runs, in a thread no loop prompts again.
+    async loop_grant({
+      threadId,
+      route,
+    }: {
+      threadId: string;
+      route: "report" | "archive";
+    }) {
+      if (route === "report") return service.hasReportRun(threadId);
+      return (
+        !!db &&
+        getStartingRun(db, threadId)?.status === "running" &&
+        isAutomationSpawnedThread(db, threadId) &&
+        !hasTargetAutomation(db, threadId)
+      );
+    },
+    async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
+      return plan ? planLoops(plan, input) : null;
     },
     async plan_loops_enable(input: z.output<typeof planLoopsEnableInputSchema>) {
       if (!plan) throw new Error("Cloud loops are unavailable.");
       return enablePlanLoops(plan, input);
     },
     async plan_loops_event(input: z.output<typeof planLoopsEventInputSchema>) {
-      return plan ? planLoopsEvent(plan, input.event) : null;
+      return plan ? planLoopsEvent(plan, input) : null;
     },
     async automations_usage(input: z.output<typeof loopUsageInputSchema>) {
       if (!sdk) return null;
@@ -340,8 +464,11 @@ export function createRpcHandlers(
         return localLoopUsage(sdk, db, input.automationId, input.crons);
       return null;
     },
+    async templates_catalog(input: { refresh?: boolean } | null) {
+      return catalog.get({ refresh: input?.refresh === true });
+    },
     async templates_usage() {
-      return sdk ? templateUsage(sdk) : {};
+      return sdk ? templateUsage(sdk, catalog) : {};
     },
     async cloud_automations(
       input: z.output<typeof cloudAutomationInputSchema>,
@@ -350,15 +477,20 @@ export function createRpcHandlers(
       const result = await sdk.cloudroom.automations(
         input as Parameters<Cloud["automations"]>[0],
       );
-      if (input.action !== "list") forgetCloud();
+      if (input.action !== "list" && input.action !== "experimental_agents") forgetCloud();
       return input.action === "list"
         ? withCloudAgents(sdk.threads, result)
         : result;
     },
-    async cloud_keys() {
+    async cloud_keys({ id }: { id: string }) {
       if (!sdk) throw new Error("Cloud loops are unavailable.");
-      const { variables } = await sdk.cloudroom.environment();
-      return { names: variables.map((variable) => variable.name) };
+      // The website knows where its runs start: its pinned environment, or the one its repo auto-matches.
+      const { names } = await sdk.cloudroom.automations({
+        action: "loop_keys",
+        id,
+      });
+      if (!Array.isArray(names)) throw new Error("API keys are unavailable.");
+      return { names };
     },
     async paused_loops(
       input: { fresh?: true; threads?: string[]; iconsOnly?: true } | null,
@@ -374,23 +506,49 @@ export function createRpcHandlers(
       const loops = [...(db ? pausedLocal(db, now) : []), ...cloud.loops];
       return { loops: loops.sort((a, b) => b.at - a.at), threads };
     },
+    async wake_events({ threadId }: { threadId: string }) {
+      const local = (db ? listWaitingWakes(db, threadId) : []).map((row) => ({
+        id: row.id,
+        projectId: row.projectId,
+        at: row.nextRunAt,
+        text: wakeText(row.name, (JSON.parse(row.execution) as { prompt: string }).prompt),
+      }));
+      const thread = await sdk?.threads.get({ threadId }).catch(() => null);
+      if (!sdk || !thread || !("executionTarget" in thread) || thread.executionTarget !== "cloud") return local;
+      const { automations = [] } = await sdk.cloudroom.automations({ action: "list", thread: threadId }).catch(() => ({ automations: [] }));
+      return [...local, ...cloudWakes(automations as CloudWakeRow[], threadId)];
+    },
     async cloud_template_add(
       input: z.output<typeof cloudTemplateInputSchema>,
     ) {
       if (!sdk) throw new Error("Cloud loops are unavailable.");
+      const agentFields = input.agents?.length
+        ? {
+            agents: input.agents.map((agent) => ({
+              harness: agent.providerId,
+              model: agent.model,
+              ...(agent.reasoningLevel ? { reasoning: agent.reasoningLevel } : {}),
+            })),
+          }
+        : {
+            harness: input.providerId,
+            model: input.model,
+            reasoning: input.reasoningLevel,
+          };
       return sdk.cloudroom.automations({
-        action: "create",
+        action: "create", experimental_template: true,
         // A Cloud loop belongs to its project; no thread hosts it (ADR 20261101-004659).
         project: input.projectId,
         name: input.name,
         prompt: input.prompt,
         cron: input.cron,
         timezone: input.timezone,
-        harness: input.providerId,
-        model: input.model,
-        reasoning: input.reasoningLevel,
+        ...agentFields,
         priority: input.priority,
         ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+        ...(input.ifChanged !== undefined ? { if_changed: input.ifChanged } : {}),
+        ...(input.backoff ? { backoff: true } : {}),
+        ...(input.backoff && input.maxInterval ? { max_interval: input.maxInterval } : {}),
       });
     },
     // The Scans tab asks for these once each time it opens.
@@ -408,10 +566,12 @@ export function createRpcHandlers(
       return null;
     },
     async scans_state() {
-      const none = { thread: null, used: false };
-      if (!sdk || !scans) return { workflow: none, cyber: none };
+      const none = { thread: null, running: false, used: false };
+      const computerChecks = process.platform === "darwin";
+      if (!sdk || !scans) return { workflow: none, cyber: none, cheapPlan: null, computerChecks };
       const [workflow, cyber] = await Promise.all([scanState(sdk, scans.kv, "workflow"), scanState(sdk, scans.kv, "cyber")]);
-      return { workflow, cyber };
+      const cheapPlan = workflow.running && cyber.running ? null : await readCheapScanPlan(sdk).catch(() => null);
+      return { workflow, cyber, cheapPlan, computerChecks };
     },
     async scans_start(input: z.output<typeof scanStartInputSchema>) {
       if (!sdk) throw new Error("Scans are unavailable.");
@@ -429,12 +589,17 @@ export function createRpcHandlers(
       }
       // Workflow scan readers are Cloud threads: in a blocked region they never start, so don't use up the free scan
       // (#2515). Not when they land on the user's own VPS (ADR 0319). A Cyber scan without GitHub repos has no readers.
-      const vps = () =>
-        sdk.cloudroom.vps().then(
-          (v) => v.connected && v.useForCloud,
-          () => false,
-        );
-      if (!cyber && status?.cloudQueue?.regionBlocked && !(await vps())) {
+      // One VPS read per start, so the cap and its reason agree. `ready`: online now; an older website without
+      // `state` counts only with a health report and no busy reason (#3208).
+      let read: Promise<{ on: boolean; ready: boolean }> | undefined;
+      const vps = () => (read ??= sdk.cloudroom.vps().then(
+        (v) => {
+          const on = v.connected && v.useForCloud;
+          return { on, ready: on && (v.state !== undefined ? v.state === "online" : v.health != null && !v.busy) };
+        },
+        () => ({ on: false, ready: false }),
+      ));
+      if (!cyber && status?.cloudQueue?.regionBlocked && !(await vps()).on) {
         trackScan("start_failed", { reason: "region", kind, ...source });
         throw new Error(
           "Scans need Cloud threads, which aren't available in your region yet. Nothing was used up, so try again once Cloud reaches your region.",
@@ -443,37 +608,63 @@ export function createRpcHandlers(
       // Free: each reader is one of the month's 10 new Cloud threads (ADR 20261124-160120), so a scan reads what fits in
       // at most 3, and its loops are Local, since a Cloud loop run is a new thread too (#2645). Uncapped on the user's VPS.
       // Free's month and rolling hour both cap new threads (threadCap); credits lift only the month.
+      // A Free Cyber scan in a blocked region gets no readers, unless the user's VPS takes them right now (#3208).
+      // Only on a region answer under 10 minutes old; an older one keeps the usual Free cap.
+      const recent = Date.now() - (status?.cloudQueueAt ?? 0) < 10 * 60_000;
+      const region = cyber && plan === "free" && recent && status?.cloudQueue?.regionBlocked && !(await vps()).ready;
       const usage = status?.planUsage, month = status?.cloudLimit ? 0 : usage?.threadsLeft ?? FREE_SCAN_READERS;
-      const readers = plan === "free" && !(await vps()) ? Math.min(FREE_SCAN_READERS, month, usage?.threadsHourLeft ?? FREE_SCAN_READERS) : null;
+      const readers = region ? 0 : plan === "free" && !(await vps()).on ? Math.min(FREE_SCAN_READERS, month, usage?.threadsHourLeft ?? FREE_SCAN_READERS) : null;
+      const readersReason = readers === 0 ? (region ? "region" as const : "quota" as const) : undefined;
       if (!cyber && readers === 0) {
         trackScan("start_failed", { reason: month === 0 ? "threads" : "threads_hour", kind, ...source });
         const reset = Date.parse(usage?.resetsAt ?? "");
         const when = month > 0 ? "in about an hour (Free starts 5 Cloud threads an hour)"
-          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : "when they reset";
-        throw new Error(`Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`);
+          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : null;
+        throw new Error(when
+          ? `Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`
+          : "Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: add credits or upgrade at https://www.cloudroom.dev/billing");
       }
       const free = readers === null ? "" : ` Free plan: at most ${readers} readers, and Local loops.`;
       const [claude, codex] = await Promise.all([
         sdk.cloudroom.claudeAuth().catch(() => null),
         sdk.cloudroom.codexAuth().catch(() => null),
       ]);
-      const lead =
-        !connected(claude) && connected(codex)
-          ? { providerId: "codex", model: "gpt-6.1-sol" }
-          : { providerId: "claude-code", model: "claude-opus-5-5" };
+      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 or built-in Cloudroom only if none is ready (ADR 20261215-173216).
+      let preferred: { providerId: string; model: string; reasoningLevel: "high" | "xhigh" };
+      if (connected(claude)) {
+        preferred = { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+      } else if (connected(codex)) {
+        preferred = { providerId: "codex", model: "gpt-6.1-sol", reasoningLevel: "xhigh" };
+      } else {
+        const ready = await readyAgents(sdk, false).catch(() => new Set<string>());
+        preferred = ready.has("acp-antigravity")
+          ? { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" }
+          : ready.has("uncensored")
+            ? { providerId: UNCENSORED_DEEPSEEK_1214.providerId, model: UNCENSORED_DEEPSEEK_1214.model, reasoningLevel: "high" }
+            : ready.has("cloudroom-agent")
+              ? { providerId: "cloudroom-agent", model: "cloudroom/cloudroom-agent", reasoningLevel: "high" }
+              : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+      }
+      const lead = await offeredAgent(
+        preferred,
+        (providerId) => sdk.system.executionOptions({ providerId }),
+      );
+      const computerChecks = process.platform === "darwin";
       const spawned = await sdk.threads.spawn({
           projectId: PERSONAL_PROJECT_ID,
           executionTarget: "local",
           environment: { type: "project-default" },
           ...lead,
-          reasoningLevel: "xhigh",
           title: cyber ? "Cyber scan" : SCAN_TITLE,
           prompt: (cyber
-            ? "Run a cyber scan of my computer and active repos. Follow the cyber-scan skill."
+            ? computerChecks
+              ? "Run a cyber scan of my computer and active repos. Follow the cyber-scan skill."
+              : "Run a cyber scan of my active repos. Follow the cyber-scan skill."
             : "Scan my workflow. Follow the workflow-scan skill.") + free,
-          // Both scans share the progress card's metadata; `kind` picks the Cyber scan's labels.
+          // Both scans share the progress card's metadata; `kind` picks the Cyber scan's labels, and
+          // `computerChecks` tells ScanProgress whether this host runs computer checks (#3758).
           // `maxReaders`: readers.py starts no more than this (#2645), whatever the lead passes to the slicers.
-          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind } : {}), ...(readers === null ? {} : { maxReaders: readers }) } },
+          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind, computerChecks } : {}), ...(readers === null ? {} : { maxReaders: readers }), ...(readersReason ? { readersReason } : {}) } },
         }).catch((error: unknown) => {
           trackScan("start_failed", { reason: "spawn", kind, ...source });
           throw error;
@@ -483,7 +674,7 @@ export function createRpcHandlers(
       await scans?.kv.set(scanThreadKey(kind), thread.id).catch(() => {});
       await sdk.threads.pin({ threadId: thread.id }).catch(() => null);
       if (!cyber) await scans?.kv.set(LAST_SCAN_KEY, Date.now()).catch(() => {});
-      return { threadId: thread.id };
+      return { threadId: thread.id, ...(readersReason ? { readersReason } : {}) };
     },
     /** Whether the top-right Scan card wants to show: signed in, on any plan, no scan started here in the last
      *  45 days, and no new loop (Local or Cloud) in the last 10 days. Free plans see it too: the Scans tab then

@@ -1,4 +1,9 @@
-import type { PermissionMode, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import {
+  permissionModeRank,
+  type PermissionMode,
+  type ReasoningLevel,
+  type ServiceTier,
+} from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -75,7 +80,6 @@ interface EffectiveCreateExecutionValues {
 
 interface BuildExecutionInputSourcesArgs {
   effectiveValues: EffectiveCreateExecutionValues;
-  forceExplicitModel?: boolean;
   initialProviderSource?: ExecutionInputFieldSource;
   scope: ThreadCreationOptionsScope;
   storedValues: StoredCreateExecutionValues;
@@ -216,7 +220,6 @@ export function updateThreadPromptSelections({
 
 export function buildExecutionInputSources({
   effectiveValues,
-  forceExplicitModel = false,
   initialProviderSource,
   scope,
   storedValues,
@@ -251,10 +254,7 @@ export function buildExecutionInputSources({
       hasValue(storedValues.selectedModel) &&
       storedValues.selectedModel === effectiveValues.selectedModel,
     hasValue: hasValue(effectiveValues.selectedModel),
-    touched:
-      forceExplicitModel ||
-      forcesExplicitExecutionFields ||
-      touchedFields.has("selectedModel"),
+    touched: touchedFields.has("selectedModel"),
   });
   const serviceTierSource = resolveCreateExecutionInputSource({
     hasStoredValue:
@@ -299,16 +299,24 @@ export function resolvePermissionModeSelection({
   rawPermissionMode,
   permissionModes,
 }: ResolvePermissionModeSelectionArgs): PermissionMode {
-  if (permissionModes.includes(rawPermissionMode)) {
+  if (
+    permissionModes.length === 0 ||
+    permissionModes.includes(rawPermissionMode)
+  ) {
     return rawPermissionMode;
   }
-  if (permissionModes.includes("full")) {
-    return "full";
+  const rawRank = permissionModeRank(rawPermissionMode);
+  const atOrBelow = permissionModes
+    .filter((mode) => permissionModeRank(mode) <= rawRank)
+    .sort(
+      (left, right) => permissionModeRank(right) - permissionModeRank(left),
+    );
+  if (atOrBelow[0] !== undefined) {
+    return atOrBelow[0];
   }
-  if (permissionModes.includes("auto")) {
-    return "auto";
-  }
-  return permissionModes[0] ?? "full";
+  return [...permissionModes].sort(
+    (left, right) => permissionModeRank(left) - permissionModeRank(right),
+  )[0]!;
 }
 
 export function formatModelLabel(value: string): string {

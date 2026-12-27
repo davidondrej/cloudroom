@@ -1,7 +1,9 @@
 import { useContext, type KeyboardEvent, type MouseEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import {
+  isHarnessCommand,
   isSkillMention,
+  PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
   promptMentionTooltipLabel,
@@ -13,13 +15,13 @@ import { PromptMentionLinkContext } from "./prompt-mention-link";
 import { parsePromptEditorMentionAttrs } from "./prompt-editor-serialization";
 import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions";
 
-const EDITOR_MENTION_CLASS =
+// Pills paint their own selected tint (see `.prompt-mention-selected`), so
+// they hide the native highlight. Skills and harness commands are plain text
+// and keep it, so the selection band runs straight through them.
+const EDITOR_PILL_CLASS =
   "group selection:bg-transparent [&_*]:selection:bg-transparent";
 
-export function PromptMentionPillNodeView({
-  node,
-  decorations,
-}: NodeViewProps) {
+export function PromptMentionPillNodeView({ node }: NodeViewProps) {
   const resolveLink = useContext(PromptMentionLinkContext);
   const attrs = parsePromptEditorMentionAttrs(node.attrs);
   const threadDisplayLabel = useThreadTitleDisplayText(
@@ -29,20 +31,12 @@ export function PromptMentionPillNodeView({
     typeof node.attrs.serializedText === "string"
       ? node.attrs.serializedText
       : undefined;
-  const isSelected = decorations.some(
-    (decoration) => decoration.spec?.mentionSelected === true,
-  );
-  const selectedClass = isSelected ? "prompt-mention-pill--selected" : null;
 
   if (!attrs) {
     return (
       <NodeViewWrapper
         as="span"
-        className={cn(
-          PROMPT_MENTION_PILL_CLASS,
-          EDITOR_MENTION_CLASS,
-          selectedClass,
-        )}
+        className={cn(PROMPT_MENTION_PILL_CLASS, EDITOR_PILL_CLASS)}
         data-prompt-mention="true"
       >
         {fallbackSerializedText ?? "@mention"}
@@ -55,6 +49,7 @@ export function PromptMentionPillNodeView({
       ? { ...attrs.resource, label: threadDisplayLabel }
       : attrs.resource;
   const isSkill = isSkillMention(resource);
+  const isHarness = isHarnessCommand(resource);
   const activate = resolveLink?.(resource) ?? null;
   const title = promptMentionTooltipLabel(resource);
   const activationLabel = activate ? `Open ${title}` : undefined;
@@ -93,9 +88,11 @@ export function PromptMentionPillNodeView({
     <NodeViewWrapper
       as="span"
       className={cn(
-        isSkill ? PROMPT_SKILL_MENTION_CLASS : PROMPT_MENTION_PILL_CLASS,
-        EDITOR_MENTION_CLASS,
-        selectedClass,
+        isHarness
+          ? PROMPT_HARNESS_COMMAND_CLASS
+          : isSkill
+            ? PROMPT_SKILL_MENTION_CLASS
+            : cn(PROMPT_MENTION_PILL_CLASS, EDITOR_PILL_CLASS),
         activate && "cursor-pointer",
         activate && isSkill && "hover:underline",
       )}
@@ -106,7 +103,7 @@ export function PromptMentionPillNodeView({
       onClick={handleClick}
       onKeyDown={handleKeyDown}
     >
-      {isSkill ? (
+      {isSkill || isHarness ? (
         `/${resource.label}`
       ) : (
         <>

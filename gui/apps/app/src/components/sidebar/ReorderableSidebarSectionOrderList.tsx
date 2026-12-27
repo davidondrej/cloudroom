@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
-import type { SidebarSectionId } from "./sidebarCollapsedAtoms";
-import { SidebarSectionOrderList } from "./SidebarSectionOrderList";
-import { SectionThreadDndProvider } from "./SectionThreadDndContext";
 import { SectionThreadDragOverlayPortal } from "./ProjectRow";
+import { SectionThreadDndProvider } from "./SectionThreadDndContext";
+import { SidebarSectionOrderList } from "./SidebarSectionOrderList";
+import type { SidebarSectionId } from "./sidebarCollapsedAtoms";
 import type { SectionThreadDndState } from "./useSectionThreadDnd";
 
-interface ReorderableSidebarSectionOrderListProps {
+const NEVER_SUPPRESS_CLICK: ConsumeDragClickSuppression = () => false;
+
+interface ReorderableSectionOrderListProps {
   children: (
     sectionId: SidebarSectionId,
     consumeClickSuppression: ConsumeDragClickSuppression,
@@ -19,28 +21,29 @@ export function ReorderableSidebarSectionOrderList({
   children,
   order,
   threadDnd,
-}: ReorderableSidebarSectionOrderListProps) {
-  if (!threadDnd) {
-    return (
-      <SidebarSectionOrderList order={order}>
-        {(sectionId) => children(sectionId, () => false)}
-      </SidebarSectionOrderList>
-    );
-  }
-
-  return (
-    <SectionThreadDndProvider value={threadDnd}>
-      <SidebarSectionOrderList
-        order={order}
-        dndContextProps={threadDnd.dndContextProps}
-        trailing={
+}: ReorderableSectionOrderListProps) {
+  const clickGuard = threadDnd?.consumeClickSuppression ?? NEVER_SUPPRESS_CLICK;
+  const list = (
+    <SidebarSectionOrderList
+      order={order}
+      dndContextProps={threadDnd?.dndContextProps}
+      trailing={
+        threadDnd ? (
           <SectionThreadDragOverlayPortal
             activeThread={threadDnd.activeThread}
           />
-        }
-      >
-        {(sectionId) => children(sectionId, threadDnd.consumeClickSuppression)}
-      </SidebarSectionOrderList>
+        ) : undefined
+      }
+    >
+      {(sectionId) => children(sectionId, clickGuard)}
+    </SidebarSectionOrderList>
+  );
+
+  return threadDnd ? (
+    <SectionThreadDndProvider value={threadDnd}>
+      {list}
     </SectionThreadDndProvider>
+  ) : (
+    list
   );
 }

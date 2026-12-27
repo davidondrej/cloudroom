@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { focusManager } from "@tanstack/react-query";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
-import { resetAppRouteHistoryForTest } from "@/lib/app-route-history";
+import { resetAppRouteHistoryForTest } from "@/lib/shell/history";
 import { PluginsOverview } from "./PluginsOverview";
 
 function responseJson(body: unknown, status = 200): Response {
@@ -39,7 +39,7 @@ const AUTOMATIONS_PLUGIN = {
   logoDarkUrl: null,
   hasSettings: false,
   provenance: "builtin",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   isOrphanedBuiltin: false,
   sourceDisplay: "builtin · automations",
@@ -61,9 +61,9 @@ const GITHUB_CATALOG_ENTRY = {
   categoryId: "code-and-reviews",
   category: "Developer tools",
   source: "builtin:github",
-  marketplace: "bb-official",
+  marketplace: "room-official",
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -146,7 +146,7 @@ function installFetch(plugins: readonly unknown[] = [AUTOMATIONS_PLUGIN]) {
             description: GITHUB_CATALOG_ENTRY.description,
             icon: GITHUB_CATALOG_ENTRY.icon,
             provenance: "catalog",
-            publisherKey: "bb-official",
+            publisherKey: "room-official",
             publisherLabel: "Cloudroom Official",
             catalogEntryId: GITHUB_CATALOG_ENTRY.entryId,
             sourceDisplay: "Cloudroom Official · GitHub",
@@ -186,13 +186,12 @@ describe("PluginsOverview", () => {
     expect(screen.queryByRole("tab", { name: "Browse" })).toBeNull();
     expect(screen.queryByRole("tab", { name: /Installed/ })).toBeNull();
     expect(screen.getByRole("button", { name: "New plugin" })).toBeTruthy();
-    fireEvent.pointerDown(
-      screen.getByRole("button", { name: "New plugin options" }),
-    );
     expect(
-      screen.getByRole("menuitem", { name: "Install from source" }),
+      screen.getByRole("button", { name: "Install from source" }),
     ).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      screen.queryByRole("button", { name: "New plugin options" }),
+    ).toBeNull();
 
     const catalogRequests = () =>
       vi.mocked(fetch).mock.calls.filter(([input]) => {
@@ -243,7 +242,7 @@ describe("PluginsOverview", () => {
         description: DOCS_CATALOG_ENTRY.description,
         icon: DOCS_CATALOG_ENTRY.icon,
         provenance: "catalog",
-        publisherKey: "bb-official",
+        publisherKey: "room-official",
         publisherLabel: "Cloudroom Official",
         catalogEntryId: "docs",
       },
@@ -282,7 +281,7 @@ describe("PluginsOverview", () => {
     expect(screen.getByTestId("location-path").textContent).toBe("/");
   });
 
-  it("shows the Type filter on Installed instead of Category", async () => {
+  it("keeps the Type filter in the Installed options menu", async () => {
     installFetch([AUTOMATIONS_PLUGIN]);
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
     render(
@@ -295,8 +294,13 @@ describe("PluginsOverview", () => {
 
     expect(await screen.findByText("Automations")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Category" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Type" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "New plugin" })).toBeTruthy();
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Plugin list options" }),
+    );
+    expect(
+      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+    ).toBeTruthy();
   });
 
   it("keeps the Browse filter and New plugin in the search toolbar", async () => {
@@ -368,197 +372,28 @@ describe("PluginsOverview", () => {
       await screen.findByRole("button", { name: "Install GitHub" }),
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Install GitHub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
 
     expect((await screen.findByTestId("location-path")).textContent).toBe(
       "/settings/plugins/github",
     );
   });
 
-  it("loads more installed plugins as the scroll sentinel is reached", async () => {
-    const plugins = Array.from({ length: 12 }, (_, index) => {
-      const ordinal = String(index + 1).padStart(2, "0");
-      return {
-        ...AUTOMATIONS_PLUGIN,
-        id: `plugin-${ordinal}`,
-        source: `builtin:plugin-${ordinal}`,
-        name: `Plugin ${ordinal}`,
-      };
-    });
-    const intersectionCallbacks = new Set<IntersectionObserverCallback>();
-    vi.stubGlobal(
-      "IntersectionObserver",
-      class IntersectionObserverMock {
-        constructor(private readonly callback: IntersectionObserverCallback) {
-          intersectionCallbacks.add(this.callback);
-        }
-        observe() {}
-        unobserve() {}
-        disconnect() {
-          intersectionCallbacks.delete(this.callback);
-        }
-      },
-    );
-    const reachSentinel = () =>
-      act(() => {
-        for (const callback of intersectionCallbacks) {
-          callback(
-            [{ isIntersecting: true } as IntersectionObserverEntry],
-            {} as IntersectionObserver,
-          );
-        }
-      });
-    installFetch(plugins);
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter initialEntries={["/plugins?view=installed"]}>
-        <QueryClientWrapper>
-          <PluginsOverview mode="installed" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByText("Plugin 01")).toBeTruthy();
-    expect(screen.getByText("Plugin 10")).toBeTruthy();
-    expect(screen.queryByText("Plugin 11")).toBeNull();
-    expect(
-      document.querySelector("[data-resource-infinite-sentinel]"),
-    ).not.toBeNull();
-    expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
-
-    reachSentinel();
-    expect(screen.getByText("Plugin 01")).toBeTruthy();
-    expect(screen.getByText("Plugin 12")).toBeTruthy();
-    expect(
-      document.querySelector("[data-resource-infinite-sentinel]"),
-    ).toBeNull();
-
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Search installed plugins" }),
-      { target: { value: "Plugin 01" } },
-    );
-    expect(screen.getByText("Plugin 01")).toBeTruthy();
-    expect(screen.queryByText("Plugin 12")).toBeNull();
-  });
-
-  it("fits the first chunk to the viewport and keeps the list panel unstretched", async () => {
-    const plugins = Array.from({ length: 30 }, (_, index) => {
-      const ordinal = String(index + 1).padStart(2, "0");
-      return {
-        ...AUTOMATIONS_PLUGIN,
-        id: `plugin-${ordinal}`,
-        source: `builtin:plugin-${ordinal}`,
-        name: `Plugin ${ordinal}`,
-      };
-    });
-    const viewportHeight = 760;
-    const clientHeightDescriptor = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      "clientHeight",
-    );
-
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
-      configurable: true,
-      get() {
-        return this.id === "plugins-installed-results" ? viewportHeight : 0;
-      },
-    });
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function getBoundingClientRect(this: HTMLElement) {
-        const height = this.hasAttribute("data-resource-list-panel")
-          ? viewportHeight
-          : this.hasAttribute("data-resource-row")
-            ? 50
-            : 0;
-        return new DOMRect(0, 0, 800, height);
-      },
-    );
-    vi.stubGlobal(
-      "ResizeObserver",
-      class ResizeObserverMock {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-
-    try {
-      installFetch(plugins);
-      const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-      render(
-        <MemoryRouter initialEntries={["/plugins?view=installed"]}>
-          <QueryClientWrapper>
-            <PluginsOverview mode="installed" />
-          </QueryClientWrapper>
-        </MemoryRouter>,
-      );
-
-      await waitFor(() => {
-        expect(screen.getByText("Plugin 15")).toBeTruthy();
-      });
-      expect(screen.queryByText("Plugin 16")).toBeNull();
-      expect(
-        document.querySelector("[data-resource-infinite-sentinel]"),
-      ).not.toBeNull();
-      const listPanel = document.querySelector("[data-resource-list-panel]");
-      expect(
-        document.querySelector("[data-resource-collection-content]"),
-      ).toBeNull();
-      expect(listPanel?.classList.contains("flex-1")).toBe(false);
-    } finally {
-      if (clientHeightDescriptor === undefined) {
-        Reflect.deleteProperty(HTMLElement.prototype, "clientHeight");
-      } else {
-        Object.defineProperty(
-          HTMLElement.prototype,
-          "clientHeight",
-          clientHeightDescriptor,
-        );
-      }
-    }
-  });
-
-  it("sorts enabled plugins before inactive plugins and published plugins first within enabled", async () => {
+  it("lists the most recently changed plugin first, and by name on request", async () => {
     installFetch([
+      { ...AUTOMATIONS_PLUGIN, id: "alpha", name: "Alpha", changedAt: 1_000 },
       {
         ...AUTOMATIONS_PLUGIN,
-        id: "inactive-official",
-        name: "Inactive Official",
+        id: "zulu",
+        name: "Zulu",
         enabled: false,
         status: "disabled",
-        provenance: "catalog",
-        publisherKey: "bb-community",
-        publisherLabel: "BB Community",
-        catalogEntryId: "inactive-official",
+        changedAt: 3_000,
       },
-      {
-        ...AUTOMATIONS_PLUGIN,
-        id: "enabled-local-alpha",
-        name: "Enabled Local",
-        provenance: "direct",
-        publisherLabel: null,
-      },
-      {
-        ...AUTOMATIONS_PLUGIN,
-        id: "enabled-official-zulu",
-        name: "Enabled Official Zulu",
-      },
-      {
-        ...AUTOMATIONS_PLUGIN,
-        id: "enabled-official-alpha",
-        name: "Enabled Official Alpha",
-      },
-      {
-        ...AUTOMATIONS_PLUGIN,
-        id: "inactive-local",
-        name: "Inactive Local",
-        enabled: false,
-        status: "disabled",
-        provenance: "direct",
-        publisherLabel: null,
-      },
+      { ...AUTOMATIONS_PLUGIN, id: "mike", name: "Mike", changedAt: 2_000 },
+      { ...AUTOMATIONS_PLUGIN, id: "bravo", name: "Bravo", changedAt: 1_000 },
     ]);
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
     render(
@@ -568,44 +403,28 @@ describe("PluginsOverview", () => {
         </QueryClientWrapper>
       </MemoryRouter>,
     );
-
-    await screen.findByText("Enabled Official Alpha");
-    const rows = [...document.querySelectorAll('[data-testid^="plugin-row-"]')];
-    expect(rows.map((row) => row.getAttribute("data-testid"))).toEqual([
-      "plugin-row-enabled-official-alpha",
-      "plugin-row-enabled-official-zulu",
-      "plugin-row-enabled-local-alpha",
-      "plugin-row-inactive-local",
-      "plugin-row-inactive-official",
-    ]);
-    const officialPills = screen.getAllByText("Cloudroom Official");
-    expect(officialPills).toHaveLength(2);
-    expect(screen.getAllByText("BB Community")).toHaveLength(1);
-
-    const sortTrigger = screen.getByRole("button", {
-      name: "Sort: Plugin name, ascending",
-    });
-    expect(sortTrigger.querySelector('[data-icon="ArrowUpDown"]')).toBeTruthy();
-    fireEvent.pointerDown(sortTrigger);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Plugin name" }));
-    expect(
+    const rowIds = () =>
       [...document.querySelectorAll('[data-testid^="plugin-row-"]')].map(
         (row) => row.getAttribute("data-testid"),
-      ),
-    ).toEqual([
-      "plugin-row-enabled-official-zulu",
-      "plugin-row-enabled-official-alpha",
-      "plugin-row-enabled-local-alpha",
-      "plugin-row-inactive-official",
-      "plugin-row-inactive-local",
-    ]);
+      );
 
-    fireEvent.keyDown(
-      screen.getByRole("menu", {
-        name: "Sort: Plugin name, descending",
-      }),
-      { key: "Escape" },
+    await screen.findByText("Zulu");
+    expect(rowIds()).toEqual([
+      "plugin-row-zulu",
+      "plugin-row-mike",
+      "plugin-row-alpha",
+      "plugin-row-bravo",
+    ]);
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Plugin list options" }),
     );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sort by name" }));
+    expect(rowIds()).toEqual([
+      "plugin-row-alpha",
+      "plugin-row-bravo",
+      "plugin-row-mike",
+      "plugin-row-zulu",
+    ]);
   });
 
   it("gives each publisher its own Type facet, separate from User", async () => {
@@ -643,7 +462,9 @@ describe("PluginsOverview", () => {
         (row) => row.getAttribute("data-testid"),
       );
 
-    const typeTrigger = screen.getByRole("button", { name: "Type" });
+    const typeTrigger = screen.getByRole("button", {
+      name: "Plugin list options",
+    });
     expect(rowIds()).toEqual([
       "plugin-row-builtin-one",
       "plugin-row-catalog-one",
@@ -715,7 +536,9 @@ describe("PluginsOverview", () => {
     );
 
     await screen.findByText("Acme One");
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Type" }));
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Plugin list options" }),
+    );
     fireEvent.click(
       screen.getByRole("menuitemcheckbox", { name: "Acme Plugins" }),
     );
@@ -792,42 +615,9 @@ describe("PluginsOverview", () => {
     ).toBeGreaterThanOrEqual(0);
     expect(screen.getByText("Inactive Builtin")).toBeTruthy();
     expect(
-      screen.getByRole("switch", { name: "Enable inactive-builtin" }),
-    ).toBeTruthy();
+      screen.getByTestId("plugin-row-inactive-builtin").textContent,
+    ).toContain("Off");
     expect(screen.getByText("Inactive Catalog Plugin")).toBeTruthy();
     expect(screen.getByText("Inactive Local Plugin")).toBeTruthy();
-  });
-
-  it("badges a built-in plugin Cloudroom Official and a catalog install by its marketplace", async () => {
-    installFetch([
-      AUTOMATIONS_PLUGIN,
-      {
-        ...AUTOMATIONS_PLUGIN,
-        id: "github",
-        name: "GitHub",
-        source: GITHUB_CATALOG_ENTRY.source,
-        provenance: "catalog",
-        publisherKey: "bb-community",
-        publisherLabel: "BB Community",
-        catalogEntryId: GITHUB_CATALOG_ENTRY.entryId,
-        sourceDisplay: "Cloudroom Official · GitHub",
-      },
-    ]);
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter initialEntries={["/plugins?view=installed"]}>
-        <QueryClientWrapper>
-          <PluginsOverview mode="installed" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    const official = await screen.findAllByText("Cloudroom Official");
-    expect(official).toHaveLength(1);
-    const community = screen.getAllByText("BB Community");
-    expect(community).toHaveLength(1);
-    expect(official[0]?.parentElement?.className).toBe(
-      community[0]?.parentElement?.className,
-    );
   });
 });

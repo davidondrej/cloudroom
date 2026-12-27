@@ -1,5 +1,5 @@
 import type { ServerAccessStatus } from "@cloudroom/server-contract";
-import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+import { isLocalOnlyUrl } from "@/lib/links/addresses";
 
 export const MACHINE_SERVER_ACCESS_TITLE = "Machines cannot reach this Cloudroom server yet";
 

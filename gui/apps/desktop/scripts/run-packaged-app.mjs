@@ -17,7 +17,7 @@ const releaseConfig = createDesktopReleaseConfig(
 function createElectronAppEnv(env) {
   const childEnv = {
     ...env,
-    BB_DESKTOP_OPEN_DEVTOOLS: env.BB_DESKTOP_OPEN_DEVTOOLS ?? "1",
+    ROOM_DESKTOP_OPEN_DEVTOOLS: env.ROOM_DESKTOP_OPEN_DEVTOOLS ?? "1",
   };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   return childEnv;

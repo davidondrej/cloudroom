@@ -1,7 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type {
   ProjectResponse,
-  ProjectWithThreadsResponse,
   SidebarBootstrapResponse,
 } from "@cloudroom/server-contract";
 import {
@@ -10,137 +9,77 @@ import {
 } from "../queries/query-keys";
 import { invalidateProjectDeleteQueries } from "./mutation-cache-effects";
 
-interface ApplyProjectCreateResultArgs {
-  project: ProjectResponse;
-  queryClient: QueryClient;
-}
-
-interface ApplyProjectDeleteResultArgs {
-  projectId: string;
-  queryClient: QueryClient;
-}
-
-function removeProjectFromProjectList(
-  currentProjects: readonly ProjectResponse[],
-  projectId: string,
-): ProjectResponse[] {
-  return currentProjects.filter((project) => project.id !== projectId);
-}
-
-function removeProjectFromSidebarNavigation(
-  currentNavigation: SidebarBootstrapResponse,
-  projectId: string,
-): SidebarBootstrapResponse {
-  return {
-    ...currentNavigation,
-    projects: currentNavigation.projects.filter(
-      (project) => project.id !== projectId,
-    ),
-  };
-}
-
-function projectToSidebarProject(
-  project: ProjectResponse,
-): ProjectWithThreadsResponse {
-  return {
-    ...project,
-    threads: [],
-    defaultExecutionOptions: null,
-  };
-}
-
-function applyProjectToProjectList(
-  currentProjects: readonly ProjectResponse[],
+function upsertProjectList(
+  projects: readonly ProjectResponse[],
   project: ProjectResponse,
 ): ProjectResponse[] {
-  if (
-    !currentProjects.some((currentProject) => currentProject.id === project.id)
-  ) {
-    return [...currentProjects, project];
-  }
-
-  return currentProjects.map((currentProject) =>
-    currentProject.id === project.id ? project : currentProject,
-  );
+  const idx = projects.findIndex((item) => item.id === project.id);
+  if (idx === -1) return [...projects, project];
+  const copy = projects.slice();
+  copy[idx] = project;
+  return copy;
 }
 
-function applyProjectToSidebarNavigation(
-  currentNavigation: SidebarBootstrapResponse,
+function upsertSidebarProject(
+  nav: SidebarBootstrapResponse,
   project: ProjectResponse,
 ): SidebarBootstrapResponse {
-  if (currentNavigation.personalProject.id === project.id) {
+  if (nav.personalProject.id === project.id) {
     return {
-      ...currentNavigation,
-      personalProject: {
-        ...currentNavigation.personalProject,
-        ...project,
-      },
+      ...nav,
+      personalProject: { ...nav.personalProject, ...project },
     };
   }
-
-  const existingProject = currentNavigation.projects.find(
-    (currentProject) => currentProject.id === project.id,
-  );
-  if (!existingProject) {
+  const idx = nav.projects.findIndex((item) => item.id === project.id);
+  if (idx === -1) {
     return {
-      ...currentNavigation,
+      ...nav,
       projects: [
-        ...currentNavigation.projects,
-        projectToSidebarProject(project),
+        ...nav.projects,
+        { ...project, defaultExecutionOptions: null, threads: [] },
       ],
     };
   }
-
-  return {
-    ...currentNavigation,
-    projects: currentNavigation.projects.map((currentProject) =>
-      currentProject.id === project.id
-        ? {
-            ...currentProject,
-            ...project,
-          }
-        : currentProject,
-    ),
-  };
+  const projects = nav.projects.slice();
+  projects[idx] = { ...projects[idx]!, ...project };
+  return { ...nav, projects };
 }
 
 export function applyProjectCreateResult({
   project,
   queryClient,
-}: ApplyProjectCreateResultArgs): void {
-  queryClient.setQueryData<ProjectResponse[]>(
-    projectsQueryKey(),
-    (currentProjects) =>
-      currentProjects
-        ? applyProjectToProjectList(currentProjects, project)
-        : [project],
+}: {
+  project: ProjectResponse;
+  queryClient: QueryClient;
+}): void {
+  queryClient.setQueryData<ProjectResponse[]>(projectsQueryKey(), (current) =>
+    current ? upsertProjectList(current, project) : [project],
   );
   queryClient.setQueryData<SidebarBootstrapResponse>(
     sidebarNavigationQueryKey(),
-    (currentNavigation) =>
-      currentNavigation
-        ? applyProjectToSidebarNavigation(currentNavigation, project)
-        : currentNavigation,
+    (current) => (current ? upsertSidebarProject(current, project) : current),
   );
 }
 
 export function applyProjectDeleteResult({
   projectId,
   queryClient,
-}: ApplyProjectDeleteResultArgs): void {
-  queryClient.setQueryData<ProjectResponse[]>(
-    projectsQueryKey(),
-    (currentProjects) =>
-      currentProjects
-        ? removeProjectFromProjectList(currentProjects, projectId)
-        : currentProjects,
+}: {
+  projectId: string;
+  queryClient: QueryClient;
+}): void {
+  queryClient.setQueryData<ProjectResponse[]>(projectsQueryKey(), (current) =>
+    current ? current.filter((item) => item.id !== projectId) : current,
   );
   queryClient.setQueryData<SidebarBootstrapResponse>(
     sidebarNavigationQueryKey(),
-    (currentNavigation) =>
-      currentNavigation
-        ? removeProjectFromSidebarNavigation(currentNavigation, projectId)
-        : currentNavigation,
+    (current) =>
+      current
+        ? {
+            ...current,
+            projects: current.projects.filter((item) => item.id !== projectId),
+          }
+        : current,
   );
   invalidateProjectDeleteQueries({ queryClient });
 }

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import {
   RECENT_THREAD_CACHE_LIMIT,
+  RECENT_THREAD_CACHE_MAX_BYTES,
   rememberRecentThread,
 } from "./recent-thread-cache";
 
@@ -49,5 +50,21 @@ describe("rememberRecentThread", () => {
       queryClient.getQueryData(threadTimelineQueryKey("thr_0")),
     ).toBeDefined();
     unsubscribe();
+  });
+
+  it("drops older threads once the cached timelines pass the byte budget", () => {
+    const queryClient = new QueryClient();
+    const bigText = "x".repeat(RECENT_THREAD_CACHE_MAX_BYTES / 2 / 4);
+    for (const threadId of ["thr_a", "thr_b", "thr_c", "thr_d"]) {
+      queryClient.setQueryData(threadTimelineQueryKey(threadId), {
+        rows: [{ text: bigText }],
+      });
+      rememberRecentThread(queryClient, threadId);
+    }
+
+    expect(isCached(queryClient, "thr_a")).toBe(false);
+    for (const threadId of ["thr_b", "thr_c", "thr_d"]) {
+      expect(isCached(queryClient, threadId)).toBe(true);
+    }
   });
 });

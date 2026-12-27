@@ -1,16 +1,29 @@
-/** The latest Cloud login switch per agent, by account name, so Core's "keep working" right after it shows as one
+/** Recent Cloud login switches per agent, by account name, so Core's "keep working" right after it shows as one
  *  quiet line (ADR 20261107-082837). Memory only: Core continues within minutes of a switch. */
-const latest = new Map<string, { from: string; to: string; at: number }>();
+const recent = new Map<string, { from: string; to: string; at: number }[]>();
 
-export function noteCloudAccountSwitch(provider: string, switched: { from: string; to: string } | undefined): void {
-  if (switched) latest.set(provider, { ...switched, at: Date.now() });
+export function noteCloudAccountSwitch(provider: string, switched: { from: string; to: string } | undefined) {
+  if (!switched) return;
+  // A delayed continuation may arrive after the next switch. Keep only the last few in memory.
+  const change = { ...switched, at: Date.now() };
+  const prior = provider === "claude-code" ? recent.get(provider)?.slice(0, 7) : undefined;
+  recent.set(provider, [change, ...(prior ?? [])]);
+  // A failed upload can finish after another switch. Remove only its own entry.
+  return () => {
+    const changes = recent.get(provider);
+    if (changes) recent.set(provider, changes.filter((entry) => entry !== change));
+  };
 }
 
 /** A switch that never reached Cloud continues nothing. */
 export function forgetCloudAccountSwitch(provider: string): void {
-  latest.delete(provider);
+  recent.get(provider)?.shift();
 }
 
-export function cloudAccountSwitch(provider: string) {
-  return latest.get(provider) ?? null;
+export function cloudAccountSwitch(provider: string, at: number) {
+  // Other providers can record the login after Core has already resumed the thread.
+  const changes = recent.get(provider);
+  if (provider !== "claude-code") return changes?.[0] ?? null;
+  // Core's clock may run behind this Mac's: then the oldest remembered switch is the closest one.
+  return changes?.find((change) => change.at <= at) ?? changes?.at(-1) ?? null;
 }

@@ -1,8 +1,9 @@
 import { getDefaultStore, useAtom } from "jotai";
 import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
+import { withLocalStorage } from "@/lib/settings/storage";
 
-export type StartingMachine = "cloud" | "last";
+export type StartingMachine = "cloud" | "local" | "last";
 
 const startingMachineAtom = createSyncedPreferenceAtom(
   "defaults.startingMachine",
@@ -19,11 +20,13 @@ export function useStartingMachine() {
 const LAST_STARTED_KEY = "cloudroom.lastStartedMachine";
 const LOCAL_STICKS_MS = 24 * 60 * 60_000;
 const projectKey = (projectId: string) => `${LAST_STARTED_KEY}:${projectId}`;
+// Storage denied: read as unset, so the defaults apply.
+const readSaved = (key: string) => withLocalStorage((s) => s.getItem(key), null);
 
 // A value saved before the 24-hour rule has no time, so it never sticks. Either side of now, so a clock that
 // jumped back can't keep Local for more than 48 hours.
 function localSticks(projectId: string | null | undefined): boolean {
-  const saved = projectId ? localStorage.getItem(projectKey(projectId)) : null;
+  const saved = projectId ? readSaved(projectKey(projectId)) : null;
   const pickedAt = saved?.startsWith("local:") ? Number(saved.slice(6)) : NaN;
   return Math.abs(Date.now() - pickedAt) < LOCAL_STICKS_MS;
 }
@@ -53,10 +56,18 @@ export function startingExecutionTarget(
   projectId?: string | null,
 ): "local" | "cloud" {
   if (!newThread) {
-    const project = projectId ? localStorage.getItem(projectKey(projectId)) : null;
-    return (project ?? localStorage.getItem(LAST_STARTED_KEY)) === "cloud" ? "cloud" : "local";
+    const project = projectId ? readSaved(projectKey(projectId)) : null;
+    return (project ?? readSaved(LAST_STARTED_KEY)) === "cloud" ? "cloud" : "local";
   }
-  return getDefaultStore().get(startingMachineAtom) === "last" && localSticks(projectId) ? "local" : "cloud";
+  const machine = getDefaultStore().get(startingMachineAtom);
+  return machine !== "last" ? machine : localSticks(projectId) ? "local" : "cloud";
+}
+
+export const SELECT_CLOUD_EVENT = "cloudroom:select-cloud";
+
+export function selectCloudForNewThreads() {
+  saveStartedMachine("cloud");
+  window.dispatchEvent(new Event(SELECT_CLOUD_EVENT));
 }
 
 export function agentExecutionTarget(

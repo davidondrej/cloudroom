@@ -184,7 +184,49 @@ describe("frame round-trips", () => {
     new Uint8Array(copy).set(encoded);
     expect(decodeFrame(copy)).toEqual({ type: "body-end", streamId: 9 });
   });
+
+  it("decodes offset Uint8Array views without copying binary payloads", () => {
+    const encodedChunk = encodeFrame({
+      type: "body-chunk",
+      streamId: 42,
+      data: new Uint8Array([10, 20, 30]),
+    });
+    const backing = new Uint8Array(encodedChunk.length + 11);
+    backing.set(encodedChunk, 7);
+    const slice = backing.subarray(7, 7 + encodedChunk.length);
+    const decoded = decodeFrame(slice);
+    expect(decoded.type).toBe("body-chunk");
+    if (decoded.type !== "body-chunk") throw new Error("unreachable");
+    expect(decoded.streamId).toBe(42);
+    expect(decoded.data.buffer).toBe(backing.buffer);
+    expect(Array.from(decoded.data)).toEqual([10, 20, 30]);
+
+    const encodedWs = encodeFrame({
+      type: "ws-data",
+      streamId: 43,
+      isBinary: true,
+      data: new Uint8Array([9, 8, 7]),
+    });
+    const wsBacking = new Uint8Array(encodedWs.length + 5);
+    wsBacking.set(encodedWs, 3);
+    const wsDecoded = decodeFrame(wsBacking.subarray(3, 3 + encodedWs.length));
+    expect(wsDecoded.type).toBe("ws-data");
+    if (wsDecoded.type !== "ws-data") throw new Error("unreachable");
+    expect(wsDecoded.streamId).toBe(43);
+    expect(wsDecoded.isBinary).toBe(true);
+    expect(wsDecoded.data.buffer).toBe(wsBacking.buffer);
+    expect(Array.from(wsDecoded.data)).toEqual([9, 8, 7]);
+  });
 });
+
+function rawJsonFrame(tag: number, streamId: number, json: string): Uint8Array {
+  const payload = new TextEncoder().encode(json);
+  const out = new Uint8Array(5 + payload.length);
+  out[0] = tag;
+  new DataView(out.buffer).setUint32(1, streamId);
+  out.set(payload, 5);
+  return out;
+}
 
 describe("validation", () => {
   it("rejects out-of-range stream ids", () => {
@@ -208,6 +250,9 @@ describe("validation", () => {
     expect(() => decodeFrame(new Uint8Array([99, 0, 0, 0, 1]))).toThrow(
       /unknown frame type/,
     );
+    expect(() => decodeFrame(new Uint8Array([7, 0, 0, 0, 1]))).toThrow(
+      /missing binary flag/,
+    );
   });
 
   it("rejects malformed JSON metadata", () => {
@@ -215,6 +260,200 @@ describe("validation", () => {
     bad[0] = 1;
     bad.set(new TextEncoder().encode("{no"), 5);
     expect(() => decodeFrame(bad)).toThrow(/malformed open-http/);
+  });
+
+  it("rejects null, array, and wrong-typed payloads for every JSON frame type", () => {
+    const cases: Array<{ tag: number; kind: string; payloads: string[] }> = [
+      {
+        tag: 1,
+        kind: "open-http",
+        payloads: [
+          "null",
+          "[]",
+          '"str"',
+          JSON.stringify({
+            method: "GET",
+            path: "/",
+            headers: null,
+            hasBody: false,
+          }),
+          JSON.stringify({
+            method: "GET",
+            path: 5,
+            headers: [],
+            hasBody: false,
+          }),
+          JSON.stringify({
+            method: "GET",
+            path: "/",
+            headers: [[1, 2]],
+            hasBody: false,
+          }),
+          JSON.stringify({
+            method: "GET",
+            path: "/",
+            headers: [["a"]],
+            hasBody: false,
+          }),
+          JSON.stringify({
+            method: "GET",
+            path: "/",
+            headers: [],
+            hasBody: "no",
+          }),
+          JSON.stringify({
+            method: 123,
+            path: "/",
+            headers: [],
+            hasBody: false,
+          }),
+        ],
+      },
+      {
+        tag: 4,
+        kind: "resp-head",
+        payloads: [
+          "null",
+          "[]",
+          JSON.stringify({ status: "200", headers: [] }),
+          JSON.stringify({ status: 200.5, headers: [] }),
+          JSON.stringify({ status: 200, headers: null }),
+          JSON.stringify({ status: 200, headers: [["k", 1]] }),
+        ],
+      },
+      {
+        tag: 5,
+        kind: "open-ws",
+        payloads: [
+          "null",
+          "[]",
+          JSON.stringify({ path: 5, headers: [], protocols: [] }),
+          JSON.stringify({ path: "/ws", headers: null, protocols: [] }),
+          JSON.stringify({ path: "/ws", headers: [], protocols: [1] }),
+          JSON.stringify({ path: "/ws", headers: [], protocols: null }),
+        ],
+      },
+      {
+        tag: 6,
+        kind: "ws-open-ack",
+        payloads: [
+          "null",
+          "[]",
+          JSON.stringify({ protocol: 42 }),
+          JSON.stringify({}),
+        ],
+      },
+      {
+        tag: 8,
+        kind: "close-stream",
+        payloads: [
+          "null",
+          "[]",
+          JSON.stringify({ code: "1000", reason: "ok" }),
+          JSON.stringify({ code: 1000.2, reason: "ok" }),
+          JSON.stringify({ code: 1000, reason: null }),
+        ],
+      },
+    ];
+
+    for (const { tag, kind, payloads } of cases) {
+      for (const json of payloads) {
+        expect(
+          () => decodeFrame(rawJsonFrame(tag, 7, json)),
+          `${kind}: ${json}`,
+        ).toThrow(`tunnel-contract: malformed ${kind} frame payload`);
+      }
+    }
+  });
+
+  it("prevents JSON payload keys from overriding frame type or streamId and ignores extra keys or non-string target", () => {
+    const close = decodeFrame(
+      rawJsonFrame(
+        8,
+        7,
+        JSON.stringify({
+          type: "open-ws",
+          streamId: 99,
+          code: 1000,
+          reason: "done",
+          extra: "ignored",
+        }),
+      ),
+    );
+    expect(close).toEqual({
+      type: "close-stream",
+      streamId: 7,
+      code: 1000,
+      reason: "done",
+    });
+
+    const resp = decodeFrame(
+      rawJsonFrame(
+        4,
+        12,
+        JSON.stringify({
+          type: "close-stream",
+          streamId: 999,
+          status: 200,
+          headers: [["x-ok", "1"]],
+          extra: true,
+        }),
+      ),
+    );
+    expect(resp).toEqual({
+      type: "resp-head",
+      streamId: 12,
+      status: 200,
+      headers: [["x-ok", "1"]],
+    });
+
+    const openHttp = decodeFrame(
+      rawJsonFrame(
+        1,
+        3,
+        JSON.stringify({
+          type: "close-stream",
+          streamId: 88,
+          method: "GET",
+          path: "/",
+          headers: [],
+          hasBody: false,
+          target: 8000,
+          unknownField: { nested: true },
+        }),
+      ),
+    );
+    expect(openHttp).toEqual({
+      type: "open-http",
+      streamId: 3,
+      method: "GET",
+      path: "/",
+      headers: [],
+      hasBody: false,
+    });
+
+    const openWs = decodeFrame(
+      rawJsonFrame(
+        5,
+        4,
+        JSON.stringify({
+          type: "resp-head",
+          streamId: 77,
+          path: "/ws",
+          headers: [],
+          protocols: [],
+          target: null,
+          futureFlag: 1,
+        }),
+      ),
+    );
+    expect(openWs).toEqual({
+      type: "open-ws",
+      streamId: 4,
+      path: "/ws",
+      headers: [],
+      protocols: [],
+    });
   });
 });
 

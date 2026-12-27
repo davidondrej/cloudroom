@@ -3,12 +3,13 @@ import {
   RoomHttpError,
   createRequestTimeoutFetch,
   DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
+  isRoomUnreachableError,
   readJsonResponse,
   readVoidResponse,
-} from "../src/response.js";
+} from "../src/http.js";
 import { createNodeTransport } from "../src/node.js";
 
-const REQUEST_TIMEOUT_ERROR_NAME = "BbRequestTimeoutError";
+const REQUEST_TIMEOUT_ERROR_NAME = "RoomRequestTimeoutError";
 const REQUEST_TIMEOUT_VALIDATION_MESSAGE =
   "Cloudroom request timeout must be a non-negative finite number.";
 
@@ -197,7 +198,7 @@ describe("readJsonResponse()", () => {
     );
   });
 
-  it("throws BbHttpError carrying status and server code for non-ok response", async () => {
+  it("throws RoomHttpError carrying status and server code for non-ok response", async () => {
     const response = new Response(
       JSON.stringify({
         code: "thread_not_found",
@@ -220,7 +221,7 @@ describe("readJsonResponse()", () => {
 
     expect(error).toBeInstanceOf(RoomHttpError);
     if (!(error instanceof RoomHttpError)) {
-      throw new Error("Expected a BbHttpError");
+      throw new Error("Expected a RoomHttpError");
     }
     expect(error.message).toBe("HTTP 404: Thread thread-1 not found");
     expect(error.status).toBe(404);
@@ -236,7 +237,7 @@ describe("readJsonResponse()", () => {
     await expect(readJson(response)).rejects.toMatchObject({
       code: null,
       message: "HTTP 502: plain failure",
-      name: "BbHttpError",
+      name: "RoomHttpError",
       status: 502,
     });
   });
@@ -268,7 +269,7 @@ describe("readJsonResponse()", () => {
     await expect(readJson(response)).rejects.toMatchObject({
       body: expect.any(Object),
       message: "HTTP 500: failure",
-      name: "BbHttpError",
+      name: "RoomHttpError",
     });
   });
 
@@ -293,7 +294,7 @@ describe("readJsonResponse()", () => {
         details: { reason: "provisioning" },
       },
       code: "environment_not_ready",
-      name: "BbHttpError",
+      name: "RoomHttpError",
     });
   });
 
@@ -310,7 +311,7 @@ describe("readJsonResponse()", () => {
     await expect(readJson(response)).rejects.toMatchObject({
       body: null,
       message: "HTTP 502: Bad Gateway",
-      name: "BbHttpError",
+      name: "RoomHttpError",
       status: 502,
     });
   });
@@ -353,6 +354,39 @@ describe("readJsonResponse()", () => {
     await expect(
       readJsonResponse(Promise.reject(error)),
     ).rejects.toBeInstanceOf(RangeError);
+  });
+
+  it("tells a request Cloudroom never answered from one it answered (#3461)", async () => {
+    const http = (status: number) =>
+      new RoomHttpError({
+        body: null,
+        code: "thread_not_found",
+        message: "",
+        status,
+      });
+    const failed = (cause: unknown) => new TypeError("fetch failed", { cause });
+    const refused = await readJsonResponse(
+      Promise.reject(failed({ code: "ECONNREFUSED" })),
+    ).catch((e: unknown) => e);
+
+    expect(
+      isRoomUnreachableError(
+        failed(Object.assign(new Error("connect EPERM"), { code: "EPERM" })),
+      ),
+    ).toBe(true);
+    expect(isRoomUnreachableError(refused)).toBe(true);
+    expect(
+      isRoomUnreachableError(failed(new AggregateError([{ code: "EACCES" }]))),
+    ).toBe(true);
+    expect(
+      [502, 504].map((status) => isRoomUnreachableError(http(status))),
+    ).toEqual([true, true]);
+    expect(isRoomUnreachableError(http(404))).toBe(false);
+    expect(
+      isRoomUnreachableError(
+        new TypeError("Cannot read properties of undefined"),
+      ),
+    ).toBe(false);
   });
 });
 

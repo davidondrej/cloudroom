@@ -191,6 +191,12 @@ function walk(
     else visit(kind, body);
   }
 }
+export function hasClipboardPlaceholder(source: string) {
+  for (const [, kind] of placeholders(source)) {
+    if (kind === "clipboard") return true;
+  }
+  return false;
+}
 export function requiresClipboard(source: string, library: Library) {
   let required = false;
   walk(source, library, (kind) => {
@@ -492,8 +498,9 @@ export function compileLibrary(
   items: Library,
   mode: ExpansionMode,
   withinWords: boolean,
+  references: Library = items,
 ): SnippetIndex {
-  const byName = buildByName(items);
+  const byName = buildByName(references);
   const compiledBySnippet = new Map<Snippet, CompiledSnippet>();
   const root: TrieNode = {
     children: null,
@@ -505,7 +512,7 @@ export function compileLibrary(
   let maxKeywordLen = 0;
 
   for (const snippet of items) {
-    const compiled = compileSnippet(snippet, items, byName);
+    const compiled = compileSnippet(snippet, references, byName);
     compiledBySnippet.set(snippet, compiled);
     if (mode === "off" || !snippet.keyword) continue;
     const kw = snippet.keyword;
@@ -542,7 +549,7 @@ export function compileLibrary(
   const maxLookback = maxKeywordLen ? maxKeywordLen + 4 : 0;
 
   return {
-    library: items,
+    library: references,
     mode,
     withinWords,
     maxLookback,
@@ -597,7 +604,7 @@ export function compileLibrary(
       }
       return renderSnippetInternal(
         compiled.snippet.text,
-        items,
+        references,
         context,
         byName,
         !compiled.hasArgs && !compiled.compileError,

@@ -1,59 +1,63 @@
 import {
   usePluginSlots,
   type PluginSettingsSectionSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
+import { createPluginRemountKey } from "./plugin-runtime-helpers";
 
-export function PluginSettingsSections({
-  pluginId,
-  showHeadings = true,
-}: {
-  pluginId: string;
-  showHeadings?: boolean;
-}) {
-  const { settingsSections } = usePluginSlots();
-  const sections = settingsSections.filter(
-    (section) => section.pluginId === pluginId,
-  );
-  if (sections.length === 0) return null;
-  return (
-    <PluginSettingsSectionList sections={sections} showHeadings={showHeadings} />
-  );
-}
-
-function PluginSettingsSectionList({
-  sections,
+function SettingsSectionItems({
+  items,
   showHeadings,
 }: {
-  sections: readonly PluginSettingsSectionSlot[];
+  items: readonly PluginSettingsSectionSlot[];
   showHeadings: boolean;
 }) {
   return (
     <div className="space-y-6" data-testid="plugin-settings-sections">
-      {sections.map((section) => {
-        const key = `${section.pluginId}/${section.id}/${section.generation}`;
+      {items.map((item) => {
+        const SectionBody = item.component;
         return (
-          <div key={key} className="space-y-3">
-            {!showHeadings || section.title === undefined ? null : (
+          <div key={createPluginRemountKey(item)} className="space-y-3">
+            {showHeadings && item.title !== undefined ? (
               <h3 className="text-xs font-medium text-foreground">
-                {section.title}
+                {item.title}
               </h3>
-            )}
-            {!showHeadings || section.description === undefined ? null : (
+            ) : null}
+            {showHeadings && item.description !== undefined ? (
               <p className="text-xs leading-snug text-subtle-foreground/75">
-                {section.description}
+                {item.description}
               </p>
-            )}
+            ) : null}
             <PluginSlotMount
-              pluginId={section.pluginId}
+              pluginId={item.pluginId}
               slotKind="settingsSection"
-              slotId={section.id}
+              slotId={item.id}
             >
-              <section.component />
+              <SectionBody />
             </PluginSlotMount>
           </div>
         );
       })}
     </div>
   );
+}
+
+export function PluginSettingsSections({
+  pluginId,
+  sectionId,
+  showHeadings = true,
+}: {
+  pluginId: string;
+  sectionId?: string;
+  showHeadings?: boolean;
+}) {
+  const { settingsSections } = usePluginSlots();
+  const matching = settingsSections.filter(
+    (entry) =>
+      entry.pluginId === pluginId &&
+      (sectionId === undefined || entry.id === sectionId),
+  );
+
+  if (matching.length === 0) return null;
+  return <SettingsSectionItems items={matching} showHeadings={showHeadings} />;
 }

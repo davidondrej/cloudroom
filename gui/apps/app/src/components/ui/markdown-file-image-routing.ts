@@ -4,14 +4,14 @@ import {
   getAbsoluteDirname,
   buildAbsoluteFilePath,
   normalizeAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@/lib/links/paths";
 import {
   buildFilePreviewLeaseContentUrl,
   buildThreadHostFileContentUrl,
   getFilePreviewLeaseBaseUrl,
-} from "@/lib/file-content-urls";
+} from "@/lib/links/content-urls";
 
-const ROUTE_ROOT = "/__bb_markdown_file_root__";
+const ROUTE_ROOT = "/__room_markdown_file_root__";
 
 export function buildMarkdownFileImageRouting({
   path,

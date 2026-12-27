@@ -1,14 +1,25 @@
-import { getProjectSourceByHost } from "@cloudroom/db";
-import { isLocalPathProjectSource, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { getProjectSourceByHost, type DbConnection } from "@cloudroom/db";
+import {
+  GIT_LAUNCH_FAILED_REASON,
+  isLocalPathProjectSource,
+  PERSONAL_PROJECT_ID,
+  PLAIN_NON_GIT_DIRECTORY_REASON,
+  type GitSourceInspection,
+  type ProjectSource,
+} from "@cloudroom/domain";
+import type {
+  PluginEnvironmentProviderAvailability,
+  PluginEnvironmentProviderAvailabilityContext,
+} from "@cloudroom/plugin-sdk/environment-provider";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import type { WorkSessionDeps } from "../../types.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
-import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import {
   getNonDestroyedHostWithStatus,
-  requirePublicProject,
   listPublicHostsWithStatus,
+  requirePublicProject,
 } from "../lib/entity-lookup.js";
+import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import {
   acceptsEmptyInputs,
   parseProviderAvailabilityInvocation,
@@ -18,143 +29,241 @@ import {
   invokeEnvironmentProvider,
   type PluginEnvironmentProviderRecord,
 } from "../plugins/plugin-environment-provider-registry.js";
-import type {
-  PluginEnvironmentProviderAvailability,
-  PluginEnvironmentProviderAvailabilityContext,
-} from "@get-bb/plugin-sdk/environment-provider";
 import { resolveDefaultWorktreeBaseBranch } from "../projects/worktree-base-branch.js";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";
 
-type GitCheckoutAvailability =
+export type GitCheckoutUnavailableReason =
+  | "invalid"
+  | "non_git_directory"
+  | "unborn";
+
+export type GitCheckoutAvailability =
   | { status: "available" }
-  | { status: "unavailable"; message: string };
+  | {
+      message: string;
+      reason: GitCheckoutUnavailableReason;
+      status: "unavailable";
+    };
+
 export type EnvironmentProviderAvailabilityResolution =
-  | { ok: true; availability: PluginEnvironmentProviderAvailability }
-  | { ok: false; message: string };
+  | { availability: PluginEnvironmentProviderAvailability; ok: true }
+  | { message: string; ok: false };
+
+export interface CheckoutInspectionCache {
+  gitCheckoutAvailability: Map<string, Promise<GitCheckoutAvailability>>;
+  projectSources: Map<string, ProjectSource | null>;
+}
+
+interface ProbeOutcome {
+  availability: GitCheckoutAvailability;
+  shouldCache: boolean;
+}
+
+const activeProbesByDb = new WeakMap<
+  object,
+  Map<string, Promise<ProbeOutcome>>
+>();
+
+function activeProbesFor(db: object): Map<string, Promise<ProbeOutcome>> {
+  let table = activeProbesByDb.get(db);
+  if (!table) {
+    table = new Map();
+    activeProbesByDb.set(db, table);
+  }
+  return table;
+}
+
+export function createCheckoutInspectionCache(): CheckoutInspectionCache {
+  return {
+    gitCheckoutAvailability: new Map(),
+    projectSources: new Map(),
+  };
+}
+
+export function gitCheckoutAvailabilityKey(
+  hostId: string,
+  checkoutPath: string,
+): string {
+  return JSON.stringify([hostId, checkoutPath]);
+}
+
+export function getCachedProjectSourceByHost(
+  db: DbConnection,
+  query: {
+    cache?: CheckoutInspectionCache;
+    hostId: string;
+    projectId: string;
+  },
+): ProjectSource | null {
+  const memo = query.cache?.projectSources;
+  if (!memo) {
+    return getProjectSourceByHost(db, query.projectId, query.hostId);
+  }
+  const cacheKey = `${query.projectId}\u0000${query.hostId}`;
+  if (!memo.has(cacheKey)) {
+    memo.set(
+      cacheKey,
+      getProjectSourceByHost(db, query.projectId, query.hostId),
+    );
+  }
+  return memo.get(cacheKey) ?? null;
+}
 
 export function environmentProviderAcceptsEmptyInputs(
-  record: PluginEnvironmentProviderRecord,
+  providerRec: PluginEnvironmentProviderRecord,
 ): Promise<boolean> {
-  return acceptsEmptyInputs(record.provider, (run) =>
-    invokeEnvironmentProvider(
-      record,
-      `"${record.provider.id}" environment provider empty inputs`,
-      run,
-    ),
+  const desc = `"${providerRec.provider.id}" environment provider empty inputs`;
+  return acceptsEmptyInputs(providerRec.provider, (runValidation) =>
+    invokeEnvironmentProvider(providerRec, desc, runValidation),
   );
 }
 
 export function environmentProviderMatchesContext(
-  deps: WorkSessionDeps,
-  record: PluginEnvironmentProviderRecord,
-  query: { projectId: string; hostId?: string },
+  sessionDeps: WorkSessionDeps,
+  providerRec: PluginEnvironmentProviderRecord,
+  query: { hostId?: string; projectId: string },
 ): boolean {
-  const project = requirePublicProject(deps.db, query.projectId);
+  const project = requirePublicProject(sessionDeps.db, query.projectId);
+  const { requires } = providerRec.provider;
+  if (requires.projectless !== (project.id === PERSONAL_PROJECT_ID)) {
+    return false;
+  }
+  if (requires.gitRemote && project.gitRemoteUrl === null) {
+    return false;
+  }
+
   const hosts =
-    query.hostId === undefined
-      ? listPublicHostsWithStatus(deps)
-      : [getNonDestroyedHostWithStatus(deps, query.hostId)];
+    query.hostId !== undefined
+      ? [getNonDestroyedHostWithStatus(sessionDeps, query.hostId)].filter(
+          (row) => row !== null,
+        )
+      : listPublicHostsWithStatus(sessionDeps);
+
+  const requiresCheckout = requires.projectCheckout || requires.gitCheckout;
   return hosts.some((host) => {
-    if (host === null) return false;
-    const requires = record.provider.requires;
-    if (requires.projectless !== (project.id === PERSONAL_PROJECT_ID)) {
-      return false;
+    if (!requiresCheckout || project.gitRemoteUrl !== null) {
+      // A project with a Git remote is cloned onto the machine on first use.
+      return true;
     }
-    const source = getProjectSourceByHost(deps.db, project.id, host.id);
-    const projectCheckout =
-      source !== null && isLocalPathProjectSource(source)
-        ? { path: source.path }
-        : null;
-    // A project with a Git remote is cloned onto the machine on first use.
-    if (
-      (requires.projectCheckout || requires.gitCheckout) &&
-      projectCheckout === null &&
-      project.gitRemoteUrl === null
-    ) {
-      return false;
-    }
-    if (requires.gitRemote && project.gitRemoteUrl === null) return false;
-    return true;
+    const src = getProjectSourceByHost(sessionDeps.db, project.id, host.id);
+    return src !== null && isLocalPathProjectSource(src);
   });
 }
 
 export async function resolvePluginEnvironmentProviderAvailability(
-  record: PluginEnvironmentProviderRecord,
-  context: PluginEnvironmentProviderAvailabilityContext,
+  providerRec: PluginEnvironmentProviderRecord,
+  ctx: PluginEnvironmentProviderAvailabilityContext,
 ): Promise<EnvironmentProviderAvailabilityResolution> {
-  const availability = record.provider.availability;
-  if (availability === null) {
-    return { ok: true, availability: { status: "available" } };
+  const probe = providerRec.provider.availability;
+  if (!probe) {
+    return { availability: { status: "available" }, ok: true };
   }
-  const invocation = await invokeEnvironmentProvider(
-    record,
-    `"${record.provider.id}" environment provider availability`,
-    () =>
-      decideWithinBox(
-        () => Promise.resolve(availability(context)),
-        environmentProviderDecisionTimeoutMs(),
-      ),
+  const desc = `"${providerRec.provider.id}" environment provider availability`;
+  const budgetMs = environmentProviderDecisionTimeoutMs();
+  const call = await invokeEnvironmentProvider(providerRec, desc, () =>
+    decideWithinBox(() => Promise.resolve(probe(ctx)), budgetMs),
   );
-  return parseProviderAvailabilityInvocation(record.pluginId, invocation);
+  return parseProviderAvailabilityInvocation(providerRec.pluginId, call);
 }
 
-const pendingGitInspections = new WeakMap<
-  object,
-  Map<string, Promise<GitCheckoutAvailability>>
->();
-
-export function resolveGitCheckoutAvailability(
-  deps: WorkSessionDeps,
-  args: { hostId: string; path: string },
-): Promise<GitCheckoutAvailability> {
-  let pending = pendingGitInspections.get(deps.db);
-  if (pending === undefined) {
-    pending = new Map();
-    pendingGitInspections.set(deps.db, pending);
-  }
-  const key = JSON.stringify([args.hostId, args.path]);
-  const existing = pending.get(key);
-  if (existing !== undefined) return existing;
-  const result = inspectGitCheckoutAvailability(deps, args).finally(() =>
-    pending.delete(key),
-  );
-  pending.set(key, result);
-  return result;
-}
-
-async function inspectGitCheckoutAvailability(
-  deps: WorkSessionDeps,
-  args: { hostId: string; path: string },
-): Promise<GitCheckoutAvailability> {
-  try {
-    const inspection = await callHostRetryableOnlineRpc(deps, {
-      hostId: args.hostId,
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "host.inspect_git_source",
-        path: args.path,
-        remoteRefresh: "background",
-      },
-    });
-    const { checkout } = inspection;
-    if (
-      (checkout.kind === "unknown" || checkout.kind === "unborn") &&
-      resolveDefaultWorktreeBaseBranch(inspection) === null
-    ) {
-      return {
-        status: "unavailable",
-        message:
-          checkout.kind === "unborn"
-            ? `The project folder ${args.path} has no commits to branch from. Make a first commit, or run it as a Cloud thread.`
-            : `The project folder ${args.path} is missing or git can't read it (${checkout.reason}). Change the folder in project settings, or run it as a Cloud thread.`,
-      };
-    }
+export function classifyGitCheckoutAvailability(
+  folderPath: string,
+  inspected: GitSourceInspection,
+): GitCheckoutAvailability {
+  const { checkout } = inspected;
+  const usable =
+    resolveDefaultWorktreeBaseBranch(inspected) !== null ||
+    (checkout.kind !== "unknown" && checkout.kind !== "unborn");
+  if (usable) {
     return { status: "available" };
-  } catch (error) {
-    deps.logger.warn(
-      { hostId: args.hostId, ...runtimeErrorLogFields(deps.config, error) },
+  }
+  if (checkout.kind === "unborn") {
+    return {
+      message: `The project folder ${folderPath} has no commits to branch from. Make a first commit, or run it as a Cloud thread.`,
+      reason: "unborn",
+      status: "unavailable",
+    };
+  }
+  if (checkout.reason.startsWith(GIT_LAUNCH_FAILED_REASON)) {
+    // The folder may be fine; the host could not run Git at all (#2972).
+    return {
+      message: `Cloudroom could not check ${folderPath} because ${checkout.reason}. Restart Cloudroom and try again, or run it as a Cloud thread.`,
+      reason: "invalid",
+      status: "unavailable",
+    };
+  }
+  const reason: GitCheckoutUnavailableReason =
+    checkout.reason === PLAIN_NON_GIT_DIRECTORY_REASON
+      ? "non_git_directory"
+      : "invalid";
+  return {
+    message: `The project folder ${folderPath} is missing or git can't read it (${checkout.reason}). Change the folder in project settings, or run it as a Cloud thread.`,
+    reason,
+    status: "unavailable",
+  };
+}
+
+async function runHostGitInspection(
+  sessionDeps: WorkSessionDeps,
+  hostId: string,
+  folderPath: string,
+): Promise<ProbeOutcome> {
+  try {
+    const inspected = await callHostRetryableOnlineRpc(sessionDeps, {
+      command: {
+        path: folderPath,
+        remoteRefresh: "background",
+        type: "host.inspect_git_source",
+      },
+      hostId,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+    });
+    return {
+      availability: classifyGitCheckoutAvailability(folderPath, inspected),
+      shouldCache: true,
+    };
+  } catch (err) {
+    sessionDeps.logger.warn(
+      { hostId, ...runtimeErrorLogFields(sessionDeps.config, err) },
       "Could not inspect the project checkout; allowing the environment",
     );
-    return { status: "available" };
+    return { availability: { status: "available" }, shouldCache: false };
   }
+}
+
+export async function resolveGitCheckoutAvailability(
+  sessionDeps: WorkSessionDeps,
+  req: {
+    cache?: CheckoutInspectionCache;
+    hostId: string;
+    path: string;
+  },
+): Promise<GitCheckoutAvailability> {
+  const key = gitCheckoutAvailabilityKey(req.hostId, req.path);
+  const memoized = req.cache?.gitCheckoutAvailability.get(key);
+  if (memoized) {
+    return memoized;
+  }
+
+  const probes = activeProbesFor(sessionDeps.db);
+  let active = probes.get(key);
+  if (!active) {
+    active = runHostGitInspection(sessionDeps, req.hostId, req.path).finally(
+      () => {
+        if (probes.get(key) === active) {
+          probes.delete(key);
+        }
+      },
+    );
+    probes.set(key, active);
+  }
+
+  const outcome = await active;
+  if (outcome.shouldCache && req.cache) {
+    req.cache.gitCheckoutAvailability.set(
+      key,
+      Promise.resolve(outcome.availability),
+    );
+  }
+  return outcome.availability;
 }

@@ -18,7 +18,8 @@
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
     "@cloudroom/process-utils": "workspace:*",
-    "@parcel/watcher": "2.5.6"
+    "@parcel/watcher": "2.5.6",
+    "room-environment-provider-host": "workspace:*"
   },
   "devDependencies": {
     "@cloudroom/test-helpers": "workspace:*",

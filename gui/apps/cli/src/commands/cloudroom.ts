@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Command } from "commander";
-import type { AutoDeleteDays, CloudEnvironmentChange } from "@cloudroom/sdk";
+import type { AutoDeleteDays, CloudEnvironmentChange, CloudVps } from "@cloudroom/sdk";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { resolveContextThreadId } from "../context-env.js";
 import { resolveLocalHostId } from "../daemon.js";
-import { outputJson, type JsonOutputOptions } from "./helpers.js";
+import { outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
 import { VPS_HINT_TIMEOUT_MS, vpsDiskLine } from "./machine.js";
 
 /** VM paths may start with ~ (the agent home); everything else stays literal. */
@@ -29,7 +29,7 @@ const TAR = process.platform === "win32" ? `${process.env.SystemRoot ?? "C:\\Win
 // skipping it also left nothing to unpack (#1454).
 export const WINDOWS_PULL_ARCHIVE = `ls -d -- "$n" >/dev/null && { l=$(find -H "$n" -type l | wc -l); [ "$l" = 0 ] || printf 'Skipped %s symlink(s): Windows tar cannot create them.\\n' "$l" >&2; find -H "$n" ! -type l -print0 | tar -h --null --no-recursion -czf - -T -; }`;
 
-const THIS_COMPUTER = process.platform === "win32" ? "this PC" : "this Mac";
+const THIS_COMPUTER = process.platform === "win32" ? "this PC" : process.platform === "darwin" ? "this Mac" : "this computer";
 const COMPUTER_TITLE = process.platform === "darwin" ? "Mac" : "Computer";
 
 function endsWithSeparator(path: string): boolean {
@@ -47,6 +47,41 @@ async function readStdin(): Promise<Buffer> {
 }
 
 const AUTO_DELETE_CHOICES = ["30", "90", "180", "365", "never"];
+const ANTIGRAVITY_UUID_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+
+function antigravityRequestId(raw: string | undefined): string {
+  if (raw === undefined) return randomUUID();
+  const normalized = raw.trim().toLowerCase();
+  if (!ANTIGRAVITY_UUID_RE.test(normalized)) throw new Error("--request-id must be a UUID.");
+  return normalized;
+}
+
+function antigravityTicket(raw: string): string {
+  const ticket = raw.trim();
+  if (!ticket || ticket.length > 4096) throw new Error("Invalid Antigravity sign-in ticket.");
+  return ticket;
+}
+
+async function readPipedSecret(pipeWhat: string, label: string, maxChars = 4096): Promise<string> {
+  if (process.stdin.isTTY) throw new Error(`Pipe ${pipeWhat} into this command.`);
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    bytes += buf.byteLength;
+    if (bytes > maxChars + 64) throw new Error(`${label} is too long.`);
+    chunks.push(buf);
+  }
+  const value = Buffer.concat(chunks).toString("utf8").trim();
+  if (!value) throw new Error(`${label} is empty.`);
+  if (value.length > maxChars) throw new Error(`${label} is too long.`);
+  return value;
+}
+
+function antigravityConnectedLine(result: { email?: string | null }): string {
+  return `connected${result.email ? ` · ${result.email}` : ""}`;
+}
 
 type VmTarget = { thread?: string };
 const THREAD_OPTION = ["--thread <id>", "Cloud thread whose sandbox to use; required unless you have a cloud VM"] as const;
@@ -214,17 +249,30 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
       for (const thread of result.skipped) console.log(`Skipped   ${thread.title}: ${thread.reason}`);
       if (!result.imported.length && !result.skipped.length) console.log("No open BB threads found.");
     }));
-  for (const [command, harness, app] of [["claude-code", "claude-code", "Claude Code"], ["codex", "codex", "Codex"], ["pi", "pi", "Pi"], ["hermes", "acp-hermes-agent", "Hermes Agent"], ["t3code", "t3code", "T3 Code"], ["conductor", "conductor", "Conductor"]] as const) {
-    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${harness === "acp-hermes-agent" ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
+  for (const [command, harness, app] of [
+    ["claude-code", "claude-code", "Claude Code"],
+    ["codex", "codex", "Codex"],
+    ["pi", "pi", "Pi"],
+    ["hermes", "acp-hermes-agent", "Hermes Agent"],
+    ["antigravity", "acp-antigravity", "Antigravity"],
+    ["opencode", "acp-opencode", "OpenCode"],
+    ["cursor", "acp-cursor", "Cursor"],
+    ["t3code", "t3code", "T3 Code"],
+    ["conductor", "conductor", "Conductor"],
+  ] as const) {
+    const textOnly = harness === "acp-hermes-agent" || harness === "acp-antigravity" || harness === "acp-cursor";
+    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${textOnly ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
       .option("--days <days>", "Only chats active in the last N days", "30")
+      .option("--id <id>", "Only this chat, by the ID --dry-run prints. Repeat for more. Ignores --days", (id: string, ids: string[]) => [...ids, id], [] as string[])
       .option("--dry-run", "List the chats without importing them")
       .option("--json", "Print JSON");
     if (harness === "conductor") sub.option("--path <path>", "A Conductor Cloud export: its unzipped folder or the .zip");
     if (harness === "claude-code") sub.option("--config-dir <folder>", "Read chats from another Claude Code config folder (a CLAUDE_CONFIG_DIR). Each imported chat is copied into the default one; the original stays");
-    sub.action(action(async (options: JsonOutputOptions & { days: string; dryRun?: boolean; path?: string; configDir?: string }) => {
+    sub.action(action(async (options: JsonOutputOptions & { days: string; id: string[]; dryRun?: boolean; path?: string; configDir?: string }) => {
         if (harness === "conductor" || !options.dryRun) {
           (await import("../plugin-cli-proxy.js")).allowLongRequests();
         }
+        if (options.path !== undefined && options.id.length) throw new Error("--id can't be used with --path: an export imports as a whole.");
         const sdk = createCliRoomSdk(getUrl()).cloudroom;
         if (options.path && options.dryRun) {
           const { sessions } = await sdk.conductorExport(resolve(options.path));
@@ -243,25 +291,42 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
         }
         const since = Date.now() - Number(options.days) * 86_400_000;
         const configDir = options.configDir === undefined ? undefined : resolve(options.configDir);
-        const sessions = (await sdk.nativeSessions(undefined, configDir)).sessions.filter((session) => session.harness === harness && session.updatedAt >= since);
+        const found = await sdk.nativeSessions(undefined, configDir);
+        if (harness === "t3code" && found.t3Error) throw new Error(found.t3Error);
+        // Chats the listing left out show with a reason, so none vanish silently (#2314). `--id` picks chats whatever their age (#1071).
+        const mine = <T extends { harness: string }>(items: T[] = []) => items.filter((item) => item.harness === harness);
+        const chosen = (item: { id: string; updatedAt: number }) => options.id.length ? options.id.includes(item.id) : item.updatedAt >= since;
+        const sessions = mine(found.sessions).filter(chosen);
+        const skipped = mine(found.skipped).filter(chosen).map(({ updatedAt: _updatedAt, ...chat }) => chat);
+        const missing = options.id.filter((id) => !sessions.some((session) => session.id === id));
+        if (missing.length) throw new Error(`Nothing was imported. ${missing.map((id) => `${id}: ${skipped.find((chat) => chat.id === id)?.reason ?? `no new ${app} chat with this ID (unknown or already imported).`}`).join(" ")}`);
+        const older = options.id.length ? 0 : mine(found.sessions).length + mine(found.skipped).length - sessions.length - skipped.length;
+        const leftOut = options.id.length ? [] : [...mine(found.leftOut), ...older ? [{ harness, reason: `older than ${options.days} days (use --days)`, count: older }] : []];
+        const printLeftOut = () => {
+          for (const chat of skipped) console.log(`Skipped   ${chat.title}: ${chat.reason}`);
+          for (const { count, reason } of leftOut) console.log(`Left out  ${count} chat${count === 1 ? "" : "s"} ${reason}`);
+        };
         if (options.dryRun || !sessions.length) {
-          if (outputJson(options, { sessions })) return;
-          for (const session of sessions) console.log(`${session.title}  (${session.cwd})`);
+          if (outputJson(options, { sessions, skipped, leftOut })) return;
+          for (const session of sessions) console.log(`${session.title}  (${session.cwd})  ${session.id}`);
           if (!sessions.length) console.log(`No new ${app} chats from the last ${options.days} days.`);
+          printLeftOut();
           return;
         }
-        // Batches of 20 like the app, so each request stays short and progress prints as it goes.
+        if (!options.json) printLeftOut();
+        // Batches of 20 like the app, so each request stays short and progress prints as it goes. `--id` sends one all-or-nothing batch.
         const hostId = await resolveLocalHostId();
-        const result: Awaited<ReturnType<typeof sdk.importSessions>> = { imported: [], skipped: [] };
-        for (let index = 0; index < sessions.length; index += 20) {
-          const batch = await sdk.importSessions(hostId, sessions.slice(index, index + 20).map(({ harness, id }) => ({ harness, id })), configDir);
+        const result: Awaited<ReturnType<typeof sdk.importSessions>> = { imported: [], skipped: [...skipped] };
+        const size = options.id.length ? sessions.length : 20;
+        for (let index = 0; index < sessions.length; index += size) {
+          const batch = await sdk.importSessions(hostId, sessions.slice(index, index + size).map(({ harness, id }) => ({ harness, id })), configDir, options.id.length > 0 || undefined);
           result.imported.push(...batch.imported);
           result.skipped.push(...batch.skipped);
           if (options.json) continue;
           for (const thread of batch.imported) console.log(`Imported  ${thread.title} → ${thread.threadId}`);
           for (const thread of batch.skipped) console.log(`Skipped   ${thread.title}: ${thread.reason}`);
         }
-        outputJson(options, result);
+        outputJson(options, { ...result, leftOut });
       }));
   }
   group.command("share <link>").description("Copy a thread someone shared with you (a cloudroom.dev/s/... link) into a new Local thread. Its agent starts by reading it and summing up.")
@@ -280,6 +345,27 @@ export function registerFeedbackCommand(program: Command, getUrl: () => string, 
     }));
 }
 
+/** `room-cli usage` on this computer, the same as in Cloud threads (core/src/session/report.rs): the plan's Cloud Credits,
+ *  and with a view the last 7 UTC days, written by the website. */
+export function registerUsageCommand(program: Command, getUrl: () => string): void {
+  program.command("usage [threadId]").description("Show the account's Cloud Credits; with a thread ID, that thread and its subagents hour by hour, last 7 days")
+    .option("--days", "Credits per UTC day and by category, last 7 days")
+    .option("--threads", "Credits per thread, last 7 days (--json lists every thread)")
+    .option("--json", "Print JSON")
+    .action(action(async (threadId: string | undefined, options: JsonOutputOptions & { days?: boolean; threads?: boolean }) => {
+      const views = [options.days ? "days" : "", options.threads ? "threads" : "", threadId ?? ""].filter(Boolean);
+      if (views.length > 1) throw new Error("Use one of --days, --threads, or a thread ID.");
+      const usage = await createCliRoomSdk(getUrl()).cloudroom.usage(views[0]);
+      if (outputJson(options, usage)) return;
+      const { plan, credits, credits_limit: limit, extra_credits: extra = 0 } = usage;
+      console.log(!plan || limit === undefined ? "This account's Cloud Credits aren't metered."
+        : credits == null ? `Cloud Credits (${plan} plan) are being counted. Try again in a few minutes.`
+        : `Cloud Credits (${plan} plan): ${Math.round(credits)} of ${Math.round(limit)} used in the last 30 days (${Math.round(limit > 0 ? credits / limit * 100 : 100)}%), ${Math.round(extra)} extra credits left. Cloud sandboxes stop when none are left.`);
+      if (usage.text) console.log(`\n${usage.text}`);
+      else if (!views.length) console.log("History: room-cli usage --days, --threads, or THREAD_ID.");
+    }));
+}
+
 export function registerCloudCommands(program: Command, getUrl: () => string): void {
   const group = program.command("cloud").description("Connect this app to your Cloudroom account and VM");
   group.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
@@ -294,12 +380,46 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     await createCliRoomSdk(getUrl()).cloudroom.checkPreviews();
     if (!outputJson(options, { ok: true })) console.log("Checking now. Run room-cli cloud status in a few seconds for the result.");
   }));
+  const claude = group.command("claude").description("Check Claude Code authentication in Cloud");
+  claude.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    const result = await createCliRoomSdk(getUrl()).cloudroom.claudeAuth();
+    if (!outputJson(options, result)) console.log(`${result.state}${result.message ? `\n${result.message}` : ""}`);
+  }));
   const codex = group.command("codex").description("Connect Codex on your cloud VM");
   codex.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.email ? ` · ${result.email}` : ""}${result.message ? `\n${result.message}` : ""}`);
   }));
-  codex.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  // Whether this account may use Uncensored, as the website says: scans check it before starting its readers (#5181).
+  // A denial is read once more, so credits bought or the notice confirmed a moment ago count.
+  const uncensored = group
+    .command("uncensored")
+    .description("Check whether this account can use Uncensored");
+  uncensored
+    .command("status")
+    .option("--json", "Print JSON")
+    .action(
+      action(async (options: JsonOutputOptions) => {
+        const sdk = createCliRoomSdk(getUrl());
+        let status = await sdk.cloudroom.uncensored();
+        if (status.eligible !== true || status.accepted !== true)
+          status = await sdk.cloudroom.uncensored({ action: "refresh" });
+        const state = status.eligible !== true
+          ? "not-eligible"
+          : status.accepted !== true
+            ? "not-accepted"
+            : "ready";
+        const message =
+          state === "not-eligible"
+            ? "Uncensored requires a paid Cloudroom plan or at least $10 in purchased Cloud Credits. Visit https://www.cloudroom.dev/billing"
+            : state === "not-accepted"
+              ? "Confirm the one-time Uncensored notice in the app's harness picker first."
+              : null;
+        if (!outputJson(options, { state, message }))
+          console.log(`${state}${message ? `\n${message}` : ""}`);
+      }),
+    );
+  codex.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.state === "waiting" ? `Open ${result.verification_url}\nEnter code: ${result.user_code}\nRun room-cli cloud codex status to verify.` : result.message ?? result.state);
   }));
@@ -325,7 +445,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.githubAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.state === "waiting" ? `\n${githubNext(result)}` : ""}${result.message ? `\n${result.message}` : ""}`);
   }));
-  github.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  github.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.githubLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.state === "waiting" ? `${githubNext(result)}\nRun room-cli cloud github status to verify.` : result.message ?? result.state);
   }));
@@ -338,7 +458,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.cursorAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.email ? ` · ${result.email}` : ""}${result.verification_url ? `\nOpen ${result.verification_url}` : result.message ? `\n${result.message}` : ""}`);
   }));
-  cursor.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  cursor.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.cursorLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.verification_url ? `Open ${result.verification_url}` : `${result.message ?? result.state}\nRun room-cli cloud cursor status for the sign-in link.`);
   }));
@@ -359,6 +479,74 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.piApiKey(provider, (await readStdin()).toString().trim());
     if (!outputJson(options, result)) console.log(`Saved. Pi on your VM has logins for: ${result.providers.join(", ")}`);
   }));
+  const antigravity = group.command("antigravity").description("Connect Antigravity for Cloud threads (separate from local agy login)");
+  antigravity.command("status").description("Show whether Antigravity is connected in Cloud").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "status" });
+    if (!outputJson(options, result)) {
+      console.log(result.connected ? antigravityConnectedLine(result) : "not connected\nRun room-cli cloud antigravity login, pipe a Gemini API key into room-cli cloud antigravity key, or open Settings → Agents → Harness → Antigravity.");
+    }
+  }));
+  antigravity.command("login").description("Start Google sign-in for Antigravity in Cloud (prints a link and ticket; finish with complete)")
+    .option("--request-id <uuid>", "Reuse this UUID after an uncertain response")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { requestId?: string }) => {
+      const requestId = antigravityRequestId(options.requestId);
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "begin", requestId });
+      const ok = Boolean(!result.restart && ((result.url && result.ticket) || result.connected));
+      if (!outputJson(options, result)) {
+        console.log(result.url && result.ticket
+          ? `Open ${result.url}\nTicket: ${result.ticket}\nPipe Google's code into: room-cli cloud antigravity complete ${result.ticket}\nCancel with: room-cli cloud antigravity cancel ${result.ticket}`
+          : result.connected ? antigravityConnectedLine(result)
+          : result.restart ? "Google could not verify this sign-in. Start sign-in again."
+          : "Antigravity sign-in did not return a link. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("complete <ticket>").description("Finish Google sign-in by reading Google's code from stdin, never a command argument")
+    .option("--json", "Print JSON")
+    .action(action(async (rawTicket: string, options: JsonOutputOptions) => {
+      const ticket = antigravityTicket(rawTicket);
+      const code = await readPipedSecret("Google's sign-in code", "Google sign-in code");
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "complete", ticket, code });
+      const ok = Boolean(result.connected && !result.restart);
+      if (!outputJson(options, result)) {
+        console.log(ok ? antigravityConnectedLine(result)
+          : result.restart ? "Google could not verify this sign-in. Start sign-in again."
+          : "Antigravity sign-in did not finish. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("cancel <ticket>").description("Cancel an in-progress Google sign-in attempt")
+    .option("--json", "Print JSON")
+    .action(action(async (rawTicket: string, options: JsonOutputOptions) => {
+      const ticket = antigravityTicket(rawTicket);
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "cancel", ticket });
+      if (!outputJson(options, result)) console.log("Sign-in cancelled.");
+    }));
+  antigravity.command("key").description("Read a Gemini API key from stdin, never a command argument")
+    .option("--request-id <uuid>", "Reuse this UUID after an uncertain response")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { requestId?: string }) => {
+      const requestId = antigravityRequestId(options.requestId);
+      const apiKey = await readPipedSecret("your Gemini API key", "Gemini API key");
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "key", requestId, apiKey });
+      const ok = Boolean(result.connected && !result.restart);
+      if (!outputJson(options, result)) {
+        console.log(ok ? "connected"
+          : result.restart ? "Antigravity could not verify this Gemini API key. Try again."
+          : "Antigravity sign-in did not finish. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("disconnect").description("Remove the Cloud Antigravity login (leaves local agy login untouched)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "disconnect" });
+      if (!outputJson(options, result)) console.log("Antigravity disconnected in Cloud.");
+    }));
   const change = async (update: CloudEnvironmentChange, options: JsonOutputOptions, done: string) => {
     const environment = await createCliRoomSdk(getUrl()).cloudroom.updateEnvironment(update);
     if (!outputJson(options, environment)) console.log(done);
@@ -369,11 +557,13 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   };
   const env = group.command("env").description("API keys every cloud thread gets as environment variables");
   env.command("list").description("Show key names (values stay hidden), GitHub repos, and the setup script").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
-    const { variables, repos, setup } = await createCliRoomSdk(getUrl()).cloudroom.environment();
-    if (outputJson(options, { variables, repos, setup })) return;
+    const { variables, repos, setup, commitEmail, commitSigning } = await createCliRoomSdk(getUrl()).cloudroom.environment();
+    if (outputJson(options, { variables, repos, setup, commitEmail, commitSigning })) return;
     console.log(`API keys:${variables.map(({ name, hint }) => `\n  ${name}${hint ? `  …${hint}` : ""}`).join("") || " none"}`);
     console.log(`GitHub repos:${repos.map((repo) => `\n  ${repo}`).join("") || " none"}`);
     console.log(`Setup script:${setup ? `\n${setup.replace(/^/gm, "  ")}` : " none"}`);
+    console.log(`Commit email: ${commitEmail || "your private GitHub address"}`);
+    console.log(`Commit signing: ${commitSigning?.enabled ? `enabled (${commitSigning.publicKey})` : "off"}`);
   }));
   env.command("set <name>").description("Read the value from stdin, never a command argument").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
     // Core keeps a Cloud Claude login over an app's key; only the commands Claude runs get the key (#1340).
@@ -385,7 +575,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   }));
   const repo = group.command("repo").description("GitHub repos cloned into every cloud sandbox, next to the project");
   repo.command("add <owner/name>").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
-    await change({ action: "addRepo", repo: name }, options, `Added ${name}. New cloud sandboxes clone it into /repos.`);
+    await change({ action: "addRepo", repo: name }, options, `Added ${name}. New cloud sandboxes clone it into /repos/<owner>/<repo>.`);
   }));
   repo.command("remove <owner/name>").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
     await change({ action: "removeRepo", repo: name }, options, `Removed ${name}.`);
@@ -395,6 +585,32 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const script = await piped("setup script");
     await change({ action: "setup", setup: script }, options, script.trim() ? "Saved. New cloud sandboxes run it once." : "Setup script cleared.");
   }));
+  group.command("commit-email [email]").description("Show or set the email cloud agents commit with; \"private\" goes back to your private GitHub address").option("--json", "Print JSON").action(action(async (email: string | undefined, options: JsonOutputOptions) => {
+    if (email === undefined) {
+      const { commitEmail } = await createCliRoomSdk(getUrl()).cloudroom.environment();
+      if (!outputJson(options, { commitEmail })) console.log(commitEmail || "Your private GitHub address.");
+      return;
+    }
+    const own = email.trim() === "private" ? "" : email.trim();
+    await change({ action: "commitEmail", email: own }, options, own ? `Saved. Cloud agents commit as ${own}.` : "Cloud agents commit with your private GitHub address.");
+  }));
+  group.command("commit-signing [mode]").description("Show, enable, rotate, or disable SSH commit signing for Cloud sandboxes (on|off|rotate)").option("--json", "Print JSON").action(action(async (mode: string | undefined, options: JsonOutputOptions) => {
+    const sdk = createCliRoomSdk(getUrl()).cloudroom;
+    if (mode === undefined) {
+      const { commitSigning } = await sdk.environment();
+      if (!outputJson(options, { commitSigning: commitSigning ?? { enabled: false } })) {
+        console.log(commitSigning?.enabled ? `Enabled.\nPublic key (GitHub Key type: Signing Key · GitLab Usage type: Signing):\n${commitSigning.publicKey}` : "Commit signing is off.");
+      }
+      return;
+    }
+    const map: Record<string, "enable" | "disable" | "rotate"> = { on: "enable", enable: "enable", off: "disable", disable: "disable", rotate: "rotate" };
+    const picked = map[mode.trim().toLowerCase()];
+    if (!picked) throw new Error("Use: on, off, or rotate.");
+    const environment = await sdk.updateEnvironment({ action: "commitSigning", mode: picked });
+    if (outputJson(options, environment)) return;
+    if (picked === "disable") console.log("Commit signing disabled. Signing key deleted.");
+    else console.log(`${picked === "rotate" ? "Rotated" : "Enabled"} commit signing.\nAdd to GitHub (https://github.com/settings/ssh/new — Key type: Signing Key) or GitLab (Usage type: Signing):\n${environment.commitSigning?.publicKey ?? ""}`);
+  }));
   group.command("auto-delete [days]").description("Show or set how long unused cloud threads are kept: 30, 90, 180, 365, or never (as long as your plan allows)").option("--json", "Print JSON").action(action(async (days: string | undefined, options: JsonOutputOptions) => {
     const sdk = createCliRoomSdk(getUrl()).cloudroom;
     if (days !== undefined && !AUTO_DELETE_CHOICES.includes(days)) throw new Error(`Pick one of: ${AUTO_DELETE_CHOICES.join(", ")}.`);
@@ -403,6 +619,12 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const limit = result.plan && kept === result.plan.days ? `${result.plan.label} (${result.plan.name} limit)` : `${kept} days`;
     if (!outputJson(options, result)) console.log(kept === null ? "Unused cloud threads are kept forever." : `Unused cloud threads are deleted after ${limit}.`);
   }));
+  group.command("thread-access [level]").description("Show or set what Cloud agents may do with your other threads: off, read, or full").option("--json", "Print JSON").action(action(async (level: string | undefined, options: JsonOutputOptions) => {
+    const sdk = createCliRoomSdk(getUrl()).cloudroom;
+    if (level !== undefined && level !== "off" && level !== "read" && level !== "full") throw new Error("Pick one of: off, read, full.");
+    const result = level === undefined ? await sdk.threadAccess() : await sdk.setThreadAccess(level);
+    if (!outputJson(options, result)) console.log({ off: "Cloud agents can't read or message your other threads.", read: "Cloud agents can read your other threads, not message them.", full: "Cloud agents can read and message your other threads." }[result.level]);
+  }));
   group.command("sign-in").option("--project <id>", "Legacy prepared-project binding (optional)")
     .option("--website-url <url>", "Loopback website for local development")
     .option("--json", "Print JSON")
@@ -410,43 +632,18 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       const result = await createCliRoomSdk(getUrl()).cloudroom.signIn({ projectId: options.project, websiteUrl: options.websiteUrl });
       if (!outputJson(options, result)) console.log(`Open this link in your browser:\n${result.url}`);
     }));
+  group.command("sign-in-code").description("Finish a pending sign-in with the browser code from stdin").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    if (process.stdin.isTTY) throw new Error("Pipe the sign-in code into this command.");
+    await createCliRoomSdk(getUrl()).cloudroom.submitSignInCode((await readStdin()).toString().trim());
+    if (!outputJson(options, { ok: true })) console.log("Signed in to Cloudroom.");
+  }));
   for (const name of ["cancel", "logout"] as const) {
     group.command(name).option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
       await createCliRoomSdk(getUrl()).cloudroom[name]();
       if (!outputJson(options, { ok: true })) console.log(name === "logout" ? "Signed out of this app. Cloud agents keep running." : "Sign-in cancelled.");
     }));
   }
-  group.command("teleport <thread-id>").description("Move a local Codex, Pi, Claude Code, or opencode thread to Cloud without changing its conversation. Checks first that Cloud can run the same model and effort. Use --to-local to bring a Cloud Codex, Pi, Claude Code, opencode, or Cursor thread back to this Mac")
-    .option("--to-local", "Move a Cloud thread back to this Mac with its conversation and code changes")
-    .option("--cancel", "Cancel before cloud execution starts")
-    .option("--status", "Read transfer progress without changing it")
-    .option("--check", "Check whether Teleport would work, without moving anything")
-    .option("--model <model>", "Run in Cloud on this model instead (requires --reasoning)")
-    .option("--reasoning <level>", "Reasoning level for --model")
-    .option("--wait", "Wait until the transfer completes, is cancelled, or fails")
-    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
-    .option("--json", "Print JSON")
-    .action(action(async (threadId: string, options: JsonOutputOptions & { cancel?: boolean; status?: boolean; model?: string; reasoning?: string; toLocal?: boolean; wait?: boolean; timeout: string; check?: boolean }) => {
-      const sdk = createCliRoomSdk(getUrl());
-      if (options.toLocal) {
-        const moved = await sdk.cloudroom.teleportLocal(threadId);
-        if (!outputJson(options, moved)) console.log(`Moved to this Mac.${moved.conflicts ? ` ${moved.conflicts} changed files were kept in both versions; cloud copies are in .cloudroom/teleport/.` : ""}`);
-        return;
-      }
-      if (Boolean(options.model) !== Boolean(options.reasoning)) throw new Error("Use --model and --reasoning together.");
-      const choice = options.model && options.reasoning ? { model: options.model, reasoning: options.reasoning } : undefined;
-      if (options.check) {
-        const checked = await sdk.cloudroom.teleportCheck(threadId, choice);
-        if (!outputJson(options, checked)) console.log([`Ready: Cloud can run ${checked.model} at ${checked.reasoning} effort.`, ...checked.warnings].join("\n"));
-        return;
-      }
-      const timeoutSeconds = Number(options.timeout);
-      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
-      let result = options.status ? await sdk.cloudroom.teleportStatus(threadId) : await sdk.cloudroom.teleport(threadId, options.cancel ? "cancel" : "start", choice);
-      if (options.wait) result = await waitForTeleport(() => sdk.cloudroom.teleportStatus(threadId), result, timeoutSeconds * 1000, options.json === true);
-      if (!outputJson(options, result)) console.log(result ? `${result.phase}: ${result.completed}/${result.total} files${result.error ? `\n${result.error}` : ""}${result.phase === "complete" ? "\nRunning in cloud. You can close your laptop." : ""}${options.wait && !TELEPORT_DONE.includes(result.phase) ? "\nStill running. Check with --status." : ""}` : "No Teleport transfer.");
-      if (options.wait && result?.phase !== (options.cancel ? "cancelled" : "complete")) process.exitCode = 1;
-    }));
+  registerTeleportSubcommand(group, getUrl, { autoTarget: false });
   group.command("share <thread-id>").description("Make a read-only link to a thread's messages, or update its shared copy. Tool output and files stay private; secrets are removed.")
     .option("--status", "Show the link without changing it")
     .option("--stop", "Turn the link off and delete the shared copy")
@@ -473,9 +670,169 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const workspace = await createCliRoomSdk(getUrl()).cloudroom.threadWorkspace(threadId);
     if (!outputJson(options, workspace)) console.log(workspace ? `${workspace.path}\n${workspace.branch ?? workspace.head ?? "No Git repository"}` : "Cloud session is not ready.");
   }));
+  registerVpsCommands(group, getUrl);
+}
+
+function parseOnOff(flag: string, value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "on" || normalized === "true") return true;
+  if (normalized === "off" || normalized === "false") return false;
+  throw new Error(`${flag} must be on or off.`);
+}
+
+const VPS_WAIT_POLL_MS = 5_000;
+
+function registerVpsCommands(group: Command, getUrl: () => string): void {
+  const vps = group.command("vps").description("Connect and manage your own VPS for Cloud threads");
+  vps.command("status").description("Show your VPS connection, health, and settings")
+    .option("--wait", "Wait until the VPS connects and reports healthy")
+    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { wait?: boolean; timeout: string }) => {
+      const timeoutSeconds = Number(options.timeout);
+      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
+      const read = () => createCliRoomSdk(getUrl(), VPS_HINT_TIMEOUT_MS).cloudroom.vps();
+      const deadline = Date.now() + timeoutSeconds * 1000;
+      let status = await read();
+      while (options.wait && (!status.connected || status.health === null) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, VPS_WAIT_POLL_MS));
+        status = await read().catch(() => status);
+      }
+      if (!outputJson(options, status)) {
+        console.log(!status.connected ? "No VPS connected." : `${vpsDiskLine(status)}\nDefault for Cloud: ${status.useForCloud ? "on" : "off"} · Cloud fallback: ${status.fallback ? "on" : "off"}`);
+      }
+      if (options.wait && (!status.connected || status.health === null)) process.exitCode = 1;
+    }));
+  vps.command("code").description("Create a one-time command to connect your VPS (needs approval in the app)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "code" }) as { code: string; expiresAt: number; command: string };
+      if (!outputJson(options, result)) console.log(`${result.command}\nRun this on your VPS (Ubuntu/Debian, x86_64), then run: room-cli cloud vps status --wait`);
+    }));
+  vps.command("settings").description("Change VPS settings (needs approval in the app)")
+    .option("--default <on|off>", "Start new Cloud threads on your VPS by default")
+    .option("--fallback <on|off>", "Use Cloudroom Cloud when your VPS is busy or offline")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { default?: string; fallback?: string }) => {
+      const useForCloud = options.default === undefined ? undefined : parseOnOff("--default", options.default);
+      const fallback = options.fallback === undefined ? undefined : parseOnOff("--fallback", options.fallback);
+      if (useForCloud === undefined && fallback === undefined) throw new Error("Pass --default on|off and/or --fallback on|off.");
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "settings", ...(useForCloud !== undefined ? { useForCloud } : {}), ...(fallback !== undefined ? { fallback } : {}) }) as CloudVps;
+      if (!outputJson(options, result)) console.log(`Saved. Default for Cloud: ${result.useForCloud ? "on" : "off"} · Cloud fallback: ${result.fallback ? "on" : "off"}.`);
+    }));
+  vps.command("disconnect").description("Disconnect your VPS from this account (needs approval in the app)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "disconnect" });
+      if (!outputJson(options, result)) console.log("VPS disconnected. To remove Cloudroom from the server too, run the install command with uninstall.");
+    }));
 }
 
 const TELEPORT_DONE = ["complete", "cancelled", "error"];
+
+export function registerTeleportSubcommand(
+  parent: Command,
+  getUrl: () => string,
+  { autoTarget }: { autoTarget: boolean },
+): void {
+  parent
+    .command("teleport [thread-id]")
+    .description(
+      autoTarget
+        ? `Move a thread between ${THIS_COMPUTER} and Cloud without losing its conversation or work. With no --to, moves to the opposite side. Self-teleport waits until the current turn ends`
+        : `Move a local Codex, Pi, Claude Code, opencode, or Antigravity thread to Cloud without changing its conversation. Checks first that Cloud can run the same model and effort. Use --to local (or --to-local) to bring a Cloud Codex, Pi, Claude Code, opencode, Antigravity, or Cursor thread back to ${THIS_COMPUTER}`,
+    )
+    .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
+    .option("--to <target>", "Direction: local or cloud")
+    .option("--to-local", `Move a Cloud thread back to ${THIS_COMPUTER} with its conversation and code changes`)
+    .option("--cancel", "Cancel before cloud execution starts")
+    .option("--status", "Read transfer progress without changing it")
+    .option("--check", "Check whether Teleport would work, without moving anything")
+    .option("--model <model>", "Run in Cloud on this model instead (requires --reasoning)")
+    .option("--reasoning <level>", "Reasoning level for --model")
+    .option("--wait", "Wait until the transfer completes, is cancelled, or fails")
+    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
+    .option("--json", "Print JSON")
+    .action(action(async (
+      id: string | undefined,
+      options: JsonOutputOptions & {
+        self?: boolean;
+        to?: string;
+        toLocal?: boolean;
+        cancel?: boolean;
+        status?: boolean;
+        model?: string;
+        reasoning?: string;
+        wait?: boolean;
+        timeout: string;
+        check?: boolean;
+      },
+    ) => {
+      const threadId = requireThreadIdOrSelf(id, options);
+      const rawTo = options.to?.trim().toLowerCase();
+      if (rawTo !== undefined && rawTo !== "local" && rawTo !== "cloud") {
+        throw new Error("Use --to local or --to cloud.");
+      }
+      if (rawTo === "cloud" && options.toLocal) {
+        throw new Error("Use either --to cloud or --to local, not both.");
+      }
+      const explicitTarget: "local" | "cloud" | undefined =
+        rawTo === "local" || options.toLocal ? "local" : rawTo === "cloud" ? "cloud" : undefined;
+
+      const sdk = createCliRoomSdk(getUrl());
+      const cloudOnlyFlag = Boolean(options.cancel || options.status || options.check);
+      if (explicitTarget === "local" && cloudOnlyFlag) {
+        throw new Error("--check, --status, and --cancel apply to Teleport to Cloud.");
+      }
+
+      let toLocal = explicitTarget === "local";
+      if (!explicitTarget && autoTarget && !cloudOnlyFlag) {
+        const thread = await sdk.threads.get({ threadId });
+        toLocal = thread.executionTarget === "cloud";
+      }
+
+      if (toLocal) {
+        if (options.model || options.reasoning) {
+          throw new Error("--model and --reasoning only apply to Teleport to Cloud.");
+        }
+        const moved = await sdk.cloudroom.teleportLocal(threadId);
+        if (!outputJson(options, moved)) {
+          console.log(
+            `Moved to ${THIS_COMPUTER}.${moved.conflicts ? ` ${moved.conflicts} changed files were kept in both versions; cloud copies are in .cloudroom/teleport/.` : ""}`,
+          );
+        }
+        return;
+      }
+
+      if (Boolean(options.model) !== Boolean(options.reasoning)) throw new Error("Use --model and --reasoning together.");
+      const choice = options.model && options.reasoning ? { model: options.model, reasoning: options.reasoning } : undefined;
+      if (options.check) {
+        const checked = await sdk.cloudroom.teleportCheck(threadId, choice);
+        if (!outputJson(options, checked)) console.log([`Ready: Cloud can run ${checked.model} at ${checked.reasoning} effort.`, ...checked.warnings].join("\n"));
+        return;
+      }
+      const timeoutSeconds = Number(options.timeout);
+      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
+      const isSelf = resolveContextThreadId() === threadId;
+      const startOptions = !options.cancel && isSelf ? (choice ? { ...choice, defer: true } : { defer: true }) : choice;
+      let result = options.status
+        ? await sdk.cloudroom.teleportStatus(threadId)
+        : await sdk.cloudroom.teleport(threadId, options.cancel ? "cancel" : "start", startOptions);
+      if (result && "deferred" in result && result.deferred) {
+        if (!outputJson(options, result)) {
+          console.log(
+            options.cancel
+              ? "Deferred Teleport cancelled."
+              : "Teleport to Cloud queued for when this turn ends. End your turn now; Cloudroom will move this thread to Cloud once your turn finishes.",
+          );
+        }
+        return;
+      }
+      if (options.wait) result = await waitForTeleport(() => sdk.cloudroom.teleportStatus(threadId), result, timeoutSeconds * 1000, options.json === true);
+      if (!outputJson(options, result)) console.log(result ? `${result.phase}: ${result.completed}/${result.total} files${result.error ? `\n${result.error}` : ""}${result.phase === "complete" ? "\nRunning in cloud. You can close your laptop." : ""}${options.wait && !TELEPORT_DONE.includes(result.phase) ? "\nStill running. Check with --status." : ""}` : "No Teleport transfer.");
+      if (options.wait && result?.phase !== (options.cancel ? "cancelled" : "complete")) process.exitCode = 1;
+    }));
+}
 
 async function waitForTeleport<T extends { phase: string }>(read: () => Promise<T | null>, first: T | null, timeoutMs: number, quiet: boolean): Promise<T | null> {
   const deadline = Date.now() + timeoutMs;

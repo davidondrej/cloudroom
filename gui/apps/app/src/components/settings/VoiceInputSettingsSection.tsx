@@ -21,7 +21,7 @@ import {
 import {
   useAudioInputDevicePreference,
   type PreferredAudioInputDeviceId,
-} from "@/lib/audio-input-device-preference";
+} from "@/lib/settings/preferences";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { useAtomValue, useSetAtom } from "jotai";
-import type { ImperativePanelHandle } from "react-resizable-panels";
+import type { ImperativePanelHandle } from "@cloudroom/shared-ui/lib/resizable-panels";
 import {
   secondaryPanelWidthPercentAtom,
   threadSecondaryPanelResizingAtom,
 } from "@/components/right-panel/store/panel-prefs";
 import { useResizeObserver } from "@/hooks/useElementObservers";
-import { createSplitResizeSnapSession } from "@/lib/split-resize-snap";
+import { createSplitResizeSnapSession } from "@/lib/split/resize";
 import {
   THREAD_SECONDARY_PANEL_MAX_SIZE_PERCENT,
   THREAD_SECONDARY_PANEL_MIN_SIZE_PERCENT,

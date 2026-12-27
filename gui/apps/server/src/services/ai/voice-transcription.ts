@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { jsonValueSchema, type JsonObject, type JsonValue } from "@cloudroom/domain";
+import type { SystemVoiceTranscriptionResponse } from "@cloudroom/server-contract";
 import {
   parseProviderModelConfig,
   type ProviderModelInfo,
@@ -7,9 +8,13 @@ import {
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import { CloudroomError } from "../cloudroom/client.js";
 import { cloudroom } from "../cloudroom/commands.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
-import { AiServiceCallError } from "./ai-service-call.js";
+import {
+  AI_SERVICE_ERROR_CODES,
+  AiServiceCallError,
+} from "./ai-service-call.js";
 import type { AiServiceRegistration } from "./ai-service-registry.js";
 import { issueVoiceAudioToken } from "./voice-audio-store.js";
 import {
@@ -32,11 +37,16 @@ const VOICE_TRANSCRIPTION_MAX_BYTES = 25 * 1024 * 1024;
 // Above 5 MB, base64-encoded JSON nears the 8 MiB host RPC cap, so larger clips pull over a one-time internal URL.
 const AI_SERVICE_INLINE_AUDIO_MAX_BYTES = 5 * 1024 * 1024;
 const BACKUP_VOICE_MAX_BYTES = VOICE_TRANSCRIPTION_MAX_BYTES;
-// Per attempt: 10 s plus 30 s per MB, at most 3 minutes. A 7-minute (3.7 MB) recording gets about 2 minutes (#1338).
+// Per attempt: 10 s plus 90 s per MB, at most 3 minutes. At 24 kbps, a 7-minute (~1.2 MB) recording gets ~2 minutes (#1338).
 // Relayed requests keep 10 s per attempt, as before, so a fast backup still answers inside the relay's 30 s.
-const VOICE_TIMEOUT_MS_PER_MB = 30_000;
+const VOICE_TIMEOUT_MS_PER_MB = 90_000;
 const VOICE_MAX_TIMEOUT_MS = 180_000;
 const voiceTranscriptionSchema = Type.Object({ text: Type.String() });
+
+function baseAudioMimeType(raw: string | undefined, fallback: string): string {
+  const base = raw?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return base.length > 0 ? base : fallback;
+}
 
 function voiceTimeoutMs(args: TranscribeVoiceInputArgs): number {
   const baseMs = INFERENCE_POLICY.voiceTranscription.timeoutMs;
@@ -47,7 +57,7 @@ function voiceTimeoutMs(args: TranscribeVoiceInputArgs): number {
 
 function parseTranscriptionModel(model: string): ProviderModelInfo {
   return parseProviderModelConfig({
-    name: "BB_TRANSCRIPTION",
+    name: "ROOM_TRANSCRIPTION",
     value: model,
   });
 }
@@ -147,7 +157,7 @@ async function transcribeWithAiService(
 ): Promise<string> {
   const hostId = requireConnectedPrimaryHostId(deps);
   const audioBytes = Buffer.from(await args.file.arrayBuffer());
-  const mimeType = args.file.type || "application/octet-stream";
+  const mimeType = baseAudioMimeType(args.file.type, "application/octet-stream");
   const filename = args.file.name || "voice-input";
   const inlineBase64 =
     audioBytes.byteLength <= AI_SERVICE_INLINE_AUDIO_MAX_BYTES
@@ -237,7 +247,14 @@ async function transcribeWithOpenAi(
 
   const formData = new FormData();
   formData.set("model", modelInfo.modelId);
-  formData.set("file", args.file, args.file.name);
+  const cleanType = baseAudioMimeType(args.file.type, "");
+  const uploadFile =
+    cleanType && cleanType !== args.file.type
+      ? new File([args.file], args.file.name || "recording.webm", {
+          type: cleanType,
+        })
+      : args.file;
+  formData.set("file", uploadFile, uploadFile.name);
   const prompt = trimPrompt(args.prompt);
   if (prompt) {
     formData.set("prompt", prompt);
@@ -280,7 +297,14 @@ async function transcribeWithOpenAi(
 
   const payload = await readJsonValue(response);
   if (!response.ok) {
-    throw new ApiError(502, "provider_rpc_error", openAiErrorMessage(payload));
+    // A bad key is "not set up", the same as a Codex 401 (#2896).
+    throw new ApiError(
+      502,
+      response.status === 401
+        ? AI_SERVICE_ERROR_CODES.auth_required
+        : "provider_rpc_error",
+      openAiErrorMessage(payload),
+    );
   }
 
   const text = jsonStringProperty(payload, "text");
@@ -300,39 +324,137 @@ export function assertValidVoiceAudioFile(file: File): void {
   }
 }
 
+function isPrimaryUnconfigured(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.body.code === "not_configured" ||
+      error.body.code === AI_SERVICE_ERROR_CODES.auth_required)
+  );
+}
+
+/** The backup's real failure instead of a Codex login error (ADR 20261201-000830, #3604): the website's own 4xx
+ *  message (limits, plan, no speech), and a retryable error for its 5xx, network failures and timeouts. */
+function userFacingBackupError(error: unknown): ApiError | null {
+  if (error instanceof CloudroomError) {
+    // A 401 here means this computer's Cloudroom login is broken, and a 401 answer over the relay would ask the
+    // viewer to sign in to the remote Mac instead (#3604). Handled as a 502 guidance error below when Codex isn't set up.
+    if (error.status === 401) return null;
+    if (
+      error.status !== null &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.code !== "r2_upload_failed" &&
+      error.message.trim().length > 0
+    ) {
+      return new ApiError(
+        error.status as 400,
+        error.code ??
+          (error.status === 429
+            ? "rate_limited"
+            : error.status === 403
+              ? "forbidden"
+              : "invalid_request"),
+        error.message,
+        false,
+      );
+    }
+    return buildTranscriptionUnavailableError();
+  }
+  // The backup's own fetch timeouts (AbortSignal.timeout) and network failures ("fetch failed").
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return buildTranscriptionTimeoutError();
+  }
+  if (error instanceof TypeError) return buildTranscriptionUnavailableError();
+  return null;
+}
+
+/** Guidance when default Codex voice auth isn't set up and Cloudroom backup couldn't run because the user is signed
+ *  out or their Cloudroom login was rejected (401 or 403 desktop_signed_out) (#4092). Keeps HTTP 502 so the relay
+ *  never treats it as a remote-host 401. */
+function buildVoiceAuthGuidanceError(
+  primaryError: unknown,
+  backupAttempted: boolean,
+  backupError: unknown,
+): ApiError | null {
+  if (
+    !(primaryError instanceof AiServiceCallError) ||
+    primaryError.serviceId !== "codex" ||
+    primaryError.code !== "auth_required"
+  ) {
+    return null;
+  }
+  if (
+    backupError instanceof CloudroomError &&
+    backupError.code !== "r2_upload_failed" &&
+    (backupError.status === 401 || backupError.code === "desktop_signed_out")
+  ) {
+    return new ApiError(
+      502,
+      AI_SERVICE_ERROR_CODES.auth_required,
+      "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+      false,
+    );
+  }
+  if (backupAttempted && backupError === null) {
+    return new ApiError(
+      502,
+      AI_SERVICE_ERROR_CODES.auth_required,
+      "Sign in to Cloudroom for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+      false,
+    );
+  }
+  return null;
+}
+
 export async function transcribeVoiceInput(
   deps: LoggedWorkSessionDeps,
   args: TranscribeVoiceInputArgs,
-): Promise<string> {
+): Promise<SystemVoiceTranscriptionResponse> {
   assertValidVoiceAudioFile(args.file);
 
   try {
     const text = await transcribeWithConfiguredModel(deps, args);
-    if (text.trim()) return text;
+    if (text.trim()) return { text, source: "primary" };
     throw new ApiError(
       422,
       "empty_transcript",
       "Voice transcription returned an empty result.",
     );
   } catch (error) {
-    const backup =
-      args.file.size <= BACKUP_VOICE_MAX_BYTES
-        ? await cloudroom(deps)
-            .sandboxes.transcribe(args.file)
-            .catch((backupError: unknown) => {
-              deps.logger.warn(
-                runtimeErrorLogFields(deps.config, backupError),
-                "Backup voice transcription failed",
-              );
-              return null;
-            })
-        : null;
-    if (backup === null) throw error;
+    const backupAttempted = args.file.size <= BACKUP_VOICE_MAX_BYTES;
+    let backupError: unknown = null;
+    const backup = backupAttempted
+      ? await cloudroom(deps)
+          .sandboxes.transcribe(args.file)
+          .catch((err: unknown) => {
+            backupError = err;
+            deps.logger.warn(
+              runtimeErrorLogFields(deps.config, err),
+              "Backup voice transcription failed",
+            );
+            return null;
+          })
+      : null;
+    if (backup === null) {
+      if (isPrimaryUnconfigured(error)) {
+        const surfaced =
+          buildVoiceAuthGuidanceError(error, backupAttempted, backupError) ??
+          userFacingBackupError(backupError);
+        if (surfaced) throw surfaced;
+      }
+      throw error;
+    }
     deps.logger.info(
       runtimeErrorLogFields(deps.config, error),
       "Voice transcription used the Cloudroom backup",
     );
-    return backup;
+    // Warn only when the main service is set up and failed: signed out or off, the backup is the normal route.
+    const mainSetUp = !isPrimaryUnconfigured(error);
+    return {
+      text: backup,
+      source: "backup",
+      ...(mainSetUp ? { warn: true as const } : {}),
+    };
   }
 }
 
@@ -349,9 +471,12 @@ async function transcribeWithConfiguredModel(
     return transcribeWithAiService(deps, service, modelInfo, args);
   }
 
+  // Off, uninstalled, or failed to load: a retry alone can't fix it, so say where to look (#2665).
+  const plugin =
+    modelInfo.provider.charAt(0).toUpperCase() + modelInfo.provider.slice(1);
   throw new ApiError(
     501,
     "not_configured",
-    `No loaded plugin registers AI service "${modelInfo.provider}" for voice transcription`,
+    `Voice input uses the ${plugin} plugin, which isn't loaded. Turn it on in Settings → Plugins, then press Retry.`,
   );
 }

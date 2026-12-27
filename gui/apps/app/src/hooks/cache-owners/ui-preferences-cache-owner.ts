@@ -18,5 +18,5 @@ export function setCachedUiPreferences(
 }
 
 export function invalidateCachedUiPreferences(queryClient: QueryClient): void {
-  queryClient.invalidateQueries({ queryKey: uiPreferencesQueryKey() });
+  void queryClient.invalidateQueries({ queryKey: uiPreferencesQueryKey() });
 }

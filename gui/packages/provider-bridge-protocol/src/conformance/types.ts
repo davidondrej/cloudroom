@@ -21,5 +21,5 @@ export interface ConformanceReport {
 }
 
 export function reportPassed(results: ConformanceCheckResult[]): boolean {
-  return results.every((result) => result.status === "pass");
+  return results.every((entry) => entry.status === "pass");
 }

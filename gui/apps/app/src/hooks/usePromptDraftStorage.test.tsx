@@ -11,8 +11,8 @@ import {
 } from "./usePromptDraftStorage";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 
-const NEW_THREAD_DRAFT_KEY = "bb.promptbox.contents-draft-3";
-const LEGACY_PROJECT_DRAFT_KEY = "bb.promptbox.contents-proj_prompt-draft-3";
+const NEW_THREAD_DRAFT_KEY = "room.promptbox.contents-draft-3";
+const LEGACY_PROJECT_DRAFT_KEY = "room.promptbox.contents-proj_prompt-draft-3";
 
 function storedDraft(text: string): string {
   return JSON.stringify({ text, attachments: [] });
@@ -24,7 +24,7 @@ function uniqueScope() {
   return {
     kind: "thread" as const,
     projectId: `proj-quote-test-${scopeCounter}`,
-    threadId: "thr-1",
+    threadId: `thr-${scopeCounter}`,
   };
 }
 
@@ -145,6 +145,29 @@ describe("usePromptDraftStorage", () => {
     warn.mockRestore();
   });
 
+  it("keeps working in memory when the window denies storage access", () => {
+    const scope = uniqueScope();
+    const denied = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("Access is denied for this document.", "SecurityError");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { result } = renderHook(() => ({
+        draft: usePromptDraftStorage(scope),
+        failed: useFailedPromptMessages(getPromptDraftAccessor(scope).storageKey),
+      }));
+      expect(result.current.draft.text).toBe("");
+      act(() => result.current.draft.setDraft({ text: "typed", mentions: [], attachments: [] }));
+      expect(result.current.draft.text).toBe("typed");
+      act(() => result.current.draft.clear());
+      expect(result.current.draft.text).toBe("");
+      expect(result.current.failed.count).toBe(0);
+    } finally {
+      denied.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("flushes a deferred write when the page is hidden", () => {
     vi.useFakeTimers();
     const scope = uniqueScope();
@@ -214,7 +237,7 @@ describe("usePromptDraftStorage", () => {
 
     const getItem = vi.spyOn(Storage.prototype, "getItem");
     const presenceReads = () =>
-      getItem.mock.calls.filter(([key]) => String(key).includes(projectId))
+      getItem.mock.calls.filter(([key]) => String(key).includes("thr-batch-"))
         .length;
     rerender();
     expect(presenceReads()).toBe(0);
@@ -281,8 +304,70 @@ describe("usePromptDraftStorage", () => {
     );
 
     expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-proj_prompt-thr_followup-3",
+      "room.promptbox.contents-thread-thr_followup-3",
     );
+  });
+
+  it("keeps a thread's draft and failed messages through a project move, adopting the old project key (#3547)", () => {
+    const legacy = "room.promptbox.contents-proj_a-thr_moved-3";
+    const key = "room.promptbox.contents-thread-thr_moved-3";
+    window.localStorage.setItem(legacy, storedDraft("before upgrade"));
+    window.localStorage.setItem(
+      `room.failed-messages:${legacy}:1`,
+      JSON.stringify({ text: "failed", attachments: [], uncertain: true }),
+    );
+    const { result, rerender } = renderHook(
+      ({ projectId }) => {
+        const draft = usePromptDraftStorage({
+          kind: "thread",
+          projectId,
+          threadId: "thr_moved",
+        });
+        return { draft, failed: useFailedPromptMessages(draft.storageKey) };
+      },
+      { initialProps: { projectId: "proj_a" } },
+    );
+    const getItem = vi.spyOn(Storage.prototype, "getItem");
+    rerender({ projectId: "proj_b" });
+    rerender({ projectId: "proj_b" });
+    // Each old key is checked once per session, not on every render.
+    expect(
+      getItem.mock.calls.filter(
+        ([item]) => item === "room.promptbox.contents-proj_b-thr_moved-3",
+      ),
+    ).toHaveLength(1);
+    getItem.mockRestore();
+    expect(result.current.draft.text).toBe("before upgrade");
+    expect(result.current.failed.message?.draft.text).toBe("failed");
+    expect(Object.keys(window.localStorage).sort()).toEqual([
+      `room.failed-messages:${key}:1`,
+      key,
+    ]);
+  });
+
+  it("never lets an old project key overwrite a thread's draft, even one still being typed", () => {
+    const legacy = "room.promptbox.contents-proj_b-thr_typing-3";
+    const { result, rerender } = renderHook(
+      ({ projectId }) =>
+        usePromptDraftStorage({
+          kind: "thread",
+          projectId,
+          threadId: "thr_typing",
+        }),
+      { initialProps: { projectId: "proj_a" } },
+    );
+    act(() => result.current.setTextAndMentions("typing", [])); // Not saved yet.
+    window.localStorage.setItem(legacy, storedDraft("older app"));
+    rerender({ projectId: "proj_b" });
+    act(() => void window.dispatchEvent(new Event("pagehide")));
+    const saved = "room.promptbox.contents-proj_c-thr_typing-3";
+    window.localStorage.setItem(saved, storedDraft("older app"));
+    rerender({ projectId: "proj_c" }); // Now the draft is saved.
+    expect(window.localStorage.getItem(result.current.storageKey)).toBe(
+      storedDraft("typing"),
+    );
+    expect(window.localStorage.getItem(legacy)).toBe(storedDraft("older app"));
+    expect(window.localStorage.getItem(saved)).toBe(storedDraft("older app"));
   });
 
   it("keeps automation edit drafts scoped to the automation", () => {
@@ -294,7 +379,7 @@ describe("usePromptDraftStorage", () => {
     );
 
     expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-automation-edit-auto_watchdog-3",
+      "room.promptbox.contents-automation-edit-auto_watchdog-3",
     );
   });
 });
@@ -316,7 +401,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
   }
   const original = Storage.prototype.setItem;
   const failedKeys = () =>
-    Object.keys(window.localStorage).filter((key) => key.startsWith("bb.failed-messages:"));
+    Object.keys(window.localStorage).filter((key) => key.startsWith("room.failed-messages:"));
 
   it("keeps a failed send aside while the user typed; restore merges, dismiss drops", () => {
     const result = failWhileTyping("Look at this too", { cleared: true, refused: true });
@@ -350,7 +435,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
 
   it("keeps another tab's failed message", () => {
     const result = failWhileTyping("x", { cleared: true, refused: false });
-    const key = `bb.failed-messages:${result.current.draft.storageKey}:zz`;
+    const key = `room.failed-messages:${result.current.draft.storageKey}:zz`;
     window.localStorage.setItem(key, JSON.stringify({ text: "other tab", attachments: [], uncertain: true }));
     act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
     expect(result.current.failed.count).toBe(2);
@@ -364,7 +449,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
     const result = failWhileTyping("", { cleared: true, refused: false, request });
     window.localStorage.setItem(request.key, "fp-b:id-b");
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-      if (key.startsWith("bb.promptbox")) throw new DOMException("full", "QuotaExceededError");
+      if (key.startsWith("room.promptbox")) throw new DOMException("full", "QuotaExceededError");
       return void Reflect.apply(original, this, [key, value]);
     });
     act(() => void result.current.failed.restore());
@@ -378,7 +463,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
 
   it("falls back to main's composer restore when the failed record can't be stored", () => {
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-      if (key.startsWith("bb.failed-messages:")) throw new DOMException("full", "QuotaExceededError");
+      if (key.startsWith("room.failed-messages:")) throw new DOMException("full", "QuotaExceededError");
       return void Reflect.apply(original, this, [key, value]);
     });
     const result = failWhileTyping("", { cleared: true, refused: false });

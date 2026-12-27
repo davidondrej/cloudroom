@@ -199,4 +199,163 @@ describe("ProjectPathDialog machine selection", () => {
     ).toBe(true);
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it("supports manual path entry with platform copy and validation when hosts are omitted", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ProjectPathDialog
+        target={{ kind: "create" }}
+        platform="win32"
+        hostId={null}
+        hostName="Windows PC"
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByText(/Windows path on Windows PC/u)).toBeTruthy();
+    const input = screen.getByLabelText("Project path");
+    fireEvent.change(input, { target: { value: "relative/path" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "/Users/me/demo/" } });
+    expect(screen.getByText("demo")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      { kind: "create" },
+      "/Users/me/demo",
+      null,
+    );
+  });
+
+  it("clears the chosen directory immediately when the selected machine disconnects", () => {
+    const onSubmit = vi.fn();
+    const { rerender } = render(
+      <ProjectPathDialog
+        target={{ kind: "create" }}
+        platform="linux"
+        hostId={atum.id}
+        hostName={atum.name}
+        hosts={[atum, kunst]}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder on host_atum" }),
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "Add project" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
+
+    rerender(
+      <ProjectPathDialog
+        target={{ kind: "create" }}
+        platform="linux"
+        hostId={atum.id}
+        hostName={atum.name}
+        hosts={[{ ...atum, status: "disconnected" }, kunst]}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Choose folder on host_kunst" }),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByRole("button", { name: "Add project" })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+  });
+
+  it("resets manual path state when switching between update and add-source for the same project", () => {
+    const { rerender } = render(
+      <ProjectPathDialog
+        target={{
+          kind: "update",
+          projectId: "proj_1",
+          projectName: "Demo",
+          currentPath: "/Users/me/demo",
+        }}
+        platform="darwin"
+        hostId={null}
+        hostName="Mac"
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect(
+      (screen.getByLabelText("Project path") as HTMLInputElement).value,
+    ).toBe("/Users/me/demo");
+
+    rerender(
+      <ProjectPathDialog
+        target={{
+          kind: "add-source",
+          projectId: "proj_1",
+          projectName: "Demo",
+        }}
+        platform="darwin"
+        hostId={null}
+        hostName="Mac"
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect(
+      (screen.getByLabelText("Project path") as HTMLInputElement).value,
+    ).toBe("");
+  });
+
+  it("keeps update and add-source locked to the opening host when hostId changes mid-dialog", () => {
+    const onSubmit = vi.fn();
+    const target = {
+      kind: "add-source" as const,
+      projectId: "proj_1",
+      projectName: "Demo",
+    };
+    const { rerender } = render(
+      <ProjectPathDialog
+        target={target}
+        platform="linux"
+        hostId={kunst.id}
+        hostName={kunst.name}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder on host_kunst" }),
+    );
+
+    rerender(
+      <ProjectPathDialog
+        target={target}
+        platform="linux"
+        hostId={atum.id}
+        hostName={atum.name}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Choose folder on host_kunst" }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      target,
+      "/Users/amadad/projects/reachy_mini",
+      "host_kunst",
+    );
+  });
 });

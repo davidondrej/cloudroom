@@ -13,12 +13,18 @@ import { countThreads, type DbQueryConnection } from "@cloudroom/db";
 import type {
   PluginProviderExtensionKindDeclaration,
   PluginProviderOptionsContext,
-} from "@get-bb/plugin-sdk";
-import { providerAlreadyRegisteredMessage } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk";
+import { providerAlreadyRegisteredMessage } from "@cloudroom/plugin-sdk/internal/host-policy";
+import { PROVIDER_MAINTENANCE_CONCURRENCY } from "../system/provider-maintenance-concurrency.js";
 
 export interface ProviderHealthCacheKey {
   hostId: string;
   providerId: string;
+}
+
+export interface ProviderInstalledProbeResult {
+  installed: boolean;
+  canInstall: boolean;
 }
 
 export interface ProviderServerCapabilities {
@@ -64,11 +70,16 @@ export interface ProviderRegistryService {
   getUserDefaultProviderId(): string | null;
   get(providerId: string): ProviderRegistration | null;
   getRegistrationRevision(): number;
-  lookupInstalled(key: ProviderHealthCacheKey): Promise<boolean> | undefined;
-  rememberInstalled(key: ProviderHealthCacheKey, value: Promise<boolean>): void;
+  lookupInstalled(
+    key: ProviderHealthCacheKey,
+  ): Promise<ProviderInstalledProbeResult> | undefined;
+  rememberInstalled(
+    key: ProviderHealthCacheKey,
+    value: Promise<ProviderInstalledProbeResult>,
+  ): void;
   revalidateInstalled(
     key: ProviderHealthCacheKey,
-    probe: () => Promise<boolean>,
+    probe: () => Promise<ProviderInstalledProbeResult>,
   ): Promise<void>;
   forgetInstalledKey(key: ProviderHealthCacheKey): void;
   forgetAllInstalled(): void;
@@ -95,9 +106,19 @@ export interface ProviderRegistryService {
 }
 
 // The default harness order starts with these, when installed; every other harness follows in install order
-// (ADR 20261126-220000).
+// (ADR 20261208-232500, replacing 20261126-220000 for the 4th slot).
 const CLOUDROOM_AGENT_ID = "cloudroom-agent";
-const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", CLOUDROOM_AGENT_ID, "acp-cursor"];
+const UNCENSORED_ID = "uncensored";
+const LEADING_PROVIDER_IDS = [
+  "claude-code",
+  "codex",
+  "acp-antigravity",
+  UNCENSORED_ID,
+  CLOUDROOM_AGENT_ID,
+  "pi",
+  "acp-hermes-agent",
+  "acp-cursor",
+];
 function leadingIndex(id: string): number {
   const index = LEADING_PROVIDER_IDS.indexOf(id);
   return index === -1 ? LEADING_PROVIDER_IDS.length : index;
@@ -112,7 +133,10 @@ export function createProviderUsageReader(
   db: DbQueryConnection,
   cacheMs = PROVIDER_USAGE_CACHE_MS,
 ): () => ReadonlyMap<string, number> {
-  let cached = { readAt: Number.NEGATIVE_INFINITY, usage: new Map<string, number>() };
+  let cached = {
+    readAt: Number.NEGATIVE_INFINITY,
+    usage: new Map<string, number>(),
+  };
   return () => {
     const now = Date.now();
     if (now - cached.readAt < cacheMs) return cached.usage;
@@ -123,7 +147,8 @@ export function createProviderUsageReader(
       createdAfter: now - PROVIDER_USAGE_WINDOW_MS,
     });
     const usage = new Map<string, number>();
-    for (const { key, count } of groups) if (key !== null) usage.set(key, count);
+    for (const { key, count } of groups)
+      if (key !== null) usage.set(key, count);
     cached = { readAt: now, usage };
     return usage;
   };
@@ -152,19 +177,83 @@ export function createProviderRegistryService(
   >();
   const providerRegistrationWaiters = new Map<string, Set<() => void>>();
   let registrationRevision = 0;
-  const installedByHostId = new Map<
-    string,
-    Map<
-      string,
-      {
-        registrationRevision: number;
-        expiresAt: number;
-        value: Promise<boolean>;
-        revalidating: boolean;
-      }
-    >
-  >();
+  interface InstalledEntry {
+    registrationRevision: number;
+    expiresAt: number;
+    value: Promise<ProviderInstalledProbeResult>;
+    revalidating: boolean;
+  }
+  const installedByHostId = new Map<string, Map<string, InstalledEntry>>();
   let registrationSequence = 0;
+  // Each probe starts a bridge worker on its host: an expired cache must not start one per provider at once, and a
+  // slow machine must not hold up another's checks (#3830).
+  interface QueuedRevalidation {
+    key: ProviderHealthCacheKey;
+    entry: InstalledEntry;
+    registration: ProviderRegistration | null;
+    probe: () => Promise<ProviderInstalledProbeResult>;
+    done: () => void;
+  }
+  const revalidationsByHostId = new Map<
+    string,
+    { queued: QueuedRevalidation[]; running: number }
+  >();
+  const isCurrentEntry = ({ key, entry }: QueuedRevalidation) =>
+    installedByHostId.get(key.hostId)?.get(key.providerId) === entry;
+  // A check queued or run for a provider since replaced (a plugin update) must not answer for the new one.
+  const isCurrentCheck = (check: QueuedRevalidation) =>
+    isCurrentEntry(check) &&
+    getRegistration(check.key.providerId) === check.registration;
+
+  function finishRevalidation(check: QueuedRevalidation): void {
+    // A skipped or outdated check lets the next listing queue a fresh one.
+    if (isCurrentEntry(check)) check.entry.revalidating = false;
+    check.done();
+  }
+
+  async function runRevalidation(check: QueuedRevalidation): Promise<void> {
+    if (isCurrentCheck(check)) {
+      try {
+        const installed = await check.probe();
+        if (isCurrentCheck(check)) {
+          service.rememberInstalled(check.key, Promise.resolve(installed));
+          return check.done();
+        }
+      } catch {
+        if (isCurrentCheck(check)) {
+          service.forgetInstalledKey(check.key);
+          return check.done();
+        }
+      }
+    }
+    finishRevalidation(check);
+  }
+
+  function startRevalidations(hostId: string): void {
+    const lane = revalidationsByHostId.get(hostId);
+    if (lane === undefined) return;
+    while (lane.running < PROVIDER_MAINTENANCE_CONCURRENCY) {
+      const next = lane.queued.shift();
+      if (next === undefined) break;
+      lane.running += 1;
+      void runRevalidation(next).finally(() => {
+        lane.running -= 1;
+        startRevalidations(hostId);
+      });
+    }
+    if (lane.running === 0) revalidationsByHostId.delete(hostId);
+  }
+
+  function dropQueuedRevalidations(
+    matches: (check: QueuedRevalidation) => boolean,
+  ): void {
+    // A lane always has a running check; the last one to finish removes it.
+    for (const lane of revalidationsByHostId.values()) {
+      const dropped = lane.queued.filter(matches);
+      lane.queued = lane.queued.filter((check) => !matches(check));
+      for (const check of dropped) finishRevalidation(check);
+    }
+  }
 
   function compareInstallRank(
     a: ProviderRegistration,
@@ -247,19 +336,41 @@ export function createProviderRegistryService(
       }
       // The user's own order if set, else the default harness first; then the most used,
       // removed ones last; ties keep install order.
-      const { defaultProviderId, usage, hiddenProviderIds = [], customOrder = [] } = preferences;
+      const {
+        defaultProviderId,
+        usage,
+        hiddenProviderIds = [],
+        customOrder = [],
+      } = preferences;
       const rank = ({ info: { id } }: ProviderRegistration): number => {
         if (hiddenProviderIds.includes(id)) return -1;
         const pinned = customOrder.indexOf(id);
         if (pinned !== -1) return Number.MAX_SAFE_INTEGER - pinned;
-        if (id === defaultProviderId) return Number.MAX_SAFE_INTEGER - customOrder.length;
+        if (id === defaultProviderId)
+          return Number.MAX_SAFE_INTEGER - customOrder.length;
         return usage.get(id) ?? 0;
       };
       const sorted = entries.sort((a, b) => rank(b) - rank(a));
-      // In the usage order Cloudroom Agent never drops below 4th: it is the way past a plan limit. A dragged order wins.
-      const agentAt = sorted.findIndex(({ info }) => info.id === CLOUDROOM_AGENT_ID);
-      if (customOrder.length === 0 && agentAt > 3 && !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)) {
-        sorted.splice(3, 0, ...sorted.splice(agentAt, 1));
+      // In the usage order Uncensored never drops below 4th (ADR 20261208-232500), and Cloudroom Agent stays at least
+      // 5th (or 4th when Uncensored is hidden/uninstalled) as the way past a plan limit. A dragged order wins.
+      const uncensoredAt = sorted.findIndex(
+        ({ info }) => info.id === UNCENSORED_ID,
+      );
+      const uncensoredVisible =
+        uncensoredAt !== -1 && !hiddenProviderIds.includes(UNCENSORED_ID);
+      if (customOrder.length === 0 && uncensoredVisible && uncensoredAt > 3) {
+        sorted.splice(3, 0, ...sorted.splice(uncensoredAt, 1));
+      }
+      const agentAt = sorted.findIndex(
+        ({ info }) => info.id === CLOUDROOM_AGENT_ID,
+      );
+      const agentFloor = uncensoredVisible ? 4 : 3;
+      if (
+        customOrder.length === 0 &&
+        agentAt > agentFloor &&
+        !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)
+      ) {
+        sorted.splice(agentFloor, 0, ...sorted.splice(agentAt, 1));
       }
       return sorted;
     },
@@ -310,20 +421,16 @@ export function createProviderRegistryService(
         return Promise.resolve();
       }
       entry.revalidating = true;
-      const isCurrent = () =>
-        installedByHostId.get(key.hostId)?.get(key.providerId) === entry;
-      return probe().then(
-        (installed) => {
-          if (isCurrent()) {
-            service.rememberInstalled(key, Promise.resolve(installed));
-          }
-        },
-        () => {
-          if (isCurrent()) {
-            service.forgetInstalledKey(key);
-          }
-        },
-      );
+      const registration = getRegistration(key.providerId);
+      return new Promise<void>((done) => {
+        let lane = revalidationsByHostId.get(key.hostId);
+        if (lane === undefined) {
+          lane = { queued: [], running: 0 };
+          revalidationsByHostId.set(key.hostId, lane);
+        }
+        lane.queued.push({ key, entry, registration, probe, done });
+        startRevalidations(key.hostId);
+      });
     },
 
     forgetInstalledKey(key) {
@@ -335,6 +442,7 @@ export function createProviderRegistryService(
 
     forgetAllInstalled() {
       installedByHostId.clear();
+      dropQueuedRevalidations(() => true);
     },
 
     getServerCapabilities(providerId) {
@@ -408,6 +516,9 @@ export function createProviderRegistryService(
             pluginRegistrations.delete(providerId);
             registrationRanks.delete(entry);
             registrationRevision += 1;
+            dropQueuedRevalidations(
+              (check) => check.key.providerId === providerId,
+            );
           }
         },
       };

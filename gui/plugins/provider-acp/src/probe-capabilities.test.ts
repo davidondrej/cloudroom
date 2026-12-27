@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AcpAgentDefinition } from "./agents.js";
-import type { AcpAgentProbe } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import type { AcpAgentProbe } from "@cloudroom/plugin-sdk/provider-bridge/acp";
 import { applyAcpAgentProbe } from "./probe-capabilities.js";
 
 const agent = (fork?: "none" | "tip"): AcpAgentDefinition => ({

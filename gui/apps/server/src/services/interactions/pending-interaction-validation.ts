@@ -269,6 +269,22 @@ function validateGrantedPermissions(
         "Granted file-system permissions must be a subset of the requested permissions",
       );
     }
+
+    // A path requested for both read and write is one grant: a provider such
+    // as Claude can only open it both ways, so half of it is refused (#3082).
+    const granted = permissions.fileSystem;
+    const splitPaths = requestedFileSystem.read.filter(
+      (path) =>
+        requestedFileSystem.write.includes(path) &&
+        granted.read.includes(path) !== granted.write.includes(path),
+    );
+    if (splitPaths.length > 0) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        "A path requested for both read and write must be granted both ways",
+      );
+    }
   }
 }
 

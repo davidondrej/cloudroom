@@ -1,11 +1,16 @@
-import { appToast, AppToastContent, type AppToastTone } from "./app-toast";
+import {
+  appToast,
+  AppToastContent,
+  copiedToast,
+  type AppToastTone,
+} from "./app-toast";
 import { AppToastCommitDescription } from "./app-toast-descriptions";
 import { ArchivedThreadToastDescription } from "../thread/ArchivedThreadToastDescription";
 import { pluginNotificationDescription } from "../plugin/PluginNotificationDescription";
 import { Button } from "@cloudroom/shared-ui/button";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { useState, type ReactNode } from "react";
-import { toast as sonnerToast } from "sonner";
+import { toast as sonnerToast } from "@cloudroom/shared-ui/lib/sonner";
 
 export default {
   title: "Toasts",
@@ -23,6 +28,8 @@ interface ToastExample {
 }
 
 interface CurrentToast {
+  cardIcon?: string;
+  content?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
   dismissible?: boolean;
@@ -287,6 +294,20 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
     },
   },
   {
+    id: "voice-backup-text",
+    group: "Prompt",
+    label: "voice text from the backup",
+    source: "useUnsentVoice",
+    usage: ["The main transcription failed, so the backup model wrote the text"],
+    current: {
+      tone: "warning",
+      cardIcon: "Mic",
+      title: "Check your voice text",
+      description: "A backup model wrote this one",
+      primaryActionLabel: "Retry",
+    },
+  },
+  {
     id: "local-open-error",
     group: "Local files",
     label: "local open error",
@@ -311,7 +332,7 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
       tone: "message",
       title: "Opening in editor",
       description:
-        "apps/app/src/components/settings/UpdatesSettingsSection.tsx",
+        "apps/app/src/components/settings/AboutSettingsSection.tsx",
     },
   },
   {
@@ -320,10 +341,7 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
     label: "copy success",
     source: "copyToClipboardWithToast",
     usage: ["Default helper success", "Often overridden or suppressed"],
-    current: {
-      tone: "success",
-      title: "Copied",
-    },
+    current: copiedToast,
   },
   {
     id: "clipboard-error",
@@ -388,7 +406,7 @@ function showToastExample(example: ToastExample): void {
       />
     ),
     {
-      className: "bb-app-toast",
+      className: "room-app-toast",
       dismissible: current.dismissible ?? true,
       duration: LIVE_TOAST_DURATION,
       id,
@@ -409,6 +427,7 @@ function CurrentToastPreview({ onDismiss, toast }: CurrentToastPreviewProps) {
   if (!visible) {
     return null;
   }
+  if (toast.content) return toast.content;
 
   const dismiss = () => {
     setVisible(false);
@@ -439,6 +458,7 @@ function CurrentToastPreview({ onDismiss, toast }: CurrentToastPreviewProps) {
             }
           : undefined
       }
+      cardIcon={toast.cardIcon}
       description={toast.description}
       dismissible={toast.dismissible}
       onDismiss={dismiss}

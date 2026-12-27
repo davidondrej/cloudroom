@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { Environment, JsonValue } from "@cloudroom/domain";
 import { createRoomSdk } from "../src/core.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import { createHttpTransport } from "../src/http.js";
 import { ThreadWaitTimeoutError } from "../src/areas/threads.js";
-import type { FetchImplementation } from "../src/response.js";
+import type { FetchImplementation } from "../src/http.js";
 
 interface CapturedRequest {
   bodyText: string | undefined;
@@ -229,6 +229,43 @@ describe("@cloudroom/sdk", () => {
     ).resolves.toEqual(events);
   });
 
+  it("skips install keepalive lines and throws a streamed failure as its HTTP error", async () => {
+    const started = {
+      type: "started",
+      provider: "codex",
+      command: "npm install --global @openai/codex",
+    };
+    const failure = {
+      error: {
+        status: 502,
+        body: { code: "host_offline", message: "The machine went away" },
+      },
+    };
+    const sdk = createRoomSdk({
+      transport: createHttpTransport({
+        baseUrl: "http://bb.test",
+        fetch: async () =>
+          new Response(
+            `\n\n${JSON.stringify(started)}\n${JSON.stringify(failure)}\n`,
+          ),
+        runtime: "node",
+      }),
+    });
+
+    await expect(
+      sdk.hosts.installProviderCli({
+        hostId: "host_test",
+        provider: "codex",
+        actionKind: "install",
+      }),
+    ).rejects.toMatchObject({
+      name: "RoomHttpError",
+      status: 502,
+      code: "host_offline",
+      message: "HTTP 502: The machine went away",
+    });
+  });
+
   it("sends thread pane presentation actions through the typed transport", async () => {
     const queue = createFetchQueue([{ body: { delivered: 3 } }]);
     const sdk = createRoomSdk({
@@ -269,7 +306,7 @@ describe("@cloudroom/sdk", () => {
   });
 
   it("maps thread event filters and reverse pagination onto the public query", async () => {
-    const queue = createFetchQueue([{ body: [] }]);
+    const queue = createFetchQueue([{ body: [] }, { body: [] }]);
     const sdk = createRoomSdk({
       transport: createHttpTransport({
         baseUrl: "http://bb.test",
@@ -287,11 +324,21 @@ describe("@cloudroom/sdk", () => {
         types: ["system/error", "turn/completed"],
       }),
     ).resolves.toEqual([]);
+    await sdk.threads.events.list({
+      experimental_compact: true,
+      experimental_itemKinds: ["commandExecution", "fileChange"],
+      threadId: "thr_test",
+    });
     expect(queue.requests).toEqual([
       {
         bodyText: undefined,
         method: "GET",
         url: "http://bb.test/api/v1/threads/thr_test/events?beforeSeq=10&limit=2&order=desc&types=system%2Ferror%2Cturn%2Fcompleted",
+      },
+      {
+        bodyText: undefined,
+        method: "GET",
+        url: "http://bb.test/api/v1/threads/thr_test/events?itemKinds=commandExecution%2CfileChange&compact=true",
       },
     ]);
   });
@@ -1526,7 +1573,7 @@ describe("@cloudroom/sdk", () => {
     expect(
       queue.requests.map((request) => `${request.method} ${request.url}`),
     ).toEqual([
-      "GET http://bb.test/api/v1/queued-messages?",
+      "GET http://bb.test/api/v1/queued-messages",
       "POST http://bb.test/api/v1/threads/thr_123/queued-messages/qm_1/send",
       "DELETE http://bb.test/api/v1/threads/thr_123/queued-messages/qm_1",
     ]);
@@ -1631,7 +1678,7 @@ describe("@cloudroom/sdk", () => {
       ],
     });
 
-    expect(queue.requests[0].url).toBe("http://bb.test/api/v1/threads/count?");
+    expect(queue.requests[0].url).toBe("http://bb.test/api/v1/threads/count");
     expect(queue.requests[1].url).toBe(
       "http://bb.test/api/v1/threads/count?status=active&hostId=host_a&providerId=codex&projectId=proj_123&parentThreadId=none&groupBy=host",
     );
@@ -1733,6 +1780,7 @@ describe("@cloudroom/sdk", () => {
       sourceDisplay: "npm · @bb/notes · tracks compatible",
       updateState: {},
       enabled: true,
+      alwaysEnabled: false,
       description: "Notes",
       name: "Notes",
       screenshots: [],
@@ -2034,12 +2082,16 @@ describe("@cloudroom/sdk", () => {
   });
 
   // Fake server steps: a reset code, a late reset (after the deadline), a
-  // thread status, or an event long-poll that holds for its waitMs, then 204.
+  // thread status, a relay 502, or an event long-poll that holds for its waitMs, then 204.
   it.each([
     ["one reset", ["ECONNRESET", "idle"], 2, true],
     ["socket closed", ["UND_ERR_SOCKET", "idle"], 2, true],
     ["lasting resets", Array(4).fill("ECONNRESET"), 4, false],
     ["refused", ["ECONNREFUSED"], 1, false],
+    // A refusal after the server answered is a local server restart (#3872).
+    ["refused after an answer", ["active", "ECONNREFUSED", "idle"], 3, true],
+    ["one relay 502", ["502", "idle"], 2, true],
+    ["lasting relay 502s", Array(4).fill("502"), 4, false],
     [
       "count restarts after a success",
       [
@@ -2087,6 +2139,9 @@ describe("@cloudroom/sdk", () => {
             }
             if (step === "idle" || step === "active") {
               return jsonResponse({ body: { id: "thr_wait", status: step } });
+            }
+            if (step === "502") {
+              return new Response("Bad Gateway", { status: 502 });
             }
             if (step === "late") {
               await new Promise((r) => setTimeout(r, 60));
@@ -2156,7 +2211,7 @@ describe("@cloudroom/sdk", () => {
               name: "local-skill",
               description: null,
               provider: null,
-              scope: "bb-user",
+              scope: "room-user",
               pluginId: null,
               filePath: "/skills/local-skill/SKILL.md",
               manageable: true,

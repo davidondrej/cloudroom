@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { OptionDisplay } from "@cloudroom/shared-ui/option-display";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -11,12 +11,15 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
-import type { WorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
+import type { WorkspaceCheckoutDisplay } from "@/lib/display/workspaces";
 import {
   MachineLabel,
   type MachineLabelHost,
 } from "@/components/machines/MachineLabel";
 import type { MachineProviderPresentation } from "@/components/plugin/MachineProviderIcon";
+import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
+import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 
 const CHECKOUT_CHIP_BASE_CLASS_NAME =
   "flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground";
@@ -34,6 +37,7 @@ interface ThreadEnvironmentSummaryProps {
   onCreateNewThreadInEnvironment?: () => void;
   onTeleportToCloud?: () => void;
   onTeleportToLocal?: () => void;
+  teleportToLocalLabel?: string;
 }
 
 export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
@@ -48,6 +52,7 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
   onCreateNewThreadInEnvironment,
   onTeleportToCloud,
   onTeleportToLocal,
+  teleportToLocalLabel = "Teleport to Local",
 }: ThreadEnvironmentSummaryProps) {
   if (
     !projectName &&
@@ -145,7 +150,7 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
                   className="size-4 text-muted-foreground"
                   aria-hidden
                 />
-                Teleport to Local
+                {teleportToLocalLabel}
               </DropdownMenuItem>
             ) : null}
           </DropdownMenuContent>
@@ -209,3 +214,32 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
     </div>
   );
 });
+
+/** A thread's harness as plain text, for threads with no composer to show it. */
+export function ThreadHarnessSummary({ providerId }: { providerId: string }) {
+  const provider =
+    useSystemProviders().data?.find((entry) => entry.id === providerId) ?? null;
+  const { icon: Mark, ariaLabel } = getProviderIconInfo(
+    "agent",
+    providerId,
+    provider,
+  );
+  return (
+    <OptionDisplay
+      label="Agent"
+      value={provider?.displayName ?? ariaLabel}
+      leading={
+        provider === null ? (
+          <Mark className="size-4 shrink-0" />
+        ) : (
+          <ProviderIconMark
+            provider={provider}
+            icon={Mark}
+            className="size-4 shrink-0"
+          />
+        )
+      }
+      className="h-6 shrink-0"
+    />
+  );
+}

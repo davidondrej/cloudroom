@@ -1,11 +1,11 @@
 import type {
-  BbSdkAreas,
+  RoomSdkAreas,
   ThreadForkArgs,
   ThreadPluginMetadataArgs,
   ThreadPluginMetadataUpdateArgs,
   ThreadSpawnArgs,
 } from "@cloudroom/sdk";
-import type { PluginBrowserBbSdk } from "@get-bb/plugin-sdk";
+import type { PluginBrowserRoomSdk } from "@cloudroom/plugin-sdk";
 
 function withPluginThreadAttribution<
   TArgs extends ThreadForkArgs | ThreadSpawnArgs,
@@ -20,9 +20,9 @@ function withPluginThreadAttribution<
 }
 
 export function bindSdkToPlugin(
-  sdk: BbSdkAreas,
+  sdk: RoomSdkAreas,
   pluginId: string,
-): PluginBrowserBbSdk {
+): PluginBrowserRoomSdk {
   return {
     ...sdk,
     threads: {
@@ -75,14 +75,14 @@ export function bindSdkToPlugin(
 }
 
 const boundSdkByPlugin = new WeakMap<
-  BbSdkAreas,
-  Map<string, PluginBrowserBbSdk>
+  RoomSdkAreas,
+  Map<string, PluginBrowserRoomSdk>
 >();
 
 export function getPluginBoundSdk(
-  sdk: BbSdkAreas,
+  sdk: RoomSdkAreas,
   pluginId: string,
-): PluginBrowserBbSdk {
+): PluginBrowserRoomSdk {
   let byPlugin = boundSdkByPlugin.get(sdk);
   if (byPlugin === undefined) {
     byPlugin = new Map();

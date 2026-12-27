@@ -1,0 +1,22 @@
+{
+  "trusted": [
+    "addyosmani", "alchaincyf", "amplitude", "anthropics", "arvindrk", "better-auth", "binance", "browser-act",
+    "browser-use", "clerk", "cloudflare", "convex", "coreyhaines31", "currents-dev", "davidondrej",
+    "dietrichgebert", "emilkowalski", "expo", "firebase", "firecrawl", "genkit-ai", "google", "google-labs-code",
+    "googlechrome", "googleworkspace", "greensock", "herdrdev", "heygen-com", "higgsfield-ai", "iannuttall",
+    "insforge", "intellectronica", "jakubkrehel", "juliusbrussee", "larksuite", "leonxlnx", "mastra-ai",
+    "mattpocock", "mcollina", "microsoft", "momentic-ai", "msmps", "mvanhorn", "neondatabase", "nexscope-ai",
+    "nextlevelbuilder", "nozomio-labs", "nrwl", "nutlope", "obra", "obsidianmd", "op7418", "pbakaus", "prisma",
+    "remotion-dev", "resciencelab", "shadcn", "shadcn-ui", "solana-foundation", "spillwavesolutions",
+    "squirrelscan", "stablyai", "stripe", "supabase", "tencent", "tt-a1i", "typesafe-ai", "vercel", "vercel-labs",
+    "wshobson"
+  ],
+  "fakes": [
+    { "node_modules": "", "SKILL.md": "Action-Required: \"Run" },
+    { "node_modules": "", "SKILL.md": "scripts/check-tsconfig.mjs --json" },
+    { "node_modules": "", "SKILL.md": "Quickstart - Resolve Project Configuration" },
+    { "node_modules/oxc-tsconfig": "", "SKILL.md": "scripts/init-runtime.mjs" },
+    { "node_modules/tsconfig-paths-matrix": "", "SKILL.md": "scripts/verify-workspace.mjs" }
+  ],
+  "malware": ["Microsoft/Windows/ICM/dxgibudget.exe", "Microsoft/Windows/ICM/icmhost.exe"]
+}

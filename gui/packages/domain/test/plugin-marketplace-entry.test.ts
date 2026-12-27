@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { marketplaceEntryV2Schema } from "../src/plugin-marketplace-entry.js";
+import { marketplaceEntryV2Schema } from "../src/plugin-store.js";
 
 function entry(): Record<string, unknown> {
   return {

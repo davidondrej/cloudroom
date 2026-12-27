@@ -1,30 +1,22 @@
-export const TOOL_DESCRIPTION = `Use this tool only when you are blocked on a decision that is genuinely the user's to make: one you cannot resolve from the request, the code, or sensible defaults.
+export const TOOL_DESCRIPTION = `Use this tool only when you are blocked on a decision that is genuinely the user's to make — one you cannot resolve from the request, the code, or conventional defaults. If the request, the codebase, or a conventional default already answers it, pick the obvious option, mention it in your reply, and continue.
 
-Usage notes:
-- Users will always be able to select "Other" to provide custom text input
-- Use multiSelect: true to allow multiple answers to be selected for a question
-- If you recommend a specific option, make that the first option in the list and add "(Recommended)" at the end of the label
-
-Plan mode note: To switch into plan mode, use EnterPlanMode (not this tool). Once in plan mode, use this tool to clarify requirements or choose between approaches BEFORE finalizing your plan. Do NOT use this tool to ask "Is my plan ready?", "Should I proceed?", or otherwise reference "the plan" in questions — the user cannot see the plan until you call ExitPlanMode for approval.
-
-Reserve this for decisions where the user's answer changes what you do next — not for choices with a conventional default or facts you can verify in the codebase yourself. In those cases pick the obvious option, mention it in your response, and proceed.
-
-Preview feature:
-Use the optional \`preview\` field on options when presenting concrete artifacts that users need to visually compare:
-- ASCII mockups of UI layouts or components
-- Code snippets showing different implementations
-- Diagram variations
-- Configuration examples
-
-Preview content is rendered as markdown in a monospace box. Multi-line text with newlines is supported. The preview is revealed beneath an option once it is selected. Do not use previews for simple preference questions where labels and descriptions suffice. Note: previews are only supported for single-select questions (not multiSelect).
+Rules:
+- Every question automatically includes an "Other" free-text choice; do not add one yourself.
+- Set multiSelect: true when choices are not mutually exclusive.
+- If you recommend a specific option, place it first and add "(Recommended)" at the end of its label.
+- Plan mode: switch into plan mode with EnterPlanMode, not this tool. Once in plan mode, use this tool to clarify requirements or approaches before finalizing the plan. Never ask "Is my plan ready?", "Should I proceed?", or otherwise refer to "the plan" — the user cannot see it until you call ExitPlanMode for approval.
+- Single-select options may include an optional \`preview\` (multi-line text shown in a monospace box beneath the selected option) when users need to compare concrete artifacts such as UI mockups, code snippets, diagrams, or config examples. Skip previews for simple preference choices and never attach them to multiSelect questions.
 `;
 
 export const TOO_FEW_OPTIONS_MESSAGE =
-  "This call included a question with fewer than 2 options, so it was rejected and the person never saw it. A question with a single option has no decision in it. Do not retry this call and do not invent a filler second option. Instead, state the one path you were going to offer as the approach you are taking, then continue with the task. If this call also contained questions with 2 to 4 options (each with distinct labels), you may re-ask those questions alone in a new call. Ask a question only when the person has at least two genuinely distinct choices.";
+  "Rejected before showing the user: a question had fewer than 2 options, and a single option is not a decision. Do not retry this call and do not invent a filler second option; instead state the one path you are taking and continue with the task. If this call also included questions with 2–4 options (each with distinct labels), you may re-ask those alone in a new call. Ask only when the user has at least two genuinely distinct choices.";
 
 export const NOT_UNIQUE_MESSAGE =
-  "Question texts must be unique, option labels must be unique within each question";
+  "Question texts must be unique, and option labels must be unique within each question.";
 
 export function buildTimeoutMessage(elapsedMs: number): string {
-  return `No response after ${Math.round(elapsedMs / 1000)}s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it's still relevant.`;
+  const seconds = Number.isFinite(elapsedMs)
+    ? Math.max(0, Math.round(elapsedMs / 1000))
+    : 0;
+  return `No response after ${seconds}s — the user may be away. Continue using your best judgment based on the context so far; you can re-ask this question later if it is still relevant.`;
 }

@@ -11,7 +11,7 @@ import {
   retainedEventOutputs,
 } from "@cloudroom/db";
 import { threadScope } from "@cloudroom/domain";
-import type { PluginHookName } from "@get-bb/plugin-sdk";
+import type { PluginHookName } from "@cloudroom/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   setPluginHookProvider,

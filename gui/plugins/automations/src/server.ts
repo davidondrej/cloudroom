@@ -1,51 +1,123 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isReviewThread, migrations, releaseSignInHolds } from "./data.js";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { registerAutomationCli } from "./cli.js";
+import {
+  isReviewThread,
+  listUnmigratedScriptAutomations,
+  migrations,
+  releaseSignInHolds,
+  setAutomationScriptSource,
+} from "./data.js";
+import { isModelUnavailableError } from "./fallback.js";
+import { pollWebhooks } from "./hooks.js";
 import { ingestLegacyImport } from "./legacy-import.js";
 import { pluginDataDirFromDb } from "./path.js";
+import { publishAutomationChange, REVIEW_SIGNAL_PROJECT } from "./realtime.js";
+import { backfillCloudRuns, recordCloudRun } from "./review.js";
 import { automationRpcContract, createRpcHandlers } from "./rpc.js";
 import type { TrackScan } from "./rpc-types.js";
 import {
   closeAutomationRunForSettledThread,
   disableAutomationsForDeletedThreadEvent,
   errorMessage,
+  failedOnSignIn,
   reconcileArchivePausedAutomations,
   reconcileRunningAutomationRuns,
   resumeAutomationsForUnarchivedThread,
+  unpinEarlierSinglePinRuns,
 } from "./run.js";
-import { registerAutomationCli } from "./cli.js";
-import { publishAutomationChange, REVIEW_SIGNAL_PROJECT } from "./realtime.js";
-import { backfillCloudRuns, recordCloudRun } from "./review.js";
+import { createAutomationScheduler } from "./scheduler.js";
+import { migrateDiskScriptsToDb } from "./script-files.js";
+import {
+  cleanupStaleRunScripts,
+  stopOrphanedRunScripts,
+  createScriptRunScope,
+} from "./script-runner.js";
 import { createAutomationService } from "./service.js";
-import { pollWebhooks } from "./hooks.js";
-import { sleep, sweepDueAutomations, SWEEP_INTERVAL_MS } from "./sweep.js";
+import { createTemplatesCatalog } from "./templates-catalog.js";
 
 function resolveServerUrl(): string {
   return process.env.ROOM_SERVER_URL?.trim() || "http://127.0.0.1:39886";
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, migrations);
   const pluginDataDir = pluginDataDirFromDb(db);
   await ingestLegacyImport({ bb: room, db, pluginDataDir });
+  await migrateDiskScriptsToDb({
+    listUnmigrated: () => listUnmigratedScriptAutomations(db),
+    saveScript: (entry) => setAutomationScriptSource(db, entry),
+    pluginDataDir,
+    log: room.log,
+  });
+  const orphans = await stopOrphanedRunScripts(pluginDataDir);
+  if (orphans > 0) {
+    room.log.warn(
+      `Stopped ${orphans} loop script(s) still running from before the restart`,
+    );
+  }
+  await cleanupStaleRunScripts(pluginDataDir);
+
+  const scriptRuns = createScriptRunScope();
+  room.onDispose(async () => {
+    const left = await scriptRuns.stop();
+    if (left > 0) {
+      room.log.warn(`${left} loop script(s) still running after SIGKILL`);
+    }
+  });
+
+  const scheduler = createAutomationScheduler({
+    room,
+    db,
+    pluginDataDir,
+    serverUrl: resolveServerUrl(),
+    scriptRuns,
+    onStartup: async () => {
+      await reconcileRunningAutomationRuns(room, db);
+      await reconcileArchivePausedAutomations(room, db);
+      void backfillCloudRuns(room, db).catch((error: unknown) =>
+        room.log.warn(`Loop review backfill failed: ${errorMessage(error)}`),
+      );
+    },
+  });
 
   const service = createAutomationService({
     bb: room,
     db,
     pluginDataDir,
     serverUrl: resolveServerUrl(),
+    scriptRuns,
+    onScheduleChange: () => scheduler.nudge(),
   });
 
+  const catalog = createTemplatesCatalog({ kv: room.storage.kv });
   const trackScan: TrackScan = (action, properties = {}) =>
-    room.experimental_telemetry.capture("workflow_scan", { action, ...properties });
+    room.experimental_telemetry.capture("workflow_scan", {
+      action,
+      ...properties,
+    });
   room.rpc.register(
     automationRpcContract,
-    createRpcHandlers(service, room.sdk, db, trackScan, { kv: room.storage.kv, pluginId: room.pluginId }, {
-      sdk: room.sdk, kv: room.storage.kv, service,
-      track: (action, properties = {}) => room.experimental_telemetry.capture("plan_loops", { action, ...properties }),
-    }),
+    createRpcHandlers(
+      service,
+      room.sdk,
+      db,
+      trackScan,
+      { kv: room.storage.kv, pluginId: room.pluginId },
+      {
+        sdk: room.sdk,
+        service,
+        catalog,
+        track: (action, properties = {}) =>
+          room.experimental_telemetry.capture("plan_loops", {
+            action,
+            ...properties,
+          }),
+      },
+      catalog,
+    ),
   );
-  registerAutomationCli({ bb: room, service, trackScan });
+  registerAutomationCli({ bb: room, service, trackScan, catalog });
 
   const reviewChanged = (threadId: string) => {
     if (isReviewThread(db, threadId)) {
@@ -60,37 +132,44 @@ export default async function plugin(room: BbPluginApi) {
     if (recordCloudRun(db, thread)) reviewChanged(thread.id);
   });
   room.events.on("thread.idle", async ({ thread }) => {
-    await closeAutomationRunForSettledThread(room, db, {
+    const settled = await closeAutomationRunForSettledThread(room, db, {
       threadId: thread.id,
       threadCreatedAt: thread.createdAt,
       status: "idle",
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
     // A Local turn of this agent worked, so its login does: loops waiting for it go on (#609).
-    if (thread.executionTarget === "cloud") return;
-    const released = releaseSignInHolds(db, thread.providerId, Date.now());
-    for (const projectId of released)
-      publishAutomationChange(room, projectId, "automations-changed");
+    let released: string[] = [];
+    if (thread.executionTarget !== "cloud") {
+      released = releaseSignInHolds(db, thread.providerId, Date.now());
+      for (const projectId of released)
+        publishAutomationChange(room, projectId, "automations-changed");
+    }
+    if (settled || released.length > 0) scheduler.nudge();
   });
   room.events.on("thread.failed", async ({ thread, error, errorInfo }) => {
-    // Same test as the server's sign-in hold (failureHold); a Cloud thread's login is the website's.
-    const signIn =
-      errorInfo?.category === "unauthorized" &&
-      thread.executionTarget !== "cloud";
-    await closeAutomationRunForSettledThread(room, db, {
+    const signIn = failedOnSignIn(thread, error, errorInfo);
+    const settled = await closeAutomationRunForSettledThread(room, db, {
       threadId: thread.id,
       status: "failed",
       error,
       rateLimited: errorInfo?.category === "rate-limit",
       ...(signIn ? { signIn: thread.providerId } : {}),
       refused: errorInfo?.category === "policy",
+      modelUnavailable: isModelUnavailableError(error, errorInfo),
+      provider: thread.providerId,
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
+    if (settled) scheduler.nudge();
   });
   room.events.on("thread.archived", ({ thread }) => reviewChanged(thread.id));
   room.events.on("thread.unarchived", ({ thread }) => {
     reviewChanged(thread.id);
-    resumeAutomationsForUnarchivedThread(room, db, thread.id);
+    if (resumeAutomationsForUnarchivedThread(room, db, thread.id)) {
+      scheduler.nudge();
+    }
   });
 
   room.events.on("thread.deleted", ({ thread }) => {
@@ -98,30 +177,7 @@ export default async function plugin(room: BbPluginApi) {
   });
 
   room.background.service("automation-sweep", {
-    async start(signal) {
-      try {
-        await reconcileRunningAutomationRuns(room, db);
-        await reconcileArchivePausedAutomations(room, db);
-      } catch (error) {
-        room.log.error(
-          `Automation startup reconciliation failed: ${errorMessage(error)}`,
-        );
-      }
-      void backfillCloudRuns(room, db).catch((error: unknown) =>
-        room.log.warn(`Loop review backfill failed: ${errorMessage(error)}`),
-      );
-      while (!signal.aborted) {
-        try {
-          await sweepDueAutomations(room, db, {
-            pluginDataDir,
-            serverUrl: resolveServerUrl(),
-          });
-        } catch (error) {
-          room.log.error(`Automation sweep failed: ${errorMessage(error)}`);
-        }
-        await sleep(SWEEP_INTERVAL_MS, signal);
-      }
-    },
+    start: (signal) => scheduler.start(signal),
   });
 
   // Local webhook loops get their events from the website (ADR 0262).

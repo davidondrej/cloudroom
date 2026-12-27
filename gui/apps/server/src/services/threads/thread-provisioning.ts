@@ -1,8 +1,20 @@
 import { getNonDestroyedHostByLaunchKey } from "@cloudroom/db";
 import { sweepProviderMachine } from "../machines/provider-orchestration.js";
-import { cancelProviderEnvironmentCreation } from "../environments/environment-engine.js";
+import {
+  cancelProviderEnvironmentCreation,
+  lostWorktreeCheckout,
+  WORKTREE_CHECKOUT_MISSING,
+} from "../environments/environment-engine.js";
 import { getPreparingEnvironment } from "@cloudroom/db";
-import { getThread, type DbTransaction, type EnvironmentRow } from "@cloudroom/db";
+import {
+  environments,
+  getThread,
+  threads,
+  type DbTransaction,
+  type EnvironmentRow,
+} from "@cloudroom/db";
+import { and, eq, sql } from "drizzle-orm";
+import { DAEMON_SETUP_DISCONNECT_GRACE_MS } from "../../constants.js";
 import {
   type EnvironmentProviderSelection,
   type PromptInput,
@@ -19,6 +31,7 @@ import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import {
   appendClientTurnEvent,
   appendPreparedClientTurnRequestedEventWithNotificationInTransaction,
+  appendThreadProvisioningEvent,
   buildCwdBranchEntries,
   createClientTurnRequestId,
 } from "./thread-events.js";
@@ -49,6 +62,7 @@ import {
 import { applyLoggedThreadLifecycleEvent } from "./lifecycle-outcome.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStampForInput } from "../providers/provider-plan-command.js";
 
 interface RequestThreadProvisionArgs {
   environmentIntent: ThreadProvisionEnvironmentIntent;
@@ -154,6 +168,18 @@ async function startThreadIfEnvironmentReady(
     return;
   }
 
+  // Every first turn, sent or queued, passes here (#2876).
+  const lost = lostWorktreeCheckout(deps, args.environment);
+  if (lost !== null) {
+    failThreadProvisioning(deps, {
+      thread: args.thread,
+      environmentId: args.environment.id,
+      detail: lost,
+      cause: WORKTREE_CHECKOUT_MISSING,
+    });
+    return;
+  }
+
   const workspaceReady = ensureWorkspaceReadyEvent(deps, {
     threadId: args.thread.id,
     environmentId: args.environment.id,
@@ -191,6 +217,23 @@ async function startThreadIfEnvironmentReady(
         { threadId: args.thread.id },
         "Seed-without-run thread was no longer starting; idle settle skipped",
       );
+    } else if (args.context.state.provisionEventSequence !== null) {
+      // No thread start will close the row this setup opened, so the timeline would call it interrupted (#3322).
+      // Best effort: a failed write leaves that row as before and must not fail the settled thread.
+      try {
+        appendThreadProvisioningEvent(deps, {
+          threadId: args.thread.id,
+          environmentId: args.environment.id,
+          provisioningId: args.context.state.provisioningId,
+          status: "completed",
+          entries: [],
+        });
+      } catch (error) {
+        deps.logger.warn(
+          { threadId: args.thread.id, ...runtimeErrorLogFields(deps.config, error) },
+          "Failed to close the provisioning row of a thread settled without a run",
+        );
+      }
     }
     return;
   }
@@ -232,6 +275,7 @@ export function requestThreadProvision(
       environmentId: args.thread.environmentId,
       type: "client/turn/requested",
       input: args.input,
+      ...planStampForInput(deps.db, args.thread, args.input),
       execution: args.execution,
       initiator,
       senderThreadId,
@@ -334,6 +378,7 @@ function appendReprovisionTurnRequest(
             ...(args.inputGroups !== undefined
               ? { inputGroups: args.inputGroups }
               : {}),
+            ...planStampForInput(tx, args.thread, args.input),
             execution: args.execution,
             initiator: args.initiator,
             senderThreadId: args.senderThreadId,
@@ -386,6 +431,7 @@ async function advanceThreadProvisioningOnce(
   }
   let context = loadActiveThreadProvisionContext(deps, thread.id);
   if (!context) {
+    if (isAwaitingHostReportOfSentStart(deps, thread.id)) return;
     failThreadProvisioning(deps, {
       thread,
       environmentId: thread.environmentId,
@@ -426,6 +472,52 @@ async function advanceThreadProvisioningOnce(
       detail,
     });
   }
+}
+
+/** Sent starts waiting, once, for their host's report after a server restart (#4445). */
+const sentStartHostReportWaits = new Map<string, "waiting" | "waited">();
+
+/**
+ * A restart drops a sent start's live call, and its daemon reports the threads
+ * it runs only once it reconnects, after the startup sweep. So a sent start
+ * whose host has no daemon waits for it once, up to the setup grace: its
+ * session open marks a running thread active, and the advance after the wait
+ * fails one still starting (#4445).
+ */
+function isAwaitingHostReportOfSentStart(
+  deps: ThreadProvisioningDeps,
+  threadId: string,
+): boolean {
+  const wait = sentStartHostReportWaits.get(threadId);
+  if (wait !== undefined) return wait === "waiting";
+  const sent = deps.db
+    .select({ hostId: environments.hostId })
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(
+      and(
+        eq(threads.id, threadId),
+        sql`json_extract(${threads.startupContext}, '$.kind') = 'dispatched'`,
+      ),
+    )
+    .get();
+  if (sent === undefined || deps.hub.hasDaemonForHost(sent.hostId))
+    return false;
+  sentStartHostReportWaits.set(threadId, "waiting");
+  void deps.hub
+    .waitForDaemonForHost(sent.hostId, DAEMON_SETUP_DISCONNECT_GRACE_MS)
+    .then(() => {
+      sentStartHostReportWaits.set(threadId, "waited");
+      return advanceThreadProvisioning(deps, { threadId });
+    })
+    .catch((error: unknown) => {
+      deps.logger.warn(
+        { threadId, ...runtimeErrorLogFields(deps.config, error) },
+        "Failed to advance thread provisioning",
+      );
+    })
+    .finally(() => sentStartHostReportWaits.delete(threadId));
+  return true;
 }
 
 export async function advanceThreadProvisioning(

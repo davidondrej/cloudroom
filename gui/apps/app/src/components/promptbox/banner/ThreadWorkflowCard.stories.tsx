@@ -63,7 +63,7 @@ const runningWorkflow = workflowRow({
   id: "thr_fixture:workflow:investigation:running",
   status: "pending",
   taskStatus: "running",
-  workflowName: "bb-plugin-investigation",
+  workflowName: "room-plugin-investigation",
   description: "Investigate the plugin subsystem",
   startedAt: Date.now() - 326_000,
   workflow: investigationSnapshot,

@@ -3,21 +3,21 @@ import type { ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ConnectAgentsButton } from "./ConnectAgentsButton";
 
 let localStates: { providerId: string; displayName: string; status: string; loginCommand: string | null }[] = [];
-vi.mock("@/lib/sdk", () => ({ sdk: {
+vi.mock("@/lib/net/sdk", () => ({ sdk: {
   plugins: { callRpc: vi.fn() },
   cloudroom: { claudeAuth: vi.fn(), codexAuth: vi.fn(), cursorAuth: vi.fn() },
   terminals: { create: vi.fn(), close: vi.fn() },
   providers: { restartModelDiscovery: vi.fn() },
 } }));
-vi.mock("@/lib/url-open-routing", () => ({
+vi.mock("@/lib/links/open-url", () => ({
   openUrlInExternalBrowser: vi.fn(),
 }));
-vi.mock(import("@/lib/system-config-atoms"), async (original) => ({
+vi.mock(import("@/lib/settings/system-config"), async (original) => ({
   ...(await original()),
   localHostDaemonHostIdAtom: (await import("jotai")).atom(
     Promise.resolve<string | null>("host_mac"),
@@ -33,7 +33,7 @@ vi.mock(import("@/hooks/queries/system-queries"), async (original) => ({
     refetch: vi.fn(),
   })) as never,
 }));
-vi.mock("@/lib/provider-icon", () => ({ getProviderIconInfo: (_: string, id: string) => ({ icon: () => <i data-logo={id} /> }), getProviderIconTintStyle: () => undefined }));
+vi.mock("@/lib/display/provider-icons", () => ({ getProviderIconInfo: (_: string, id: string) => ({ icon: () => <i data-logo={id} /> }), getProviderIconTintStyle: () => undefined }));
 vi.mock("@/components/thread/terminal/ThreadTerminalView", () => ({ ThreadTerminalView: () => null }));
 vi.mock(import("@cloudroom/shared-ui/responsive-overlay"), async (original) => ({ ...(await original()), PersistentResponsiveDrawerShell: (({ open, children }: { open: boolean; children: ReactNode }) => open ? <div role="dialog">{children}</div> : null) as never }));
 

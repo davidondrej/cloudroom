@@ -29,6 +29,7 @@ export const ROOM_DESKTOP_BROWSER_SCOPED_OPEN_TAB_CHANNEL =
   "room-desktop:browser:scoped-open-tab";
 export const ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL =
   "room-desktop:browser:snapshot";
+export const ROOM_DESKTOP_BROWSER_STILL_CHANNEL = "room-desktop:browser:still";
 export const ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL =
   "room-desktop:browser:find-in-page";
 export const ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL =

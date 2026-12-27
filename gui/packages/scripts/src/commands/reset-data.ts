@@ -1,56 +1,32 @@
 import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
+import {
+  resolveRuntimeDataDir,
+  resolveRuntimeMode,
+} from "@cloudroom/config/runtime";
 import { resolveContainedPath } from "@cloudroom/process-utils";
+import { resolveDevDataDir } from "../lib/dev-restart-utils.js";
+import { runMainIfEntrypoint } from "../lib/script-entry.js";
 import {
   bold,
   confirmTypedWord,
   cyan,
   dim,
-  green,
-  yellow,
-  log,
   endStep,
+  green,
+  log,
+  yellow,
 } from "../lib/script-helpers.js";
-import { resolveDevDataDir } from "../lib/dev-restart-utils.js";
-import { runMainIfEntrypoint } from "../lib/script-entry.js";
-import {
-  resolveRuntimeDataDir,
-  resolveRuntimeMode,
-  type RoomRuntimeMode,
-} from "@cloudroom/config/runtime";
 
-function resolveResetDataDir(mode: RoomRuntimeMode): string {
-  if (mode === "dev") {
-    return resolveDevDataDir();
+const prodDataDir = () =>
+  resolveRuntimeDataDir({ env: process.env, homeDir: homedir(), mode: "prod" });
+
+export function resolveResetTargets(flags: Set<string>): string[] {
+  if (flags.has("--all")) {
+    return [...new Set([resolve(prodDataDir()), resolve(resolveDevDataDir())])];
   }
-
-  return resolveRuntimeDataDir({
-    env: process.env,
-    homeDir: homedir(),
-    mode,
-  });
-}
-
-function uniquePaths(paths: string[]): string[] {
-  return [...new Set(paths.map((pathValue) => resolve(pathValue)))];
-}
-
-export function resolveResetTargets(args: Set<string>): string[] {
-  const mode = resolveRuntimeMode();
-
-  if (args.has("--all")) {
-    return uniquePaths([
-      resolveRuntimeDataDir({
-        env: process.env,
-        homeDir: homedir(),
-        mode: "prod",
-      }),
-      resolveDevDataDir(),
-    ]);
-  }
-
-  return [resolveResetDataDir(mode)];
+  return [resolveRuntimeMode() === "dev" ? resolveDevDataDir() : prodDataDir()];
 }
 
 export function ensureSafeTargets(targets: string[]): void {
@@ -59,72 +35,66 @@ export function ensureSafeTargets(targets: string[]): void {
     if (!isAbsolute(target)) {
       throw new Error(`Refusing to remove non-absolute path: ${target}`);
     }
-    const resolvedTarget = resolve(target);
-    const containedTarget = resolveContainedPath({
+    const contained = resolveContainedPath({
       rootPath: home,
-      candidatePath: resolvedTarget,
+      candidatePath: resolve(target),
     });
-    if (!containedTarget) {
+    if (!contained) {
       throw new Error(`Refusing to remove unsafe path: ${target}`);
     }
   }
 }
 
 export function renderHelpText(): string {
-  return `
-  ${bold("bb reset")}
-
-  ${dim("Usage")}
-    pnpm reset -- [--all] [--yes]
-
-  ${dim("Options")}
-    --all   Remove prod and this checkout's dev data directories
-    --yes   Skip the interactive confirmation prompt
-
-  ${dim("Notes")}
-    Removes Cloudroom-managed state directories (${dim("~/.gui-cloudroom")}, ${dim("~/.gui-cloudroom-dev/<checkout-instance>")}).
-    Does not touch external provider config managed by other tools.
-    Production resets respect BB_DATA_DIR. Development resets always target this checkout's dev data directory.
-\n`;
+  return [
+    "",
+    `  ${bold("cloudroom reset")}`,
+    "",
+    `  ${dim("Usage")}`,
+    "    pnpm reset -- [--all] [--yes]",
+    "",
+    `  ${dim("Options")}`,
+    "    --all   Remove prod and this checkout's dev data directories",
+    "    --yes   Skip the interactive confirmation prompt",
+    "",
+    `  ${dim("Notes")}`,
+    `    Removes Cloudroom-managed state directories (${dim("~/.gui-cloudroom")}, ${dim("~/.gui-cloudroom-dev/<checkout-instance>")}).`,
+    "    Does not touch external provider config managed by other tools.",
+    "    Production resets respect ROOM_DATA_DIR. Development resets always target this checkout's dev data directory.",
+    "",
+    "",
+  ].join("\n");
 }
 
-async function confirmReset(targets: string[]): Promise<boolean> {
-  return confirmTypedWord({
-    renderIntro: () => {
-      process.stdout.write("\n");
-      log(
-        yellow("!"),
-        "This will permanently delete bb-managed local data at:",
-      );
-      for (const target of targets) {
-        log(" ", dim(target));
-      }
-      process.stdout.write("\n");
-      log(
-        " ",
-        dim("Provider auth/config managed outside bb will be left untouched."),
-      );
-      process.stdout.write("\n");
-    },
-    word: "reset",
-  });
-}
-
-async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
-  const args = new Set(argv);
-
-  if (args.has("--help") || args.has("-h")) {
+async function main(argv = process.argv.slice(2)): Promise<void> {
+  const flags = new Set(argv);
+  if (flags.has("--help") || flags.has("-h")) {
     process.stdout.write(renderHelpText());
     return;
   }
 
-  process.stdout.write(`\n  ${bold("bb reset")}\n`);
-
-  const targets = resolveResetTargets(args);
+  process.stdout.write(`\n  ${bold("cloudroom reset")}\n`);
+  const targets = resolveResetTargets(flags);
   ensureSafeTargets(targets);
 
-  const proceed = args.has("--yes") ? true : await confirmReset(targets);
-  if (!proceed) {
+  const confirmed =
+    flags.has("--yes") ||
+    (await confirmTypedWord({
+      word: "reset",
+      renderIntro: () => {
+        process.stdout.write("\n");
+        log(
+          yellow("!"),
+          "This will permanently delete Cloudroom-managed local data at:",
+        );
+        for (const t of targets) log(" ", dim(t));
+        process.stdout.write("\n");
+        log(" ", dim("External provider auth/config will be left untouched."));
+        process.stdout.write("\n");
+      },
+    }));
+
+  if (!confirmed) {
     process.stdout.write("\n");
     log(dim("●"), "Reset cancelled");
     process.stdout.write("\n");
@@ -132,8 +102,7 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   }
 
   process.stdout.write("\n");
-
-  let removedCount = 0;
+  let removed = 0;
   for (const target of targets) {
     if (!existsSync(target)) {
       endStep(dim("–"), `${dim("skip")}  ${target} ${dim("(not found)")}`);
@@ -141,22 +110,21 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
     }
     rmSync(target, {
       force: true,
-      maxRetries: 3,
       recursive: true,
+      maxRetries: 3,
       retryDelay: 100,
     });
-    endStep(green("✓"), `${cyan(target)}`);
-    removedCount += 1;
+    endStep(green("✓"), cyan(target));
+    removed += 1;
   }
 
   process.stdout.write("\n");
-
-  if (removedCount === 0) {
-    log(dim("●"), "No bb-managed data directories were present");
-  } else {
-    log(green("●"), bold("Reset complete"));
-  }
-
+  log(
+    removed ? green("●") : dim("●"),
+    removed
+      ? bold("Reset complete")
+      : "No managed data directories were present",
+  );
   process.stdout.write("\n");
 }
 

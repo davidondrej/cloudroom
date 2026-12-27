@@ -2,21 +2,20 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { SystemVersionResponse } from "@cloudroom/server-contract";
 import { systemVersionQueryKey } from "../queries/query-keys";
 
-interface HydrateSystemVersionCacheArgs {
+export function hydrateSystemVersionCache({
+  queryClient,
+  version,
+}: {
   queryClient: QueryClient;
   version: SystemVersionResponse;
+}): void {
+  queryClient.setQueryData(systemVersionQueryKey(), version);
 }
 
-export function hydrateSystemVersionCache(
-  args: HydrateSystemVersionCacheArgs,
-): void {
-  args.queryClient.setQueryData(systemVersionQueryKey(), args.version);
-}
-
-export function invalidateSystemVersion(args: {
+export function invalidateSystemVersion({
+  queryClient,
+}: {
   queryClient: QueryClient;
 }): void {
-  void args.queryClient.invalidateQueries({
-    queryKey: systemVersionQueryKey(),
-  });
+  void queryClient.invalidateQueries({ queryKey: systemVersionQueryKey() });
 }

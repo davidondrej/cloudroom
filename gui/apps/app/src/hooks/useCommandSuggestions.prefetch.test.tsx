@@ -8,11 +8,11 @@ import {
   commandCatalogCacheKey,
   writeCachedCommandCatalog,
 } from "@/lib/command-catalog-cache";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { useCommandSuggestions } from "./useCommandSuggestions";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     projects: {
       commands: vi.fn(),

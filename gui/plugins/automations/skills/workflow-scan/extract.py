@@ -9,16 +9,24 @@ Reads local agent chats (Claude Code, Codex, Pi, OpenCode, Hermes), keeps only t
   extract.py groups OUT [--top 12] [--per 15] [--chars 2500] -> OUT/groups/group-NN.txt + OUT/groups/overview.txt
   extract.py sessions OUT --ids c-1a2b3c4d,x-... [--chars 6000]  -> prints those chats
   extract.py reduce OUT [--top 25]                       -> counts the tags in OUT/reports/*.txt, prints a compact digest
+  extract.py cleanup OUT                                 -> deletes OUT, only a folder `index` made, with no symlinks
 """
-import glob, hashlib, io, json, locale, os, re, sqlite3, sys, time
+import glob, hashlib, io, json, locale, os, re, shutil, sqlite3, sys, time
 from collections import Counter, defaultdict
 
 H = os.path.expanduser("~")
+MARKER = ".cloudroom-scan"
 # A PEM header or footer may wrap onto the next line ("-----BEGIN RSA\nPRIVATE KEY-----").
 SECRET = re.compile(r"-----BEGIN\s[A-Z\s]*PRIVATE\s+KEY-----.*?-----END\s[A-Z\s]*PRIVATE\s+KEY-----"
                     r"|(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}"
                     r"|xox[abpr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}|\b[A-Za-z0-9_\-]{40,}\b)"
-                    r"|AIza[0-9A-Za-z_\-]{35}|\b[rsp]k_(?:live|test)_[0-9A-Za-z]{16,}|\bBearer\s+[A-Za-z0-9._~+/\-]{12,}=*", re.S)
+                    r"|AIza[0-9A-Za-z_\-]{35}|\b[rsp]k_(?:live|test)_[0-9A-Za-z]{16,}|\bBearer\s+[A-Za-z0-9._~+/\-]{12,}=*"
+                    # Known prefixes too short for the 40-character rule (#5340): DeepAPI, Tavily, GitLab, Groq, Hugging Face, Firecrawl
+                    # and Telegram bot tokens (also after "bot" in their URL). Words like fc-barcelona or hf_hub_download stay readable.
+                    # An ASCII boundary, not \b: Python counts Chinese or Japanese letters as word characters ("密钥是hf_...").
+                    r"|(?<![A-Za-z0-9_])(?:tvly-|gl(?:pat|dt|rt|ptt|cbt)-|(?:dapi|gsk)_(?=[A-Za-z0-9_\-]{0,39}\d))[A-Za-z0-9_\-]{20,}|(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}"
+                    r"|(?<![A-Za-z0-9_])fc-(?=[a-z0-9]{0,31}\d)[a-z0-9]{32}"
+                    r"|(?<!\d)\d{5,16}:AA[A-Za-z0-9_\-]{30,}", re.S)
 URL_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)", re.I)
 # English labels; their value may still sit on the next line ("password:\nHunter22!"), as before #2478.
 SECRET_VALUE = re.compile(r"(?i)(\b[\w.\-]*(?:passw(?:or)?d|pwd|secret|token|api[_\-]?key|access[_\-]?key|auth|credential)s?[\w.\-]*[\"']?\s*[:=]\s*[\"']?)"
@@ -35,17 +43,40 @@ LINE_VALUE = re.compile(rf"(?i)((?<![\w.\-])(?=[\w.\-]*[\"']? ?[:=：])(?=[\w.\-
 # A password label and a space, then a value with a digit or an inner symbol. Never a key ("pw DB2_PASS: x") or a word holding [masked].
 SPACED_PASSWORD = re.compile(rf"(?i)(\b(?:{PASSWORD}) [\"']?)(?={SHAPE})(?!{VALUE}*\[masked\])"
                              rf"{VALUE}{{6,}}(?!{VALUE})(?<![:=：])(?![\"']? ?[:=：])")
-NOISE = re.compile(r"\[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT\]\s*Automatic Cloudroom note: this session has started or resumed\. Messages after this note come from the user\."
-                   r"|<system-reminder>.*?</system-reminder>|<(local-)?command-[a-z-]+>.*?</(local-)?command-[a-z-]+>"
-                   r"|<environment_context>.*?</environment_context>|<user_instructions>.*?</user_instructions>"
-                   r"|<cloudroom_custom_instructions>.*?</cloudroom_custom_instructions>|\[Cloud workspace context\].*$", re.S)
+NOISE_TOKEN = re.compile(r"\[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT\]\s*Automatic Cloudroom note: this session has started or resumed\. Messages after this note come from the user\."
+                         r"|</?(system-reminder|(?:local-)?command-[a-z-]+|environment_context|user_instructions|cloudroom_custom_instructions)>"
+                         r"|\[Cloud workspace context\]", re.S)
 # Chats an agent or an automation started, not the user: they are not habits (loops already run them).
 AUTO = ["Loop note", "room-cli loop report", "<webhook_events>", "[Local fork]", "You are a subagent", "Cloudroom messages you when", "This is an automated", "automation run",
         "# AGENTS.md instructions", "<INSTRUCTIONS>"]
 
 
+def strip_noise(text):
+    # Pair tags in one pass. A lazy dot regex retries every unclosed opener and takes quadratic time on malformed chats.
+    tokens = [(m, "context" if m.group(0).startswith("[Cloud workspace context]") else "command" if m.group(1) and "command-" in m.group(1) else m.group(1))
+              for m in NOISE_TOKEN.finditer(text)]
+    next_close, closing = [None] * len(tokens), {}
+    for i in range(len(tokens) - 1, -1, -1):
+        m, kind = tokens[i]
+        if m.group(0).startswith("</"):
+            closing[kind] = i
+        next_close[i] = i if kind is None or kind == "context" else closing.get(kind)
+    out, end, i = [], 0, 0
+    while i < len(tokens):
+        m, _ = tokens[i]
+        close = next_close[i] if not m.group(0).startswith("</") else None
+        if close is not None:
+            out.extend((text[end:m.start()], " "))
+            context = m.group(0).startswith("[Cloud workspace context]")
+            end = len(text) if context else tokens[close][0].end()
+            i = len(tokens) if context else close + 1
+        else:
+            i += 1
+    return "".join(out) + text[end:]
+
+
 def clean(text):
-    text = NOISE.sub(" ", text or "")
+    text = strip_noise(text or "")
     # One space per gap, but a line break stays a line break until the end, so a label's value never comes from the next line.
     text = re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", text)
     text = URL_PASSWORD.sub(r"\1[masked]\2", SECRET.sub("[masked]", text))
@@ -224,23 +255,50 @@ def opencode(cutoff):
     if not os.path.exists(path):
         return
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    for sid, cwd, title, created in db.execute("select id, directory, title, time_created from session where parent_id is null and time_created >= ?", (cutoff * 1000,)):
-        users, reply = [], None
+    tables = {n for (n,) in db.execute("select name from sqlite_master where type = 'table'")}
+    load = lambda data: json.loads(data or "{}") or {}
+
+    def v1(sid):  # OpenCode 1: session, message, part
         for mid, data in db.execute("select id, data from message where session_id = ? order by time_created", (sid,)):
-            role = (json.loads(data or "{}") or {}).get("role")
-            parts = [json.loads(d or "{}") for (d,) in db.execute("select data from part where message_id = ? order by time_created", (mid,))]
-            t = " ".join(p.get("text", "") for p in parts if p.get("type") == "text" and not p.get("synthetic"))
-            if role == "user" and t.strip():
-                users.append(t)
-            elif role == "assistant" and t.strip():
-                reply = t
-        r = record("opencode", sid, path, parse_ts(created), cwd, title, users, reply)
-        if r:
-            yield r
+            yield load(data).get("role"), [load(d) for (d,) in db.execute("select data from part where message_id = ? order by time_created", (mid,))]
+
+    def v2(sid):  # OpenCode 2: session_v2, session_message, session_part; older rows keep assistant text inline
+        for mid, kind, data in db.execute("select id, type, data from session_message where session_id = ? and type in ('user', 'assistant') order by seq", (sid,)):
+            m = load(data)
+            if kind == "user":
+                yield kind, [{"type": "text", "text": m.get("text") or ""}]
+                continue
+            rows = db.execute("select data from session_part where message_id = ? order by ordinal", (mid,)) if "session_part" in tables else []
+            yield kind, [load(d) for (d,) in rows] + list(m.get("content") or [])
+
+    # OpenCode 2 copies OpenCode 1's sessions into session_v2 under the same IDs: read each one once.
+    sources = [("session_v2", "", v2)] if "session_v2" in tables else []
+    if "session" in tables:
+        sources.append(("session", " and id not in (select id from session_v2)" if sources else "", v1))
+    for table, skip, messages in sources:
+        for sid, cwd, title, created in db.execute(f"select id, directory, title, time_created from {table} where parent_id is null and time_created >= ?{skip}", (cutoff * 1000,)):
+            users, reply = [], None
+            for role, ps in messages(sid):
+                t = " ".join(p.get("text", "") for p in ps if isinstance(p, dict) and p.get("type") == "text" and not p.get("synthetic"))
+                if role == "user" and t.strip():
+                    users.append(t)
+                elif role == "assistant" and t.strip():
+                    reply = t
+            r = record("opencode", sid, path, parse_ts(created), cwd, title, users, reply)
+            if r:
+                yield r
 
 
 def hermes(cutoff):
-    path = f"{H}/.hermes/state.db"
+    hermes_home = os.environ.get("HERMES_HOME", "").strip()
+    if not hermes_home:
+        if sys.platform == "win32":
+            native = os.path.join(os.environ.get("LOCALAPPDATA", "").strip() or os.path.join(H, "AppData", "Local"), "hermes")
+            legacy = os.path.join(H, ".hermes")
+            hermes_home = legacy if not os.path.exists(native) and os.path.exists(legacy) else native
+        else:
+            hermes_home = os.path.join(H, ".hermes")
+    path = os.path.join(hermes_home, "state.db")
     if not os.path.exists(path):
         return
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -281,7 +339,12 @@ def chat_block(c, chars, full=False):
 
 def cmd_index(out, days=90):
     cutoff = time.time() - days * 86400
-    os.makedirs(out, exist_ok=True)
+    out = target(out) or sys.exit(f"not a folder index can use: {out!r}")
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    if not os.listdir(out):  # a new or empty (mktemp -d) folder; else it must already be a scan folder
+        open(os.path.join(out, MARKER), "x").close()  # cleanup deletes only a folder with this file
+    elif not is_marker(os.path.join(out, MARKER)):
+        sys.exit(f"{out} is not empty: give index a new folder")
     chats, counts, t0 = [], Counter(), time.time()
     for source in (claude, codex, pi, opencode, hermes):
         try:
@@ -449,6 +512,44 @@ def cmd_reduce(out, top=25):
         print(f"  all ids: {','.join(c['id'] for c in chats)}")
 
 
+def linked(path):
+    """A symlink, or on Windows a junction or other reparse point. Never follows it."""
+    return os.path.islink(path) or bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
+
+
+def is_marker(path):
+    return os.path.lexists(path) and not linked(path) and os.path.isfile(path)
+
+
+def target(raw):
+    """raw with its parent resolved (macOS /var is a symlink), or "" for an empty, . or .. name, a symlink or a junction (#3076)."""
+    raw = raw.rstrip("/\\")
+    if os.path.basename(raw) in ("", ".", ".."):
+        return ""
+    path = os.path.join(os.path.realpath(os.path.dirname(raw) or "."), os.path.basename(raw))
+    return "" if os.path.lexists(path) and linked(path) else path
+
+
+def cmd_cleanup(out):
+    """Deletes a folder `index` made: it holds trimmed chat text. Codex with approval Never refuses rm -rf (#3076)."""
+    real = target(out)
+    marker = os.path.join(real, MARKER)
+    if not real or not os.path.isdir(real) or not is_marker(marker) or any(linked(os.path.join(r, n)) for r, ds, fs in os.walk(real) for n in ds + fs):
+        sys.exit(f"not a scan folder, nothing deleted: {out!r}")
+    try:  # the marker goes last, so a failed delete can run again
+        for p in (os.path.join(real, n) for n in os.listdir(real) if n != MARKER):
+            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+        os.remove(marker)
+        try:
+            os.rmdir(real)
+        except OSError:
+            open(marker, "x").close()
+            raise
+    except OSError as e:
+        sys.exit(f"could not delete the whole scan folder {real}, run cleanup again: {e}")
+    print("deleted")
+
+
 if __name__ == "__main__":
     if sys.platform == "win32":  # a redirected Windows stdout uses the ANSI code page (cp1252), which can't print most chat text
         sys.stdout.reconfigure(encoding="utf-8")
@@ -465,3 +566,5 @@ if __name__ == "__main__":
         cmd_sessions(a[1], opts["ids"], num("chars", 6000))
     elif a[0] == "reduce":
         cmd_reduce(a[1], num("top", 25))
+    elif a[0] == "cleanup":
+        cmd_cleanup(a[1])

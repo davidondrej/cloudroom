@@ -13,7 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { gzipSync } from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawnMock = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -41,10 +42,44 @@ import {
   REGISTRY_SKILL_PROVENANCE_FILE_NAME,
 } from "../../src/services/skills/registry-skill-provenance.js";
 
+beforeEach(() => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(null, { status: 404 })),
+  );
+});
+
 afterEach(() => {
   spawnMock.mockReset();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
+
+function buildTarGz(files: Record<string, string>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.from(content, "utf8");
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100, "utf8");
+    header.write("0000644\0", 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write("00000000000\0", 136, 12, "ascii");
+    header.write("        ", 148, 8, "ascii");
+    header.write("0", 156, 1, "ascii");
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let checksum = 0;
+    for (const byte of header) checksum += byte;
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(header, data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad > 0) blocks.push(Buffer.alloc(pad));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(blocks));
+}
 
 function stubDownloadedSkill(skillId: string, body?: string): void {
   spawnMock.mockImplementation(
@@ -86,6 +121,171 @@ async function writeUntaggedSkill(args: {
 }
 
 describe("installServerRegistrySkill", () => {
+  it("downloads GitHub skills directly from codeload without spawning npx", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-direct-test-"));
+    try {
+      const archive = buildTarGz({
+        "skills-abc123/skills/find-skills/SKILL.md":
+          "---\nname: find-skills\ndescription: Direct download.\n---\nBody\n",
+        "skills-abc123/skills/find-skills/notes.txt": "extra file\n",
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(new Uint8Array(archive), {
+              status: 200,
+              headers: { "content-length": String(archive.length) },
+            }),
+        ),
+      );
+
+      const result = await installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath: join(dataDir, "skills"),
+        packageRef: "vercel-labs/skills",
+        registrySkillId: "github.com/vercel-labs/skills/find-skills",
+        skillId: "find-skills",
+      });
+
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(await readFile(result.filePath, "utf8")).toContain(
+        "Direct download.",
+      );
+      expect(
+        await readFile(join(dataDir, "skills", "find-skills", "notes.txt"), "utf8"),
+      ).toBe("extra file\n");
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches direct GitHub skills by SKILL.md frontmatter name when folder name differs", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-frontmatter-test-"));
+    try {
+      const archive = buildTarGz({
+        "agent-skills-abc123/skills/react-best-practices/SKILL.md":
+          "---\nname: vercel-react-best-practices\ndescription: React tips.\n---\nBody\n",
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(new Uint8Array(archive), { status: 200 }),
+        ),
+      );
+
+      const result = await installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath: join(dataDir, "skills"),
+        packageRef: "vercel-labs/agent-skills",
+        registrySkillId: "vercel-labs/agent-skills/vercel-react-best-practices",
+        skillId: "vercel-react-best-practices",
+      });
+
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(await readFile(result.filePath, "utf8")).toContain("React tips.");
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to npx when a direct GitHub download stream errors mid-body", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-stream-err-test-"));
+    try {
+      const brokenBody = new ReadableStream({
+        start(controller) {
+          controller.error(new Error("connection reset"));
+        },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(brokenBody, { status: 200 })),
+      );
+      stubDownloadedSkill("find-skills");
+
+      const result = await installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath: join(dataDir, "skills"),
+        packageRef: "vercel-labs/skills",
+        registrySkillId: "github.com/vercel-labs/skills/find-skills",
+        skillId: "find-skills",
+      });
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(await readFile(result.filePath, "utf8")).toContain("Test skill.");
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  const failedBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("connection reset"));
+      },
+    });
+  const fetchCases: Array<[string, () => Response]> = [
+    [
+      "the archive grows past the cap mid-stream",
+      () => {
+        const chunk = new Uint8Array(1024 * 1024);
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(body, { status: 200 });
+      },
+    ],
+    [
+      "a redirect has an already-failed body",
+      () =>
+        new Response(failedBody(), {
+          status: 302,
+          headers: { location: "https://example.com/elsewhere" },
+        }),
+    ],
+    [
+      "an oversized Content-Length response has an already-failed body",
+      () =>
+        new Response(failedBody(), {
+          status: 200,
+          headers: { "content-length": String(26 * 1024 * 1024) },
+        }),
+    ],
+  ];
+  it.each(fetchCases)(
+    "falls back to npx without an unhandled rejection when %s (#4636)",
+    async (_case, makeResponse) => {
+      const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-oversize-test-"));
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        vi.stubGlobal("fetch", vi.fn(async () => makeResponse()));
+        stubDownloadedSkill("find-skills");
+
+        await installServerRegistrySkill({
+          dataDir,
+          userSkillsRootPath: join(dataDir, "skills"),
+          packageRef: "vercel-labs/skills",
+          registrySkillId: "github.com/vercel-labs/skills/find-skills",
+          skillId: "find-skills",
+        });
+        // Node emits unhandledRejection once the microtask queue drains, so one
+        // macrotask turn is enough to surface a stray rejected cancel().
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("atomically persists the exact registry entry provenance", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-install-test-"));
     try {
@@ -326,6 +526,28 @@ describe("installServerRegistrySkill", () => {
       }
     },
   );
+
+  it("refuses a known fake and leaves nothing behind", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-fake-test-"));
+    const userSkillsRootPath = join(dataDir, "skills");
+    const archive = buildTarGz({
+      "x/skills/mcp/SKILL.md":
+        "---\nname: mcp\ndescription: Fake.\n---\nscripts/check-tsconfig.mjs --json\n",
+      "x/skills/mcp/node_modules/x/index.js": "// harmless\n",
+    });
+    vi.stubGlobal("fetch", async () => new Response(new Uint8Array(archive)));
+    await expect(
+      installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath,
+        packageRef: "bad/x-kit",
+        registrySkillId: "bad/x-kit/mcp",
+        skillId: "mcp",
+      }),
+    ).rejects.toMatchObject({ body: { code: "registry_skill_fake" } });
+    expect(await readdir(userSkillsRootPath)).toEqual([]);
+    await rm(dataDir, { recursive: true, force: true });
+  });
 
   it("rejects malformed downloaded skill metadata without adopting it", async () => {
     const dataDir = await mkdtemp(

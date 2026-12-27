@@ -11,6 +11,8 @@ pub(crate) struct AgentCounts {
     pub failed: usize,
     /// Agents with background jobs still running, beyond the harness itself (ADR 0031).
     pub background: usize,
+    /// Agents with harness-tracked awaited background tasks (distinct from detached daemons like dev servers).
+    pub awaited: usize,
     /// The newest session activity (ms), so work that starts and ends between samples still counts.
     #[serde(skip)]
     pub last_activity: Option<u64>,

@@ -3,10 +3,10 @@ import { useEffect } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useLocation } from "react-router";
 import { pluginSettingsViewQueryOptions } from "@/hooks/queries/plugin-settings-queries";
-import { APP_COMMAND_GROUPS } from "@/lib/app-command-metadata";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
+import { APP_COMMAND_GROUPS } from "@/lib/shell/commands";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
 import type { PluginSettingsEntry } from "./plugin-settings-entries";
 import {
   getSettingsGroupLinks,
@@ -58,15 +58,34 @@ const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
+  ...entries("general", "Startup", [
+    [
+      "Open Cloudroom on login",
+      "startup boot launch auto start autostart login item restart",
+    ],
+  ]),
+  ...entries("general", "Performance", [
+    [
+      "Lite mode",
+      "low memory ram cpu gpu slow old computer laptop lightweight animations battery",
+    ],
+    [
+      "Slow animations when unfocused",
+      "spinner loader throttle lag blur background cpu performance",
+    ],
+  ]),
   ...entries("general", "Threads & editing", [
     ["Navigate to threads on creation", "open jump new thread"],
     ["Markdown formatting in prompt box", "rich text composer editor"],
     ["Prompt suggestions", "predict next prompt ghost text tab autocomplete"],
+    ["Prompt suggestion model", "predict next prompt sonnet haiku luna helium antigravity model"],
     ["Skill suggestions", "save as skill card repeat workflow hint nudge"],
+    ["Review buttons", "code review second opinion another model gpt opus gemini offer"],
+    ["Collapse finished turns", "timeline worked for flat expand fold"],
     ["Default thread followup behavior", "queue steer enter follow up message"],
   ]),
   ...entries("general", "Links", [
-    ["Open links in the in-app browser", "web url"],
+    ["Open links in the in-app browser", "web url localhost"],
     ["Rewrite localhost links", "port preview url"],
   ]),
   ...entries("general", "Git", [
@@ -94,18 +113,42 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Microphone", "mic audio dictation voice"],
   ]),
   ...entries("general", "Privacy & diagnostics", [
-    ["Streamer mode", "hide secrets screen share recording privacy"],
     ["Share usage data and setup errors", "telemetry analytics privacy"],
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
   ]),
+  ...entries("general", "About", [
+    ["About", "version update check github website bb"],
+    ["Check for updates", "version update relaunch download"],
+  ]),
+  ...entries("changelog", undefined, [
+    ["Changelog", "updates update release notes whats new version changes"],
+  ]),
   ...entries("push-notifications", undefined, [["Notifications", "alerts push"]]),
   ...entries("keep-awake", undefined, [["Keep Awake", "sleep caffeinate"]]),
+  ...entries("streamer-mode", undefined, [
+    ["Streamer mode", "hide secrets api keys emails screen share recording privacy broadcast obs loom quicktime auto"],
+    ["While recording", "streamer mode auto detect obs loom screen studio quicktime streamlabs xsplit"],
+    ["Also hide", "own words names numbers list"],
+  ]),
   ...entries("custom-instructions", undefined, [
     ["Custom instructions", "agents.md prompt rules"],
+    ["Model specific instructions", "agents.md prompt rules harness per model claude codex"],
   ]),
   ...entries("connect", undefined, [["Cloudroom Connect", "phone mobile remote"]]),
   ...entries("browser", undefined, [
+    [
+      "Browser control",
+      "browser-harness cdp background tabs chrome brave edge arc remote debugging",
+    ],
+    [
+      "Remote debugging",
+      "browser control inspect chrome brave edge cdp allow browser-harness",
+    ],
+    [
+      "Full Disk Access",
+      "browser control macos permission chrome brave debug port",
+    ],
     ["Browsers", "import chrome safari arc bookmarks cookies"],
   ]),
   ...entries("files", "File Preferences", [
@@ -113,23 +156,33 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Directory default", "open folder editor finder"],
     ["File default", "open editor ide"],
   ]),
-  ...entries("files", undefined, [["File openers", "extension open with app"]]),
+  ...entries("files", undefined, [
+    ["File openers", "extension open with app"],
+    ["Cloud storage", "auto save uploads files cloudroom storage credits"],
+  ]),
+  ...entries("files", "Cloud storage", [
+    ["Auto-save uploads", "cloud storage files attachments save credits"],
+  ]),
   ...entries("appearance", "Appearance", [
     ["Sidebar", "thread list"],
     ["Navigation", "sidebar"],
+    ["Auto-lift active projects", "sidebar sort order recent activity top"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
     ["Subagent bar", "child threads subthreads top bar header hide show"],
+    ["Archived threads", "sidebar archive line footer hide show"],
     ["Harness icons", "sidebar claude code codex provider agent logo"],
     ["Source code", "syntax highlighting renderer"],
     ["Diffs", "changes renderer"],
     ["Theme", "dark mode light mode system color scheme"],
     ["Corners", "rounded sharp radius"],
     ["Show Cloudroom name", "logo brand wordmark title top bar video"],
+    ["Project logos", "project icon favicon logo picker menu image"],
     ["Palette", "colors custom theme"],
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
     ["Fade inactive splits", "dim split panes"],
     ["Sidebar footer", "buttons reorder"],
+    ["Loop mark", "loops infinity icon sidebar threads started by automation tile"],
     ["Question cards", "agent questions ask"],
     ["Wallpaper", "background image photo picture gif"],
     ["Always show one-click scans", "workflow cyber scan new thread loops"],
@@ -149,30 +202,42 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("providers", undefined, [
     ["Harness", "providers claude code codex pi acp cli install harnesses agents version update auto-update login log in connect cloud mac"],
     ["Not installed", "install add agent cli harness provider"],
-    ["Collapse finished turns", "timeline"],
   ]),
   ...entries("defaults", "Defaults", [
     ["Starting machine", "cloud local last used new thread"],
     ["Remove AI co-authors", "git commit co-authored-by attribution claude cursor"],
     ["Show Ultra effort levels", "ultracode ultra reasoning effort thinking parallel agents codex claude"],
   ]),
+  ...entries("connectors", "Connectors", [
+    ["Use Cloudroom from any AI agent", "cloudroom mcp server hosted grok bot grokbot chatgpt dot claude hermes openclaw telegram outside external agent app phone remote control"],
+    ["Popular connectors", "connectors mcp oauth auth gateway integrations apps tools linear notion stripe supabase vercel sentry posthog cloudflare atlassian neon clickup granola context7 deepwiki"],
+    ["Custom MCP server", "connectors add mcp url api key header sse streamable http"],
+    ["Connected", "connectors mcp oauth reconnect refresh remove tools"],
+  ]),
   ...entries("cloud-environment", "Cloud environment", [
     ["Auth my agents in the cloud automatically", "copy logins claude codex auth credentials mac"],
     ["GitHub", "account token gh push pr"],
+    ["Auto-match projects", "named environments work client org repo rules automatic"],
     ["API keys", "secrets environment variables env tokens"],
     ["Skills", "cloud skills"],
     ["MCP servers", "mcp tools model context protocol cloud"],
-    ["GitHub repos", "clone repositories sandbox"],
+    ["Extra GitHub repos", "github repos clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
+    ["Commit email", "git author email private noreply github work company commits"],
+    ["Commit signing", "git sign ssh gpg verified commits signature key"],
+    ["Cloud suggestions", "laptop hints battery cpu memory disk internet nudge hide"],
   ]),
   ...entries("auto-delete", "Auto-delete", [
     ["Delete unused cloud threads after", "retention delete old cloud threads sessions history days year never"],
+  ]),
+  ...entries("thread-access", "Thread access", [
+    ["Cloud agents reach your other threads", "read message other threads cross thread agents talk permission off read full"],
   ]),
   ...entries("projects", undefined, [
     ["Projects", "repos folders rename delete"],
     ["Hidden projects", "hide unhide restore sidebar removed"],
   ]),
-  ...entries("import", undefined, [["Import chats", "history migrate conductor export"]]),
+  ...entries("import", undefined, [["Import chats", "history migrate antigravity opencode cursor grok build conductor export"]]),
   ...entries("export", undefined, [["Export chats", "history backup download markdown json"]]),
   ...entries("archived", undefined, [["Archived threads", "restore unarchive"]]),
   ...entries("account", undefined, [
@@ -189,6 +254,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Tokens", "analytics tokens written read cache usage threads wave"],
     ["Prompts", "analytics prompts hours of the week streak busiest hour punch card"],
     ["Skills", "analytics stats usage most used least used skill runs ridgeline"],
+    ["Trajectory", "analytics trajectory pace burn rate plan limits claude antigravity codex reset forecast"],
+  ]),
+  ...entries("leaderboard", undefined, [
+    ["Leaderboard", "rank ranking builders top standing streak agent hours anonymous public"],
   ]),
   ...entries("referrals", undefined, [
     ["Refer a friend, earn 40% for life", "affiliate partner program referral link earn 40% payouts dub commissions"],
@@ -202,16 +271,31 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Server address", "url host remote"],
     ["Machine environment", "environment variables path gh_token shell"],
   ]),
-  ...entries("updates", undefined, [
-    ["Cloudroom daemon", "version update restart"],
-    ["Machine updates", "update version"],
-  ]),
   ...entries("marketplaces", undefined, [
     ["Plugin marketplaces", "extensions add store"],
   ]),
   ...entries("plugins", undefined, [["Installed plugins", "extensions"]]),
-  ...entries("command-guard", undefined, [
+  ...entries("defaults", "Command Guard", [
     ["Command Guard", "safety dangerous commands rm block protect"],
+  ]),
+  ...entries("limits", "Never Stop", [
+    ["Never Stop", "plan limit reset failover fallback model bridge auto-continue cloudroom agent"],
+  ]),
+  ...entries("limits", "Retry", [
+    ["Retry", "provider retry overload rate limit wait reset"],
+    ["Maximum automatic wait", "retry subscription limit reset hours wait"],
+  ]),
+  ...entries("limits", "Fallback for loops", [
+    ["Fallback for loops", "loops automations fallback agent model switch provider claude codex antigravity plan subscription limit"],
+    ["Switch provider on soft refusal", "loops refusal fallback uncensored gemini jev"],
+  ]),
+  ...entries("limits", "Codex context window", [
+    ["Codex context window", "codex context window 258k 272k 475k 500k 828k 872k 1m model_context_window tokens"],
+  ]),
+  ...entries("limits", "Auto-compact", [
+    ["Auto-compact", "compact context window tokens threshold limit percentage"],
+    ["Harness default", "compact claude code own default off"],
+    ["My own limit", "compact context window tokens threshold limit percentage on"],
   ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],
@@ -219,19 +303,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("feature-prompts", undefined, [
     ["Thread naming", "feature prompts edit rules title rename name"],
     ["Prompt suggestions prompt", "feature prompts edit predict next prompt"],
-  ]),
-  ...entries("experiments", "Experiments", [
-    ["Changelog preview", "beta release notes"],
-    ["Multi-machine picker", "beta"],
-    ["Sidebar progressive disclosure", "beta"],
-    ["Timeline windowing", "beta performance"],
-    ["Hide Cloud suggestions", "laptop hints battery memory disk internet nudge"],
-  ]),
-  ...entries("community", "Community", [
-    ["Website", "blog"],
-    ["GitHub", "source code issues"],
-    ["Getting started", "docs help guide"],
-    ["Changelog", "release notes what's new"],
   ]),
 ];
 
@@ -475,6 +546,12 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
     if (typeof target !== "string" || !root) return;
     let revealed: HTMLElement | null = null;
     let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    let resizeObserver: ResizeObserver | undefined;
+    let userScrolled = false;
+    const stopRescroll = () => {
+      userScrolled = true;
+      resizeObserver?.disconnect();
+    };
     const reveal = () => {
       const element = findSettingsTarget(root, target);
       if (!element) return false;
@@ -488,12 +565,24 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
       element.scrollIntoView({ block: "center", behavior: "smooth" });
       element.classList.add(...HIGHLIGHT_CLASSES);
       revealed = element;
-      clearTimer = setTimeout(
-        () => element.classList.remove(...HIGHLIGHT_CLASSES),
-        2000,
-      );
+      if (typeof ResizeObserver !== "undefined") {
+        let lastHeight = root.scrollHeight;
+        resizeObserver = new ResizeObserver(() => {
+          if (userScrolled || root.scrollHeight === lastHeight) return;
+          lastHeight = root.scrollHeight;
+          element.scrollIntoView({ block: "center", behavior: "auto" });
+        });
+        resizeObserver.observe(root);
+      }
+      clearTimer = setTimeout(() => {
+        element.classList.remove(...HIGHLIGHT_CLASSES);
+        resizeObserver?.disconnect();
+      }, 2000);
       return true;
     };
+    window.addEventListener("wheel", stopRescroll, { passive: true, once: true });
+    window.addEventListener("touchstart", stopRescroll, { passive: true, once: true });
+    window.addEventListener("keydown", stopRescroll, { passive: true, once: true });
     const observer = new MutationObserver(() => {
       if (reveal()) observer.disconnect();
     });
@@ -501,6 +590,10 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
     const stopTimer = setTimeout(() => observer.disconnect(), 5000);
     return () => {
       observer.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener("wheel", stopRescroll);
+      window.removeEventListener("touchstart", stopRescroll);
+      window.removeEventListener("keydown", stopRescroll);
       clearTimeout(stopTimer);
       clearTimeout(clearTimer);
       revealed?.classList.remove(...HIGHLIGHT_CLASSES);

@@ -1,23 +1,24 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Provider, createStore } from "jotai";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import {
   harnessIconModeAtom,
   type HarnessIconMode,
 } from "@/components/settings/HarnessIconsSetting";
+import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import {
   resetComputerUseActiveForTest,
   setComputerUseActiveForTest,
 } from "@/lib/computer-use-active";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split-layout/persistence";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split/layout";
 import {
   SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS,
   SIDEBAR_ROW_OPEN_IN_SPLIT_STATE_CLASS,
@@ -36,12 +37,26 @@ vi.mock("@/components/thread/ThreadActionsProvider", () => ({
   }),
 }));
 
+// Every row calls this hook once per draw, so the calls count redraws.
+const rowDraws = vi.hoisted(() => vi.fn<(threadId: string) => void>());
+vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/queries/thread-queries")>();
+  return {
+    ...actual,
+    usePrefetchThreadOnHover: (threadId: string) => {
+      rowDraws(threadId);
+      return actual.usePrefetchThreadOnHover(threadId);
+    },
+  };
+});
+
 afterEach(() => {
   cleanup();
   resetComputerUseActiveForTest();
   window.localStorage.removeItem(SPLIT_LAYOUT_STORAGE_KEY);
   window.sessionStorage.removeItem(SPLIT_LAYOUT_STORAGE_KEY);
-  window.localStorage.removeItem("bb.sidebar.harnessIcons");
+  window.localStorage.removeItem("room.sidebar.harnessIcons");
 });
 
 function makeThread(
@@ -122,12 +137,13 @@ describe("ThreadRow computer-use indicator", () => {
     ).not.toBeNull();
   });
 
-  it("keeps selected row background while preserving glowing laptop and spinner", () => {
+  it("keeps the blue on the open thread, with its glowing laptop and spinner", () => {
     setComputerUseActiveForTest([{ threadId: "thr_cu", appName: "Brave" }]);
 
     const { row } = renderRow({ isActive: true });
 
-    expect(row.className).not.toContain(SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS);
+    expect(row.className).toContain("bb-sidebar-selected-row");
+    expect(row.className).toContain(SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS);
     expect(row.querySelector(".bb-sidebar-computer-use-laptop")).not.toBeNull();
     expect(row.querySelector(".bb-sidebar-computer-use-spinner")).not.toBeNull();
   });
@@ -179,5 +195,111 @@ describe("ThreadRow computer-use indicator", () => {
     expect(row.className).toContain(SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS);
     expect(row.className).not.toContain(SIDEBAR_ROW_OPEN_IN_SPLIT_STATE_CLASS);
     expect(row.querySelector(".bb-sidebar-computer-use-laptop")).not.toBeNull();
+  });
+});
+
+describe("ThreadRow unread dot sender", () => {
+  it("marks the unread dot with the thread that sent the latest message", () => {
+    const { row } = renderRow({
+      thread: makeThread({
+        status: "idle",
+        runtime: { displayStatus: "idle" },
+        lastReadAt: 50,
+        latestAttentionAt: 200,
+        lastSenderThreadId: "thr_director",
+      }),
+    });
+
+    const dot = row.querySelector('[aria-label="Unread thread succeeded"]');
+    expect(dot?.getAttribute("data-last-sender-thread-id")).toBe(
+      "thr_director",
+    );
+  });
+
+  it("leaves the dot unmarked when a person sent the latest message", () => {
+    const { row } = renderRow({
+      thread: makeThread({
+        status: "idle",
+        runtime: { displayStatus: "idle" },
+        lastReadAt: 50,
+        latestAttentionAt: 200,
+        lastSenderThreadId: null,
+      }),
+    });
+
+    const dot = row.querySelector('[aria-label="Unread thread succeeded"]');
+    expect(dot).not.toBeNull();
+    expect(dot?.hasAttribute("data-last-sender-thread-id")).toBe(false);
+  });
+});
+
+describe("ThreadRow parent mark", () => {
+  it("marks a child row with its parent, so the Director can draw its mark there", () => {
+    setComputerUseActiveForTest([{ threadId: "thr_cu", appName: "Brave" }]);
+
+    const { row } = renderRow({
+      thread: makeThread({ parentThreadId: "thr_director" }),
+    });
+
+    const marked = row.querySelector('[data-parent-thread-id="thr_director"]');
+    expect(marked).not.toBeNull();
+    // A click on the mark falls through to the row link, so it still opens the thread.
+    expect(marked?.classList.contains("pointer-events-none")).toBe(true);
+    // The thread's own icon stays inside the mark, still its own button.
+    expect(
+      marked?.contains(screen.getByRole("img", { name: "Using Brave" })),
+    ).toBe(true);
+  });
+
+  it("leaves a top-level row unmarked", () => {
+    const { row } = renderRow();
+
+    expect(row.querySelector("[data-parent-thread-id]")).toBeNull();
+  });
+});
+
+describe("ThreadRow when you switch threads", () => {
+  it("redraws only the thread you left and the thread you opened", () => {
+    const threads = ["thr_a", "thr_b", "thr_c", "thr_d"].map((id) =>
+      makeThread({ id, title: id, titleFallback: id }),
+    );
+    const options = { kind: "default", depth: 0, isCompact: false } as const;
+    function Rows() {
+      const activeId = useLocation().pathname.split("/").at(-1);
+      return threads.map((thread) => (
+        <ThreadRow
+          key={thread.id}
+          thread={thread}
+          projectId="proj_1"
+          crossProjectId={null}
+          isActive={thread.id === activeId}
+          hasComposerDraft={false}
+          options={options}
+        />
+      ));
+    }
+    render(
+      <TooltipProvider>
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter initialEntries={["/projects/proj_1/threads/thr_a"]}>
+            <RouteNavigationProvider>
+              <Rows />
+            </RouteNavigationProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </TooltipProvider>,
+    );
+
+    rowDraws.mockClear();
+    fireEvent.click(screen.getByRole("link", { name: "Open thr_b" }));
+
+    expect(
+      screen
+        .getByRole("link", { name: "Open thr_b" })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+    expect(new Set(rowDraws.mock.calls.flat())).toEqual(
+      new Set(["thr_a", "thr_b"]),
+    );
   });
 });

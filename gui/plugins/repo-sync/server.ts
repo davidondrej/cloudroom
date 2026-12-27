@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 /** RepoSync's repos live on the website with the Cloud environment, so every computer and sandbox sees the same ones,
@@ -23,7 +23,7 @@ export const repoSyncRpcContract = defineRpcContract({
   branches: { input: z.object({ repo: z.string().min(1) }), output: z.array(z.string()) },
 });
 
-export default function repoSyncPlugin(room: BbPluginApi): void {
+export default function repoSyncPlugin(room: RoomPluginApi): void {
   const environment = (change: Parameters<typeof room.sdk.cloudroom.updateEnvironment>[0]) =>
     room.sdk.cloudroom.updateEnvironment(change);
   room.rpc.register(repoSyncRpcContract, {

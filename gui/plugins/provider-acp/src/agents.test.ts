@@ -7,7 +7,7 @@ import {
 } from "./agents.js";
 import { acpProviderDeclaration } from "./declaration.js";
 import { KNOWN_ACP_AGENTS, RESERVED_ACP_PROVIDER_IDS } from "./known-agents.js";
-import { experimental_acpLaunchSpecSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { experimental_acpLaunchSpecSchema } from "@cloudroom/plugin-sdk/provider-bridge/acp";
 
 const reserved = RESERVED_ACP_PROVIDER_IDS;
 
@@ -244,7 +244,7 @@ describe("acpProviderDeclaration", () => {
       reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
       acpLaunchSpec: {
         command: "cursor-agent",
-        args: ["--disable-project-configs", "acp"],
+        args: ["--disable-project-configs", "--trust", "acp"],
         modelCli: {
           listArgs: ["--list-models"],
           primaryModels: [],
@@ -259,9 +259,69 @@ describe("acpProviderDeclaration", () => {
     });
     expect(byId.get("acp-kimi")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "kimi",
+      // The global mirror; the bridge swaps in code.kimi.com on a machine in mainland China (#4396).
+      acpInstaller: {
+        scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+        powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
+      },
+    });
+    expect(byId.get("acp-openclaw")?.experimental_bridgeOptions).toMatchObject({
+      acpDialect: "openclaw",
+      acpInstaller: {
+        scriptUrl: "https://openclaw.ai/install.sh",
+        powershellUrl: "https://openclaw.ai/install.ps1",
+        args: ["--no-onboard"],
+        powershellArgs: ["-NoOnboard"],
+      },
+    });
+    expect(byId.get("acp-droid")?.experimental_bridgeOptions).toMatchObject({
+      acpInstaller: {
+        scriptUrl: "https://app.factory.ai/cli",
+        powershellUrl: "https://app.factory.ai/cli/windows",
+      },
+    });
+    expect(byId.get("acp-fx")?.experimental_bridgeOptions).toMatchObject({
+      acpDialect: "fx",
+      acpInstaller: {
+        scriptUrl: "https://fx.sh/setup.sh",
+      },
+    });
+    expect(byId.get("acp-fx")?.maintenance?.installation).toBe(true);
+    const hermesCommit = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
+    const hermesScripts = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${hermesCommit}/scripts`;
+    expect(
+      byId.get("acp-hermes-agent")?.experimental_bridgeOptions,
+    ).toMatchObject({
+      acpMinimumVersion: "0.23.6",
+      // Pinned and hash-checked, with the same commit passed on (#3823).
+      acpInstaller: {
+        scriptUrl: `${hermesScripts}/install.sh`,
+        scriptSha256:
+          "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a",
+        powershellUrl: `${hermesScripts}/install.ps1`,
+        powershellSha256:
+          "956ffc4d1268ea470bfbbd610666fa3190caaeb7ccd1395a05ee33832775dca5",
+        args: [
+          "--non-interactive",
+          "--skip-browser",
+          "--skip-computer-use",
+          "--commit",
+          hermesCommit,
+        ],
+        powershellArgs: [
+          "-NonInteractive",
+          "-SkipBrowser",
+          "-SkipComputerUse",
+          "-Commit",
+          hermesCommit,
+        ],
+      },
     });
     expect(
       byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
+    ).toBe(true);
+    expect(
+      byId.get("acp-antigravity")?.capabilities.supportsManualCompaction,
     ).toBe(true);
     expect(byId.get("acp-cursor")?.capabilities.supportsManualCompaction).toBe(
       false,

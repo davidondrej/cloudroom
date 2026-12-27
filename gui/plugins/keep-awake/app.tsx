@@ -1,6 +1,6 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { useEffect, useRef, useState } from "react";
-import { definePluginApp, useRpc, type StandardSchemaV1InferOutput } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@cloudroom/shared-ui/radio-group";
 import type { keepAwakeRpcContract } from "./server.js";

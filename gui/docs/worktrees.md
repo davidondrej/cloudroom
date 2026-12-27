@@ -22,7 +22,7 @@ branch. Under the hood it's `git worktree add` plus some bookkeeping:
   create, no full clone.
 - It gets its own branch so multiple threads can run in parallel.
 - It lives at
-  `<BB_DATA_DIR>/plugins/environment-git-worktree/host-data/worktrees/<thread-id>/<repo-name>`
+  `<ROOM_DATA_DIR>/plugins/environment-git-worktree/host-data/worktrees/<thread-id>/<repo-name>`
   — for example, `~/.gui-cloudroom/plugins/environment-git-worktree/host-data/worktrees/thr_abc.../myrepo`.
   That path sits under a hidden (dot) folder. Tools that skip any path with a
   dot folder in it can pass while checking nothing: `svelte-check` before
@@ -66,7 +66,10 @@ it finishes. When a running agent moves itself, Cloudroom resumes it in the new
 worktree automatically once the move completes (unless you stopped the thread or
 queued a message). Uncommitted files stay behind unless the agent names them with
 `--carry`, since other agents may share the checkout. Carried files land before
-`.bb-env-setup.sh` runs, so it can read them. The hooks themselves come from
+`.bb-env-setup.sh` runs, so it can read them. A carried symlink stays a
+symlink. A carried file with more than one name (a hard link), or one reached
+through a symlinked folder, fails the move with a message, and the thread stays
+where it was. The hooks themselves come from
 where the thread branched off its base branch, not from its commits or carried
 files (see below). It works for every agent. Claude Code and Codex keep their
 native session. Any other agent starts a fresh session in the worktree and gets
@@ -106,7 +109,10 @@ Contract:
 - bb never replaces anything the worktree already has. If the branch tracks a
   file at that path, the tracked file wins and bb reports the skip.
 - bb skips symlinks in the source checkout rather than copying their targets,
-  and it never writes through a symlink in the worktree.
+  including files under a symlinked folder, and it never writes through a
+  symlink in the worktree. It also skips a file with more than one name (a
+  hard link) and anything that isn't a regular file, like a FIFO. An agent can
+  write the checkout, so a link could otherwise copy a file its sandbox hides.
 - A pattern that matches nothing, an unreadable file, or a failed copy is
   reported in the provisioning transcript. Provisioning continues.
 - Large directories such as `node_modules` are copied file by file, which is
@@ -174,18 +180,34 @@ worktree it made and removes the ones nothing is using:
   folder right away. First, uncommitted changes are committed to its branch
   (a new `cloudroom/saved-*` branch if HEAD is detached), and the ignored
   `private/` folder is set aside. If that save fails, the folder stays and is
-  checked again every hour.
+  checked again every hour. So does a worktree with more than 200 MB of its
+  own ignored files (below), rather than lose them. `room-cli environment
+  show` and the thread's Environment row say why it was kept. Deleting the
+  thread then removes it. A submodule's own uncommitted changes can't be
+  saved to the worktree's branch, so they keep the folder too. Before you
+  archive, copy any submodule work you need to a folder outside the
+  worktree. In a folder already kept for this, copy it out before you commit
+  in the submodule. The worktree's branch records only the submodule's
+  commit hash, so a submodule commit that exists only in this worktree can
+  disappear when the folder is cleaned up.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored
   files of the worktree's own, like a `.env` you made there, come back too, up
   to 200 MB. Dependencies and build output are not kept (`node_modules`,
-  `.venv`, `.next`, `.turbo`, and folders a tool tagged as a cache, like Rust's
-  `target`), so reinstall them. The setup script does not run again; the agent
+  `.venv`, `.next`, `.turbo`, Elixir's `_build` and `deps` beside a
+  `mix.exs`, and folders a tool tagged as a cache, like Rust's `target`), so
+  reinstall them. The setup script does not run again; the agent
   is told its folder was rebuilt.
   Unarchiving while the folder is still being removed waits for that
   (up to 20 s), then rebuilds it. If the removal failed, unarchive waits
-  for its retry a minute later.
+  for its retry a minute later, unless only the empty folder is left
+  (Windows can hold one open): then the thread comes back at once and the
+  rebuild checks out into that folder.
+  Unarchive returns before the rebuild ends. The environment's lifecycle
+  reads `restoring` until the folder is back and `active` once it is usable.
+  A failed rebuild stays `parked` with its `restoreError`; the next message
+  retries it.
 - A worktree nobody uses is parked the same way while its threads stay open
   ([ADR](../../docs/adr/20261121-215228-park-unused-worktrees-under-open-threads.md)).
   Below 30 GB free, that is one unused for a day, longest unused first, until
@@ -196,7 +218,8 @@ worktree it made and removes the ones nothing is using:
   with a teardown script or with more than 200 MB of its own ignored files.
   Not on Windows, which can't see what runs in a folder. The thread shows
   "Parked"; its next message, a terminal, a fork or a Teleport brings the
-  folder back.
+  folder back. A park that failed partway is retried, but never while a turn
+  runs in the folder (#3623).
 - Deleting the last thread removes the worktree for good. The branch stays.
 - Worktrees on other machines ("Run threads here") are removed 3 days after
   their last thread is archived, without saving first.

@@ -4,11 +4,11 @@ import { useWorkerPool } from "@pierre/diffs/react";
 import type { WorkerPoolManager } from "@pierre/diffs/worker";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PierreWorkerPoolBoundary } from "@/lib/pierre-worker-pool-boundary";
+import { PierreWorkerPoolBoundary } from "@/lib/diffs/worker-boundary";
 import {
   usePierreWorkerPool,
   useRequirePierreWorkerPool,
-} from "@/lib/pierre-worker-pool-gate";
+} from "@/lib/diffs/worker-gate";
 import { ThreadDetailWorkerPoolProvider } from "./ThreadDetailWorkerPoolProvider";
 
 const fakePool = { kind: "fake-pool" } as unknown as WorkerPoolManager;
@@ -16,7 +16,7 @@ const acquirePierreWorkerPool = vi.fn((_theme: unknown) => fakePool);
 const releasePierreWorkerPool = vi.fn();
 const themeSyncMounts = vi.fn();
 
-vi.mock("@/lib/pierre-worker-pool", () => ({
+vi.mock("@/lib/diffs/worker-pool", () => ({
   acquirePierreWorkerPool: (theme: unknown) => acquirePierreWorkerPool(theme),
   releasePierreWorkerPool: () => releasePierreWorkerPool(),
   PierreWorkerPoolThemeSync: () => {

@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { ThreadTimelinePendingTodos } from "@cloudroom/domain";
 import type { ThreadTimelineResponse } from "@cloudroom/server-contract";
 import {
-  BbRequestTimeoutError,
+  RoomRequestTimeoutError,
   createNodeRoomSdk,
-  type BbSdk,
+  type RoomSdk,
   type FetchImplementation,
 } from "@cloudroom/sdk/node";
 
@@ -129,7 +129,7 @@ describe("fetchThreadPendingTodos", () => {
 
   interface SdkOverHttpBoundary {
     requestUrls: string[];
-    sdk: BbSdk;
+    sdk: RoomSdk;
   }
 
   function makeSdkOverHttpBoundary(
@@ -179,11 +179,11 @@ describe("fetchThreadPendingTodos", () => {
 
   it("rethrows a request timeout so the command stops instead of waiting again", async () => {
     const { sdk } = makeSdkOverHttpBoundary(async () => {
-      throw new BbRequestTimeoutError(45_000);
+      throw new RoomRequestTimeoutError(45_000);
     });
     await expect(
       fetchThreadPendingTodos({ sdk, threadId: "thread-1" }),
-    ).rejects.toBeInstanceOf(BbRequestTimeoutError);
+    ).rejects.toBeInstanceOf(RoomRequestTimeoutError);
   });
 
   it("returns null when the server responds with an HTTP error (best-effort contract)", async () => {

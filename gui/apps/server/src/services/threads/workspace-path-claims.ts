@@ -17,7 +17,7 @@ export function foreignProviderOwnedPathRefusal(
   args: ForeignProviderOwnedPathCheckArgs,
 ): string | null {
   const refusal =
-    "Workspace path is a bb-managed workspace owned by another project";
+    "Workspace path is a Cloudroom-managed workspace owned by another project";
 
   if (
     findForeignManagedEnvironmentAtHostPath(db, {

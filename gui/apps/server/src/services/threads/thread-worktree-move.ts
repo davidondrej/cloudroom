@@ -1,15 +1,19 @@
 import { execFile } from "node:child_process";
-import { cp, lstat, mkdir, realpath, rm } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { lstat, realpath, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, asc, desc, eq, gt, sql, type SQL } from "drizzle-orm";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
+import { copyWithoutLinks, type CopySkipReason } from "@cloudroom/process-utils";
 import {
   countClaimedQueuedThreadMessages,
   createEventId,
   events,
+  findLastRootStoredTurnStarted,
   findStoredEventRow,
+  getLastStoredTurnRequestEvent,
+  getLatestThreadSequence,
   getEnvironment,
   getThread,
   isThreadQueueAutoSendPaused,
@@ -28,6 +32,7 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import { extractThreadTimelineGoal } from "@cloudroom/thread-view";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 import { prepareLocalForkWorktree } from "../cloudroom/fork.js";
@@ -39,8 +44,8 @@ import {
 import { ENVIRONMENT_HOOK_TIMEOUT_MS } from "../environments/environment-hooks.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
 import { requireWorkspaceCommandTarget } from "../environments/workspace-command-target.js";
-import { callEnvironmentWorkspaceStatusForWork } from "../environments/workspace-status.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
+import { callHostRetryableOnlineRpcForWork } from "../hosts/online-rpc.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { getEnvironmentProvider } from "../plugins/plugin-environment-provider-registry.js";
 import type { DeferredFirstTurnContext } from "./deferred-first-turn-context.js";
@@ -53,10 +58,10 @@ import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import {
   prepareProviderEnvironment,
   resolveNewWorktreeOperationContext,
-  worktreeProviderInputs,
 } from "./thread-environment-placement.js";
 import {
   appendThreadEvent,
+  getActiveTurnId,
   appendThreadEventInTransaction,
 } from "./thread-events.js";
 import { historySeed } from "./thread-harness-switch.js";
@@ -96,6 +101,14 @@ const pending = new Map<string, Request>();
 const moving = new Set<string>();
 /** Moved threads whose paused Goal goes on once their next turn, which carries the move's note, starts. */
 const heldGoals = new Map<string, number>();
+/** Threads that switched to an existing checkout mid-turn, and the last event before the switch; they resume once
+ *  that turn ends, unless a turn started since (#2906). While its continue is on its way, Stop or a project move
+ *  cancels it. */
+interface DirectorySwitch {
+  since: number;
+  cancelled: boolean;
+}
+const directorySwitches = new Map<string, DirectorySwitch>();
 
 const note = (
   deps: AppDeps,
@@ -181,6 +194,57 @@ export function requestThreadWorktreeMove(
 /** True while a running thread has a self-move queued that will auto-resume right after this turn ends. */
 export function hasPendingWorktreeAutoContinue(threadId: string): boolean {
   return pending.get(threadId)?.autoContinue === true;
+}
+
+/** `update_environment_directory` switched this thread's folder during `turnId`: resume it when that turn ends. */
+export function continueAfterDirectorySwitch(
+  deps: AppDeps,
+  threadId: string,
+  turnId: string,
+): void {
+  // Folder setup can outlast the turn that asked for it; only that turn, still running, is resumed.
+  if (
+    getThread(deps.db, threadId)?.status !== "active" ||
+    getActiveTurnId(deps, threadId) !== turnId
+  )
+    return;
+  const since = getLatestThreadSequence(deps.db, { threadId });
+  directorySwitches.set(threadId, { since, cancelled: false });
+}
+
+export function hasPendingDirectorySwitch(threadId: string): boolean {
+  return directorySwitches.has(threadId);
+}
+
+/** The user's Stop or any project move: the thread doesn't resume by itself in the folder it switched to. */
+export function cancelDirectorySwitchContinue(threadId: string): void {
+  const entry = directorySwitches.get(threadId);
+  if (entry) entry.cancelled = true;
+  directorySwitches.delete(threadId);
+}
+
+/** Runs from the thread-ready hook. A Stop, a queued message or a worktree move's resume wins. */
+export async function applyPendingDirectorySwitchContinue(
+  deps: AppDeps,
+  threadId: string,
+): Promise<void> {
+  const entry = directorySwitches.get(threadId);
+  // A wake while the switching turn still runs keeps the continue for that turn's end.
+  if (entry === undefined || getThread(deps.db, threadId)?.status === "active")
+    return;
+  try {
+    await continueAfterWorktreeMove(deps, threadId, entry);
+  } finally {
+    if (directorySwitches.get(threadId) === entry)
+      directorySwitches.delete(threadId);
+  }
+}
+
+function turnCreatedSince(deps: AppDeps, threadId: string, since: number): boolean {
+  return (
+    (getLastStoredTurnRequestEvent(deps.db, threadId)?.sequence ?? 0) > since ||
+    (findLastRootStoredTurnStarted(deps.db, { threadId })?.sequence ?? 0) > since
+  );
 }
 
 /** The note the agent's next turn must carry when its last move failed or never ran. */
@@ -384,15 +448,15 @@ function canAutoContinueAfterMove(deps: AppDeps, threadId: string): Thread | nul
     now: Date.now(),
     thread,
   });
-  return listQueuedThreadMessages(deps.db, threadId).some(isEligible)
-    ? null
-    : thread;
+  const rows = listQueuedThreadMessages(deps.db, threadId);
+  return rows.some((row) => isEligible(row, rows)) ? null : thread;
 }
 
 /** Wakes a thread that moved itself mid-turn so it finishes the user's request without waiting for "go". */
 async function continueAfterWorktreeMove(
   deps: AppDeps,
   threadId: string,
+  directorySwitch?: DirectorySwitch,
 ): Promise<boolean> {
   const thread = canAutoContinueAfterMove(deps, threadId);
   if (!thread) return false;
@@ -403,7 +467,7 @@ async function continueAfterWorktreeMove(
         input: [
           {
             type: "text",
-            text: "[Cloudroom] Continue the user's request in the new worktree. If moving was the entire request, confirm the new folder briefly and stop.",
+            text: `[Cloudroom] Continue the user's request in the new ${directorySwitch ? "folder" : "worktree"}. If moving was the entire request, confirm the new folder briefly and stop.`,
             mentions: [],
             visibility: "agent-only",
           },
@@ -417,9 +481,21 @@ async function continueAfterWorktreeMove(
       originPluginId: null,
       startedOnBehalfOf: null,
       trigger: "auto-dispatch",
+      ...(directorySwitch && {
+        // Never parked in the queue, where Stop and project moves can't reach it: the thread stays idle instead.
+        dropIfDeferred: true,
+        beforeDispatch: () => {
+          if (
+            directorySwitch.cancelled ||
+            turnCreatedSince(deps, threadId, directorySwitch.since)
+          )
+            throw new Error("A Stop, a project move or a newer turn came first");
+        },
+      }),
     });
     return outcome.kind === "dispatched";
   } catch (error) {
+    if (directorySwitch) return false;
     deps.logger.warn(
       { threadId, error },
       "Could not resume thread after worktree move",
@@ -433,6 +509,12 @@ async function continueAfterWorktreeMove(
 export function watchFailedTurnsForWorktreeMoves(deps: AppDeps): void {
   deps.hub.onThreadChanged((threadId, changes) => {
     if (!changes.includes("status-changed")) return;
+    // A failed turn never fires the thread-ready hook, so its folder switch must not resume a later turn.
+    if (
+      directorySwitches.has(threadId) &&
+      getThread(deps.db, threadId)?.status === "error"
+    )
+      directorySwitches.delete(threadId);
     const since = heldGoals.get(threadId);
     if (
       since !== undefined &&
@@ -455,20 +537,23 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
   if (!record) throw new ApiError(409, "worktree_plugin_off", "Turn on the Worktree plugin in Settings → Plugins.");
   const head = await (local ? localHead(folder.path) : remoteHead(deps, folder));
   if (!head) throw new ApiError(409, "not_a_git_checkout", `${folder.path} is not a Git checkout with commits.`);
-  const files = local ? await carriedFiles(folder.path, carry) : [];
-  // The fork's rule picks the source repo, so a thread in a nested repo gets a worktree of that repo (#971).
+  // Resolved once, before Git lists anything: a folder swapped for a link later fails the copy's checks.
+  const source = local && carry.length > 0 ? await realpath(folder.path) : folder.path;
+  const files = local ? await carriedFiles(source, carry) : [];
+  // The fork's rule picks the source repo, so a thread in a nested repo gets a worktree of that repo (#971). This
+  // process can't read another computer's folders, so there the host picks it, from the thread's folder (#2893).
   const requested = {
     type: "provider" as const,
     environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
     machine: { type: "existing" as const, hostId: folder.hostId },
-    inputs: worktreeProviderInputs({ kind: "named", name: head }),
+    inputs: { branch: { kind: "named", name: head }, ...(local ? {} : { threadCheckout: folder.path }) },
   };
   const { environment } = await prepareLocalForkWorktree(deps, thread, thread.projectId, requested, "cli");
   const inputs = environment.type === "provider" ? environment.inputs ?? requested.inputs : requested.inputs;
   const context = await resolveNewWorktreeOperationContext(deps, thread, folder.hostId, inputs, record);
   const created = await createWorktree(deps, record, context);
   // Carried files land before setup, so `.bb-env-setup.sh` sees them, like `.worktreeinclude` files.
-  await carryFiles(folder.path, created.path!, files);
+  await carryFiles(source, created.path!, files);
   if (created.status !== "ready") {
     const attached = await runLiveHostCommand(deps, {
       hostId: folder.hostId,
@@ -529,14 +614,20 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
 }
 
 /** Drives the worktree provider until the folder exists, the same way a new thread's first start does. */
-async function createWorktree(
+export async function createWorktree(
   deps: AppDeps,
   record: NonNullable<ReturnType<typeof getEnvironmentProvider>>,
   context: Awaited<ReturnType<typeof resolveNewWorktreeOperationContext>>,
+  pathKey?: string,
 ): Promise<EnvironmentRow> {
   const deadline = Date.now() + SETUP_TIMEOUT_MS;
   for (;;) {
-    const decision = prepareProviderEnvironment(deps, record, context);
+    const decision = prepareProviderEnvironment(
+      deps,
+      record,
+      context,
+      pathKey === undefined ? {} : { pathKey },
+    );
     if (decision.action === "reject") throw new ApiError(409, "worktree_failed", decision.message);
     if (decision.action === "ready") return decision.environment;
     if (Date.now() > deadline) throw new Error("The worktree took too long to create.");
@@ -545,16 +636,33 @@ async function createWorktree(
 }
 
 const localHead = (path: string) =>
-  exec("git", [...gitSafetyArgs(), "-C", path, "rev-parse", "HEAD"], { windowsHide: true }).then(({ stdout }) => stdout.trim(), () => null);
-
-/** Another computer's HEAD comes from its own host daemon; this process can't read its folders. */
-async function remoteHead(deps: AppDeps, folder: EnvironmentRow): Promise<string | null> {
-  const result = await callEnvironmentWorkspaceStatusForWork(deps, {
-    environment: folder,
-    target: requireWorkspaceCommandTarget(folder),
+  exec("git", [...gitSafetyArgs(), "-C", path, "rev-parse", "HEAD"], { windowsHide: true }).then(({ stdout }) => stdout.trim(), (error: Error) => {
+    // Says which Git call failed and why, not "no commits" (#3137).
+    throw new ApiError(409, "not_a_git_checkout", `Git could not read HEAD in ${path}: ${error.message.trim()}`);
   });
-  const checkout = result.outcome === "available" ? result.workspaceStatus.checkout : null;
-  return checkout && "headSha" in checkout ? checkout.headSha : null;
+
+/** Another computer's HEAD comes from its own host daemon; this process can't read its folders. Plain Git there, not
+ *  the Git panel's reader: a joined computer on another OS or CPU has none (#3625). */
+async function remoteHead(
+  deps: AppDeps,
+  folder: EnvironmentRow & { path: string },
+): Promise<string | null> {
+  const { checkout } = await callHostRetryableOnlineRpcForWork(deps, {
+    hostId: requireWorkspaceCommandTarget(folder).hostId,
+    timeoutMs: COMMAND_TIMEOUT_MS,
+    command: {
+      type: "host.inspect_git_source",
+      path: folder.path,
+      remoteRefresh: "background",
+    },
+  });
+  if (checkout.kind === "unknown")
+    throw new ApiError(
+      409,
+      "not_a_git_checkout",
+      `Git could not read HEAD in ${folder.path}: ${checkout.reason}`,
+    );
+  return checkout.kind === "unborn" ? null : checkout.headSha;
 }
 
 function movable(
@@ -603,31 +711,53 @@ function carriedPath(root: string, path: string): string {
 async function carriedFiles(folder: string, carry: readonly string[]): Promise<string[]> {
   if (carry.length === 0) return [];
   const paths = ["--", ...carry.map((path) => carriedPath(folder, path))];
+  // `git diff` can rewrite the index or run checkout filters/fetches; guard checkout config and skip submodule Git calls.
+  const { env } = await repoConfigSafety(folder, { env: { ...process.env, ...GIT_NO_FETCH_ENV } });
   const git = async (args: string[]) =>
-    (await exec("git", [...gitSafetyArgs(), "--literal-pathspecs", "-C", folder, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
+    (await exec("git", [...gitSafetyArgs(), "--literal-pathspecs", "-C", folder, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
   const [tracked, untracked] = await Promise.all([
-    git(["diff", "--name-only", "--no-renames", "--relative", "-z", "HEAD", ...paths]),
+    git(["diff", "--name-only", "--no-renames", "--relative", "--ignore-submodules=dirty", "-z", "HEAD", ...paths]),
     git(["ls-files", "--others", "--exclude-standard", "-z", ...paths]),
   ]);
   return [...new Set(`${tracked}${untracked}`.split("\0").filter(Boolean))];
 }
 
+const NOT_CARRIED: Record<CopySkipReason, string> = {
+  link: "it is a symlink",
+  link_in_path: "a folder in its path is a symlink, or it changed while it was copied",
+  many_names: "it has more than one name (a hard link). Replace it with a plain copy",
+  not_a_file: "it is not a regular file, folder or symlink",
+  exists: "something else is in its place in the new worktree",
+  outside: "it would land outside the new worktree",
+  missing: "it changed while it was copied",
+};
+
 /** Copies each file to the same place in the new worktree, uncommitted, and deletes the ones deleted here. A folder
- *  inside the repo keeps its place, so `gui/package.json` never lands on the root one. The old folder is untouched. */
-async function carryFiles(from: string, worktree: string, files: readonly string[]): Promise<void> {
+ *  inside the repo keeps its place, so `gui/package.json` never lands on the root one. The old folder is untouched.
+ *  The agent can write that folder, so each file is read once, from a handle no link led to, and only if it has one
+ *  name (docs/scopes/security.md). A symlink is carried as the same symlink. `from` is the folder's real path, resolved
+ *  before its files were listed; the new worktree is a fresh folder no agent writes yet. */
+export async function carryFiles(from: string, worktree: string, files: readonly string[]): Promise<void> {
   if (files.length === 0) return;
   const prefix = (await exec("git", [...gitSafetyArgs(), "-C", from, "rev-parse", "--show-prefix"], { windowsHide: true })).stdout.trim();
   const root = await realpath(worktree);
   for (const file of files) {
-    const source = resolve(from, file);
-    const target = resolve(worktree, prefix, file);
-    const deleted = (await lstat(source).catch(() => null)) === null;
-    if (!deleted) await mkdir(dirname(target), { recursive: true });
-    const parent = await realpath(dirname(target)).catch(() => null);
-    if (parent === null) continue;
-    // A symlinked folder in the new worktree must not lead the copy outside it.
-    if (!inside(root, parent)) throw new Error(`${file} would land outside the new worktree.`);
-    if (deleted) await rm(target, { force: true });
-    else await cp(source, target, { recursive: true, force: true, verbatimSymlinks: true });
+    if ((await lstat(join(from, file)).catch(() => null)) === null) {
+      const target = resolve(root, prefix, file);
+      const parent = await realpath(dirname(target)).catch(() => null);
+      if (parent === null) continue;
+      // A symlinked folder in the new worktree must not lead the delete outside it.
+      if (!inside(root, parent)) throw new Error(`${file} would land outside the new worktree.`);
+      await rm(target, { force: true });
+      continue;
+    }
+    const { skipped } = await copyWithoutLinks({
+      sourceRoot: from,
+      sourcePath: file,
+      targetRoot: root,
+      targetPath: join(prefix, file),
+      mode: "mirror",
+    });
+    if (skipped[0]) throw new Error(`${skipped[0].path} can't be carried: ${NOT_CARRIED[skipped[0].reason]}.`);
   }
 }

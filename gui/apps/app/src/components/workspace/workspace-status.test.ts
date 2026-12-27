@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { WorkspaceStatus } from "@cloudroom/domain";
+import {
+  parkedEnvironmentMessage,
+  type Environment,
+  type WorkspaceStatus,
+} from "@cloudroom/domain";
 import {
   makeWorkspaceMergeBase,
   makeWorkspaceStatus,
   makeWorkspaceWorkingTree,
 } from "@cloudroom/test-helpers";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { getGitStatusDisplay } from "./workspace-status";
 
 interface MakeStatusOptions {
@@ -142,6 +146,27 @@ describe("workspace-status", () => {
     });
   });
 
+  it("says a parked worktree is being rebuilt, or why its rebuild failed", () => {
+    const parked = (lifecycle: Environment["lifecycle"]) =>
+      getGitStatusDisplay(undefined, {
+        workspaceParked: parkedEnvironmentMessage({ lifecycle }),
+      });
+    expect(
+      parked({ phase: "restoring", retireAt: null, teardown: null }),
+    ).toEqual({
+      label: "Parked",
+      summary: "Being rebuilt. Try again in a moment.",
+    });
+    expect(
+      parked({
+        phase: "parked",
+        restoreError: "Rebuild failed: disk is full.",
+        retireAt: null,
+        teardown: null,
+      }).summary,
+    ).toBe("Rebuild failed: disk is full. Send the thread a message to retry.");
+  });
+
   it("reports unavailable workspace status explicitly", () => {
     expect(getGitStatusDisplay(undefined)).toMatchObject({
       label: "Unknown",
@@ -167,7 +192,7 @@ describe("workspace-status", () => {
   });
 
   it("reports a missing workspace when the path is gone", () => {
-    const error = new BbHttpError({
+    const error = new RoomHttpError({
       status: 502,
       message: "Managed workspace path does not exist",
       code: "path_not_found",
@@ -183,7 +208,7 @@ describe("workspace-status", () => {
   });
 
   it("reports lifecycle-aware workspace errors before generic fallbacks", () => {
-    const error = new BbHttpError({
+    const error = new RoomHttpError({
       status: 409,
       message: "Environment unavailable",
       code: "environment_not_ready",

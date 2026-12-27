@@ -1,5 +1,5 @@
 import { sidebarNavigationProviderAtom } from "@/components/sidebar/sidebarNavigationProvider";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { ReplacementProviderSetting } from "./ReplacementProviderSetting";
 
 export function SidebarNavigationSetting() {

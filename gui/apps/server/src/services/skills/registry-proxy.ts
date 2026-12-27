@@ -24,6 +24,7 @@ import {
   SKILLS_BASE_URL,
   type SkillsApiPage,
 } from "./registry-parse.js";
+import { onlyTrusted } from "./skill-safety.js";
 
 const MAX_SEARCH_RESULTS = 200;
 const GITHUB_SKILL_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -72,7 +73,7 @@ async function fetchRegistryJson(url: URL): Promise<SkillsApiPage | null> {
     pagination?: unknown;
   } | null;
   if (!Array.isArray(body?.data)) return null;
-  const skills = body.data.filter(isApiSkill);
+  const skills = await onlyTrusted(body.data.filter(isApiSkill));
   const pagination = isRecord(body.pagination) ? body.pagination : null;
   const total =
     pagination && typeof pagination.total === "number"
@@ -136,7 +137,7 @@ async function fetchGithubMarkdown(
       .join("/");
     const response = await registryFetch(
       `https://raw.githubusercontent.com/${repo}/HEAD/${encodedPath}`,
-      { headers: { "user-agent": "bb-skills-registry" } },
+      { headers: { "user-agent": "cloudroom-skills-registry" } },
     );
     if (!response.ok) return null;
     const contents = await response.text();
@@ -212,7 +213,7 @@ function fetchGithubSkillPaths(repo: string): Promise<string[]> {
       {
         headers: {
           accept: "application/vnd.github+json",
-          "user-agent": "bb-skills-registry",
+          "user-agent": "cloudroom-skills-registry",
         },
       },
     );
@@ -264,7 +265,7 @@ export async function fetchRegistryRepositoryStars(
         {
           headers: {
             accept: "application/vnd.github+json",
-            "user-agent": "bb-skills-registry",
+            "user-agent": "cloudroom-skills-registry",
           },
         },
       );
@@ -325,8 +326,11 @@ async function fetchPublicDirectoryRecords(
   try {
     const response = await registryFetch(`${SKILLS_BASE_URL}${directoryPath}`);
     if (!response.ok) return null;
-    const skills = parsePublicDirectorySkills(await response.text());
-    return skills.length === 0 ? null : skills;
+    const all = parsePublicDirectorySkills(await response.text());
+    const skills = await onlyTrusted(all);
+    // When trending is mostly fakes, the all-time list replaces it.
+    const enough = directoryPath === "/trending" ? all.length / 10 : 0;
+    return skills.length > enough ? skills : null;
   } catch {
     return null;
   }
@@ -369,17 +373,14 @@ async function fetchPublicDirectorySkills(
             right.installs - left.installs ||
             left.name.localeCompare(right.name),
         );
-  const supported = ranked.filter(
-    (skill) => githubRepoForSource(skill.source) !== null,
-  );
   const start = page * perPage;
   return {
-    skills: supported.slice(start, start + perPage),
+    skills: ranked.slice(start, start + perPage),
     pagination: {
       page,
       perPage,
-      total: supported.length,
-      hasMore: start + perPage < supported.length,
+      total: ranked.length,
+      hasMore: start + perPage < ranked.length,
     },
     ranking: servedRanking,
   };
