@@ -1,11 +1,11 @@
 import { COMPUTER } from "@cloudroom/domain";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, readFileSync, rmSync, statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execPortableFile, findCliExecutable } from "@cloudroom/process-utils";
-import { claudeInstallerCommand, createBrowserOpener, NO_TERMINAL, readClaudeToken, screenText, spawnInTerminal } from "@cloudroom/process-utils/claude-token";
+import { claudeInstallerCommand, createBrowserOpener, NO_TERMINAL, readClaudeToken, screenText, spawnInTerminal, windowsInstallError, windowsInstallSize } from "@cloudroom/process-utils/claude-token";
 import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -21,23 +21,58 @@ const windows = process.platform === "win32";
 const here = windows ? "this PC" : `this ${COMPUTER}`;
 
 const INSTALL = claudeInstallerCommand();
+/** Windows: how much of Claude Code is downloaded, in MB. install.ps1 saves it in ~/.claude/downloads. */
+let installSize: number | null = null;
+function installDownload(): { done_mb: number; total_mb: number } | null {
+  if (!windows || installSize === null || installSize < 1e6) return null;
+  const folder = join(homedir(), ".claude", "downloads");
+  let done = 0;
+  try { for (const file of readdirSync(folder)) if (/^claude-.*\.exe$/.test(file)) done = Math.max(done, statSync(join(folder, file)).size); } catch { /* not started, or just installed */ }
+  const total_mb = Math.round(installSize / 1e6);
+  return done > 0 && total_mb > 0 ? { done_mb: Math.round(Math.min(done, installSize) / 1e6), total_mb } : null;
+}
+
+/** What a failed Windows install tells the user: why in plain English, and what to do next. Telemetry keeps the raw reason. */
+export function windowsInstallMessage(reason: string | null, freeBytes: number | null): string {
+  // The download is over 300 MB, and installing copies it.
+  if (freeBytes !== null && freeBytes < 1e9) return "Claude Code needs about 1 GB of free disk space. Free some up and try again, or use another agent for now.";
+  if (reason && /web page instead|unexpected content/.test(reason)) return "Anthropic's download page isn't available on your network or in your country. Use another agent for now.";
+  if (reason && /keeps dropping|took longer/.test(reason)) return "The Claude Code download didn't finish. Try again to pick up where it stopped, or use another agent for now.";
+  return `Claude Code could not be installed${reason ? `: ${reason.replace(/\.+$/, "")}` : ""}. Try again, or use another agent for now.`;
+}
+function freeDiskBytes(): number | null {
+  try { const disk = statfsSync(homedir()); return disk.bavail * disk.bsize; } catch { return null; }
+}
+
 let installing: Promise<string> | null = null;
 /** Installs Claude Code with Anthropic's official installer, which needs no terminal and puts it in ~/.local/bin. One install at a time. */
 function installClaude(deps: AppDeps): Promise<string> {
   const started = Date.now();
   installing ??= new Promise<string>((resolve, reject) => {
-    execFile(INSTALL.command, INSTALL.args, { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, _stdout, stderr) => {
+    const child = execFile(INSTALL.command, INSTALL.args, { timeout: INSTALL.timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
       const binary = claudeBinary();
-      const reason = stderr.trim().split("\n").at(-1) || (error?.killed ? "the download took longer than 10 minutes" : error?.message);
+      const limit = error?.killed ? `the download took longer than ${INSTALL.timeoutMs / 60_000} minutes` : null;
+      // PowerShell's own report starts with the error and ends in noise. `error.message` would repeat the whole script.
+      const reason = (windows
+        ? windowsInstallError(stdout) ?? limit ?? (stderr.trim().split("\n")[0]?.trim() || (error ? `the installer stopped early (${error.code ?? error.signal})` : null))
+        : stderr.trim().split("\n").at(-1) || limit || error?.message) || null;
       reportCliInstall("claude", "claude_connect", binary ? "ok" : "failed", Date.now() - started, binary ? null : reason);
       if (binary) {
         const hostId = resolvePrimaryHostId(deps);
         if (hostId) deps.hub.notifyHost(hostId, ["provider-cli-status-changed"]);
         return resolve(binary);
       }
-      reject(failed(`Claude Code could not be installed${reason ? `: ${reason}` : ""}. Run \`${INSTALL.display}\` in ${windows ? "PowerShell" : "Terminal"}, then try again.`));
+      reject(failed(windows
+        ? windowsInstallMessage(reason, freeDiskBytes())
+        : `Claude Code could not be installed${reason ? `: ${reason}` : ""}. Run \`${INSTALL.display}\` in Terminal, then try again.`));
     });
-  }).finally(() => { installing = null; });
+    let output = "";
+    if (windows) child.stdout?.on("data", (chunk) => {
+      output = (output + String(chunk)).slice(-4096);
+      const lastNewline = output.lastIndexOf("\n");
+      if (lastNewline !== -1) installSize = windowsInstallSize(output.slice(0, lastNewline)) ?? installSize;
+    });
+  }).finally(() => { installing = null; installSize = null; });
   return installing;
 }
 
@@ -376,7 +411,7 @@ export function withClaudeTokenRun<T extends { state: string; message: string | 
   const wait = installWait;
   if (wait && !wait.error) {
     wait.seenAt = Date.now();
-    return { ...status, state: "waiting", message: null, login_id: wait.id, verification_url: null, installing_since: wait.since };
+    return { ...status, state: "waiting", message: null, login_id: wait.id, verification_url: null, installing_since: wait.since, install_download: installDownload() };
   }
   if (wait) {
     if (status.state !== "connected") return { ...status, state: "error", message: wait.error };

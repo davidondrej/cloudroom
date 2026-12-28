@@ -47,7 +47,6 @@ export function cloudroomSystemPrompt(
     sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
     ownCore: kind === "cloud" && options.ownCore ? "on" : "",
     bugReports: settings.bugReportsEnabled ? "on" : "",
-    mac: process.platform === "win32" ? "" : "on",
     windows: process.platform === "win32" ? "on" : "",
     vps: options.vps ? "on" : "",
     director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",

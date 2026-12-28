@@ -318,6 +318,6 @@ class CloudroomService {
   retryHermes(threadId: string) { return this.messaging.retryHermes(threadId); }
 
   // Delivery engine
-  start() { this.delivery.start(); }
+  start() { this.delivery.start(); this.gpuApprovals.reopen(); }
   stop() { this.delivery.stop(); this.children.reports.clear(); }
 }

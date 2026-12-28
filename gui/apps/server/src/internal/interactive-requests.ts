@@ -117,31 +117,29 @@ export function buildChildThreadBlockerSummary(
   return `${summary}\n${nextStep}`;
 }
 
+/** Most requests are answered in seconds, so the parent hears only of one still open after this (docs/scopes/queue.md). */
+const CHILD_THREAD_NEEDS_ATTENTION_DELAY_MS = 30_000;
+
 function requestChildThreadNeedsAttentionNotification(
   deps: AppDeps,
   args: RequestChildThreadNeedsAttentionNotificationArgs,
 ): void {
-  const childThread = getThread(deps.db, args.childThreadId);
-  if (!childThread || !isParentNotifiableChildThread(childThread)) {
-    return;
-  }
-  const parentThreadId = childThread.parentThreadId;
-
   deferAfterResponse({
     config: deps.config,
-    context: {
-      childThreadId: childThread.id,
-      parentThreadId,
-    },
+    context: { childThreadId: args.childThreadId },
+    delayMs: CHILD_THREAD_NEEDS_ATTENTION_DELAY_MS,
     logger: deps.logger,
     name: "Child thread needs-attention notification",
-    work: () =>
-      queueChildThreadNeedsAttentionNotificationBestEffort(deps, {
+    work: async () => {
+      const childThread = getThread(deps.db, args.childThreadId);
+      if (!childThread || !isParentNotifiableChildThread(childThread)) return;
+      await queueChildThreadNeedsAttentionNotificationBestEffort(deps, {
         blockerSummary: args.blockerSummary,
         childThread,
         interactionId: args.interactionId,
-        parentThreadId,
-      }),
+        parentThreadId: childThread.parentThreadId,
+      });
+    },
   });
 }
 

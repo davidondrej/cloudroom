@@ -126,6 +126,7 @@ import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
 import { RepoSyncRow, repoSyncNote } from "./RepoSyncRow.js";
 import { SandboxResizeNotice, sandboxResize } from "./SandboxResizeNotice.js";
+import { CreditRefundNotice } from "./CreditRefundNotice.js";
 import {
   HermesLoginRow,
   hermesLoginRow,
@@ -1823,6 +1824,20 @@ function TimelineRowView({
     return (
       <NeverStopReturnRow
         toProvider={row.neverStopReturn.toProvider}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  if (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change" &&
+    row.creditRefund
+  ) {
+    return (
+      <CreditRefundNotice
+        refund={row.creditRefund}
+        createdAt={row.createdAt}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );

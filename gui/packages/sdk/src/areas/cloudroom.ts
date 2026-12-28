@@ -95,6 +95,8 @@ export interface CloudroomCodexAuth {
   user_code: string | null;
   /** Claude and Codex: when Cloudroom started installing the missing CLI for this sign-in, in ms since 1970. */
   installing_since?: number | null;
+  /** Claude on Windows: how much of that install is downloaded. */
+  install_download?: { done_mb: number; total_mb: number } | null;
 }
 
 export interface CloudroomGithubAuth extends CloudroomCodexAuth {

@@ -5,7 +5,9 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -22,6 +24,7 @@ import {
   getAcpProviderHealth,
   getAcpProviderInstallationRun,
   getAcpProviderInstallationStatus,
+  setBridgeTempDir,
   withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
 
@@ -436,12 +439,53 @@ exit 0
     },
   );
 
+  // #5667: agy loads `.agents/` hooks and MCP servers from its working folder up, outside any sandbox.
+  it.skipIf(process.platform === "win32")(
+    "runs agy's usage and plan probes only in the bridge's temp folder",
+    async () => {
+      const dir = await realpath(
+        await mkdtemp(path.join(tmpdir(), "bb-acp-agy-cwd-")),
+      );
+      try {
+        const bridge = await mkdtemp(path.join(dir, "bridge-"));
+        const runs = async (name: string, tempDir: string | null) => {
+          const command = path.join(dir, name);
+          await writeFile(
+            command,
+            `#!/bin/sh\necho "$1 $(pwd -P)" >> "${command}.log"\n[ "$1" = models ] && exit 0\n[ "$1" = acp ] || exit 0\nread _; read new; echo "$new" >> "${command}.log"\n`,
+            { mode: 0o755 },
+          );
+          // A fresh module, as a bridge starts: start() may not have handed over its temp folder.
+          vi.resetModules();
+          const fresh = await import("./provider-maintenance.js");
+          if (tempDir !== null) fresh.setBridgeTempDir(tempDir);
+          await fresh.ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command);
+          return (await readFile(`${command}.log`, "utf8")).trim().split("\n");
+        };
+        // `agy models` runs where the bridge runs; without the folder, nothing else starts.
+        const models = `models ${await realpath(process.cwd())}`;
+        expect(await runs("agy-none", null)).toEqual([models]);
+        const [modelsRun, status, acp, sessionNew] = await runs("agy", bridge);
+        expect(modelsRun).toBe(models);
+        expect(status!.replace(/agy-usage-[^/]+$/, "")).toBe(
+          `--settings ${bridge}/`,
+        );
+        expect(acp).toBe(`acp ${bridge}`);
+        expect(JSON.parse(sessionNew!).params.cwd).toBe(bridge);
+        expect(await readdir(bridge)).toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   // #3564: agy starts the user's MCP servers and leaves them running when it exits.
   it.skipIf(process.platform === "win32")(
     "ends the MCP servers agy's usage and tier probes started",
     async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-mcp-"));
       try {
+        setBridgeTempDir(dir);
         const command = path.join(dir, "agy");
         await writeFile(
           command,
@@ -487,6 +531,7 @@ read _
     async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-region-"));
       try {
+        setBridgeTempDir(dir);
         const readUsage = async (name: string, status: string | null) => {
           const command = path.join(dir, name);
           await writeFile(

@@ -1249,7 +1249,8 @@ class RecoveryTests(unittest.TestCase):
         why = "Cloudroom restarted while messages from other threads had waited over an hour, so they were not sent."
         self.assertEqual(expired, [("failed", why, True), ("failed", why, None)])
         sent = (self.repo / (self.native + ".requests")).read_text().splitlines()
-        self.assertEqual(sent, ["active", "relay_silent-k_queue", "relay_edit_queue", "own", "relay_new_queue"])
+        # The user's own message goes before what agents sent.
+        self.assertEqual(sent, ["active", "own", "relay_silent-k_queue", "relay_edit_queue", "relay_new_queue"])
 
     def test_a_restart_keeps_old_tells_for_a_manual_resume(self):
         # #3832: a thread whose start timed out waits for the user's resume; its queue, old tells too, stays as it was.
@@ -1481,8 +1482,9 @@ class RecoveryTests(unittest.TestCase):
         report("n_kid", "thr_kid"); report("n_one_2", "thr_one"); report("n_other", "thr_other")
         relay({"request_id": "fwd_2", "action": "tell", "text": "more"}, "thr_two"); report("n_three", "thr_three")
         # Each thread's newer message queues behind its own older one; another's, or one behind a `--mode queue` tell,
-        # still joins the running turn.
-        self.assertEqual(self.status()["queue"], ["help", "n_one", "fwd", "later_queue", "n_kid", "n_one_2", "fwd_2"])
+        # still joins the running turn. A report right behind another report joins that one.
+        self.assertEqual(self.status()["queue"], ["help", "n_one", "fwd", "later_queue", "n_kid", "fwd_2"])
+        self.assertEqual(self.status()["receipts"]["n_one_2"]["input"]["target_request_id"], "n_kid")
         for key in ["n_other", "n_three"]:
             self.assertEqual(self.status()["receipts"][key + "_steer"]["state"], "completed", key)
 

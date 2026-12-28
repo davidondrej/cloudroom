@@ -18,6 +18,16 @@ export interface SettledExecutionUpdate {
 }
 
 const threadSendQueues = new Map<string, Promise<unknown>>();
+/** Submits and Stops in one order (a counter, not the clock, so neither can tie). */
+let sendOrder = 0;
+const threadStops = new Map<string, number>();
+
+/** A Stop for `threadId`: its sends submitted before it that haven't started fail instead of going out after it.
+ *  Only the phone web app's in-page server calls it (src/cloud/cloud-server.ts, Mac off), where a send can wait for
+ *  its sandbox; nothing on desktop does. */
+export function noteStop(threadId: string): void {
+  threadStops.set(threadId, ++sendOrder);
+}
 
 export function resolveThreadSidebarProject(
   queryClient: QueryClient,
@@ -134,6 +144,7 @@ export function enqueueThreadSend<T>(
 ): Promise<T> {
   // Capture the active switch and Stop timestamp at submit time so queued sends also abort on failure or Stop.
   const submitTime = Date.now();
+  const submitted = ++sendOrder;
   const waitedOn = new Set<unknown>(
     pendingExecutionMutations(queryClient, threadId),
   );
@@ -156,6 +167,8 @@ export function enqueueThreadSend<T>(
         }
         await waitForThreadExecutionSave(queryClient, threadId);
       }
+      if ((threadStops.get(threadId) ?? 0) > submitted)
+        throw new Error("Not sent: you stopped the agent.");
       return task(
         latestExecutionUpdateForWait(
           queryClient,

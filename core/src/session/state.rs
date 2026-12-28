@@ -663,7 +663,8 @@ impl Local {
         match record.kind.as_str() {
             "receipt" => {
                 let receipt = serde_json::from_value::<Receipt>(record.data.clone())?;
-                if receipt.command == "prompt" {
+                // A report that joined a waiting one is an `edit`.
+                if matches!(receipt.command.as_str(), "prompt" | "edit") {
                     session.pending_notices.remove(&receipt.request_id);
                 } else if receipt.command == "steer"
                     && receipt.state == "completed"

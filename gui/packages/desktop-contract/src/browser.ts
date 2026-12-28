@@ -1,7 +1,6 @@
 import { z } from "zod";
 import {
   desktopBrowserImportSelectionSchema,
-  desktopBrowserProfileSchema,
   type DesktopBrowserImportOutcome,
   type DesktopBrowserImportSource,
 } from "@cloudroom/host-daemon-contract";
@@ -274,7 +273,8 @@ export type RoomDesktopBrowserUnsubscribe = () => void;
 
 export const roomDesktopBrowserImportCookiesRequestSchema =
   desktopBrowserImportSelectionSchema
-    .extend({ profile: desktopBrowserProfileSchema })
+    // Never an agent profile: agents must not get the user's own logins.
+    .extend({ profile: z.object({ kind: z.literal("personal") }) })
     .strict();
 export type RoomDesktopBrowserImportCookiesRequest = z.infer<
   typeof roomDesktopBrowserImportCookiesRequestSchema

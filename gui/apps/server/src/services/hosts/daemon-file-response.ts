@@ -152,6 +152,7 @@ export async function serveDaemonFileContent(
     ifNoneMatch?: string | undefined;
     path: string;
     rootPath?: string;
+    pinnedRoot?: boolean;
   },
   toResponse: (payload: DaemonFileReadResult) => Response,
   opts?: { directLocal?: LocalFileStreamOptions },
@@ -173,6 +174,7 @@ export async function serveDaemonFileContent(
     path: req.path,
     type: "host.read_file" as const,
     ...(req.rootPath !== undefined ? { rootPath: req.rootPath } : {}),
+    ...(req.pinnedRoot === true ? { pinnedRoot: true as const } : {}),
     ...(ifNoneMatch !== undefined ? { ifNoneMatch } : {}),
   };
 

@@ -339,15 +339,6 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
             .filter(|text| !text.is_empty())
     }
     .map(|text| format!("{:016x}", fnv(&text)));
-    let from_parent = |input: &Value| {
-        input["from_parent"] == true
-            || (input["sender_thread_id"].as_str()).is_some_and(|t| Some(t) == s.parent_thread())
-    };
-    let steered = |x: &Receipt| {
-        x.command == "steer"
-            && x.input["target_request_id"] == r.request_id.as_str()
-            && from_parent(&x.input)
-    };
     let ended_at = |x: &Receipt| x.input["ended"].as_u64();
     let same_crash = || {
         ended_at(r).is_some_and(|at| {
@@ -359,7 +350,7 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
             })
         })
     };
-    let asked = from_parent(&r.input) || s.receipts.values().any(steered);
+    let asked = asked(s, r);
     // Each restart that didn't send messages says so (#3832), even after the same notice.
     let repeat = key.is_some()
         && key == s.told_reply
@@ -371,6 +362,44 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
             !asked
         };
     (!repeat).then(|| json!(key))
+}
+
+/// Whether a message from its parent started or steered the turn `r`.
+fn asked(s: &Session, r: &Receipt) -> bool {
+    let from_parent = |input: &Value| {
+        input["from_parent"] == true
+            || (input["sender_thread_id"].as_str()).is_some_and(|t| Some(t) == s.parent_thread())
+    };
+    from_parent(&r.input)
+        || s.receipts.values().any(|x| {
+            x.command == "steer"
+                && x.input["target_request_id"] == r.request_id.as_str()
+                && from_parent(&x.input)
+        })
+}
+
+/// How long a child's report waits for its parent's other children, so one turn reads them all (docs/scopes/queue.md).
+const OTHERS_MS: u64 = 2 * 60_000;
+
+/// A report's `wait_until`: when it goes even if other children still work. One that answers its parent goes now.
+pub(super) fn wait_until(asked: bool) -> u64 {
+    if asked { 0 } else { now_ms() + OTHERS_MS }
+}
+
+/// The steer that gives a waiting report to the turn its parent runs (`wait_for_reports`).
+pub(super) fn join_id(report: &str) -> String {
+    format!("{report}_join")
+}
+
+/// When a child's report in its parent's queue may start a turn at the latest: it waits while other children work or
+/// owe theirs. None when it may go now, and for anything else. One a turn is just taking waits for that to settle.
+pub(super) fn report_due(local: &Local, id: &str, request: &str) -> Option<u64> {
+    let p = &local.sessions[id];
+    let until = p.prompts.get(request)?.input["wait_until"].as_u64()?;
+    if (p.receipts.get(&join_id(request))).is_some_and(|s| s.state == "accepted") {
+        return Some(u64::MAX);
+    }
+    (until > now_ms() && (shared_work(local, id) || remote_running(local, id))).then_some(until)
 }
 
 /// FNV-1a: a short stable key for a long string.
@@ -753,7 +782,85 @@ pub(super) fn shared_work(local: &Local, id: &str) -> bool {
     })
 }
 
+/// Whether a child in a sandbox of its own still works, as far as its parent heard.
+fn remote_running(local: &Local, id: &str) -> bool {
+    family(local, id).any(|c| {
+        c.child_states.iter().any(|(child, state)| {
+            matches!(state.as_str(), "starting" | "running")
+                && c.parent_thread() != Some(child.as_str())
+        })
+    })
+}
+
 impl Manager {
+    /// Starts the turn for the reports that wait in an idle thread's queue once they may go (`report_due`). When
+    /// another turn starts first, say on the user's message, they join it, as a report that comes in meanwhile does.
+    pub(super) fn wait_for_reports(self: &Arc<Self>, local: &Local, id: &str) {
+        let mut changed = local.changed.subscribe();
+        let (manager, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            loop {
+                let due = {
+                    let mut local = manager.local.lock().unwrap();
+                    changed.borrow_and_update();
+                    let Some(s) = local.sessions.get(&id) else {
+                        return;
+                    };
+                    if manager.is_stopping()
+                        || s.archived
+                        || s.queue_paused
+                        || s.storage_paused
+                        || s.close_request.is_some()
+                    {
+                        return;
+                    }
+                    let due = |r: &str| report_due(&local, &id, r);
+                    if s.state == SessionState::Idle
+                        && s.next_queued(None, |r| due(r).is_some()).is_some()
+                    {
+                        return manager.advance(&mut local, &id, false);
+                    }
+                    let waiting = (s.queue.iter())
+                        .filter(|r| s.current_request.as_ref() != Some(*r))
+                        .filter_map(|r| Some((r.clone(), due(r)?)));
+                    let Some((report, due)) = waiting.min_by_key(|(_, due)| *due) else {
+                        return;
+                    };
+                    if s.state == SessionState::Running
+                        && due != u64::MAX
+                        && let (Some(target), Some(handle)) =
+                            (s.current_request.clone(), s.handle.clone())
+                    {
+                        if s.capabilities["steer"] == false {
+                            return;
+                        }
+                        let steer = Receipt {
+                            request_id: join_id(&report),
+                            command: "steer".into(),
+                            input: json!({"text":prompt::text(&s.prompts[&report].input),"target_request_id":target,"joins":report}),
+                            state: "accepted".into(),
+                            model: None,
+                            provider: None,
+                            workspace: None,
+                            error: None,
+                        };
+                        if s.receipts.contains_key(&steer.request_id)
+                            || local.append(&id, "receipt", json!(steer), None).is_err()
+                        {
+                            return;
+                        }
+                        (manager.clone()).steer(id.clone(), steer.request_id, target, handle);
+                        continue;
+                    }
+                    due
+                };
+                if !changed_or_due(&mut changed, Some(due)).await {
+                    return;
+                }
+            }
+        });
+    }
+
     /// Only an idle thread with a held prompt watches for child changes. The website knows
     /// about grandchildren and turns started from another device. A missing answer never
     /// releases the prompt. A report normally wakes us before the fallback check.
@@ -792,12 +899,7 @@ impl Manager {
                     let remote = manager.history.api.is_some()
                         && (s.parent_session.is_none()
                             || family(&local, &id).any(|c| !c.started.is_empty()));
-                    let waiting = family(&local, &id).any(|c| {
-                        c.child_states.iter().any(|(child, state)| {
-                            matches!(state.as_str(), "starting" | "running")
-                                && c.parent_thread() != Some(child.as_str())
-                        })
-                    });
+                    let waiting = remote_running(&local, &id);
                     let version = family_version(&local, &id);
                     let blocked = shared_work(&local, &id);
                     let recent = Instant::now() < due && (waiting || checked == Some(version));
@@ -1795,6 +1897,7 @@ impl Manager {
                             // One whose steer fell through repeats only that steer's reply, so it still queues (#1579).
                             report_key(c, r).or_else(|| (!steer).then(|| json!(c.told_reply))),
                             r.input["background"] == true,
+                            wait_until(asked(c, r)),
                         )),
                         None if (c.close_request.is_some() || c.state == SessionState::Closed)
                             && !steering(p, c) =>
@@ -1815,6 +1918,7 @@ impl Manager {
                     target,
                     key,
                     background,
+                    until,
                 )) = due
                 {
                     // A repeat of what the parent last got is marked reported, unsent (#1395).
@@ -1841,7 +1945,12 @@ impl Manager {
                             )
                             .is_ok()
                     }) || manager
-                        .command(&parent, queued, "prompt", json!({"text":text}))
+                        .command(
+                            &parent,
+                            queued,
+                            "prompt",
+                            json!({"text":text,"wait_until":until}),
+                        )
                         .is_ok()
                     {
                         // Not `request_id`: a steer lost later still falls back to the queue (#1579).

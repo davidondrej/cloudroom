@@ -150,7 +150,8 @@ export function summarizeProviderCliInstall(
     .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "")
     .split("\n")
     .map((line) => line.trim())
-    .filter(Boolean)
+    // PowerShell ends an error with where it happened (`+ ~~~`, `+ CategoryInfo`), which would push out the error itself.
+    .filter((line) => line && !/^(?:\+|At line:\d)/.test(line))
     .slice(-3)
     .join(" ")
     .slice(-300);

@@ -1102,8 +1102,20 @@ function normalizeAntigravityUsage(
   };
 }
 
+/** The bridge's own temp folder in its data folder, set at start (bridge.ts). The usage and plan probes run agy there:
+ *  agy runs outside any sandbox and loads `.agents/` hooks and MCP servers from its working folder up to the repository
+ *  root, so never in the OS temp folder, which sandboxed agents and other Linux accounts can write (#5667). */
+let bridgeTempDir: string | null = null;
+export function setBridgeTempDir(dir: string): void {
+  bridgeTempDir = dir;
+}
+
 const probeAntigravityStatus = (command: string) =>
-  serializeAntigravityProbe(() => readAntigravityStatus(command));
+  serializeAntigravityProbe(() =>
+    bridgeTempDir === null
+      ? Promise.reject(new Error("The provider bridge has no temp folder."))
+      : readAntigravityStatus(command, bridgeTempDir),
+  );
 
 const antigravityAcpTierSchema = z.object({
   id: z.number().optional(),
@@ -1137,8 +1149,10 @@ async function probeAntigravityTier(
   const tier = await serializeAntigravityProbe(
     () =>
       new Promise<string | null>((resolve) => {
+        const cwd = bridgeTempDir;
+        if (cwd === null) return resolve(null);
         const child = spawn(command, ["acp"], {
-          cwd: os.tmpdir(),
+          cwd,
           env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
           stdio: ["pipe", "pipe", "ignore"],
           windowsHide: true,
@@ -1198,7 +1212,7 @@ async function probeAntigravityTier(
             jsonrpc: "2.0",
             id: 2,
             method: "session/new",
-            params: { cwd: os.tmpdir(), mcpServers: [] },
+            params: { cwd, mcpServers: [] },
           })}\n`,
         );
       }),

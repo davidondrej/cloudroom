@@ -1808,7 +1808,11 @@ export function ModelReasoningPicker({
                                 qualifier={option.routeProviderId}
                                 parameterCount={uncensored ? undefined : option.parameterCount}
                                 isNew={newUntil !== null && badgeNow < newUntil}
-                                modelInfo={cloudroom ? undefined : option.modelInfo}
+                                modelInfo={
+                                  cloudroom && option.modelInfo?.zeroDataRetention !== false
+                                    ? undefined
+                                    : option.modelInfo
+                                }
                                 local={local}
                                 selected={isSelected}
                                 locked={locked}

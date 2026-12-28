@@ -1,4 +1,7 @@
-import { PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES } from "@cloudroom/domain";
+import {
+  PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
+  USER_ONLY_INTERACTION_PLUGINS,
+} from "@cloudroom/domain";
 import {
   publicApiRoutes,
   typedRoutes,
@@ -14,18 +17,6 @@ import type { AppDeps } from "../../types.js";
 const INTERACTION_ID_SCHEMA = z
   .string()
   .regex(/^pint_[23456789abcdefghijkmnpqrstuvwxyz]{10}$/);
-
-/**
- * High-trust plugin cards (GPU spend per ADR 0331, DeepAPI spend, computer-use approvals, and
- * Connect Mac-command host picker per #232) require a verified desktop human
- * click or signed-in Connect phone session, never a remote machine or forged call.
- */
-const USER_ONLY_INTERACTION_PLUGINS: ReadonlySet<string> = new Set([
-  "gpu",
-  "computer-use",
-  "connect",
-  "accounts",
-]);
 
 function validateInteractionId(raw: string): string {
   const checked = INTERACTION_ID_SCHEMA.safeParse(raw);

@@ -134,7 +134,7 @@ export function matchErrorRecovery(
   if (UNCENSORED_PAYWALL_RE.test(text)) {
     return {
       kind: "uncensored-paywall",
-      title: "Uncensored requires a paid plan or $10 in credits",
+      title: "Uncensored requires a paid plan or credits",
       pinnedProvider: "uncensored",
       hideUncensored: true,
     };

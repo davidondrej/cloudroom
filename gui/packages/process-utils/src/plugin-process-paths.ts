@@ -197,6 +197,12 @@ export const CACHE_DIR_NAME = "cache";
 export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
 export const SEARCH_INDEX_DIR_NAME = "search";
 export const PI_BRIDGE_SESSIONS_DIR_NAME = "pi-bridge-sessions";
+/**
+ * `<dataDir>/worktree-notes`: parked Local worktrees' `private/` notes and
+ * own ignored files (such as `.env` files). Owner-only and on the list below,
+ * so sandboxed agents can't read another thread's parked secrets.
+ */
+export const WORKTREE_NOTES_DIR_NAME = "worktree-notes";
 
 // A Pi-based provider's Pi home, in its bridge's data folder
 // (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
@@ -215,6 +221,7 @@ export const CALLER_PROOF_DIR_NAME = "caller-proofs";
 // Listed folders that something writes while agents run.
 const PRIVATE_DATA_DIRS = [
   DATA_TEMP_DIR_NAME,
+  WORKTREE_NOTES_DIR_NAME,
   THREAD_HISTORY_DIR_NAME,
   CACHE_DIR_NAME,
   SEARCH_INDEX_DIR_NAME,
@@ -384,6 +391,7 @@ export function privateDataPaths(dataDir: string | undefined): string[] {
   const guarded = [
     join(root, CALLER_PROOF_DIR_NAME),
     join(root, DATA_TEMP_DIR_NAME),
+    join(root, WORKTREE_NOTES_DIR_NAME),
   ];
   return paths.filter(
     (path) =>

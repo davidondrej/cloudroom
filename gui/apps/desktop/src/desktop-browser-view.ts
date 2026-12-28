@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, renameSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, readdirSync, renameSync, statSync } from "node:fs";
+import { rm, utimes } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
 import {
@@ -10,6 +10,7 @@ import {
   WebContentsView,
   session,
   type BrowserWindowConstructorOptions,
+  type Cookie,
   type FilesystemPermissionRequest,
   type NativeImage,
   type RestoreOptions,
@@ -39,6 +40,7 @@ import {
   type RoomDesktopBrowserViewBounds,
 } from "@cloudroom/desktop-contract";
 import type { AppShortcutInput } from "@cloudroom/domain";
+import { SAVED_BROWSER_PROFILE_PREFIX } from "@cloudroom/host-daemon-contract";
 import type { DesktopBrowserShortcut } from "./desktop-browser-shortcuts.js";
 import {
   ROOM_DESKTOP_BROWSER_FIND_RESULT_CHANNEL,
@@ -150,6 +152,10 @@ const LEGACY_BROWSER_PARTITION_DIR = "bb-browser";
 const ROOM_BROWSER_PARTITION_DIR = "room-browser";
 const AUTOMATION_PARTITION_PREFIX = "room-browser-auto-";
 const LEGACY_AUTOMATION_PARTITION_PREFIX = "bb-browser-automation-";
+/** One per project. Keeps its logins until nobody used it for 90 days. */
+const SAVED_PARTITION_PREFIX = "room-agent-";
+const SAVED_PARTITION_IDLE_MS = 90 * 86_400_000;
+const SESSION_COOKIE_KEEP_S = 30 * 86_400;
 
 const ERR_ABORTED = -3;
 
@@ -241,7 +247,7 @@ export interface CreateDesktopBrowserViewManagerArgs {
   focusHostWebContents: (hostWebContentsId: number) => void;
   isLiteMode?: () => boolean;
   partition?: string;
-  /** Electron's sessionData path; when set, automation partitions left by earlier runs are deleted. */
+  /** Electron's sessionData path; when set, temporary automation partitions left by earlier runs are deleted. */
   sessionDataPath?: string;
 }
 
@@ -332,7 +338,46 @@ export interface DesktopBrowserViewManager {
   endWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   prepareWindowReload(hostWindow: DesktopBrowserHostWindow): void;
   releaseWindow(hostWebContentsId: number): void;
-  destroyAll(): void;
+  /** Settles once every saved login is on disk. */
+  destroyAll(): Promise<void>;
+}
+
+/**
+ * Writes a profile's logins to disk. A cookie without an expiry ends with the app, so it gets 30 days.
+ * A tab opened meanwhile could change a cookie between the read and the write, so its own close saves instead.
+ */
+async function saveLogins(
+  browserSession: Session,
+  inUse: () => boolean,
+): Promise<void> {
+  const cookies = await browserSession.cookies.get({});
+  if (inUse()) return;
+  // A cookie listed twice also belongs to a page embedded in another site, and Electron doesn't say which is which.
+  // Writing either back could replace the real login.
+  const id = ({ name, domain, path }: Cookie) => `${name};${domain};${path}`;
+  const ids = cookies.map(id);
+  await Promise.allSettled(
+    cookies
+      .filter(
+        (cookie) =>
+          cookie.session &&
+          ids.indexOf(id(cookie)) === ids.lastIndexOf(id(cookie)),
+      )
+      .map(({ domain = "", hostOnly, ...cookie }) =>
+        browserSession.cookies.set({
+          ...cookie,
+          ...(hostOnly ? {} : { domain }),
+          url: `${cookie.secure ? "https" : "http"}://${domain.replace(/^\./u, "")}${cookie.path ?? "/"}`,
+          expirationDate: Date.now() / 1000 + SESSION_COOKIE_KEEP_S,
+        }),
+      ),
+  );
+  browserSession.flushStorageData();
+  await browserSession.cookies.flushStore();
+  // Marks it as used, for the 90-day cleanup.
+  const now = new Date();
+  if (browserSession.storagePath)
+    await utimes(browserSession.storagePath, now, now);
 }
 
 function jpegDataUrl(image: NativeImage, quality: number): string {
@@ -488,7 +533,8 @@ export function createDesktopBrowserViewManager(
   const popupWindows = new Set<BrowserWindow>();
   const resizingHostIds = new Set<number>();
   const hardenedSessions = new Map<string, Session>();
-  // Automation profile ids are random per created tab and never stored, so a partition can't be
+  let loginsSaved: Promise<void> = Promise.resolve();
+  // A temporary automation profile's id is random and never stored, so its partition can't be
   // reopened once its last tab closes or the app restarts. Listed before this run makes any (#1672).
   if (args.sessionDataPath !== undefined) {
     const root = join(args.sessionDataPath, "Partitions");
@@ -504,7 +550,10 @@ export function createDesktopBrowserViewManager(
       stale = readdirSync(root).filter(
         (name) =>
           name.startsWith(AUTOMATION_PARTITION_PREFIX) ||
-          name.startsWith(LEGACY_AUTOMATION_PARTITION_PREFIX),
+          name.startsWith(LEGACY_AUTOMATION_PARTITION_PREFIX) ||
+          (name.startsWith(SAVED_PARTITION_PREFIX) &&
+            Date.now() - statSync(join(root, name)).mtimeMs >
+              SAVED_PARTITION_IDLE_MS),
       );
     } catch {}
     void (async () => {
@@ -616,10 +665,12 @@ export function createDesktopBrowserViewManager(
   }
 
   function partitionForProfile(profile: DesktopBrowserTabProfile): string {
+    if (profile.kind === "personal") return partition;
+    const prefix = profile.id.startsWith(SAVED_BROWSER_PROFILE_PREFIX)
+      ? SAVED_PARTITION_PREFIX
+      : AUTOMATION_PARTITION_PREFIX;
     // 16 hex chars: Windows IndexedDB fails past 260-char paths, and long preview hostnames already use most of them (#1843).
-    return profile.kind === "personal"
-      ? partition
-      : `persist:${AUTOMATION_PARTITION_PREFIX}${createHash("sha256").update(profile.id).digest("hex").slice(0, 16)}`;
+    return `persist:${prefix}${createHash("sha256").update(profile.id).digest("hex").slice(0, 16)}`;
   }
 
   function ensureHardenedSession(tabPartition: string): Session {
@@ -1021,18 +1072,23 @@ export function createDesktopBrowserViewManager(
       entry.webContents.close();
     }
     const browserSession = hardenedSessions.get(entry.partition);
+    const inUse = () =>
+      [...entries.values()].some(
+        (other) => other.partition === entry.partition,
+      );
     if (
       entry.profile.kind === "automation" &&
       browserSession !== undefined &&
-      ![...entries.values()].some(
-        (other) => other.partition === entry.partition,
-      )
+      !inUse()
     ) {
-      // Its last tab is gone, so nothing can reopen it: free its disk now (#1672).
-      void Promise.all([
-        browserSession.clearCache(),
-        browserSession.clearStorageData(),
-      ]).catch(() => {});
+      // Its last tab is gone: free its disk now (#1672), but keep a project's logins.
+      void browserSession.clearCache().catch(() => {});
+      if (entry.partition.startsWith(`persist:${SAVED_PARTITION_PREFIX}`)) {
+        const saved = saveLogins(browserSession, inUse).catch(() => {});
+        loginsSaved = loginsSaved.then(() => saved);
+      } else {
+        void browserSession.clearStorageData().catch(() => {});
+      }
     }
     notifyAutomationTabs();
   }
@@ -1500,6 +1556,7 @@ export function createDesktopBrowserViewManager(
       for (const [key, entry] of [...entries.entries()]) {
         disposeEntry(key, entry);
       }
+      return loginsSaved;
     },
   };
 }

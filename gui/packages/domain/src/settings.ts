@@ -4,7 +4,7 @@ import {
   resolvedCodeThemeSchema,
 } from "./code-colors.js";
 import { isValidGitBranchName } from "./git-state.js";
-import { NEVER_STOP_DEFAULT_MODEL } from "./model-levels.js";
+import { NEVER_STOP_DEFAULT_MODEL, currentModel } from "./model-levels.js";
 import { flag, nonEmpty, num, positive, text } from "./shapes.js";
 import { completedTurnDisplaySchema } from "./thread-basics.js";
 
@@ -82,7 +82,7 @@ export const appSettingsSchema = z.strictObject({
   codexContextWindow: codexContextWindow.default(null),
   /** Moves threads to Cloudroom Agent when a plan limit hits. */
   neverStopEnabled: flag.default(false),
-  neverStopModel: nonEmpty.default(NEVER_STOP_DEFAULT_MODEL),
+  neverStopModel: nonEmpty.transform(currentModel).default(NEVER_STOP_DEFAULT_MODEL),
   /** Moves them back once the limit resets. */
   neverStopAutoReturn: flag.default(true),
   providerAutoUpdate: z.array(nonEmpty).default([]),

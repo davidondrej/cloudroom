@@ -17,9 +17,11 @@ import { appQueryClient } from "@/lib/net/app-query";
 import { getAppSurface } from "@/lib/shell/surface";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { formatRelativeTime } from "@/lib/threads/time";
+import { noteStop } from "@/hooks/mutations/thread-send-queue";
 import { wsManager } from "@/lib/net/socket";
 import {
   cloudApi,
+  patient,
   type CloudUncensoredCatalog,
   CloudError,
   SignedOutError,
@@ -433,6 +435,10 @@ class CloudThread {
   private announceTimer: ReturnType<typeof setTimeout> | undefined;
   private outbox: Outgoing[] = [];
   private started = 0;
+  /** Sends currently waiting for this sandbox. `stops` and `stopGate` end that wait immediately on Stop. */
+  private holding = 0;
+  private stops = 0;
+  private stopGate = new AbortController();
 
   constructor(
     readonly id: string,
@@ -452,6 +458,7 @@ class CloudThread {
     requestId: string | undefined,
     surface?: string,
     attachments?: readonly CloudAttachmentRef[],
+    stops = this.stops,
   ) {
     const content = queuedPromptContent(text, attachments);
     const outgoing: Outgoing | null =
@@ -464,15 +471,46 @@ class CloudThread {
             after: this.events.promptLog.length,
           }
         : null;
-    await cloudApi.send(
-      this.id,
-      text,
-      requestId,
-      surface,
-      attachments,
-      // An older Core doesn't keep a picked speed, so each message carries it.
-      this.events.speed || undefined,
-    );
+    // Stop arrived while this send was preparing (e.g., checking Mac status or uploading attachments).
+    if (this.stops !== stops)
+      throw new Error("Not sent: you stopped the agent.");
+    // The composer's sends wait for each other; another (a thread menu's) must not overtake one that waits.
+    if (this.holding > 0)
+      throw new CloudError("An earlier message is still waiting for its sandbox. Try again in a moment.", 409, "send_held");
+    // A sandbox busy waking for an earlier message (or held by its server) refuses for a moment: asked again, not
+    // failed. Only here, on a thread this account already has: another account would get a 404, which isn't retried.
+    // A Stop ends the wait immediately: the message comes back as not sent, so it can't restart the agent.
+    const stopSignal = this.stopGate.signal;
+    let held = false;
+    try {
+      await patient(
+        () =>
+          cloudApi.send(
+            this.id,
+            text,
+            requestId,
+            surface,
+            attachments,
+            // An older Core doesn't keep a picked speed, so each message carries it.
+            this.events.speed || undefined,
+          ),
+        {
+          waiting: () => {
+            held = true;
+            this.holding += 1;
+          },
+          still: () => this.stops === stops,
+          signal: stopSignal,
+        },
+      );
+      // A Stop arrived while an attempt was already in flight (when the sandbox may still have been waking, so that
+      // Stop was a no-op). Now that this send woke the sandbox and resumed the agent, stop it before returning.
+      if (this.stops !== stops) {
+        await cloudApi.stop(this.id).catch(() => undefined);
+      }
+    } finally {
+      if (held) this.holding -= 1;
+    }
     setCloudThreadAwake(this.id, true);
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
     if (this.historyLoaded) {
@@ -651,6 +689,17 @@ class CloudThread {
   keepFollowing() {
     this.wakingUntil = Date.now() + WAKE_MS;
     this.wakeDelay = 2000;
+  }
+
+  get stopCount() {
+    return this.stops;
+  }
+
+  /** Stop: any send waiting for its sandbox ends immediately and isn't asked again. */
+  stopped() {
+    this.stops += 1;
+    this.stopGate.abort();
+    this.stopGate = new AbortController();
   }
 
   listenIfLoaded() {
@@ -1031,6 +1080,16 @@ class CloudServer {
         return this.cloudThreadGet(cloudThread[1], cloudThread[2] ?? "");
       return (await this.copy(request, SAVED_TIMEOUT_MS)) ?? needsMac();
     }
+    // Stop: this thread's sends submitted before it and still queued behind a held one (thread-send-queue.ts) fail
+    // instead of going out after it; then the held one ends. Noted first, so a queued one can't start in between.
+    if (thread && thread[2] === "/stop") {
+      noteStop(thread[1]);
+      this.thread(thread[1]).stopped();
+    }
+    const sendStops =
+      thread && thread[2] === "/send"
+        ? (this.threads.get(thread[1])?.stopCount ?? 0)
+        : undefined;
     const onMac =
       thread &&
       [
@@ -1061,6 +1120,7 @@ class CloudServer {
         requestId,
         await this.usageSurface(),
         uploaded,
+        sendStops,
       );
       this.markRead(thread[1], Date.now());
       return json(
@@ -1974,17 +2034,24 @@ class CloudServer {
       (sidebar?.projects ?? []).map((project) => [project.id, keep(project)]),
     );
     // Merge synced Cloudroom projects so fresh Mac-off phones see every project even without a Mac cache.
+    // Another computer's copy of a project goes under the one shown: the Mac's own when it's saved, else the listed one.
+    const savedCopy = new Map(
+      syncedProjects
+        .filter((synced) => projects.has(synced.project_id))
+        .map((synced) => [synced.copy_of ?? synced.project_id, synced.project_id]),
+    );
+    const homes = new Map<string, Project>();
     for (const synced of syncedProjects) {
       if (synced.project_id === personal.id) continue;
-      const existing = projects.get(synced.project_id);
-      if (!existing) {
-        projects.set(
-          synced.project_id,
-          newProject(synced.project_id, synced.name, synced),
-        );
-      } else if (!existing.gitRemoteUrl && synced.repository) {
-        existing.gitRemoteUrl = synced.repository;
+      const listed = synced.copy_of ?? synced.project_id;
+      let home = projects.get(synced.project_id) ?? projects.get(savedCopy.get(listed) ?? listed);
+      if (!home) {
+        home = newProject(listed, synced.name, synced);
+        projects.set(listed, home);
+      } else if (!home.gitRemoteUrl && synced.repository) {
+        home.gitRemoteUrl = synced.repository;
       }
+      homes.set(synced.project_id, home);
     }
     const known = new Set(
       [personal, ...projects.values()].flatMap((project) =>
@@ -2011,7 +2078,7 @@ class CloudServer {
       let project =
         projectId === null || projectId === personal.id
           ? personal
-          : projects.get(projectId);
+          : (projects.get(projectId) ?? homes.get(projectId));
       if (!project) {
         project = newProject(projectId, thread.project_name);
         projects.set(projectId!, project);

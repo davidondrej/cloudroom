@@ -6,12 +6,19 @@ import {
 } from "@cloudroom/server-contract";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import {
   createDaemonFileContentResponse,
+  remapDaemonFileRouteError,
   serveDaemonFileContent,
   type DaemonFileReadResult,
 } from "../../services/hosts/daemon-file-response.js";
+import {
+  isColocatedPrimaryHost,
+  resolveLocalReadRoot,
+} from "../../services/hosts/local-file-stream.js";
+import { callHostRetryableOnlineRpc } from "../../services/hosts/online-rpc.js";
 import { requirePublicThreadEnvironment } from "../../services/lib/entity-lookup.js";
 import type { AppDeps } from "../../types.js";
 
@@ -138,7 +145,10 @@ export function registerFilePreviewRoutes(
     );
   });
 
-  router.post(publicApiRoutes.files.createPreview, (context, payload) => {
+  // The lease's folder is the real path of the one the user opened, resolved once now. Its reads take any local
+  // caller and run outside every sandbox, in a folder an agent can write, so a link swapped in above it later must not
+  // move it (pinnedRoot below; docs/scopes/security.md).
+  router.post(publicApiRoutes.files.createPreview, async (context, payload) => {
     const hostId = resolveHostId(payload.hostId);
     if (!isAbsoluteAnyPlatform(payload.rootPath)) {
       throw new ApiError(
@@ -148,12 +158,17 @@ export function registerFilePreviewRoutes(
         false,
       );
     }
+    const rootPath = isColocatedPrimaryHost(deps, hostId)
+      ? await resolveLocalReadRoot(payload.rootPath, payload.rootPath)
+      : (
+          await callHostRetryableOnlineRpc(deps, {
+            command: { type: "host.real_folder", path: payload.rootPath },
+            hostId,
+            timeoutMs: COMMAND_TIMEOUT_MS,
+          }).catch(remapDaemonFileRouteError)
+        ).path;
     return context.json(
-      leases.create({
-        hostId,
-        rootPath: payload.rootPath,
-        ttlMs: payload.ttlMs,
-      }),
+      leases.create({ hostId, rootPath, ttlMs: payload.ttlMs }),
     );
   });
 
@@ -180,6 +195,7 @@ export function registerFilePreviewRoutes(
         hostId: lease.hostId,
         path: joined,
         rootPath: lease.rootPath,
+        pinnedRoot: true,
         ...(!htmlRequested ? { ifNoneMatch } : {}),
       },
       (result) => {

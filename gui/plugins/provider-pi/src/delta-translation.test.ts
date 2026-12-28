@@ -214,6 +214,34 @@ describe("pi delta translation equivalence", () => {
     ]);
   });
 
+  it("handles deeply nested unknown RPC params without a stack overflow", () => {
+    const harness = createHarness();
+    let params: unknown = null;
+    for (let depth = 0; depth < 10_000; depth += 1) {
+      params = { nested: params };
+    }
+
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "future/method",
+      params,
+    });
+
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "provider/unhandled",
+        rawEvent: {
+          jsonrpc: "2.0",
+          method: "future/method",
+          params: {
+            serializationError:
+              "Provider raw event params were not JSON-serializable.",
+          },
+        },
+      }),
+    ]);
+  });
+
   it("agent_end emits agentMessage + turn/completed", () => {
     const harness = createHarness();
     harness.translate(loadFixture("agent-start.json"));

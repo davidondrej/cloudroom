@@ -110,37 +110,6 @@ interface PendingTerminalAttachKey extends PendingTerminalRpcKey {
   socket: TerminalClientSocket;
 }
 
-interface RejectPendingOpenForTerminalArgs {
-  code: string;
-  daemonSessionId: string;
-  message: string;
-  status: TerminalApiErrorStatus;
-  terminalId: string;
-}
-
-interface RequestTerminalClosesArgs {
-  closeReason: TerminalSessionCloseReason;
-  sessions: readonly TerminalSessionRow[];
-}
-
-interface PublishLifecycleTerminalExitsArgs {
-  code: string;
-  message: string;
-  previousSessionsById: ReadonlyMap<string, TerminalSessionRow>;
-  sessions: readonly TerminalSessionRow[];
-}
-
-interface NotifyExitedTerminalSessionArgs {
-  code: string;
-  message: string;
-  session: TerminalSessionRow;
-}
-
-interface TerminalDaemonCloseTarget {
-  daemonSessionId: string;
-  terminalId: string;
-}
-
 type TerminalDaemonOpenTarget = Extract<
   HostDaemonServerWsMessage,
   { type: "terminal.open" }
@@ -160,82 +129,6 @@ interface ResolvedTerminalLaunchTarget {
   initialCwd: string;
 }
 
-interface AttachBrowserTerminalArgs {
-  socket: TerminalClientSocket;
-  sinceSeq: number;
-  terminalId: string;
-}
-
-interface DetachBrowserTerminalArgs {
-  socket: TerminalClientSocket;
-  terminalId: string;
-}
-
-interface HandleBrowserTerminalMessageArgs {
-  message: TerminalClientMessage;
-  socket: TerminalClientSocket;
-  terminalId: string;
-}
-
-interface SendTerminalInputArgs {
-  payload: TerminalInputRequest;
-  terminalId: string;
-}
-
-interface ResizeTerminalArgs {
-  payload: TerminalResizeRequest;
-  terminalId: string;
-}
-
-interface ReadTerminalOutputArgs {
-  query: TerminalOutputQuery;
-  terminalId: string;
-}
-
-interface GetRunningBrowserTerminalArgs {
-  socket: TerminalClientSocket;
-  terminalId: string;
-}
-
-interface GetBrowserTerminalSessionArgs {
-  reportMissing?: boolean;
-  socket: TerminalClientSocket;
-  terminalId: string;
-}
-
-interface SendTerminalSocketErrorArgs {
-  code: string;
-  message: string;
-  socket: TerminalClientSocket;
-}
-
-interface DisconnectDaemonSessionTerminalsArgs {
-  daemonSessionId: string;
-}
-
-interface RejectPendingAttachesForTerminalArgs {
-  code: string;
-  message: string;
-  terminalId: string;
-}
-
-interface CloseStaleOpenedTerminalArgs {
-  daemonSessionId: string;
-  terminalId: string;
-}
-
-interface PublishLifecycleTerminalExitsForSessionsArgs {
-  currentSessions: TerminalSessionRow[];
-  exitedSessions: TerminalSessionRow[];
-  message: string;
-}
-
-interface CloseThreadTerminalsForLifecycleArgs {
-  closeReason: TerminalSessionCloseReason;
-  message: string;
-  threadId: string;
-}
-
 interface TerminalSessionLifecycleOptions {
   attachTimeoutMs?: number;
   closeTimeoutMs?: number;
@@ -247,76 +140,11 @@ interface TerminalSessionLifecycleOptions {
   openTimeoutMs?: number;
 }
 
-interface ListTerminalsArgs {
-  query: TerminalListQuery;
-}
-
-interface CreateTerminalArgs {
-  payload: CreateTerminalRequest;
-}
-
-interface GetTerminalArgs {
-  terminalId: string;
-}
-
 interface TerminalCreatePayload {
   cols: number;
   rows: number;
   start?: NonNullable<CreateTerminalRequest["start"]>;
   title?: string;
-}
-
-interface CreateTerminalForTargetArgs {
-  payload: TerminalCreatePayload;
-  target: TerminalLaunchTarget;
-  threadId: string | null;
-  title: string;
-}
-
-interface RenameTerminalArgs {
-  payload: UpdateTerminalRequest;
-  terminalId: string;
-}
-
-interface CloseTerminalArgs {
-  payload: CloseTerminalRequest;
-  terminalId: string;
-}
-
-interface RestartTerminalArgs {
-  terminalId: string;
-}
-
-interface CloseTerminalSessionArgs {
-  current: TerminalSessionRow;
-  payload: CloseTerminalRequest;
-}
-
-interface CloseDeletedThreadTerminalsArgs {
-  threadId: string;
-}
-
-interface CloseArchivedThreadTerminalsArgs {
-  threadId: string;
-}
-
-interface CloseDestroyedEnvironmentTerminalsArgs {
-  environmentId: string;
-}
-
-interface ExpireDisconnectedHostTerminalsArgs {
-  daemonSessionId: string;
-  hostId: string;
-}
-
-interface HandleDaemonTerminalMessageArgs {
-  hostId: string;
-  message: HostDaemonDaemonWsMessage;
-  sessionId: string;
-}
-
-interface HandleDaemonSessionClosedArgs {
-  sessionId: string;
 }
 
 function toTerminalOutputChunk(
@@ -436,7 +264,7 @@ function terminalRestartTarget(row: TerminalSessionRow): TerminalCreateTarget {
 
 function getTerminalDaemonCloseTarget(
   row: TerminalSessionRow,
-): TerminalDaemonCloseTarget | null {
+): { daemonSessionId: string; terminalId: string } | null {
   if (row.daemonSessionId === null) {
     return null;
   }
@@ -558,7 +386,7 @@ export class TerminalSessionLifecycle {
     });
   }
 
-  listTerminals(args: ListTerminalsArgs): TerminalSession[] {
+  listTerminals(args: { query: TerminalListQuery }): TerminalSession[] {
     const { query } = args;
     if (query.threadId !== undefined) {
       requirePublicThread(this.options.db, query.threadId);
@@ -581,41 +409,17 @@ export class TerminalSessionLifecycle {
     if (hostId === undefined) {
       return [];
     }
-    assertUsableHostId(
-      {
-        config: this.options.config,
-        db: this.options.db,
-        hub: this.options.hub,
-      },
-      { hostId },
-    );
-    return listTerminalSessions(this.options.db, {
-      scope: { kind: "all" },
-      visible: true,
-    })
-      .filter(
-        (session) =>
-          session.threadId === null &&
-          session.environmentId === null &&
-          session.hostId === hostId &&
-          (query.cwd === undefined || session.initialCwd === query.cwd),
-      )
-      .map(toTerminalSession);
+    assertUsableHostId(this.options, { hostId });
+    return this.listHostPathTerminals(hostId, query.cwd).map(toTerminalSession);
   }
 
-  getTerminal(args: GetTerminalArgs): TerminalSession {
-    const session = getTerminalById(this.options.db, args.terminalId);
-    if (!session) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
-    return toTerminalSession(session);
+  getTerminal(args: { terminalId: string }): TerminalSession {
+    return toTerminalSession(this.requireTerminal(args.terminalId));
   }
 
-  async createTerminal(args: CreateTerminalArgs): Promise<TerminalSession> {
+  async createTerminal(args: {
+    payload: CreateTerminalRequest;
+  }): Promise<TerminalSession> {
     const { target } = args.payload;
     const existingSessionCount = this.countExistingSessionsForTarget(target);
     const launchTarget =
@@ -628,6 +432,22 @@ export class TerminalSessionLifecycle {
       threadId: target.kind === "thread" ? target.threadId : null,
       title: initialTitleForTerminal(args.payload, existingSessionCount),
     });
+  }
+
+  private listHostPathTerminals(
+    hostId: string,
+    cwd: string | null | undefined,
+  ): TerminalSessionRow[] {
+    return listTerminalSessions(this.options.db, {
+      scope: { kind: "all" },
+      visible: true,
+    }).filter(
+      (session) =>
+        session.threadId === null &&
+        session.environmentId === null &&
+        session.hostId === hostId &&
+        (cwd == null || session.initialCwd === cwd),
+    );
   }
 
   private countExistingSessionsForTarget(target: TerminalCreateTarget): number {
@@ -648,16 +468,7 @@ export class TerminalSessionLifecycle {
           visible: false,
         }).length;
       case "host_path":
-        return listTerminalSessions(this.options.db, {
-          scope: { kind: "all" },
-          visible: true,
-        }).filter(
-          (session) =>
-            session.threadId === null &&
-            session.environmentId === null &&
-            session.hostId === target.hostId &&
-            (target.cwd === null || session.initialCwd === target.cwd),
-        ).length;
+        return this.listHostPathTerminals(target.hostId, target.cwd).length;
     }
   }
 
@@ -676,9 +487,12 @@ export class TerminalSessionLifecycle {
     return { kind: "environment", environmentId: thread.environmentId };
   }
 
-  private async createTerminalForTarget(
-    args: CreateTerminalForTargetArgs,
-  ): Promise<TerminalSession> {
+  private async createTerminalForTarget(args: {
+    payload: TerminalCreatePayload;
+    target: TerminalLaunchTarget;
+    threadId: string | null;
+    title: string;
+  }): Promise<TerminalSession> {
     if (args.threadId !== null && args.target.kind === "environment")
       await restoreParkedWorktree(
         this.options,
@@ -739,14 +553,7 @@ export class TerminalSessionLifecycle {
 
     const silentS = await this.waitForSilentDaemon(daemonSession.id);
     if (silentS !== null) {
-      const exited = updateTerminalById(this.options.db, startingSession.id, {
-        closeReason: "daemon-disconnect",
-        exitCode: null,
-        kind: "exit",
-      });
-      if (exited) {
-        this.notifyTerminalSessionChanged(exited);
-      }
+      this.exitStartingTerminal(startingSession.id, "daemon-disconnect");
       throw new ApiError(
         502,
         "host_disconnected",
@@ -754,10 +561,7 @@ export class TerminalSessionLifecycle {
       );
     }
     // Closed while waiting, for example by a thread archive: never send it.
-    const current = getTerminalSession(this.options.db, {
-      kind: "terminal",
-      terminalId: startingSession.id,
-    });
+    const current = getTerminalById(this.options.db, startingSession.id);
     if (!current || current.status === "exited") {
       throw new ApiError(
         409,
@@ -782,14 +586,10 @@ export class TerminalSessionLifecycle {
     );
     if (!sent) {
       this.pendingOpens.cancel(pendingOpenKey);
-      const exited = updateTerminalById(this.options.db, startingSession.id, {
-        closeReason: "daemon-disconnect",
-        exitCode: null,
-        kind: "exit",
-      });
-      if (exited) {
-        this.notifyTerminalSessionChanged(exited);
-      }
+      const exited = this.exitStartingTerminal(
+        startingSession.id,
+        "daemon-disconnect",
+      );
       throw new ApiError(
         502,
         "host_disconnected",
@@ -805,14 +605,7 @@ export class TerminalSessionLifecycle {
         error instanceof ApiError &&
         error.body.code === "terminal_open_timeout"
       ) {
-        const exited = updateTerminalById(this.options.db, startingSession.id, {
-          closeReason: "open-timeout",
-          exitCode: null,
-          kind: "exit",
-        });
-        if (exited) {
-          this.notifyTerminalSessionChanged(exited);
-        }
+        this.exitStartingTerminal(startingSession.id, "open-timeout");
         this.options.hub.sendDaemonSessionMessage(daemonSession.id, {
           type: "terminal.close",
           terminalId: startingSession.id,
@@ -837,14 +630,7 @@ export class TerminalSessionLifecycle {
         !(error instanceof ApiError) ||
         error.body.code !== "host_disconnected"
       ) {
-        const exited = updateTerminalById(this.options.db, startingSession.id, {
-          closeReason: "process-exit",
-          exitCode: null,
-          kind: "exit",
-        });
-        if (exited) {
-          this.notifyTerminalSessionChanged(exited);
-        }
+        this.exitStartingTerminal(startingSession.id, "process-exit");
       }
       throw error;
     }
@@ -866,10 +652,7 @@ export class TerminalSessionLifecycle {
       },
     });
     if (!runningSession) {
-      this.closeStaleOpenedTerminal({
-        daemonSessionId: daemonSession.id,
-        terminalId: startingSession.id,
-      });
+      this.closeStaleOpenedTerminal(daemonSession.id, startingSession.id);
       throw new ApiError(
         409,
         "terminal_open_cancelled",
@@ -878,6 +661,21 @@ export class TerminalSessionLifecycle {
     }
     this.notifyTerminalSessionChanged(runningSession);
     return toTerminalSession(runningSession);
+  }
+
+  private exitStartingTerminal(
+    terminalId: string,
+    closeReason: TerminalSessionCloseReason,
+  ): TerminalSessionRow | null {
+    const exited = updateTerminalById(this.options.db, terminalId, {
+      closeReason,
+      exitCode: null,
+      kind: "exit",
+    });
+    if (exited) {
+      this.notifyTerminalSessionChanged(exited);
+    }
+    return exited;
   }
 
   // Names the machine, so the user knows which one is offline (#1277).
@@ -978,14 +776,7 @@ export class TerminalSessionLifecycle {
         };
       }
       case "host_path":
-        assertUsableHostId(
-          {
-            config: this.options.config,
-            db: this.options.db,
-            hub: this.options.hub,
-          },
-          { hostId: target.hostId },
-        );
+        assertUsableHostId(this.options, { hostId: target.hostId });
         return {
           daemonTarget: {
             kind: "host_path",
@@ -998,7 +789,10 @@ export class TerminalSessionLifecycle {
     }
   }
 
-  renameTerminal(args: RenameTerminalArgs): TerminalSession {
+  renameTerminal(args: {
+    payload: UpdateTerminalRequest;
+    terminalId: string;
+  }): TerminalSession {
     const renamed = updateTerminalById(this.options.db, args.terminalId, {
       kind: "title",
       title: args.payload.title,
@@ -1010,16 +804,12 @@ export class TerminalSessionLifecycle {
         "Terminal session not found",
       );
     }
-    this.notifyTerminalSessionChanged(renamed);
-    const session = toTerminalSession(renamed);
-    this.options.hub.sendTerminalClientMessage(renamed.id, {
-      type: "session-updated",
-      session,
-    });
-    return session;
+    return this.publishTerminalSessionUpdated(renamed);
   }
 
-  async restartTerminal(args: RestartTerminalArgs): Promise<TerminalSession> {
+  async restartTerminal(args: {
+    terminalId: string;
+  }): Promise<TerminalSession> {
     const pending = this.pendingRestarts.claim({ rpcKey: args.terminalId });
     if (pending.created) {
       void this.restartTerminalOnce(args.terminalId).then(
@@ -1037,14 +827,7 @@ export class TerminalSessionLifecycle {
   private async restartTerminalOnce(
     terminalId: string,
   ): Promise<TerminalSession> {
-    const current = getTerminalById(this.options.db, terminalId);
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
+    const current = this.requireTerminal(terminalId);
 
     const replacement = await this.createTerminal({
       payload: {
@@ -1060,16 +843,16 @@ export class TerminalSessionLifecycle {
     }
 
     try {
-      await this.closeTerminalSession({
-        current,
-        payload: { mode: "force", reason: "user" },
+      await this.closeTerminalSession(current, {
+        mode: "force",
+        reason: "user",
       });
     } catch (error) {
       const replacementRow = getTerminalById(this.options.db, replacement.id);
       if (replacementRow) {
-        void this.closeTerminalSession({
-          current: replacementRow,
-          payload: { mode: "force", reason: "user" },
+        void this.closeTerminalSession(replacementRow, {
+          mode: "force",
+          reason: "user",
         }).catch((cleanupError) => {
           this.options.logger.warn(
             {
@@ -1088,61 +871,65 @@ export class TerminalSessionLifecycle {
     return replacement;
   }
 
-  async closeTerminal(args: CloseTerminalArgs): Promise<TerminalSession> {
-    const current = getTerminalById(this.options.db, args.terminalId);
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
-    return this.closeTerminalSession({
-      current,
-      payload: args.payload,
-    });
+  async closeTerminal(args: {
+    payload: CloseTerminalRequest;
+    terminalId: string;
+  }): Promise<TerminalSession> {
+    return this.closeTerminalSession(
+      this.requireTerminal(args.terminalId),
+      args.payload,
+    );
   }
 
   private async closeTerminalSession(
-    args: CloseTerminalSessionArgs,
+    current: TerminalSessionRow,
+    payload: CloseTerminalRequest,
   ): Promise<TerminalSession> {
-    const current = args.current;
     if (current.status === "exited") {
       return toTerminalSession(current);
     }
-    if (args.payload.mode === "if-clean" && current.lastUserInputAt !== null) {
+    if (payload.mode === "if-clean" && current.lastUserInputAt !== null) {
       return toTerminalSession(current);
     }
-    if (
-      current.daemonSessionId === null ||
-      (current.status !== "starting" && current.status !== "running")
-    ) {
-      return this.finishTerminalCloseWithoutDaemon({
-        current,
-        reason: args.payload.reason,
+    const closeTarget = getTerminalDaemonCloseTarget(current);
+    if (!closeTarget) {
+      const closed = updateTerminalById(this.options.db, current.id, {
+        closeReason: payload.reason,
+        exitCode: current.exitCode,
+        kind: "exit",
       });
+      const session = closed ?? current;
+      this.notifyExitedTerminalSession(
+        session,
+        "terminal_closed",
+        "Terminal session closed",
+      );
+      return toTerminalSession(session);
     }
 
     const pending = this.pendingCloses.claim({
-      closeReason: args.payload.reason,
-      daemonSessionId: current.daemonSessionId,
-      rpcKey: terminalRpcKey(current.daemonSessionId, current.id, current.id),
+      closeReason: payload.reason,
+      daemonSessionId: closeTarget.daemonSessionId,
+      rpcKey: terminalRpcKey(
+        closeTarget.daemonSessionId,
+        current.id,
+        current.id,
+      ),
       terminalId: current.id,
     });
     if (pending.created) {
       const sent = this.options.hub.sendDaemonSessionMessage(
-        current.daemonSessionId,
+        closeTarget.daemonSessionId,
         {
           type: "terminal.close",
           terminalId: current.id,
-          reason: args.payload.reason,
+          reason: payload.reason,
         },
       );
       if (!sent) {
-        this.disconnectDaemonSessionTerminals({
-          daemonSessionId: current.daemonSessionId,
-        });
-        this.rejectPendingClose(
+        this.disconnectDaemonSessionTerminals(closeTarget.daemonSessionId);
+        this.rejectPendingForTerminal(
+          this.pendingCloses,
           current.id,
           new ApiError(502, "host_disconnected", "Host is not connected"),
         );
@@ -1154,7 +941,7 @@ export class TerminalSessionLifecycle {
       const finalized = getTerminalById(this.options.db, current.id);
       if (
         finalized?.status === "exited" &&
-        finalized.closeReason === args.payload.reason
+        finalized.closeReason === payload.reason
       ) {
         return toTerminalSession(finalized);
       }
@@ -1162,135 +949,44 @@ export class TerminalSessionLifecycle {
     }
   }
 
-  private finishTerminalCloseWithoutDaemon(args: {
-    current: TerminalSessionRow;
-    reason: TerminalSessionCloseReason;
+  sendTerminalInput(args: {
+    payload: TerminalInputRequest;
+    terminalId: string;
   }): TerminalSession {
-    const closed = updateTerminalById(this.options.db, args.current.id, {
-      closeReason: args.reason,
-      exitCode: args.current.exitCode,
-      kind: "exit",
-    });
-    const session = closed ?? args.current;
-    this.notifyExitedTerminalSession({
-      session,
-      code: "terminal_closed",
-      message: "Terminal session closed",
-    });
-    return toTerminalSession(session);
-  }
-
-  sendTerminalInput(args: SendTerminalInputArgs): TerminalSession {
-    const current = getTerminalById(this.options.db, args.terminalId);
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
-    if (!isRunningBrowserTerminalSession(current)) {
-      throw new ApiError(
-        409,
-        "terminal_not_running",
-        "Terminal session is not running",
-      );
-    }
-
-    const markedInput = updateTerminalById(this.options.db, current.id, {
-      kind: "user-input",
-    });
-    const session = markedInput ?? current;
-    if (markedInput) {
-      this.notifyTerminalSessionChanged(markedInput);
-      this.options.hub.sendTerminalClientMessage(markedInput.id, {
-        type: "session-updated",
-        session: toTerminalSession(markedInput),
-      });
-    }
-
-    const sent = this.options.hub.sendDaemonSessionMessage(
-      current.daemonSessionId,
-      {
-        type: "terminal.input",
-        terminalId: current.id,
-        dataBase64: args.payload.dataBase64,
-      },
+    const current = this.requireRunningTerminal(args.terminalId);
+    const updated = this.dispatchTerminalInput(
+      current,
+      args.payload.dataBase64,
     );
-    if (!sent) {
-      this.disconnectDaemonSessionTerminals({
-        daemonSessionId: current.daemonSessionId,
-      });
+    if (!updated) {
+      this.disconnectDaemonSessionTerminals(current.daemonSessionId);
       throw new ApiError(502, "host_disconnected", "Host is not connected");
     }
-    if (args.payload.dataBase64.length > 0)
-      emitPluginTerminalInput(toTerminalSession(session));
-    return toTerminalSession(session);
+    return toTerminalSession(updated);
   }
 
-  resizeTerminal(args: ResizeTerminalArgs): TerminalSession {
-    const current = getTerminalById(this.options.db, args.terminalId);
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
-    if (!isRunningBrowserTerminalSession(current)) {
-      throw new ApiError(
-        409,
-        "terminal_not_running",
-        "Terminal session is not running",
-      );
-    }
-
-    const resized =
-      current.cols === args.payload.cols && current.rows === args.payload.rows
-        ? current
-        : updateTerminalById(this.options.db, current.id, {
-            cols: args.payload.cols,
-            kind: "size",
-            rows: args.payload.rows,
-          });
-    const session = resized ?? current;
-    if (resized && resized !== current) {
-      this.notifyTerminalSessionChanged(resized);
-      this.options.hub.sendTerminalClientMessage(resized.id, {
-        type: "session-updated",
-        session: toTerminalSession(resized),
-      });
-    }
-
-    const sent = this.options.hub.sendDaemonSessionMessage(
-      current.daemonSessionId,
-      {
-        type: "terminal.resize",
-        terminalId: current.id,
-        cols: args.payload.cols,
-        rows: args.payload.rows,
-      },
+  resizeTerminal(args: {
+    payload: TerminalResizeRequest;
+    terminalId: string;
+  }): TerminalSession {
+    const current = this.requireRunningTerminal(args.terminalId);
+    const updated = this.dispatchTerminalResize(
+      current,
+      args.payload.cols,
+      args.payload.rows,
     );
-    if (!sent) {
-      this.disconnectDaemonSessionTerminals({
-        daemonSessionId: current.daemonSessionId,
-      });
+    if (!updated) {
+      this.disconnectDaemonSessionTerminals(current.daemonSessionId);
       throw new ApiError(502, "host_disconnected", "Host is not connected");
     }
-    return toTerminalSession(session);
+    return toTerminalSession(updated);
   }
 
-  async readTerminalOutput(
-    args: ReadTerminalOutputArgs,
-  ): Promise<TerminalOutputResponse> {
-    const current = getTerminalById(this.options.db, args.terminalId);
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
+  async readTerminalOutput(args: {
+    query: TerminalOutputQuery;
+    terminalId: string;
+  }): Promise<TerminalOutputResponse> {
+    const current = this.requireTerminal(args.terminalId);
     const daemonSessionId =
       current.status === "exited"
         ? this.options.hub.getDaemonSessionIdForHost(current.hostId)
@@ -1326,7 +1022,7 @@ export class TerminalSessionLifecycle {
     });
     if (!sent) {
       this.pendingOutputReads.cancel(pendingReplayKey);
-      this.disconnectDaemonSessionTerminals({ daemonSessionId });
+      this.disconnectDaemonSessionTerminals(daemonSessionId);
       throw new ApiError(502, "host_disconnected", "Host is not connected");
     }
 
@@ -1365,51 +1061,34 @@ export class TerminalSessionLifecycle {
     };
   }
 
-  closeDeletedThreadTerminals(args: CloseDeletedThreadTerminalsArgs): void {
-    this.closeThreadTerminalsForLifecycle({
-      threadId: args.threadId,
-      closeReason: "thread-deleted",
-      message: "Terminal session closed because the thread was deleted",
-    });
+  closeDeletedThreadTerminals(args: { threadId: string }): void {
+    this.closeScopedTerminalsForLifecycle(
+      { kind: "thread", threadId: args.threadId },
+      "thread-deleted",
+      "Terminal session closed because the thread was deleted",
+    );
   }
 
-  closeArchivedThreadTerminals(args: CloseArchivedThreadTerminalsArgs): void {
-    this.closeThreadTerminalsForLifecycle({
-      threadId: args.threadId,
-      closeReason: "thread-archived",
-      message: "Terminal session closed because the thread was archived",
-    });
+  closeArchivedThreadTerminals(args: { threadId: string }): void {
+    this.closeScopedTerminalsForLifecycle(
+      { kind: "thread", threadId: args.threadId },
+      "thread-archived",
+      "Terminal session closed because the thread was archived",
+    );
   }
 
-  closeDestroyedEnvironmentTerminals(
-    args: CloseDestroyedEnvironmentTerminalsArgs,
-  ): void {
-    const currentSessions = listTerminalSessions(this.options.db, {
-      scope: { environmentId: args.environmentId, kind: "environment" },
-      visible: false,
-    });
-    this.requestTerminalCloses({
-      closeReason: "environment-destroyed",
-      sessions: currentSessions,
-    });
-    const exitedSessions = updateTerminalSessions(this.options.db, {
-      scope: {
-        environmentId: args.environmentId,
-        kind: "environment",
-        statuses: NON_TERMINAL_SESSION_STATUSES,
-      },
-      update: { closeReason: "environment-destroyed", kind: "exit" },
-    });
-    this.publishLifecycleTerminalExitsForSessions({
-      currentSessions,
-      exitedSessions,
-      message: "Terminal session closed because the environment was destroyed",
-    });
+  closeDestroyedEnvironmentTerminals(args: { environmentId: string }): void {
+    this.closeScopedTerminalsForLifecycle(
+      { environmentId: args.environmentId, kind: "environment" },
+      "environment-destroyed",
+      "Terminal session closed because the environment was destroyed",
+    );
   }
 
-  expireDisconnectedHostTerminals(
-    args: ExpireDisconnectedHostTerminalsArgs,
-  ): void {
+  expireDisconnectedHostTerminals(args: {
+    daemonSessionId: string;
+    hostId: string;
+  }): void {
     const exitedSessions = updateTerminalSessions(this.options.db, {
       scope: {
         hostId: args.hostId,
@@ -1424,29 +1103,23 @@ export class TerminalSessionLifecycle {
         terminalId: session.id,
         reason: "daemon-disconnect",
       });
-      this.notifyExitedTerminalSession({
+      this.notifyExitedTerminalSession(
         session,
-        code: "host_disconnected",
-        message: "Host disconnected from terminal session",
-      });
+        "host_disconnected",
+        "Host disconnected from terminal session",
+      );
     }
   }
 
-  attachBrowserTerminal(args: AttachBrowserTerminalArgs): void {
-    const current = this.getBrowserTerminalSession({
-      ...args,
-      reportMissing: false,
-    });
-    if (!current) {
-      throw new ApiError(
-        404,
-        "terminal_not_found",
-        "Terminal session not found",
-      );
-    }
+  attachBrowserTerminal(args: {
+    socket: TerminalClientSocket;
+    sinceSeq: number;
+    terminalId: string;
+  }): void {
+    const current = this.requireTerminal(args.terminalId);
 
     const session = toTerminalSession(current);
-    if (current.status !== "running" || current.daemonSessionId === null) {
+    if (!isRunningBrowserTerminalSession(current)) {
       this.options.hub.sendTerminalSocketMessage(args.socket, {
         type: "attached",
         session,
@@ -1459,11 +1132,11 @@ export class TerminalSessionLifecycle {
           session,
         });
       } else {
-        this.sendTerminalSocketError({
-          socket: args.socket,
-          code: "terminal_not_running",
-          message: "Terminal session is not running",
-        });
+        this.sendTerminalSocketError(
+          args.socket,
+          "terminal_not_running",
+          "Terminal session is not running",
+        );
       }
       return;
     }
@@ -1494,18 +1167,14 @@ export class TerminalSessionLifecycle {
       if (this.pendingAttaches.cancel(pendingAttach.rpcKey)) {
         this.options.hub.unregisterTerminalClient(current.id, args.socket);
       }
-      this.sendTerminalSocketError({
-        socket: args.socket,
-        code: "host_disconnected",
-        message: "Host is not connected",
-      });
-      this.disconnectDaemonSessionTerminals({
-        daemonSessionId: current.daemonSessionId,
-      });
+      this.reportHostDisconnectedSocket(args.socket, current.daemonSessionId);
     }
   }
 
-  detachBrowserTerminal(args: DetachBrowserTerminalArgs): void {
+  detachBrowserTerminal(args: {
+    socket: TerminalClientSocket;
+    terminalId: string;
+  }): void {
     this.options.hub.unregisterTerminalClient(args.terminalId, args.socket);
     this.pendingAttaches.failAllMatching(
       (pending) =>
@@ -1515,38 +1184,85 @@ export class TerminalSessionLifecycle {
     );
   }
 
-  handleBrowserTerminalMessage(args: HandleBrowserTerminalMessageArgs): void {
+  handleBrowserTerminalMessage(args: {
+    message: TerminalClientMessage;
+    socket: TerminalClientSocket;
+    terminalId: string;
+  }): void {
     switch (args.message.type) {
       case "ping":
         this.options.hub.sendTerminalSocketMessage(args.socket, {
           type: "pong",
         });
         return;
-      case "input":
-        this.forwardBrowserTerminalInput(args);
+      case "input": {
+        const current = this.getRunningBrowserTerminal(
+          args.terminalId,
+          args.socket,
+        );
+        if (
+          current &&
+          !this.dispatchTerminalInput(current, args.message.dataBase64)
+        ) {
+          this.reportHostDisconnectedSocket(
+            args.socket,
+            current.daemonSessionId,
+          );
+        }
         return;
-      case "resize":
-        this.resizeBrowserTerminal(args);
-        return;
-      case "close":
-        const current = this.getBrowserTerminalSession(args);
-        if (current) {
-          void this.closeTerminalSession({
+      }
+      case "resize": {
+        if (
+          !this.options.hub.isTerminalResizeOwner(args.terminalId, args.socket)
+        ) {
+          return;
+        }
+        const current = this.getRunningBrowserTerminal(
+          args.terminalId,
+          args.socket,
+        );
+        if (
+          current &&
+          !this.dispatchTerminalResize(
             current,
-            payload: { mode: "force", reason: args.message.reason },
+            args.message.cols,
+            args.message.rows,
+          )
+        ) {
+          this.reportHostDisconnectedSocket(
+            args.socket,
+            current.daemonSessionId,
+          );
+        }
+        return;
+      }
+      case "close": {
+        const current = this.getBrowserTerminalSession(
+          args.terminalId,
+          args.socket,
+        );
+        if (current) {
+          void this.closeTerminalSession(current, {
+            mode: "force",
+            reason: args.message.reason,
           }).catch((error) => {
-            this.sendTerminalSocketError({
-              socket: args.socket,
-              code: "terminal_close_failed",
-              message: error instanceof Error ? error.message : String(error),
-            });
+            this.sendTerminalSocketError(
+              args.socket,
+              "terminal_close_failed",
+              error instanceof Error ? error.message : String(error),
+            );
           });
         }
         return;
+      }
     }
   }
 
-  handleDaemonTerminalMessage(args: HandleDaemonTerminalMessageArgs): void {
+  handleDaemonTerminalMessage(args: {
+    hostId: string;
+    message: HostDaemonDaemonWsMessage;
+    sessionId: string;
+  }): void {
     switch (args.message.type) {
       case "heartbeat":
         return;
@@ -1556,7 +1272,7 @@ export class TerminalSessionLifecycle {
           args.message,
         );
         return;
-      case "terminal.error":
+      case "terminal.error": {
         const rpcKey = terminalResponseRpcKey(args.sessionId, args.message);
         this.pendingOpens.fail(
           rpcKey,
@@ -1579,7 +1295,8 @@ export class TerminalSessionLifecycle {
           ),
         );
         return;
-      case "terminal.exited":
+      }
+      case "terminal.exited": {
         const exited = updateTerminalSession(this.options.db, {
           scope: {
             daemonSessionId: args.sessionId,
@@ -1603,13 +1320,14 @@ export class TerminalSessionLifecycle {
             type: "exited",
             session,
           });
-          this.rejectPendingAttachesForTerminal({
-            terminalId: exited.id,
-            code: "terminal_exited",
-            message: "Terminal session exited",
-          });
+          this.rejectPendingForTerminal(
+            this.pendingAttaches,
+            exited.id,
+            new ApiError(409, "terminal_exited", "Terminal session exited"),
+          );
         }
         return;
+      }
       case "terminal.output": {
         const current = getTerminalById(
           this.options.db,
@@ -1627,197 +1345,88 @@ export class TerminalSessionLifecycle {
         });
         return;
       }
-      case "terminal.replay":
-        this.pendingAttaches.settle(
-          terminalResponseRpcKey(args.sessionId, args.message),
-          args.message,
-        );
-        this.pendingOutputReads.settle(
-          terminalResponseRpcKey(args.sessionId, args.message),
-          args.message,
-        );
+      case "terminal.replay": {
+        const rpcKey = terminalResponseRpcKey(args.sessionId, args.message);
+        this.pendingAttaches.settle(rpcKey, args.message);
+        this.pendingOutputReads.settle(rpcKey, args.message);
         return;
-    }
-  }
-
-  handleDaemonSessionClosed(args: HandleDaemonSessionClosedArgs): void {
-    this.disconnectDaemonSessionTerminals({ daemonSessionId: args.sessionId });
-  }
-
-  private closeThreadTerminalsForLifecycle(
-    args: CloseThreadTerminalsForLifecycleArgs,
-  ): void {
-    const currentSessions = listTerminalSessions(this.options.db, {
-      scope: { kind: "thread", threadId: args.threadId },
-      visible: false,
-    });
-    this.requestTerminalCloses({
-      closeReason: args.closeReason,
-      sessions: currentSessions,
-    });
-    const exitedSessions = updateTerminalSessions(this.options.db, {
-      scope: {
-        kind: "thread",
-        statuses: NON_TERMINAL_SESSION_STATUSES,
-        threadId: args.threadId,
-      },
-      update: { closeReason: args.closeReason, kind: "exit" },
-    });
-    this.publishLifecycleTerminalExitsForSessions({
-      currentSessions,
-      exitedSessions,
-      message: args.message,
-    });
-  }
-
-  private publishLifecycleTerminalExitsForSessions(
-    args: PublishLifecycleTerminalExitsForSessionsArgs,
-  ): void {
-    this.publishLifecycleTerminalExits({
-      code: "terminal_closed",
-      message: args.message,
-      previousSessionsById: new Map(
-        args.currentSessions.map((session) => [session.id, session]),
-      ),
-      sessions: args.exitedSessions,
-    });
-  }
-
-  private requestTerminalCloses(args: RequestTerminalClosesArgs): void {
-    for (const session of args.sessions) {
-      const target = getTerminalDaemonCloseTarget(session);
-      if (!target) {
-        continue;
       }
-      this.options.hub.sendDaemonSessionMessage(target.daemonSessionId, {
-        type: "terminal.close",
-        terminalId: target.terminalId,
-        reason: args.closeReason,
-      });
     }
   }
 
-  private closeStaleOpenedTerminal(args: CloseStaleOpenedTerminalArgs): void {
-    const current = getTerminalById(this.options.db, args.terminalId);
-    this.options.hub.sendDaemonSessionMessage(args.daemonSessionId, {
-      type: "terminal.close",
-      terminalId: args.terminalId,
-      reason: current?.closeReason ?? "daemon-disconnect",
-    });
+  handleDaemonSessionClosed(args: { sessionId: string }): void {
+    this.disconnectDaemonSessionTerminals(args.sessionId);
   }
 
-  private publishLifecycleTerminalExits(
-    args: PublishLifecycleTerminalExitsArgs,
-  ): void {
-    for (const session of args.sessions) {
-      const previousSession = args.previousSessionsById.get(session.id);
-      if (previousSession?.daemonSessionId) {
-        this.rejectPendingOpenForTerminal({
-          daemonSessionId: previousSession.daemonSessionId,
-          terminalId: session.id,
-          status: 409,
-          code: args.code,
-          message: args.message,
-        });
-      }
-      this.notifyExitedTerminalSession({
-        session,
-        code: args.code,
-        message: args.message,
-      });
-    }
-  }
-
-  private notifyExitedTerminalSession(
-    args: NotifyExitedTerminalSessionArgs,
-  ): void {
-    this.notifyTerminalSessionChanged(args.session);
-    this.options.hub.sendTerminalClientMessage(args.session.id, {
-      type: "exited",
-      session: toTerminalSession(args.session),
-    });
-    this.rejectPendingAttachesForTerminal({
-      terminalId: args.session.id,
-      code: args.code,
-      message: args.message,
-    });
-    this.rejectPendingOutputReadsForTerminal({
-      terminalId: args.session.id,
-      code: args.code,
-      message: args.message,
-    });
-  }
-
-  private forwardBrowserTerminalInput(
-    args: HandleBrowserTerminalMessageArgs,
-  ): void {
-    if (args.message.type !== "input") {
-      return;
-    }
-    const current = this.getRunningBrowserTerminal(args);
+  private requireTerminal(terminalId: string): TerminalSessionRow {
+    const current = getTerminalById(this.options.db, terminalId);
     if (!current) {
-      return;
+      throw new ApiError(
+        404,
+        "terminal_not_found",
+        "Terminal session not found",
+      );
     }
+    return current;
+  }
+
+  private requireRunningTerminal(
+    terminalId: string,
+  ): RunningBrowserTerminalSession {
+    const current = this.requireTerminal(terminalId);
+    if (!isRunningBrowserTerminalSession(current)) {
+      throw new ApiError(
+        409,
+        "terminal_not_running",
+        "Terminal session is not running",
+      );
+    }
+    return current;
+  }
+
+  private dispatchTerminalInput(
+    current: RunningBrowserTerminalSession,
+    dataBase64: string,
+  ): TerminalSessionRow | null {
     const markedInput = updateTerminalById(this.options.db, current.id, {
       kind: "user-input",
     });
     if (markedInput) {
-      const session = toTerminalSession(markedInput);
-      this.notifyTerminalSessionChanged(markedInput);
-      this.options.hub.sendTerminalClientMessage(markedInput.id, {
-        type: "session-updated",
-        session,
-      });
+      this.publishTerminalSessionUpdated(markedInput);
     }
     const sent = this.options.hub.sendDaemonSessionMessage(
       current.daemonSessionId,
       {
         type: "terminal.input",
         terminalId: current.id,
-        dataBase64: args.message.dataBase64,
+        dataBase64,
       },
     );
     if (!sent) {
-      this.sendTerminalSocketError({
-        socket: args.socket,
-        code: "host_disconnected",
-        message: "Host is not connected",
-      });
-      this.disconnectDaemonSessionTerminals({
-        daemonSessionId: current.daemonSessionId,
-      });
-    } else if (args.message.dataBase64.length > 0) {
-      emitPluginTerminalInput(toTerminalSession(markedInput ?? current));
+      return null;
     }
+    const updated = markedInput ?? current;
+    if (dataBase64.length > 0) {
+      emitPluginTerminalInput(toTerminalSession(updated));
+    }
+    return updated;
   }
 
-  private resizeBrowserTerminal(args: HandleBrowserTerminalMessageArgs): void {
-    if (
-      args.message.type !== "resize" ||
-      !this.options.hub.isTerminalResizeOwner(args.terminalId, args.socket)
-    ) {
-      return;
-    }
-    const current = this.getRunningBrowserTerminal(args);
-    if (!current) {
-      return;
-    }
-    if (
-      current.cols !== args.message.cols ||
-      current.rows !== args.message.rows
-    ) {
+  private dispatchTerminalResize(
+    current: RunningBrowserTerminalSession,
+    cols: number,
+    rows: number,
+  ): TerminalSessionRow | null {
+    let updated: TerminalSessionRow = current;
+    if (current.cols !== cols || current.rows !== rows) {
       const resized = updateTerminalById(this.options.db, current.id, {
-        cols: args.message.cols,
+        cols,
         kind: "size",
-        rows: args.message.rows,
+        rows,
       });
       if (resized) {
-        const session = toTerminalSession(resized);
-        this.notifyTerminalSessionChanged(resized);
-        this.options.hub.sendTerminalClientMessage(resized.id, {
-          type: "session-updated",
-          session,
-        });
+        updated = resized;
+        this.publishTerminalSessionUpdated(resized);
       }
     }
     const sent = this.options.hub.sendDaemonSessionMessage(
@@ -1825,70 +1434,142 @@ export class TerminalSessionLifecycle {
       {
         type: "terminal.resize",
         terminalId: current.id,
-        cols: args.message.cols,
-        rows: args.message.rows,
+        cols,
+        rows,
       },
     );
-    if (!sent) {
-      this.sendTerminalSocketError({
-        socket: args.socket,
-        code: "host_disconnected",
-        message: "Host is not connected",
-      });
-      this.disconnectDaemonSessionTerminals({
-        daemonSessionId: current.daemonSessionId,
-      });
+    return sent ? updated : null;
+  }
+
+  private closeScopedTerminalsForLifecycle(
+    scope:
+      | { kind: "thread"; threadId: string }
+      | { environmentId: string; kind: "environment" },
+    closeReason: TerminalSessionCloseReason,
+    message: string,
+  ): void {
+    const currentSessions = listTerminalSessions(this.options.db, {
+      scope,
+      visible: false,
+    });
+    for (const session of currentSessions) {
+      const target = getTerminalDaemonCloseTarget(session);
+      if (target) {
+        this.options.hub.sendDaemonSessionMessage(target.daemonSessionId, {
+          type: "terminal.close",
+          terminalId: target.terminalId,
+          reason: closeReason,
+        });
+      }
+    }
+    const exitedSessions = updateTerminalSessions(this.options.db, {
+      scope: { ...scope, statuses: NON_TERMINAL_SESSION_STATUSES },
+      update: { closeReason, kind: "exit" },
+    });
+    const previousSessionsById = new Map(
+      currentSessions.map((session) => [session.id, session]),
+    );
+    for (const session of exitedSessions) {
+      const previousSession = previousSessionsById.get(session.id);
+      if (previousSession?.daemonSessionId) {
+        this.rejectPendingOpenForTerminal(
+          previousSession.daemonSessionId,
+          session.id,
+          409,
+          "terminal_closed",
+          message,
+        );
+      }
+      this.notifyExitedTerminalSession(session, "terminal_closed", message);
     }
   }
 
+  private closeStaleOpenedTerminal(
+    daemonSessionId: string,
+    terminalId: string,
+  ): void {
+    const current = getTerminalById(this.options.db, terminalId);
+    this.options.hub.sendDaemonSessionMessage(daemonSessionId, {
+      type: "terminal.close",
+      terminalId,
+      reason: current?.closeReason ?? "daemon-disconnect",
+    });
+  }
+
+  private notifyExitedTerminalSession(
+    session: TerminalSessionRow,
+    code: string,
+    message: string,
+  ): void {
+    this.notifyTerminalSessionChanged(session);
+    this.options.hub.sendTerminalClientMessage(session.id, {
+      type: "exited",
+      session: toTerminalSession(session),
+    });
+    const error = new ApiError(409, code, message);
+    this.rejectPendingForTerminal(this.pendingAttaches, session.id, error);
+    this.rejectPendingForTerminal(this.pendingOutputReads, session.id, error);
+  }
+
   private getRunningBrowserTerminal(
-    args: GetRunningBrowserTerminalArgs,
+    terminalId: string,
+    socket: TerminalClientSocket,
   ): RunningBrowserTerminalSession | null {
-    const current = this.getBrowserTerminalSession(args);
+    const current = this.getBrowserTerminalSession(terminalId, socket);
     if (!current) {
       return null;
     }
     if (!isRunningBrowserTerminalSession(current)) {
-      this.sendTerminalSocketError({
-        socket: args.socket,
-        code: "terminal_not_running",
-        message: "Terminal session is not running",
-      });
+      this.sendTerminalSocketError(
+        socket,
+        "terminal_not_running",
+        "Terminal session is not running",
+      );
       return null;
     }
     return current;
   }
 
   private getBrowserTerminalSession(
-    args: GetBrowserTerminalSessionArgs,
+    terminalId: string,
+    socket: TerminalClientSocket,
   ): TerminalSessionRow | null {
-    const current = getTerminalById(this.options.db, args.terminalId);
+    const current = getTerminalById(this.options.db, terminalId);
     if (!current) {
-      if (args.reportMissing !== false) {
-        this.sendTerminalSocketError({
-          socket: args.socket,
-          code: "terminal_not_found",
-          message: "Terminal session not found",
-        });
-      }
+      this.sendTerminalSocketError(
+        socket,
+        "terminal_not_found",
+        "Terminal session not found",
+      );
       return null;
     }
     return current;
   }
 
-  private disconnectDaemonSessionTerminals(
-    args: DisconnectDaemonSessionTerminalsArgs,
+  private reportHostDisconnectedSocket(
+    socket: TerminalClientSocket,
+    daemonSessionId: string,
   ): void {
+    this.sendTerminalSocketError(
+      socket,
+      "host_disconnected",
+      "Host is not connected",
+    );
+    this.disconnectDaemonSessionTerminals(daemonSessionId);
+  }
+
+  private disconnectDaemonSessionTerminals(daemonSessionId: string): void {
     const disconnected = updateTerminalSessions(this.options.db, {
       scope: {
-        daemonSessionId: args.daemonSessionId,
+        daemonSessionId,
         kind: "daemon",
         statuses: DAEMON_OWNED_TERMINAL_STATUSES,
       },
       update: { kind: "disconnect" },
     });
     for (const session of disconnected) {
-      this.rejectPendingClose(
+      this.rejectPendingForTerminal(
+        this.pendingCloses,
         session.id,
         new ApiError(
           502,
@@ -1896,32 +1577,33 @@ export class TerminalSessionLifecycle {
           "Host disconnected while closing terminal session",
         ),
       );
-      this.rejectPendingOpenForTerminal({
-        daemonSessionId: args.daemonSessionId,
-        terminalId: session.id,
-        status: 502,
-        code: "host_disconnected",
-        message: "Host disconnected while opening terminal session",
-      });
-      this.rejectPendingAttachesForTerminal({
-        terminalId: session.id,
-        code: "host_disconnected",
-        message: "Host disconnected from terminal session",
-      });
-      this.rejectPendingOutputReadsForTerminal({
-        terminalId: session.id,
-        code: "host_disconnected",
-        message: "Host disconnected from terminal session",
-      });
+      this.rejectPendingOpenForTerminal(
+        daemonSessionId,
+        session.id,
+        502,
+        "host_disconnected",
+        "Host disconnected while opening terminal session",
+      );
+      const disconnectError = new ApiError(
+        409,
+        "host_disconnected",
+        "Host disconnected from terminal session",
+      );
+      this.rejectPendingForTerminal(
+        this.pendingAttaches,
+        session.id,
+        disconnectError,
+      );
+      this.rejectPendingForTerminal(
+        this.pendingOutputReads,
+        session.id,
+        disconnectError,
+      );
       this.options.logger.info(
-        { terminalId: session.id, sessionId: args.daemonSessionId },
+        { terminalId: session.id, sessionId: daemonSessionId },
         "Terminal session disconnected with daemon session",
       );
-      this.notifyTerminalSessionChanged(session);
-      this.options.hub.sendTerminalClientMessage(session.id, {
-        type: "session-updated",
-        session: toTerminalSession(session),
-      });
+      this.publishTerminalSessionUpdated(session);
     }
   }
 
@@ -1960,18 +1642,7 @@ export class TerminalSessionLifecycle {
       },
       "Finalized terminal after close acknowledgement timed out",
     );
-    this.notifyExitedTerminalSession({
-      code: error.body.code,
-      message: error.body.message,
-      session: exited,
-    });
-  }
-
-  private rejectPendingClose(terminalId: string, error: Error): void {
-    this.pendingCloses.failAllMatching(
-      (pending) => pending.terminalId === terminalId,
-      error,
-    );
+    this.notifyExitedTerminalSession(exited, error.body.code, error.body.message);
   }
 
   private completePendingAttach(
@@ -1984,11 +1655,11 @@ export class TerminalSessionLifecycle {
         pending.terminalId,
         pending.socket,
       );
-      this.sendTerminalSocketError({
-        socket: pending.socket,
-        code: "terminal_not_found",
-        message: "Terminal session not found",
-      });
+      this.sendTerminalSocketError(
+        pending.socket,
+        "terminal_not_found",
+        "Terminal session not found",
+      );
       return;
     }
 
@@ -2008,31 +1679,31 @@ export class TerminalSessionLifecycle {
   }
 
   private rejectPendingOpenForTerminal(
-    args: RejectPendingOpenForTerminalArgs,
+    daemonSessionId: string,
+    terminalId: string,
+    status: TerminalApiErrorStatus,
+    code: string,
+    message: string,
   ): void {
     this.pendingOpens.failAllMatching(
       (pending) =>
-        pending.daemonSessionId === args.daemonSessionId &&
-        pending.terminalId === args.terminalId,
-      new ApiError(args.status, args.code, args.message),
+        pending.daemonSessionId === daemonSessionId &&
+        pending.terminalId === terminalId,
+      new ApiError(status, code, message),
     );
   }
 
-  private rejectPendingAttachesForTerminal(
-    args: RejectPendingAttachesForTerminalArgs,
+  private rejectPendingForTerminal<
+    TKey extends PendingRpcKey & { terminalId: string },
+    TValue,
+  >(
+    registry: PendingRpcRegistry<TKey, TValue>,
+    terminalId: string,
+    error: Error,
   ): void {
-    this.pendingAttaches.failAllMatching(
-      (pending) => pending.terminalId === args.terminalId,
-      new ApiError(409, args.code, args.message),
-    );
-  }
-
-  private rejectPendingOutputReadsForTerminal(
-    args: RejectPendingAttachesForTerminalArgs,
-  ): void {
-    this.pendingOutputReads.failAllMatching(
-      (pending) => pending.terminalId === args.terminalId,
-      new ApiError(409, args.code, args.message),
+    registry.failAllMatching(
+      (pending) => pending.terminalId === terminalId,
+      error,
     );
   }
 
@@ -2047,20 +1718,35 @@ export class TerminalSessionLifecycle {
       pending.terminalId,
       pending.socket,
     );
-    this.sendTerminalSocketError({
-      socket: pending.socket,
-      code:
-        error instanceof ApiError ? error.body.code : "terminal_attach_failed",
-      message: error instanceof ApiError ? error.body.message : error.message,
+    this.sendTerminalSocketError(
+      pending.socket,
+      error instanceof ApiError ? error.body.code : "terminal_attach_failed",
+      error instanceof ApiError ? error.body.message : error.message,
+    );
+  }
+
+  private sendTerminalSocketError(
+    socket: TerminalClientSocket,
+    code: string,
+    message: string,
+  ): void {
+    this.options.hub.sendTerminalSocketMessage(socket, {
+      type: "error",
+      code,
+      message,
     });
   }
 
-  private sendTerminalSocketError(args: SendTerminalSocketErrorArgs): void {
-    this.options.hub.sendTerminalSocketMessage(args.socket, {
-      type: "error",
-      code: args.code,
-      message: args.message,
+  private publishTerminalSessionUpdated(
+    row: TerminalSessionRow,
+  ): TerminalSession {
+    this.notifyTerminalSessionChanged(row);
+    const session = toTerminalSession(row);
+    this.options.hub.sendTerminalClientMessage(row.id, {
+      type: "session-updated",
+      session,
     });
+    return session;
   }
 
   private notifyTerminalSessionChanged(

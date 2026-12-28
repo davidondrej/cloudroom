@@ -26,7 +26,7 @@ test("cached sign-in grants update token without overwriting a live /v1/models c
       // The website lists the retired Auto for older apps only.
       { id: "cloudroom-agent", name: "DeepSeek V4.1 Flash 1214 (was Auto)" },
     ];
-    const liveInfo = { "glm-5.4": { creator: "zai" }, "new-frontier-model": { creator: "newlab" } };
+    const liveInfo = { "glm-5.4": { creator: "zai" }, "new-frontier-model": { creator: "newlab", zeroDataRetention: false } };
     let fetches = 0;
     const store = createCloudroomHostStore({
       now: () => clock,
@@ -53,7 +53,7 @@ test("cached sign-in grants update token without overwriting a live /v1/models c
     const models = JSON.parse(readFileSync(join(dir, "models.json"), "utf8")).providers[PI_PROVIDER].models;
     assert.deepEqual(models.map((m: { id: string }) => m.id), ["deepseek-v4.1-flash-1214", "glm-5.4", "new-frontier-model"]);
     const meta = JSON.parse(readFileSync(join(dir, "model-meta.json"), "utf8"));
-    assert.equal(meta.modelInfo["new-frontier-model"].creator, "newlab");
+    assert.deepEqual(meta.modelInfo["new-frontier-model"], { creator: "newlab", zeroDataRetention: false });
 
     // External disk overwrite is still repaired on the next live refresh (no stale in-memory cache).
     writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { [PI_PROVIDER]: { baseUrl: DEFAULT_BASE_URL, models: FALLBACK_PI_MODELS } } }));

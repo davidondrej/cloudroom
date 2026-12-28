@@ -1,4 +1,9 @@
-import { openSession, updateHost } from "@cloudroom/db";
+import {
+  getAppSettings,
+  openSession,
+  setAppSettings,
+  updateHost,
+} from "@cloudroom/db";
 import type { JsonValue } from "@cloudroom/domain";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
@@ -34,6 +39,8 @@ const PASS_FINISHED = "Provider model catalog prewarm pass finished";
 const ALWAYS_VISIBLE_PROVIDER_IDS = [
   "acp-antigravity",
   "acp-cursor",
+  "acp-dsh",
+  "acp-hermes-agent",
   "claude-code",
   "codex",
   "pi",
@@ -241,6 +248,28 @@ describe("provider model catalog prewarm", () => {
     });
   });
 
+  it("skips providers the user removed", async () => {
+    await withTestHarness(async (harness) => {
+      installCatalogStore(harness, { clock: { now: BASE_NOW } });
+      const logLines = captureLogLines(harness);
+      setAppSettings(harness.db, {
+        ...getAppSettings(harness.db),
+        hiddenProviderIds: ["acp-cursor", "acp-hermes-agent"],
+      });
+      const host = seedDaemonHost(harness, "host-prewarm-hidden");
+
+      await withPrewarm(harness, async () => {
+        const responder = registerResponder(harness, host);
+        await waitForPasses(logLines, 1);
+        expect(responder.listedProviderIds()).toEqual(
+          ALWAYS_VISIBLE_PROVIDER_IDS.filter(
+            (id) => id !== "acp-cursor" && id !== "acp-hermes-agent",
+          ),
+        );
+      });
+    });
+  });
+
   it("refreshes only missing, re-fingerprinted or at least four hours old catalogs on connect and on a registrations change, and skips a recent failure", async () => {
     await withTestHarness(async (harness) => {
       const clock = { now: BASE_NOW - 5 * HOUR };
@@ -286,6 +315,8 @@ describe("provider model catalog prewarm", () => {
         await waitForPasses(logLines, 1);
         expect(prewarmed()).toEqual([
           "acp-antigravity",
+          "acp-dsh",
+          "acp-hermes-agent",
           "catalog-probe",
           "claude-code",
           "pi",
@@ -298,6 +329,8 @@ describe("provider model catalog prewarm", () => {
         await waitForPasses(logLines, 2);
         expect(prewarmed()).toEqual([
           "acp-antigravity",
+          "acp-dsh",
+          "acp-hermes-agent",
           "catalog-probe",
           "catalog-probe",
           "claude-code",

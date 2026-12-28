@@ -43,6 +43,23 @@ description: 'Control the user’s Cloudroom threads, projects, settings, and co
 - GitHub answers 403, 404, "could not read Username", or "Write access to repository not granted" for this repo? Run `gh auth status`. If it shows `(GH_TOKEN)` or `(GITHUB_TOKEN)`, a Cloud API key may be overriding the GitHub login. Tell the user to remove or replace it in Settings → Cloud environment → API keys. `gh auth status` also says "invalid" when GitHub's API quota is used up. Check `gh api rate_limit` before you report a bad login. A 404, or a refused push, can also mean the user gave Cloudroom only picked repos: they add this one in Settings → Cloud environment → GitHub → Change repos.
 - A push refused with `refusing to allow ... to create or update workflow`? The GitHub login here can't change `.github/workflows/`. Don't ask for credentials. Run `gh auth status`. If it shows `(GH_TOKEN)` or `(GITHUB_TOKEN)`, the user fixes or removes that key in Settings → Cloud environment → API keys. Otherwise Settings → Cloud environment → GitHub → Switch to GitHub App fixes new or waking Cloud threads. This awake thread keeps its old login: to push now, offer Teleport to Local, or wait for the sandbox to sleep and wake.
 
+## Git history
+
+- Cloud clones skip old file versions, so history-wide reads (`git log -p`, `git log -S`, `git cat-file` scans) fetch them one at a time and can stall for minutes. Before such reads, fetch them all from `origin` in one batch:
+
+  ```sh
+  ids=$(git rev-list --objects --all --missing=print | sed -n 's/^?//p'); [ -z "$ids" ] || printf '%s\n' "$ids" | GIT_TERMINAL_PROMPT=0 timeout 900 git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --recurse-submodules=no --no-write-fetch-head origin --stdin
+  ```
+
+- If a Git command fails with `could not fetch … from promisor remote`, nothing is lost. Don't commit or reset. Recover:
+  1. If that command was a rebase, run `git rebase --abort`.
+  2. Get your uncommitted changes back: `for r in MERGE_AUTOSTASH CHECKOUT_AUTOSTASH_HEAD; do git rev-parse -q --verify $r >/dev/null && git stash apply $r && git update-ref -d $r; done; true`
+  3. Run the batch fetch above, then that command again.
+
+## MCP sign-in
+
+- The Sign in button above the message box shows only for servers from the user's computer turned on in Settings → Cloud environment → MCP servers. For a server added only in this sandbox, ask them to add it on their computer (`claude mcp add --scope user`) and turn it on there, then send the next message.
+
 ## Snippets
 
 Use `room-cli snippets --help` to manage account-synced or Organization chat snippets. Import Raycast JSON with `room-cli snippets import --file snippets.json` and export with `room-cli snippets export > snippets.json`.

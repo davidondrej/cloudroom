@@ -2,6 +2,7 @@ import {
   agentSwitchSchema,
   backgroundTaskStatusSchema,
   backgroundTaskUsageSchema,
+  creditRefundSchema,
   extensionKindSchema,
   type JsonObject,
   jsonObjectSchema,
@@ -184,6 +185,8 @@ export const timelineSystemRowSchema = z.union([
       neverStopReturn: z
         .object({ fromProvider: text, toProvider: text, toModel: textOrNull })
         .optional(),
+      /** Automatic credit refund for broken compute or spot GPU reclaim. */
+      creditRefund: creditRefundSchema.optional(),
       completedAt,
     }),
     timelineParentChangeSystemRowSchema,

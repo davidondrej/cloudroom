@@ -39,6 +39,10 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
   context variables. Omitted execution flags use remembered project defaults;
   without a remembered model, cloudroom resolves the selected provider and its reported
   default model on the target machine.
+- A Local child in a Git project usually gets a fresh worktree from the default
+  branch. To share this folder, pass `--environment "$ROOM_ENVIRONMENT_ID"`. For
+  your own worktree, pass `--new-environment worktree`. In the Personal project,
+  children always share this folder. A child in another project can't share it.
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.

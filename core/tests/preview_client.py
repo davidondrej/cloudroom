@@ -451,7 +451,7 @@ class WindowsPathTests(unittest.TestCase):
         agents (macOS hides the whole data folder), so a cloud agent can't read added Claude logins or plugin keys. Tools stay readable."""
         private = ['auth.json', 'config.json', 'env.json', 'machine-environment-key', 'desktop-browser-broker.json', 'thread-shares.json',
                    'bb.db', 'search.db-wal', 'cloudroom.db-journal', 'history/t.jsonl', 'cache/cloud/t.json', 'search/index',
-                   'chat-file-copies/a.png', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
+                   'chat-file-copies/a.png', 'worktree-notes/env-1/.env', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
                    'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
                    'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
                    'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519',
@@ -786,6 +786,35 @@ class SetupTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ca}):
                         preview.configure(folder, connection, True, None)
             self.assertEqual(len(restarts), 4)  # First setup, set, changed, cleared; never for an unchanged one.
+
+    def test_saved_paths_keep_no_appimage_folder_and_each_entry_once(self):
+        # #5638: an AppImage launch saved its own and other AppImages' folders ahead of /usr/bin in the service's PATH and
+        # shellPath. Once their app exits, anyone can make them again in /tmp, with a `git` in them.
+        with tempfile.TemporaryDirectory() as root:
+            folder, connection, starts = Path(root) / 'preview', Path(root) / 'cloudroom.json', []
+            connection.write_text(json.dumps({'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'token'})); connection.chmod(0o600)
+            unit, clean = Path(root) / 'systemd/user' / (preview.label(folder) + '.service'), 'Environment="PATH=/home/me/.local/bin:/usr/bin"\n'
+            dirty = ('/home/me/.local/bin:/tmp/.mount_CloudrAbC123:/tmp/.mount_CloudrAbC123/usr/sbin:/home/me/.local/bin:'
+                     '/tmp/.mount_OtherXyZ789/usr/bin:/tmp/appimage_extracted_0a1b/usr/bin:/opt/squashfs-root/bin:/usr/bin')
+            with mock.patch.object(preview, 'launch', lambda folder, stop=False: (stop or starts.append(1), preview.systemd(folder, preview.label(folder), stop))), \
+                    mock.patch.object(preview, 'running', lambda folder: True), mock.patch.object(preview, 'identity', lambda folder: None), \
+                    mock.patch.object(preview.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': root, 'APPDIR': '/opt/squashfs-root/', 'PATH': dirty, 'CLOUDROOM_SHELL_PATH': dirty}):
+                preview.configure(folder, connection, True, None)
+                self.assertIn(clean, unit.read_text())
+                self.assertEqual(preview.private_json(folder / 'config.json')['shellPath'], '/home/me/.local/bin:/usr/bin')
+                # An install that saved them heals, even when this launch's shell lookup fails.
+                preview.save(folder / 'config.json', {**preview.private_json(folder / 'config.json'), 'shellPath': dirty})
+                del os.environ['CLOUDROOM_SHELL_PATH']
+                preview.configure(folder, connection, True, None)
+                self.assertEqual(preview.private_json(folder / 'config.json')['shellPath'], '/home/me/.local/bin:/usr/bin')
+                # So does one whose config.json is clean but whose service is not, as after a `configure --no-start`.
+                unit.write_text(unit.read_text().replace(clean, f'Environment="PATH={dirty}"\n'))
+                preview.configure(folder, connection, False, None)
+                preview.configure(folder, connection, True, None)
+                self.assertIn(clean, unit.read_text())
+                preview.configure(folder, connection, True, None)  # A clean service doesn't restart.
+            self.assertEqual(len(starts), 3)
 
 
 class MacJobTests(unittest.TestCase):

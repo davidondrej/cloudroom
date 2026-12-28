@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  ensureDataTempDir,
   findCliExecutable,
   killProcessGroup,
   spawnPortablePipedProcess,
@@ -221,15 +222,18 @@ const BUCKETS = [
   ["3p-weekly", "Weekly · 3P"],
 ] as const;
 
-/** An added account's plan and limits, read with agy's statusLine in the account's own HOME. No tokens spent. */
+/** An added account's plan and limits, read with agy's statusLine in the account's own HOME. No tokens spent.
+ *  agy runs outside any sandbox, so in a fresh folder in `dataDir`'s private temp folder (#5667). */
 export async function agyUsage(
   home: string,
+  dataDir: string,
 ): Promise<{ plan: string | null; windows: UsageWindow[] } | null> {
   const agy = findCliExecutable("agy");
   if (!agy) throw new Error("Install Antigravity on this computer to read this account's limits.");
   // In the account's own HOME agy can print the email seconds before the quota (#3647).
   const raw = await readAntigravityStatus(
     agy,
+    ensureDataTempDir(dataDir),
     { ...process.env, HOME: home, ...AGY_FILE_LOGIN },
     8_000,
   );

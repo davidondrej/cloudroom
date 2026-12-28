@@ -2166,7 +2166,7 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     expect(starts).toHaveLength(1);
     expect(starts[0]!.workspace).toBeTruthy();
     // The rebuilt prompt is a sandbox's, with its virtual desktop (#3106).
-    expect(starts[0]!.system_prompt).toContain("read the `cloud-computer-use` skill");
+    expect(starts[0]!.system_prompt).toContain("`cloud-computer-use`: 3D in a browser, or desktop apps");
     expect(prompts[0]!.session).toBe(saved.sessionId);
     expect(prompts[0]!.text).toContain("Continue after prune");
     await waitFor(() => labelSwitches.some((l) => l.thread === thread.id && l.session === saved.sessionId), "website label switched to new session");

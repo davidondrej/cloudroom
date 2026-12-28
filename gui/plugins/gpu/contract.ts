@@ -37,6 +37,8 @@ export const approvalPayloadSchema = z.object({
   /** What else approving allows: the thread's GPU budget (ADR 20261113-210000). */
   note: z.string().max(300).optional(),
   volume: z.object({ name: z.string(), credits_per_gb_month: z.number() }).optional(),
+  /** Why the last click didn't go through. */
+  error: z.string().max(300).optional(),
 });
 export type ApprovalPayload = z.infer<typeof approvalPayloadSchema>;
 export const decisionSchema = z.object({ approve: z.boolean() });

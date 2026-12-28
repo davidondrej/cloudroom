@@ -353,6 +353,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
       kind: "local",
     },
   },
+  "host.real_folder": { path: "/private/tmp/reports" },
   "host.file_metadata": {
     path: "/tmp/report.html",
     modifiedAtMs: 1234,
@@ -1428,6 +1429,28 @@ describe("host-daemon command schemas", () => {
       rootPath: "/tmp/bb-data/thread-storage/thread-123",
       ref: "HEAD",
     });
+
+    // A preview lease's read: its folder is fixed, so it needs one.
+    const leased = {
+      type: "host.read_file",
+      path: "/private/tmp/reports/chart.png",
+      pinnedRoot: true,
+    } as const;
+    expect(hostDaemonOnlineRpcCommandSchema.safeParse(leased).success).toBe(
+      false,
+    );
+    expect(
+      hostDaemonOnlineRpcCommandSchema.parse({
+        ...leased,
+        rootPath: "/private/tmp/reports",
+      }),
+    ).toMatchObject({ ...leased, rootPath: "/private/tmp/reports" });
+    expect(
+      hostDaemonOnlineRpcCommandSchema.parse({
+        type: "host.real_folder",
+        path: "/tmp/reports",
+      }),
+    ).toEqual({ type: "host.real_folder", path: "/tmp/reports" });
 
     expect(
       hostDaemonOnlineRpcCommandSchema.parse({

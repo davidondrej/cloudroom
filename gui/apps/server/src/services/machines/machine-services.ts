@@ -1,5 +1,6 @@
 import type { DbConnection } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 import { createMachineEnrollmentService } from "./enrollments.js";
 import { serverAccess } from "./server-access.js";
 
@@ -12,17 +13,17 @@ type EnrollmentRegistryDeps = Pick<
   "db" | "hub" | "logger" | "machineAuth"
 >;
 
-class EnrollmentServicePool {
-  private readonly byDb = new WeakMap<DbConnection, MachineEnrollmentService>();
+const enrollmentServicesByDb = new WeakMap<
+  DbConnection,
+  MachineEnrollmentService
+>();
 
-  obtain(deps: EnrollmentRegistryDeps): MachineEnrollmentService {
-    const cached = this.byDb.get(deps.db);
-    if (cached !== undefined) {
-      return cached;
-    }
-
+export function getMachineEnrollmentService(
+  deps: EnrollmentRegistryDeps,
+): MachineEnrollmentService {
+  return weakMapGetOrCreate(enrollmentServicesByDb, deps.db, () => {
     const { db, hub, machineAuth } = deps;
-    const created = createMachineEnrollmentService({
+    return createMachineEnrollmentService({
       db,
       isConnected: (id) => hub.hasDaemonForHost(id),
       machineAuth,
@@ -30,15 +31,5 @@ class EnrollmentServicePool {
         resolve: (grantRequest) => serverAccess.resolve(deps, grantRequest),
       },
     });
-    this.byDb.set(db, created);
-    return created;
-  }
-}
-
-const pool = new EnrollmentServicePool();
-
-export function getMachineEnrollmentService(
-  deps: EnrollmentRegistryDeps,
-): MachineEnrollmentService {
-  return pool.obtain(deps);
+  });
 }

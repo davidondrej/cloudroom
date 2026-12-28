@@ -140,6 +140,44 @@ export function listQueuedThreadMessages(
   });
 }
 
+/** A notice or an agent's message. A retry, a scheduled and a Hard Queue one keep their place. */
+const isFromAgent = (row: QueuedThreadMessageRow): boolean =>
+  row.payloadKind === "inline" &&
+  !row.hardQueue &&
+  (row.systemNotice !== null ||
+    (row.senderThreadId !== null && row.sendAt === null));
+
+/**
+ * A person's message goes ahead of what agents left at the end of the queue
+ * (docs/scopes/queue.md). A Hard Queue one waits for the agents, so it stays
+ * last, and so does any on a thread that still has to start with its own task.
+ */
+function resolveSortKeyAheadOfAgents(
+  tx: DbTransaction,
+  input: CreateQueuedThreadMessageInput,
+): string | null {
+  if (
+    input.systemNotice !== null ||
+    input.senderThreadId ||
+    input.hardQueue ||
+    input.payload.kind !== "inline" ||
+    findOneRow(tx, threads, eq(threads.id, input.threadId))?.status === "pending"
+  ) {
+    return null;
+  }
+  const rows = listQueuedThreadMessages(tx, input.threadId, {
+    includeClaimed: true,
+  });
+  const last = rows.map(isFromAgent).lastIndexOf(false);
+  const next = rows[last + 1];
+  return next === undefined
+    ? null
+    : createOrderKeyBetween({
+        previousKey: rows[last]?.sortKey ?? null,
+        nextKey: next.sortKey,
+      });
+}
+
 export function createQueuedThreadMessageInTransaction(
   tx: DbTransaction,
   input: CreateQueuedThreadMessageInput,
@@ -154,6 +192,7 @@ export function createQueuedThreadMessageInTransaction(
   const sortKey =
     input.sortKey ??
     resolveSortKeyForQueuedAt(tx, input.threadId, input.queuedAt) ??
+    resolveSortKeyAheadOfAgents(tx, input) ??
     (last
       ? createOrderKeyAfter({ previousKey: last.sortKey })
       : createOrderKeyBetween({ previousKey: null, nextKey: null }));
@@ -494,7 +533,8 @@ export function listDueScheduledQueuedThreadMessages(
       autoDrainableRowPredicate(),
       exists(liveOwnerThread),
     ),
-    orderBy: [asc(queuedThreadMessages.sendAt), asc(queuedThreadMessages.id)],
+    // Reports that waited for each other share one time.
+    orderBy: [asc(queuedThreadMessages.sendAt), ...QUEUE_SORT_ORDER],
   });
 }
 

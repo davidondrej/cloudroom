@@ -95,7 +95,7 @@ function usePhone() {
 function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = useMemo(() => approvalPayloadSchema.safeParse(interaction.payload), [interaction.payload]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [submitError, setError] = useState<string | null>(null);
   const phone = usePhone();
   if (!parsed.success)
     return (
@@ -104,6 +104,7 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
       </Button>
     );
   const p = parsed.data;
+  const error = submitError ?? p.error;
   const mac = p.gpu === "Mac";
   const name = p.name ?? p.gpu;
   const gpu = (p.count ?? 1) > 1 ? `${p.count}× ${name}` : name;

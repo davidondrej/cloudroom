@@ -211,6 +211,17 @@ export type PlanUsage = { plan: string; credits: number | null; creditsLimit: nu
  *  in the last hour, and how many subagents used most of them (0: the thread itself did). */
 export type CreditBurn = { credits: number; subagents: number; programs?: string[] };
 const burningSchema = z.array(z.object({ thread: z.string(), credits: z.number(), hot: z.boolean(), subagents: z.number(), burst: z.boolean().optional(), programs: z.array(z.string()).optional() })).catch([]);
+const creditRefundNoticeSchema = z.object({
+  id: z.string().min(1),
+  thread_id: z.string().min(1),
+  kind: z.enum(["gpu_preempt", "sandbox_wake", "sandbox_frozen", "sandbox_crashed", "sandbox_locked"]),
+  reason: z.string().min(1),
+  credits: z.number().int().positive(),
+  detail: z.string(),
+  at: z.string().min(1),
+});
+export type CreditRefundNotice = z.infer<typeof creditRefundNoticeSchema>;
+const creditRefundsSchema = z.array(creditRefundNoticeSchema).catch([]);
 /** The website's `secrets` answer for a thread's sandbox (web/app/api/desktop/sandboxes/route.ts). */
 const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), mac_jobs: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional() });
 type SecretsAnswer = z.infer<typeof secretsAnswerSchema>;
@@ -1524,6 +1535,8 @@ export class SandboxDirectory {
   onRemoteAwake: () => void = () => {};
   /** Gets the token the website refused as signed out, so the app signs out too and asks to sign in again. */
   onSignedOut: (token: string) => void = () => {};
+  /** Gets recent automatic credit refunds from each usage poll; the host records each unseen refund once in its thread. */
+  onRefunds: (refunds: CreditRefundNotice[]) => void = () => {};
   /** `woke` runs after each wake, so the Mac helper lists the new sandbox now instead of at its next minute check. */
   constructor(
     readonly account: () => Promise<SandboxAccount | null>,
@@ -2459,6 +2472,14 @@ export class SandboxDirectory {
         const rows = burningSchema.parse(sent ?? []);
         this.burning = new Map(rows.filter((row) => row.hot || this.burning.has(row.thread)).map((row) => [row.thread, { credits: row.credits, subagents: row.subagents }]));
         this.coachBurning = new Map(rows.filter((row) => row.hot || row.burst).map((row) => [row.thread, { credits: row.credits, subagents: row.subagents, ...(row.programs?.length ? { programs: row.programs } : {}) }]));
+      }
+      const rawRefunds = (value as { refunds?: unknown } | null)?.refunds;
+      if (Array.isArray(rawRefunds) && rawRefunds.length > 0) {
+        const parsedRefunds = creditRefundsSchema.safeParse(rawRefunds);
+        if (parsedRefunds.success && parsedRefunds.data.length > 0) {
+          try { this.onRefunds(parsedRefunds.data); }
+          catch (error) { console.warn("Failed to record credit refunds:", error instanceof Error ? error.message : String(error)); }
+        }
       }
       // Bought or gifted credits lift Free's monthly thread cap on the website, so the app stops waiting on it too.
       if (parsed.success && parsed.data.plan === "free" && parsed.data.extra_credits > 0) this.liftFreeCap();
@@ -3521,7 +3542,7 @@ export class SandboxDirectory {
     // The key goes into shell files, so only the letters of a DeepAPI key are accepted.
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
       .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only,
-        undefined, undefined, this.deepapi?.enabled ? undefined : { "X-Cloudroom-DeepAPI": "4" }));
+        undefined, undefined, this.deepapi?.enabled ? undefined : { "X-Cloudroom-DeepAPI": "5" }));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
     this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;

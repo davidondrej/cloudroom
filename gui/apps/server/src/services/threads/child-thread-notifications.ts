@@ -25,7 +25,9 @@ import {
   isThreadQueueAutoSendPaused,
   listActiveBackgroundTaskCountsByThreadIds,
   listQueuedThreadMessages,
+  listQueuedThreadMessagesWaitingOnKind,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
+  listUnarchivedAssignedChildThreads,
   queuedThreadMessages,
   threads,
   type DbConnection,
@@ -178,6 +180,8 @@ const CHILD_THREAD_RUNNING_COMMAND_GUIDANCE =
   "Background commands it started are still running, so this may not be its final result. Check its thread if you need to know.";
 const CHILD_THREAD_BATCH_RUNNING_COMMAND_GUIDANCE =
   "Threads with background commands still running may not have finished. Check their threads if you need to know.";
+/** How long a finished child's report waits for the children still working (docs/scopes/queue.md). */
+const CHILD_THREAD_SIBLING_WAIT_MS = 2 * 60_000;
 const childThreadTurnNotificationBatches = new Map<
   string,
   ChildThreadTurnNotificationBatch
@@ -652,6 +656,39 @@ function childThreadTurnNotificationLogMessage(
   }
 }
 
+/**
+ * An idle parent's children report together: a report waits for the ones still
+ * working, at most 2 minutes from the first, so one turn takes them all. An
+ * answer to the parent never waits, nor does the last child's report.
+ */
+function siblingWaitUntil(
+  db: DbConnection,
+  parentThreadId: string,
+  items: ChildThreadTurnNotificationBatchItem[],
+): number | undefined {
+  const parent = getThread(db, parentThreadId);
+  const working = listUnarchivedAssignedChildThreads(db, { parentThreadId }).some(
+    (child) =>
+      (child.status === "starting" || child.status === "active") &&
+      !items.some((item) => item.childThread.id === child.id) &&
+      isParentNotifiableChildThread(child) &&
+      (child.visibility !== "hidden" || parent?.visibility === "hidden"),
+  );
+  if (
+    !working ||
+    items.some((item) => answersParent(db, childTurnReport(parentThreadId, item)))
+  ) {
+    return undefined;
+  }
+  const waiting = listQueuedThreadMessagesWaitingOnKind(db, {
+    kind: "time",
+    threadId: parentThreadId,
+  }).flatMap((row) =>
+    row.systemNotice !== null && row.sendAt !== null ? [row.sendAt] : [],
+  );
+  return Math.min(Date.now() + CHILD_THREAD_SIBLING_WAIT_MS, ...waiting);
+}
+
 async function flushChildThreadTurnNotificationBatch(
   deps: LoggedPendingInteractionWorkSessionDeps,
   parentThreadId: string,
@@ -727,7 +764,12 @@ async function flushChildThreadTurnNotificationBatch(
             sent.map(({ childThread: { id } }) => [id, sequence(id)]),
           ),
         },
-        ...(checked ? { stillCurrent: check } : { stillAccurate: check }),
+        ...(checked
+          ? { stillCurrent: check }
+          : {
+              stillAccurate: check,
+              waitUntil: () => siblingWaitUntil(deps.db, parentThreadId, sent),
+            }),
       });
       // A child that moved on while this was prepared gets it sent now.
       if (toldRequest)

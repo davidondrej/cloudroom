@@ -321,6 +321,9 @@ importers:
 
   apps/connect:
     dependencies:
+      '@cloudroom/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@cloudroom/tunnel-contract':
         specifier: workspace:*
         version: link:../../packages/tunnel-contract

@@ -2340,7 +2340,11 @@ async function finishQuit(): Promise<void> {
     desktopUpdateService?.stop();
     desktopAutoUpdateService?.stop();
     idleInstall?.stop();
-    desktopBrowserViewManager?.destroyAll();
+    // Agents' saved logins reach the disk first: usually 0.1 s, 0.6 s on a busy Windows PC. Never waits more than 5 s.
+    await Promise.race([
+      desktopBrowserViewManager?.destroyAll(),
+      new Promise((resolve) => setTimeout(resolve, 5_000)),
+    ]);
     await desktopWindowFactory?.persistOpenWindows().catch((error: unknown) => {
       desktopLogger.warn(
         `Could not save window state during quit: ${error instanceof Error ? error.message : String(error)}`,
@@ -3189,7 +3193,8 @@ async function runDesktopApp(): Promise<void> {
     process.env.CURL_SSL_BACKEND ??= "secure-transport";
   }
   // The probe spawns its shell synchronously, before bundled Git joins this process's PATH below, so the user's
-  // PATH it reads (saved as CLOUDROOM_SHELL_PATH for Mac jobs) never contains it.
+  // PATH it reads (saved as CLOUDROOM_SHELL_PATH for Mac jobs) never contains it. An AppImage's shell inherits its
+  // mount, so the saved copy drops AppImage folders (#5638).
   shellPathReady = ensurePackagedUserShellPath({
     env: process.env,
     isPackaged: app.isPackaged,

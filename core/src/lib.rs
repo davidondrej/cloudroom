@@ -123,6 +123,9 @@ pub const FEATURES: &[&str] = &[
     // `cloudroom fs` (the app's file commands) and `cloudroom terminal` (a program on a new terminal over stdio):
     // the host daemon checks these before using them, so a stale build falls back to the old TypeScript.
     "fs",
+    // `cloudroom fs read|read-relative|metadata` with a root open the file with no link in its path, only a regular
+    // file with one name, and honor `pinnedRoot`. The daemon sends reads only to a Core with this.
+    "fs_no_links",
     "local_terminal",
     "director_scan",
     // A running `/v1/vm/run` keeps the sandbox awake (dashboard `vm`, drain): the Compute API's exec needs it.

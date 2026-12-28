@@ -436,8 +436,9 @@ function withoutRefusedDefault(
 
 /** Cloudroom's list keeps older versions for chats already on them. They stay valid, but no picker offers them. */
 function hideOldVersions({ models, selectedOnlyModels }: Pick<CatalogGood, "models" | "selectedOnlyModels">) {
-  const isOld = (model: AvailableModel) =>
-    model.id.startsWith("cloudroom/") && versionsOf(model.id, models)[0] !== model;
+  // Pi and OpenCode also list other providers' models: those are never a newer version of ours.
+  const ours = models.filter((model) => model.id.startsWith("cloudroom/"));
+  const isOld = (model: AvailableModel) => ours.includes(model) && versionsOf(model.id, ours)[0] !== model;
   return {
     models: models.filter((model) => !isOld(model)),
     selectedOnlyModels: [...selectedOnlyModels, ...models.filter(isOld)],

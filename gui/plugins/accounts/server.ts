@@ -943,7 +943,10 @@ export default async function plugin(room: RoomPluginApi) {
     if (account.provider === "acp-cursor")
       return { windows: await cursorUsage(await readCursorKey(account)), credits: null };
     if (account.provider === "acp-antigravity") {
-      const read = await agyUsage(agyHome(account.id));
+      const read = await agyUsage(
+        agyHome(account.id),
+        room.server.experimental_dataDir,
+      );
       if (!read) return null;
       if (!read.windows.length) {
         if (previous?.windows.length) return null;

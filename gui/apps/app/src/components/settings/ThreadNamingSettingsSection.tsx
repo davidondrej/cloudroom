@@ -374,7 +374,7 @@ export function DeepapiSettingsSection() {
     >
       <SettingsWithControl
         label="Pay with Cloud Credits"
-        description="Turn off to block DeepAPI spending across all your threads and clear your search preference."
+        description="Turn off to block DeepAPI spending across all your threads and clear your DeepAPI answers."
       >
         <Switch
           aria-label="Pay with Cloud Credits"

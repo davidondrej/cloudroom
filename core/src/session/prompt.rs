@@ -110,11 +110,17 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
             {
                 prompt.revision = prompt.revision.saturating_add(1);
                 let mut updated = prompt_payload(&receipt.input);
+                // Another child's report joined this one, which keeps its sender (`command_from`).
+                if let Some(until) = receipt.input.get("wait_until") {
+                    updated["wait_until"] = until.clone();
+                    updated["relay_from"] = prompt.input["relay_from"].clone();
+                }
                 for key in [
                     "reasoning",
                     "service_tier",
                     "auto_compact_window",
                     "hard_queue",
+                    "wait_until",
                 ] {
                     if updated.get(key).is_none()
                         && let Some(value) = prompt.input.get(key)
@@ -130,6 +136,12 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
                 && let Some(prompt) = prompts.get_mut(target)
             {
                 prompt.input["hard_queue"] = Value::Bool(false);
+            }
+            // The user sends the queue on: no child's report in it waits for the others any longer.
+            for prompt in prompts.values_mut() {
+                if prompt.input["wait_until"].is_u64() {
+                    prompt.input["wait_until"] = Value::from(0);
+                }
             }
         }
         "cancel" if matches!(receipt.state.as_str(), "accepted" | "completed") => {

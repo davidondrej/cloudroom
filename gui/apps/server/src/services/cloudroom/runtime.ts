@@ -218,6 +218,7 @@ export class CloudRuntime implements SyncHost {
     });
     this.sandboxes.onRemoteAwake = () => { if (!host.config.appVersion.startsWith("0.0.0")) void checkPreviewsNow(host.deps).catch(() => {}); };
     this.sandboxes.onSignedOut = (token) => void this.hooks.disconnectRefused?.(token).catch((error: unknown) => this.host.warn("The sign-out the website asked for was not saved", error));
+    this.sandboxes.onRefunds = (refunds) => this.host.recordCreditRefunds(refunds);
     this.sandboxes.keySource = (thread) => keySourceOf(command(host.db, `first_${thread}`)?.input);
     this.sandboxes.skipLogins = async () => {
       const markers = await loginMarkers(host.deps);
@@ -237,7 +238,7 @@ export class CloudRuntime implements SyncHost {
       if (!await copyMacLogin(host.deps, "cursor")) skip.add("cursor");
       return skip;
     };
-    this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body));
+    this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body), (...note) => host.noteLocal(...note));
     this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes, (sandbox, sync) => this.hooks.syncGrantedParent?.(sandbox, sync) ?? (sync === false ? Promise.resolve() : this.sync.run()));
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account), () => this.sandboxes.account(),

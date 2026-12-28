@@ -4,6 +4,7 @@ import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getPromptDraftAccessor,
+  holdPendingPromptMessage,
   useFailedPromptMessages,
   usePromptDraftInputThreadIds,
   type FailedSend,
@@ -477,6 +478,47 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
     act(() => result.current.draft.restoreFailedSend({ ...sent, text: "second" }, { cleared: true, refused: false }));
     render(<FailedMessageNotice storageKey={result.current.draft.storageKey} />);
     expect(document.body.textContent).toContain("2 messages may not have been sent");
+  });
+
+  it("persists pending in-flight messages across a reload while hiding them in the current tab", async () => {
+    const scope = uniqueScope();
+    const { result, unmount } = renderHook(() => {
+      const draft = usePromptDraftStorage(scope);
+      return { draft, failed: useFailedPromptMessages(draft.storageKey) };
+    });
+    const key = result.current.draft.storageKey;
+    const reqA = { key: "cloudroom-request:thr-pending", value: "fp-a:id-a" };
+    const reqB = { key: "cloudroom-request:thr-pending", value: "fp-b:id-b" };
+    const releaseA = holdPendingPromptMessage(key, { ...sent, text: "First pending" }, reqA);
+    const releaseB = holdPendingPromptMessage(key, { ...sent, text: "Second pending" }, reqB);
+
+    // Hidden in this tab while still in flight, and persisted under pending keys (not failed keys yet).
+    expect(result.current.failed.count).toBe(0);
+    expect(failedKeys()).toHaveLength(0);
+    expect(
+      Object.keys(window.localStorage).filter((k) => k.startsWith("room.pending-messages:")),
+    ).toHaveLength(2);
+    unmount();
+
+    // Releasing one before reload removes it cleanly; the other survives a reload and is promoted to failed.
+    releaseB();
+    expect(
+      Object.keys(window.localStorage).filter((k) => k.startsWith("room.pending-messages:")),
+    ).toHaveLength(1);
+
+    // Simulate a page reload by re-importing the module with empty in-memory state.
+    const releaseC = holdPendingPromptMessage(key, { ...sent, text: "Third pending" }, reqB);
+    vi.resetModules();
+    const reloaded = await import("./usePromptDraftStorage");
+    const afterReload = renderHook(() => reloaded.useFailedPromptMessages(key));
+    expect(afterReload.result.current.count).toBe(2);
+    expect(afterReload.result.current.uncertain).toBe(true);
+    expect(afterReload.result.current.message?.draft.text).toBe("First pending");
+    expect(afterReload.result.current.message?.request).toEqual(reqA);
+    afterReload.unmount();
+
+    releaseA();
+    releaseC();
   });
 });
 

@@ -13,7 +13,13 @@ import {
   stampRequested,
 } from "./cloudroom-version.mjs";
 
-import { prepareCore, preparePi, prepareRuntimes, prepareWindowsSigning } from "./prepare-runtimes.mjs";
+import {
+  prepareCore,
+  preparePi,
+  prepareRuntimes,
+  prepareWindowsSigning,
+  verifyPreparedRuntimes,
+} from "./prepare-runtimes.mjs";
 import { unregisterBundle } from "./macos-bundle.mjs";
 import notarizeHook from "./notarize.cjs";
 
@@ -66,6 +72,8 @@ const azureSigningKeys = [
 const printConfigFlag = "--print-config";
 // Same as ROOM_CLOUDROOM_STAMP=1, for package scripts that run in cmd.exe.
 const stampFlag = "--stamp";
+// CI prepares runtimes in an earlier step without signing secrets; the signing step only verifies them (#5436).
+const skipPrepareFlag = "--skip-prepare";
 
 /** Azure signing options, or undefined when none of its settings are set. */
 function azureSignOptions(env) {
@@ -368,8 +376,9 @@ async function main() {
   const args = process.argv.slice(2);
   const printConfig = args.includes(printConfigFlag);
   const adHoc = args.includes("--ad-hoc");
+  const skipPrepare = args.includes(skipPrepareFlag);
   const electronBuilderArgs = args.filter(
-    (arg) => arg !== printConfigFlag && arg !== "--ad-hoc" && arg !== stampFlag,
+    (arg) => arg !== printConfigFlag && arg !== "--ad-hoc" && arg !== stampFlag && arg !== skipPrepareFlag,
   );
   const windows = !electronBuilderArgs.includes("--win")
     ? false
@@ -410,9 +419,20 @@ async function main() {
   } else {
     logSigningPlan(signingPlan);
   }
-  // Fail before the long build if the signing tools don't check out.
-  const trustedSigningModule = config.win?.azureSignOptions ? await prepareWindowsSigning() : undefined;
-  if (!prepackaged) {
+  // Fail before the long build if the signing tools or prepared runtimes don't check out.
+  let trustedSigningModule;
+  const wantWindowsSigning = Boolean(config.win?.azureSignOptions);
+  if (prepackaged) {
+    trustedSigningModule = wantWindowsSigning
+      ? await prepareWindowsSigning({ offline: skipPrepare })
+      : undefined;
+  } else if (skipPrepare) {
+    trustedSigningModule = await verifyPreparedRuntimes({
+      linux: electronBuilderArgs.includes("--linux"),
+      windowsSigning: wantWindowsSigning,
+    });
+  } else {
+    trustedSigningModule = wantWindowsSigning ? await prepareWindowsSigning() : undefined;
     // Linux bundles Core + Pi; macOS and Windows also bundle Python (and macOS Git).
     if (electronBuilderArgs.includes("--linux")) {
       await prepareCore();

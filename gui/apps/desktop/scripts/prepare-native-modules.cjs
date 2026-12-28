@@ -151,6 +151,42 @@ function resolveBetterSqlite3PrebuildArguments({
   ];
 }
 
+const CLEAN_NATIVE_ENV_KEYS = new Set([
+  "path",
+  "home",
+  "userprofile",
+  "homedrive",
+  "homepath",
+  "tmpdir",
+  "tmp",
+  "temp",
+  "systemroot",
+  "comspec",
+  "windir",
+  "lang",
+  "lc_all",
+]);
+
+/** Minimal environment for native-module verification subprocesses so signing secrets never leak (#5436). */
+function cleanNativeEnv(overrides = {}) {
+  const clean = {};
+  const seen = new Set();
+  for (const [key, value] of Object.entries(overrides)) {
+    if (typeof value === "string") {
+      clean[key] = value;
+      seen.add(key.toLowerCase());
+    }
+  }
+  for (const [key, value] of Object.entries(process.env)) {
+    const lower = key.toLowerCase();
+    if (!seen.has(lower) && CLEAN_NATIVE_ENV_KEYS.has(lower) && typeof value === "string" && value.length > 0) {
+      clean[key] = value;
+      seen.add(lower);
+    }
+  }
+  return clean;
+}
+
 async function runPrebuildInstall(packageDirectory, prebuildArguments) {
   const requireFromPackage = createRequire(
     path.join(packageDirectory, "package.json"),
@@ -165,6 +201,7 @@ async function runPrebuildInstall(packageDirectory, prebuildArguments) {
       [prebuildInstallBinPath, ...prebuildArguments],
       {
         cwd: packageDirectory,
+        env: cleanNativeEnv(),
         stdio: "inherit",
       },
     );
@@ -204,7 +241,7 @@ async function prepareBetterSqlite3PackageDirectory(packageDirectory, options) {
         packageDirectory,
       ],
       {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        env: cleanNativeEnv({ ELECTRON_RUN_AS_NODE: "1" }),
         stdio: "pipe",
         timeout: 30_000,
       },
@@ -263,7 +300,7 @@ async function prepareParcelWatcherPackageDirectory(packageDirectory, options) {
     electron,
     ["-e", "require(process.argv[1]);", packagedPlatformDirectory],
     {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: cleanNativeEnv({ ELECTRON_RUN_AS_NODE: "1" }),
       stdio: "pipe",
       timeout: 30_000,
     },

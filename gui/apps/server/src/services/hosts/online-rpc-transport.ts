@@ -9,6 +9,7 @@ import type { WorkSessionDeps } from "../../types.js";
 import { HostOnlineRpcCancelledError } from "../../ws/hub.js";
 import { cloudroom, localBurnCoach } from "../cloudroom/commands.js";
 import { inactiveHostUnavailableDetails } from "../lib/lifecycle-api-errors.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 import {
   takesInstructions,
   withInstructionInput,
@@ -27,15 +28,6 @@ export interface RpcDispatchArgs {
 // Commands to a host leave in the order they were made, also after a wait,
 // so a cancel never overtakes the command it cancels (#2171).
 const sendTailsByHub = new WeakMap<object, Map<string, Promise<void>>>();
-
-function getSendTailMap(hub: object): Map<string, Promise<void>> {
-  let byHost = sendTailsByHub.get(hub);
-  if (!byHost) {
-    byHost = new Map();
-    sendTailsByHub.set(hub, byHost);
-  }
-  return byHost;
-}
 
 export function assertRpcNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -213,7 +205,7 @@ export function dispatchHostOnlineRpc(
     });
   };
 
-  const tails = getSendTailMap(deps.hub);
+  const tails = perDbRegistry(sendTailsByHub, deps.hub);
   const previous = tails.get(args.hostId);
   if (
     previous === undefined &&

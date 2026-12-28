@@ -1,3 +1,5 @@
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
+
 const GLOBAL_SLOT_CAP = 4;
 
 interface CleanupTask {
@@ -106,10 +108,9 @@ export function withEnvironmentCleanupSlot(
   hostId: string | null,
   run: () => Promise<void>,
 ): Promise<void> {
-  let scheduler = schedulers.get(db);
-  if (scheduler === undefined) {
-    scheduler = new CleanupSlotScheduler();
-    schedulers.set(db, scheduler);
-  }
-  return scheduler.schedule(hostId, run);
+  return weakMapGetOrCreate(
+    schedulers,
+    db,
+    () => new CleanupSlotScheduler(),
+  ).schedule(hostId, run);
 }

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
 import { cloudroomCommands, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import { serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread } from "@cloudroom/domain";
+import { isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread } from "@cloudroom/domain";
 import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
@@ -136,16 +136,18 @@ export class CloudQueue {
   }
 
   private queuedMessage(saved: Binding, c: Command, provider: string) {
-    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean };
+    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean; wait_until?: number };
     const revision = stored.revision ?? 1;
+    // A child's report may wait for the thread's other agents (docs/scopes/queue.md).
+    const system = isCloudroomNote(c.id, stored.text), sendAt = system && stored.wait_until && stored.wait_until > Date.now() ? stored.wait_until : null;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
-      id: c.id, threadId: saved.threadId, initiator: "user", senderThreadId: null,
+      id: c.id, threadId: saved.threadId, initiator: system ? "system" : "user", senderThreadId: null,
       content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
       model: saved.model, reasoningLevel: automaticReasoning(provider, saved.model, commandReasoning(c.input) ?? saved.reasoning, capabilities), permissionMode: "full",
       serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(this.rt.host.db, saved.threadId)),
       ...(stored.hard_queue ? { hardQueue: true } : {}),
-      sendAt: null, waitingOn: null, failureReason: null, payload: { kind: "inline" },
+      sendAt, waitingOn: sendAt ? { kind: "time" } : null, failureReason: null, payload: { kind: "inline" },
       editable: (c.state === "sending" || c.state === "accepted") && capabilities?.queue_edit === true,
       pausedByStop: this.stopHeld(saved), createdAt: c.createdAt, updatedAt: c.createdAt + revision - 1,
     });

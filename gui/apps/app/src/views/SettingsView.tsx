@@ -1155,8 +1155,8 @@ export function PrivacySettingsSection({
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
                 Reports include setup details, desktop sign-in provider, steps,
                 and outcomes (linked by a random per-attempt ID, never sign-in
-                codes or links), response times, UI freezes,
-                unexpected scroll jumps, memory and CPU use, whether known
+                codes or links), response times, UI freezes, slow typing,
+                failed sends, unexpected scroll jumps, memory and CPU use, whether known
                 malware was found, and error and crash logs with sensitive
                 details removed.
                 When you sign in, Cloudroom links reports to your account.

@@ -12,6 +12,7 @@ import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
 import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
 import { cloudGitThreadId } from "@cloudroom/domain";
+import { connectPage, type ConnectLink } from "@cloudroom/domain/connect-page";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
@@ -816,9 +817,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_gpu", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>;
+    if (body.thread) service.gpuApprovals.waits[reply.next ? "add" : "delete"](body.thread);
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
     else if (body.thread && body.argv[body.argv[0] === "macos" ? 1 : 0] === "stop") void service.gpuApprovals.recheck(body.thread);
+    if (typeof reply.output === "string" && reply.output.includes("refunded automatically")) {
+      void service.sandboxes.refreshUsageNow().catch(() => {});
+    }
     return context.json(reply);
   });
   // `room-cli deploy` (docs/scopes/hosting-offering.md) and `room-cli storage` (docs/scopes/storage-offering.md) from Local threads.
@@ -957,16 +962,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) });
   });
   app.get("/api/v1/cloudroom/account/mcp/callback", async (context) => {
-    const escape = (text: string) => text.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
-    const page = (title: string, detail: string) => context.html(`<!doctype html><meta charset="utf-8"><title>${escape(title)}</title><body style="font:15px system-ui;margin:15vh auto;max-width:28rem;padding:0 1rem;text-align:center"><h1 style="font-size:20px">${escape(title)}</h1><p>${escape(detail)}</p></body>`);
+    const page = (link: ConnectLink, title: string, text: string) => context.html(connectPage({ peer: "app", link, title, text }));
     try {
       const sandboxes = cloudroom(deps).sandboxes;
       const { name, server, signIn, account } = await finishMcpSignIn(new URL(context.req.url).searchParams, await sandboxes.account());
       await sandboxes.saveMcpSignIn(name, server, signIn, account);
-      return page(`Signed in to ${name}`, "Claude Code cloud threads can use it from their next message. You can close this tab.");
+      return page("ok", `Signed in to ${name}`, "Claude Code cloud threads can use it from their next message. You can close this tab.");
     } catch (error) {
       deps.logger.warn({ error: error instanceof Error ? error.message : String(error) }, "Cloud MCP sign-in failed");
-      return page("Sign-in didn't finish", `${error instanceof Error ? error.message : String(error)} Try again in Cloudroom.`);
+      return page("bad", "Sign-in didn't finish", `${error instanceof Error ? error.message : String(error)} Try again in Cloudroom.`);
     }
   });
   app.post("/api/v1/cloudroom/account/mcp", async (context) => {

@@ -27,7 +27,9 @@ import {
   accountHandles,
   accountServers,
   cloudServer,
+  beginRetireMac,
   beginRevokeAllSessions,
+  beginRevokeMacSessions,
   beginRevokeSession,
   sessionByToken,
   completeRevokeSessions,
@@ -42,6 +44,7 @@ import {
   deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
+  finishRetireMac,
   hasPhone,
   dropAppCode,
   redeemAppCode,
@@ -59,7 +62,7 @@ import {
   retireAccountServers,
   retireAccountVps,
   retireKey,
-  retireServer,
+  retireStaleMacs,
   serverByCredential,
   serverByHandle,
   serverById,
@@ -67,6 +70,7 @@ import {
   sessionWithServerLookup,
   setServerName,
   sha256Hex,
+  tunnelKey,
   type Server,
   type Session,
 } from "./store.js";
@@ -303,6 +307,8 @@ async function openComputer(request: Request, env: Env, ctx: ExecutionContext, s
   const label = self.name ?? "Mac";
   const created = await createMacSession(env.DB, target.id, self, label);
   if (created === null) return json({ error: "Unknown Mac." }, 401);
+  if (created === "off")
+    return json({ error: "That Mac is offline.", offline: true }, 409);
   if (!created.replaced) {
     notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
   }
@@ -588,6 +594,17 @@ async function register(request: Request, env: Env): Promise<Response> {
   const userId = await websiteUser(env, "/api/desktop/connect", authorization);
   if (userId === 401 || userId === 403) return json({ error: "Cloudroom rejected this Mac's sign-in." }, 401);
   if (userId === null) return json({ error: "Cloudroom could not verify this Mac. Try again soon." }, 503);
+  // Another account's row for this install, or this one's unfinished sign-out, ends first (#5633). Its retry finds it again.
+  for (const stale of await retireStaleMacs(env.DB, userId, installId)) {
+    if (!(await endMacAccess(env, stale)))
+      return json(
+        {
+          error: "Could not close this Mac's old connections. Try again soon.",
+        },
+        503,
+      );
+    await finishRetireMac(env.DB, stale);
+  }
   const registered = await registerServer(env.DB, userId, installId);
   if (!registered) {
     return json({ error: `This account has the most Macs Cloudroom allows (${MACS_PER_ACCOUNT}). Contact support to remove old ones.` }, 409);
@@ -878,40 +895,86 @@ async function phonesChanged(request: Request, env: Env, ctx: ExecutionContext):
   return json({ ok: true }, 202);
 }
 
+/** Closes revoked sign-ins' open connections on every relay object of the account and its phones' live events. False if
+ *  one did not answer. */
+async function closeSessions(
+  env: Env,
+  userId: string,
+  sessionIds: string[],
+  tokenHashes: string[],
+): Promise<boolean> {
+  const revokeBody = JSON.stringify({ sessionIds, tokenHashes });
+  const revoke = (stub: DurableObjectStub, host: string) =>
+    stub
+      .fetch(
+        new Request(`https://${host}/__control/revoke-session`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: revokeBody,
+        }),
+      )
+      .then(
+        (response) => response.ok,
+        () => false,
+      );
+  const closed = await Promise.all([
+    ...(await accountHandles(env.DB, userId)).map((handle) =>
+      revoke(
+        env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle)),
+        `${handle}.${env.BASE_DOMAIN}`,
+      ),
+    ),
+    revoke(phoneEventsStub(env, userId), `phone.${env.BASE_DOMAIN}`),
+  ]);
+  return !closed.includes(false);
+}
+
 /** Ends one sign-in and the ones made from it (its port shares), and closes their open connections on every Mac. The
  *  Mac's per-phone sign-out and the phone's own Sign out both use it. */
 async function revokeOne(env: Env, userId: string, sessionId: string): Promise<Response> {
   const { sessionIds, tokenHashes } = await beginRevokeSession(env.DB, userId, sessionId);
   if (sessionIds.length > 0) {
-    const revokeBody = JSON.stringify({ sessionIds, tokenHashes });
-    const closed = await Promise.all([
-      ...(await accountHandles(env.DB, userId)).map((handle) =>
-        env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle))
-          .fetch(
-            new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/revoke-session`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: revokeBody,
-            }),
-          )
-          .then((response) => response.ok, () => false),
-      ),
-      phoneEventsStub(env, userId)
-        .fetch(
-          new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-session`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: revokeBody,
-          }),
-        )
-        .then((response) => response.ok, () => false),
-    ]);
-    if (closed.includes(false)) {
+    if (!(await closeSessions(env, userId, sessionIds, tokenHashes))) {
       return json({ error: "Could not close that session's connections. Try again." }, 503);
     }
     await completeRevokeSessions(env.DB, tokenHashes);
   }
   return json({ revoked: sessionIds.length > 0 });
+}
+
+/** Ends what a retired Mac key reached (#5633): its tunnel and its remote hosts' tunnels close, and the Mac-to-Mac
+ *  sign-ins it made and the ones made to it end with their port shares. Phones keep theirs. False if a relay object did
+ *  not answer: nothing is marked closed, so the caller fails and its retry closes the rest. */
+async function endMacAccess(env: Env, mac: Server): Promise<boolean> {
+  const { sessionIds, tokenHashes, hosts } = await beginRevokeMacSessions(
+    env.DB,
+    mac,
+  );
+  const closed = await Promise.all([
+    controlAll(env, [mac.handle, ...hosts], "close"),
+    sessionIds.length === 0 ||
+      closeSessions(env, mac.userId, sessionIds, tokenHashes),
+  ]);
+  if (closed.includes(false)) return false;
+  await completeRevokeSessions(env.DB, tokenHashes);
+  return true;
+}
+
+/** Remote access off, sign-out, or another account on this Mac (`PhoneRelay.retire`). The key stops working first, so it
+ *  can't open anything new meanwhile. A 503 keeps the app's saved key, and only its retry can still finish (#5633). */
+export async function unregister(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const mac = await beginRetireMac(env.DB, bearer(request));
+  if (!mac) return json({ error: "Unknown Mac." }, 401);
+  if (!(await endMacAccess(env, mac)))
+    return json(
+      { error: "Could not close this Mac's connections. Try again." },
+      503,
+    );
+  await finishRetireMac(env.DB, mac);
+  return json({ ok: true });
 }
 
 /** The phone's own Sign out, with its Mac on or off: never the Mac's desktop sign-out. Clears the phone's cookies. */
@@ -971,6 +1034,8 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     const userId = TOKEN.test(token) ? await phoneUser(env.DB, token) : null;
     return userId ? json({ userId }) : json({ error: "Unknown phone." }, 401);
   }
+  if (request.method === "POST" && url.pathname === "/api/unregister")
+    return unregister(request, env);
   if (request.method === "POST" && url.pathname.startsWith("/api/")) {
     const server = await serverByCredential(env.DB, bearer(request));
     if (!server || server.ownerServerId !== null || server.vps) return json({ error: "Unknown Mac." }, 401);
@@ -989,10 +1054,6 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     }
     if (url.pathname === "/api/machines") return addMachine(request, env, server);
     if (url.pathname === "/api/machines/revoke") return removeMachine(request, env, server);
-    if (url.pathname === "/api/unregister") {
-      await retireServer(env.DB, server.id);
-      return json({ ok: true });
-    }
     if (url.pathname === "/api/phone-sessions/revoke") {
       return signOutPhones(env, server.userId);
     }
@@ -1081,11 +1142,24 @@ async function visitor(
     if ((await sha256Hex(bearer(request))) !== server.credentialHash) {
       return text("Invalid credential\n", 401);
     }
+    // A remote host keeps its key (#4677) but stays off while its Mac has Remote access off (#5633). A 503, not a 401,
+    // keeps its daemon dialing (every 10 s at most), so it is back once the Mac registers again.
+    if (
+      server.ownerServerId !== null &&
+      (await tunnelKey(env.DB, handle))?.ownerOff !== false
+    ) {
+      return text(
+        "cloudroom: this host's computer has Remote access off\n",
+        503,
+      );
+    }
     const forward = new URL(request.url);
     forward.searchParams.set("serverId", server.id);
     const accepted = await stub.fetch(new Request(forward, request));
-    // A key retired between the check and the tunnel opening (#1920): the retire's close may have come first.
-    if ((await serverByHandle(env.DB, handle, true).catch(() => null))?.credentialHash !== server.credentialHash) {
+    // A key retired between the check and the tunnel opening (#1920), or a host's Mac turned off meanwhile: the retire's
+    // close may have come first.
+    const now = await tunnelKey(env.DB, handle).catch(() => null);
+    if (!now || now.credentialHash !== server.credentialHash || now.ownerOff) {
       await stub.fetch(new Request(`https://${server.handle}.${env.BASE_DOMAIN}/__control/close`, { method: "POST" })).catch(() => {});
     }
     return accepted;

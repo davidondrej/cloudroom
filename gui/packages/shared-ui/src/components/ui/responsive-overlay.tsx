@@ -519,6 +519,10 @@ function useDrawerDrag({
   onDismiss: () => void;
 }) {
   const dragRef = React.useRef<DrawerDragState | null>(null);
+  // Closed mid-drag: the finger still moving must not pull it back on screen.
+  React.useLayoutEffect(() => {
+    if (!open) dragRef.current = null;
+  }, [open]);
 
   const setPosition = (offsetY: number, height: number, animate: boolean) => {
     const panel = panelRef.current;
@@ -544,12 +548,10 @@ function useDrawerDrag({
       !cancelled &&
       (offsetY >= drag.height * DRAG_CLOSE_RATIO ||
         drag.velocityY >= DRAG_CLOSE_VELOCITY_PX_S);
-    if (shouldClose) {
-      setPosition(drag.height, drag.height, true);
-      onDismiss();
-    } else {
-      setPosition(0, drag.height, true);
-    }
+    // Undo the temporary drag styles. Only the controlled open prop can
+    // close the drawer, since a pending dialog may decline the dismissal.
+    setPosition(0, drag.height, true);
+    if (shouldClose) onDismiss();
     event.preventDefault();
   };
 

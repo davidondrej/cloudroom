@@ -963,6 +963,14 @@ const rpcCommands = [
     { retry: true },
   ),
   command(
+    /** A folder's real path, every link above it resolved. The folder itself must not be a link. A file preview lease
+     *  keeps it and reads only inside it (`pinnedRoot` on `host.read_file`). */
+    "host.real_folder",
+    (type) => z.strictObject({ type, path: nonEmpty }),
+    z.strictObject({ path: nonEmpty }),
+    { retry: true },
+  ),
+  command(
     "host.file_metadata",
     (type) => z.strictObject({ type, path: nonEmpty, rootPath }),
     z.object({ path: text, modifiedAtMs: num.nonnegative(), sizeBytes: count }),
@@ -976,6 +984,9 @@ const rpcCommands = [
           type,
           path: nonEmpty,
           rootPath,
+          /** `rootPath` is a real path fixed when the user opened a file preview: refuse the read when a link now
+           *  leads anywhere along it (docs/scopes/security.md). */
+          pinnedRoot: z.literal(true).optional(),
           ref: nonEmpty.optional(),
           ifNoneMatch: z
             .discriminatedUnion("kind", [
@@ -992,6 +1003,14 @@ const rpcCommands = [
           {
             path: ["rootPath"],
             message: "rootPath is required when ref is set",
+          },
+        )
+        .refine(
+          (file) =>
+            file.pinnedRoot === undefined || file.rootPath !== undefined,
+          {
+            path: ["rootPath"],
+            message: "rootPath is required when pinnedRoot is set",
           },
         ),
     z.union([

@@ -736,10 +736,10 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
         </div>
       ) : <Heading lead="Connect an" mark="agent" />}
       <div className="mt-8 flex flex-col gap-3">
-        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6] dark:border dark:border-[#523529] dark:bg-[#2f1f18]" />} name="Claude Code" detail={claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Uses your Claude plan"}>
+        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6] dark:border dark:border-[#523529] dark:bg-[#2f1f18]" />} name="Claude Code" detail={claude.data?.state === "error" && claude.data.message ? <span role="alert" className="text-(--ob-error)">{claude.data.message}</span> : claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Uses your Claude plan"}>
           {action(agents.claude, <span onClickCapture={() => started("claude")}><ClaudeConnectionButton target="cloud" className={CONNECT} /></span>)}
         </Card>
-        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT plan"}>
+        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT account, free or paid"}>
           {action(agents.codex, codexBrowser && codexInstalling === null ? (
             <Note>
               Finish in your browser.{" "}

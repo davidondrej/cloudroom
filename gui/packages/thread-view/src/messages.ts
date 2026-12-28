@@ -8,6 +8,7 @@ import {
   THREAD_PLAN_EXIT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
   agentSwitchSchema,
+  creditRefundSchema,
   diagnosticShellEnvValue,
   formatGb,
   isApprovalInteractionLifecycle,
@@ -999,6 +1000,24 @@ export function parseOperationEvent(
               toProvider: neverStop.toProvider,
               toModel: neverStop.toModel,
             },
+          },
+        };
+      }
+      const creditRefund = creditRefundSchema.safeParse(
+        event.metadata?.creditRefund,
+      ).data;
+      if (creditRefund) {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("credit-refund"),
+            operationKind: "generic",
+            title: `${creditRefund.reason} · ${creditRefund.credits.toLocaleString("en-US")} ${creditRefund.credits === 1 ? "credit" : "credits"} refunded`,
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            creditRefund,
           },
         };
       }

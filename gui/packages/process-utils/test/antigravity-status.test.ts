@@ -1,3 +1,6 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const exec = vi.hoisted(() => vi.fn());
@@ -21,12 +24,17 @@ const report = (groups: unknown) =>
 
 describe("readAntigravityStatus on Windows", () => {
   const platform = process.platform;
-  beforeEach(() => {
+  let root: string;
+  beforeEach(async () => {
     Object.defineProperty(process, "platform", { value: "win32" });
     exec.mockReset();
+    root = await mkdtemp(path.join(tmpdir(), "agy-root-"));
   });
-  afterEach(() => {
+  afterEach(async () => {
     Object.defineProperty(process, "platform", { value: platform });
+    // Each read removes its folder, after a report or an error.
+    expect(await readdir(root)).toEqual([]);
+    await rm(root, { recursive: true, force: true });
   });
 
   it("maps `agy usage --json` buckets by ID with auto-update off", async () => {
@@ -50,7 +58,7 @@ describe("readAntigravityStatus on Windows", () => {
       stderr: "",
     });
     await expect(
-      readAntigravityStatus("agy", { HOME: "/home/a" }),
+      readAntigravityStatus("agy", root, { HOME: "/home/a" }),
     ).resolves.toEqual({
       quota: {
         "gemini-weekly": {
@@ -68,6 +76,10 @@ describe("readAntigravityStatus on Windows", () => {
         env: { HOME: "/home/a", AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
       }),
     );
+    // A fresh folder in the private root, never the OS temp folder (#5667).
+    const { cwd } = exec.mock.calls[0]![2];
+    expect(path.dirname(cwd)).toBe(root);
+    expect(path.basename(cwd)).toMatch(/^agy-usage-/);
   });
 
   it("rejects a failed or empty report instead of returning no limits", async () => {
@@ -75,11 +87,11 @@ describe("readAntigravityStatus on Windows", () => {
       stdout: JSON.stringify({ status: "ERROR" }),
       stderr: "",
     });
-    await expect(readAntigravityStatus("agy")).rejects.toThrow(
+    await expect(readAntigravityStatus("agy", root)).rejects.toThrow(
       "invalid usage report",
     );
     exec.mockResolvedValueOnce({ stdout: report([]), stderr: "" });
-    await expect(readAntigravityStatus("agy")).rejects.toThrow(
+    await expect(readAntigravityStatus("agy", root)).rejects.toThrow(
       "did not report any usage limits",
     );
   });

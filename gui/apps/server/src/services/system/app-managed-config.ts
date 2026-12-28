@@ -16,71 +16,19 @@ import {
 import { validateOptionalUrl } from "@cloudroom/config/public-url";
 import type { ServerLogger, ServerRuntimeConfig } from "../../types.js";
 import type { NotificationHub } from "../../ws/hub.js";
-
-interface ApplyRoomAppManagedConfigArgs {
-  baseConfig: ServerRuntimeConfig;
-  managedConfig: RoomAppManagedConfig;
-  managedEnvFile: RoomAppManagedEnvFile;
-  targetConfig: ServerRuntimeConfig;
-}
-
-interface ReadRoomAppManagedConfigArgs {
-  configPath: string;
-  logger?: ServerLogger;
-}
-
-interface ReadRoomAppManagedEnvArgs {
-  envPath: string;
-}
-
-interface CreateRoomAppManagedConfigReloaderArgs {
-  config: ServerRuntimeConfig;
-  hub: NotificationHub;
-  logger: ServerLogger;
-}
-
-interface ReloadRoomAppManagedConfigArgs {
-  notify: boolean;
-}
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
 
 export interface RoomAppManagedConfigReloader {
-  reload(args: ReloadRoomAppManagedConfigArgs): Promise<void>;
+  reload(args: { notify: boolean }): Promise<void>;
 }
 
-interface ApplyManagedProcessEnvArgs {
-  baseEnv: NodeJS.ProcessEnv;
-  managedEnv: RoomAppManagedEnvConfig;
-  managedKeys: Set<string>;
-}
-
-function cloneRuntimeConfig(config: ServerRuntimeConfig): ServerRuntimeConfig {
-  return { ...config };
-}
-
-function replaceRuntimeConfig(
-  targetConfig: ServerRuntimeConfig,
-  nextConfig: ServerRuntimeConfig,
+function applyManagedProcessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  managedEnv: RoomAppManagedEnvConfig,
+  managedKeys: Set<string>,
 ): void {
-  if (nextConfig.appUrl === undefined) {
-    delete targetConfig.appUrl;
-  }
-  Object.assign(targetConfig, nextConfig);
-}
-
-function setOptionalAppUrl(
-  config: ServerRuntimeConfig,
-  value: string | undefined,
-): void {
-  if (value === undefined) {
-    delete config.appUrl;
-    return;
-  }
-  config.appUrl = value;
-}
-
-function applyManagedProcessEnv(args: ApplyManagedProcessEnvArgs): void {
-  for (const key of args.managedKeys) {
-    const baseValue = args.baseEnv[key];
+  for (const key of managedKeys) {
+    const baseValue = baseEnv[key];
     if (baseValue === undefined) {
       delete process.env[key];
     } else {
@@ -88,16 +36,19 @@ function applyManagedProcessEnv(args: ApplyManagedProcessEnvArgs): void {
     }
   }
 
-  args.managedKeys.clear();
-  for (const [key, value] of Object.entries(args.managedEnv)) {
+  managedKeys.clear();
+  for (const [key, value] of Object.entries(managedEnv)) {
     process.env[key] = value;
-    args.managedKeys.add(key);
+    managedKeys.add(key);
   }
 }
 
-export function applyRoomAppManagedConfig(
-  args: ApplyRoomAppManagedConfigArgs,
-): void {
+export function applyRoomAppManagedConfig(args: {
+  baseConfig: ServerRuntimeConfig;
+  managedConfig: RoomAppManagedConfig;
+  managedEnvFile: RoomAppManagedEnvFile;
+  targetConfig: ServerRuntimeConfig;
+}): void {
   const managedConfig = args.managedConfig.config ?? {};
   const managedEnv = args.managedEnvFile.env ?? {};
 
@@ -120,74 +71,66 @@ export function applyRoomAppManagedConfig(
   args.targetConfig.openAiApiKey =
     managedEnv.OPENAI_API_KEY ?? args.baseConfig.openAiApiKey;
 
-  setOptionalAppUrl(
-    args.targetConfig,
+  const appUrl =
     managedConfig.ROOM_APP_URL !== undefined
       ? validateOptionalUrl("ROOM_APP_URL", managedConfig.ROOM_APP_URL)
-      : args.baseConfig.appUrl,
-  );
+      : args.baseConfig.appUrl;
+  if (appUrl === undefined) {
+    delete args.targetConfig.appUrl;
+  } else {
+    args.targetConfig.appUrl = appUrl;
+  }
 }
 
-async function readRoomAppManagedConfig(
-  args: ReadRoomAppManagedConfigArgs,
-): Promise<RoomAppManagedConfig> {
+async function readOptionalJsonFile<T>(
+  filePath: string,
+  parse: (raw: unknown) => T,
+  fallback: T,
+): Promise<T> {
   try {
-    const rawConfig = await readFile(args.configPath, "utf8");
-    return parseRoomAppManagedConfig(JSON.parse(rawConfig), {
-      logger: args.logger,
-    });
+    return parse(JSON.parse(await readFile(filePath, "utf8")));
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return {};
+    if (isFsErrorWithCode(error, "ENOENT")) {
+      return fallback;
     }
     throw error;
   }
 }
 
-async function readRoomAppManagedEnv(
-  args: ReadRoomAppManagedEnvArgs,
-): Promise<RoomAppManagedEnvFile> {
-  try {
-    const rawConfig = await readFile(args.envPath, "utf8");
-    return roomAppManagedEnvFileSchema.parse(JSON.parse(rawConfig));
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return {};
-    }
-    throw error;
-  }
-}
-
-export async function createRoomAppManagedConfigReloader(
-  args: CreateRoomAppManagedConfigReloaderArgs,
-): Promise<RoomAppManagedConfigReloader> {
-  const baseConfig = cloneRuntimeConfig(args.config);
+export async function createRoomAppManagedConfigReloader(args: {
+  config: ServerRuntimeConfig;
+  hub: NotificationHub;
+  logger: ServerLogger;
+}): Promise<RoomAppManagedConfigReloader> {
+  const baseConfig: ServerRuntimeConfig = { ...args.config };
   const baseEnv = { ...process.env };
   const configPath = formatRoomAppConfigPath(args.config.dataDir);
   const envPath = formatRoomAppEnvPath(args.config.dataDir);
   const managedEnvKeys = new Set<string>();
 
-  async function reload(
-    reloadArgs: ReloadRoomAppManagedConfigArgs,
-  ): Promise<void> {
-    const managedConfig = await readRoomAppManagedConfig({
+  async function reload(reloadArgs: { notify: boolean }): Promise<void> {
+    const managedConfig = await readOptionalJsonFile<RoomAppManagedConfig>(
       configPath,
-      logger: args.logger,
-    });
-    const managedEnvFile = await readRoomAppManagedEnv({ envPath });
-    const nextConfig = cloneRuntimeConfig(args.config);
+      (raw) => parseRoomAppManagedConfig(raw, { logger: args.logger }),
+      {},
+    );
+    const managedEnvFile = await readOptionalJsonFile<RoomAppManagedEnvFile>(
+      envPath,
+      (raw) => roomAppManagedEnvFileSchema.parse(raw),
+      {},
+    );
+    const nextConfig: ServerRuntimeConfig = { ...args.config };
     applyRoomAppManagedConfig({
       baseConfig,
       managedConfig,
       managedEnvFile,
       targetConfig: nextConfig,
     });
-    applyManagedProcessEnv({
-      baseEnv,
-      managedEnv: managedEnvFile.env ?? {},
-      managedKeys: managedEnvKeys,
-    });
-    replaceRuntimeConfig(args.config, nextConfig);
+    applyManagedProcessEnv(baseEnv, managedEnvFile.env ?? {}, managedEnvKeys);
+    if (nextConfig.appUrl === undefined) {
+      delete args.config.appUrl;
+    }
+    Object.assign(args.config, nextConfig);
     if (reloadArgs.notify) {
       args.hub.notifySystem(["config-changed"]);
     }
@@ -203,7 +146,5 @@ export async function createRoomAppManagedConfigReloader(
     );
   }
 
-  return {
-    reload,
-  };
+  return { reload };
 }

@@ -1103,42 +1103,43 @@ describe("startup queue waits", () => {
         listQueuedThreadMessages(harness.db, thread.id).map(
           (row) => JSON.parse(row.content)[0].text,
         );
-      expect(queueTexts()).toEqual([
-        "held report",
-        "fresh report",
-        "fresh report 2",
-        "follow-up",
-      ]);
+      const reports = ["held report", "fresh report", "fresh report 2"];
+      expect(queueTexts()).toEqual(["follow-up", ...reports]);
 
-      // At turn end the held report starts one turn and the fresh ones join
-      // it, in order; the user's follow-up keeps its place.
-      seedStoredEvent(harness.deps, {
-        data: { status: "completed" },
-        environmentId: environment.id,
-        providerThreadId: "provider-send-dispatch-851",
-        scope: turnScope("turn-851-resumed"),
-        sequence: 1_000,
-        threadId: thread.id,
-        type: "turn/completed",
-      });
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        threadId: thread.id,
-        event: { type: "run.succeeded" },
-      });
-      await runQueuedMessageDispatch(harness.deps, {
-        kind: "thread-ready",
-        threadId: thread.id,
-      });
-      seedTurnStarted(harness.deps, {
-        environmentId: environment.id,
-        providerThreadId: "provider-send-dispatch-851",
-        threadId: thread.id,
-        turnId: "turn-851-next",
-      });
-      await runQueuedMessageDispatch(harness.deps, {
-        kind: "turn-started",
-        threadId: thread.id,
-      });
+      const endTurn = async (turnId: string, nextTurnId: string, at: number) => {
+        seedStoredEvent(harness.deps, {
+          data: { status: "completed" },
+          environmentId: environment.id,
+          providerThreadId: "provider-send-dispatch-851",
+          scope: turnScope(turnId),
+          sequence: at,
+          threadId: thread.id,
+          type: "turn/completed",
+        });
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          threadId: thread.id,
+          event: { type: "run.succeeded" },
+        });
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "thread-ready",
+          threadId: thread.id,
+        });
+        seedTurnStarted(harness.deps, {
+          environmentId: environment.id,
+          providerThreadId: "provider-send-dispatch-851",
+          threadId: thread.id,
+          turnId: nextTurnId,
+        });
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "turn-started",
+          threadId: thread.id,
+        });
+      };
+      // At turn end the user's follow-up goes first. Once its turn ends, the
+      // held report starts one turn and the fresh ones join it, in order.
+      await endTurn("turn-851-resumed", "turn-851-follow-up", 1_000);
+      expect(queueTexts()).toEqual(reports);
+      await endTurn("turn-851-follow-up", "turn-851-next", 2_000);
       const resumed = listQueuedThreadCommands(
         harness,
         "turn.submit",
@@ -1151,13 +1152,14 @@ describe("startup queue waits", () => {
             : null,
         ),
       ).toEqual([
+        [expect.objectContaining({ text: "follow-up" }), { mode: "start" }],
         [expect.objectContaining({ text: "held report" }), { mode: "start" }],
         ...["fresh report", "fresh report 2"].map((text) => [
           expect.objectContaining({ text }),
           { mode: "auto", expectedTurnId: null },
         ]),
       ]);
-      expect(queueTexts()).toEqual(["follow-up"]);
+      expect(queueTexts()).toEqual([]);
     });
   });
 

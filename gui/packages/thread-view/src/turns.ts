@@ -93,6 +93,14 @@ function isUngroupableRow(
   if (row.kind === "conversation" && row.role === "assistant") {
     return legacyAssistantIds.has(row.id);
   }
+  if (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change" &&
+    row.creditRefund !== undefined
+  ) {
+    return true;
+  }
   return row.kind === "work" && row.workKind === "image-generation";
 }
 
@@ -893,6 +901,7 @@ function markPlanLimitSwitches(
       if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "error" && !errorProviders.has(r.id)) errorProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
+      if (r.kind === "system" && r.systemKind === "operation" && r.operationKind !== "parent-change" && r.creditRefund) continue;
       if (agentSwitchOf(r)) continue;
       if (
         r.kind === "turn" &&

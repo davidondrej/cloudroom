@@ -1,6 +1,6 @@
 ---
 name: claude-code-provider
-description: "Configure or troubleshoot Cloudroom-specific Claude Code provider settings and session behavior."
+description: "Configure or troubleshoot Claude Code in Cloudroom: provider settings, session behavior, and MCP servers that need sign-in."
 ---
 
 # Claude Code provider
@@ -20,6 +20,9 @@ with `room-cli plugin config provider-claude-code set <key> <value>`.
 - `claudeAiConnectorsEnabled` defaults to `false`. Claude Code then skips the
   connectors from the user's claude.ai account (Gmail, Drive, and others). A
   change applies to new Claude sessions.
+- An MCP server needs sign-in? Tell the user to run `claude` in this thread's folder on
+  the computer it runs on, with this thread's exact `CLAUDE_CONFIG_DIR` (if set), then
+  `/mcp` and send the next message.
 - Structured plan, message editing, and compaction are supported through the
   corresponding `room-cli thread` commands. Unlisted model IDs are accepted by the
   provider; verify actual availability on the target host.

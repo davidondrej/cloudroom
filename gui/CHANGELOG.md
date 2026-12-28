@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 226
+
+Saved logins in the agent browser (2026-12-28)
+
+### Changes
+
+- Sign in to a website once in the built-in browser, and agents in that project stay signed in, even after you restart the app.
+- Your queued messages go ahead of subagent reports, and agents that finish close together report back in one go.
+- The Cloudroom harness offers Claude Opus 5.6 and Kimi K3.2 Flash, with a clear note that their providers store chats.
+- On Windows, installing Claude Code shows real progress and picks up where it stopped.
+- Security fixes.
+
 ## 225
 
 Bigger disks for Cloud sandboxes (2026-12-27)

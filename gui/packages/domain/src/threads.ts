@@ -331,10 +331,12 @@ export const threadQueuedMessageSchema = z.object({
 });
 export type ThreadQueuedMessage = z.infer<typeof threadQueuedMessageSchema>;
 
-/** It waits out a message edit and sends after the edited turn (#821). */
-export const isStopHeldReport = (
-  row: Pick<ThreadQueuedMessage, "initiator" | "pausedByStop">,
-): boolean => row.pausedByStop === true && row.initiator !== "user";
+/** It waits out a message edit: a Stop holds it (#821), or it waits for the other agents. */
+export const isHeldReport = (
+  row: Pick<ThreadQueuedMessage, "initiator" | "pausedByStop" | "waitingOn">,
+): boolean =>
+  (row.pausedByStop === true && row.initiator !== "user") ||
+  (row.waitingOn?.kind === "time" && row.initiator === "system");
 
 export const teleportLocalSteps = [
   "stopping",

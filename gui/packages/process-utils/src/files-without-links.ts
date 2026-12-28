@@ -489,22 +489,117 @@ export async function readWithoutLinks(
   );
   if (source?.kind !== "file") return null;
   try {
-    const buffer = Buffer.alloc(Math.min(source.size, maxBytes));
-    let filled = 0;
-    while (filled < buffer.length) {
-      const { bytesRead } = await source.handle.read(
-        buffer,
-        filled,
-        buffer.length - filled,
-        filled,
-      );
-      if (bytesRead === 0) break;
-      filled += bytesRead;
-    }
-    return buffer.subarray(0, filled);
+    return await readHandleBytes(
+      source.handle,
+      Math.min(source.size, maxBytes),
+    );
   } finally {
     await source.handle.close();
   }
+}
+
+/** The first `size` bytes of an open file, read from its start: a file that grows after its size was checked can't
+ *  use more memory. */
+export async function readHandleBytes(
+  handle: FileHandle,
+  size: number,
+): Promise<Buffer> {
+  const buffer = Buffer.alloc(size);
+  let filled = 0;
+  while (filled < size) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      filled,
+      size - filled,
+      filled,
+    );
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return buffer.subarray(0, filled);
+}
+
+/** The file `openFileWithoutLinks` opened, or why it opened none. */
+export type OpenWithoutLinksResult =
+  | { handle: FileHandle }
+  | { skipped: CopySkipReason | "folder" };
+
+/** The regular file at `relative` below `root`, opened once with no link anywhere in its path, `root`'s own included,
+ *  and never waiting on a FIFO: for code outside the sandbox that serves a file from a folder an agent can write. So
+ *  `root` must be a real path. Only a file with one name. The caller reads only from the handle, and closes it. Errors
+ *  other than the skip reasons (no permission) are thrown. */
+export async function openFileWithoutLinks(
+  root: string,
+  relative: string,
+): Promise<OpenWithoutLinksResult> {
+  const parts = partsOf(relative);
+  if (parts === null) return { skipped: "outside" };
+  return orSkip<OpenWithoutLinksResult>(
+    async () => {
+      const source = await openSource(root, parts);
+      if (source.kind === "file") return { handle: source.handle };
+      return { skipped: source.kind === "folder" ? "folder" : "link" };
+    },
+    (reason) => ({ skipped: reason }),
+  );
+}
+
+export type MeasureWithoutLinksResult =
+  | { kind: "size"; bytes: number }
+  | { kind: "too_big" }
+  | { kind: "link_in_path" }
+  | { kind: "outside" };
+
+/** Sums the sizes of `relative` (and any folders under it) below `root`, stopping as soon as the total exceeds
+ *  `maxBytes`. Follows no symlink on the way or inside; a leaf symlink counts only its own size. Other errors
+ *  (missing entry, EACCES) are thrown. */
+export async function measureBytesWithoutLinks(
+  root: string,
+  relative: string,
+  maxBytes: number,
+): Promise<MeasureWithoutLinksResult> {
+  const startParts = partsOf(relative);
+  if (startParts === null) return { kind: "outside" };
+  let bytes = 0;
+  const dirs: string[][] = [];
+  const statChild = async (
+    parent: Folder,
+    parts: string[],
+  ): Promise<boolean> => {
+    const info = await lstat(parent.at(parts.at(-1)!));
+    if (info.isDirectory()) {
+      dirs.push(parts);
+      return false;
+    }
+    bytes += info.size;
+    return bytes > maxBytes;
+  };
+  try {
+    const parent = await walk(root, startParts.slice(0, -1), false);
+    let tooBig: boolean;
+    try {
+      tooBig = await statChild(parent, startParts);
+    } finally {
+      await parent.close();
+    }
+    if (tooBig) return { kind: "too_big" };
+    for (let parts = dirs.pop(); parts !== undefined; parts = dirs.pop()) {
+      const dir = await walk(root, parts, false);
+      try {
+        for (const name of await dir.names()) {
+          if (await statChild(dir, [...parts, name])) {
+            return { kind: "too_big" };
+          }
+        }
+      } finally {
+        await dir.close();
+      }
+    }
+  } catch (error) {
+    if (isLinkError(error)) return { kind: "link_in_path" };
+    throw error;
+  }
+  return { kind: "size", bytes };
 }
 
 /** What removeWithoutLinks did. "link_in_path": a folder on the way is a link, or turned into one during the removal,

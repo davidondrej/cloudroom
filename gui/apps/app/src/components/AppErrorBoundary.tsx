@@ -2,6 +2,7 @@ import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { isPhoneRelay, macIsOff } from "@/cloud/cloud-mode";
 import { crashFixPrompt, phoneCrashFixPrompt } from "@/lib/fix-prompts";
+import { recordCrash } from "@/lib/perf";
 
 // A saved module that doesn't fit the build importing it, in WebKit's, Chromium's and Firefox's words. index.html
 // has the same rule for errors before React mounts.
@@ -82,6 +83,8 @@ export class AppErrorBoundary extends Component<
     console.error("[Cloudroom] the app crashed", error, info.componentStack);
     if (error instanceof Error && isMissingCode(error.message)) {
       reloadForMissingCode(error.message);
+    } else {
+      recordCrash(error);
     }
   }
 

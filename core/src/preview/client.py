@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import plistlib
 import random
+import re
 import select
 import shlex
 import shutil
@@ -157,7 +158,7 @@ _WIN_PROTECTED = set()
 WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config.json', 'env.json', 'machine-environment-key',
                            'desktop-browser-broker.json', 'cloudroom-codex-accounts.json', 'thread-shares.json',
                            *(f'{db}.db{end}' for db in ('cloudroom', 'bb', 'search') for end in ('', '-wal', '-shm', '-journal')))
-WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
+WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'worktree-notes', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
                              'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
                              *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
@@ -3091,14 +3092,41 @@ def run(folder):
                 tunnel.close()
 
 
+def saved_path(value):
+    """A PATH saved for later (the service's, config.json's shellPath) without the app's own $APPDIR or any AppImage
+    folder: each is gone once its app exits, and anyone can then make it again in /tmp with a `git` in it (#5638).
+    Each entry once, in its first place."""
+    own = os.environ.get('APPDIR', '').rstrip('/')
+    return ':'.join(dict.fromkeys(entry for entry in (value or '').split(':')
+                                  if not (own and (entry == own or entry.startswith(own + '/')))
+                                  and not any(part.startswith(('.mount_', 'appimage_extracted_')) for part in entry.split('/'))))
+
+
 def label(folder):
     import hashlib
     return 'dev.cloudroom.preview.' + hashlib.sha256(str(folder).encode()).hexdigest()[:16]
 
 
+def unit_file(name):
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user' / (name + '.service')
+
+
+def polluted_unit(folder):
+    """Linux: whether the installed service's own PATH has entries saved_path() drops, so a clean config.json can't keep it
+    (#5638). Judged on its own, never against this process's PATH, which can change while the service is safe. A missing or
+    unreadable one has none."""
+    if sys.platform.startswith('linux'):
+        with contextlib.suppress(OSError, ValueError):
+            for line in unit_file(label(folder)).read_text().splitlines():
+                if line.startswith('Environment="PATH=') and line.endswith('"'):  # As systemd() quotes it.
+                    value = re.sub(r'\\(.)', r'\1', line[len('Environment="PATH='):-1].replace('%%', '%'))
+                    return saved_path(value) != value
+    return False
+
+
 def systemd(folder, label, stop):
     unit = label + '.service'
-    path = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user' / unit
+    path = unit_file(label)
     def systemctl(*args):
         subprocess.run(['systemctl', '--user', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if stop:
@@ -3110,7 +3138,7 @@ def systemd(folder, label, stop):
     quote = lambda value: '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
     command = ' '.join(quote(part) for part in [sys.executable, '-B', '-E', '-s', folder / 'client.py', 'run', folder])
     path.parent.mkdir(parents=True, exist_ok=True)
-    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': os.environ.get('PATH', os.defpath), **extra_ca()}.items())
+    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': saved_path(os.environ.get('PATH', os.defpath)) or os.defpath, **extra_ca()}.items())
     path.write_text(f'[Service]\nExecStart={command}\n{env}Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
     systemctl('daemon-reload')
     systemctl('enable', '--now', unit)
@@ -3398,9 +3426,10 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     trusted = os.environ.get('CLOUDROOM_WEBSITE_URL', '').strip().rstrip('/')
     trusted = trusted if trusted.startswith('https://') else None
     # The PATH the app read from an interactive login shell (/bin/zsh on macOS), without the app's own entries such as its
-    # bundled git. launchd starts the helper with a bare PATH, so Mac jobs add this one. A failed lookup (unset) keeps the
-    # last good one, so a slow launch neither loses it nor restarts the helper (#338).
-    shell_path = os.environ.get('CLOUDROOM_SHELL_PATH') or (old or {}).get('shellPath')
+    # bundled git or AppImage folder. launchd starts the helper with a bare PATH, so Mac jobs add this one. A failed lookup
+    # (unset) keeps the last good one, so a slow launch neither loses it nor restarts the helper (#338), cleaned too, so an
+    # install that saved AppImage folders heals (#5638).
+    shell_path = saved_path(os.environ.get('CLOUDROOM_SHELL_PATH')) or saved_path((old or {}).get('shellPath')) or None
     # The app's own loopback server, so a nested room-cli in a Mac job reaches this app (#1243, #1290).
     server_url = os.environ.get('CLOUDROOM_SERVER_URL') or None
     # Windows: the folder of the app's bundled room-cli, for Mac jobs' PATH (#958). Each launch reconfigures, so updates follow.
@@ -3411,7 +3440,8 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
             and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
-            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()
+            and not polluted_unit(folder)):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}

@@ -42,7 +42,7 @@ import {
   defaultAppSettings,
   isBackgroundCommandTaskType,
   isMentionableHiddenThread,
-  isStopHeldReport,
+  isHeldReport,
   parkedEnvironmentMessage,
   resolveEnvironmentMergeBaseBranch,
   type PromptInput,
@@ -1237,7 +1237,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     // (#821). Cloud has no such hold, so any queued row blocks it there.
     (thread.executionTarget === "cloud"
       ? queuedMessagesForEditEligibility.length === 0
-      : queuedMessagesForEditEligibility.every(isStopHeldReport));
+      : queuedMessagesForEditEligibility.every(isHeldReport));
   const waitingCommands = activeBackgroundCommands.filter((row) =>
     isBackgroundCommandTaskType(row.taskType),
   );

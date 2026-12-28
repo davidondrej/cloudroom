@@ -14,6 +14,7 @@ import type {
   WorkSessionDeps,
 } from "../../types.js";
 import { cancelPendingEnvironmentHook } from "../environments/environment-hooks.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 import { appendSystemErrorEvent } from "../threads/thread-events.js";
 import { stopThreadForCurrentState } from "../threads/thread-lifecycle.js";
 
@@ -34,17 +35,6 @@ const activePauseFlagsByDb = new WeakMap<
   WorkSessionDeps["db"],
   Map<string, PauseCancellationFlag>
 >();
-
-function getPauseMap(
-  db: WorkSessionDeps["db"],
-): Map<string, PauseCancellationFlag> {
-  let map = activePauseFlagsByDb.get(db);
-  if (map === undefined) {
-    map = new Map();
-    activePauseFlagsByDb.set(db, map);
-  }
-  return map;
-}
 
 class HostMaintenanceRunner {
   constructor(
@@ -206,7 +196,7 @@ class HostMaintenanceRunner {
     }
 
     const flag: PauseCancellationFlag = { aborted: false };
-    const pauseMap = getPauseMap(this.deps.db);
+    const pauseMap = perDbRegistry(activePauseFlagsByDb, this.deps.db);
     pauseMap.set(this.hostId, flag);
     const restorePhase = row.phase === "suspending" ? "active" : row.phase;
 

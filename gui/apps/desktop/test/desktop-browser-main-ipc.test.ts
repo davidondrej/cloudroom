@@ -159,7 +159,7 @@ class RecordingDesktopBrowserViewManager implements DesktopBrowserViewManager {
 
   prepareWindowReload(): void {}
 
-  destroyAll(): void {
+  async destroyAll(): Promise<void> {
     this.destroyAllCalls.push("destroyAll");
   }
 

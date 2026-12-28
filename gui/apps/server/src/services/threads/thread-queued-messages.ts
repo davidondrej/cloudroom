@@ -7,7 +7,7 @@ import {
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
 import {
-  isStopHeldReport,
+  isHeldReport,
   promptInputSchema,
   queuedMessageWaitingOnSchema,
   threadQueuedMessageSchema,
@@ -220,7 +220,7 @@ export function toListedThreadQueuedMessages(
 }
 
 /**
- * Queued rows block a message edit, except reports Stop is holding (#821). A
+ * Queued rows block a message edit, except held reports (#821). A
  * claimed row is mid-send, so it always blocks.
  */
 export function hasQueuedMessagesBlockingEdit(
@@ -236,5 +236,5 @@ export function hasQueuedMessagesBlockingEdit(
   if (rows.some((row) => row.claimedAt !== null || row.claimToken !== null)) {
     return true;
   }
-  return !toListedThreadQueuedMessages(db, rows).every(isStopHeldReport);
+  return !toListedThreadQueuedMessages(db, rows).every(isHeldReport);
 }

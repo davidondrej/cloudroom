@@ -151,6 +151,7 @@ import {
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useFreshThread } from "@/hooks/useFreshThread";
+import { holdPendingPromptMessage } from "@/hooks/usePromptDraftStorage";
 import {
   useUnarchiveThread,
   useSaveThreadModel,
@@ -1296,12 +1297,24 @@ export function ThreadDetailPromptArea({
         ? { recoverCloudDelivery: true as const }
         : {};
     let pinned: { key: string; value: string } | undefined;
+    let releasePending = holdPendingPromptMessage(
+      promptDraft.storageKey,
+      submittedDraft,
+    );
     try {
       await withCloudroomRequestId(
         thread.id,
         request,
         async ({ requestId, entry }) => {
           pinned = entry;
+          if (entry) {
+            releasePending();
+            releasePending = holdPendingPromptMessage(
+              promptDraft.storageKey,
+              submittedDraft,
+              entry,
+            );
+          }
           await sendMessage.mutateAsync({
             ...request,
             requestId,
@@ -1310,8 +1323,10 @@ export function ThreadDetailPromptArea({
           clearCloudroomRequestId(thread.id, requestId);
         },
       );
+      releasePending();
       return true;
     } catch (error) {
+      releasePending();
       draftEdits.rollback();
       // Unless surely refused, it waits as a failed message that keeps its request ID: never resent on its own.
       promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error), request: pinned });

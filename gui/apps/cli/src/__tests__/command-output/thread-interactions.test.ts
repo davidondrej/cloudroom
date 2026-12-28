@@ -483,6 +483,30 @@ describe("room-cli thread interactions command output", () => {
     expect(lines).toContain('  Data: {"fields":["TOKEN"]}');
   });
 
+  it("room-cli thread interactions show sends app-only cards to the app", async () => {
+    const card = fixtures.makePendingInteraction({
+      id: "int-gpu",
+      providerId: "acp-cursor",
+      threadId: "thread-gpu",
+    });
+    stubServerApi({
+      "v1.threads.:id.interactions.:interactionId.$get": vi.fn(async () => ({
+        ...card,
+        origin: { kind: "plugin", pluginId: "gpu", rendererId: "approve" },
+        payload: { kind: "plugin", title: "Rent a GPU", data: {} },
+      })),
+    });
+    await runCommand(
+      ["thread", "interactions", "show", "int-gpu", "thread-gpu"],
+      register,
+    );
+    const lines = collectLogLines(vi.mocked(console.log));
+    expect(lines).toContain(
+      "  Answer: only the user can answer this card, in the Cloudroom app.",
+    );
+    expect(lines.join("\n")).not.toContain("interactions respond");
+  });
+
   it("room-cli thread interactions respond posts the form's JSON value", async () => {
     const respond = vi.fn(async () =>
       fixtures.makePendingInteraction({

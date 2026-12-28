@@ -16,12 +16,14 @@ vi.mock("@cloudroom/process-utils", () => ({
   findCliExecutable: () => (mocks.installed ? "/usr/local/bin/claude" : null),
 }));
 vi.mock("@cloudroom/process-utils/claude-token", () => ({
-  claudeInstallerCommand: () => ({ command: "sh", args: ["-c", "install"], display: "install" }),
+  claudeInstallerCommand: () => ({ command: "sh", args: ["-c", "install"], display: "install", timeoutMs: 600_000 }),
   createBrowserOpener: vi.fn(),
   NO_TERMINAL: "no_terminal",
   readClaudeToken: vi.fn(),
   screenText: vi.fn(),
   spawnInTerminal: vi.fn(() => { throw new Error("stop before setup-token"); }),
+  windowsInstallError: vi.fn(),
+  windowsInstallSize: vi.fn(),
 }));
 vi.mock("../hosts/primary-host.js", () => ({ resolvePrimaryHostId: () => "host_1" }));
 vi.mock("./setup-telemetry.js", () => ({
@@ -31,7 +33,7 @@ vi.mock("./setup-telemetry.js", () => ({
   scrub: (value: string) => value,
 }));
 
-import { connectClaude } from "./claude-token.js";
+import { connectClaude, windowsInstallMessage } from "./claude-token.js";
 
 describe("connectClaude install broadcast", () => {
   it("broadcasts provider-cli-status-changed once setup Connect installs Claude CLI", async () => {
@@ -46,5 +48,16 @@ describe("connectClaude install broadcast", () => {
         "provider-cli-status-changed",
       ]);
     });
+  });
+});
+
+describe("windowsInstallMessage", () => {
+  it("turns disk, network, and region failures into plain-English next steps", () => {
+    expect(windowsInstallMessage("curl 23", 500_000_000)).toContain("1 GB of free disk space");
+    expect(windowsInstallMessage("got a web page instead of the installer", 5_000_000_000)).toContain("isn't available on your network or in your country");
+    expect(windowsInstallMessage("the connection keeps dropping (curl 28)", 5_000_000_000)).toContain("pick up where it stopped");
+    expect(windowsInstallMessage("Access is denied.", 5_000_000_000)).toBe(
+      "Claude Code could not be installed: Access is denied. Try again, or use another agent for now.",
+    );
   });
 });

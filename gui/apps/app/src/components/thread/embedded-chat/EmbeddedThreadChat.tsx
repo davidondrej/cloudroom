@@ -115,7 +115,10 @@ import {
   showMutationErrorToast,
 } from "@/lib/display/errors";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
-import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
+import {
+  holdPendingPromptMessage,
+  type PromptDraftScope,
+} from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
 import {
   buildSideChatSubmitMode,
@@ -853,10 +856,16 @@ function EmbeddedThreadChatWithComposer({
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
     setPendingTurnSubmitCount((count) => count + 1);
+    const releasePending = holdPendingPromptMessage(
+      promptDraft.storageKey,
+      submittedDraft,
+    );
     try {
       await defaultSendOrQueueInput(submittedInput);
+      releasePending();
       return true;
     } catch (error) {
+      releasePending();
       promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error) });
       showMutationErrorToast({
         error,
@@ -924,6 +933,10 @@ function EmbeddedThreadChatWithComposer({
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
     setPendingTurnSubmitCount((count) => count + 1);
+    const releasePending = holdPendingPromptMessage(
+      promptDraft.storageKey,
+      submittedDraft,
+    );
     void sendThreadMessage
       .mutateAsync({
         id: threadId,
@@ -932,9 +945,11 @@ function EmbeddedThreadChatWithComposer({
         ...executionRequestFields,
       })
       .then((result) => {
+        releasePending();
         reportQueuedSendDelivery(result.delivery);
       })
       .catch((error) => {
+        releasePending();
         promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error) });
         if (!isMountedRef.current) {
           return;

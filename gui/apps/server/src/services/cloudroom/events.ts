@@ -108,6 +108,9 @@ function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, t
   if (!isCloudroomNote(request.id, text)) return { initiator: "user" };
   const match = CHILD_NOTICE.exec(text);
   if (!match) return { initiator: "system" };
+  // Core joins the reports of several children into one (docs/scopes/queue.md).
+  const count = text.match(new RegExp(CHILD_NOTICE, "gm"))!.length;
+  if (count > 1) return { initiator: "system", systemMessageKind: "child-outcome-batch", systemMessageSubject: { kind: "thread-batch", count } };
   const [, title, titledId, untitledId, state] = match;
   const sessionId = (titledId ?? untitledId)!;
   // A child in a sandbox of its own (ADR 0229) is named by its thread ID.

@@ -5,10 +5,15 @@ import { Readable } from "node:stream";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { getHost } from "@cloudroom/db";
 import { isWindowsNetworkOrDevicePath } from "@cloudroom/domain";
-import { isPathWithinDirectory } from "@cloudroom/process-utils";
+import {
+  isPathWithinDirectory,
+  openFileWithoutLinks,
+  readHandleBytes,
+} from "@cloudroom/process-utils";
 import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
 import { readPrimaryHostIdFromDataDir } from "./primary-host.js";
 
 const OCTET_STREAM_MIME_TYPE = "application/octet-stream";
@@ -28,6 +33,8 @@ interface LocalFileTarget {
   ifNoneMatch?: string | undefined;
   path: string;
   rootPath?: string;
+  /** `rootPath` is a real path fixed earlier (a preview lease): refuse when a link now leads anywhere along it. */
+  pinnedRoot?: boolean;
 }
 
 interface LocalFileResponseHelpers {
@@ -36,18 +43,6 @@ interface LocalFileResponseHelpers {
     entityTag: string,
   ) => boolean;
   setUntrustedFileHeaders: (headers: Headers) => Headers;
-}
-
-function isFsErrorWithCode(
-  error: unknown,
-  code: string,
-): error is NodeJS.ErrnoException {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as NodeJS.ErrnoException).code === code
-  );
 }
 
 function mapFsError(error: unknown, shownPath: string): never {
@@ -104,14 +99,13 @@ export function isColocatedPrimaryHost(
   );
 }
 
-async function resolveReadableLocalPath(
-  filePath: string,
+/** The real path of a read root on this machine: a folder that is not a link itself. `pinned`: `rootPath` is a real
+ *  path fixed earlier, and must still be one. */
+export async function resolveLocalReadRoot(
+  rootPath: string,
   shownPath: string,
-  rootPath: string | undefined,
+  pinned = false,
 ): Promise<string> {
-  if (rootPath === undefined) {
-    return filePath;
-  }
   const normalizedRoot = normalizeLocalPath(rootPath);
   assertValidLocalPath(normalizedRoot, "rootPath");
   const rootInfo = await lstat(normalizedRoot).catch((error: unknown) =>
@@ -136,18 +130,88 @@ async function resolveReadableLocalPath(
   const realRoot = await realpath(normalizedRoot).catch((error: unknown) =>
     mapFsError(error, shownPath),
   );
+  if (pinned && realRoot !== normalizedRoot) {
+    throw new ApiError(
+      400,
+      "invalid_path",
+      `Root path "${rootPath}" changed: a link now leads somewhere along it`,
+      false,
+    );
+  }
+  return realRoot;
+}
+
+function escapesRoot(shownPath: string): ApiError {
+  return new ApiError(
+    400,
+    "invalid_path",
+    `Path "${shownPath}" escapes read root`,
+    false,
+  );
+}
+
+// An agent can write the folder a root names and swap a link in at any moment, while this read runs outside every
+// sandbox (docs/scopes/security.md). So the real path is checked once, then opened once with no link anywhere in it:
+// a link swapped in after the check fails the open. A link inside the root that stays inside still works, as the
+// real path is what gets opened. Only a regular file with one name: a hard link can be a file the agent may not read.
+async function openRootedLocalFile(
+  filePath: string,
+  shownPath: string,
+  rootPath: string,
+  pinnedRoot: boolean,
+): Promise<FileHandle> {
+  const realRoot = await resolveLocalReadRoot(rootPath, shownPath, pinnedRoot);
   const realTarget = await realpath(filePath).catch((error: unknown) =>
     mapFsError(error, shownPath),
   );
   if (!isPathWithinDirectory(realRoot, realTarget)) {
-    throw new ApiError(
-      400,
-      "invalid_path",
-      `Path "${shownPath}" escapes read root`,
-      false,
-    );
+    throw escapesRoot(shownPath);
   }
-  return realTarget;
+  const opened =
+    realTarget === realRoot
+      ? ({ skipped: "folder" } as const)
+      : await openFileWithoutLinks(
+          realRoot,
+          path.relative(realRoot, realTarget),
+        ).catch((error: unknown) => mapFsError(error, shownPath));
+  if ("handle" in opened) return opened.handle;
+  switch (opened.skipped) {
+    case "missing":
+      throw new ApiError(404, "ENOENT", `Path does not exist: ${shownPath}`, false);
+    case "folder":
+      throw new ApiError(400, "invalid_path", "Path is a directory, not a file", false);
+    case "not_a_file":
+      throw new ApiError(400, "invalid_path", "Path is not a regular file", false);
+    case "many_names":
+      throw new ApiError(
+        400,
+        "invalid_path",
+        `Path "${shownPath}" has more than one name (a hard link)`,
+        false,
+      );
+    default:
+      throw escapesRoot(shownPath);
+  }
+}
+
+/** A path with no root: nothing to stay inside, so it is opened by path, after its type is checked so a FIFO or
+ *  device never blocks. */
+async function openUnrootedLocalFile(
+  filePath: string,
+  shownPath: string,
+): Promise<FileHandle> {
+  const preOpenStat = await stat(filePath).catch((error: unknown) =>
+    mapFsError(error, shownPath),
+  );
+  if (preOpenStat.isDirectory()) {
+    throw new ApiError(400, "invalid_path", "Path is a directory, not a file", false);
+  }
+  if (!preOpenStat.isFile()) {
+    throw new ApiError(400, "invalid_path", "Path is not a regular file", false);
+  }
+  return open(filePath, "r").catch((error: unknown) =>
+    mapFsError(error, shownPath),
+  );
 }
 
 function isKnownBinaryMediaMimeType(mimeType: string): boolean {
@@ -235,26 +299,15 @@ export async function tryServeColocatedLocalFile(
 
   const normalizedPath = normalizeLocalPath(target.path);
   assertValidLocalPath(normalizedPath, "Path");
-  const readablePath = await resolveReadableLocalPath(
-    normalizedPath,
-    target.path,
-    target.rootPath,
-  );
-
-  // Check file type before open() so reading a FIFO or device node never blocks.
-  const preOpenStat = await stat(readablePath).catch((error: unknown) =>
-    mapFsError(error, target.path),
-  );
-  if (preOpenStat.isDirectory()) {
-    throw new ApiError(400, "invalid_path", "Path is a directory, not a file", false);
-  }
-  if (!preOpenStat.isFile()) {
-    throw new ApiError(400, "invalid_path", "Path is not a regular file", false);
-  }
-
-  const handle = await open(readablePath, "r").catch((error: unknown) =>
-    mapFsError(error, target.path),
-  );
+  const handle =
+    target.rootPath === undefined
+      ? await openUnrootedLocalFile(normalizedPath, target.path)
+      : await openRootedLocalFile(
+          normalizedPath,
+          target.path,
+          target.rootPath,
+          target.pinnedRoot === true,
+        );
   let handoffToStream = false;
   try {
     const fileStat = await handle.stat();
@@ -304,8 +357,9 @@ export async function tryServeColocatedLocalFile(
       return new Response(null, { status: 304, headers });
     }
 
+    // Reads stop at the size checked above, so a file that keeps growing can't use more memory or overrun its length.
     if (needsUtf8Probe) {
-      const buffer = await handle.readFile();
+      const buffer = await readHandleBytes(handle, fileStat.size);
       const encoding = isUtf8(buffer) ? "utf8" : "base64";
       headers.set("x-room-content-encoding", encoding);
       headers.set("x-bb-content-encoding", encoding);
@@ -341,7 +395,11 @@ export async function tryServeColocatedLocalFile(
     if (fileStat.size === 0) {
       return new Response(new Uint8Array(0), { status: 200, headers });
     }
-    const response = streamHandleResponse(handle, { headers, status: 200 });
+    const response = streamHandleResponse(handle, {
+      end: fileStat.size - 1,
+      headers,
+      status: 200,
+    });
     handoffToStream = true;
     return response;
   } finally {

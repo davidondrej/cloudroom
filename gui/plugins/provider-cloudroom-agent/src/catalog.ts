@@ -11,7 +11,7 @@ export const CONTEXT_WINDOW = 256_000;
 export const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
 
-export type LabModelInfo = { creator: string; newUntil?: string };
+export type LabModelInfo = { creator: string; newUntil?: string; zeroDataRetention?: boolean };
 export type PiModelDef = { id: string } & Record<string, unknown>;
 export type CatalogConfig = { baseUrl: string; models: PiModelDef[]; modelInfo?: Record<string, LabModelInfo> };
 export type Grant = CatalogConfig & { token: string };
@@ -19,7 +19,7 @@ export type Grant = CatalogConfig & { token: string };
 const ADAPTIVE_THINKING_MAP = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
 const ADAPTIVE_MODEL_IDS = new Set(["claude-opus-5.5", "claude-sonnet-5.5"]);
 
-/** Offline fallback matching web/lib/inference-model.ts. Live refreshes from /api/inference/v1/models replace it. */
+/** Offline fallback matching web/lib/inference-model.ts, without the models whose hosts store chats. Live refreshes from /api/inference/v1/models replace it. */
 export const FALLBACK_SPECS: readonly (readonly [id: string, name: string, lab?: string, adaptiveThinking?: boolean])[] = [
   ["deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "deepseek"],
   ["mistral-5-flash", "Mistral 5 Flash", "mistral"],
@@ -61,11 +61,11 @@ export function parseModelInfo(value: unknown): Record<string, LabModelInfo> | u
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: Record<string, LabModelInfo> = {};
   for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
-    const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { creator?: unknown; newUntil?: unknown }) : undefined;
+    const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { creator?: unknown; newUntil?: unknown; zeroDataRetention?: unknown }) : undefined;
     const creator = rec?.creator;
     const newUntil = typeof rec?.newUntil === "string" && rec.newUntil.trim() ? rec.newUntil.trim() : undefined;
     if (typeof creator === "string" && creator.trim()) {
-      out[id] = { creator: creator.trim(), ...(newUntil ? { newUntil } : {}) };
+      out[id] = { creator: creator.trim(), ...(newUntil ? { newUntil } : {}), ...(rec?.zeroDataRetention === false ? { zeroDataRetention: false } : {}) };
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;

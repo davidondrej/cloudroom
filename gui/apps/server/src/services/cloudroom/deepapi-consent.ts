@@ -19,22 +19,23 @@ export function createDeepapiConsent(runtime: CloudRuntime) {
     const session = await runtime.sandboxes.consentSession(id);
     const claim = await session.send();
     if (z.object({ allow: z.literal(true) }).safeParse(claim).success) return true;
-    const card = z.object({ card: z.literal(id), route: z.string(), credits: z.number(), includesInbox: z.boolean().default(false), expires: z.number() }).safeParse(claim);
+    // `day` comes only with the daily card: credits used today, and how many more a yes allows.
+    const card = z.object({ card: z.literal(id), day: z.object({ used: z.number(), step: z.number() }).optional(), expires: z.number() }).safeParse(claim);
     if (!card.success) return false;
-    const { route, credits, includesInbox, expires } = card.data;
+    const { day, expires } = card.data;
     const timeoutMs = Math.min(60_000, expires - Date.now());
     if (timeoutMs <= 0) return false;
     const result = await interactions.requestPluginInteraction({
       threadId, pluginId: "accounts", rendererId: "deepapi-consent", title: "DeepAPI",
-      payload: { route, credits, includesInbox }, timeoutMs, signal: AbortSignal.any([signal, session.signal]),
+      payload: { day: day ?? null }, timeoutMs, signal: AbortSignal.any([signal, session.signal]),
     });
     if (result.outcome !== "submitted" || signal.aborted) return false;
     const { approve } = z.object({ approve: z.boolean() }).parse(result.value);
     const decision = z.object({ allow: z.boolean(), days: z.number().optional() }).safeParse(await session.send(approve));
     if (!decision.success || decision.data.allow !== approve) return false;
-    const message = decision.data.days
-      ? approve ? "DeepAPI search is on for 30 days." : `Using default search. I’ll ask again in ${decision.data.days} days.`
-      : approve ? "Approved this DeepAPI call." : "Skipped this DeepAPI call.";
+    const message = day
+      ? approve ? `DeepAPI can use ${day.step.toLocaleString("en-US")} more credits today.` : "DeepAPI is off for the rest of today."
+      : approve ? "DeepAPI is on for 30 days." : `DeepAPI is off. I’ll ask again in ${decision.data.days} days.`;
     runtime.host.recordDeepapiChoice(threadId, id, message);
     return approve;
   }

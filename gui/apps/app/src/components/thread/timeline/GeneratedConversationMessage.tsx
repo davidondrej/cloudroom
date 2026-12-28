@@ -126,6 +126,10 @@ function cloudChildNoticeRange(text: string): [number, number] | null {
     return null;
   }
   const end = header[0].length;
+  // Several children's reports in one message: the title names none of them, so the body keeps every header.
+  if (new RegExp(CLOUD_CHILD_NOTICE_HEADER, "m").test(text.slice(end))) {
+    return null;
+  }
   if (header[1] === "completed:") {
     return [end, text.length];
   }

@@ -675,7 +675,7 @@ describe("thread-scoped browser CDP", () => {
     expect(tabs.has("b")).toBe(true);
   });
 
-  it("refuses commands that would read local files for a sandboxed agent (#2191)", async () => {
+  it("refuses commands that would read local files for a sandboxed agent (#2191) or sign out the whole project", async () => {
     const { bridge, scopeA, nativeCommands, emitMessage } = await openBridge();
     const client = await connect(
       bridge.grant(scopeA, Date.now() + 60_000).endpoint,
@@ -709,6 +709,7 @@ describe("thread-scoped browser CDP", () => {
       ["Page.navigate", { url: `view-source:file://${secret}` }],
       ["DOM.setFileInputFiles", { files: [secret], nodeId: 1 }],
       ["Page.handleFileChooser", { action: "accept", files: [secret] }],
+      ["Network.clearBrowserCookies", {}],
       [
         "Input.dispatchDragEvent",
         {

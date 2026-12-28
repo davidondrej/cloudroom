@@ -124,8 +124,11 @@ export function ModelInfoHoverTrigger({
               value={info.vision ? "Yes" : "No, text only"}
             />
           ) : null}
-          {info.zeroDataRetention ? (
-            <SpecRow label="Data retention" value="Zero (ZDR)" />
+          {info.zeroDataRetention !== undefined ? (
+            <SpecRow
+              label="Data retention"
+              value={info.zeroDataRetention ? "Zero (ZDR)" : "Stores chats (no ZDR)"}
+            />
           ) : null}
         </div>
         {pricing ? (

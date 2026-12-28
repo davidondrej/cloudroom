@@ -613,13 +613,45 @@ impl Session {
             })
     }
 
-    fn next_queued(&self, cleared: Option<&str>) -> Option<String> {
-        let head = self.queue.first()?;
+    /// The queue with `request`, a person's new message, moved ahead of what agents left at its end
+    /// (docs/scopes/queue.md). None when it passes nothing. A Hard Queue message waits for the agents, so it stays last.
+    fn person_first(&self, request: &str) -> Option<Vec<String>> {
+        let (last, before) = self.queue.split_last()?;
+        if last != request || self.hard_queued(last) || self.bypasses_hard_queue(last) {
+            return None;
+        }
+        // Not the running turn's, a Hard Queue one, nor the thread's own task before it began, also from an agent.
+        let task = (self.first_prompt.as_ref()).filter(|_| !self.has_dispatched);
+        let passes = |r: &&String| {
+            self.bypasses_hard_queue(r)
+                && !self.hard_queued(r)
+                && self.current_request.as_ref() != Some(*r)
+                && task != Some(*r)
+        };
+        let at = before.len() - before.iter().rev().take_while(passes).count();
+        let (ahead, agents) = before.split_at(at);
+        (!agents.is_empty()).then(|| [ahead, std::slice::from_ref(last), agents].concat())
+    }
+
+    /// The child's report waiting last in the queue, which the next one joins (`command_from`).
+    fn waiting_report(&self) -> Option<(&String, &prompt::PromptState)> {
+        let last = (self.queue.last()).filter(|r| self.current_request.as_ref() != Some(*r))?;
+        let report = self.prompts.get(last).filter(|p| {
+            !p.cancelled
+                && p.input["wait_until"].is_u64()
+                && !self.receipts.contains_key(&children::join_id(last))
+        })?;
+        Some((last, report))
+    }
+
+    /// `waits`: a child's report that waits for the other children (`children::report_due`), which the rest passes.
+    fn next_queued(&self, cleared: Option<&str>, waits: impl Fn(&str) -> bool) -> Option<String> {
+        let mut queue = self.queue.iter().filter(|r| !waits(r));
+        let head = queue.next()?;
         if !self.hard_queued(head) {
             return Some(head.clone());
         }
-        self.queue
-            .iter()
+        queue
             .find(|r| !self.hard_queued(r) && self.bypasses_hard_queue(r))
             .or_else(|| (cleared == Some(head.as_str())).then_some(head))
             .cloned()
@@ -1383,6 +1415,7 @@ impl Manager {
                 "project_id",
                 "waiting",
                 "sent",
+                "wait_until",
                 "push",
                 "quiet",
                 "restart",
@@ -2873,6 +2906,22 @@ impl Manager {
             if let Some(receipt) = Self::retry(session, &request, command, &input)? {
                 return Ok(receipt);
             }
+            // A child's report joins the one still waiting, so one turn reads them all (docs/scopes/queue.md).
+            let (mut command, mut input) = (command, input);
+            if command == "prompt"
+                && let Some(until) = input["wait_until"].as_u64()
+                && let Some((target, waiting)) = session.waiting_report()
+            {
+                let text = [&waiting.input, &input].map(prompt::text).join("\n\n");
+                if text.len() <= MAX_PROMPT {
+                    command = "edit";
+                    input["text"] = json!(text);
+                    input["wait_until"] =
+                        json!(waiting.input["wait_until"].as_u64().map(|w| w.min(until)));
+                    input["target_request_id"] = json!(target);
+                    input["expected_revision"] = json!(waiting.revision);
+                }
+            }
             // A tell's resume needs its sender above the target (#1629), unless the agent never started.
             let reach = sender.map(|sender| children::may_tell(&local, sender, id));
             if reach.is_some_and(|r| {
@@ -2910,7 +2959,6 @@ impl Manager {
             }
             // No guarded prompt is accepted while its harness pays with extra credits; the automatic continuation of a
             // `plan_only` loop run stays `plan_only` (ADR 0292).
-            let mut input = input;
             if command == "prompt" && session.plan_only(&input) {
                 input["plan_only"] = json!(true);
                 if self.on_credits(session.harness) {
@@ -2941,7 +2989,7 @@ impl Manager {
             if session.rewind_request.is_some() {
                 return Err(Error::Conflict("wait for the pending rewind"));
             }
-            let held = held && command == "prompt" && session.queue_paused;
+            let held = held && matches!(command, "prompt" | "edit") && session.queue_paused;
             if session.close_request.is_some()
                 || (command != "close" && session.interrupt_pending() && !held)
             {
@@ -3085,10 +3133,18 @@ impl Manager {
             // A thread's tell never joins the turn past an older one from that thread still queued, such as a child's
             // help request that couldn't: it queues behind it (#3074). `relay_from` names the sender, relayed or here.
             let queued = |from: &str| {
+                // Its report may have joined another child's.
+                let joined = |target: &str| {
+                    session.receipts.values().any(|r| {
+                        r.command == "edit"
+                            && r.input["target_request_id"] == target
+                            && r.input["relay_from"] == from
+                    })
+                };
                 (session.queue.iter())
                     .filter(|r| session.current_request.as_ref() != Some(*r))
-                    .filter_map(|r| session.prompts.get(r).filter(|p| !p.cancelled))
-                    .any(|p| p.input["relay_from"] == from)
+                    .filter_map(|r| Some((r, session.prompts.get(r).filter(|p| !p.cancelled)?)))
+                    .any(|(r, p)| p.input["relay_from"] == from || joined(r))
             };
             if command == "steer" && input["relay_from"].as_str().is_some_and(queued) {
                 return Err(Error::Conflict(
@@ -3275,8 +3331,22 @@ impl Manager {
             if command == "resume" {
                 local.drop_pending_sleep(id)?;
             }
+            // Kept as a reorder, which every app already follows.
+            if command == "prompt"
+                && let Some(order) = local.sessions[id].person_first(&request)
+            {
+                let mut front = receipt.clone();
+                front.request_id = format!("front_{request}");
+                front.command = "reorder".into();
+                front.input = json!({"order":order});
+                if local.append(id, "receipt", json!(front), None).is_ok() {
+                    let _ = local.finish_receipt(id, &front.request_id, "completed");
+                }
+            }
+            // A child's report may wait for the parent's other children first.
+            let waits = deliver_now && children::report_due(&local, id, &request).is_some();
             let next = match command {
-                "prompt" if idle_queue => Next::Resume,
+                "prompt" if idle_queue || waits => Next::Resume,
                 "prompt" if deliver_now => {
                     self.begin_turn(&mut local, id, &request)?;
                     Next::Deliver(handle.expect("ready harness"), request.clone())
@@ -3687,6 +3757,12 @@ impl Manager {
                 receipt.error = Some(error.to_string());
             }
             let _ = local.finish_receipt(&id, &request, state);
+            // The turn has the report now, so its queued copy goes (`wait_for_reports`).
+            let joins = (local.sessions[&id].receipts.get(&request))
+                .and_then(|r| Some(r.input["joins"].as_str()?.to_owned()));
+            if let Some(report) = joins.filter(|_| state == "completed") {
+                let _ = local.finish_receipt(&id, &report, "cancelled");
+            }
         });
     }
 
@@ -4158,7 +4234,7 @@ impl Manager {
         let session = &local.sessions[id];
         // Child reports and tells can pass a held Hard Queue prompt, also one released just now,
         // so an arriving report still goes first; later user messages wait behind the Hard Queue head.
-        let next = session.next_queued(cleared);
+        let next = session.next_queued(cleared, |r| children::report_due(local, id, r).is_some());
         // A queued `plan_only` loop run is checked again right before it starts (ADR 0292).
         if let Some(next) = next.as_ref()
             && session
@@ -4187,6 +4263,7 @@ impl Manager {
         let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
         if held {
             self.wait_for_children(local, id);
+            self.wait_for_reports(local, id);
         }
         // Kept through queued turns that still worked on the old login; dropped once the session settles.
         local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
@@ -6451,11 +6528,11 @@ for line in sys.stdin:
         add(&mut session, "p5", json!({"text": "/self-archive"}));
 
         // 1. Leading normal message dispatches first.
-        assert_eq!(session.next_queued(None).as_deref(), Some("p1"));
+        assert_eq!(session.next_queued(None, |_| false).as_deref(), Some("p1"));
         session.queue.retain(|id| id != "p1");
 
         // 2. Once the Hard Queue prompt is at the head, normal messages behind it wait in FIFO order.
-        assert_eq!(session.next_queued(None), None);
+        assert_eq!(session.next_queued(None, |_| false), None);
 
         // 3. A child report (`notice_*`) bypasses the held Hard Queue head, even alongside `cleared`.
         add(
@@ -6463,9 +6540,12 @@ for line in sys.stdin:
             "notice_kid_r1",
             json!({"text": "child finished"}),
         );
-        assert_eq!(session.next_queued(None).as_deref(), Some("notice_kid_r1"));
         assert_eq!(
-            session.next_queued(Some("p2_hard")).as_deref(),
+            session.next_queued(None, |_| false).as_deref(),
+            Some("notice_kid_r1")
+        );
+        assert_eq!(
+            session.next_queued(Some("p2_hard"), |_| false).as_deref(),
             Some("notice_kid_r1")
         );
         session.queue.retain(|id| id != "notice_kid_r1");
@@ -6476,7 +6556,10 @@ for line in sys.stdin:
             "tell_desktop",
             json!({"text": "desktop tell", "sent": 1_700_000_000_000u64}),
         );
-        assert_eq!(session.next_queued(None).as_deref(), Some("tell_desktop"));
+        assert_eq!(
+            session.next_queued(None, |_| false).as_deref(),
+            Some("tell_desktop")
+        );
         session.queue.retain(|id| id != "tell_desktop");
 
         add(
@@ -6484,7 +6567,7 @@ for line in sys.stdin:
             "tell_hard",
             json!({"text": "hard tell", "sender_thread_id": "thr_kid", "hard_queue": true}),
         );
-        assert_eq!(session.next_queued(None), None);
+        assert_eq!(session.next_queued(None, |_| false), None);
         session.queue.retain(|id| id != "tell_hard");
 
         for (id, field) in [
@@ -6499,21 +6582,21 @@ for line in sys.stdin:
             ("tell_sender", json!({"text": "hi", "sender": "thr_kid"})),
         ] {
             add(&mut session, id, field);
-            assert_eq!(session.next_queued(None).as_deref(), Some(id));
+            assert_eq!(session.next_queued(None, |_| false).as_deref(), Some(id));
             session.queue.retain(|q| q != id);
         }
 
         // 5. Once children settle (`cleared == Some("p2_hard")`), the Hard Queue head runs, then p3..p5.
         assert_eq!(
-            session.next_queued(Some("p2_hard")).as_deref(),
+            session.next_queued(Some("p2_hard"), |_| false).as_deref(),
             Some("p2_hard")
         );
         session.queue.retain(|id| id != "p2_hard");
-        assert_eq!(session.next_queued(None).as_deref(), Some("p3"));
+        assert_eq!(session.next_queued(None, |_| false).as_deref(), Some("p3"));
         session.queue.retain(|id| id != "p3");
-        assert_eq!(session.next_queued(None).as_deref(), Some("p4"));
+        assert_eq!(session.next_queued(None, |_| false).as_deref(), Some("p4"));
         session.queue.retain(|id| id != "p4");
-        assert_eq!(session.next_queued(None).as_deref(), Some("p5"));
+        assert_eq!(session.next_queued(None, |_| false).as_deref(), Some("p5"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

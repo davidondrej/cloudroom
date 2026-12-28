@@ -235,7 +235,7 @@ export function BrowserSettingsSectionContent({
     <>
       <SettingsSection
         title="Browsers"
-        description="Bring signed-in sessions from a browser on this machine into the Cloudroom browser, so previews and agent tabs open already logged in."
+        description="Bring signed-in sessions from a browser on this machine into the Cloudroom browser, so previews and your own tabs open already logged in. Agent tabs keep their own logins, per project."
         action={
           supported ? (
             <Button

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
 
 const execFileAsync = promisify(execFile);
 const HOST_DEPENDENCIES = [
@@ -256,7 +257,7 @@ async function materializePackagedHostPackage(
     join(hostPackageRoot, "host-daemon", "cloudroom-core", `${process.platform}-${process.arch}`),
     { recursive: true },
   ).catch((error: unknown) => {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    if (!isFsErrorWithCode(error, "ENOENT")) throw error;
   });
   try {
     await copyFile(
@@ -264,9 +265,7 @@ async function materializePackagedHostPackage(
       join(hostPackageRoot, "README.md"),
     );
   } catch (error) {
-    if (
-      !(error instanceof Error && "code" in error && error.code === "ENOENT")
-    ) {
+    if (!isFsErrorWithCode(error, "ENOENT")) {
       throw error;
     }
   }

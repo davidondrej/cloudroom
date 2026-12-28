@@ -6,6 +6,7 @@ use super::{
     Local, Manager, Session, SessionState,
     children::{
         NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, steered, taken_before, untold,
+        wait_until,
     },
     history::ApiError,
     thread::{
@@ -639,6 +640,7 @@ async fn receive(
         return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
     }
     let report = input.action == "report";
+    let mut asked = false;
     // A retry an earlier session of this thread already took, before a switch or project move (answered below).
     let earlier = taken_before(&m.local.lock().unwrap(), &id, &request, report);
     let text = match input.action.as_str() {
@@ -662,6 +664,13 @@ async fn receive(
                 s.receipts.contains_key(&request)
                     || s.receipts.contains_key(&format!("{request}_steer"))
             };
+            // It was told something since its last report (not a tell of its own), so this one likely answers its parent.
+            asked = (m.local.lock().unwrap().sessions.get(&id)).is_some_and(|s| {
+                (s.child_states.get(&child)).is_some_and(|state| state == "running")
+                    && (s.receipts.values()).any(|r| {
+                        r.input["relay_from"] == child.as_str() && r.input["wait_until"].is_u64()
+                    })
+            });
             if earlier.is_none() {
                 note_unless(&m, &id, &child, known, Some(&request), |s| {
                     holds_archive(s, &child, &request, now) || took(s)
@@ -771,6 +780,9 @@ async fn receive(
         None => text,
     };
     let mut prompt = json!({"text":text});
+    if report {
+        prompt["wait_until"] = json!(wait_until(asked));
+    }
     if let Some(sender) = sender.filter(|s| input.action == "tell" && thread_id(s)) {
         prompt["sender_thread_id"] = json!(sender);
     }

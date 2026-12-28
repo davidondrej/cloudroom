@@ -105,12 +105,14 @@ export const queuedMessageFallbackTitle = ({
 
 export function describeQueuedMessageWait({
   failureReason,
+  fromSystem,
   now,
   payload,
   pluginDisplayName,
   sendAt,
   waitingOn,
 }: QueuedMessageState & {
+  fromSystem: boolean;
   now: number;
   pluginDisplayName: string | null;
   sendAt: number | null;
@@ -135,6 +137,9 @@ export function describeQueuedMessageWait({
     case "stopping":
       return "Sending when the thread stops";
     case "time":
+      // An agent's report goes sooner, once the other agents are done.
+      if (fromSystem && time)
+        return `Waiting for the other agents until ${time}`;
       return time ? `Scheduled for ${time}` : "Scheduled";
     case "provisioning":
       return "Waiting for workspace";

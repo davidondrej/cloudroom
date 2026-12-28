@@ -96,6 +96,10 @@ describe("host file routes", () => {
         sessionId: session.id,
         handle: (request) => {
           commands.push(request.command);
+          // The host resolves the lease's folder once, through the link above it.
+          if (request.command.type === "host.real_folder") {
+            return { ok: true, result: { path: "/private/notes" } };
+          }
           if (
             request.command.type === "host.read_file" &&
             request.command.path.endsWith(".png")
@@ -162,11 +166,14 @@ describe("host file routes", () => {
       );
       expect(content.headers.get("x-content-type-options")).toBe("nosniff");
       await expect(content.text()).resolves.toContain("<h1>Report</h1>");
+      // Each read stays in that real folder, which must still be one.
       expect(commands).toEqual([
+        { type: "host.real_folder", path: "/notes" },
         {
           type: "host.read_file",
-          path: "/notes/chart.png",
-          rootPath: "/notes",
+          path: "/private/notes/chart.png",
+          rootPath: "/private/notes",
+          pinnedRoot: true,
           ifNoneMatch: {
             kind: "sha256",
             values: ["d".repeat(64)],
@@ -174,8 +181,9 @@ describe("host file routes", () => {
         },
         {
           type: "host.read_file",
-          path: "/notes/report.html",
-          rootPath: "/notes",
+          path: "/private/notes/report.html",
+          rootPath: "/private/notes",
+          pinnedRoot: true,
         },
       ]);
     });

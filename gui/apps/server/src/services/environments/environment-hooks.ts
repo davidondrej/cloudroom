@@ -9,6 +9,7 @@ import {
   callHostOnlineRpc,
   callHostOnlineRpcForWork,
 } from "../hosts/online-rpc.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 
 export const ENVIRONMENT_HOOK_TIMEOUT_MS = 15 * 60 * 1_000;
 const HOOK_CANCEL_TIMEOUT_MS = 6_000;
@@ -19,15 +20,6 @@ interface ProgressBinding {
 }
 
 const hookListenersByDb = new WeakMap<object, Map<string, ProgressBinding>>();
-
-function listenerTable(db: object): Map<string, ProgressBinding> {
-  let table = hookListenersByDb.get(db);
-  if (!table) {
-    table = new Map();
-    hookListenersByDb.set(db, table);
-  }
-  return table;
-}
 
 class EnvironmentHookRunner {
   constructor(private readonly sessionDeps: WorkSessionDeps) {}
@@ -180,7 +172,7 @@ export function registerEnvironmentProgressReport(
     report: PluginEnvironmentProviderProgress;
   },
 ): () => void {
-  const table = listenerTable(sessionDeps.db);
+  const table = perDbRegistry(hookListenersByDb, sessionDeps.db);
   table.set(spec.operationId, { hostId: spec.hostId, sink: spec.report });
   return () => {
     if (table.get(spec.operationId)?.sink === spec.report) {

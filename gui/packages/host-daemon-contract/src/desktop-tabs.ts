@@ -11,6 +11,9 @@ export const desktopBrowserProfileSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("personal") }),
 ]);
 
+/** An automation profile whose ID starts with this is a project's: the desktop keeps its logins. */
+export const SAVED_BROWSER_PROFILE_PREFIX = "project:";
+
 export const desktopBrowserLeaseSchema = z.object({
   leaseId: id,
   controllerLabel: label,

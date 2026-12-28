@@ -63,6 +63,7 @@ export function hostCommandMayWake(command: HostDaemonRpcCommand): boolean {
     case "host.global_skills_status":
     case "host.inspect_git_source":
     case "host.list_branch_options":
+    case "host.real_folder":
     case "host.file_metadata":
     case "host.read_file":
     case "host.read_file_relative":

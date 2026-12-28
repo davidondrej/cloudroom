@@ -301,7 +301,13 @@ export function insertOptimisticQueuedMessage(args: {
 
   queryClient.setQueryData<ThreadQueuedMessageListResponse>(
     threadQueuedMessagesQueryKey(request.id),
-    (list) => [...(list ?? []), draft],
+    (list = []) => {
+      // As the server does: ahead of what agents left at the end, unless it's hard-queued.
+      const at = draft.hardQueue
+        ? list.length
+        : list.findLastIndex((row) => row.initiator === "user") + 1;
+      return [...list.slice(0, at), draft, ...list.slice(at)];
+    },
   );
   return {
     optimisticCreatedAt: createdAt,

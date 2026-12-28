@@ -15,6 +15,8 @@ import {
   readClaudeToken,
   screenText,
   spawnInTerminal,
+  windowsInstallError,
+  windowsInstallSize,
 } from "../src/claude-token.js";
 
 // Built from the 2026-10-07 incident (docs/incidents/2026-10-07-onboarding-could-not-connect-agents.md), not live captures.
@@ -70,12 +72,35 @@ describe("claudeInstallerCommand", () => {
       command: "/bin/bash",
       args: ["-c", "curl -fsSL https://claude.ai/install.sh | bash"],
       display: "curl -fsSL https://claude.ai/install.sh | bash",
+      timeoutMs: 600_000,
     });
     const windows = claudeInstallerCommand("win32");
     expect(windows.command).toMatch(
       /WindowsPowerShell\\v1\.0\\powershell\.exe$/,
     );
-    expect(windows.args.at(-1)).toBe("irm https://claude.ai/install.ps1 | iex");
+    expect(windows.display).toBe("irm https://claude.ai/install.ps1 | iex");
+    expect(windows.args.at(-1)).toContain("https://claude.ai/install.ps1");
+    expect(windows.args.at(-1)).toContain("ReleaseMutex()");
+    expect(windows.args.at(-1)).toContain("AbandonedMutexException");
+    expect(windows.args.at(-1)).toContain("Test-Path -PathType Leaf");
+    // A double quote would end the -Command argument early.
+    expect(windows.args.at(-1)).not.toContain('"');
+  });
+
+  it("extracts Windows installer errors and download sizes", () => {
+    expect(windowsInstallError("normal output")).toBeNull();
+    expect(
+      windowsInstallError(
+        "content-length: 328540832\r\nCloudroom install error: Failed to download binary: the connection keeps dropping (curl 28)\r\n",
+      ),
+    ).toBe("Failed to download binary: the connection keeps dropping (curl 28)");
+    expect(
+      windowsInstallError(
+        "× Couldn't install Claude Code\r\n\r\nFailed to fetch version: ECONNREFUSED\r\nCloudroom install error: Installation failed (exit code 1)\r\n",
+      ),
+    ).toBe("Installation failed (exit code 1): Failed to fetch version: ECONNREFUSED");
+    expect(windowsInstallSize("HTTP/2 200\r\ncontent-length: 162\r\ncontent-length: 328540832\r\n")).toBe(328540832);
+    expect(windowsInstallSize("content-length: 0\r\n")).toBeNull();
   });
 
   describe("openerUrl", () => {

@@ -35,6 +35,8 @@ export interface CloudProjectSummary {
   default_harness: string | null;
   default_model: string | null;
   default_reasoning: string | null;
+  /** The listed project this is another computer's copy of. */
+  copy_of?: string;
 }
 
 /** The account's Cloud Credits, as the website tells the Mac (`planUsage` in web/lib/sandbox/limits.ts). */
@@ -244,6 +246,65 @@ export class CloudError extends Error {
     readonly code: string | null,
   ) {
     super(message);
+  }
+}
+
+/** A refusal the website lifts by itself. Each means the website did nothing, and a send repeats its request ID, so
+ *  asking again never doubles it. 409: another call holds the sandbox's lock, such as the wake an earlier message
+ *  started (web/lib/sandbox/shared.ts `SandboxBusy`). 429: its server is restoring, restarting, repairing, full or out
+ *  (routing.ts `SERVER_WAITS`). `retry_soon`, whatever status it kept: not ready yet. */
+export function temporary(failure: unknown): boolean {
+  if (!(failure instanceof CloudError)) return false;
+  const { status, code } = failure;
+  if (code === "retry_soon") return true;
+  if (status === 409) return code === "sandbox_busy" || code === "sandbox_claim_busy";
+  return status === 429 && ["sandbox_restoring", "sandbox_restarting", "sandbox_repairing", "sandbox_full", "sandbox_outage"].includes(code ?? "");
+}
+
+/** Asked again for up to 30 s at most: the composer has cleared the text, and a reload meanwhile would lose it. */
+const HOLD_MS = 30_000;
+
+/** Runs `run` until it works, asking again every 3 s, growing to 10 s, while the refusal is a temporary one, for up to
+ *  `HOLD_MS` (checked again after each pause: a page in the background sleeps longer). `waiting` is told at the first
+ *  pause; `still()` false or an aborted `signal` (Stop) ends it immediately with the last refusal. */
+export async function patient<T>(
+  run: () => Promise<T>,
+  on: { waiting?: () => void; still?: () => boolean; signal?: AbortSignal } = {},
+): Promise<T> {
+  const started = Date.now();
+  let notified = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (failure) {
+      const delay = Math.min(10_000, Math.round(3000 * 1.5 ** attempt));
+      if (
+        !temporary(failure) ||
+        Date.now() - started + delay > HOLD_MS ||
+        on.still?.() === false ||
+        on.signal?.aborted
+      )
+        throw failure;
+      if (!notified) {
+        notified = true;
+        on.waiting?.();
+      }
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          on.signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        on.signal?.addEventListener("abort", done, { once: true });
+      });
+      if (
+        Date.now() - started > HOLD_MS ||
+        on.still?.() === false ||
+        on.signal?.aborted
+      )
+        throw failure;
+    }
   }
 }
 

@@ -4,6 +4,7 @@ import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
+import { connectPage, OPEN_APP, type ConnectLink } from "@cloudroom/domain/connect-page";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
 import type { SandboxAccount } from "./sandboxes.js";
 import { ApiError } from "../../errors.js";
@@ -42,8 +43,8 @@ export type BrowserCodexSignIn = {
   reported: boolean;
 };
 
-const CALLBACK_HTML = (title: string, body: string) =>
-  `<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#111;line-height:1.5}h1{font-size:18px;margin:0 0 8px}p{margin:0;color:#555;font-size:14px}</style><h1>${title}</h1><p>${body}</p>`;
+const callbackPage = (link: ConnectLink, title: string, text: string) =>
+  connectPage({ peer: "openai", link, title, text, actions: OPEN_APP });
 
 function safeStateMatch(expected: string, actual: string): boolean {
   const a = Buffer.from(expected), b = Buffer.from(actual);
@@ -225,11 +226,11 @@ export class CodexAccounts {
       }
       const returnedState = parsed.searchParams.get("state") ?? "";
       if (!safeStateMatch(run.state, returnedState)) {
-        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Invalid sign-in link", "This sign-in link is expired or does not match. Return to Cloudroom and try again."));
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("bad", "Invalid sign-in link", "This sign-in link is expired or does not match. Return to Cloudroom and try again."));
         return;
       }
       if (exchanging || run.done) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Finishing sign-in", "You can close this tab and return to Cloudroom."));
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("busy", "Finishing sign-in", "You can close this tab and return to Cloudroom."));
         return;
       }
       const errParam = parsed.searchParams.get("error");
@@ -241,12 +242,12 @@ export class CodexAccounts {
             ? "Codex sign-in was cancelled in your browser. Click Connect to try again."
             : `Codex sign-in failed (${parsed.searchParams.get("error_description") || errParam}). Click Connect to try again.`,
         });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Sign-in cancelled", "You can close this tab and return to Cloudroom."));
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("bad", "Sign-in cancelled", "You can close this tab and return to Cloudroom."));
         return;
       }
       const code = parsed.searchParams.get("code");
       if (!code) {
-        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Missing sign-in code", "Return to Cloudroom and try again."));
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("bad", "Missing sign-in code", "Return to Cloudroom and try again."));
         return;
       }
       exchanging = true;
@@ -270,18 +271,18 @@ export class CodexAccounts {
           return this.browserSignInRun === run && !run.done;
         });
         if (!saved) {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Sign-in cancelled", "You can close this tab and return to Cloudroom."));
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("bad", "Sign-in cancelled", "You can close this tab and return to Cloudroom."));
           return;
         }
         this.switched();
         finish({ cloudSynced: true });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Codex connected", "You can close this tab and return to Cloudroom."));
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("ok", "Codex connected", "You can close this tab and return to Cloudroom."));
       } catch (error) {
         finish({
           errorCode: "login_failed",
           error: error instanceof Error ? error.message : "Codex sign-in failed. Click Connect to try again.",
         });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Codex sign-in failed", "Return to Cloudroom to see the error and try again."));
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(callbackPage("bad", "Codex sign-in failed", "Return to Cloudroom to see the error and try again."));
       }
     });
     await new Promise<void>((resolve, reject) => {

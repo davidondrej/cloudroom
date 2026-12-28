@@ -192,6 +192,8 @@ const WORKSPACE_ROW_HEIGHT = 40;
 const TYPEAHEAD_MENU_GAP = 8;
 const SURFACE_DRAG_THRESHOLD = 72;
 const FOLLOW_NEWEST_SCROLL_MS = 520;
+/** Room above a row it glides to, so the fade at the edge never covers it. */
+const FOLLOW_NEWEST_MARGIN_PX = 16;
 type QueueSurfaceMode = "collapsed" | "drawer" | "workspace";
 
 function getDrawerHeight({
@@ -863,6 +865,7 @@ function QueuedMessageWaitLine({
   const now = useSecondTick();
   const label = describeQueuedMessageWait({
     failureReason: queuedMessage.failureReason,
+    fromSystem: queuedMessage.initiator === "system",
     now,
     payload: queuedMessage.payload,
     pluginDisplayName,
@@ -1671,8 +1674,14 @@ export function QueuedMessagesList({
     };
   }, [inlineEditorActive, queuedMessages.length]);
 
-  // The drawer shows only the first rows, so glide to each new message at the
-  // bottom. Waits for a collapsed queue to open first.
+  // The drawer shows only the first rows, so glide to each new message: at the
+  // bottom, or the user's own, above what agents left there. Waits for a
+  // collapsed queue to open first.
+  const newestIndex = queuedMessages.reduce(
+    (newest, { createdAt }, index) =>
+      createdAt >= queuedMessages[newest]!.createdAt ? index : newest,
+    0,
+  );
   const followNewestRef = useRef(false);
   const followCountRef = useRef(queuedMessages.length);
   useEffect(() => {
@@ -1694,13 +1703,32 @@ export function QueuedMessagesList({
       const t = reduceMotion
         ? 1
         : Math.min(1, (now - start) / FOLLOW_NEWEST_SCROLL_MS);
-      const to = scroll.scrollHeight - scroll.clientHeight;
+      const bottom = scroll.scrollHeight - scroll.clientHeight;
+      const row = listRef.current?.querySelectorAll("[data-queued-message-id]")[
+        newestIndex
+      ];
+      const to =
+        row && newestIndex < queuedMessages.length - 1
+          ? Math.min(
+              bottom,
+              scroll.scrollTop +
+                row.getBoundingClientRect().top -
+                scroll.getBoundingClientRect().top -
+                FOLLOW_NEWEST_MARGIN_PX,
+            )
+          : bottom;
       scroll.scrollTop = from + (to - from) * (1 - (1 - t) ** 4);
       if (t < 1) frame = requestAnimationFrame(step);
     };
     frame = requestAnimationFrame(step);
     return () => cancelAnimationFrame(frame);
-  }, [inlineEditorActive, mode, queuedMessages.length, scrollRef]);
+  }, [
+    inlineEditorActive,
+    mode,
+    newestIndex,
+    queuedMessages.length,
+    scrollRef,
+  ]);
 
   const openWorkspace = useCallback(() => {
     setMode("workspace");

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { coreWith } from "@cloudroom/host-workspace";
 import {
   CommandDispatchError,
   type CommandOf,
@@ -20,6 +21,7 @@ import {
   readHostFile,
   readHostFileMetadata,
   readHostRelativeFile,
+  resolveHostRealFolder,
 } from "./files.js";
 
 const execFileAsync = promisify(execFile);
@@ -297,6 +299,67 @@ describe("readHostFile (no ref — disk read)", () => {
     await expect(
       readHostFile({ type: "host.read_file", path: target }),
     ).rejects.toMatchObject({ code: "invalid_path", message });
+  });
+});
+
+// A file preview lease reads a folder an agent can write, outside every sandbox (docs/scopes/security.md).
+describe.skipIf(process.platform === "win32")("readHostFile with a pinned root", () => {
+  const readers: [string, typeof readHostFile][] = [["TypeScript", legacyReadHostFile]];
+  // `readHostFile` reads through Core only where one with `fs_no_links` is built (`cargo build` in core/).
+  if (coreWith("fs_no_links") !== null) readers.push(["Core", readHostFile]);
+  it.each(readers)("opens only one named file with no link in its path (%s)", async (_reader, read) => {
+    const base = await fs.realpath(await makeTempDir("bb-host-files-pinned-"));
+    const real = path.join(base, "real");
+    const root = path.join(real, "proj");
+    await fs.mkdir(path.join(root, "sub"), { recursive: true });
+    await fs.writeFile(path.join(root, "page.html"), "page");
+    await fs.writeFile(path.join(root, "sub", "inner.html"), "inner");
+    await fs.symlink(path.join("sub", "inner.html"), path.join(root, "link.html"));
+    await fs.writeFile(path.join(base, "auth.json"), "SECRET");
+    await fs.link(path.join(base, "auth.json"), path.join(root, "hard.html"));
+    await fs.symlink(real, path.join(base, "alias"));
+    const readIn = (name: string) =>
+      read({ type: "host.read_file", path: path.join(root, name), rootPath: root, pinnedRoot: true });
+
+    await expect(
+      resolveHostRealFolder({ type: "host.real_folder", path: path.join(base, "alias", "proj") }),
+    ).resolves.toEqual({ path: root });
+    await expect(readIn("page.html")).resolves.toMatchObject({ content: "page" });
+    await expect(readIn("link.html")).resolves.toMatchObject({ content: "inner" });
+    await expect(readIn("hard.html")).rejects.toMatchObject({
+      code: "invalid_path",
+      message: expect.stringContaining("more than one name"),
+    });
+
+    // An agent swaps a folder above the pinned root for a link to another folder.
+    await fs.rename(real, path.join(base, "real-old"));
+    await fs.mkdir(path.join(base, "other", "proj"), { recursive: true });
+    await fs.writeFile(path.join(base, "other", "proj", "page.html"), "SECRET");
+    await fs.symlink(path.join(base, "other"), real);
+    await expect(readIn("page.html")).rejects.toMatchObject({
+      code: "invalid_path",
+      message: expect.stringContaining("changed"),
+    });
+  });
+
+  it("never reads through an older Core, which reads by path", async () => {
+    const dir = await fs.realpath(await makeTempDir("bb-host-files-old-core-"));
+    const oldCore = path.join(dir, "cloudroom");
+    await fs.writeFile(
+      oldCore,
+      `#!/bin/sh\n[ "$1" = --features ] && echo fs && exit 0\necho '{"content":"old Core"}'\n`,
+      { mode: 0o755 },
+    );
+    const filePath = path.join(dir, "notes.txt");
+    await fs.writeFile(filePath, "fixed reader");
+    vi.stubEnv("CLOUDROOM_HELPER_BINARY", oldCore);
+    try {
+      await expect(
+        readHostFile({ type: "host.read_file", path: filePath, rootPath: dir, pinnedRoot: true }),
+      ).resolves.toMatchObject({ content: "fixed reader" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

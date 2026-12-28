@@ -26,6 +26,7 @@ import { threadScope, THREAD_CONTEXT_CLEAR_OPERATION, THREAD_HARNESS_SWITCH_OPER
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
+import type { CreditRefundNotice } from "./sandboxes.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
 import { cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
@@ -104,6 +105,7 @@ export class CloudHostBridge {
   readonly hooks: HostHooks = {};
   /** Threads whose change being applied came from Core or the website, so it isn't sent back. */
   private readonly quiet = new Set<string>();
+  private readonly recordedRefunds = new Set<string>();
   private recent: { at: number; local: number; cloud: number } | null = null;
 
   constructor(readonly deps: CloudHostDeps) {}
@@ -126,6 +128,61 @@ export class CloudHostBridge {
       type: "system/operation", scope: threadScope(), threadId, environmentId: thread.environmentId,
       data: { operation: "deepapi_choice", operationId, status: "completed", message },
     });
+  }
+
+  /** Appends each unseen automatic credit refund once as a quiet `system/operation` row in its thread timeline. */
+  recordCreditRefunds(refunds: readonly CreditRefundNotice[]) {
+    for (const refund of refunds) {
+      if (this.recordedRefunds.has(refund.id)) continue;
+      try {
+        const thread = this.getThread(refund.thread_id);
+        if (!thread || thread.deletedAt !== null) continue;
+        const operationId = `credit-refund:${refund.id}`;
+        const exists = Boolean(
+          this.deps.db
+            .select({ id: events.id })
+            .from(events)
+            .where(
+              and(
+                eq(events.threadId, refund.thread_id),
+                eq(events.type, "system/operation"),
+                sql`json_extract(${events.data}, '$.operationId') = ${operationId}`,
+              ),
+            )
+            .limit(1)
+            .get(),
+        );
+        if (!exists) {
+          const unit = refund.credits === 1 ? "credit" : "credits";
+          appendThreadEvent(this.deps, {
+            type: "system/operation",
+            scope: threadScope(),
+            threadId: refund.thread_id,
+            environmentId: thread.environmentId,
+            data: {
+              operation: "credit_refund",
+              operationId,
+              status: "completed",
+              message: `${refund.reason} · ${refund.credits.toLocaleString("en-US")} ${unit} refunded`,
+              metadata: {
+                creditRefund: {
+                  id: refund.id,
+                  kind: refund.kind,
+                  reason: refund.reason,
+                  credits: refund.credits,
+                  detail: refund.detail,
+                  at: refund.at,
+                },
+              },
+            },
+          });
+        }
+        if (this.recordedRefunds.size >= 500) this.recordedRefunds.clear();
+        this.recordedRefunds.add(refund.id);
+      } catch (error) {
+        this.warn("Failed to record credit refund notice", error, { refundId: refund.id, threadId: refund.thread_id });
+      }
+    }
   }
 
   getThread(threadId: string, db: DbQueryConnection = this.deps.db) { return getThread(db, threadId); }
@@ -261,6 +318,16 @@ export class CloudHostBridge {
     // describeCoreWait speaks to the user; here the reader is the sending agent.
     const why = held.waitingOn?.kind === "interaction" ? "the thread is waiting for the user to answer a pending question" : describeCoreWait(held.waitingOn);
     return { state: "queued", queuedMessageId: held.id, status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
+  }
+
+  /** Cloudroom's own note to a Local agent, unless it is working and `hears` the same from its running command. */
+  async noteLocal(threadId: string, text: string, hears: boolean): Promise<void> {
+    const thread = this.getThread(threadId);
+    if (thread?.executionTarget !== "local" || (hears && thread.status === "active")) return;
+    const { queueParentSystemMessage } = await import("../threads/parent-system-messages.js");
+    await queueParentSystemMessage(this.deps as LoggedPendingInteractionWorkSessionDeps, {
+      parentThreadId: threadId, input: [{ type: "text", text, mentions: [] }], systemMessageKind: "unlabeled", systemMessageSubject: null,
+    });
   }
 
   queuedMessageCount(threadId: string): number {

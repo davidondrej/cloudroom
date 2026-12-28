@@ -60,10 +60,7 @@ function activeDaemonSession(
     : null;
 }
 
-function hostRecord(deps: HostLookupDeps, row: HostRow): Host {
-  const status: Host["status"] = activeDaemonSession(deps, row.id)
-    ? "connected"
-    : "disconnected";
+export function toHostResponse(row: HostRow, status: Host["status"]): Host {
   const teardown =
     row.teardownStatus === null
       ? null
@@ -88,6 +85,13 @@ function hostRecord(deps: HostLookupDeps, row: HostRow): Host {
     type: row.type,
     updatedAt: row.updatedAt,
   };
+}
+
+function hostRecord(deps: HostLookupDeps, row: HostRow): Host {
+  return toHostResponse(
+    row,
+    activeDaemonSession(deps, row.id) ? "connected" : "disconnected",
+  );
 }
 
 function loadActiveHost(db: DbConnection, hostId: string): HostRow {

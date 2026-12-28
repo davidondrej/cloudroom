@@ -209,7 +209,7 @@ function InvitePopup() {
 function ScriptPopup() {
   const [view, setView] = useOrg();
   const state = view?.state;
-  return state?.script ? <ScriptReview key={state.script.id} script={state.script} onAnswer={() => setView({ ...view!, state: { ...state, script: null } })} /> : null;
+  return state?.script ? <ScriptReview key={state.script.id} script={state.script} team={state.org?.name ?? "Your team"} onAnswer={() => setView({ ...view!, state: { ...state, script: null } })} /> : null;
 }
 
 export default definePluginApp((app) => {

@@ -47,6 +47,7 @@ import {
   readHostFileMetadata,
   readHostRelativeFile,
   removeHostPath,
+  resolveHostRealFolder,
   writeHostFile,
 } from "./command-handlers/files.js";
 import {
@@ -869,6 +870,8 @@ async function dispatchOnlineRpcInternal(
       return inspectHostGitSource(command, options);
     case "host.list_branch_options":
       return listHostBranchOptions(command, options);
+    case "host.real_folder":
+      return resolveHostRealFolder(command);
     case "host.file_metadata":
       return readHostFileMetadata(command);
     case "host.read_file":

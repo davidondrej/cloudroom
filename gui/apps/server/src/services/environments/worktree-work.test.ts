@@ -29,15 +29,15 @@ import {
 
 // Runs once, right before the save copies the notes (#5194).
 const beforeCopy = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
-vi.mock("node:fs/promises", async (original) => {
-  const fs = await original<typeof import("node:fs/promises")>();
-  const cp: typeof fs.cp = async (...args) => {
+vi.mock("@cloudroom/process-utils", async (original) => {
+  const utils = await original<typeof import("@cloudroom/process-utils")>();
+  const copyWithoutLinks: typeof utils.copyWithoutLinks = async (...args) => {
     const run = beforeCopy.run;
     beforeCopy.run = undefined;
     run?.();
-    return fs.cp(...args);
+    return utils.copyWithoutLinks(...args);
   };
-  return { ...fs, cp };
+  return { ...utils, copyWithoutLinks };
 });
 
 const git = (cwd: string, ...args: string[]) =>
@@ -278,6 +278,56 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
         readFileSync(path.join(kept, "docs", "deps", "file"), "utf8"),
       ).toBe("docs/deps");
     }));
+
+  it.skipIf(process.platform === "win32")(
+    "keeps ignored folders when CACHEDIR.TAG or mix.exs is a broken symlink or directory",
+    () =>
+      withRepo(async (base, repo) => {
+        const tree = path.join(base, "tree");
+        const notes = path.join(base, "notes");
+        git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+        writeFileSync(
+          path.join(tree, ".gitignore"),
+          "cache-like/\ndir-tag/\n_build/\n",
+        );
+        mkdirSync(path.join(tree, "cache-like"));
+        writeFileSync(path.join(tree, "cache-like", "keep.txt"), "keep-cache");
+        symlinkSync(
+          "missing-target",
+          path.join(tree, "cache-like", "CACHEDIR.TAG"),
+        );
+        mkdirSync(path.join(tree, "dir-tag", "CACHEDIR.TAG"), {
+          recursive: true,
+        });
+        writeFileSync(path.join(tree, "dir-tag", "keep.txt"), "keep-dir-tag");
+        mkdirSync(path.join(tree, "_build"));
+        writeFileSync(path.join(tree, "_build", "keep.txt"), "keep-build");
+        symlinkSync("missing-mix", path.join(tree, "mix.exs"));
+
+        expect(
+          await saveWorktreeWork(
+            tree,
+            notes,
+            "cloudroom/saved-env",
+            undefined,
+            () => undefined,
+          ),
+        ).toBe("room/task");
+        git(repo, "worktree", "remove", "--force", tree);
+        git(repo, "worktree", "add", "-q", tree, "room/task");
+        await restoreWorktreeWork(tree, notes);
+
+        expect(
+          readFileSync(path.join(tree, "cache-like", "keep.txt"), "utf8"),
+        ).toBe("keep-cache");
+        expect(
+          readFileSync(path.join(tree, "dir-tag", "keep.txt"), "utf8"),
+        ).toBe("keep-dir-tag");
+        expect(
+          readFileSync(path.join(tree, "_build", "keep.txt"), "utf8"),
+        ).toBe("keep-build");
+      }),
+  );
 
   it("keeps the folder, uncommitted, over a submodule's own changes and says so (#4087)", () =>
     withRepo(async (base, repo) => {

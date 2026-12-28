@@ -556,6 +556,11 @@ function createConnection(
         throw new Error("CDP method is not supported for scoped page sessions");
       }
       refuseLocalFileAccess(method, params);
+      if (method === "Network.clearBrowserCookies") {
+        throw new Error(
+          "Refused: this would sign the project's agents out of every site. Delete one site's cookies with Network.deleteCookies, or open a new --fresh tab, which starts clean",
+        );
+      }
       return page.send(
         method,
         params,

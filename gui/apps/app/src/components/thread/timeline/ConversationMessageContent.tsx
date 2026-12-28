@@ -73,7 +73,7 @@ import {
   type MessageContextBlockSegment,
   type MessageContextTextSegment,
 } from "@cloudroom/client-core";
-import { turnRequestLabel } from "@cloudroom/client-core";
+import { turnRequestLabel, withoutLoopNote } from "@cloudroom/client-core";
 import {
   repairStreamingMarkdownTail,
   splitStreamingMarkdown,
@@ -1000,7 +1000,7 @@ export function ConversationMessageContent(
       isLatestMessage={props.isLatestMessage}
       mobileActionDisplay={props.mobileActionDisplay}
       streaming={props.streaming}
-      text={text}
+      text={withoutLoopNote(text)}
       threadId={props.threadId}
       turnId={props.turnId}
       workspaceRootPath={props.workspaceRootPath}

@@ -833,9 +833,9 @@ export async function sendQueuedMessage(
     const wait = parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind;
     if (
       isQueuedMessageAutoSendPausedError(error) &&
-      wait === "host-offline"
+      (wait === "host-offline" || wait === "time")
     ) {
-      // The host is back, and Stop holds the report now:
+      // The host is back or its time came, and Stop holds the report now:
       // it waits on the thread, not on what already happened (#917, #2253).
       setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
         id: queuedMessage.id,

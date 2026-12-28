@@ -20,6 +20,7 @@ import {
   requirePublicProject,
 } from "../lib/entity-lookup.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 import {
   acceptsEmptyInputs,
   parseProviderAvailabilityInvocation,
@@ -63,15 +64,6 @@ const activeProbesByDb = new WeakMap<
   object,
   Map<string, Promise<ProbeOutcome>>
 >();
-
-function activeProbesFor(db: object): Map<string, Promise<ProbeOutcome>> {
-  let table = activeProbesByDb.get(db);
-  if (!table) {
-    table = new Map();
-    activeProbesByDb.set(db, table);
-  }
-  return table;
-}
 
 export function createCheckoutInspectionCache(): CheckoutInspectionCache {
   return {
@@ -245,7 +237,7 @@ export async function resolveGitCheckoutAvailability(
     return memoized;
   }
 
-  const probes = activeProbesFor(sessionDeps.db);
+  const probes = perDbRegistry(activeProbesByDb, sessionDeps.db);
   let active = probes.get(key);
   if (!active) {
     active = runHostGitInspection(sessionDeps, req.hostId, req.path).finally(

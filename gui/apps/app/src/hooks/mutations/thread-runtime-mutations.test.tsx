@@ -32,6 +32,7 @@ import {
   useSendThreadQueuedMessage,
   useSendThreadMessage,
 } from "./thread-runtime-mutations";
+import { noteStop } from "./thread-send-queue";
 
 vi.mock("@/lib/net/sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
@@ -584,6 +585,42 @@ describe("thread runtime mutations", () => {
       await secondPromise;
     });
     expect(order).toEqual(["first:model-a", "second:model-b"]);
+  });
+
+  it("a Stop fails the sends submitted before it that still wait in the queue, and not the ones after it (phone web, Mac off)", async () => {
+    const { wrapper } = createQueryClientTestHarness();
+    const sent: string[] = [];
+    let failHeld: ((error: Error) => void) | undefined;
+    vi.mocked(sdk.threads.send).mockImplementation(async (req) => {
+      const text = req.input[0]?.type === "text" ? req.input[0].text : "";
+      sent.push(text);
+      // A: held for its sandbox; the Stop ends it as not sent.
+      if (text === "A") await new Promise<void>((_, reject) => (failHeld = reject));
+      return { ok: true, delivery: "sent" };
+    });
+    const { result } = renderHook(() => useSendThreadMessage(), { wrapper });
+    const send = (text: string) =>
+      result.current.mutateAsync({ id: "thread-1", mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] });
+    let a: Promise<unknown> | undefined;
+    let b: Promise<unknown> | undefined;
+    await act(async () => {
+      a = send("A");
+      b = send("B");
+      void a.catch(() => undefined);
+      void b.catch(() => undefined);
+    });
+    await vi.waitFor(() => expect(sent).toEqual(["A"]));
+    await act(async () => {
+      noteStop("thread-1");
+      failHeld?.(new Error("This sandbox is busy."));
+      await expect(a).rejects.toThrow("busy");
+      // B was submitted before the Stop: it fails (the composer keeps its text as a failed message) and never goes out.
+      await expect(b).rejects.toThrow("Not sent: you stopped the agent.");
+    });
+    await act(async () => {
+      await expect(send("C")).resolves.toEqual({ ok: true, delivery: "sent" });
+    });
+    expect(sent).toEqual(["A", "C"]);
   });
 
   it("drops stale inherited effort on sends and queued writes waiting on an in-flight Local switch, while keeping explicit picks", async () => {
