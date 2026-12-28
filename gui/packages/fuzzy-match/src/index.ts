@@ -1,5 +1,12 @@
-import { rankPaths } from "./paths.js";
+import {
+  createPathMatcher,
+  searchPathsOnce,
+  type PathMatcher,
+} from "./paths.js";
 import { rankText } from "./text.js";
+
+export type { PathMatcher };
+export { createPathMatcher };
 
 interface FuzzyMatch<T> {
   item: T;
@@ -42,15 +49,7 @@ function topMatches<T>(
 export function fuzzyMatchPaths<T>(
   args: FuzzyMatchPathsArgs<T>,
 ): FuzzyMatch<T>[] {
-  if (args.limit <= 0) return [];
-  if (!args.query) return firstItems(args.items, args.limit);
-  const query = args.query.replaceAll("\\", "/");
-  if (query.length > FUZZY_MATCH_QUERY_MAX_LENGTH) return [];
-  const entries = args.items.map((item) => ({
-    item,
-    path: args.getPath(item).replaceAll("\\", "/"),
-  }));
-  return topMatches(rankPaths(entries, query), args.limit);
+  return searchPathsOnce(args.items, args.getPath, args.query, args.limit);
 }
 
 export function fuzzyMatchText<T>(

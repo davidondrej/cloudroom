@@ -50,7 +50,31 @@ export interface FzfHit {
   positions: Set<number>;
 }
 
-type Match = Omit<FzfHit, "index">;
+export interface PreparedText {
+  readonly normalized: string;
+  lower: string | null;
+  readonly isAscii: boolean;
+  readonly loMask: number;
+  readonly hiMask: number;
+  readonly upperMask: number;
+}
+
+export interface PreparedQuery {
+  readonly pattern: Uint16Array;
+  readonly patternChars: string[];
+  readonly patternCaseMask: Uint8Array;
+  readonly caseSensitive: boolean;
+  readonly isAscii: boolean;
+  readonly loMask: number;
+  readonly hiMask: number;
+  readonly upperMask: number;
+}
+
+export interface MatchOutput {
+  score: number;
+  start: number;
+  positions: number[] | null;
+}
 
 const SCORE_MATCH = 16;
 const SCORE_GAP_START = -3;
@@ -68,6 +92,38 @@ const LETTER = 3;
 const NUMBER = 4;
 const NUMBER_CHAR = /\p{Number}/u;
 const LETTER_CHAR = /\p{Letter}/u;
+const BMP_SIZE = 65_536;
+const V2_LIMIT = 100 * 1024;
+
+// Precomputed ASCII character class lookup table (0..127) and 1-char strings.
+const ASCII_CLASS = new Uint8Array(128);
+const ASCII_CHAR = new Array<string>(128);
+for (let r = 0; r < 128; r++) {
+  ASCII_CHAR[r] = String.fromCharCode(r);
+  if (r >= 97 && r <= 122) ASCII_CLASS[r] = LOWER;
+  else if (r >= 65 && r <= 90) ASCII_CLASS[r] = UPPER;
+  else if (r >= 48 && r <= 57) ASCII_CLASS[r] = NUMBER;
+  else ASCII_CLASS[r] = NON_WORD;
+}
+
+// Precomputed transition bonus lookup table indexed by (prevClass << 3) | charClass.
+const BONUS_TABLE = new Int8Array(64);
+for (let prevClass = 0; prevClass <= 4; prevClass++) {
+  for (let charClass = 0; charClass <= 4; charClass++) {
+    let bonus = 0;
+    if (prevClass === NON_WORD && charClass !== NON_WORD) {
+      bonus = BONUS_BOUNDARY;
+    } else if (
+      (prevClass === LOWER && charClass === UPPER) ||
+      (prevClass !== NUMBER && charClass === NUMBER)
+    ) {
+      bonus = BONUS_CAMEL_123;
+    } else if (charClass === NON_WORD) {
+      bonus = BONUS_NON_WORD;
+    }
+    BONUS_TABLE[(prevClass << 3) | charClass] = bonus;
+  }
+}
 
 // Letters fzf folds to ASCII: its table (code point, then letter), then every
 // letter one combining mark (U+0300 to U+036F) composes, then a Vietnamese
@@ -86,151 +142,398 @@ const FOLD_TABLE = `216O 223s 248o 273d 295h 305i 320l 322l 359t 383s 384b 385B 
 7451T 7452U 7453u 7454u 7455m 7456V 7457W 7458Z 7522i 7523r 7524u 7525v
 7834a 7835s 8305i 8341h 8342k 8343l 8344m 8345n 8346p 8347s 8348t 8580c`;
 const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const FOLDS = new Map<number, number>();
-for (const [, code, letter] of FOLD_TABLE.matchAll(/(\d+)([A-Za-z])/g)) {
-  FOLDS.set(Number(code), letter!.charCodeAt(0));
-}
-for (let mark = 0x300; mark <= 0x36f; mark++) {
-  for (const letter of LETTERS) {
-    const composed = (letter + String.fromCodePoint(mark))
-      .normalize()
-      .codePointAt(0)!;
-    if (composed > 126) FOLDS.set(composed, letter.charCodeAt(0));
+
+// Lazily initialized BMP lookup tables so ASCII-only workloads avoid startup cost.
+let charClassTable: Uint8Array | null = null;
+let foldCaseSensitiveTable: Uint16Array | null = null;
+let foldCaseInsensitiveTable: Uint16Array | null = null;
+let v1LowerTable: Uint16Array | null = null;
+let v1FoldLowerTable: Uint16Array | null = null;
+
+function buildFolds(): Uint16Array {
+  const folds = new Uint16Array(8581);
+  for (let i = 0; i < folds.length; i++) folds[i] = i;
+  for (const [, code, letter] of FOLD_TABLE.matchAll(/(\d+)([A-Za-z])/g)) {
+    folds[Number(code)] = letter!.charCodeAt(0);
   }
-}
-for (const [vowel, first, last] of [
-  ["a", 7844, 7863],
-  ["e", 7870, 7879],
-  ["o", 7888, 7907],
-  ["u", 7912, 7921],
-] as const) {
-  for (let code = first; code <= last; code++) {
-    const letter = code % 2 === 0 ? vowel.toUpperCase() : vowel;
-    FOLDS.set(code, letter.charCodeAt(0));
+  for (let mark = 0x300; mark <= 0x36f; mark++) {
+    for (const letter of LETTERS) {
+      const composed = (letter + String.fromCodePoint(mark))
+        .normalize()
+        .codePointAt(0)!;
+      if (composed > 126 && composed < folds.length) {
+        folds[composed] = letter.charCodeAt(0);
+      }
+    }
   }
+  for (const [vowel, first, last] of [
+    ["a", 7844, 7863],
+    ["e", 7870, 7879],
+    ["o", 7888, 7907],
+    ["u", 7912, 7921],
+  ] as const) {
+    for (let code = first; code <= last; code++) {
+      const letter = code % 2 === 0 ? vowel.toUpperCase() : vowel;
+      folds[code] = letter.charCodeAt(0);
+    }
+  }
+  return folds;
 }
 
-function fold(rune: number): number {
-  return rune < 192 || rune > 8580 ? rune : (FOLDS.get(rune) ?? rune);
-}
-
-function lower(rune: number): number {
-  return String.fromCodePoint(rune).toLowerCase().codePointAt(0)!;
-}
-
-// fzf's runes are UTF-16 code units, so a surrogate pair is two runes.
-function toRunes(text: string): number[] {
-  const runes = new Array<number>(text.length);
-  for (let i = 0; i < text.length; i++) runes[i] = text.charCodeAt(i);
-  return runes;
-}
-
-function charClassOfAscii(rune: number): number {
-  if (rune >= 97 && rune <= 122) return LOWER;
-  if (rune >= 65 && rune <= 90) return UPPER;
-  if (rune >= 48 && rune <= 57) return NUMBER;
-  return NON_WORD;
-}
-
-function charClassOfNonAscii(rune: number): number {
-  const char = String.fromCodePoint(rune);
-  if (char !== char.toUpperCase()) return LOWER;
-  if (char !== char.toLowerCase()) return UPPER;
-  if (NUMBER_CHAR.test(char)) return NUMBER;
-  if (LETTER_CHAR.test(char)) return LETTER;
-  return NON_WORD;
-}
-
-function charClassOf(rune: number): number {
-  return rune <= 127 ? charClassOfAscii(rune) : charClassOfNonAscii(rune);
-}
-
-function bonusFor(prevClass: number, charClass: number): number {
-  if (prevClass === NON_WORD && charClass !== NON_WORD) return BONUS_BOUNDARY;
+function ensureUnicodeTables() {
   if (
-    (prevClass === LOWER && charClass === UPPER) ||
-    (prevClass !== NUMBER && charClass === NUMBER)
+    charClassTable !== null &&
+    foldCaseSensitiveTable !== null &&
+    foldCaseInsensitiveTable !== null &&
+    v1LowerTable !== null &&
+    v1FoldLowerTable !== null
   ) {
-    return BONUS_CAMEL_123;
+    return {
+      charClass: charClassTable,
+      foldCs: foldCaseSensitiveTable,
+      foldCi: foldCaseInsensitiveTable,
+      v1Lower: v1LowerTable,
+      v1FoldLower: v1FoldLowerTable,
+    };
   }
-  return charClass === NON_WORD ? BONUS_NON_WORD : 0;
+  const folds = buildFolds();
+  const charClass = new Uint8Array(BMP_SIZE);
+  const foldCs = new Uint16Array(BMP_SIZE);
+  const foldCi = new Uint16Array(BMP_SIZE);
+  const v1Lower = new Uint16Array(BMP_SIZE);
+  const v1FoldLower = new Uint16Array(BMP_SIZE);
+  for (let r = 0; r < 128; r++) {
+    const cls = ASCII_CLASS[r]!;
+    charClass[r] = cls;
+    foldCs[r] = r;
+    const lowered = cls === UPPER ? r + 32 : r;
+    foldCi[r] = lowered;
+    v1Lower[r] = lowered;
+    v1FoldLower[r] = lowered;
+  }
+  for (let r = 128; r < BMP_SIZE; r++) {
+    const char = String.fromCodePoint(r);
+    const upperStr = char.toUpperCase();
+    const lowerStr = char.toLowerCase();
+    let cls: number;
+    if (char !== upperStr) cls = LOWER;
+    else if (char !== lowerStr) cls = UPPER;
+    else if (NUMBER_CHAR.test(char)) cls = NUMBER;
+    else if (LETTER_CHAR.test(char)) cls = LETTER;
+    else cls = NON_WORD;
+    const lo = lowerStr.codePointAt(0)!;
+    charClass[r] = cls;
+    foldCs[r] = r <= 8580 ? folds[r]! : r;
+    const ciBase = cls === UPPER ? lo : r;
+    foldCi[r] = ciBase <= 8580 ? folds[ciBase]! : ciBase;
+    v1Lower[r] = lo;
+    v1FoldLower[r] = lo <= 8580 ? folds[lo]! : lo;
+  }
+  charClassTable = charClass;
+  foldCaseSensitiveTable = foldCs;
+  foldCaseInsensitiveTable = foldCi;
+  v1LowerTable = v1Lower;
+  v1FoldLowerTable = v1FoldLower;
+  return { charClass, foldCs, foldCi, v1Lower, v1FoldLower };
 }
 
-// The first index of `char` from `from`, or of its capital when not
-// case-sensitive, whichever comes first; -1 if neither occurs.
-function trySkip(
-  input: readonly number[],
-  caseSensitive: boolean,
-  char: number,
-  from: number,
-): number {
-  const index = input.indexOf(char, from);
-  if (index === from || caseSensitive || char < 97 || char > 122) return index;
-  const upper = input.indexOf(char - 32, from);
-  return upper >= 0 && (index < 0 || upper < index) ? upper : index;
+/** True when every UTF-16 code unit in `text` is strictly ASCII (< 128). */
+export function isAsciiString(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= 128) return false;
+  }
+  return true;
 }
 
-const isAscii = (runes: readonly number[]) => runes.every((r) => r < 128);
+/** Lowercases a string without allocating when it already contains no uppercase ASCII. */
+export function lowerStringFast(text: string, ascii: boolean): string {
+  if (!ascii) return text.toLowerCase();
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 65 && code <= 90) return text.toLowerCase();
+  }
+  return text;
+}
 
-// Where an ASCII text can start matching an ASCII pattern (one before its first
-// character), -1 when it cannot match, 0 when either is not ASCII.
-function asciiFuzzyIndex(
-  input: readonly number[],
-  pattern: readonly number[],
-  caseSensitive: boolean,
+// Maps any folded BMP code unit into a deterministic bit index 0..63, folding
+// ASCII upper and lower letters onto the same 0..25 bits so case-sensitive and
+// case-insensitive queries share one compact candidate presence mask.
+function bitIndex(rune: number): number {
+  if (rune >= 97 && rune <= 122) return rune - 97;
+  if (rune >= 65 && rune <= 90) return rune - 65;
+  if (rune >= 48 && rune <= 57) return 26 + (rune - 48);
+  if (rune === 47) return 36;
+  if (rune === 46) return 37;
+  if (rune === 45) return 38;
+  if (rune === 95) return 39;
+  return 40 + ((Math.imul(rune, 2654435761) >>> 0) % 24);
+}
+
+// Precomputed ASCII presence-bit masks indexed by char code 0..127.
+const ASCII_LO_BIT = new Int32Array(128);
+const ASCII_HI_BIT = new Int32Array(128);
+const ASCII_UP_BIT = new Int32Array(128);
+for (let r = 0; r < 128; r++) {
+  if (r >= 65 && r <= 90) ASCII_UP_BIT[r] = 1 << (r - 65);
+  const bit = bitIndex(r);
+  if (bit < 32) ASCII_LO_BIT[r] = 1 << bit;
+  else ASCII_HI_BIT[r] = 1 << (bit - 32);
+}
+
+/** Returns the cached lowercase form of a prepared text, computing it lazily. */
+export function getPreparedLower(candidate: PreparedText): string {
+  if (candidate.lower === null) {
+    candidate.lower = candidate.normalized.toLowerCase();
+  }
+  return candidate.lower;
+}
+
+function prepareUnicodeText(text: string): PreparedText {
+  const normalized = text.normalize();
+  const len = normalized.length;
+  let loMask = 0;
+  let hiMask = 0;
+  let upperMask = 0;
+  const { foldCs, foldCi, v1FoldLower } = ensureUnicodeTables();
+  let allAsciiAfterNorm = true;
+  for (let i = 0; i < len; i++) {
+    const r = normalized.charCodeAt(i);
+    if (r >= 128) allAsciiAfterNorm = false;
+    const cs = foldCs[r]!;
+    if (cs >= 65 && cs <= 90) upperMask |= 1 << (cs - 65);
+    const b1 = bitIndex(cs);
+    if (b1 < 32) loMask |= 1 << b1;
+    else hiMask |= 1 << (b1 - 32);
+    const ci = foldCi[r]!;
+    if (ci !== cs) {
+      const b2 = bitIndex(ci);
+      if (b2 < 32) loMask |= 1 << b2;
+      else hiMask |= 1 << (b2 - 32);
+    }
+    const v1f = v1FoldLower[r]!;
+    if (v1f !== cs && v1f !== ci) {
+      const b3 = bitIndex(v1f);
+      if (b3 < 32) loMask |= 1 << b3;
+      else hiMask |= 1 << (b3 - 32);
+    }
+  }
+  return {
+    normalized,
+    lower: normalized.toLowerCase(),
+    isAscii: allAsciiAfterNorm,
+    loMask,
+    hiMask,
+    upperMask,
+  };
+}
+
+/** Prepares text once (NFC, ASCII flag, lazy ASCII lowercase, and 64-bit mask). */
+export function prepareText(text: string): PreparedText {
+  const len = text.length;
+  let loMask = 0;
+  let hiMask = 0;
+  let upperMask = 0;
+  for (let i = 0; i < len; i++) {
+    const r = text.charCodeAt(i);
+    if (r >= 128) return prepareUnicodeText(text);
+    loMask |= ASCII_LO_BIT[r]!;
+    hiMask |= ASCII_HI_BIT[r]!;
+    upperMask |= ASCII_UP_BIT[r]!;
+  }
+  return {
+    normalized: text,
+    lower: upperMask === 0 ? text : null,
+    isAscii: true,
+    loMask,
+    hiMask,
+    upperMask,
+  };
+}
+
+/** Prepares a non-empty query once with folding, casing, and bitmask filters. */
+export function prepareQuery(query: string, casing: Casing): PreparedQuery {
+  const ascii = isAsciiString(query);
+  let normalized = ascii ? query : query.normalize();
+  let caseSensitive = false;
+  let pattern: Uint16Array;
+  let patternChars: string[];
+  let patternCaseMask: Uint8Array;
+  let loMask = 0;
+  let hiMask = 0;
+  let upperMask = 0;
+  if (ascii) {
+    const len = normalized.length;
+    pattern = new Uint16Array(len);
+    patternChars = new Array<string>(len);
+    patternCaseMask = new Uint8Array(len);
+    if (casing === "smart-case") {
+      for (let i = 0; i < len; i++) {
+        const r = normalized.charCodeAt(i);
+        if (r >= 65 && r <= 90) {
+          caseSensitive = true;
+          break;
+        }
+      }
+    }
+    const foldLower = casing === "case-insensitive";
+    for (let i = 0; i < len; i++) {
+      let r = normalized.charCodeAt(i);
+      if (foldLower && r >= 65 && r <= 90) r += 32;
+      pattern[i] = r;
+      patternChars[i] = ASCII_CHAR[r]!;
+      patternCaseMask[i] = !caseSensitive && r >= 97 && r <= 122 ? 32 : 0;
+      if (caseSensitive && r >= 65 && r <= 90) upperMask |= 1 << (r - 65);
+      const bit = bitIndex(r);
+      if (bit < 32) loMask |= 1 << bit;
+      else hiMask |= 1 << (bit - 32);
+    }
+    return {
+      pattern,
+      patternChars,
+      patternCaseMask,
+      caseSensitive,
+      isAscii: true,
+      loMask,
+      hiMask,
+      upperMask,
+    };
+  }
+  caseSensitive =
+    casing === "smart-case" && normalized.toLowerCase() !== normalized;
+  if (casing === "case-insensitive") normalized = normalized.toLowerCase();
+  const { foldCs } = ensureUnicodeTables();
+  const len = normalized.length;
+  pattern = new Uint16Array(len);
+  patternChars = new Array<string>(len);
+  patternCaseMask = new Uint8Array(len);
+  let patternAscii = true;
+  for (let i = 0; i < len; i++) {
+    const r = foldCs[normalized.charCodeAt(i)]!;
+    pattern[i] = r;
+    patternChars[i] = r < 128 ? ASCII_CHAR[r]! : String.fromCharCode(r);
+    patternCaseMask[i] = !caseSensitive && r >= 97 && r <= 122 ? 32 : 0;
+    if (r >= 128) patternAscii = false;
+    if (caseSensitive && r >= 65 && r <= 90) upperMask |= 1 << (r - 65);
+    const bit = bitIndex(r);
+    if (bit < 32) loMask |= 1 << bit;
+    else hiMask |= 1 << (bit - 32);
+  }
+  return {
+    pattern,
+    patternChars,
+    patternCaseMask,
+    caseSensitive,
+    isAscii: patternAscii,
+    loMask,
+    hiMask,
+    upperMask,
+  };
+}
+
+// Finds the earliest index where an ASCII pattern can begin matching inside an
+// ASCII string using V8's fast string indexOf; returns -1 if it cannot match.
+function asciiFuzzyIndexStr(
+  input: string,
+  inputLower: string | null,
+  inputIsAscii: boolean,
+  query: PreparedQuery,
 ): number {
-  if (!isAscii(input)) return 0;
-  if (!isAscii(pattern)) return -1;
+  if (!inputIsAscii) return 0;
+  if (!query.isAscii) return -1;
+  const chars = query.patternChars;
+  const pattern = query.pattern;
+  const len = chars.length;
   let firstIndex = 0;
   let index = 0;
-  for (let p = 0; p < pattern.length; p++) {
-    index = trySkip(input, caseSensitive, pattern[p]!, index);
-    if (index < 0) return -1;
-    if (p === 0 && index > 0) firstIndex = index - 1;
-    index++;
+  if (query.caseSensitive) {
+    for (let p = 0; p < len; p++) {
+      index = input.indexOf(chars[p]!, index);
+      if (index < 0) return -1;
+      if (p === 0 && index > 0) firstIndex = index - 1;
+      index++;
+    }
+    return firstIndex;
+  }
+  if (inputLower !== null) {
+    for (let p = 0; p < len; p++) {
+      index = inputLower.indexOf(chars[p]!, index);
+      if (index < 0) return -1;
+      if (p === 0 && index > 0) firstIndex = index - 1;
+      index++;
+    }
+    return firstIndex;
+  }
+  for (let p = 0; p < len; p++) {
+    const ch = pattern[p]!;
+    let next = input.indexOf(chars[p]!, index);
+    if (next !== index && ch >= 97 && ch <= 122) {
+      const upperIdx = input.indexOf(ASCII_CHAR[ch - 32]!, index);
+      if (upperIdx >= 0 && (next < 0 || upperIdx < next)) next = upperIdx;
+    }
+    if (next < 0) return -1;
+    if (p === 0 && next > 0) firstIndex = next - 1;
+    index = next + 1;
   }
   return firstIndex;
 }
 
-// fzf's scratch buffer, shared by every search and cleared before each one.
-// Backtraces read some cells this text never wrote (the next row of C), so
-// keep fzf's sizes and offsets: they decide what those cells hold.
-const slab16 = new Int16Array(100 * 1024);
-const slab32 = new Int32Array(2048);
+// Flat scratch buffers reused across candidates with zero subarray allocations.
+// Because M <= N and N * M <= V2_LIMIT imply M <= 320, scores stay within
+// [0, 7688] and consecutive counts stay within [0, 320], so packing
+// (consecutive << 16) | score into one Int32Array avoids carry across bit 16.
+// Every read in Phases 1-3 is strictly bounded to cells written for the current
+// candidate, so stale values from prior candidates never affect results.
+const slabHC = new Int32Array(V2_LIMIT);
+const slabBonus = new Int8Array(4096);
+const slab32 = new Int32Array(4096);
+const PACKED_MATCH_STEP = 0x00010010; // (1 << 16) | SCORE_MATCH
 
-function alloc16(offset: number, size: number): [number, Int16Array] {
-  return slab16.length > offset + size
-    ? [offset + size, slab16.subarray(offset, offset + size)]
-    : [offset, new Int16Array(size)];
-}
-
-function alloc32(offset: number, size: number): [number, Int32Array] {
-  return slab32.length > offset + size
-    ? [offset + size, slab32.subarray(offset, offset + size)]
-    : [offset, new Int32Array(size)];
-}
-
-// Smith-Waterman-style best alignment of a non-empty pattern in input.
-function fuzzyMatchV2(
-  caseSensitive: boolean,
-  input: readonly number[],
-  pattern: readonly number[],
-): Match | null {
+function matchV2String(
+  input: string,
+  inputLower: string | null,
+  inputIsAscii: boolean,
+  query: PreparedQuery,
+  out: MatchOutput,
+  wantPositions: boolean,
+  knownFirstIndex = -1,
+): boolean {
+  const pattern = query.pattern;
+  const caseSensitive = query.caseSensitive;
   const M = pattern.length;
   const N = input.length;
-  if (N * M > slab16.length) return fuzzyMatchV1(caseSensitive, input, pattern);
-  const idx = asciiFuzzyIndex(input, pattern, caseSensitive);
-  if (idx < 0) return null;
+  if (M > N) return false;
+  if (N * M > V2_LIMIT) {
+    return matchV1String(
+      input,
+      inputLower,
+      inputIsAscii,
+      query,
+      out,
+      wantPositions,
+      knownFirstIndex,
+    );
+  }
+  const idx =
+    knownFirstIndex >= 0
+      ? knownFirstIndex
+      : asciiFuzzyIndexStr(input, inputLower, inputIsAscii, query);
+  if (idx < 0) return false;
 
-  const [afterH0, H0] = alloc16(0, N);
-  const [afterC0, C0] = alloc16(afterH0, N);
-  const [afterB, B] = alloc16(afterC0, N);
-  const [afterF, F] = alloc32(0, M);
-  const [, T] = alloc32(afterF, N);
-  T.set(input);
+  const sHC = N <= slabHC.length ? slabHC : new Int32Array(N);
+  const sB = N <= slabBonus.length ? slabBonus : new Int8Array(N);
+  const s32 = M + N <= slab32.length ? slab32 : new Int32Array(M + N);
+  const tBase = M;
 
-  // Phase 1: fold the text, find the first occurrence of each pattern
-  // character in order (F), and score the first character on its own (H0).
+  const tables = inputIsAscii ? null : ensureUnicodeTables();
+  const charClassLut = tables?.charClass ?? null;
+  const foldLut = tables
+    ? caseSensitive
+      ? tables.foldCs
+      : tables.foldCi
+    : null;
+
+  // Phase 1: fold the text, record the first position of each pattern character
+  // (in s32[0..M-1]), and score the first character alone (packed in sHC[0..N-1]).
   let maxScore = 0;
   let maxScorePos = 0;
   let pidx = 0;
@@ -241,190 +544,256 @@ function fuzzyMatchV2(
   let prevClass = NON_WORD;
   let inGap = false;
   for (let col = idx; col < N; col++) {
-    let char = T[col]!;
+    let char = input.charCodeAt(col);
     let charClass: number;
     if (char <= 127) {
-      charClass = charClassOfAscii(char);
+      charClass = ASCII_CLASS[char]!;
       if (!caseSensitive && charClass === UPPER) char += 32;
     } else {
-      charClass = charClassOfNonAscii(char);
-      if (!caseSensitive && charClass === UPPER) char = lower(char);
-      char = fold(char);
+      charClass = charClassLut![char]!;
+      char = foldLut![char]!;
     }
-    T[col] = char;
-    const bonus = bonusFor(prevClass, charClass);
-    B[col] = bonus;
+    s32[tBase + col] = char;
+    const bonus = BONUS_TABLE[(prevClass << 3) | charClass]!;
+    sB[col] = bonus;
     prevClass = charClass;
     if (char === pchar) {
       if (pidx < M) {
-        F[pidx] = col;
+        s32[pidx] = col;
         pidx++;
-        pchar = pattern[Math.min(pidx, M - 1)]!;
+        pchar = pattern[pidx < M ? pidx : M - 1]!;
       }
       lastIdx = col;
     }
     if (char === pchar0) {
       const score = SCORE_MATCH + bonus * BONUS_FIRST_CHAR_MULTIPLIER;
-      H0[col] = score;
-      C0[col] = 1;
+      sHC[col] = 0x00010000 | score;
       if (M === 1 && score > maxScore) {
         maxScore = score;
         maxScorePos = col;
         if (bonus === BONUS_BOUNDARY) break;
       }
+      prevH0 = score;
       inGap = false;
     } else {
       const gap = inGap ? SCORE_GAP_EXTENSION : SCORE_GAP_START;
-      H0[col] = Math.max(prevH0 + gap, 0);
-      C0[col] = 0;
+      const score = prevH0 + gap;
+      prevH0 = score > 0 ? score : 0;
+      sHC[col] = prevH0;
       inGap = true;
     }
-    prevH0 = H0[col]!;
   }
-  if (pidx !== M) return null;
+  if (pidx !== M) return false;
   if (M === 1) {
-    return {
-      start: maxScorePos,
-      score: maxScore,
-      positions: new Set([maxScorePos]),
-    };
+    out.score = maxScore;
+    out.start = maxScorePos;
+    out.positions = wantPositions ? [maxScorePos] : null;
+    return true;
   }
 
-  // Phase 2: fill the score matrix H and the consecutive-match matrix C, one
-  // row per pattern character, over columns F[0]..lastIdx.
-  const f0 = F[0]!;
+  // Phase 2: fill packed score/consecutive matrix over f0..lastIdx.
+  const f0 = s32[0]!;
   const width = lastIdx - f0 + 1;
-  const [afterH, H] = alloc16(afterB, width * M);
-  H.set(H0.subarray(f0, lastIdx + 1));
-  const [, C] = alloc16(afterH, width * M);
-  C.set(C0.subarray(f0, lastIdx + 1));
+  const matSize = width * M;
+  let hc = slabHC;
+  let hcBase = N;
+  if (hcBase + matSize > slabHC.length) {
+    hc = new Int32Array(matSize);
+    hcBase = 0;
+  }
+  for (let k = 0; k < width; k++) {
+    hc[hcBase + k] = sHC[f0 + k]!;
+  }
   for (let row = 1; row < M; row++) {
-    const f = F[row]!;
+    const f = s32[row]!;
     const char = pattern[row]!;
-    const I = row * width;
-    let inGap = false;
-    H[I + f - f0 - 1] = 0;
+    const rowOff = row * width;
+    let inGapRow = false;
+    let prevScore = 0;
+    hc[hcBase + rowOff + f - f0 - 1] = 0;
     for (let col = f; col <= lastIdx; col++) {
-      const j0 = col - f0;
+      const curIdx = hcBase + rowOff + col - f0;
       let s1 = 0;
       let consecutive = 0;
-      const gap: number = inGap ? SCORE_GAP_EXTENSION : SCORE_GAP_START;
-      const s2 = H[I + j0 - 1]! + gap;
-      if (char === T[col]) {
-        s1 = H[I - width + j0 - 1]! + SCORE_MATCH;
-        let b = B[col]!;
-        consecutive = C[I - width + j0 - 1]! + 1;
+      const s2: number =
+        prevScore + (inGapRow ? SCORE_GAP_EXTENSION : SCORE_GAP_START);
+      if (char === s32[tBase + col]) {
+        const stepped = hc[curIdx - width - 1]! + PACKED_MATCH_STEP;
+        s1 = stepped & 0xffff;
+        consecutive = stepped >>> 16;
+        const baseBonus = sB[col]!;
+        let b = baseBonus;
         if (b === BONUS_BOUNDARY) {
           consecutive = 1;
         } else if (consecutive > 1) {
-          b = Math.max(b, BONUS_CONSECUTIVE, B[col - consecutive + 1]!);
+          const firstBonus = sB[col - consecutive + 1]!;
+          if (BONUS_CONSECUTIVE > b) b = BONUS_CONSECUTIVE;
+          if (firstBonus > b) b = firstBonus;
         }
         if (s1 + b < s2) {
-          s1 += B[col]!;
+          s1 += baseBonus;
           consecutive = 0;
         } else {
           s1 += b;
         }
       }
-      C[I + j0] = consecutive;
-      inGap = s1 < s2;
-      const score = Math.max(s1, s2, 0);
+      inGapRow = s1 < s2;
+      let score = s1 >= s2 ? s1 : s2;
+      if (score < 0) score = 0;
       if (row === M - 1 && score > maxScore) {
         maxScore = score;
         maxScorePos = col;
       }
-      H[I + j0] = score;
+      prevScore = score;
+      hc[curIdx] = (consecutive << 16) | score;
     }
   }
 
-  // Phase 3: backtrace from the best cell to collect the matched positions.
-  const positions = new Set<number>();
+  // Phase 3: backtrace from the best cell. Only read C[row + 1][col + 1] when
+  // it falls inside the initialized range F[row + 1]..lastIdx of the next row.
+  const positions = wantPositions ? new Array<number>(M) : null;
   let row = M - 1;
   let j = maxScorePos;
   let preferMatch = true;
   for (;;) {
-    const I = row * width;
-    const j0 = j - f0;
-    const s = H[I + j0]!;
-    const s1 = row > 0 && j >= F[row]! ? H[I - width + j0 - 1]! : 0;
-    const s2 = j > F[row]! ? H[I + j0 - 1]! : 0;
+    const rowOff = row * width;
+    const nextRow = row + 1;
+    const cellIdx = hcBase + rowOff + j - f0;
+    const cell = hc[cellIdx]!;
+    const s = cell & 0xffff;
+    const fRow = s32[row]!;
+    const s1 = row > 0 && j >= fRow ? hc[cellIdx - width - 1]! & 0xffff : 0;
+    const s2 = j > fRow ? hc[cellIdx - 1]! & 0xffff : 0;
     if (s > s1 && (s > s2 || (s === s2 && preferMatch))) {
-      positions.add(j);
+      if (positions !== null) positions[row] = j;
       if (row === 0) break;
       row--;
     }
     preferMatch =
-      C[I + j0]! > 1 ||
-      (I + width + j0 + 1 < C.length && C[I + width + j0 + 1]! > 0);
+      cell >>> 16 > 1 ||
+      (nextRow < M &&
+        j + 1 >= s32[nextRow]! &&
+        j + 1 <= lastIdx &&
+        hc[cellIdx + width + 1]! >>> 16 > 0);
     j--;
   }
-  return { start: j, score: maxScore, positions };
+  out.score = maxScore;
+  out.start = j;
+  out.positions = positions;
+  return true;
 }
 
 // fzf's V1: the shortest span that ends at the first full match, scored by
 // calculateScore. Its backward pass does not fold letters, as in fzf.
-function fuzzyMatchV1(
-  caseSensitive: boolean,
-  text: readonly number[],
-  pattern: readonly number[],
-): Match | null {
-  if (asciiFuzzyIndex(text, pattern, caseSensitive) < 0) return null;
-  const toCase = (rune: number) =>
-    caseSensitive
-      ? rune
-      : rune >= 65 && rune <= 90
-        ? rune + 32
-        : rune > 127
-          ? lower(rune)
-          : rune;
+function matchV1String(
+  text: string,
+  textLower: string | null,
+  inputIsAscii: boolean,
+  query: PreparedQuery,
+  out: MatchOutput,
+  wantPositions: boolean,
+  knownFirstIndex = -1,
+): boolean {
+  const pattern = query.pattern;
+  const caseSensitive = query.caseSensitive;
+  if (
+    knownFirstIndex < 0 &&
+    asciiFuzzyIndexStr(text, textLower, inputIsAscii, query) < 0
+  ) {
+    return false;
+  }
+  const tables = inputIsAscii ? null : ensureUnicodeTables();
+  const foldCs = tables?.foldCs ?? null;
+  const v1Lower = tables?.v1Lower ?? null;
   let pidx = 0;
   let start = -1;
   let end = -1;
   for (let index = 0; index < text.length; index++) {
-    if (fold(toCase(text[index]!)) !== pattern[pidx]) continue;
+    const raw = text.charCodeAt(index);
+    const cased = caseSensitive
+      ? raw
+      : raw <= 127
+        ? raw >= 65 && raw <= 90
+          ? raw + 32
+          : raw
+        : v1Lower![raw]!;
+    const folded = cased <= 127 ? cased : foldCs![cased]!;
+    if (folded !== pattern[pidx]) continue;
     if (start < 0) start = index;
     if (++pidx === pattern.length) {
       end = index + 1;
       break;
     }
   }
-  if (start < 0 || end < 0) return null;
+  if (start < 0 || end < 0) return false;
   pidx--;
   for (let index = end - 1; index >= start; index--) {
-    if (toCase(text[index]!) === pattern[pidx] && --pidx < 0) {
+    const raw = text.charCodeAt(index);
+    const cased = caseSensitive
+      ? raw
+      : raw <= 127
+        ? raw >= 65 && raw <= 90
+          ? raw + 32
+          : raw
+        : v1Lower![raw]!;
+    if (cased === pattern[pidx] && --pidx < 0) {
       start = index;
       break;
     }
   }
-  return calculateScore(text, pattern, start, end, toCase);
+  calculateScore(text, inputIsAscii, query, start, end, out, wantPositions);
+  return true;
 }
 
 function calculateScore(
-  text: readonly number[],
-  pattern: readonly number[],
+  text: string,
+  inputIsAscii: boolean,
+  query: PreparedQuery,
   start: number,
   end: number,
-  toCase: (rune: number) => number,
-): Match {
+  out: MatchOutput,
+  wantPositions: boolean,
+): void {
+  const pattern = query.pattern;
+  const caseSensitive = query.caseSensitive;
+  const tables = inputIsAscii ? null : ensureUnicodeTables();
+  const charClassLut = tables?.charClass ?? null;
+  const foldCs = tables?.foldCs ?? null;
+  const v1Lower = tables?.v1Lower ?? null;
   let pidx = 0;
   let score = 0;
   let inGap = false;
   let consecutive = 0;
   let firstBonus = 0;
-  const positions = new Set<number>();
-  let prevClass = start > 0 ? charClassOf(text[start - 1]!) : NON_WORD;
+  const positions: number[] | null = wantPositions ? [] : null;
+  const prevRune = start > 0 ? text.charCodeAt(start - 1) : -1;
+  let prevClass =
+    prevRune < 0
+      ? NON_WORD
+      : prevRune <= 127
+        ? ASCII_CLASS[prevRune]!
+        : charClassLut![prevRune]!;
   for (let index = start; index < end; index++) {
-    const rune = text[index]!;
-    const charClass = charClassOf(rune);
-    if (fold(toCase(rune)) === pattern[pidx]) {
-      positions.add(index);
+    const rune = text.charCodeAt(index);
+    const charClass = rune <= 127 ? ASCII_CLASS[rune]! : charClassLut![rune]!;
+    const cased = caseSensitive
+      ? rune
+      : rune <= 127
+        ? rune >= 65 && rune <= 90
+          ? rune + 32
+          : rune
+        : v1Lower![rune]!;
+    const folded = cased <= 127 ? cased : foldCs![cased]!;
+    if (folded === pattern[pidx]) {
+      if (positions !== null) positions.push(index);
       score += SCORE_MATCH;
-      let bonus = bonusFor(prevClass, charClass);
+      let bonus = BONUS_TABLE[(prevClass << 3) | charClass]!;
       if (consecutive === 0) {
         firstBonus = bonus;
       } else {
         if (bonus === BONUS_BOUNDARY) firstBonus = bonus;
-        bonus = Math.max(bonus, firstBonus, BONUS_CONSECUTIVE);
+        if (firstBonus > bonus) bonus = firstBonus;
+        if (BONUS_CONSECUTIVE > bonus) bonus = BONUS_CONSECUTIVE;
       }
       score += pidx === 0 ? bonus * BONUS_FIRST_CHAR_MULTIPLIER : bonus;
       inGap = false;
@@ -438,7 +807,149 @@ function calculateScore(
     }
     prevClass = charClass;
   }
-  return { start, score, positions };
+  out.score = score;
+  out.start = start;
+  out.positions = positions;
+}
+
+/**
+ * Matches a prepared query against a prepared candidate without allocating
+ * per-candidate buffers unless `wantPositions` is true or the input exceeds the
+ * shared scratch slab.
+ */
+export function matchPreparedInto(
+  candidate: PreparedText,
+  query: PreparedQuery,
+  out: MatchOutput,
+  wantPositions: boolean,
+): boolean {
+  if (query.pattern.length > candidate.normalized.length) return false;
+  if (
+    (query.loMask & ~candidate.loMask) !== 0 ||
+    (query.hiMask & ~candidate.hiMask) !== 0
+  ) {
+    return false;
+  }
+  if (query.caseSensitive && (query.upperMask & ~candidate.upperMask) !== 0) {
+    return false;
+  }
+  const lower =
+    !query.caseSensitive && candidate.isAscii
+      ? getPreparedLower(candidate)
+      : candidate.lower;
+  return matchV2String(
+    candidate.normalized,
+    lower,
+    candidate.isAscii,
+    query,
+    out,
+    wantPositions,
+  );
+}
+
+/**
+ * Branchless single-pass ASCII check + subsequence pre-scan for ASCII queries.
+ * Returns `>= 0` (`firstIndex`) when a pure-ASCII text matches, `-1` when a
+ * pure-ASCII text cannot match, and `-2` when non-ASCII fallback is needed.
+ */
+export function scanRawSubseq(text: string, query: PreparedQuery): number {
+  const pattern = query.pattern;
+  const M = pattern.length;
+  const N = text.length;
+  if (!query.isAscii || M === 0) return -2;
+  if (M > N) return isAsciiString(text) ? -1 : -2;
+  const masks = query.patternCaseMask;
+  let pidx = 0;
+  let target = pattern[0]!;
+  let firstIndex = 0;
+  if (query.caseSensitive) {
+    for (let i = 0; i < N; i++) {
+      const raw = text.charCodeAt(i);
+      if (raw >= 128) return -2;
+      if (raw === target) {
+        if (pidx === 0) firstIndex = i > 0 ? i - 1 : 0;
+        if (++pidx === M) {
+          for (let k = i + 1; k < N; k++) {
+            if (text.charCodeAt(k) >= 128) return -2;
+          }
+          return firstIndex;
+        }
+        target = pattern[pidx]!;
+      }
+    }
+    return -1;
+  }
+  let mask = masks[0]!;
+  for (let i = 0; i < N; i++) {
+    const raw = text.charCodeAt(i);
+    if (raw >= 128) return -2;
+    if ((raw | mask) === target) {
+      if (pidx === 0) firstIndex = i > 0 ? i - 1 : 0;
+      if (++pidx === M) {
+        for (let k = i + 1; k < N; k++) {
+          if (text.charCodeAt(k) >= 128) return -2;
+        }
+        return firstIndex;
+      }
+      target = pattern[pidx]!;
+      mask = masks[pidx]!;
+    }
+  }
+  return -1;
+}
+
+/** Matches a raw pure-ASCII string whose earliest candidate index is known. */
+export function matchKnownAsciiInto(
+  text: string,
+  query: PreparedQuery,
+  firstIndex: number,
+  out: MatchOutput,
+  wantPositions: boolean,
+): boolean {
+  return matchV2String(text, null, true, query, out, wantPositions, firstIndex);
+}
+
+/**
+ * Matches a raw string against a prepared query without allocating a
+ * `PreparedText`. Returns `1` on match, `0` when a pure-ASCII input fails to
+ * match an ASCII query, and `2` when a non-ASCII input fails to match.
+ */
+export function matchRawStatus(
+  text: string,
+  query: PreparedQuery,
+  out: MatchOutput,
+  wantPositions: boolean,
+): 0 | 1 | 2 {
+  const scan = scanRawSubseq(text, query);
+  if (scan === -1) return 0;
+  if (scan >= 0) {
+    return matchV2String(text, null, true, query, out, wantPositions, scan)
+      ? 1
+      : 0;
+  }
+  const M = query.pattern.length;
+  if (M > text.length) return isAsciiString(text) ? 0 : 2;
+  const ascii = isAsciiString(text);
+  const normalized = ascii ? text : text.normalize();
+  if (M > normalized.length) return ascii ? 0 : 2;
+  return matchV2String(normalized, null, ascii, query, out, wantPositions)
+    ? 1
+    : ascii
+      ? 0
+      : 2;
+}
+
+/**
+ * One-shot match directly on a raw string without precomputing masks or
+ * allocating a PreparedText wrapper (used for uncached single-query scans).
+ */
+export function matchRawInto(
+  text: string,
+  query: PreparedQuery,
+  out: MatchOutput,
+  wantPositions: boolean,
+): boolean {
+  return matchRawStatus(text, query, out, wantPositions) === 1;
 }
 
 /**
@@ -450,7 +961,8 @@ export function createFzf(
   texts: readonly string[],
   casing: Casing,
 ): (query: string) => FzfHit[] {
-  const runesList = texts.map((text) => toRunes(text.normalize()));
+  const prepared = texts.map(prepareText);
+  const out: MatchOutput = { score: 0, start: 0, positions: null };
   return (query) => {
     if (query.length === 0 || texts.length === 0) {
       return texts.map((_, index) => ({
@@ -460,19 +972,17 @@ export function createFzf(
         positions: new Set<number>(),
       }));
     }
-    let normalized = query.normalize();
-    const caseSensitive =
-      casing === "smart-case" && normalized.toLowerCase() !== normalized;
-    if (casing === "case-insensitive") normalized = normalized.toLowerCase();
-    const pattern = toRunes(normalized).map(fold);
-    slab16.fill(0);
-    slab32.fill(0);
+    const pq = prepareQuery(query, casing);
     const hits: FzfHit[] = [];
-    runesList.forEach((runes, index) => {
-      if (pattern.length > runes.length) return;
-      const match = fuzzyMatchV2(caseSensitive, runes, pattern);
-      if (match !== null) hits.push({ index, ...match });
-    });
+    for (let index = 0; index < prepared.length; index++) {
+      if (!matchPreparedInto(prepared[index]!, pq, out, true)) continue;
+      hits.push({
+        index,
+        score: out.score,
+        start: out.start,
+        positions: new Set(out.positions!),
+      });
+    }
     return hits.sort(
       (left, right) =>
         right.score - left.score ||
