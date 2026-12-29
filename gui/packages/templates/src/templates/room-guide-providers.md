@@ -138,8 +138,10 @@ cloudroom applies the selected model to the ACP session before the first prompt.
 
 An OpenCode model and an OpenCode agent are different selections. An OpenCode
 agent (build, plan, or a custom primary agent such as an orchestrator) is a
-session mode, not a model. cloudroom does not select OpenCode agents; configure the
-default agent in the OpenCode config and the ACP session uses it.
+session mode, not a model. cloudroom maps the thread's permission mode to
+OpenCode's agent: Full access starts the build agent and Manual starts the plan
+agent. It sets default_agent in OPENCODE_CONFIG_CONTENT and merges it with any
+existing config content.
 
 Top-level customModels in the app data-dir config.json adds extra picker
 entries. Each entry has a providerId (a built-in provider id or any acp-*

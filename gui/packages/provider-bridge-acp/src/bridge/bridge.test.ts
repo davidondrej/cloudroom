@@ -1885,6 +1885,44 @@ describe("acp bridge", () => {
     },
   );
 
+  it("merges a mode's OpenCode config content into the launch's config env", async () => {
+    vi.stubEnv(
+      "OPENCODE_CONFIG_CONTENT",
+      JSON.stringify({ provider: { inherited: true } }),
+    );
+    const { providerThreadId } = await startThread({
+      dialectId: "opencode",
+      envVars: {
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          provider: { cloudroom: { models: {} } },
+          default_agent: "build",
+        }),
+      },
+      permissionMode: "accept-edits",
+      permissionEnv: {
+        full: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"build"}' },
+        workspaceWrite: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' },
+      },
+    });
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [
+        { type: "text", text: "echo-env:OPENCODE_CONFIG_CONTENT", mentions: [] },
+      ],
+    });
+    await waitForTurnCompleted();
+
+    const reported = agentMessageTexts().find((text) =>
+      text.startsWith("env:OPENCODE_CONFIG_CONTENT="),
+    );
+    expect(reported).toBeDefined();
+    expect(
+      JSON.parse(reported!.slice("env:OPENCODE_CONFIG_CONTENT=".length)),
+    ).toEqual({
+      provider: { cloudroom: { models: {} } },
+      default_agent: "plan",
+    });
+  });
+
   it("restarts an agent whose launch depends on the mode when a turn switches it", async () => {
     chmodSync(FAKE_AGENT_PATH, 0o755);
     const { providerThreadId } = await startThread({

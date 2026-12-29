@@ -857,11 +857,17 @@ export async function startAgentSession(
       deferStartEmit(ACP_WARNING_METHOD, { threadId, summary: launch.warning });
     }
 
-    const childEnv = {
+    const baseEnv = {
       ...withoutBridgeRuntimeEnv(process.env),
       ...params.envVars,
-      ...permissionEnvForMode(params.permissionEnv, params.permissionMode),
     };
+    const modeEnv = permissionEnvForMode(
+      params.permissionEnv,
+      params.permissionMode,
+    );
+    const childEnv = dialect.mergePermissionEnv
+      ? dialect.mergePermissionEnv(baseEnv, modeEnv)
+      : { ...baseEnv, ...modeEnv };
     if (params.providerId === DSH.providerId) {
       const selection = params.modelSelection;
       const model = selection && "modelId" in selection ? selection.modelId : undefined;

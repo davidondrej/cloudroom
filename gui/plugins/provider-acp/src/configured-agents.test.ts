@@ -108,7 +108,12 @@ describe("resolveConfiguredAcpAgents", () => {
 
     expect(resolved.agents.map((agent) => agent.id)).toEqual(["acp-opencode"]);
     expect(resolved.warnings).toEqual([]);
-    expect(resolved.agents[0]?.permissionModes).toEqual(["full"]);
+    const agent = onlyAgent(resolved);
+    expect(agent.permissionModes).toBeUndefined();
+    expect(acpProviderDeclaration(agent).capabilities.permissionModes).toEqual([
+      "accept-edits",
+      "full",
+    ]);
   });
 
   it("keeps a legacy entry's native skill roots and declares them", () => {

@@ -212,6 +212,16 @@ describe("acpProviderDeclaration", () => {
     });
   });
 
+  it("starts OpenCode in build for Full access and plan for Manual", () => {
+    const opencode = KNOWN_ACP_AGENTS.find(
+      (agent) => agent.id === "acp-opencode",
+    );
+    expect(opencode?.launch.permissionEnv).toEqual({
+      full: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"build"}' },
+      workspaceWrite: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' },
+    });
+  });
+
   it("groups every agent under the acp family instead of an id prefix", () => {
     for (const agent of KNOWN_ACP_AGENTS) {
       expect(acpProviderDeclaration(agent).family).toBe("acp");
@@ -305,6 +315,7 @@ describe("acpProviderDeclaration", () => {
       false,
     );
     expect(byId.get("acp-opencode")?.capabilities.permissionModes).toEqual([
+      "accept-edits",
       "full",
     ]);
     expect(byId.get("acp-cursor")?.capabilities.permissionModes).toEqual([

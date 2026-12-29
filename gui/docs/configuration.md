@@ -473,7 +473,9 @@ entry is a path or `{"path": ..., "recursive": true, "ancestors": true}` for
 an agent that nests skills or reads them from every ancestor directory),
 `permissionCli` (permission-mode launch flags), `permissionEnv`
 (permission-mode environment variables, as `{"full": {...}, "workspaceWrite":
-{...}}`; they override every other variable), `supportsManualCompaction`
+{...}}`; they override every other variable, except OpenCode's
+`OPENCODE_CONFIG_CONTENT`, whose JSON keys are merged with the existing value),
+`supportsManualCompaction`
 (only if the agent accepts an explicit compaction request — bb hides
 `/compact` otherwise), and `dialect` (the vendor side channels bb reads for
 the agent: `cursor`, `opencode`, `omp`, or `grok`).
@@ -535,8 +537,10 @@ so do not pin OpenCode models here: add the model to the OpenCode config and
 bb discovers it automatically.
 
 An OpenCode "agent" (build, plan, or a custom primary agent) is a session
-mode, not a model, so it does not belong in `customModels`. bb does not select
-OpenCode agents; set the default agent in the OpenCode config instead.
+mode, not a model, so it does not belong in `customModels`. bb maps the thread's
+permission mode to OpenCode's agent: Full access starts the build agent and
+Manual starts the plan agent. It sets `default_agent` in
+`OPENCODE_CONFIG_CONTENT`, merging it with any existing config content.
 
 ## Agent Instructions
 

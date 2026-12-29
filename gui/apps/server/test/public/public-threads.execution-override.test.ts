@@ -888,7 +888,7 @@ describe("PATCH /threads/:id execution override", () => {
         patchThread(harness, thread.id, { providerId, model: "gpt-5" });
       expect((await switchTo("pi")).status).toBe(400);
       expect((await switchTo("codex")).status).toBe(200);
-      expect((await switchTo("acp-opencode")).status).toBe(400);
+      expect((await switchTo("acp-agent-zero")).status).toBe(400);
       expect(getThread(harness.db, thread.id)?.providerId).toBe("codex");
     });
   });
@@ -935,26 +935,24 @@ describe("PATCH /threads/:id execution override", () => {
         },
       });
 
-      // acp-opencode only supports full: switching from auto must fail before stop and never escalate.
+      // acp-agent-zero only supports full: switching from auto must fail before stop and never escalate.
       const rejected = await patchThread(harness, thread.id, {
-        providerId: "acp-opencode",
+        providerId: "acp-agent-zero",
         model: "opencode/model-a",
       });
       expect(rejected.status).toBe(400);
       expect(stopCalls).toBe(0);
       expect(getThread(harness.db, thread.id)?.providerId).toBe("claude-code");
 
-      // acp-antigravity supports accept-edits and full: auto steps down to accept-edits.
+      // acp-opencode supports accept-edits and full: auto steps down to accept-edits.
       const steppedDown = await patchThread(harness, thread.id, {
-        providerId: "acp-antigravity",
-        model: "gemini-3-pro",
+        providerId: "acp-opencode",
+        model: "opencode/model-a",
         resend: true,
       });
       expect(steppedDown.status).toBe(200);
       expect(stopCalls).toBe(1);
-      expect(getThread(harness.db, thread.id)?.providerId).toBe(
-        "acp-antigravity",
-      );
+      expect(getThread(harness.db, thread.id)?.providerId).toBe("acp-opencode");
       expect(startedModes).toEqual(["accept-edits"]);
     });
   });

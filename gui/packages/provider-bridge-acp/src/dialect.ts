@@ -70,6 +70,12 @@ export interface AcpDialect {
     command: string,
     env: Record<string, string | undefined>,
   ): Promise<void>;
+  // Permission env normally overwrites every base variable. A dialect that reads a variable
+  // as a JSON object can merge its keys instead of dropping the rest.
+  mergePermissionEnv?(
+    baseEnv: Record<string, string | undefined>,
+    modeEnv: Record<string, string>,
+  ): Record<string, string | undefined>;
   // Runs before a saved session restores in `cwd`, the thread's folder now, which may not be where it last ran.
   prepareRestore?(
     sessionId: string,
@@ -605,8 +611,42 @@ function openCodeStartError(
     : `OpenCode's data may have been written by another OpenCode version (${mismatch}). Update or reinstall OpenCode, or remove the older copy if you have two. Cloudroom started ${command}.\n\n${message}`;
 }
 
+function parseConfigEnvContent(
+  value: string,
+): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// OpenCode reads OPENCODE_CONFIG_CONTENT as one JSON config layer: Cloudroom Inference puts
+// its `provider` entry there, while a permission mode sets `default_agent`. Merge top-level
+// keys so neither replaces the other; malformed or non-object values keep the normal override.
+function mergeOpenCodeConfigEnv(
+  baseEnv: Record<string, string | undefined>,
+  modeEnv: Record<string, string>,
+): Record<string, string | undefined> {
+  const env = { ...baseEnv, ...modeEnv };
+  const baseConfig = baseEnv["OPENCODE_CONFIG_CONTENT"];
+  const modeConfig = modeEnv["OPENCODE_CONFIG_CONTENT"];
+  if (baseConfig === undefined || modeConfig === undefined) return env;
+  const base = parseConfigEnvContent(baseConfig);
+  const mode = parseConfigEnvContent(modeConfig);
+  if (base === undefined || mode === undefined) return env;
+  env["OPENCODE_CONFIG_CONTENT"] = JSON.stringify({ ...base, ...mode });
+  return env;
+}
+
 export const OPENCODE_ACP_DIALECT: AcpDialect = {
   id: "opencode",
+  mergePermissionEnv: mergeOpenCodeConfigEnv,
   // OpenCode and Kilo keep every session, and `-c` resumes the latest one (#1236). Swapping the `acp` subcommand
   // keeps a wrapper launch (`npx -y opencode-ai acp`, `node kilo.js acp`) on the same CLI.
   deleteSessionArgs: (launchArgs, sessionId) => {

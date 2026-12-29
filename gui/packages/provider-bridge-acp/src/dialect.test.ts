@@ -71,6 +71,65 @@ describe("resolveAcpDialect", () => {
   });
 });
 
+describe("opencode dialect", () => {
+  it("merges OPENCODE_CONFIG_CONTENT permission env into the launch config", () => {
+    const merged = OPENCODE_ACP_DIALECT.mergePermissionEnv?.(
+      {
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          provider: { cloudroom: { models: {} } },
+          default_agent: "build",
+        }),
+        OTHER: "kept",
+      },
+      {
+        OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}',
+        FAKE_ACP_GATE: "plan",
+      },
+    );
+
+    expect(merged).toEqual({
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        provider: { cloudroom: { models: {} } },
+        default_agent: "plan",
+      }),
+      FAKE_ACP_GATE: "plan",
+      OTHER: "kept",
+    });
+  });
+
+  it("keeps normal permission env precedence and falls back for non-object config content", () => {
+    const merge = OPENCODE_ACP_DIALECT.mergePermissionEnv;
+    if (merge === undefined) throw new Error("expected a merge hook");
+
+    expect(
+      merge({ FAKE_ACP_GATE: "configured" }, { FAKE_ACP_GATE: "mode" }),
+    ).toEqual({ FAKE_ACP_GATE: "mode" });
+    expect(
+      merge(
+        { OPENCODE_CONFIG_CONTENT: "not json", OTHER: "kept" },
+        { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' },
+      ),
+    ).toEqual({
+      OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}',
+      OTHER: "kept",
+    });
+    expect(
+      merge(
+        { OPENCODE_CONFIG_CONTENT: "[1]" },
+        { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' },
+      ),
+    ).toEqual({ OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' });
+    expect(
+      merge({ OPENCODE_CONFIG_CONTENT: '{"provider":{"cloudroom":{}}}' }, {}),
+    ).toEqual({
+      OPENCODE_CONFIG_CONTENT: '{"provider":{"cloudroom":{}}}',
+    });
+    expect(
+      merge({}, { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' }),
+    ).toEqual({ OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' });
+  });
+});
+
 const toolCall = (fields: Partial<AcpToolCallUpdateEvent>) =>
   ({
     sessionUpdate: "tool_call",

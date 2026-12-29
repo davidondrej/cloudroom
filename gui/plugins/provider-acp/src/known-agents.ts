@@ -156,9 +156,6 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     },
     visibility: "installed",
     dialect: "opencode",
-    // A repo's opencode.json and plugins outrank any ceiling we set, so Manual
-    // would not hold (security sweep 9, 2026-11-16).
-    permissionModes: ["full"],
     supportsManualCompaction: true,
     fork: "tip",
     launch: {
@@ -166,6 +163,11 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       command: "opencode",
       args: ["acp"],
       env: {},
+      // OpenCode starts in the agent named by default_agent; Full access maps to build and Manual to plan.
+      permissionEnv: {
+        full: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"build"}' },
+        workspaceWrite: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' },
+      },
       nativeSkillRoots: {
         user: [CLAUDE_SKILLS_ROOT, ".agents/skills"],
         project: ancestorRoots([
