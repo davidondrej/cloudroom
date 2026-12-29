@@ -10,7 +10,7 @@ interface Crash {
   reason: string;
   exit_code: number | null;
   logs?: string;
-  /** Backend only: 1 for the first start, 2 and up for retries after a missing file (main.ts). */
+  /** Backend only: 1 for the first start, 2 and up when the app started it again by itself (main.ts). */
   attempt?: number;
   /** App unclean-exit only: "hung" if a window was unresponsive, else "unknown". */
   cause?: "hung" | "unknown";

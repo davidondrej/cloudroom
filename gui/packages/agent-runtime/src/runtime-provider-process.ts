@@ -70,6 +70,7 @@ interface RuntimeProviderProcessManagerArgs {
     providerId: string,
   ) => RuntimeProviderIdentityState;
   env: Record<string, string> | undefined;
+  providerEnv?: AgentRuntimeOptions["providerEnv"];
   getNextRequestId: () => number;
   handleStdoutLine: (args: RuntimeProviderProcessLineArgs) => void;
   onProcessExit: AgentRuntimeOptions["onProcessExit"];
@@ -451,9 +452,10 @@ export class RuntimeProviderProcessManager {
       bridgeLaunch,
       bridgeBundleDir: this.args.bridgeBundleDir,
       bridgeTempDir,
-      ...(this.args.bridgeNodeEnv !== undefined
-        ? { bridgeNodeEnv: this.args.bridgeNodeEnv }
-        : {}),
+      bridgeNodeEnv: {
+        ...this.args.bridgeNodeEnv,
+        ...this.args.providerEnv?.[bridgeLaunch.pluginId],
+      },
       ...(this.args.bridgeNodeExecutablePath !== undefined
         ? { bridgeNodeExecutablePath: this.args.bridgeNodeExecutablePath }
         : {}),

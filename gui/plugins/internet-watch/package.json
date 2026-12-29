@@ -23,6 +23,9 @@
     "typecheck": "bun check",
     "prepare:bundled": "room-plugin-build prepare-bundled"
   },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
     "@cloudroom/plugin-sdk": "workspace:*",

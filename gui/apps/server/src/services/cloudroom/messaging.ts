@@ -144,6 +144,7 @@ export class CloudMessaging {
         executionTarget: "cloud", projectId: request.projectId, providerId, status: "pending", parentThreadId: parentId ?? null,
         ...(fork ? { originKind: "fork" as const, sourceThreadId: fork.sourceThreadId } : {}),
         title: request.title, titleFallback: this.rt.host.deriveTitleFallback(titleInput), pinned: request.pinned, sectionId: request.sectionId, visibility: request.visibility,
+        mcpConfig: request.mcpConfig,
         originPluginId: request.originPluginId,
         pluginMetadata: request.pluginMetadata && request.originPluginId ? { pluginId: request.originPluginId, metadata: request.pluginMetadata } : null,
       });
@@ -404,7 +405,7 @@ export class CloudMessaging {
       ? this.rt.host.leadingAgentOnlyInput(z.array(promptInputSchema).catch([]).parse(JSON.parse(previous.input).content))
       : this.rt.host.deferredFirstTurnContext(thread)?.input ?? [];
     if (seed.length && payload.input[0]?.visibility !== "agent-only") payload = { ...payload, input: [...seed, ...payload.input] };
-    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input) };
+    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input, thread.id) };
     const reasoning = payload.reasoningLevel ?? (previous ? commandReasoning(previous.input) ?? saved.reasoning : this.queue.currentReasoning(thread.id, saved));
     // live() runs before this send saves anything: say whether the message is saved (maybe by an overlapping attempt
     // with the same request ID while this one waited), so it isn't sent twice.
@@ -545,7 +546,7 @@ export class CloudMessaging {
     const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     const capabilities = known && harnessProfile(known, thread.providerId) && editable(known) ? known : await this.rt.liveCapabilities(saved);
     if (!editable(capabilities)) throw new ApiError(409, "cloudroom_unsupported", "Cloud message editing is not enabled for this harness.");
-    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const tag = await this.rt.me(), rewindId = appRequestId(tag, `rewind_${payload.operationId}`), promptId = appRequestId(tag, `edit_${payload.operationId}`);
     const previous = command(this.rt.host.db, rewindId);

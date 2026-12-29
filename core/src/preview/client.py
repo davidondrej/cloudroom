@@ -924,7 +924,7 @@ def listen(folder):
             continue
         delay = min(delay * 2, 600)
         try:
-            status, remote, _ = upgrade(url, {'Authorization': 'Basic ' + base64.b64encode(':'.join(key).encode()).decode(),
+            status, remote, *_ = upgrade(url, {'Authorization': 'Basic ' + base64.b64encode(':'.join(key).encode()).decode(),
                                               'Sec-WebSocket-Version': 13, 'Sec-WebSocket-Key': base64.b64encode(os.urandom(16)).decode()})
             with remote:
                 remote.settimeout(QUIET_SECONDS)
@@ -1025,16 +1025,16 @@ def own_threads(config, awake):
 
 
 class Upstream(http.client.HTTPConnection):
-    def __init__(self, path):
+    def __init__(self, path, attempt=None):
         super().__init__('localhost', timeout=10)
-        self.path = path
+        self.path, self.attempt = path, attempt  # The readiness probe's own record goes around the listener (#3896).
 
     def connect(self):
-        if WINDOWS:
+        if WINDOWS or self.attempt:
             relay = RELAYS.get(self.path)
             if relay is None:
                 raise ConnectionRefusedError('Preview tunnel closed')
-            self.sock = relay.client()
+            self.sock = relay.client(self.attempt)
             self.sock.settimeout(self.timeout)
         else:
             self.sock = socket.socket(socket.AF_UNIX)
@@ -1115,7 +1115,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         if websocket and origin != 'http://' + expected:
             self.send_error(403, 'WebSocket origin is required'); return
         connection_headers = {v.strip().lower() for v in self.headers.get('Connection', '').split(',')}
-        upstream, self.upstream = self.upstream or Upstream(self.server.tunnel.socket_path), None
+        probe = self.server.tunnel.probe  # Only the readiness probe's own connection fills its record (#3896).
+        attempt = probe[1] if probe and probe[0] == self.client_address else None
+        upstream, self.upstream = self.upstream or Upstream(self.server.tunnel.socket_path, attempt), None
         reused = upstream.sock is not None
         if reused:
             upstream.sock.settimeout(upstream.timeout)
@@ -1223,6 +1225,7 @@ class Server6(Server):
 
 
 # Windows' Python has no Unix sockets, so there each relay is found by its tunnel's socket path and hands out socket pairs.
+# Elsewhere only the readiness probe takes one (#3896).
 RELAYS = {}
 
 
@@ -1232,7 +1235,8 @@ def reachable(path):
 
 
 def upgrade(url, headers, protocol='websocket'):
-    """Asks `url` to switch protocols: the answer's status, the open socket, and any bytes already read past the headers."""
+    """Asks `url` to switch protocols: the answer's status, the open socket, any bytes already read past the headers, and
+    the answer's head."""
     url = urllib.parse.urlsplit(url)
     remote = socket.create_connection((url.hostname, url.port or (443 if url.scheme == 'https' else 80)), timeout=10)
     if url.scheme == 'https':
@@ -1246,7 +1250,22 @@ def upgrade(url, headers, protocol='websocket'):
             raise OSError('Preview tunnel closed')
         head += chunk
     head, rest = head.split(b'\r\n\r\n', 1)
-    return b''.join(head.split(b'\r\n', 1)[0].split()[1:2]), remote, rest
+    return b''.join(head.split(b'\r\n', 1)[0].split()[1:2]), remote, rest, head
+
+
+def frame(opcode, data):
+    """One WebSocket frame from this helper, masked as RFC 6455 asks of every client."""
+    size, mask = len(data), os.urandom(4)
+    length = bytes([0x80 | size]) if size < 126 else b'\xfe' + size.to_bytes(2, 'big') if size < 65536 else b'\xff' + size.to_bytes(8, 'big')
+    masked = (int.from_bytes(data, 'big') ^ int.from_bytes((mask * (size // 4 + 1))[:size], 'big')).to_bytes(size, 'big')
+    return bytes([0x80 | opcode]) + length + mask + masked
+
+
+class Attempt:
+    """One tunnel attempt (#3896): whether an answer came back and where it stopped. Nothing back: turned away, as by the
+    relay in front of a VPS (#1798), failed, or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an
+    answer: nothing listens on the port. Only the readiness probe's own attempt reaches the status, never a browser's."""
+    answered, stage = False, None
 
 
 class Relay:
@@ -1255,17 +1274,24 @@ class Relay:
     def __init__(self, core, port, device, path):
         self.core, self.port, self.device, self.stopped = core, port, device, False
         self.down = False  # Core found nothing listening on the port, as after a sleep.
-        # Nothing came back through the last tunnel attempt: turned away, as by the relay in front of a VPS (#1798), failed,
-        # or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an answer: nothing listens on the port.
-        self.refused = False
+        self.names = ('websocket', 'frames', 'cloudroom-tunnel')  # What to ask for, the one that opened last first.
         self.stderr = io.BytesIO()
         self.path, self.listener = path, None
-        if WINDOWS:
-            RELAYS[path] = self
-            return
-        self.listener = socket.socket(socket.AF_UNIX)
-        self.listener.bind(str(path)); os.chmod(path, 0o600); self.listener.listen(32)
-        threading.Thread(target=self.serve, daemon=True).start()
+        if not WINDOWS:
+            self.listener = socket.socket(socket.AF_UNIX)
+            try:
+                self.listener.bind(str(path)); os.chmod(path, 0o600); self.listener.listen(32)
+                self.serving = threading.Thread(target=self.serve, daemon=True)
+                self.serving.start()
+            except BaseException:
+                self.listener.close()  # A path too long for a Unix socket, say: nothing stays open.
+                raise
+        RELAYS[path] = self  # Only once its setup worked.
+
+    def listening(self):
+        """Browsers' connections still get in: on Windows through client(), elsewhere through the listener, which the
+        readiness probe goes around (#3896)."""
+        return WINDOWS or self.listener.fileno() != -1 and self.serving.is_alive()
 
     def serve(self):
         while not self.stopped:
@@ -1278,42 +1304,72 @@ class Relay:
                 continue
             threading.Thread(target=self.pipe, args=(client,), daemon=True).start()
 
-    def client(self):
+    def client(self, attempt=None):
         local, relayed = socket.socketpair()
-        threading.Thread(target=self.pipe, args=(relayed,), daemon=True).start()
+        threading.Thread(target=self.pipe, args=(relayed, attempt), daemon=True).start()
         return local
 
-    def open(self):
-        self.down, self.refused = False, True  # Only this attempt's answer counts, never an older one's.
+    def open(self, attempt):
+        self.down = False  # Only this attempt's answer counts, never an older one's.
         # Some sandbox proxies relay bytes only after a WebSocket handshake; cores before 0.1.35 know only cloudroom-tunnel.
-        try:
-            return self.connect('websocket')
-        except PermissionError:
-            return self.connect('cloudroom-tunnel')
+        # The relay in front of a user's VPS carries only real WebSocket messages and refuses both (#1798): `frames` makes a
+        # real handshake, and a Core that answers it sends the same bytes in WebSocket frames. A 400 tries the next name.
+        names = self.names
+        for name in names:
+            try:
+                opened = self.connect(name, attempt)
+            except PermissionError:
+                if name == names[-1]:
+                    raise
+                continue
+            self.names = (name, *(other for other in names if other != name))
+            return opened
 
-    def connect(self, protocol):
-        status, remote, rest = upgrade(f'{self.core.url}/v1/previews/{self.port}/tunnel?device={self.device}', self.core.headers, protocol)
-        self.refused = status != b'409'
+    def connect(self, name, attempt):
+        key = base64.b64encode(os.urandom(16)).decode() if name == 'frames' else None
+        handshake = {'Sec-WebSocket-Version': 13, 'Sec-WebSocket-Key': key} if key else {}
+        attempt.stage = 'the tunnel request got no answer within 10 s'
+        try:
+            status, remote, rest, head = upgrade(f'{self.core.url}/v1/previews/{self.port}/tunnel?device={self.device}',
+                                                 {**self.core.headers, **handshake}, 'websocket' if key else name)
+        except OSError as error:
+            if not isinstance(error, TimeoutError):
+                attempt.stage = 'the tunnel request failed before any answer'
+            raise
+        attempt.answered = status == b'409'
+        attempt.stage = f'the tunnel request got HTTP {status.decode()}' if status.isdigit() and len(status) == 3 else 'the tunnel request got no HTTP answer'
         if status == b'400':
             remote.close()
             raise PermissionError('Preview tunnel protocol refused')
         self.down = status == b'409'
         if status != b'101':
             raise OSError('Preview tunnel refused')
+        # A Core that knows frames answers the handshake; an older one opens the raw tunnel without a word.
+        accept = next((line.split(b':', 1)[1].strip() for line in head.split(b'\r\n')[1:] if line.lower().startswith(b'sec-websocket-accept:')), None)
+        if key and accept not in (None, base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())):
+            remote.close()
+            attempt.stage = 'the tunnel request got a wrong WebSocket answer'
+            raise OSError(attempt.stage)
+        attempt.stage = 'the tunnel opened, but nothing came back within 10 s'
         remote.settimeout(None)
-        return remote, rest
+        return remote, rest, bool(key and accept)
 
-    def pipe(self, client):
+    def pipe(self, client, attempt=None):
+        attempt = attempt or Attempt()
         try:
-            remote, rest = self.open()
+            remote, rest, framed = self.open(attempt)
         except OSError:
             client.close(); return
+        if framed:
+            return self.frames(client, remote, rest, attempt)
         def copy(source, target):
             with contextlib.suppress(OSError):
                 while data := source.recv(65536):
                     if source is remote:
-                        self.refused = False  # The app's answer came back through the tunnel.
+                        attempt.answered = True  # The app's answer came back through the tunnel.
                     target.sendall(data)
+            if source is remote and not attempt.answered:
+                attempt.stage = 'the tunnel closed before the app answered'
             with contextlib.suppress(OSError):
                 target.shutdown(socket.SHUT_WR)
         with contextlib.suppress(OSError):
@@ -1322,6 +1378,48 @@ class Relay:
         back = threading.Thread(target=copy, args=(remote, client), daemon=True)
         back.start(); copy(client, remote); back.join()
         client.close(); remote.close()
+
+    def frames(self, client, remote, rest, attempt):
+        """`pipe` behind a relay that carries only WebSocket messages (#1798): the same bytes, in binary frames. Core
+        sends at most 64 KiB a message; a bigger or masked one is a broken relay and ends the tunnel. Nothing on this path
+        pings, so pings get no answer. Either side's close ends both: the relay passes no half-close on."""
+        def back():
+            buffer, closed = bytearray(rest), 'the tunnel closed before the app answered'
+            def take(size):
+                while len(buffer) < size:
+                    if not (data := remote.recv(65536)):
+                        raise OSError('Preview tunnel closed')
+                    buffer.extend(data)
+                taken = bytes(buffer[:size]); del buffer[:size]
+                return taken
+            with contextlib.suppress(OSError):
+                while True:
+                    first, second = take(2)
+                    size = int.from_bytes(take({126: 2, 127: 8}[second & 127]), 'big') if second & 127 > 125 else second & 127
+                    if second & 128 or size > 1 << 20:
+                        break
+                    data, opcode = take(size), first & 15
+                    if opcode == 8:
+                        code = int.from_bytes(data[:2], 'big')
+                        if 4100 <= code < 4600:  # Core's refusal: 4000 + the HTTP status, 4409 when nothing listens.
+                            attempt.answered, self.down, closed = code == 4409, code == 4409, f'the tunnel request got HTTP {code - 4000}'
+                        break
+                    if opcode < 3 and data:
+                        attempt.answered = True  # The app's answer came back through the tunnel.
+                        client.sendall(data)
+            if not attempt.answered:
+                attempt.stage = closed
+            with contextlib.suppress(OSError):
+                client.shutdown(socket.SHUT_WR)
+        thread = threading.Thread(target=back, daemon=True)
+        thread.start()
+        with contextlib.suppress(OSError):
+            while data := client.recv(65536):
+                remote.sendall(frame(2, data))
+            remote.sendall(frame(8, (1000).to_bytes(2, 'big')))
+        with contextlib.suppress(OSError):
+            remote.shutdown(socket.SHUT_RDWR)  # Ends `back` too.
+        thread.join(); client.close(); remote.close()
 
     def poll(self):
         return 0 if self.stopped else None
@@ -1339,7 +1437,7 @@ class Relay:
 
 class Tunnel:
     def __init__(self, folder, core, port, generation, device, metadata, allow_private, local_port):
-        self.closed = False
+        self.closed, self.probe = False, None
         self.connections = set()
         self.connections_lock = threading.Lock()
         self.endpoint, self.core = metadata, core
@@ -1414,17 +1512,27 @@ class Tunnel:
             raise
 
     def healthy(self):
-        if self.process.poll() is not None or not reachable(self.socket_path):
-            return False
-        try:
-            for server in self.servers:  # Each loopback the browser may use.
-                with contextlib.closing(http.client.HTTPConnection(server.server_address[0], self.server.server_port, timeout=10)) as connection:
-                    connection.request('HEAD', '/', headers={'Host': self.server.authority})
-                    if connection.getresponse().getheader('X-Cloudroom-Preview') != self.generation:
-                        return False
-            return True
-        except (OSError, http.client.HTTPException):
-            return False
+        """Whether the browser-facing proxy answers on every loopback for this generation, and what the probe's own tunnel
+        attempt got (#3896): None once an answer came back, else where it stopped ('' if nowhere yet)."""
+        attempt, ready = Attempt(), False
+        if self.process.poll() is None and reachable(self.socket_path) and (not self.relay or self.process.listening()):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                for server in self.servers:  # Each loopback the browser may use.
+                    attempt = Attempt()
+                    connection = http.client.HTTPConnection(server.server_address[0], self.server.server_port, timeout=10)
+                    try:
+                        connection.connect()
+                        if self.relay:
+                            self.probe = connection.sock.getsockname(), attempt
+                        connection.request('HEAD', '/', headers={'Host': self.server.authority})
+                        if connection.getresponse().getheader('X-Cloudroom-Preview') != self.generation:
+                            break
+                    finally:
+                        self.probe = None  # Before the connection closes, so a later one on its port never matches.
+                        connection.close()
+                else:
+                    ready = True
+        return ready, None if ready or attempt.answered else attempt.stage or ''
 
     def close(self):
         self.closed = True
@@ -2173,6 +2281,69 @@ def as_copy(job):
     return None
 
 
+def windows_wipe(command, powershell=False):
+    r"""Windows (#5435): why a Git Bash or PowerShell command may wipe a drive or home folder, or None. The rules, and why
+    each is there, are Command Guard's checkWindowsCommand in gui/packages/plugin-sdk/src/internal/command-guard-windows.ts:
+    keep both the same. It prevents accidents and is no sandbox: variables, pipelines and scripts pass."""
+    kept = lambda found: found[1].strip() or ('_' if found[1] == ' ' else ' ')
+    if powershell:
+        text = re.sub(r'`(\r?\n|["\'$` ])', kept, command)
+    else:
+        text = re.sub(r"""(?<!\S)#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""",
+                      lambda part: '' if part[0][0] == '#' else part[0] if part[0][0] == "'" else re.sub(r'\\(["\'$`\\ ])', kept, part[0]),
+                      re.sub(r'(?<!\\)\\(?:\r?\n|\Z)', ' ', command))
+    misquoted = re.search(r"""(?:^|[\s"'])\\+\"""", text)
+    text = re.sub(r"""(^|[\s"'])\\+\"""", r'\1\\ ', text)
+    text = re.sub(r'\{[^{}\s]*,[^{}\s]*\}', '_', re.sub(r'\$\{([^{}\s]*)\}', r'$\1', text))
+    groups = []
+
+    def group(found):
+        groups.append(found[1])
+        words = [word for word in found[1].split() if not re.fullmatch(r'-\w+', word, re.A)]
+        if len(words) == 2 and words[0].lower() in ('split-path', 'resolve-path', 'get-item', 'cygpath', 'dirname', 'realpath'):
+            words = words[1:]
+        return words[0] if len(words) == 1 else '_' if words else ''
+
+    for _ in range(10):
+        text = re.sub(r"""(["'])(?=[a-z]:|[\\/~$%])(?:(?!\1)[^()\r\n])*\1""", lambda path: re.sub(r'\s', '_', path[0]), text, flags=re.I)
+        text = re.sub(r'\$?\(([^()]*)\)', group, text)
+    for statement in re.split(r'[;&|{}\r\n]+', '\n'.join([text, *groups])):
+        words = [word for word in re.split(r'[\s,<>()]+', re.sub(r"""["']""", '', statement)) if word]
+        for at, word in enumerate(words):
+            before = words[at - 1] if at else ''
+            name = re.sub(r'\.(?:exe|com)$', '', re.split(r'[\\/]', word)[-1].lower())
+            if name in ('rm', 'rmdir', 'rd', 'del', 'erase', 'ri', 'remove-item'):
+                args = words[at + 1:]
+                if any(re.match(r'-(?:inc|fil|wh)', arg, re.I) for arg in args):
+                    break
+                if name == 'rm' and args and args[-1] == '\\':
+                    args.pop()
+                for arg in args:
+                    path = re.sub(r'^-\w+:', '', arg, flags=re.A)
+                    if name == 'rm':
+                        path = re.sub(r'^/(?:cygdrive/|mnt/)?([a-z])(?=/|$)', r'\1:', path, flags=re.I)
+                    path = path.replace('/', '\\')
+                    if re.fullmatch(r'(?:\\\\[?.]\\)?(?:(?:[a-z]:|~|\$+(?:env:)?(?:home|userprofile|homedrive|homepath|systemdrive)|'
+                                    r'%(?:userprofile|homedrive|homepath|systemdrive)%)+|(?=\\))(?:\\+users(?:\\+[^\\]+)?)?[\\.*]*', path, re.I):
+                        return WINDOWS_MISQUOTED if misquoted and not path.strip('\\') else WINDOWS_WIPE.format('delete a whole drive or home folder')
+            elif (any(re.fullmatch(r'[a-z]:[\\/]*', arg, re.I) for arg in words[at + 1:]) if name == 'format' else
+                  name in ('format-volume', 'clear-disk', 'remove-partition') or name == 'diskpart' and re.search(r'\bclean\b', command, re.I | re.A)):
+                return WINDOWS_WIPE.format('erase or format a disk')
+            elif (re.fullmatch(r'cmd|powershell|pwsh|(?:ba|da|z)?sh|wsl|sudo|gsudo|winpty|env|command|builtin|exec|nohup|time|nice|timeout|xargs|'
+                               r'start|start-process|saps|call|invoke-expression|iex|invoke-command|icm|if|not|exist|then|do|else|return', name) or
+                  re.match(r'[-$@!=[]|/{1,2}\w+(?::\w*)?$|\d+$|\w+=', word, re.A) or before.lower() == 'exist' or
+                  re.match(r'-(?!-?$|[a-z]{0,2}c$|com)', before, re.I)):
+                continue
+            break
+    return None
+
+
+WINDOWS_WIPE = ('Cloudroom did not run this command, because it would {}. Do not retry it or work around this. Explain it to the user, '
+                'who can do it by hand.')
+WINDOWS_MISQUOTED = ('Cloudroom did not run this command, because it would delete the whole drive, not your folder. PowerShell ends a string at \\", '
+                     "so the delete gets a lone \\, the root of the drive. Use rm -rf 'FOLDER' in Git Bash instead.")
+
+
 STAGED_CHANGED = 'The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.'
 STAGED_UNCHECKED = ("This sandbox's room-cli is too old to send the SHA-256 that Ask first needs for a copy over 16 MiB, so "
                     'nothing was copied. Push 16 MiB or less at a time, or try again after this sandbox next wakes, which updates it.')
@@ -2267,7 +2438,7 @@ def sandbox_scope(answer):
 class MacJobs:
     """Mac access (ADR 0113, levels in ADR 0186): run commands from the user's cloud agents as this user, only while enabled."""
     def __init__(self, folder):
-        self.folder, self.running, self.lock = folder, {}, threading.Lock()
+        self.folder, self.running, self.lock, self.starting = folder, {}, threading.Condition(), 0
         # How many jobs taken from the streams are not finished, by ID (two sandboxes' Cores can use the same one), and which
         # of those IDs the agent stopped before they started; execute skips those. A stop for any other job is dropped,
         # so a sandbox's Core can't fill this.
@@ -2371,8 +2542,9 @@ class MacJobs:
 
     def limited(self, core):
         """Why this sandbox may not use the Mac at all, or None (sandbox_scope). The website's row decides, never the
-        sandbox, whose agent has root. Allowed and named-environment answers stay for the wake; loop denials re-check
-        if `woke` moved or after NO_MAC_CACHE s (thread-level grant). A failed check refuses and asks again next job."""
+        sandbox, whose agent has root. Every answer re-checks if `woke` moved: a teammate typing in the thread takes its
+        Mac access away mid-wake. Loop denials also after NO_MAC_CACHE s (thread-level grant). A failed check refuses and
+        asks again next job."""
         if not core.sandbox:
             return None
         def woke_mtime():
@@ -2385,7 +2557,8 @@ class MacJobs:
             if entry is None:
                 return None
             value, at, woke = entry
-            if value in (NO_MAC_SCOPE, LIMITED_SCOPE) and (time.monotonic() - at >= NO_MAC_CACHE or woke_mtime() != woke):
+            denied = value in (NO_MAC_SCOPE, LIMITED_SCOPE)
+            if woke_mtime() != woke or denied and time.monotonic() - at >= NO_MAC_CACHE:
                 return None
             return value
         for attempt in range(3):
@@ -2438,6 +2611,16 @@ class MacJobs:
         unusable = as_copy(job)
         if unusable:
             return unusable
+        # Windows: never run or ask at any level (#5435). A push runs only the helper's own command. The user-computer skill
+        # sends PowerShell as input, so a shell's input is checked too.
+        if WINDOWS and job.get('copy') is None:
+            wipe, sent = windows_wipe(job['command']), job.get('stdin') or ''
+            shell = re.search(r'\b(?:(powershell|pwsh)|bash|sh|cmd)\b', job['command'], re.I)
+            if not wipe and shell and 0 < len(sent) <= 2 * MAC_PART:
+                with contextlib.suppress(ValueError):
+                    wipe = windows_wipe(bytes.fromhex(sent).decode(errors='replace'), bool(shell[1]))
+            if wipe:
+                return wipe
         sandbox_os = sys.platform == 'darwin' or WINDOWS
         if level == 'full' or not job.get('write') and sandbox_os and level in ('read-only', 'ask'):
             return None
@@ -2543,9 +2726,11 @@ class MacJobs:
 
     def close(self):
         """The helper is stopping: no command starts any more, and none of its read-only commands outlives it."""
+        with self.lock:
+            self.stopping = True
+            self.lock.wait_for(lambda: not self.starting, 5)  # One that is starting ends below too.
         if WINDOWS:
             with self.lock:
-                self.stopping = True
                 active = []
                 for mark, (_, _, shell) in list(self.sandboxes.items()):
                     self.sandboxes.pop(mark, None)
@@ -2561,7 +2746,6 @@ class MacJobs:
                         shell.kill()
             return
         with self.lock:
-            self.stopping = True
             shells = [shell for _, _, shell in self.sandboxes.values() if shell]
         for shell in shells:
             shell.kill()  # As in end_unwanted.
@@ -2773,7 +2957,7 @@ class MacJobs:
                 shell = [login, '-lc', '__cloudroom_cmd=$CLOUDROOM_COMMAND; unset CLOUDROOM_COMMAND; eval "unset __cloudroom_cmd\n$__cloudroom_cmd"']
             elif sandboxed:
                 temp, env = private_temp()
-            with self.lock:  # A stop that arrives while the command starts either skips or kills it.
+            with self.lock:
                 if job['id'] in self.cancelled:
                     self.cancelled.discard(job['id'])
                     raise PermissionError('The agent stopped this command before it started, so it did not run.')
@@ -2783,14 +2967,26 @@ class MacJobs:
                 # command too: approved after its sandbox slept, it would change the Mac with nobody to read the result.
                 if core.key not in self.wanted:
                     raise PermissionError(MAC_UNWANTED)
+                self.starting += 1
+            # Outside the lock: a command that is slow to start never holds up other threads' commands or stops (#382).
+            process, stopped = None, False
+            try:
                 if WINDOWS:
                     process, process.job = windows_start(shell, cwd=folder, env=env, sandboxed=sandboxed)
                 else:
                     process = subprocess.Popen([*read_only(data, temp, self.mark, self.boot, mark), *shell] if sandboxed else shell, cwd=folder,
                                                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-                self.running[job['id']] = process
-                if sandboxed:
-                    self.sandboxes[mark] = (core.key, None, process)
+            finally:
+                with self.lock:
+                    self.starting -= 1
+                    if process:
+                        self.running[job['id']] = process
+                        if sandboxed:
+                            self.sandboxes[mark] = (core.key, None, process)
+                        stopped = job['id'] in self.cancelled
+                    self.lock.notify_all()
+            if stopped:  # The stop came while it started.
+                self.cancel(job['id'])
             output = {'stdout': bytearray(), 'stderr': bytearray()}
             def read(name):
                 for chunk in iter(lambda: getattr(process, name).read1(65536), b''):
@@ -3038,12 +3234,15 @@ def run(folder):
                         ports[name] = tunnels[key].server.server_port
                         save(ports_file, ports)
                     def report(tunnel):
-                        ready = tunnel.healthy()
+                        ready, why = tunnel.healthy()
                         error = None
                         if not ready:
-                            # Nothing came back through the tunnel, so this says nothing about the app (#1798, #2016).
-                            if tunnel.process.poll() is not None or getattr(tunnel.process, 'refused', False):
+                            # Nothing came back through the probe's own tunnel, so this says nothing about the app (#1798, #2016).
+                            if tunnel.process.poll() is not None or tunnel.relay and why is not None:
                                 error = 'Tunnel unavailable' if tunnel.relay else 'SSH connection unavailable'
+                                # Cores that say `reasons` take where the tunnel stopped, such as the HTTP status it got (#3896).
+                                if tunnel.relay and tunnel.endpoint.get('reasons') is True and why:
+                                    error += ': ' + why
                             elif reachable(tunnel.socket_path):
                                 error = 'Cloud HTTP server unavailable'
                         try:

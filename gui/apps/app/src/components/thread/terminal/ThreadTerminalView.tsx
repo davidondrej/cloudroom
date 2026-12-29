@@ -336,7 +336,6 @@ interface ThreadTerminalViewProps {
   onSelectionAddToChat?: (text: string) => void;
   onSessionChange?: (session: TerminalSession) => void;
   onTitleChange?: TerminalTitleChangeHandler;
-  onUserInput?: () => void;
   session: TerminalSession;
 }
 
@@ -363,7 +362,6 @@ interface TerminalOutputWriteArgs {
 interface ForwardTerminalDataArgs {
   data: string;
   onInput: (dataBase64: string) => void;
-  onUserInput?: () => void;
   replayWriteState: TerminalReplayWriteState;
   sessionStatus: TerminalSession["status"];
 }
@@ -432,7 +430,6 @@ export function encodeTerminalInputChunks(value: string): string[] {
 export function forwardTerminalData({
   data,
   onInput,
-  onUserInput,
   replayWriteState,
   sessionStatus,
 }: ForwardTerminalDataArgs): void {
@@ -443,7 +440,6 @@ export function forwardTerminalData({
     return;
   }
 
-  onUserInput?.();
   for (const dataBase64 of encodeTerminalInputChunks(data)) {
     onInput(dataBase64);
   }
@@ -530,6 +526,9 @@ function writeTerminalSessionStatusNotice({
       return;
     case "starting":
     case "running":
+      if (lastNotice.current === "disconnected") {
+        writeTerminalStatus({ terminal, text: "Terminal reconnected" });
+      }
       lastNotice.current = null;
       return;
   }
@@ -628,7 +627,6 @@ export function ThreadTerminalView({
   onSelectionAddToChat,
   onSessionChange,
   onTitleChange,
-  onUserInput,
   session,
 }: ThreadTerminalViewProps) {
   const [activeSelection, setActiveSelection] =
@@ -655,7 +653,6 @@ export function ThreadTerminalView({
   const onTitleChangeRef = useRef<TerminalTitleChangeHandler | undefined>(
     onTitleChange,
   );
-  const onUserInputRef = useRef<(() => void) | undefined>(onUserInput);
   const onAutoFocusHandledRef = useRef<(() => void) | undefined>(
     onAutoFocusHandled,
   );
@@ -685,7 +682,6 @@ export function ThreadTerminalView({
   onOpenLinkRef.current = effectiveOnOpenLink;
   onSessionChangeRef.current = onSessionChange;
   onTitleChangeRef.current = onTitleChange;
-  onUserInputRef.current = onUserInput;
   useEffect(() => {
     runAppShortcutRef.current = runAppShortcut;
   }, [runAppShortcut]);
@@ -881,12 +877,13 @@ export function ThreadTerminalView({
     ): Promise<void> {
       const {
         FitAddon: LoadedFitAddon,
-        init,
+        Ghostty,
         OSC8LinkProvider,
         Terminal,
         UrlRegexProvider,
       } = await import("ghostty-web");
-      await init();
+      // Its own instance: in a shared one, a closed terminal can break the next (#681).
+      const ghostty = await Ghostty.load();
       if (disposed) {
         return;
       }
@@ -896,6 +893,7 @@ export function ThreadTerminalView({
         cursorBlink: true,
         fontFamily: readTerminalFontFamily(),
         fontSize: 12,
+        ghostty,
         scrollback: 10_000,
         theme: buildTerminalTheme(),
       });
@@ -1050,7 +1048,7 @@ export function ThreadTerminalView({
           });
         },
         shouldReconnect: () =>
-          !disposed && sessionStatusRef.current === "running",
+          !disposed && sessionStatusRef.current !== "exited",
         url: buildTerminalWebSocketUrl({ terminalId: session.id }),
       });
       transport = activeTransport;
@@ -1062,7 +1060,6 @@ export function ThreadTerminalView({
         forwardTerminalData({
           data,
           onInput: sendTerminalInput,
-          onUserInput: onUserInputRef.current,
           replayWriteState,
           sessionStatus: sessionStatusRef.current,
         });

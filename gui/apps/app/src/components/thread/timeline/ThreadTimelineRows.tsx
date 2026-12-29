@@ -14,6 +14,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
 import { linkedPages } from "@/components/ui/markdown-local-file-link";
+import { useCommandWaiting } from "@/hooks/queries/cloudroom-queries";
 import { useIsCloudThread } from "@/hooks/queries/thread-queries";
 import { localPages } from "@/lib/links/addresses";
 import { useSlowRenderSpan } from "@/lib/perf";
@@ -115,6 +116,7 @@ import {
   WaitingAgentSwitchRowIdContext,
 } from "./AgentSwitchRow.js";
 import { OutageRow } from "./OutageRow.js";
+import { isOfflineRow, OfflineRow } from "./OfflineRow.js";
 import {
   findLatestLocalModelErrorRowId,
   isLocalModelLoadErrorRow,
@@ -386,6 +388,7 @@ interface ActiveSummaryTreatmentArgs {
 
 interface TimelineRowTitleRenderStateArgs extends ActiveSummaryTreatmentArgs {
   compactActivityIntents: boolean;
+  waitsForComputer: boolean;
 }
 
 type TimelineConversationViewRow = Extract<
@@ -446,6 +449,7 @@ const LatestActionableAssistantMessageIdContext = createContext<string | null>(
 const LatestActionableUserMessageIdContext = createContext<string | null>(null);
 const LatestConversationRowIdContext = createContext<string | null>(null);
 const StreamingAssistantMessageIdContext = createContext<string | null>(null);
+const CommandWaitingContext = createContext(false);
 const PagesContext = createContext<ReturnType<typeof findPages> | null>(null);
 const EMPTY_ROW_ID_SET: ReadonlySet<string> = new Set<string>();
 const TimelineSearchExpansionContext =
@@ -554,12 +558,14 @@ function timelineRowTitleRenderStateKey({
   compactActivityIntents,
   row,
   scopeActive,
+  waitsForComputer,
 }: TimelineRowTitleRenderStateArgs): string {
   return joinSignatureParts([
     timelineRowRenderSignature(row),
     compactActivityIntents,
     scopeActive,
     activeLatestBundleId === row.id,
+    waitsForComputer,
   ]);
 }
 
@@ -568,6 +574,7 @@ function buildTimelineRowTitleRenderState({
   compactActivityIntents,
   row,
   scopeActive,
+  waitsForComputer,
 }: TimelineRowTitleRenderStateArgs): TimelineRowTitleRenderState {
   if (compactActivityIntents && shouldRenderCompactActivityIntentRows(row)) {
     const titles = buildTimelineActivityIntentTitles(row);
@@ -579,14 +586,14 @@ function buildTimelineRowTitleRenderState({
     }
   }
 
-  const title = buildTimelineRowTitle(
-    row,
-    timelineRowTitleOptions({
+  const title = buildTimelineRowTitle(row, {
+    ...timelineRowTitleOptions({
       activeLatestBundleId,
       row,
       scopeActive,
     }),
-  );
+    waitsForComputer,
+  });
   return {
     kind: "row-title",
     title,
@@ -1780,11 +1787,14 @@ function TimelineRowView({
   const horizontalPadding = timelineRowHorizontalPadding(spacing);
   const { onTitleAction, resolveSegmentLinkHref } =
     useTimelineRendererStaticContext();
+  const commandWaiting = useContext(CommandWaitingContext);
   const titleState = getTimelineRowTitleRenderState({
     activeLatestBundleId,
     compactActivityIntents,
     row,
     scopeActive,
+    waitsForComputer:
+      commandWaiting && row.kind === "work" && row.status === "pending",
   });
   const pluginRendererSlot = usePluginTimelineRenderer(
     row.kind === "work" ? row : null,
@@ -1838,6 +1848,15 @@ function TimelineRowView({
       <CreditRefundNotice
         refund={row.creditRefund}
         createdAt={row.createdAt}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+
+  if (isOfflineRow(row)) {
+    return (
+      <OfflineRow
+        row={row}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -2865,6 +2884,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     [rows],
   );
   const cloud = useIsCloudThread(props.threadId);
+  const commandWaiting = useCommandWaiting(props.threadId);
   const pages = useMemo(() => findPages(rows, cloud), [rows, cloud]);
   const latestActionableUserMessageId = useMemo(
     () =>
@@ -3170,6 +3190,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
               <LatestConversationRowIdContext.Provider
                 value={latestConversationRowId}
               >
+              <CommandWaitingContext.Provider value={commandWaiting}>
               <PagesContext.Provider value={pages}>
               <StreamingAssistantMessageIdContext.Provider
                 value={streamingAssistantMessageId}
@@ -3267,6 +3288,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                 </TimelineTurnStateContext.Provider>
               </StreamingAssistantMessageIdContext.Provider>
               </PagesContext.Provider>
+              </CommandWaitingContext.Provider>
               </LatestConversationRowIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>

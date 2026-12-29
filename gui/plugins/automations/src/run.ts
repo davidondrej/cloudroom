@@ -467,7 +467,7 @@ const NOTE_CHARS = 1000;
 const NOTES_BYTES = 10_000;
 const NOTE = /^[\s>*_-]*Loop note:[*_]*[ \t]*(.{3,})$/gm;
 const NOTE_ASK =
-  'Loop memory: end your final message with one line that starts with "Loop note:" and says what you covered and the result, so later runs skip repeats.';
+  `Loop memory: end your final message with one line starting with "Loop note:". Sum up the work and result in up to ${NOTE_CHARS} characters to avoid repeats.`;
 
 /** The last "Loop note:" line in a run's reply, or null, cut by `clip` (#672: a silent cut at 300 hid what runs had
  *  covered). */
@@ -1275,7 +1275,7 @@ async function checkLocalLoopSoftRefusal(
     }
   }
   if (!isSoftRefusalCandidate(reply, toolCalls)) return false;
-  if (!(await canRunSoftRefusalTarget(room.sdk, target, execution.environment))) {
+  if (!(await canRunSoftRefusalTarget(room.sdk, target, execution.environment, execution.permissionMode))) {
     return false;
   }
   if ((await savedReports(room, [run.id], [])).runs.has(run.id)) return false;

@@ -1454,7 +1454,7 @@ async function searchPluginMentions(
 
 async function resolvePluginMention(
   ctx: ServiceContext,
-  args: { pluginId: string; itemId: string },
+  args: { pluginId: string; itemId: string; threadId?: string },
 ): Promise<Internal.PluginMentionResolveResult> {
   const { pluginId, itemId } = args;
   const sep = itemId.indexOf(":");
@@ -1490,7 +1490,7 @@ async function resolvePluginMention(
     pluginId,
     `mention resolve ${providerId}`,
     async () => {
-      const pending = (async () => lookup.value.resolve(providerItemId))();
+      const pending = (async () => lookup.value.resolve(providerItemId, { threadId: args.threadId ?? null }))();
       pending.catch(() => {});
       const result: unknown = await raceTimeout(
         pending,

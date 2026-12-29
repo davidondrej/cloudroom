@@ -43,11 +43,7 @@ import {
   WEBSITE_CHILD,
   connectionFailure,
   type Capabilities, type Connection, type ConnectionIssue, type ConnectionPhase,
-  type DiskState,
-  type LabelChange,
-  type Landed,
-  type SavedConnection,
-  type Storage,
+  type DiskState, type LabelChange, type Landed, type SavedConnection, type Storage,
 } from "./protocol.js";
 import {
   cloudPausedError, coreDown,
@@ -89,6 +85,8 @@ export interface ThreadState {
   diskReadAt?: number;
   outOfMemory?: boolean;
   agentWaking?: boolean;
+  /** A command waits for the user's computer to take it (`command_waiting`, core/src/mac/away.rs). */
+  commandWaiting?: boolean;
   /** Failed tries to mark a new thread's files status, so a lasting failure fails its start (#816). */
   prepTries: number;
   /** When Core began refusing a thread's start with a retryable 409, until another outcome (#865). */
@@ -281,6 +279,7 @@ export class CloudRuntime implements SyncHost {
     s.streamError = undefined;
     s.connectionIssues = undefined;
     s.agentWaking = undefined;
+    s.commandWaiting = undefined;
   }
 
   clearAllStreamsAndIssues(): void {
@@ -292,6 +291,7 @@ export class CloudRuntime implements SyncHost {
       s.connectionIssues = undefined;
       s.sleptAtCheck = undefined;
       s.agentWaking = undefined;
+      s.commandWaiting = undefined;
     }
   }
 

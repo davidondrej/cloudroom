@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, connect, isIP } from "node:net";
 import { homedir, networkInterfaces, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -1192,8 +1192,13 @@ function findFileRecursive(dir: string, targetName: string, depth: number): stri
 function ollamaOrigin(): string {
   const raw = process.env.OLLAMA_HOST?.trim();
   if (!raw) return "http://127.0.0.1:11434";
-  const withScheme = /^https?:\/\//iu.test(raw) ? raw : `http://${raw}`;
-  return withScheme.replace(/\/+$/u, "");
+  const host = raw.replace(/\/+$/u, "");
+  // Ollama uses the scheme's default port for URLs and 11434 for bare hosts.
+  if (/^https?:\/\//iu.test(raw)) return host;
+  if (host === "127.0.0.1" || host === "0.0.0.0") return "http://127.0.0.1:11434";
+  if (host === "[::1]" || host === "[::]") return "http://[::1]:11434";
+  if (host.toLowerCase() === "localhost") return `http://${host}:11434`;
+  return `http://${host}`;
 }
 
 function ollamaModelsDir(): string {
@@ -1657,6 +1662,18 @@ function isValidContextWindow(ctx: unknown): ctx is number {
   return typeof ctx === "number" && Number.isSafeInteger(ctx) && ctx >= 2048;
 }
 
+/** The fixed --ctx-size a llama.cpp router starts this model with (--fit never shrinks it), or 0. */
+function pinnedContextSize(args: unknown): number {
+  if (!Array.isArray(args)) return 0;
+  let size = "";
+  args.forEach((arg, i) => {
+    const [name, inline] = String(arg).split(/=(.*)/su);
+    if (name === "-c" || name === "--ctx-size")
+      size = inline ?? `${args[i + 1]}`;
+  });
+  return /^[1-9]\d*$/u.test(size) ? Number(size) : 0;
+}
+
 async function probeOpenAiLocal(
   origin: string,
   engine: LocalEngineId,
@@ -1671,6 +1688,7 @@ async function probeOpenAiLocal(
       context_length?: number;
       max_model_len?: number;
       meta?: { n_ctx?: number; n_ctx_train?: number } | null;
+      status?: { args?: unknown } | null;
       architecture?: { input_modalities?: string[] };
     }>;
   }>(`${baseUrl}/models`, { timeoutMs });
@@ -1694,17 +1712,34 @@ async function probeOpenAiLocal(
     ({ item, listedCtx, canUseProps }) =>
       canUseProps && !listedCtx && (engine === "llamacpp" || item.meta),
   )
-    ? await fetchJson<{ default_generation_settings?: { n_ctx?: number } }>(
-        `${origin}/props`,
-        { timeoutMs },
-      )
+    ? await fetchJson<{
+        role?: string;
+        build_info?: string;
+        default_generation_settings?: { n_ctx?: number };
+      }>(`${origin}/props`, { timeoutMs })
     : null;
   const propsCtx = props?.default_generation_settings?.n_ctx;
+  // A router says n_ctx 0 in /props. Since b13515 (llama.cpp 3e3b48794) it lists the
+  // size each request gets as context_length, at most the pinned size padded to 256:
+  // before, the trained size. Builds without Git say b0. Our server's saved smaller
+  // cap wins, as every restart uses it.
+  const build = Number(/^b(\d+)-/u.exec(`${props?.build_info}`)?.[1]);
+  const slotSizes = props?.role === "router" && build >= 13515;
+  const cap = managedLlamaWindowCap(baseUrl)?.contextWindow;
   const models: DetectedLocalModel[] = [];
   for (const { item, id, listedCtx, isMlx, canUseProps } of entries) {
     const detectedEngine: LocalEngineId =
       engine === "vllm" && isMlx ? "mlx" : engine;
-    const runtimeCtx = listedCtx ?? (canUseProps ? propsCtx : undefined);
+    const pinned = pinnedContextSize(item.status?.args);
+    const routerCtx =
+      slotSizes &&
+      canUseProps &&
+      isValidContextWindow(item.context_length) &&
+      item.context_length <= Math.ceil(pinned / 256) * 256
+        ? Math.min(item.context_length, cap ?? item.context_length)
+        : undefined;
+    const runtimeCtx =
+      listedCtx ?? routerCtx ?? (canUseProps ? propsCtx : undefined);
     const hasRuntimeCtx = isValidContextWindow(runtimeCtx);
     let contextWindow: number;
     if (hasRuntimeCtx) {
@@ -2384,8 +2419,21 @@ async function startManagedLlamaServerNow(
   ctxOverride?: number,
 ): Promise<boolean> {
   const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
-  if (await waitForUrlOk(modelsUrl, 500, signal)) return true;
   if (signal?.aborted) return false;
+  // Windows can bind a second router to the same port while the first is busy serving a model.
+  // Check for a listener during the HTTP probe and give it the normal startup window if needed.
+  const socket = connect({ host: "127.0.0.1", port: LLAMACPP_PORT });
+  let listening = false;
+  socket.once("connect", () => {
+    listening = true;
+    socket.destroy();
+  });
+  socket.once("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "ECONNRESET") listening = true;
+  });
+  const ready = await waitForUrlOk(modelsUrl, 500, signal).finally(() => socket.destroy());
+  if (ready || signal?.aborted) return ready;
+  if (listening) return waitForUrlOk(modelsUrl, 10_000, signal);
   const bin = findLlamaServerBinary();
   if (!bin) throw new Error("llama-server is not installed.");
   const modelsDir = managedLlamaModelsDir();

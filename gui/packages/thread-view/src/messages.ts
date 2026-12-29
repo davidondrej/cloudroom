@@ -359,11 +359,29 @@ function detailBeyondTitle(detail: string | null, title: string): string | null 
   return detail === null || detail.trim() === title.trim() ? null : detail;
 }
 
+/**
+ * Claude Code got no answer at all: a try without an HTTP status, or its last words on a dead connection. A refused
+ * connection is a local proxy or model server that is off, not the internet.
+ */
+export function gotNoAnswer(
+  event: ThreadEvent,
+): event is Extract<ThreadEvent, { type: "provider/error" }> {
+  if (event.type !== "provider/error") return false;
+  const detail = event.detail ?? "";
+  return event.willRetry === true
+    ? /^Claude Code API retry .+ms: (?!HTTP )/u.test(detail)
+    : event.errorInfo?.category === "connection-failed" && /^API Error: (?!.*refused)/iu.test(detail);
+}
+
 export function buildErrorRow(
   event: ThreadEvent,
   meta: EventMeta,
 ): TimelineNonOperationSystemRow | null {
   if (event.type !== "provider/error" && event.type !== "system/error") {
+    return null;
+  }
+  // Claude signs in again between its tries. If that fails, its final error has the Sign in button.
+  if (event.type === "provider/error" && event.willRetry === true && event.errorInfo?.category === "unauthorized") {
     return null;
   }
 

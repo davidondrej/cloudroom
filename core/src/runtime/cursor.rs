@@ -1310,6 +1310,13 @@ impl Adapter for Protocol {
                             events.push(limited);
                             super::plan_limit_error("Cursor", None, message)
                         }
+                        (None, Some("Internal error")) if self.flavor.harness == "hermes" => {
+                            let details = &value["error"]["data"]["details"];
+                            super::hermes::turn_error(
+                                details.as_str().unwrap_or_default(),
+                                &state.last_text,
+                            )
+                        }
                         (None, Some(message)) => (self.flavor.harness == "antigravity")
                             .then(|| antigravity::token_rejected(message))
                             .flatten()

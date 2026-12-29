@@ -50,6 +50,7 @@ export interface BuildSessionOptionsArgs {
   cwd: string;
   disallowedTools?: readonly string[];
   instructionMode: InstructionMode;
+  mcpAllow?: readonly string[];
   memoryEnabled?: boolean;
   model?: string;
   permissionMode: ClaudePermissionMode;
@@ -267,6 +268,7 @@ export function buildSessionOptions(
     cwd: params.cwd,
     disallowedTools: buildDisallowedTools(params),
     env,
+    mcpAllow: params.mcpAllow,
     model: params.model,
     settings: buildInitialSettings(params, env),
     systemPrompt,

@@ -176,7 +176,7 @@ export class CloudQueue {
     const stored = effectivePrompt(this.rt.host.db, thread.id, current.id, true);
     const revision = Number(stored.revision ?? 1);
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
-    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const reasoning = automaticReasoning(thread.providerId, saved.model, typeof stored.reasoning === "string" ? stored.reasoning : saved.reasoning, capabilities);
     const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning, service_tier: stored.service_tier };

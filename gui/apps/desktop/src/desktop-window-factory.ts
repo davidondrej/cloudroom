@@ -256,7 +256,6 @@ export function applyRoute(url: string, route: string): string {
 }
 
 async function loadUrlIntoWindow(args: LoadUrlIntoWindowArgs): Promise<void> {
-  args.browserWindow.webContents.setZoomFactor(1);
   try {
     await args.browserWindow.loadURL(args.url);
   } catch (error) {

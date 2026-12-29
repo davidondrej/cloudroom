@@ -29,6 +29,7 @@ import {
   requireReadyEnvironment,
 } from "../../services/lib/entity-lookup.js";
 import { parsePaginationQuery } from "../../services/lib/validation.js";
+import { endTerminals } from "../../services/terminals/terminals.js";
 import { archiveEnvironmentThreads } from "../../services/threads/thread-archive.js";
 import type { AppDeps } from "../../types.js";
 
@@ -92,9 +93,7 @@ export function registerEnvironmentLifecycleAndStatusRoutes(
           `Environment cannot be deleted while ${env.status}`,
         );
       }
-      deps.terminalSessions.closeDestroyedEnvironmentTerminals({
-        environmentId: env.id,
-      });
+      endTerminals(deps, { environmentId: env.id }, "environment-destroyed");
     }
     return context.json({ ok: true } as const);
   });

@@ -18,6 +18,7 @@ import {
   pruneThreadEventHistoryBestEffort,
   resetActiveThreadEventPruningState,
 } from "../system/event-pruning.js";
+import { endTerminals } from "../terminals/terminals.js";
 import { revokeThreadDesktopBrowserControl } from "../desktop-browsers.js";
 import { emitPluginThreadArchived } from "../plugins/plugin-thread-events.js";
 import {
@@ -108,9 +109,7 @@ function archiveThreadWithLifecycleEffects(
   // Archived threads give up browser control; the release closes pages the lease opened (#1383).
   void revokeThreadDesktopBrowserControl(deps, archivedThread.id, true);
 
-  deps.terminalSessions.closeArchivedThreadTerminals({
-    threadId: archivedThread.id,
-  });
+  endTerminals(deps, { threadId: archivedThread.id }, "thread-archived");
   if (isCloudThread(archivedThread)) {
     if (args.fromWebsite) cloudroom(deps).archived(archivedThread.id);
     else cloudroom(deps).archive(archivedThread.id);

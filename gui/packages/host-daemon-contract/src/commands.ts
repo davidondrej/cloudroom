@@ -25,6 +25,9 @@ import {
   providerNativeRootSetSchema,
   rawDiffFileStatSchema,
   runtimeThreadExecutionOptionsSchema,
+  terminalColsSchema,
+  terminalDataBase64Schema,
+  terminalRowsSchema,
   threadGitDiffResponseSchema,
   workspaceDiffTargetSchema,
   workspaceStatusSchema,
@@ -592,7 +595,76 @@ const currentName = <T extends string>(name: T) =>
 
 const isProvider = (scope: string) => scope.startsWith("provider-");
 
+const terminal = { terminalId: nonEmpty };
+export const hostDaemonTerminalOutputChunkSchema = z.strictObject({
+  seq: count,
+  dataBase64: terminalDataBase64Schema,
+});
+
 const rpcCommands = [
+  /** Terminals live on the computer. The server remembers them and passes their output along. */
+  command(
+    "terminal.open",
+    (type) =>
+      z.strictObject({
+        type,
+        ...terminal,
+        cols: terminalColsSchema,
+        rows: terminalRowsSchema,
+        contributedEnv,
+        threadId: nonEmpty.optional(),
+        projectId: nonEmpty.optional(),
+        threadStoragePath: nonEmpty.optional(),
+        target: z.discriminatedUnion("kind", [
+          z.strictObject({ kind: z.literal("workspace"), ...workspace }),
+          z.strictObject({ kind: z.literal("host_path"), cwd }),
+          z.strictObject({
+            kind: z.literal("cloud"),
+            url: z.url(),
+            token: nonEmpty,
+            gateToken: nonEmpty.optional(),
+            session: nonEmpty.nullable(),
+          }),
+        ]),
+        start: z.discriminatedUnion("mode", [
+          z.strictObject({ mode: z.literal("shell") }),
+          z.strictObject({ mode: z.literal("command"), command: nonEmpty }),
+          z.strictObject({
+            mode: z.literal("argv"),
+            argv: z.array(text.max(10_000)).min(1).max(256),
+          }),
+        ]),
+      }),
+    z.strictObject({ title: nonEmpty, initialCwd: nonEmpty }),
+  ),
+  /** The newest `tailBytes` of what it printed from `sinceSeq` on. */
+  command(
+    "terminal.read",
+    (type) =>
+      z.strictObject({
+        type,
+        ...terminal,
+        sinceSeq: count,
+        tailBytes: positive.max(4 * 1024 * 1024),
+      }),
+    z.strictObject({
+      chunks: z.array(hostDaemonTerminalOutputChunkSchema),
+      nextSeq: count,
+    }),
+  ),
+  /** Every terminal it still knows. One with an `exitCode` ended by itself. */
+  command(
+    "terminal.list",
+    (type) => z.strictObject({ type }),
+    z.strictObject({
+      terminals: z.array(
+        z.strictObject({
+          ...terminal,
+          exitCode: num.int().nullable().optional(),
+        }),
+      ),
+    }),
+  ),
   command(
     "host.list_files",
     (type) => z.object({ type, ...listing, ...listingFilter }),

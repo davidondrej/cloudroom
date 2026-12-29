@@ -58,7 +58,11 @@ interface TurnBucket {
 // ── Row Classification Helpers ───────────────────────────────────────────────
 
 function isRetryRow(row: TimelineRow): boolean {
-  return row.kind === "system" && row.systemKind === "reconnect";
+  return row.kind === "system" && row.systemKind === "reconnect" && !isOfflineRow(row);
+}
+
+export function isOfflineRow(row: TimelineRow): boolean {
+  return row.kind === "system" && row.systemKind !== "operation" && row.offline !== undefined;
 }
 
 function isErrorRow(row: TimelineRow): boolean {
@@ -76,7 +80,8 @@ function agentSwitchOf(row: TimelineRow | undefined): AgentSwitch | undefined {
 function isTerminalRow(row: TimelineSourceRow): boolean {
   return (
     (row.kind === "conversation" && row.role === "assistant") ||
-    (row.kind === "system" && row.systemKind === "error")
+    (row.kind === "system" && row.systemKind === "error") ||
+    isOfflineRow(row)
   );
 }
 
@@ -101,6 +106,8 @@ function isUngroupableRow(
   ) {
     return true;
   }
+  // Stays in the chat, so it says later why the answer took so long.
+  if (isOfflineRow(row)) return true;
   return row.kind === "work" && row.workKind === "image-generation";
 }
 

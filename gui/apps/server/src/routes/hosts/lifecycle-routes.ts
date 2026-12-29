@@ -32,6 +32,7 @@ import {
 } from "../../services/machines/provider-orchestration.js";
 import { serverAccess } from "../../services/machines/server-access.js";
 import type { PluginService } from "../../services/plugins/plugin-service.js";
+import { endTerminals } from "../../services/terminals/terminals.js";
 import type { AppDeps } from "../../types.js";
 
 function requireMutableHost(deps: AppDeps, hostId: string) {
@@ -109,6 +110,7 @@ async function removeManualHost(
   await serverAccess.release(deps, { hostId, key: hostId });
   await deps.machineAuth.revokeHostAuthKeys({ hostId });
 
+  endTerminals(deps, { hostId }, "daemon-disconnect");
   const sessionId = deps.hub.getDaemonSessionIdForHost(hostId);
   if (sessionId) {
     handleHostRemoved(deps, { hostId, sessionId });

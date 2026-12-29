@@ -1,4 +1,5 @@
 """Browser-facing preview regressions. Real HTTP/Unix sockets; no SSH or production access."""
+import base64
 import concurrent.futures
 import contextlib
 import hashlib
@@ -74,7 +75,7 @@ class PreviewTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         sock = Path(self.directory.name) / 'upstream.sock'
         self.upstream = UnixServer(str(sock), App)
-        self.tunnel = SimpleNamespace(socket_path=sock, generation='test-generation', closed=False, reuse=True,
+        self.tunnel = SimpleNamespace(socket_path=sock, generation='test-generation', closed=False, reuse=True, relay=False, probe=None,
             process=SimpleNamespace(poll=lambda: None), connections=set(), connections_lock=threading.Lock())
         self.server = preview.Server(('127.0.0.1', 0), preview.Proxy)
         self.server.authority = f'p3000-test.localhost:{self.server.server_port}'
@@ -92,7 +93,7 @@ class PreviewTests(unittest.TestCase):
             return response.status, response.getheaders(), response.read()
 
     def test_browser_path_streaming_upload_and_readiness(self):
-        self.assertTrue(preview.Tunnel.healthy(self.tunnel))  # HEAD 405 still proves transport works.
+        self.assertTrue(preview.Tunnel.healthy(self.tunnel)[0])  # HEAD 405 still proves transport works.
         self.assertEqual(self.request()[2], b'ok')
         self.assertEqual(self.request('GET', '/events')[2], b'data: 0\n\ndata: 1\n\ndata: 2\n\n')
         body = b'x' * 131072
@@ -130,7 +131,7 @@ class PreviewTests(unittest.TestCase):
             connection.request('HEAD', '/')
             self.assertEqual(connection.getresponse().status, 405)
         self.server.RequestHandlerClass = App
-        self.assertFalse(preview.Tunnel.healthy(self.tunnel))
+        self.assertFalse(preview.Tunnel.healthy(self.tunnel)[0])
 
     def test_another_app_on_ipv6_loopback_moves_the_preview(self):
         # Browsers try ::1 first for *.localhost, so an app there would get the preview's browser traffic (#837).
@@ -146,9 +147,9 @@ class PreviewTests(unittest.TestCase):
                 with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as connection:
                     connection.request('GET', '/', headers={'Host': self.tunnel.server.authority})
                     self.assertEqual(connection.getresponse().read(), b'ok')
-            self.assertTrue(preview.Tunnel.healthy(self.tunnel))
+            self.assertTrue(preview.Tunnel.healthy(self.tunnel)[0])
             self.tunnel.servers[1].RequestHandlerClass = App  # A broken IPv6 listener is not ready.
-            self.assertFalse(preview.Tunnel.healthy(self.tunnel))
+            self.assertFalse(preview.Tunnel.healthy(self.tunnel)[0])
 
     def test_slow_http_does_not_block_other_browser_requests(self):
         with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -334,11 +335,12 @@ class UpstreamTimeoutTests(unittest.TestCase):
         # #1798: the relay in front of a user's VPS answers the upgrade with 400, then a plain 200, so the report must
         # say "Tunnel unavailable", not "Cloud HTTP server unavailable". Core's own 409 still means the app is down.
         # #2016: no answer, or a 101 with no app answer back yet (a stalled sandbox), is the tunnel's too.
-        rows = [({'websocket': 400, 'cloudroom-tunnel': 200}, True, False),
-                ({'websocket': 409}, False, True),
-                ({'websocket': None}, True, False),
-                ({'websocket': 101}, True, False)]
-        for answers, refused, down in rows:
+        # #3896: each says where it stopped. A 400 tries a real WebSocket handshake (`frames`) before cloudroom-tunnel.
+        rows = [({'websocket': 400, 'frames': 400, 'cloudroom-tunnel': 200}, True, False, 'the tunnel request got HTTP 200'),
+                ({'websocket': 409}, False, True, 'the tunnel request got HTTP 409'),
+                ({'websocket': None}, True, False, 'the tunnel request failed before any answer'),
+                ({'websocket': 101}, True, False, 'the tunnel opened, but nothing came back within 10 s')]
+        for answers, refused, down, failure in rows:
             with self.subTest(answers=answers), socket.create_server(('127.0.0.1', 0)) as listener, \
                     tempfile.TemporaryDirectory(prefix='cr-preview-') as folder:
                 def answer():
@@ -346,20 +348,94 @@ class UpstreamTimeoutTests(unittest.TestCase):
                         client, _ = listener.accept()
                         with client:
                             head = client.recv(4096).decode()
-                            code = answers[head.split('Upgrade: ', 1)[1].split('\r\n', 1)[0]]
+                            code = answers['frames' if 'Sec-WebSocket-Key' in head else head.split('Upgrade: ', 1)[1].split('\r\n', 1)[0]]
                             if code:
                                 client.sendall(f'HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n'.encode())
                 threading.Thread(target=answer, daemon=True).start()
                 core = SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={})
-                relay = preview.Relay(core, 3000, 'device', Path(folder) / 'relay.sock')
+                relay, attempt = preview.Relay(core, 3000, 'device', Path(folder) / 'relay.sock'), preview.Attempt()
                 try:
                     if 101 in answers.values():
-                        relay.open()[0].close()
+                        relay.open(attempt)[0].close()
                     else:
-                        self.assertRaises(OSError, relay.open)
-                    self.assertEqual((relay.refused, relay.down), (refused, down))
+                        self.assertRaises(OSError, relay.open, attempt)
+                    self.assertEqual((not attempt.answered, relay.down, attempt.stage), (refused, down, failure))
                 finally:
                     relay.terminate()
+        # Only the probe's own tunnel counts: a browser's kept tunnel that ends while the probe's handshake waits doesn't
+        # change what status says. The probe goes around the relay's listener, so a stopped listener or a missing socket
+        # file is never ready, and a relay whose socket can't bind leaves nothing behind.
+        real = socket.create_connection
+        with socket.create_server(('127.0.0.1', 0)) as listener, tempfile.TemporaryDirectory(prefix='cr-preview-', dir=None if preview.WINDOWS else '/tmp') as folder, \
+                mock.patch.object(socket, 'create_connection', lambda address, timeout=10, *rest: real(address, .5 if address == listener.getsockname() else timeout, *rest)):
+            def core():
+                browser, _ = listener.accept()
+                browser.recv(4096); browser.sendall(b'HTTP/1.1 101 X\r\n\r\n')
+                browser.recv(4096); browser.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+                probe, _ = listener.accept()
+                with probe:
+                    probe.recv(4096); browser.close()  # The probe's handshake gets no answer; the kept tunnel ends.
+                    probe.recv(1)
+                with contextlib.suppress(OSError):
+                    for _ in tunnel.servers:  # The ready probe, on each loopback, gets the app's answer.
+                        client, _ = listener.accept()
+                        with client:
+                            client.recv(4096); client.sendall(b'HTTP/1.1 101 X\r\n\r\n')
+                            client.recv(4096); client.sendall(b'HTTP/1.1 405 X\r\nContent-Length: 0\r\n\r\n')
+            threading.Thread(target=core, daemon=True).start()
+            core = SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={}, sandbox=False)
+            tunnel = preview.Tunnel(Path(folder), core, 3000, 'gen', 'd' * 32, {'tunnel': True, 'reuse': True}, False, 0)
+            try:
+                with contextlib.closing(http.client.HTTPConnection('127.0.0.1', tunnel.server.server_port, timeout=5)) as browser:
+                    browser.request('GET', '/', headers={'Host': tunnel.server.authority})
+                    self.assertEqual(browser.getresponse().read(), b'ok')
+                    self.assertEqual(tunnel.healthy(), (False, 'the tunnel request got no answer within 10 s'))
+                self.assertEqual(tunnel.healthy(), (True, None))
+                if not preview.WINDOWS:  # Windows has no Unix socket: every connection comes through client().
+                    tunnel.socket_path.rename(tunnel.socket_path.with_suffix('.gone'))
+                    self.assertEqual(tunnel.healthy(), (False, ''))
+                    tunnel.socket_path.with_suffix('.gone').rename(tunnel.socket_path)
+                    tunnel.process.listener.close()
+                    self.assertEqual(tunnel.healthy(), (False, ''))
+                    self.assertRaises(OSError, preview.Relay, None, 3000, 'device', Path(folder) / ('x' * 120))
+                    self.assertNotIn(Path(folder) / ('x' * 120), preview.RELAYS)
+            finally:
+                tunnel.close()
+
+    def test_a_relay_that_carries_only_websocket_messages_gets_frames(self):
+        # #1798, #3896: the relay in front of a user's VPS refuses the raw upgrade. A real handshake then carries the same
+        # bytes in frames, and the next connection starts with one. Core's close with 4409: nothing listens on the port.
+        with socket.create_server(('127.0.0.1', 0)) as listener, tempfile.TemporaryDirectory(prefix='cr-preview-') as folder:
+            seen = []
+            def core():
+                for answer in ('refuse', 'pong', 'down'):
+                    client, _ = listener.accept()
+                    with client:
+                        read = lambda size: bytes(client.recv(1)[0] for _ in range(size))
+                        head = b''
+                        while b'\r\n\r\n' not in head: head += client.recv(1)
+                        key = next((line[19:] for line in head.decode().split('\r\n') if line.startswith('Sec-WebSocket-Key: ')), None)
+                        seen.append(key is not None)
+                        if answer == 'refuse':
+                            client.sendall(b'HTTP/1.1 400 X\r\nContent-Length: 0\r\n\r\n'); continue
+                        accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                        client.sendall(f'HTTP/1.1 101 X\r\nSec-WebSocket-Accept: {accept}\r\n\r\n'.encode())
+                        if answer == 'down':
+                            client.sendall(b'\x88\x02' + (4409).to_bytes(2, 'big')); continue
+                        first, second = read(2); mask = read(4)
+                        seen.append((first, bytes(b ^ mask[i % 4] for i, b in enumerate(read(second & 127)))))
+                        client.sendall(b'\x82\x04pong')
+            threading.Thread(target=core, daemon=True).start()
+            relay = preview.Relay(SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={}), 3000, 'device', Path(folder) / 'relay.sock')
+            try:
+                with relay.client() as local:
+                    local.sendall(b'ping'); self.assertEqual(local.recv(4), b'pong')
+                with relay.client() as local:
+                    self.assertEqual(local.recv(4), b'')
+                self.assertEqual(seen, [False, True, (0x82, b'ping'), True])
+                self.assertEqual((relay.down, relay.names[0]), (True, 'frames'))
+            finally:
+                relay.terminate()
 
 
 class WindowsPathTests(unittest.TestCase):

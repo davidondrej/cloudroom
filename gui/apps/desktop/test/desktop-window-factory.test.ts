@@ -80,7 +80,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   > = [];
   public readonly replacedMisspellings: string[] = [];
   public windowOpenHandler: DesktopWindowOpenHandler | null = null;
-  public readonly zoomFactors: number[] = [];
+  public zoomFactor = 1;
   public url = "";
 
   constructor(id: number) {
@@ -149,7 +149,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   }
 
   setZoomFactor(factor: number): void {
-    this.zoomFactors.push(factor);
+    this.zoomFactor = factor;
   }
 }
 
@@ -344,8 +344,8 @@ describe("desktop window factory", () => {
     });
     expect(createdWindows[0]?.loadedUrls).toEqual(["http://127.0.0.1:38886"]);
     expect(createdWindows[1]?.loadedUrls).toEqual(["http://127.0.0.1:38886"]);
-    expect(createdWindows[0]?.webContents.zoomFactors).toEqual([1]);
-    expect(createdWindows[1]?.webContents.zoomFactors).toEqual([1]);
+    expect(createdWindows[0]?.webContents.zoomFactor).toBe(1);
+    expect(createdWindows[1]?.webContents.zoomFactor).toBe(1);
     expect(runtimeSupervisorInvocations).toBe(1);
 
     await factory.persistOpenWindows();
@@ -377,6 +377,33 @@ describe("desktop window factory", () => {
         stateKey: "window-second",
       },
     ]);
+  });
+
+  it("keeps the user's zoom when reloading the app on a new port", async () => {
+    const tempDir = await createTempDir();
+    const factory = createDesktopWindowFactory({
+      browserWindowCreator: { create: (options) => new FakeDesktopWindow({ options }) },
+      createWindowStateKey: () => "second",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => false,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+    const window = (await factory.createWindow({
+      initialUrl: "http://127.0.0.1:38886",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+
+    await factory.loadUrl({ url: "http://127.0.0.1:38887" });
+    expect(window.webContents.zoomFactor).toBe(1);
+    window.webContents.setZoomFactor(1.44);
+    await factory.loadUrl({ url: "http://127.0.0.1:38888" });
+    expect(window.webContents.zoomFactor).toBe(1.44);
   });
 
   it("allocates distinct state keys for concurrent implicit windows", async () => {

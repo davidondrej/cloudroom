@@ -23,6 +23,7 @@ import {
   copyWithoutLinks,
   existsWithoutLinks,
   measureBytesWithoutLinks,
+  openFileOrLinkWithoutLinks,
   openFileWithoutLinks,
   readWithoutLinks,
   removeWithoutLinks,
@@ -453,5 +454,36 @@ describe.skipIf(!posix)("openFileWithoutLinks", () => {
     });
 
     expect(await opened(source, "leak/auth.json")).toBe("link_in_path");
+  });
+
+  it("gives a link's own text for an archive only when no folder on its way is a link", async () => {
+    const { source, secrets } = await setup();
+    await mkdir(join(source, "docs"));
+    await writeFile(join(source, "docs", "guide.md"), "guide");
+    await symlink("docs/guide.md", join(source, "latest.md"));
+    await symlink(join(secrets, "auth.json"), join(source, "docs", "out"));
+    await symlink(secrets, join(source, "leak"));
+    await symlink("auth.json", join(secrets, "alias"));
+    const entry = async (relative: string) => {
+      const result = await openFileOrLinkWithoutLinks(source, relative);
+      if (!("handle" in result)) return result;
+      try {
+        return (await result.handle.readFile()).toString();
+      } finally {
+        await result.handle.close();
+      }
+    };
+
+    expect(await entry("docs/guide.md")).toBe("guide");
+    expect(await entry("latest.md")).toEqual({ link: "docs/guide.md" });
+    expect(await entry("docs/out")).toEqual({
+      link: join(secrets, "auth.json"),
+    });
+    // A link through a linked folder is never read, nor is a file there.
+    expect(await entry("leak/alias")).toEqual({ skipped: "link_in_path" });
+    expect(await entry("leak/auth.json")).toEqual({ skipped: "link_in_path" });
+    expect(await entry("docs")).toEqual({ skipped: "folder" });
+    // openFileWithoutLinks still only opens files.
+    expect(await opened(source, "latest.md")).toBe("link");
   });
 });

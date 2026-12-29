@@ -47,6 +47,7 @@ function storedFileInputs(input: readonly PromptInput[]): PromptInput[] {
 /** What the agent alone reads after the message: its plugin mentions' context, then how to get its stored files. */
 export async function resolvePluginMentionContextInputs(
   input: readonly PromptInput[],
+  threadId?: string,
 ): Promise<PromptInput[]> {
   const refs = extractUniquePluginMentions(input);
   if (refs.length === 0) return storedFileInputs(input);
@@ -56,6 +57,7 @@ export async function resolvePluginMentionContextInputs(
     const outcome = await resolvePluginMention({
       pluginId: ref.pluginId,
       itemId: ref.itemId,
+      ...(threadId ? { threadId } : {}),
     });
     if (!outcome.ok) {
       throw new ApiError(
@@ -162,10 +164,11 @@ export async function resolvePluginCommandInputs(
 /** A message with its plugins' hidden text: a command's rules first, mention context last. */
 export async function withPluginContext(
   input: PromptInput[],
+  threadId?: string,
 ): Promise<PromptInput[]> {
   const [rules, context] = await Promise.all([
     resolvePluginCommandInputs(input),
-    resolvePluginMentionContextInputs(input),
+    resolvePluginMentionContextInputs(input, threadId),
   ]);
   return rules.length + context.length
     ? [...rules, ...input, ...context]

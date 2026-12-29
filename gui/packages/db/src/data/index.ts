@@ -1,11 +1,13 @@
 export {
   getAppKeybindingOverrides,
   getAppSettings,
+  getMcpScope,
   getPluginSafeMode,
   getProjectSummaries,
   readSingleSetting,
   setAppKeybindingOverrides,
   setAppSettings,
+  setMcpScope,
   setPluginSafeMode,
   setProjectSummaries,
   upsertSettingValue,
@@ -421,13 +423,11 @@ export {
   pruneDestroyedEnvironments,
 } from "./sweeps.js";
 export {
-  createTerminalSession,
-  getTerminalSession,
-  listTerminalSessions,
-  updateTerminalSession,
-  updateTerminalSessions,
-  type TerminalSessionMutation,
-  type TerminalSessionRow,
+  findTerminals,
+  insertTerminal,
+  updateTerminals,
+  type TerminalFilter,
+  type TerminalRow,
 } from "./terminal-sessions.js";
 export {
   getThreadConversationOutlineRecord,

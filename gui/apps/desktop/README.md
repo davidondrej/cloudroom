@@ -362,6 +362,11 @@ launcher. Hard crashes such as process aborts, segfaults, or kernel-level kills
 cannot run cleanup in the crashing process; the startup PID-file reap is the
 recovery path for those cases.
 
+`room-runtime` restarts a crashed server or host daemon by itself. When `room-runtime`
+itself exits, the app starts it again after 5 s, then after 15 s. After 3 starts in a
+row it shows the error with Try again. A run of over 10 minutes starts a new count. If
+the old server still answers (macOS, Linux), the app only attaches to it.
+
 If something accepts connections on the server port but does not answer (a
 Cloudroom still starting or stopping, a hung orphan, another program), the app
 starts no second server there and stops nothing. It shows Could not connect with

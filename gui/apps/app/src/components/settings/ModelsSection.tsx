@@ -1,17 +1,12 @@
 import { useState } from "react";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { Stat, UsageSection, n } from "@/components/settings/UsageSection";
-import { curve, smooth } from "@/components/settings/WavePlot";
+import { Stat, UsageSection, curve, n, percent, smooth } from "@/components/settings/UsageSection";
 import { useUsageAnalytics } from "@/hooks/queries/system-queries";
 
 // Settings → Analytics → Models: ranked list (design B, David 2026-11-10).
 const RANGES = ["30", "90", "365"] as const;
 const ROW = "grid grid-cols-[8.5rem_1fr_8.25rem_3.5rem_2.75rem] items-center gap-3.5";
 const SPARK_W = 132, SPARK_H = 22;
-const percent = (part: number, all: number) => {
-  const value = all > 0 ? (part / all) * 100 : 0;
-  return `${value >= 10 ? Math.round(value) : value.toFixed(1)}%`;
-};
 
 export function ModelsSection() {
   const [range, setRange] = useState<(typeof RANGES)[number]>("30");

@@ -41,7 +41,7 @@ const ROOM_NOT_INJECTED_WARNING =
 
 async function commandWorks(command: string, args: string[]): Promise<boolean> {
   try {
-    await execFileAsync(command, args, { timeout: 5_000 });
+    await execFileAsync(command, args, { timeout: 5_000, windowsHide: true });
     return true;
   } catch {
     return false;
@@ -603,6 +603,7 @@ function executeWithProcessGroup(args: {
       detached: process.platform !== "win32",
       env: { ...args.env, [RUN_MARKER_ENV]: marker },
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     const untrack = args.scriptRuns?.track(child);
     // Lets the next start stop this group if the server dies before the script ends (#4459).

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Command } from "commander";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { SkillsRegistryArea } from "@cloudroom/sdk";
-import type { RegistryRanking, RegistrySkill } from "@cloudroom/server-contract";
+import type { RegistryRanking, RegistrySkill, TeamSkill } from "@cloudroom/server-contract";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import type { ContextSnapshot } from "../context-env.js";
@@ -129,6 +129,14 @@ async function fillSummariesAndInstalls(
   });
 }
 
+const TEAM_SKILL_STATUS: Record<TeamSkill["status"], string> = {
+  mine: "yours",
+  new: "not added",
+  update: "update waiting",
+  added: "added",
+  own: "you have your own",
+};
+
 export function registerSkillCommands(
   program: Command,
   getUrl: () => string,
@@ -136,7 +144,7 @@ export function registerSkillCommands(
 ): void {
   const skill = program
     .command("skill")
-    .description("List, inspect, edit, install, and remove skills");
+    .description("List, inspect, edit, install, share, and remove skills");
 
   attachWorkspaceFlags(skill.command("list"))
     .description("List installed and discovered skills")
@@ -245,6 +253,67 @@ export function registerSkillCommands(
           console.log(`Deleted ${res.deletedPath}`);
         },
       ),
+    );
+
+  skill
+    .command("share <name>")
+    .description("Share one of your skills with your team")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (name: string, opts: JsonOutputOptions) => {
+        const res = await createCliRoomSdk(getUrl()).skills.team.share(
+          name.startsWith("skill_") ? { skillId: name } : { name },
+        );
+        if (outputJson(opts, res)) return;
+        console.log(
+          `Shared ${name} with your team. Teammates add it in the app, under Skills > From your team. Your edits reach them too.`,
+        );
+      }),
+    );
+
+  skill
+    .command("unshare <name>")
+    .description("Stop sharing a skill with your team")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (name: string, opts: JsonOutputOptions) => {
+        const res = await createCliRoomSdk(getUrl()).skills.team.stop({ name });
+        if (outputJson(opts, res)) return;
+        console.log(
+          `Stopped sharing ${name}. Teammates who added it keep their copy.`,
+        );
+      }),
+    );
+
+  skill
+    .command("team")
+    .description("List the skills your team shares")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOutputOptions) => {
+        const res = await createCliRoomSdk(getUrl()).skills.team.list();
+        if (outputJson(opts, res)) return;
+        if (!res.inTeam) return console.log("You are not in a team yet.");
+        if (res.skills.length === 0) return console.log("Your team shares no skills yet.");
+        console.log(
+          renderBorderlessTable(
+            {
+              head: ["NAME", "FROM", "HERE", "DESCRIPTION"],
+              colWidths: [28, 32, 18, 60],
+              trimTrailingWhitespace: true,
+            },
+            res.skills.map((s) => [
+              s.name,
+              s.mine ? "you" : s.email,
+              TEAM_SKILL_STATUS[s.status],
+              s.description,
+            ]),
+          ),
+        );
+        for (const s of res.skills) {
+          if (s.problem) console.error(`Your last edit to ${s.name} was not shared. ${s.problem}`);
+        }
+      }),
     );
 
   skill

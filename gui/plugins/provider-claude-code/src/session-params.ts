@@ -69,6 +69,7 @@ const claudeOptionsSchema = z
     claudeAiConnectorsEnabled: z.boolean().optional(),
     claudeCodePermissionMode: z.literal("plan").optional(),
     commandGuardEnabled: z.boolean().optional(),
+    mcpAllow: z.array(z.string()).optional(),
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
@@ -143,6 +144,7 @@ export function buildClaudeSessionParams(
     claudeAiConnectorsEnabled: opts.claudeAiConnectorsEnabled,
     cwd: args.cwd,
     instructionMode: args.instructionMode,
+    mcpAllow: opts.mcpAllow,
     memoryEnabled: opts.memoryEnabled,
     permissionEscalation: args.options.permissionEscalation,
     permissionMode: effectiveMode,
@@ -190,6 +192,7 @@ export function buildClaudeTurnParams(
   return {
     chromeEnabled: opts.chromeEnabled,
     input: normalizedInput,
+    mcpAllow: opts.mcpAllow,
     memoryEnabled: opts.memoryEnabled,
     permissionEscalation: args.options.permissionEscalation,
     permissionMode: toClaudePermissionMode(args.options),

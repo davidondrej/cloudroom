@@ -80,6 +80,9 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   for web research, or `none`. It takes names from `room-cli cloud env list` and
   `.env`, separated by commas. The child then can't use this computer, unless
   you add `--allow-mac`. It keeps the GitHub login.
+- Pass `--mcp none`, `--mcp all`, or `--mcp name1,name2` to override a project's
+  MCP server allowlist for the new thread (`--mcp none` skips user, project, and
+  plugin stdio MCP servers to save RAM; Cloudroom Connectors stay available).
 - Spawn creates a root thread unless you pass `--parent-thread`.
 - To move a thread to another agent or model in place, use `room-cli thread update
   THREAD --provider PROVIDER --model MODEL` (ADR 0211). The next turn carries the

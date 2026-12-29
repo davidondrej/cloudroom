@@ -282,6 +282,9 @@ export {
  */
 export { privateDataPaths as experimental_privateDataPaths } from "@cloudroom/process-utils";
 
+/** The user's own Claude Code and Codex MCP servers for some folders, to block those a project leaves out. */
+export { listLocalMcpServers as experimental_listLocalMcpServers } from "@cloudroom/process-utils";
+
 /**
  * Linux cgroup v2 counters of the process limit (pids.max) and OOM kills.
  * Read them when a provider process starts; when it dies by a signal,

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
-import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, useRoomNavigate, useRealtime, useRpc, type PluginNavPanelProps } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { ShareVisibilityRow } from "@cloudroom/shared-ui/share-row";
+import { GuestChat, Messages } from "./chat.js";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
+import { KeysTab } from "./keys.js";
 import { ScriptReview } from "./script.js";
 import { button, errorText, primary, SettingsTab } from "./settings.js";
 
-// Organizations v1 (docs/scopes/organizations.md): the Organization page (Settings, like the website's /org, and
-// teammates' Threads), the Share menu's team row, and the invite popup.
+// Organizations v1 (docs/scopes/organizations.md): the Organization page (Settings, like the website's /org, shared API
+// keys, and teammates' Threads), the Share menu's team row, and the popups: an invite, and a teammate who tagged
+// you with @.
+type Tab = "settings" | "keys" | "environment" | "threads";
 type View = { state: OrgState | null; error: string | null };
 const when = (at: string) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -20,27 +24,45 @@ function useOrg(): [View | null, (view: View) => void] {
   return [view, setView];
 }
 
-function OrgPanel() {
+function OrgPanel({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof orgRpcContract>();
   const navigate = useRoomNavigate();
   const [view, setView] = useOrg();
-  const [tab, setTab] = useState<"settings" | "environment" | "threads">("settings");
+  const [tab, setTab] = useState<Tab>("settings");
   const [threads, setThreads] = useState<SharedThread[] | null>(null);
   const [open, setOpen] = useState<SharedThread | null>(null);
   const [messages, setMessages] = useState<OrgMessage[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const org = view?.state?.org ?? null;
+  const org = view?.state?.org ?? null, chats = view?.state?.chats ?? [];
+  // The chats you were tagged in come first. You can type in those.
+  const isGuest = (thread: SharedThread) => chats.some((chat) => chat.owner === thread.owner && chat.thread === thread.thread);
+  const listed = threads && [...chats.map((chat): SharedThread => ({ ...chat, harness: null, model: null })), ...threads.filter((thread) => !isGuest(thread))];
   const loadList = useCallback(() => {
     setProblem(null);
     void rpc.call("list", {}).then(({ threads: list }) => setThreads(list), (failure) => setProblem(errorText(failure)));
   }, [rpc]);
   useEffect(() => { if (org) loadList(); }, [org?.name, loadList]);
-  const pick = (next: "settings" | "environment" | "threads") => { setTab(next); setOpen(null); setProblem(null); if (next === "threads") loadList(); };
-  const show = (thread: SharedThread) => {
-    setOpen(thread); setMessages(null); setProblem(null);
-    void rpc.call("view", { owner: thread.owner, thread: thread.thread }).then(({ messages: list }) => setMessages(list), (failure) => setProblem(errorText(failure)));
-  };
+  const close = () => { setOpen(null); if (subPath) navigate.toPluginPanel("org", { replace: true }); };
+  const pick = (next: Tab) => { setTab(next); close(); setProblem(null); if (next === "threads") loadList(); };
+  const show = (thread: SharedThread) => { setOpen(thread); setProblem(null); };
+  // A tag lets you type, never take over: that needs a thread the whole team may see.
+  const mayTake = (thread: SharedThread) => threads?.some((item) => item.owner === thread.owner && item.thread === thread.thread) ?? false;
+  // A guest's chat loads itself. When its owner ends that, it turns read-only here, or says it's no longer shared.
+  const typing = open !== null && isGuest(open);
+  useEffect(() => {
+    setMessages(null);
+    if (!open || typing) return;
+    let current = true;
+    void rpc.call("view", { owner: open.owner, thread: open.thread }).then(({ messages: list }) => { if (current) setMessages(list); }, (failure) => { if (current) setProblem(errorText(failure)); });
+    return () => { current = false; };
+  }, [rpc, open?.owner, open?.thread, typing]);
+  // The popup's Join opens its chat: `OWNER/THREAD`.
+  const asked = chats.find((chat) => `${chat.owner}/${chat.thread}` === subPath);
+  useEffect(() => { if (asked) { setTab("threads"); show({ ...asked, harness: null, model: null }); } }, [subPath, Boolean(asked)]);
+  // Opening a chat another way answers its popup too.
+  const unanswered = chats.find((chat) => chat.open && chat.owner === open?.owner && chat.thread === open.thread);
+  useEffect(() => { if (unanswered) void rpc.call("answered", { owner: unanswered.owner, thread: unanswered.thread }).catch(() => {}); }, [unanswered?.at]);
   const takeOver = async (thread: SharedThread) => {
     setBusy(true); setProblem(null);
     try {
@@ -55,7 +77,7 @@ function OrgPanel() {
     setBusy(true);
     try { setView(await rpc.call("invite", { orgId, accept })); } catch (failure) { setProblem(errorText(failure)); } finally { setBusy(false); }
   };
-  const tabs = [["settings", "Settings", "Settings"], ["environment", "Environment", "Cloud"], ["threads", "Threads", "MessageSquare"]] as const;
+  const tabs = [["settings", "Settings", "Settings"], ["keys", "API keys", "Lock"], ["environment", "Environment", "Cloud"], ["threads", "Threads", "MessageSquare"]] as const;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
@@ -64,11 +86,11 @@ function OrgPanel() {
         <h1 className="mt-1 truncate text-2xl font-semibold text-foreground">{org?.name ?? "Work as a team."}</h1>
         {!org && <p className="mt-1 text-sm text-muted-foreground">Share agent instructions, see each other's Cloud threads, and take them over.</p>}
         {org && (
-          <div role="tablist" className="mt-4 flex gap-6 border-b border-border">
+          <div role="tablist" className="mt-4 flex gap-4 border-b border-border md:gap-6">
             {tabs.map(([id, label, icon]) => (
               <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => pick(id)}
-                className={`-mb-px inline-flex items-center gap-2 border-b-2 pb-2.5 text-sm ${tab === id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
-                <Icon name={icon} className="size-3.5" />{label}{id === "threads" && threads !== null && <span className="text-muted-foreground">{threads.length}</span>}
+                className={`-mb-px inline-flex items-center gap-2 whitespace-nowrap border-b-2 pb-2.5 text-sm ${tab === id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
+                <Icon name={icon} className="size-3.5 max-md:hidden" />{label}{id === "threads" && listed && <span className="text-muted-foreground">{listed.length}</span>}
               </button>
             ))}
           </div>
@@ -93,24 +115,25 @@ function OrgPanel() {
               {!view.state.invites.length && <p className="text-xs text-muted-foreground">You're not in an organization. Ask your team's admin to invite you.</p>}
             </>
           )}
-          {org && tab !== "threads" && <SettingsTab pane={tab} />}
+          {org && tab === "keys" && <KeysTab />}
+          {org && (tab === "settings" || tab === "environment") && <SettingsTab pane={tab} />}
           {org && tab === "threads" && !open && (
             <>
               {threads === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}
-              {threads?.length === 0 && <p className="text-xs text-muted-foreground">Nothing shared yet. Jev shares teammates' new Cloud threads in your organization's repos, based on each person's sharing rule.</p>}
-              {!!threads?.length && (
+              {listed?.length === 0 && <p className="text-xs text-muted-foreground">Nothing shared yet. Jev shares teammates' new Cloud threads in your organization's repos, based on each person's sharing rule.</p>}
+              {!!listed?.length && (
                 <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface-raised">
-                  {threads.map((thread) => (
+                  {listed.map((thread) => (
                     <li key={`${thread.owner}/${thread.thread}`} className="flex items-center gap-3 px-4 py-3 hover:bg-muted/40">
                       <button type="button" onClick={() => show(thread)} className="flex min-w-0 flex-1 items-center gap-3 text-left">
                         <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-foreground">{thread.ownerName[0]?.toUpperCase()}</span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium text-foreground">{thread.title}</span>
-                          <span className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.repo, thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
+                          <span className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.repo, isGuest(thread) ? "You can type here" : thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
                         </span>
                         <span className="shrink-0 text-xs text-muted-foreground">{when(thread.at)}</span>
                       </button>
-                      <button type="button" className={button} disabled={busy} onClick={() => void takeOver(thread)}>Take over</button>
+                      {mayTake(thread) && <button type="button" className={button} disabled={busy} onClick={() => void takeOver(thread)}>Take over</button>}
                     </li>
                   ))}
                 </ul>
@@ -120,20 +143,19 @@ function OrgPanel() {
           {org && tab === "threads" && open && (
             <>
               <div className="flex items-center justify-between gap-3">
-                <button type="button" className={button} onClick={() => setOpen(null)}>Back</button>
-                <button type="button" className={primary} disabled={busy} onClick={() => void takeOver(open)}>{busy ? "Working…" : "Take over"}</button>
+                <button type="button" className={button} onClick={close}>Back</button>
+                {mayTake(open) && <button type="button" className={typing ? button : primary} disabled={busy} onClick={() => void takeOver(open)}>{busy ? "Working…" : "Take over"}</button>}
               </div>
               <div>
                 <div className="text-sm font-medium text-foreground">{open.title}</div>
-                <div className="text-xs text-muted-foreground">{open.ownerName}'s thread · {open.repo}. Read-only: take it over to continue it in your own Cloud thread.</div>
+                <div className="text-xs text-muted-foreground">{open.ownerName}'s thread · {open.repo}. {typing ? `You both type to ${open.ownerName}'s agent.` : "Read-only: take it over to continue it in your own Cloud thread."}</div>
               </div>
-              {messages === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}
-              {messages?.map((item, index) => (
-                <div key={index} className={item.role === "user" ? "rounded-xl bg-muted/50 px-4 py-3" : "px-1"}>
-                  <div className="mb-1 text-xs text-muted-foreground">{item.role === "user" ? open.ownerName : "Agent"}</div>
-                  <Markdown content={item.text} />
-                </div>
-              ))}
+              {typing ? <GuestChat key={`${open.owner}/${open.thread}`} owner={open.owner} ownerName={open.ownerName} thread={open.thread} /> : (
+                <>
+                  {messages === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}
+                  {messages && <Messages messages={messages} ownerName={open.ownerName} />}
+                </>
+              )}
             </>
           )}
           {problem && <p className="text-xs text-destructive">{problem}</p>}
@@ -147,24 +169,25 @@ function OrgPanel() {
 // the owner's Cloud threads in the organization's repos. It overrides Jev, also before Jev decided.
 function TeamRow({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof orgRpcContract>();
-  const [status, setStatus] = useState<{ eligible: boolean; decided: boolean; shared: boolean; adminsSee: boolean } | null>(null);
+  const [status, setStatus] = useState<{ eligible: boolean; decided: boolean; shared: boolean; adminsSee: boolean; guests: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const load = useCallback(() => { void rpc.call("thread", { threadId }).then(setStatus, () => setStatus(null)); }, [rpc, threadId]);
   useEffect(load, [load]);
   useRealtime(STATE_CHANNEL, load);
   if (!status?.eligible) return null;
-  const { decided, shared, adminsSee } = status, visible = shared || !decided;
+  const { decided, shared, adminsSee, guests } = status, visible = shared || !decided || guests.length > 0;
   const toggle = async () => {
     setBusy(true); setProblem(null);
-    try { setStatus({ eligible: true, decided: true, adminsSee, ...(await rpc.call("share", { threadId, shared: !visible })) }); }
+    try { setStatus({ eligible: true, decided: true, adminsSee, guests: [], ...(await rpc.call("share", { threadId, shared: !visible })) }); }
     catch (failure) { setProblem(errorText(failure)); load(); }
     finally { setBusy(false); }
   };
-  const line = !decided ? "May be shared after the first reply"
+  const line = guests.length ? `${guests.join(" and ")} can type here${shared ? "" : `. Hidden from ${adminsSee ? "other members" : "everyone else"}`}`
+    : !decided ? "May be shared after the first reply"
     : shared ? "Teammates can read this chat"
     : adminsSee ? "Only you and admins can see it" : "Only you can see it";
-  return <ShareVisibilityRow title="Your team" tag={decided ? undefined : "Not shared yet"} visible={visible} line={line} error={problem} busy={busy} onToggle={() => void toggle()} />;
+  return <ShareVisibilityRow title="Your team" tag={decided || guests.length ? undefined : "Not shared yet"} visible={visible} line={line} error={problem} busy={busy} onToggle={() => void toggle()} />;
 }
 
 // Who runs a team you're invited to, by full email and never cut off: its name is anyone's to pick, since anyone can
@@ -206,6 +229,39 @@ function InvitePopup() {
   );
 }
 
+// A teammate tagged you with @ in their chat. In the background, your system tells you too.
+function AskPopup() {
+  const rpc = useRpc<typeof orgRpcContract>();
+  const navigate = useRoomNavigate();
+  const [view] = useOrg();
+  const [answered, setAnswered] = useState<string | null>(null);
+  const chat = view?.state?.chats.find((item) => item.open), key = chat ? `${chat.thread} ${Date.parse(chat.at)}` : null;
+  const corner = useCorner("invite", key === answered ? null : key);
+  useEffect(() => {
+    if (!chat || !corner || document.hasFocus() || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    new Notification(`${chat.ownerName} wants you in a chat`, { body: chat.title, tag: key! });
+  }, [key, Boolean(corner)]);
+  if (!chat || !corner) return null;
+  const answer = (join: boolean) => {
+    corner.answer(join ? "opened" : "closed");
+    setAnswered(key);
+    void rpc.call("answered", { owner: chat.owner, thread: chat.thread }).catch(() => {});
+    if (join) navigate.toPluginPanel("org", { subPath: `${chat.owner}/${chat.thread}` });
+  };
+  return (
+    <div style={corner.style} className={`${corner.className} w-80 space-y-3 rounded-xl border border-border bg-surface-raised-solid p-4 shadow-lg`}>
+      <div>
+        <p className="text-sm font-medium text-foreground">{chat.ownerName} wants you in a chat</p>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">{chat.title}</p>
+      </div>
+      <div className="flex justify-end gap-2">
+        <button type="button" className={button} onClick={() => answer(false)}>Not now</button>
+        <button type="button" className={primary} onClick={() => answer(true)}>Join</button>
+      </div>
+    </div>
+  );
+}
+
 function ScriptPopup() {
   const [view, setView] = useOrg();
   const state = view?.state;
@@ -216,5 +272,6 @@ export default definePluginApp((app) => {
   app.slots.navPanel({ id: "organization", title: "Organization", icon: "UserRound", path: "org", component: OrgPanel });
   app.slots.experimental_threadHeaderAction({ id: "team", title: "Your team", placement: "share", component: TeamRow });
   app.slots.experimental_appOverlay({ id: "invites", component: InvitePopup });
+  app.slots.experimental_appOverlay({ id: "asks", component: AskPopup });
   app.slots.experimental_appOverlay({ id: "script", component: ScriptPopup });
 });

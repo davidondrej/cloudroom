@@ -375,9 +375,12 @@ interface StartOwnedRuntimeArgs {
   userDataPath: string;
 }
 
-// Windows: the first launch after an update can find some backend files missing (ERR_MODULE_NOT_FOUND),
-// and the next launch works. Wait and start it again before showing an error.
-const MISSING_FILE_RETRY_DELAYS_MS = [5_000, 15_000];
+// The backend can exit by itself and work on the next start: the last run still held its port or lock, the computer was
+// slow, or files were missing right after a Windows update. So it gets 3 starts in a row before the app shows an error.
+// Never start it at once: whatever ended it, like an installer or Task Manager, may be closing the whole app.
+const BACKEND_RETRY_DELAYS_MS = [5_000, 15_000];
+// A backend that ran this long was fine, so its exit starts a new count.
+const BACKEND_STABLE_MS = 10 * 60_000;
 
 interface SendLogViewerSnapshotArgs {
   browserWindow: BrowserWindow;
@@ -1499,7 +1502,7 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
 }
 
 /** "unverified": a program on this computer's port could not prove it is this user's Cloudroom, so it was not attached. */
-async function ensureBuiltinRuntimeAttached(): Promise<"attached" | "failed" | "unverified"> {
+async function ensureBuiltinRuntimeAttached(attempt = 1): Promise<"attached" | "failed" | "unverified"> {
   if (currentRuntime !== null) {
     return "attached";
   }
@@ -1543,6 +1546,7 @@ async function ensureBuiltinRuntimeAttached(): Promise<"attached" | "failed" | "
   }
 
   const runtime = await startOwnedRuntime({
+    attempt,
     bridgePath: desktopBridgePath,
     serverUrl: builtinServerUrl,
     userDataPath: desktopUserDataPath,
@@ -2793,6 +2797,22 @@ function registerDesktopBrowserWindowLifecycle({
   });
 }
 
+/** Starts the backend again after it exited by itself. False: show the crash screen instead. */
+async function restartBackend(attempt: number): Promise<boolean> {
+  const delayMs = BACKEND_RETRY_DELAYS_MS[attempt - 1];
+  if (delayMs === undefined) return false;
+  desktopLogger.warn(`The Cloudroom backend stopped; starting it again in ${delayMs / 1000} s.`);
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (quitting || isSessionEnding()) return true;
+  // On macOS and Linux its server can outlive it. Then this only attaches to that server, and agents never stop.
+  if ((await ensureBuiltinRuntimeAttached(attempt + 1)) === "attached") {
+    await applyServerTarget();
+    return true;
+  }
+  // A start that failed already shows its own error.
+  return startupRetryUrl !== null;
+}
+
 async function startOwnedRuntime(
   args: StartOwnedRuntimeArgs & { windowsReady?: Promise<unknown> },
 ): Promise<DesktopRuntime | null> {
@@ -2849,6 +2869,7 @@ async function startOwnedRuntime(
   refreshApplicationMenu();
   sendDesktopInfoChanged();
   const attempt = args.attempt ?? 1;
+  const startedAt = Date.now();
   let ready = false;
 
   void roomProcess.exit.then((exit) => {
@@ -2863,19 +2884,24 @@ async function startOwnedRuntime(
     }
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
-    // A crash while windows still restore shows once they exist.
-    void Promise.resolve(args.windowsReady)
-      .catch(() => undefined)
-      .then(() =>
-        loadStartupError({
+    void restartBackend(Date.now() - startedAt > BACKEND_STABLE_MS ? 1 : attempt)
+      .catch((error: unknown) => {
+        desktopLogger.error(`Starting the Cloudroom backend again failed: ${String(error)}`);
+        return false;
+      })
+      .then(async (handled) => {
+        if (handled) return;
+        // A crash while windows still restore shows once they exist.
+        await Promise.resolve(args.windowsReady).catch(() => undefined);
+        await loadStartupError({
           details: `The Cloudroom backend stopped with ${formatExitResult(
             exit,
           )}.`,
           logs: roomProcess.logs.text(),
-          retryable: false,
+          retryable: true,
           title: "Cloudroom stopped",
-        }),
-      );
+        });
+      });
   });
 
   const raceResult = await Promise.race<StartupRaceResult>([
@@ -2895,11 +2921,12 @@ async function startOwnedRuntime(
   ]);
 
   if (raceResult.kind === "process-exited") {
-    const retryDelayMs = MISSING_FILE_RETRY_DELAYS_MS[attempt - 1];
-    if (process.platform === "win32" && retryDelayMs !== undefined && /ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(roomProcess.logs.text())) {
-      desktopLogger.warn(`The Cloudroom backend is missing a file; starting it again in ${retryDelayMs / 1000} s.`);
+    const retryDelayMs = BACKEND_RETRY_DELAYS_MS[attempt - 1];
+    if (retryDelayMs !== undefined) {
+      desktopLogger.warn(`The Cloudroom backend exited before it was ready; starting it again in ${retryDelayMs / 1000} s.`);
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-      return quitting ? null : startOwnedRuntime({ ...args, attempt: attempt + 1 });
+      // Switching computers in the menu can start it meanwhile.
+      return quitting || currentRuntime !== null ? currentRuntime : startOwnedRuntime({ ...args, attempt: attempt + 1 });
     }
     await args.windowsReady;
     await loadStartupError({

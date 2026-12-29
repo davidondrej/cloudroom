@@ -86,12 +86,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("--compute-file") {
         std::process::exit(cloudroom::compute::cli_file(&args[1..]));
     }
+    // Agent commands exit quietly when `| head -c 100` closes stdout; the service and app modes keep the panic (#5697).
+    let agent = args.first().is_some_and(|command| {
+        command != "helper"
+            && (!command.starts_with('-') || matches!(command.as_str(), "--help" | "-h"))
+    });
+    if agent {
+        let panic = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !closed_stdout(info.payload()) {
+                panic(info);
+            }
+        }));
+    }
     // Everything else runs on the async runtime; the short commands above, which the app runs often, skip its start.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(run(args))
+        .build()?;
+    // The panic still unwinds, so temp files and child processes are cleaned up as on any panic.
+    let ran =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(args))));
+    drop(runtime);
+    match ran {
+        Ok(result) => result,
+        // 141 is the shell's code for a SIGPIPE exit.
+        Err(payload) if agent && closed_stdout(&*payload) => std::process::exit(141),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// `println!`'s panic once the reader is gone; EPIPE is 32 on Linux and macOS.
+#[cfg(unix)]
+fn closed_stdout(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload.downcast_ref::<String>().map(String::as_str)
+        == Some("failed printing to stdout: Broken pipe (os error 32)")
 }
 
 #[cfg(unix)]

@@ -590,6 +590,11 @@ function forwardToDesktopBrowser<TCommand extends DesktopBrowserCommand>(
   return options.desktopBrowserBroker.request(command);
 }
 
+function requireTerminals({ terminals }: CommandDispatchOptions) {
+  if (!terminals) throw new Error("Terminals are unavailable");
+  return terminals;
+}
+
 async function dispatchSettledInternal(
   command: HostDaemonCommand,
   options: CommandDispatchOptions,
@@ -818,6 +823,12 @@ async function dispatchOnlineRpcInternal(
         throw new Error("Cloudroom Connect tunnel identity is unavailable");
       }
       return options.ensureConnectTunnelIdentity();
+    case "terminal.open":
+      return requireTerminals(options).open(command);
+    case "terminal.read":
+      return requireTerminals(options).read(command);
+    case "terminal.list":
+      return requireTerminals(options).list();
     case "host.list_files":
       return listHostFiles(command);
     case "host.list_paths":

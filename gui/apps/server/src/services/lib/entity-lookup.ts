@@ -227,7 +227,7 @@ export function requireReadyEnvironment(
   return { ...environment, path: environment.path, status: "ready" };
 }
 
-function resolveThreadEnvironment(
+export function resolveThreadEnvironment(
   db: DbConnection,
   thread: ThreadRow,
 ): ThreadEnvironmentLookup {

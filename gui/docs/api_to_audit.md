@@ -1205,6 +1205,15 @@ preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
 
+## Local MCP servers (`experimental_listLocalMcpServers`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+Lists the MCP servers Claude Code and Codex would start in some folders, with
+where each comes from. The Claude Code plugin blocks those a project or thread
+leaves out.
+
+**Audit before stabilizing.** It reads both CLIs' private config files. Decide
+whether each provider plugin should list its own servers instead.
+
 ## Process limit counters (`experimental_readProcessLimitCounters`, `experimental_describeProcessLimitHits`) (`@get-bb/plugin-sdk/provider-bridge`)
 
 **What it does.** Reads the bridge's Linux cgroup v2 `pids.events` and

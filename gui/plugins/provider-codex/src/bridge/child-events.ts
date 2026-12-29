@@ -55,6 +55,20 @@ const childToolCallSchema = z.object({
   arguments: z.unknown(),
 });
 
+/** A shared app-server also reports other chats' threads. This chat's are its own and its subagents'. */
+function isAnotherChats(session: CodexBridgeSession, params: unknown): boolean {
+  if (!session.connection?.pooled || !isRecord(params)) return false;
+  // Only thread/started carries a thread. It names the chat, so never a subagent's.
+  const started = isRecord(params.thread) ? params.thread.id : undefined;
+  const threadId = started ?? params.threadId;
+  return (
+    typeof threadId === "string" &&
+    threadId !== session.codexThreadId &&
+    (threadId === started ||
+      !session.translator.delegation.ownsThread(threadId))
+  );
+}
+
 function buildRuntimeEvent(
   method: string,
   params: unknown,
@@ -174,7 +188,7 @@ export function onChildNotification(
   rawParams: unknown,
 ): void {
   const session = getLiveSession(state, roomThreadId, serial);
-  if (!session) return;
+  if (!session || isAnotherChats(session, rawParams)) return;
 
   const execDeltas = trackBackgroundExecs(state, session, method, rawParams);
   const params = handleCodeModeWarning(session, method, rawParams);
@@ -210,6 +224,17 @@ export function onChildNotification(
     params.threadId === session.codexThreadId
   ) {
     session.gitWritableRoots = [];
+  }
+
+  if (
+    method === "thread/compacted" &&
+    session.projectDocsSource !== null &&
+    (session.codexThreadId === null ||
+      !isRecord(params) ||
+      typeof params.threadId !== "string" ||
+      params.threadId === session.codexThreadId)
+  ) {
+    session.needsProjectDocs = true;
   }
 
   const translated = session.translator.translateEvent(
@@ -278,6 +303,8 @@ export function onChildRequest(
     );
     return;
   }
+  // Left unanswered: only the chat it belongs to may answer it.
+  if (isAnotherChats(session, params)) return;
 
   if (method === "account/chatgptAuthTokens/refresh") {
     responder.error(

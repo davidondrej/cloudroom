@@ -229,6 +229,7 @@ export async function retryOnCodexError<T>(
 
 const providerOptionsSchema = z
   .object({
+    mcpAllow: z.array(z.string()).optional(),
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
     contextWindow: z.number().int().min(100_000).max(872_000).optional(),
@@ -248,6 +249,7 @@ export function decodeCodexOptions(
   return {
     sessionOptions: {
       ...options,
+      ...(parsed.mcpAllow !== undefined ? { mcpAllow: parsed.mcpAllow } : {}),
       ...(parsed.memoryEnabled !== undefined
         ? { memoryEnabled: parsed.memoryEnabled }
         : {}),
@@ -280,6 +282,7 @@ export function computeConstructionSignature(
     deepapiBaseUrl: options.envVars?.DEEPAPI_API_BASE_URL ?? null,
     cwd,
     reasoningLevel: options.reasoningLevel ?? null,
+    mcpAllow: options.mcpAllow ?? null,
     memoryEnabled: options.memoryEnabled ?? null,
     providerSubagentsEnabled: options.providerSubagentsEnabled ?? null,
     contextWindow: options.contextWindow ?? null,

@@ -1110,6 +1110,9 @@ fn agent(child: &Value, item: &mut Value) {
     if child["model"].is_string() {
         item["model"] = child["model"].clone();
     }
+    if let Some(reasoning) = child.get("reasoning") {
+        item["reasoningLevel"] = reasoning.clone();
+    }
 }
 
 /// A child's state in `thread list`: its sandbox's, or what this thread last heard of it. `archiving`: this thread
@@ -1827,9 +1830,10 @@ mod tests {
     fn a_child_of_its_own_names_its_harness_and_model() {
         let cases = [
             (
-                json!({"harness":"acp-hermes-agent","model":"x"}),
-                json!({"harness":"hermes","model":"x"}),
+                json!({"harness":"acp-hermes-agent","model":"x","reasoning":"high"}),
+                json!({"harness":"hermes","model":"x","reasoningLevel":"high"}),
             ),
+            (json!({"reasoning":null}), json!({"reasoningLevel":null})),
             (json!({"harness":"uncensored"}), json!({"harness":"pi"})),
             (
                 json!({"harness":"new-agent"}),

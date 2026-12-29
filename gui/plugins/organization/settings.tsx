@@ -61,7 +61,7 @@ function Leave({ name, busy, leave }: { name: string; busy: boolean; leave: () =
   );
 }
 
-function Section({ title, count, action, children }: { title: ReactNode; count?: number; action?: ReactNode; children: ReactNode }) {
+export function Section({ title, count, action, children }: { title: ReactNode; count?: number; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="flex min-w-0 flex-col gap-2">
       <header className="flex h-7 items-center gap-2">
@@ -157,7 +157,7 @@ const same = (repo: string) => (each: string) => each.toLowerCase() === repo.toL
 type Github = { login: string | null; repos: string[]; pushed?: Record<string, number> };
 /** The account's GitHub repos: the picker's list, GitHub's casing for a saved repo, and a reload once GitHub is connected. */
 type GithubRepos = { list: Github | null; named: (repo: string) => string; reload: () => void };
-const ago = (time: number) => {
+export const ago = (time: number) => {
   const minutes = Math.max(1, Math.round((Date.now() - time) / 60_000));
   return minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
 };

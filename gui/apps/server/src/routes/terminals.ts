@@ -1,85 +1,55 @@
 import {
+  type PublicApiSchema,
   publicApiRoutes,
   typedRoutes,
-  type PublicApiSchema,
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
 import { ApiError } from "../errors.js";
+import {
+  closeTerminal,
+  getTerminal,
+  listTerminals,
+  openTerminal,
+  readTerminal,
+  renameTerminal,
+  resizeTerminal,
+  restartTerminal,
+  typeInto,
+} from "../services/terminals/terminals.js";
 import type { AppDeps } from "../types.js";
 
 export function registerTerminalRoutes(app: Hono, deps: AppDeps): void {
-  const router = typedRoutes<PublicApiSchema>(app, {
+  const { terminals } = publicApiRoutes;
+  const { get, patch, post } = typedRoutes<PublicApiSchema>(app, {
     onValidationError: (message) =>
       new ApiError(400, "invalid_request", message),
   });
-  const endpoints = publicApiRoutes.terminals;
-  const service = deps.terminalSessions;
 
-  router.get(endpoints.list, (context, query) =>
-    context.json({ sessions: service.listTerminals({ query }) }),
+  get(terminals.list, (c, query) =>
+    c.json({ sessions: listTerminals(deps, query) }),
   );
-
-  router.post(endpoints.create, async (context, payload) =>
-    context.json(await service.createTerminal({ payload }), 201),
+  post(terminals.create, async (c, request) =>
+    c.json(await openTerminal(deps, request), 201),
   );
-
-  router.get(endpoints.get, (context) =>
-    context.json(
-      service.getTerminal({ terminalId: context.req.param("terminalId") }),
-    ),
+  get(terminals.get, (c) =>
+    c.json(getTerminal(deps, c.req.param("terminalId"))),
   );
-
-  router.patch(endpoints.update, (context, payload) =>
-    context.json(
-      service.renameTerminal({
-        payload,
-        terminalId: context.req.param("terminalId"),
-      }),
-    ),
+  patch(terminals.update, (c, { title }) =>
+    c.json(renameTerminal(deps, c.req.param("terminalId"), title)),
   );
-
-  router.post(endpoints.restart, async (context) =>
-    context.json(
-      await service.restartTerminal({
-        terminalId: context.req.param("terminalId"),
-      }),
-      201,
-    ),
+  post(terminals.restart, async (c) =>
+    c.json(await restartTerminal(deps, c.req.param("terminalId")), 201),
   );
-
-  router.post(endpoints.close, async (context, payload) =>
-    context.json(
-      await service.closeTerminal({
-        payload,
-        terminalId: context.req.param("terminalId"),
-      }),
-    ),
+  post(terminals.close, (c, request) =>
+    c.json(closeTerminal(deps, c.req.param("terminalId"), request)),
   );
-
-  router.post(endpoints.input, (context, payload) =>
-    context.json(
-      service.sendTerminalInput({
-        payload,
-        terminalId: context.req.param("terminalId"),
-      }),
-    ),
+  post(terminals.input, (c, { dataBase64 }) =>
+    c.json(typeInto(deps, c.req.param("terminalId"), dataBase64)),
   );
-
-  router.post(endpoints.resize, (context, payload) =>
-    context.json(
-      service.resizeTerminal({
-        payload,
-        terminalId: context.req.param("terminalId"),
-      }),
-    ),
+  post(terminals.resize, (c, size) =>
+    c.json(resizeTerminal(deps, c.req.param("terminalId"), size)),
   );
-
-  router.get(endpoints.output, async (context, query) =>
-    context.json(
-      await service.readTerminalOutput({
-        query,
-        terminalId: context.req.param("terminalId"),
-      }),
-    ),
+  get(terminals.output, async (c, query) =>
+    c.json(await readTerminal(deps, c.req.param("terminalId"), query)),
   );
 }

@@ -14,7 +14,6 @@ import type { MachineAuthService } from "./services/machine-auth.js";
 import type { AppVersionService } from "./services/system/app-version.js";
 import type { RoomAppManagedConfigReloader } from "./services/system/app-managed-config.js";
 import type { TelemetryService } from "./services/system/telemetry.js";
-import type { TerminalSessionLifecycle } from "./services/terminals/terminal-session-lifecycle.js";
 import type { LifecycleDedupers } from "./lifecycle-dedupers.js";
 import type { NotificationHub } from "./ws/hub.js";
 import type { WatchInterestCoordinator } from "./ws/watch-interests.js";
@@ -69,7 +68,6 @@ export interface AppDeps {
   aiServices: AiServiceRegistry;
   skillTreeRegistry: SkillTreeRegistry;
   telemetry: TelemetryService;
-  terminalSessions: TerminalSessionLifecycle;
   watchInterests: WatchInterestCoordinator;
   sharedPorts: HostSharedPortCoordinator;
   workspaceReadCaches: WorkspaceReadCaches;
@@ -107,4 +105,4 @@ export type WorkSessionDeps = Pick<
 export type LoggedWorkSessionDeps = WorkSessionDeps & Pick<AppDeps, "logger">;
 
 export type LoggedPendingInteractionWorkSessionDeps = WorkSessionDeps &
-  Pick<AppDeps, "logger" | "pendingInteractions" | "terminalSessions">;
+  Pick<AppDeps, "logger" | "pendingInteractions">;

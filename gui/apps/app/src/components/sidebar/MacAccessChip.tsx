@@ -11,7 +11,8 @@ import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
 import { appToast } from "@/components/ui/app-toast";
 import { useOnboardingOpen, usePopupSlot } from "@/lib/popups";
 import { useIsMutating } from "@tanstack/react-query";
-import { MAC_ACCESS_MUTATION_KEY, useCloudroomAccount, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
+import { MAC_ACCESS_MUTATION_KEY, useCloudroomAccount, useCommandWaiting, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
+import { useRouteState } from "@/hooks/useRouteState";
 
 export const MAC_ACCESS_LEVELS: { id: MacAccessLevel; label: string; description: string; icon: string; dot: string }[] = [
   { id: "off", label: "Off", description: `Cloud agents can't touch this ${COMPUTER}.`, icon: "Unavailable", dot: "bg-subtle-foreground/60" },
@@ -39,17 +40,18 @@ export function useMacAccessLevel() {
 
 export function MacAccessMenu({ open, onOpenChange }: { open?: boolean; onOpenChange?: (open: boolean) => void } = {}) {
   const { current, select, saving } = useMacAccessLevel();
+  const waiting = useCommandWaiting(useRouteState().threadId);
   return <DropdownMenu open={open} onOpenChange={onOpenChange}>
     <Tooltip>
       <TooltipTrigger asChild>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" className="h-6 gap-1.5 rounded-full bg-foreground/[0.06] pr-2.5 pl-2 text-xs font-normal text-muted-foreground hover:bg-foreground/10 hover:text-foreground data-[state=open]:bg-foreground/10 data-[state=open]:text-foreground" aria-label={`${MAC_ACCESS_TITLE}: ${current.label}`} disabled={saving}>
-            <span className={cn("size-1.5 shrink-0 rounded-full", current.dot)} aria-hidden />
+            <span className={cn("size-1.5 shrink-0 rounded-full", waiting ? "bg-attention" : current.dot)} aria-hidden />
             {current.label}
           </Button>
         </DropdownMenuTrigger>
       </TooltipTrigger>
-      <TooltipContent side="top">{MAC_ACCESS_TITLE}: {current.label}</TooltipContent>
+      <TooltipContent side="top">{MAC_ACCESS_TITLE}: {current.label}{waiting && `. A command waits for this thread's ${COMPUTER}.`}</TooltipContent>
     </Tooltip>
     <DropdownMenuContent side="top" align="end" sideOffset={6} mobileTitle={MAC_ACCESS_TITLE} className="w-72 p-1.5">
       <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">{MAC_ACCESS_TITLE}</DropdownMenuLabel>

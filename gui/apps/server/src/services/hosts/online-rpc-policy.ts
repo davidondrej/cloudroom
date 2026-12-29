@@ -34,6 +34,8 @@ const PASSIVE_BYPASS_TYPES: ReadonlySet<HostDaemonRpcCommand["type"]> = new Set(
     "environment.hook.cancel",
     "plugin.host.cancel",
     "plugin.host.dispose",
+    "terminal.list",
+    "terminal.read",
     "thread.stop",
     "thread.storage.delete",
   ],

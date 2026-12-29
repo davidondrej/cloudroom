@@ -82,6 +82,7 @@ export interface CommandRouterOptions {
   readonly resolveInteractiveRequest?: CommandDispatchOptions["resolveInteractiveRequest"];
   readonly pluginHostManager?: PluginHostManager;
   readonly ensureConnectTunnelIdentity?: CommandDispatchOptions["ensureConnectTunnelIdentity"];
+  readonly terminals?: CommandDispatchOptions["terminals"];
   readonly threadStorageRootPath: string;
   readonly logger: Pick<HostDaemonLogger, "debug" | "warn">;
 }
@@ -476,6 +477,7 @@ export class CommandRouter {
       emitEnvironmentHookProgress: this.options.emitEnvironmentHookProgress,
       resolveInteractiveRequest: this.options.resolveInteractiveRequest,
       ensureConnectTunnelIdentity: this.options.ensureConnectTunnelIdentity,
+      terminals: this.options.terminals,
       threadStorageRootPath: this.options.threadStorageRootPath,
       logger: this.options.logger,
     };

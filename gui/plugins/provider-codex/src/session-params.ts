@@ -25,6 +25,7 @@ import {
   resolveRealDirectory,
 } from "./git-writable-roots.js";
 import { mapRoomReasoningLevelToCodex } from "./models.js";
+import { codexProjectDirs } from "./project-docs.js";
 
 export { gitWritableRootsForWorkspace };
 
@@ -32,6 +33,8 @@ export type CodexSessionOptions = {
   model?: string;
   serviceTier?: ServiceTier;
   reasoningLevel?: ReasoningLevel;
+  /** The only configured MCP servers to load; absent means all. */
+  mcpAllow?: readonly string[];
   memoryEnabled?: boolean;
   providerSubagentsEnabled?: boolean;
   contextWindow?: number;
@@ -106,6 +109,7 @@ const IDENTITY_ENV_NAMES = [
   "ROOM_THREAD_STORAGE",
   "ROOM_PROJECT_ID",
   "ROOM_ENVIRONMENT_ID",
+  "ROOM_SERVER_URL",
 ] as const;
 
 // Codex.app bundled browser/CUA plugins depend on Codex.app's local host (#3770).
@@ -198,6 +202,88 @@ export function codexTempRoots(
     roots.add(configured);
   }
   return Array.from(roots);
+}
+
+// A repo's .codex/ settings (MCP servers, hooks, rules) run outside the sandbox. Codex's app-server trusts, and saves
+// trust for, any project folder a thread may write, so a saved "trusted" may be one Codex wrote itself. Outside Full
+// access, every folder from cwd up is untrusted, in each spelling Codex looks up (its own path first, so a saved
+// "trusted" on a parent can't win). It goes on the app-server's command line: Codex rebuilds project layers on MCP
+// reloads, logins and plugin installs from those flags, never from thread/start's config. Managed settings outrank
+// it, so the bridge refuses a thread when config/read still shows the folder trusted (codexProjectSettingsError).
+export function codexProjectTrustArgs(
+  cwd: string,
+  options: Pick<CodexSessionOptions, "permissionScope">,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (options.permissionScope !== "workspace") return [];
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const given = paths.resolve(cwd);
+  const keys = new Set<string>();
+  for (const start of [given, resolveRealDirectory(given) ?? given]) {
+    for (let dir = start; ; dir = paths.dirname(dir)) {
+      for (const key of codexTrustKeys(dir, platform)) keys.add(key);
+      if (paths.dirname(dir) === dir) break;
+    }
+  }
+  const table = Array.from(
+    keys,
+    (key) => `${tomlString(key)}={trust_level="untrusted"}`,
+  ).join(",");
+  return ["-c", `projects={${table}}`];
+}
+
+/** Why Codex would still load the folder's .codex/ settings outside the sandbox, from config/read with its layers. */
+export function codexProjectSettingsError(
+  cwd: string,
+  read: {
+    config?: {
+      projects?: Record<
+        string,
+        { trust_level?: string | null } | null | undefined
+      > | null;
+      project_root_markers?: readonly string[] | null;
+    } | null;
+    layers?:
+      | readonly {
+          name: { type: string };
+          disabledReason?: string | null;
+        }[]
+      | null;
+  } | null,
+): string | null {
+  const config = read?.config;
+  // Codex always returns config, with the flag's folders in its projects table. Without config there is nothing to check.
+  const trusted =
+    read?.layers?.some(
+      (layer) => layer.name.type === "project" && !layer.disabledReason,
+    ) === true ||
+    (config != null &&
+      codexProjectDirs(path.resolve(cwd), config.project_root_markers)
+        .flatMap((dir) => codexTrustKeys(dir))
+        .some((key) => config.projects?.[key]?.trust_level !== "untrusted"));
+  return trusted
+    ? "Codex trusts this folder in settings that Cloudroom can't override, such as your organization's managed Codex settings. Codex would then run the folder's .codex/ settings, like MCP servers, outside the sandbox. Use Full access in this folder, or remove that trust setting."
+    : null;
+}
+
+/** The keys Codex looks a folder's trust up by: its real path, then the given one. On Windows it tries each key
+ * lowercased (ASCII only) first, then any saved key that differs only in case. */
+export function codexTrustKeys(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const real = resolveRealDirectory(dir);
+  const keys = real === null || real === dir ? [dir] : [real, dir];
+  if (platform !== "win32") return keys;
+  return keys.flatMap((key) => [
+    key,
+    key.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase()),
+  ]);
+}
+
+// JSON's string escapes are TOML's, but TOML also needs DEL escaped.
+function tomlString(value: string): string {
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007F");
 }
 
 export function combineWorkspaceWriteRoots(
@@ -455,6 +541,19 @@ export function shareThreadIdentityWithMcpServers(
     }
   }
   return overrides;
+}
+
+/** Only names configured servers: Codex refuses an override for one it doesn't know. */
+export function disableMcpServersOutside(
+  allow: readonly string[] | undefined,
+  servers: object | null | undefined,
+): Record<string, boolean> {
+  if (!allow) return {};
+  return Object.fromEntries(
+    Object.keys(servers ?? {})
+      .filter((name) => /^[\w-]+$/u.test(name) && !allow.includes(name))
+      .map((name) => [`mcp_servers.${name}.enabled`, false]),
+  );
 }
 
 // Build a workspace permission profile denying Cloudroom's private credential files (#2191, #3947, #4449).

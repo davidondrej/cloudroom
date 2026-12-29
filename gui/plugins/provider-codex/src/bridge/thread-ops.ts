@@ -233,6 +233,11 @@ async function handleSkillsConfigure(
     ) {
       continue;
     }
+    if (session.connection.pooled) {
+      session.rebuildBeforeNextTurnReason =
+        "Skill roots changed; the Codex session will reconnect cleanly.";
+      continue;
+    }
     updates.push(
       session.connection.request({
         method: "skills/extraRoots/set",

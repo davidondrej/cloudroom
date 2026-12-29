@@ -364,25 +364,50 @@ export function SmartSearchSettingsSection() {
  *  is the same on every computer. Hidden while signed out, before the website offers it, or when this computer uses its
  *  own DeepAPI setup. */
 export function DeepapiSettingsSection() {
-  const enabled = useCloudroomAccount().data?.deepapi?.enabled;
+  const account = useCloudroomAccount().data;
   const save = useSetDeepapi();
-  if (enabled === undefined) return null;
+  if (!account?.deepapi) return null;
+  const { enabled, capPercent } = account.deepapi;
+  // The website's rule (DAILY_CAP_MIN_PLAN in web/lib/deepapi.ts): Free counts as 25,000 credits.
+  const plan = account.planUsage && Math.max(account.planUsage.creditsLimit, 25_000);
+  const caps = [...new Set([10, 25, 50, capPercent || 10])].sort((a, b) => a - b).map((percent) => ({
+    value: String(percent),
+    label: plan
+      ? `${Math.floor((plan * percent) / 100).toLocaleString("en-US")} credits (${percent}%)`
+      : `${percent}% of your plan`,
+  }));
   return (
     <SettingsSection
       title="DeepAPI"
       description="Your agents search the web, research, and scrape pages with DeepAPI. No DeepAPI account needed."
     >
-      <SettingsWithControl
-        label="Pay with Cloud Credits"
-        description="Turn off to block DeepAPI spending across all your threads and clear your DeepAPI answers."
-      >
-        <Switch
-          aria-label="Pay with Cloud Credits"
-          checked={enabled}
-          disabled={save.isPending}
-          onCheckedChange={(next) => save.mutate(next)}
-        />
-      </SettingsWithControl>
+      <div className="space-y-4">
+        <SettingsWithControl
+          label="Pay with Cloud Credits"
+          description="Turn off to block DeepAPI spending across all your threads and clear your DeepAPI answers."
+        >
+          <Switch
+            aria-label="Pay with Cloud Credits"
+            checked={enabled}
+            disabled={save.isPending}
+            onCheckedChange={(next) => save.mutate({ enabled: next })}
+          />
+        </SettingsWithControl>
+        {enabled && capPercent !== undefined && (
+          <SettingsWithControl
+            label="Daily limit"
+            description="DeepAPI stops for the day once it uses this much of your plan's monthly credits. Starts again at midnight UTC."
+          >
+            <SettingsDropdown
+              label="Daily limit"
+              options={[...caps, { value: "0", label: "No limit" }]}
+              selected={String(capPercent)}
+              disabled={save.isPending}
+              onSelect={(next) => save.mutate({ capPercent: Number(next) })}
+            />
+          </SettingsWithControl>
+        )}
+      </div>
     </SettingsSection>
   );
 }

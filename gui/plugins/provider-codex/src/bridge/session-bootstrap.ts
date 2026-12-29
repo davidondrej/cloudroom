@@ -1,10 +1,15 @@
-import { open } from "node:fs/promises";
+import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { open, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { prepareCodexGuard } from "@cloudroom/plugin-sdk/internal/command-guard";
 import {
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
   experimental_compareVersions as compareVersions,
   experimental_findCliExecutable as findCliExecutable,
+  experimental_isProviderBridgeRecording as isProviderBridgeRecording,
   experimental_readProcessLimitCounters as readProcessLimitCounters,
   experimental_versionFrom as versionFrom,
   isRecord,
@@ -14,10 +19,14 @@ import {
   type ProviderPostInitializeRequest,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import { resolveCodexHome } from "../codex-home.js";
 import type { ThreadResumeParams } from "../generated/codex-app-server/schema/v2/ThreadResumeParams.js";
 import { prepareSessionWorkspaceConfig } from "../git-root-staging.js";
 import {
   codexManagedPolicyError,
+  codexProjectSettingsError,
+  codexProjectTrustArgs,
+  disableMcpServersOutside,
   keepShellEnvironmentSetKeys,
   resolveCodexInstructionOverrides,
   shareThreadIdentityWithMcpServers,
@@ -30,6 +39,7 @@ import {
 } from "../session-params.js";
 import { createCodexEventTranslator } from "../translator.js";
 import {
+  connectPooledAppServer,
   createCodexAppServerConnection,
   type CodexAppServerConnection,
   type CodexAppServerExitInfo,
@@ -44,8 +54,10 @@ import {
 import {
   ACTIVE_WRITER_RE,
   ACTIVE_WRITER_RETRY_DELAYS_MS,
+  APP_SERVER_COMMAND_ENV,
   buildAppServerEnv,
   CHILD_REQUEST_TIMEOUT_MS,
+  CLOUDROOM_ACCESS_TOKEN_ENV,
   computeConstructionSignature,
   decodeCodexOptions,
   ignoredResultSchema,
@@ -115,6 +127,19 @@ const configReadResultSchema = z
       .object({
         model: z.string().nullish().catch(null),
         features: z.object({ hooks: z.boolean().optional() }).nullish(),
+        project_root_markers: z.array(z.string()).nullish().catch(null),
+        project_doc_fallback_filenames: z
+          .array(z.string())
+          .nullish()
+          .catch(null),
+        project_doc_max_bytes: z.number().int().min(0).nullish().catch(null),
+        projects: z
+          .record(
+            z.string(),
+            z.object({ trust_level: z.string().nullish() }).nullish(),
+          )
+          .nullish()
+          .catch(null),
         shell_environment_policy: z
           .object({
             include_only: z.array(z.string()).nullish(),
@@ -136,6 +161,15 @@ const configReadResultSchema = z
           .catch(null),
       })
       .optional(),
+    layers: z
+      .array(
+        z.object({
+          name: z.object({ type: z.string() }),
+          disabledReason: z.string().nullish(),
+        }),
+      )
+      .nullish()
+      .catch(null),
   })
   .passthrough();
 
@@ -185,12 +219,15 @@ export interface ConstructSessionArgs {
   instructionMode: "append" | "replace";
   dynamicTools?: DynamicTool[];
   request: SessionConstructionRequest;
+  needsProjectDocs?: boolean;
 }
 
 export interface ConstructedSession {
   session: CodexBridgeSession;
   codexThreadId: string;
 }
+
+const POOL_LEAVE_TIMEOUT_MS = 2_000;
 
 export class CodexSessionReleasedError extends Error {
   constructor(cause: unknown) {
@@ -199,8 +236,44 @@ export class CodexSessionReleasedError extends Error {
   }
 }
 
+/** The host's shared app-server, only for chats whose own one would start the same way. Null: start an own one. */
+async function joinPooledAppServer(
+  state: CodexBridgeState,
+  threadEnv: Readonly<Record<string, string>> | undefined,
+): Promise<ChildProcess | null> {
+  const { ROOM_CODEX_POOL_URL: url, ROOM_CODEX_POOL_TOKEN: token } =
+    process.env;
+  if (
+    !url ||
+    !token ||
+    process.env[APP_SERVER_COMMAND_ENV] ||
+    isProviderBridgeRecording()
+  )
+    return null;
+  const launch = resolveAppServerLaunch();
+  const env = buildAppServerEnv();
+  const authFile = join(
+    resolveCodexHome(env.HOME || homedir(), env),
+    "auth.json",
+  );
+  const sameStart = [
+    launch,
+    await stat(launch.command)
+      .then((file) => file.mtimeMs)
+      .catch(() => 0),
+    threadEnv?.[CLOUDROOM_ACCESS_TOKEN_ENV] ??
+      (await readFile(authFile, "utf8").catch(() => null)),
+    threadEnv?.ROOM_SERVER_URL,
+    Object.entries(env).sort(),
+    state.configuredSkillExtraRoots ?? [],
+  ];
+  const key = createHash("sha256").update(JSON.stringify(sameStart));
+  return connectPooledAppServer(`${url}/${key.digest("hex")}`, token);
+}
+
 export function spawnChildConnection(callbacks: {
   recordThreadId: string | null;
+  pooledChild?: ChildProcess | null;
   onNotification: (method: string, params: unknown) => void;
   onRequest: (
     method: string,
@@ -209,8 +282,10 @@ export function spawnChildConnection(callbacks: {
   ) => void;
   onExit: (info: CodexAppServerExitInfo) => void;
   threadEnv?: Readonly<Record<string, string>> | undefined;
+  /** Appended to the launch args, e.g. the project trust flags. */
+  extraArgs?: readonly string[];
 }): CodexAppServerConnection {
-  const { threadEnv, ...connectionCallbacks } = callbacks;
+  const { threadEnv, extraArgs = [], ...connectionCallbacks } = callbacks;
   const launch = resolveAppServerLaunch();
   // Propagate thread identity tags so Stop and stale-writer cleanup find orphaned Codex processes (#607, #1717).
   const identityTags: Record<string, string> = {};
@@ -220,7 +295,7 @@ export function spawnChildConnection(callbacks: {
   }
   return createCodexAppServerConnection({
     command: launch.command,
-    args: launch.args,
+    args: [...launch.args, ...extraArgs],
     cwd: process.cwd(),
     env: { ...buildAppServerEnv(), ...identityTags },
     ...connectionCallbacks,
@@ -369,17 +444,23 @@ async function readAndValidateCodexSettings(
 }> {
   const commandGuardEnabled =
     args.options.providerOptions?.commandGuardEnabled !== false;
+  const workspace = sessionOptions.permissionScope === "workspace";
   const readResult = await connection
     .request({
       method: "config/read",
-      params: { cwd: args.cwd, includeLayers: false },
+      params: { cwd: args.cwd, includeLayers: workspace },
       resultSchema: configReadResultSchema,
       timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
     })
     .catch((err: unknown) => {
-      if (commandGuardEnabled) throw err;
+      if (commandGuardEnabled || workspace) throw err;
       return null;
     });
+
+  if (workspace) {
+    const settingsError = codexProjectSettingsError(args.cwd, readResult);
+    if (settingsError !== null) throw new Error(settingsError);
+  }
 
   if (commandGuardEnabled && readResult?.config?.features?.hooks === false) {
     throw new Error(
@@ -414,6 +495,7 @@ async function readAndValidateCodexSettings(
       codexCommand: findCliExecutable("codex", process.env) ?? "codex",
       cwd: args.cwd,
       env: buildAppServerEnv(),
+      extraArgs: codexProjectTrustArgs(args.cwd, sessionOptions),
     });
     if (linuxErr !== null) throw new Error(linuxErr);
   }
@@ -468,6 +550,10 @@ function buildThreadOpenRpc(args: {
         workspace.config ?? {},
         args.configData?.mcp_servers,
       ),
+      ...disableMcpServersOutside(
+        sessionOptions.mcpAllow,
+        args.configData?.mcp_servers,
+      ),
       ...(args.commandGuardEnabled
         ? prepareCodexGuard(state.commandGuardDir())
         : {}),
@@ -513,6 +599,38 @@ function buildThreadOpenRpc(args: {
   };
 }
 
+/** A shared app-server outlives this chat, so end its subagents there and, on release, its own thread too. */
+export async function leavePooledThreads(
+  session: CodexBridgeSession,
+  release: boolean,
+): Promise<void> {
+  const { codexThreadId, connection } = session;
+  if (!connection?.pooled) return;
+  const send = (method: string, params: object) =>
+    connection
+      .request({
+        method,
+        params,
+        resultSchema: ignoredResultSchema,
+        timeoutMs: POOL_LEAVE_TIMEOUT_MS,
+      })
+      .catch(() => undefined);
+  const threads = session.translator.delegation.listActiveThreads();
+  if (release && codexThreadId !== null)
+    threads.push({
+      threadId: codexThreadId,
+      turnIds: [...session.openCodexTurnIds],
+    });
+  await Promise.all(
+    threads.map(async ({ threadId, turnIds }) => {
+      await Promise.all(
+        turnIds.map((turnId) => send("turn/interrupt", { threadId, turnId })),
+      );
+      await send("thread/unsubscribe", { threadId });
+    }),
+  );
+}
+
 export function releaseSession(
   state: CodexBridgeState,
   session: CodexBridgeSession,
@@ -527,6 +645,10 @@ export function releaseSession(
     "stopped",
     "Cloudroom ended this Codex session, which stopped the command.",
   );
+
+  const { connection } = session;
+  // Before the rows below are closed, which forgets the subagents.
+  const left = connection?.pooled ? leavePooledThreads(session, true) : null;
 
   // Close open subagent rows when their owning app-server terminates (#4194).
   if (session.codexThreadId !== null) {
@@ -545,7 +667,10 @@ export function releaseSession(
 
   const priorExit = session.previousChildExit;
   session.previousChildExit = null;
-  const currentExit = session.connection?.kill() ?? Promise.resolve();
+  const currentExit =
+    left?.then(() => connection?.kill()) ??
+    connection?.kill() ??
+    Promise.resolve();
   session.connection = null;
 
   const done =
@@ -598,6 +723,7 @@ async function createAndRegisterSession(
       decoded.sessionOptions,
     ),
     awaitingReplayedUsage: args.request.kind !== "start",
+    needsProjectDocs: args.needsProjectDocs ?? args.request.kind === "start",
   });
   state.sessions.set(args.threadId, session);
 
@@ -711,9 +837,17 @@ export async function constructThreadSession(
 
   try {
     const limitsAtStart = readProcessLimitCounters();
+    const threadEnv = decoded.sessionOptions.envVars;
+    const extraArgs = codexProjectTrustArgs(args.cwd, decoded.sessionOptions);
     const connection = spawnChildConnection({
       recordThreadId: args.threadId,
-      threadEnv: decoded.sessionOptions.envVars,
+      // Workspace-scoped threads pass per-cwd `-c projects=...untrusted` flags, so keep a dedicated process.
+      pooledChild:
+        extraArgs.length > 0
+          ? null
+          : await joinPooledAppServer(state, threadEnv),
+      threadEnv,
+      extraArgs,
       onNotification: (method, params) =>
         onChildNotification(
           state,
@@ -722,7 +856,9 @@ export async function constructThreadSession(
           method,
           params,
         ),
-      onRequest: (method, params, responder) =>
+      onRequest: (method, params, responder) => {
+        // While this chat leaves a shared app-server, another chat may be asking.
+        if (session.closing && connection.pooled) return;
         onChildRequest(
           state,
           args.threadId,
@@ -730,12 +866,14 @@ export async function constructThreadSession(
           method,
           params,
           responder,
-        ),
+        );
+      },
       onExit: (info) =>
         onChildExit(state, args.threadId, session.serial, info, limitsAtStart),
     });
     spawned = connection;
     session.connection = connection;
+    if (session.closing) throw new Error("codex session was released");
     markStep("initialize");
 
     const codexVersion = await initializeChild(
@@ -762,6 +900,13 @@ export async function constructThreadSession(
         args,
         decoded.sessionOptions,
       );
+    session.projectDocsSource =
+      decoded.sessionOptions.permissionScope === "workspace"
+        ? {
+            settings: configData,
+            dataDir: decoded.sessionOptions.envVars?.ROOM_DATA_DIR,
+          }
+        : null;
     const openRpc = buildThreadOpenRpc({
       state,
       construct: args,
@@ -848,6 +993,8 @@ export function registerResumableSession(
       constructionSignature: prior.constructionSignature,
       awaitingReplayedUsage: true,
       identityAnnounced: prior.identityAnnounced,
+      needsProjectDocs: prior.needsProjectDocs,
+      projectDocsSource: prior.projectDocsSource,
     }),
   );
 }
@@ -874,6 +1021,7 @@ export async function rebuildThreadSession(
         ? { dynamicTools: session.construction.dynamicTools }
         : {}),
       request: { kind: "resume", providerThreadId: session.codexThreadId },
+      needsProjectDocs: session.needsProjectDocs,
     });
   } catch (err) {
     if (!(err instanceof CodexSessionReleasedError)) {

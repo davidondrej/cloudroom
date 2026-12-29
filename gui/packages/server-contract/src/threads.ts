@@ -8,6 +8,7 @@ import {
   FILE_LIST_QUERY_MAX_LENGTH,
   hostSchema,
   jsonValueSchema,
+  mcpScopeSchema,
   neverStopBridgeSchema,
   neverStopSwitchInputSchema,
   type PendingInteraction,
@@ -212,6 +213,8 @@ export const createThreadRequestSchema = z
      */
     cloudSecrets: text.max(13_000).optional(),
     cloudAllowMac: onlyTrue,
+    /** Per-thread MCP allowlist override (`all`, `none`, or `selected`). Omitted inherits the project's setting. */
+    mcpConfig: mcpScopeSchema.nullable().optional(),
     providerId: optionalText,
     origin: threadCreateOriginSchema,
     ...pluginOrigin,

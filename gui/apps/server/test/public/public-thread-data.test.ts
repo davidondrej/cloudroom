@@ -48,6 +48,7 @@ import { renderTemplate } from "@cloudroom/templates";
 import { z } from "zod";
 import { describe, expect, it, vi } from "vitest";
 import { asleepSince } from "../../src/services/cloudroom/cloud-sync.js";
+import * as teleportLocal from "../../src/services/cloudroom/teleport-local.js";
 import {
   projectFollowUp,
   retractStillQueuedPrompts,
@@ -4595,6 +4596,41 @@ describe("public thread data routes", () => {
         "nosniff",
       );
       expect(await fileResponse.text()).toBe(html);
+    });
+  });
+
+  it("previews Cloud HTML via files/raw without a Local environment and keeps the preview limits", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness);
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud", environmentId: null })
+        .where(eq(threads.id, thread.id))
+        .run();
+      const path = "/code/project/report.html";
+      const url = `/api/v1/threads/${thread.id}/files/raw?path=${encodeURIComponent(path)}`;
+      const html = "<h1>Cloud report</h1>";
+      const read = vi.spyOn(teleportLocal, "cloudFile");
+      try {
+        read.mockResolvedValueOnce(Buffer.from(html));
+        const response = await harness.app.request(url);
+        expect(response.status).toBe(200);
+        expect(read).toHaveBeenCalledWith(harness.deps, thread.id, path);
+        expect(await response.text()).toBe(html);
+        expect(Object.fromEntries(response.headers)).toMatchObject({
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": "sandbox allow-scripts",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+
+        read.mockResolvedValueOnce(Buffer.alloc(5 * 1024 * 1024 + 1));
+        expect((await harness.app.request(url)).status).toBe(413);
+        read.mockResolvedValueOnce(Buffer.from([0xff]));
+        expect((await harness.app.request(url)).status).toBe(415);
+      } finally {
+        read.mockRestore();
+      }
     });
   });
 

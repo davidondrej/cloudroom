@@ -1044,6 +1044,73 @@ fn line_hint(lower: &str) -> Option<&'static str> {
     None
 }
 
+/// Words Hermes puts in its last message when a turn fails (its agent/turn_failure_copy.py), and the reason we count.
+/// Local has the same list: HERMES_FAILURE_REASONS in gui/packages/provider-bridge-acp/src/dialect.ts.
+const FAILURE_REASONS: &[(&str, &str)] = &[
+    ("so the model can't be reached", "login"),
+    ("Billing or credits exhausted", "billing"),
+    ("rate-limited every one of", "rate_limit"),
+    ("is rate-limiting requests right now", "rate_limit"),
+    ("reported it was overloaded on all", "overloaded"),
+    ("returned a server error on all", "server_error"),
+    ("didn't respond in time on any of", "timeout"),
+    ("didn't answer after", "no_answer"),
+    ("' isn't available on ", "model_unavailable"),
+    ("rejected this request as malformed", "malformed_request"),
+    ("rejected this request as too large", "context_too_large"),
+    ("has grown too large to send", "context_too_large"),
+    ("has grown too long for", "context_too_large"),
+    ("is too long for", "context_too_large"),
+    ("hit its output length limit", "output_limit"),
+    ("safety filter refused this request", "safety_filter"),
+    ("refused this request because of a policy", "account_policy"),
+    ("doesn't serve requests from the region", "region_blocked"),
+    (
+        "blocked the request before it reached the model",
+        "firewall",
+    ),
+    ("sent back an empty or broken reply", "empty_reply"),
+    (
+        "rejected the request and retrying won't help",
+        "request_rejected",
+    ),
+    ("Hermes hit an internal error", "hermes_error"),
+    ("Hermes hit repeated errors", "hermes_error"),
+];
+
+/// Hermes answers every failed turn with "Internal error". Names the reason with a fixed code and the provider's HTTP
+/// status. It goes to our stats, so it never holds Hermes's own words: those are already in the chat.
+pub(super) fn turn_error(details: &str, reply: &str) -> String {
+    let failed = "Hermes failed the turn";
+    if !details.contains("admitted_turn_failed") {
+        let details = details.to_ascii_lowercase().replace(' ', "_");
+        let code = [
+            "model_resolution_failed",
+            "acp_content_invalid",
+            "storage_unavailable",
+            "gateway_draining",
+            "gateway_disconnected",
+        ]
+        .into_iter()
+        .find(|code| details.contains(code));
+        return format!("{failed}: Internal error ({}).", code.unwrap_or("other"));
+    }
+    if reply.trim().is_empty() {
+        return format!("{failed} and gave no reason (no_message).");
+    }
+    let code = FAILURE_REASONS
+        .iter()
+        .find(|(words, _)| reply.contains(words))
+        .map_or("unrecognized", |(_, code)| code);
+    let status = reply
+        .split_once(": HTTP ")
+        .and_then(|(_, rest)| rest.get(..3))
+        .filter(|status| status.bytes().all(|b| b.is_ascii_digit()))
+        .map(|status| format!(", HTTP {status}"))
+        .unwrap_or_default();
+    format!("{failed} ({code}{status}). See its message above.")
+}
+
 /// Maps known Hermes stderr lines to fixed, actionable messages. Never returns raw stderr.
 fn stderr_hint(stderr: &str) -> Option<&'static str> {
     let tail: Vec<&str> = stderr

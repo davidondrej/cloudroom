@@ -1314,6 +1314,11 @@
     animation-delay: calc((var(--r) + var(--c)) * 150ms);
   }
 
+  /* No internet: the Wi-Fi icon's arcs light up from the dot outward, like the one in the Mac's menu bar. */
+  .wifi-search > path {
+    animation: wifi-search 1.5s ease-in-out infinite;
+  }
+
   /*
    * Per-harness "Working..." icon and Cloudroom's grid, taking turns in one
    * box. A strip of 28px frames, shown at 14px, slides through once (40% of the
@@ -1740,6 +1745,19 @@
   100% {
     opacity: 0;
     transform: scale(0.82);
+  }
+}
+
+@keyframes wifi-search {
+  0%,
+  10%,
+  90%,
+  100% {
+    opacity: 1;
+  }
+  35%,
+  65% {
+    opacity: 0.25;
   }
 }
 

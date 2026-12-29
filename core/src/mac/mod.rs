@@ -34,7 +34,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -105,6 +105,9 @@ pub struct Run {
     /// `mac computer-use status` or `setup --browser` (distinguished for computer-pick labels).
     #[serde(default)]
     browser_setup: bool,
+    /// Set once the computer takes the command (`away::show_wait`).
+    #[serde(skip)]
+    taken: Notify,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
 /// temp folder holding a copy over 16 MiB (`staged`), whose SHA-256 is the job's input. The helper places only that
@@ -1273,6 +1276,9 @@ async fn dispatch_job(
         let gave_up = {
             let mut jobs = mac.jobs.lock().unwrap();
             let job = jobs.get(&id).ok_or_else(|| refused(m, started))?;
+            if job.acked {
+                run.taken.notify_one();
+            }
             if let Some(result) = &job.result {
                 cancel.armed = false;
                 let mut result = result.clone();
@@ -1332,7 +1338,10 @@ async fn local_run(
         ));
     };
     let attempt = || run_on_mac(&m, peer, &run, &stdin, started);
-    away::settle(&m, peer, started, attempt).await
+    tokio::select! {
+        done = away::settle(&m, peer, started, attempt) => done,
+        never = away::show_wait(&m, peer, &run.taken) => never,
+    }
 }
 
 async fn run_on_mac(

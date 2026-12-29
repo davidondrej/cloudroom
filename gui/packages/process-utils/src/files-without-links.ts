@@ -532,13 +532,25 @@ export async function openFileWithoutLinks(
   root: string,
   relative: string,
 ): Promise<OpenWithoutLinksResult> {
+  const result = await openFileOrLinkWithoutLinks(root, relative);
+  return "link" in result ? { skipped: "link" } : result;
+}
+
+/** Like `openFileWithoutLinks`, but a link at the end of the path gives its own text instead, read in its folder once
+ *  that folder was reached with no link: for an archive that carries links as links. Off Linux that read goes by path
+ *  after the check, as in "mirror", so a folder swapped in between can show another link's text, never a file's. */
+export async function openFileOrLinkWithoutLinks(
+  root: string,
+  relative: string,
+): Promise<OpenWithoutLinksResult | { link: string }> {
   const parts = partsOf(relative);
   if (parts === null) return { skipped: "outside" };
-  return orSkip<OpenWithoutLinksResult>(
+  return orSkip<OpenWithoutLinksResult | { link: string }>(
     async () => {
       const source = await openSource(root, parts);
       if (source.kind === "file") return { handle: source.handle };
-      return { skipped: source.kind === "folder" ? "folder" : "link" };
+      if (source.kind === "link") return { link: source.text };
+      return { skipped: "folder" };
     },
     (reason) => ({ skipped: reason }),
   );

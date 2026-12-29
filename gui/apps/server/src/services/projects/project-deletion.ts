@@ -24,12 +24,12 @@ import {
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { deferAfterResponse } from "../lib/response-deferral.js";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
+import { endTerminals } from "../terminals/terminals.js";
 import { cancelAbandonedProviderCreations } from "../threads/thread-environment-providers.js";
 import { requestThreadStorageDeletion } from "../threads/thread-lifecycle.js";
 import { deleteProjectAttachments } from "./attachments.js";
 
-type DeletionDeps = LoggedPendingInteractionWorkSessionDeps &
-  Pick<AppDeps, "terminalSessions">;
+type DeletionDeps = LoggedPendingInteractionWorkSessionDeps;
 
 interface ThreadSummary {
   deletedAt: number | null;
@@ -147,9 +147,7 @@ class ProjectTeardownCoordinator {
         }
       }
       cancelAbandonedProviderCreations(this.deps, item.id);
-      this.deps.terminalSessions.closeDeletedThreadTerminals({
-        threadId: item.id,
-      });
+      endTerminals(this.deps, { threadId: item.id }, "thread-deleted");
     }
     this.scheduleStorageRemovals(lingering, byId);
 

@@ -30,6 +30,7 @@ import {
   hostDaemonOnlineRpcResultSchemaByType,
   hostDaemonRpcCommandSchema,
   hostDaemonRpcCommandTypeSchema,
+  hostDaemonTerminalOutputChunkSchema,
   workspaceContextSchema,
 } from "./commands.js";
 import { desktopBrowserChangedSchema } from "./desktop-tabs.js";
@@ -259,11 +260,6 @@ export type HostDaemonOnlineRpcResponseMessage = z.infer<
   typeof hostDaemonOnlineRpcResponseMessageSchema
 >;
 
-export const hostDaemonTerminalOutputChunkSchema = z.strictObject({
-  seq: count,
-  dataBase64: terminalDataBase64Schema,
-});
-
 export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
   message("machine-environment.replace", { environment: machineEnvironment }),
   message("machine.shutdown", {}),
@@ -277,49 +273,6 @@ export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
   }),
   watchSet.extend({ type: z.literal("watch-set.replace") }),
   connectShares.extend({ type: z.literal("connect-shares.replace") }),
-  message("terminal.open", {
-    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
-    ...request,
-    ...terminal,
-    threadId: nonEmpty.optional(),
-    projectId: nonEmpty.optional(),
-    threadStoragePath: nonEmpty.optional(),
-    target: z.discriminatedUnion("kind", [
-      z.strictObject({
-        kind: z.literal("workspace"),
-        ...environment,
-        workspaceContext: workspaceContextSchema,
-      }),
-      z.strictObject({
-        kind: z.literal("host_path"),
-        cwd: nonEmpty.nullable(),
-      }),
-      z.strictObject({
-        kind: z.literal("cloud"),
-        url: z.url(),
-        token: nonEmpty,
-        gateToken: nonEmpty.optional(),
-        session: nonEmpty.nullable(),
-      }),
-    ]),
-    ...terminalSize,
-    start: z
-      .discriminatedUnion("mode", [
-        z.strictObject({ mode: z.literal("shell") }),
-        z.strictObject({ mode: z.literal("command"), command: nonEmpty }),
-        z.strictObject({
-          mode: z.literal("argv"),
-          argv: z.array(text.max(10_000)).min(1).max(256),
-        }),
-      ])
-      .default({ mode: "shell" }),
-  }),
-  message("terminal.attach", {
-    ...request,
-    ...terminal,
-    sinceSeq: count,
-    tailBytes: positive.max(4 * 1024 * 1024),
-  }),
   message("terminal.input", {
     ...terminal,
     dataBase64: terminalDataBase64Schema,
@@ -397,35 +350,14 @@ export const hostDaemonDaemonWsMessageSchema = z.union([
     payload: jsonValueSchema,
   }),
   hookProgress,
-  message("terminal.opened", {
-    ...request,
-    ...terminal,
-    shell: nonEmpty,
-    title: nonEmpty,
-    initialCwd: nonEmpty,
-    ...terminalSize,
-  }),
   message("terminal.output", {
     ...terminal,
     chunk: hostDaemonTerminalOutputChunkSchema,
-  }),
-  message("terminal.replay", {
-    ...request,
-    ...terminal,
-    chunks: z.array(hostDaemonTerminalOutputChunkSchema),
-    replayStartSeq: count,
-    nextSeq: count,
   }),
   message("terminal.exited", {
     ...terminal,
     exitCode: num.int().nullable(),
     closeReason: terminalSessionCloseReasonSchema,
-  }),
-  message("terminal.error", {
-    ...request,
-    ...terminal,
-    code: nonEmpty,
-    message: nonEmpty,
   }),
   hostDaemonOnlineRpcResponseMessageSchema,
 ]);

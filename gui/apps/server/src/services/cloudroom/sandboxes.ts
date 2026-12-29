@@ -255,8 +255,8 @@ export function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
-/** The switch in Settings → General → DeepAPI (ADR 20261115-235507). */
-export type DeepapiState = { enabled: boolean };
+/** The switch in Settings → General → DeepAPI (ADR 20261115-235507), and its daily cap in percent of the plan. */
+export type DeepapiState = { enabled: boolean; capPercent?: number };
 const USAGE_LIMIT = "cloud_usage_limit";
 const AGENT_LIMIT = "cloud_agent_limit";
 /** A plan's new Cloud threads per hour or per 24 hours are used up (website ADR 20261124-183700): it frees up by itself. */
@@ -1552,9 +1552,9 @@ export class SandboxDirectory {
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
   /** Confirmed website `secrets` answers kept per live sandbox `(origin, token)`, matching the Mac helpers
-   *  (core/src/helper/jobs.rs `limited`). A sandbox's keys, Cloud environment and Mac access never change without a
-   *  fresh wake and token. Unconfirmed answers and failures are never kept. */
-  private readonly confirmedReach = new Map<string, { key: string; value: SecretsAnswer }>();
+   *  (core/src/helper/jobs.rs `limited`). A sandbox's keys and Cloud environment never change without a fresh wake and
+   *  token. Its Mac access can: `recheckReach`. Unconfirmed answers and failures are never kept. */
+  private readonly confirmedReach = new Map<string, { key: string; value: SecretsAnswer; recheck?: true }>();
   private readonly secretsInFlight = new Map<
     string,
     {
@@ -2318,6 +2318,11 @@ export class SandboxDirectory {
     const saved = this.confirmedReach.get(thread);
     return saved && saved.key === this.liveCoreKey(thread) ? saved.value.environment : undefined;
   }
+  /** The account's Cloud threads changed: a teammate typing in one takes its Mac access away mid-wake (web/lib/org-guests.ts).
+   *  The next question about each sandbox asks the website again. */
+  recheckReach(): void {
+    for (const saved of this.confirmedReach.values()) saved.recheck = true;
+  }
   /** Drops cached reach for a sandbox after its permissions changed (locally or from another device). */
   invalidateReach(thread: string): void {
     this.confirmedReach.delete(thread);
@@ -2371,7 +2376,7 @@ export class SandboxDirectory {
     const liveKey = this.liveCoreKey(thread);
     if (liveKey) {
       const cached = this.confirmedReach.get(thread);
-      if (cached && cached.key === liveKey) return cached.value;
+      if (cached && cached.key === liveKey && !cached.recheck) return cached.value;
     }
     const running = this.secretsInFlight.get(thread);
     if (running?.key === liveKey) return running.promise;
@@ -2800,6 +2805,7 @@ export class SandboxDirectory {
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
   async threads(since: string | null, options?: { pinnedOnly?: boolean; openOnly?: boolean }): Promise<ThreadPage> {
+    this.recheckReach(); // Its signal may have been missed.
     const page = threadPageSchema.parse(await this.call({
       action: "threads",
       ...(since ? { since } : {}),
@@ -3035,6 +3041,11 @@ export class SandboxDirectory {
   /** Organizations live on the website (docs/scopes/organizations.md); the Organization plugin's requests pass through. */
   async org(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "org");
+  }
+
+  /** Sharing, copying and removing a team API key. Only routes.ts `team-key`, behind the user's click, calls this. */
+  async teamKey(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "org-key");
   }
 
   /** Connectors gateway & OAuth live on the website (docs/scopes/connectors.md). Tokens stay server-side. */
@@ -3523,10 +3534,11 @@ export class SandboxDirectory {
 
   /** Gives this computer the signed-in account's DeepAPI key for the built-in DeepAPI skill, paid from Cloud Credits
    *  (ADR 20261115-235507). Our files name their account, so another account's key is replaced. The user's own DeepAPI
-   *  setup always wins and is never touched. Every 30 minutes; after a failure, at most once a minute. `enabled` is the
-   *  switch in Settings → General → DeepAPI, saved on the website. */
-  async copyDeepapiKey(enabled?: boolean): Promise<void> {
-    if (enabled === undefined && Date.now() < this.deepapiNext) return;
+   *  setup always wins and is never touched. Every 30 minutes; after a failure, at most once a minute. `enabled` and
+   *  `capPercent` are the switch and the daily cap in Settings → General → DeepAPI, saved on the website. */
+  async copyDeepapiKey(enabled?: boolean, capPercent?: number): Promise<void> {
+    const changed = enabled !== undefined || capPercent !== undefined;
+    if (!changed && Date.now() < this.deepapiNext) return;
     this.deepapiNext = Date.now() + RECHECK_MS;
     // Bound to the account signed in now: its key and its name in the files belong together.
     const only = await this.bind().catch(() => null);
@@ -3534,16 +3546,17 @@ export class SandboxDirectory {
     const files = deepapiFiles(only.account.userId);
     const found = await Promise.all(Object.keys(files).map(name => readFile(join(DEEPAPI_FOLDER(), name), "utf8").then(text => text.startsWith(DEEPAPI_MARK) ? text : "theirs", () => null)));
     const theirs = found.includes("theirs") || (!found.some(text => text?.startsWith(DEEPAPI_MARK)) && Boolean((await macVariables()).DEEPAPI_API_KEY));
-    if (theirs && enabled === undefined) {
+    if (theirs && !changed) {
       this.deepapi = null;
       this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;
       return;
     }
     // The key goes into shell files, so only the letters of a DeepAPI key are accepted.
-    const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
-      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only,
-        undefined, undefined, this.deepapi?.enabled ? undefined : { "X-Cloudroom-DeepAPI": "5" }));
-    this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
+    const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional(), capPercent: z.number().optional() })
+      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }), ...(capPercent === undefined ? {} : { capPercent }) }, "logins", only,
+        // Until the website answers with a daily cap, so an account that missed its first one still gets it.
+        undefined, undefined, this.deepapi?.enabled && this.deepapi.capPercent !== undefined ? undefined : { "X-Cloudroom-DeepAPI": "6" }));
+    this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled, capPercent: answer.capPercent };
     this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;
     if (theirs) return;

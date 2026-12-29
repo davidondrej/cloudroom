@@ -146,6 +146,8 @@ export const timelineSystemRowSchema = z.union([
     refusalModel: text.optional(),
     /** Google had no capacity for the model (Antigravity's 503 retries); not a stop. */
     outage: flag.optional(),
+    /** The agent had no internet: `now` until it gets an answer again, then `past`. */
+    offline: z.enum(["now", "past"]).optional(),
     /** The thread moved to another agent: `to` took over from `from` at `at` (ms). */
     planLimitSwitch: z
       .object({

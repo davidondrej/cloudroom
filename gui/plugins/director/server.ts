@@ -23,7 +23,7 @@ import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReached
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, openSends, recentSends, settleSends, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, canAutoPick, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, SCAN_WINDOW_MS, focusThreads, listedOf, mergeSeen, pruneSeen, scanExpired, scanOpen, skippedStops } from "./src/pick.js";
-import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, titleOf, welcome } from "./src/prompt.js";
+import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, sweepIds, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, userText, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
@@ -1715,7 +1715,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           state.synced.threadId !== live.id ||
           state.synced.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
         const deprioritizeIds =
-          willFreshSweep && state.synced ? new Set(Object.keys(state.synced.sweepThreads)) : undefined;
+          willFreshSweep && state.synced ? sweepIds(state.synced.sweepThreads) : undefined;
         const { rows, busyParentIds, all, unseen } = await loadFocus({
           now,
           seen,
@@ -2834,7 +2834,7 @@ Settings:
             seen: pruneSeen(state.seen, now),
             directorThreadId: state.threadId ?? context.threadId ?? null,
             excludeIds,
-            deprioritizeIds: state.synced ? new Set(Object.keys(state.synced.sweepThreads)) : undefined,
+            deprioritizeIds: state.synced ? sweepIds(state.synced.sweepThreads) : undefined,
           }),
         ]);
         const projectById = new Map(projectList.map(({ id, name }) => [id, name]));

@@ -55,6 +55,7 @@ const entries = (
 const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
   ["DeepAPI", "web search research scrape agents"],
   ["Pay with Cloud Credits", "deepapi cloud credits charge cost"],
+  ["Daily limit", "deepapi cloud credits cap spending budget percent"],
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
@@ -248,7 +249,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Or connect your own Core", "self-hosted core url api token server"],
   ]),
   ...entries("analytics", undefined, [
-    ["Cloud Credits", "analytics usage credits used when hour by hour threads wave busiest day left"],
+    ["Cloud Credits", "analytics usage credits used burned what loops threads models runs out refill left"],
     ["Agent hours", "analytics agents working hours time leverage local cloud your hours"],
     ["Models", "analytics models most used share of prompts top model local cloud"],
     ["Tokens", "analytics tokens written read cache usage threads wave"],

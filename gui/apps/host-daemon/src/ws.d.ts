@@ -7,6 +7,7 @@ declare module "ws" {
 
   export interface ClientOptions {
     headers?: Record<string, string>;
+    maxPayload?: number;
   }
 
   export class WebSocket extends EventEmitter {

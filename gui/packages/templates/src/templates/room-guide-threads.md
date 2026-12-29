@@ -43,6 +43,7 @@ Spawning:
     --request-id <id>              Stable creation ID; after an unanswered spawn, re-run with it to get that thread, not a duplicate
     --service-tier <tier>          Service tier: fast, default
     --permission-mode <mode>       Permission mode: accept-edits, auto, or full
+    --mcp <servers>                MCP servers for this thread: none, all, or comma-separated names (overrides project MCP settings)
     --plan                         Send the prompt as the provider's /plan action (plan first, execute after approval)
     --section <id>                 Create the thread in a section
     --visibility <visibility>      visible or hidden; a child inherits its parent by default

@@ -179,7 +179,6 @@ export function RootComposePanelTabContent({
           autoFocus={
             pane.isFocused && tab.id === activeTabId && shouldAutoFocusTerminal
           }
-          canCreateTerminal={canCreateTerminal}
           isPanelOpen={isPanelOpen}
           isPanelPersistedOpen={isPanelPersistedOpen}
           onAutoFocusHandled={onAutoFocusTerminalHandled}

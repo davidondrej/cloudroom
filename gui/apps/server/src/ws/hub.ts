@@ -15,14 +15,10 @@ import type {
   HostDaemonSessionCloseReason,
   HostPlatform,
 } from "@cloudroom/host-daemon-contract";
-import type {
-  TerminalServerMessage,
-  ThreadPaneAction,
-} from "@cloudroom/server-contract";
+import type { ThreadPaneAction } from "@cloudroom/server-contract";
 import { ClientNotificationBroker } from "./hub/client-broker.js";
 import { DaemonSessionRegistry } from "./hub/daemon-registry.js";
 import { HostRpcBroker } from "./hub/host-rpc-broker.js";
-import { TerminalClientBroker } from "./hub/terminal-broker.js";
 import {
   HostOnlineRpcCancelledError,
   HostOnlineRpcTimeoutError,
@@ -45,7 +41,6 @@ export {
 
 export class NotificationHub implements DbNotifier {
   private readonly clients = new ClientNotificationBroker();
-  private readonly terminals = new TerminalClientBroker();
   private readonly daemons: DaemonSessionRegistry;
   private readonly hostRpcs: HostRpcBroker;
 
@@ -66,7 +61,6 @@ export class NotificationHub implements DbNotifier {
   }
 
   unregisterClient(socket: HubSocket): void {
-    this.terminals.detachAllForSocket(socket);
     this.clients.detachClient(socket);
   }
 
@@ -96,40 +90,6 @@ export class NotificationHub implements DbNotifier {
   /** Whether a thread is open on a screen here, so its Cloud stream runs (#237). */
   watching(threadId: string): boolean {
     return this.clients.isThreadWatched(threadId);
-  }
-
-  registerTerminalClient(terminalId: string, socket: HubSocket): void {
-    this.terminals.attachClient(terminalId, socket);
-  }
-
-  claimTerminalResizeOwnership(terminalId: string, socket: HubSocket): void {
-    this.terminals.claimResizeOwnership(terminalId, socket);
-  }
-
-  isTerminalResizeOwner(terminalId: string, socket: HubSocket): boolean {
-    return this.terminals.isResizeOwner(terminalId, socket);
-  }
-
-  unregisterTerminalClient(terminalId: string, socket: HubSocket): void {
-    this.terminals.detachClient(terminalId, socket);
-  }
-
-  unregisterTerminalClientSocket(socket: HubSocket): void {
-    this.terminals.detachAllForSocket(socket);
-  }
-
-  sendTerminalSocketMessage(
-    socket: HubSocket,
-    message: TerminalServerMessage,
-  ): void {
-    this.terminals.sendToSocket(socket, message);
-  }
-
-  sendTerminalClientMessage(
-    terminalId: string,
-    message: TerminalServerMessage,
-  ): void {
-    this.terminals.broadcastToTerminal(terminalId, message);
   }
 
   recordDaemonSessionPlatform(sessionId: string, platform: HostPlatform): void {

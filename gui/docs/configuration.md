@@ -77,6 +77,8 @@ Configuration is resolved in this order:
 than `https://cloudroom.run`, for development. Dev copies (`pnpm dev`) connect
 only when it is set, because they serve no app for phones to open.
 
+`CLOUDROOM_CODEX_POOL=1` enables the experimental host-level shared `codex app-server` pool so Local Codex threads share one server per binary/account/environment key (opt-in until Codex releases rollout writer locks immediately on `thread/unsubscribe`).
+
 After editing `config.json` or `env.json`, restart the app. Changing or removing
 `ROOM_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
 
@@ -183,8 +185,9 @@ Code sessions and Cloud Codex/Pi sessions. Use
 `room-cli settings general commandGuardEnabled <true|false>` or the existing
 `system.updateGeneralSettings` API. Start a new session after changing it.
 Personal guards and running commands are unchanged. Cloud starts require a core
-with `command_guard` support when enabled. This is accident prevention, not a
-sandbox; scripts, alternate tools, and obfuscated commands can bypass it.
+with `command_guard` support when enabled. On Windows it also knows drives,
+PowerShell and cmd. This is accident prevention, not a sandbox; scripts,
+alternate tools, and obfuscated commands can bypass it.
 
 The "Show diagnostic events" toggle in Settings → General → Privacy & diagnostics shows provider
 environment resolution and raw provider events that bb does not yet understand.

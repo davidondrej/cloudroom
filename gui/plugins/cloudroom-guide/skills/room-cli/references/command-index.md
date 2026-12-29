@@ -372,6 +372,9 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli skill files`
 - `room-cli skill update`
 - `room-cli skill delete`
+- `room-cli skill share`
+- `room-cli skill unshare`
+- `room-cli skill team`
 - `room-cli skill search`
 - `room-cli skill registry`
 - `room-cli skill registry detail`

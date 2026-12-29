@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { ChildProcess, spawnSync, type SpawnOptions } from "node:child_process";
 import {
   access,
   chmod,
@@ -4960,6 +4960,48 @@ describe("loop fallback", () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ["auto", "full", { type: "project-default" }, "codex"],
+    ["full", "full", { type: "project-default" }, "acp-antigravity"],
+    ["auto", "accept-edits", { type: "project-default" }, "acp-antigravity"],
+    ["auto", "full", { type: "host", hostId: "other", workspace: { type: "personal" } }, "acp-antigravity"],
+    ["auto", "full", { type: "reuse", environmentId: "env_other" }, "acp-antigravity"],
+  ] as const)(
+    "spawns the first fallback for %s with primary limit %s in %j (#4971)",
+    async (permissionMode, primaryLimit, environment, expected) => {
+      const { executeAgentRun } = await import("./run.js");
+      const db = createTestDb();
+      const execution = {
+        mode: "agent", prompt: "check", providerId: "claude-code", model: "claude-opus-5-5",
+        reasoningLevel: "high", permissionMode, environment,
+      } as const;
+      const automation = createScheduledAutomation(db, 1, "auto_mode", undefined, execution);
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 2 });
+      const modes = (id: string) => id === "acp-antigravity" ? ["accept-edits", "full"] : ["accept-edits", "auto", "full"];
+      const spawn = vi.fn(async ({ providerId, permissionMode }: { providerId: string; permissionMode: string }) => {
+        const effective = environment.type === "project-default" && primaryLimit === "full" ? permissionMode : "accept-edits";
+        if (!modes(providerId).includes(effective)) throw Object.assign(new Error("Unsupported permission mode"), { status: 400, code: "invalid_request" });
+        return { id: "thr_fallback", status: "active", archivedAt: null, deletedAt: null };
+      });
+      const sdk = {
+        cloudroom: { automations: async () => ({ agents: [{ provider: "acp-antigravity", model: "gemini-4-neon" }, { provider: "codex", model: "gpt-6.3-astra" }] }) },
+        providers: { list: async ({ providerId: id }: { providerId: string }) => [{ id, capabilities: { permissionModes: modes(id) } }] },
+        hosts: { list: async () => [{ id: "other", maxPermissionMode: "accept-edits" }, { id: "main", maxPermissionMode: primaryLimit }] },
+        environments: { get: async () => ({ hostId: "other" }) },
+        system: {
+          config: async () => ({ primaryHostId: "main" }),
+          usageLimits: async () => ({ "claude-code": { status: "ok", windows: [{ label: "Weekly", usedPercent: 100 }] } }),
+          providerStates: async ({ providerId }: { providerId: string }) => ({ providers: [{ providerId, status: "ready" }] }),
+        },
+        threads: { spawn },
+      };
+      await executeAgentRun({ ...createAutomationServiceRoom(), sdk } as never, db, {
+        automation: { ...automation, lastRunStatus: "failed" }, run, execution, onFailure: (error) => { throw error; },
+      });
+      expect(spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: expected, permissionMode }));
+    },
+  );
+
   it("runs a loop at its limit on the account's first free agent: Neon, Opus, Astra at high unless changed (David, 2026-12-16)", async () => {
     let settings: unknown = null;
     let claudeFull = true;
@@ -6875,6 +6917,26 @@ describe("buildFixLoopPrompt", () => {
 });
 
 describe("cyber scan repo discovery (#2762)", () => {
+  it("reports unchecked GitHub repos when gh is missing but accepts an empty list (#5178)", () => {
+    const script = [
+      "import json, types, collect",
+      "collect.local_repos = lambda: ([], [], None)",
+      "collect.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='[]')",
+      "def warnings(gh):",
+      "  collect.shutil.which = lambda name: gh",
+      "  return collect.active_repos(30, 60, 10)[2]",
+      "print(json.dumps([warnings(None), warnings('gh')]))",
+    ].join("\n");
+    const out = spawnSync("python3", ["-B", "-c", script], {
+      cwd: join(import.meta.dirname, "../skills/cyber-scan"),
+      encoding: "utf8",
+    });
+    expect(out.status, out.stderr).toBe(0);
+    const [missing, empty] = JSON.parse(out.stdout);
+    expect(missing).toEqual([expect.stringMatching(/gh.*repos only on GitHub were not checked/)]);
+    expect(empty).toEqual([]);
+  });
+
   it("checks repos inside a project folder locally without changing the readers' repos, and the newest checked-out copy of a remote", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "bb-2762-")));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
@@ -7348,6 +7410,32 @@ describe("cyber scan headline (#3144)", () => {
 });
 
 describe("room-cli for Windows loop scripts (#3846)", () => {
+  it("hides the CLI probe and script consoles while capturing loop output (#5035)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-auto-console-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    // Both execFile and spawn reach this boundary before Node starts the process.
+    const launches = vi.spyOn(ChildProcess.prototype as ChildProcess & { spawn(options: SpawnOptions): void }, "spawn");
+    onTestFinished(async () => {
+      launches.mockRestore();
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    });
+    const cli = join(root, "room-cli");
+    await writeFile(cli, "console.log('0.0.0');", { mode: 0o755 });
+    vi.stubEnv("ROOM_CLI", cli);
+    vi.resetModules();
+    const runner = await import("./script-runner.js");
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const result = await runner.executeStoredScript({
+      pluginDataDir: root, automationId: "auto", runId: "run", projectId: "proj",
+      scriptSource: "console.log('ready')", interpreter: "node", timeoutMs: 5_000,
+      serverUrl: "http://127.0.0.1:38886",
+    });
+    expect(launches.mock.calls.map(([options]) => options.windowsHide)).toEqual([true, true]);
+    expect(result).toMatchObject({ output: "ready\n", exitCode: 0 });
+  });
+
   it("adds ROOM_CLI_CMD, the room-cli.cmd beside ROOM_CLI, only on Windows", async () => {
     const root = await mkdtemp(join(tmpdir(), "bb-auto-cli-cmd-"));
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;

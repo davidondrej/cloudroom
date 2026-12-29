@@ -20,6 +20,7 @@ import {
   experimental_describeProcessLimitHits,
   experimental_isProviderBridgeRecording,
   experimental_killPortableProcess,
+  experimental_listLocalMcpServers,
   experimental_readProcessLimitCounters,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
@@ -47,6 +48,8 @@ export interface SdkSessionOptions {
   approvedPlanPermissionMode?: ClaudePermissionMode;
   /** Load the folder's own Claude settings (.claude/settings*.json, its hooks and MCP servers). Off: the user's only. */
   projectSettings?: boolean;
+  /** The only user MCP servers Claude may start; undefined allows all. */
+  mcpAllow?: readonly string[];
   sandbox?: Options["sandbox"];
   hooks?: Options["hooks"];
   /** Builds each Claude its own in-process MCP servers: one serves a single Claude, and a replaced Claude can still hold its own while it stops (#2597). */
@@ -213,6 +216,7 @@ function spawnClaudeProcess(args: {
   // On Windows, Claude runs through the portable launcher (npm `.cmd` shims
   // work), and stopping it ends its whole process tree, so tool shells and
   // MCP servers don't outlive the thread. Ported from get-bb/bb#4661.
+  // Elsewhere, a caller that takes the child stops its whole process group.
   const windows = process.platform === "win32";
   const child = windows
     ? experimental_spawnPortableProcess({
@@ -225,6 +229,7 @@ function spawnClaudeProcess(args: {
       })
     : spawn(command, args.spawnOptions.args, {
         cwd,
+        detached: args.onSpawn !== undefined,
         env,
         signal,
         stdio: ["pipe", "pipe", "pipe"],
@@ -236,8 +241,8 @@ function spawnClaudeProcess(args: {
   if (args.record) {
     experimental_recordProviderChildIo(child, { threadId: args.threadId });
   }
-  if (!windows) return child as SpawnedProcess;
   args.onSpawn?.(child);
+  if (!windows) return child as SpawnedProcess;
   signal.addEventListener("abort", () => void stopClaudeTree(child), {
     once: true,
   });
@@ -341,8 +346,8 @@ function descendantsOf(
 
 /**
  * The SDK spawn hook Claude needs: always on Windows (portable launch and
- * tree kill), and when recording provider I/O. Empty otherwise, so macOS and
- * Linux keep the SDK's own spawn.
+ * tree kill), for a caller that stops Claude itself, and when recording
+ * provider I/O. Empty otherwise, so macOS and Linux keep the SDK's own spawn.
  */
 export function claudeSpawnOptions(args: {
   onSpawn?: (child: ChildProcess) => void;
@@ -350,7 +355,7 @@ export function claudeSpawnOptions(args: {
   record: boolean;
   threadId: () => string | null;
 }): Pick<Options, "spawnClaudeCodeProcess"> {
-  if (!args.record && process.platform !== "win32") return {};
+  if (!args.record && !args.onSpawn && process.platform !== "win32") return {};
   return {
     spawnClaudeCodeProcess: (spawnOptions: SpawnOptions) =>
       spawnClaudeProcess({
@@ -408,6 +413,8 @@ export class SdkSession {
   private windowsSpawnedAt = 0;
   /** Windows: what stops left of Claude's tree; null when Windows can't list it. */
   private windowsLeftovers: WindowsProcess[] | null | undefined;
+  /** macOS and Linux only: Claude's process group, which its MCP servers share. */
+  private groupId: number | undefined;
   private stopping = false;
   private mcpReconnecting = false;
   private readonly mcpRetryAt = new Map<string, number>();
@@ -488,7 +495,10 @@ export class SdkSession {
     try {
       // At most 2 reloads per Claude: a first try, and a retry if Claude hadn't seen the edit yet (~0.5 s).
       if (this.mcpReloads >= 2) return;
-      const servers = await readGlobalMcpServers(this.options.env ?? process.env);
+      const { env = process.env, mcpAllow } = this.options;
+      const servers = (await readGlobalMcpServers(env))?.filter(
+        (name) => mcpAllow?.includes(name) ?? true,
+      );
       if (!servers?.length) return;
       const loaded = new Set((await q.mcpServerStatus()).map((server) => server.name));
       if (servers.every((name) => loaded.has(name))) return;
@@ -634,6 +644,14 @@ export class SdkSession {
     const plugins = this.options.plugins?.flatMap(({ project, ...plugin }) =>
       project && !projectSettings ? [] : [plugin],
     );
+    const { mcpAllow, settings } = this.options;
+    const blocked = mcpAllow?.length
+      ? experimental_listLocalMcpServers({
+          dirs: [this.options.cwd],
+          env,
+          includeDisabledPlugins: true,
+        }).filter(({ name }) => !mcpAllow.includes(name))
+      : [];
     const sdkOptions: Options = {
       abortController: this.abortController,
       cwd: this.options.cwd,
@@ -645,6 +663,10 @@ export class SdkSession {
       ...permissionOptions,
       ...claudeSpawnOptions({
         onSpawn: (child) => {
+          if (process.platform !== "win32") {
+            this.groupId = child.pid;
+            return;
+          }
           this.windowsChild = child;
           this.windowsSpawnedAt = Date.now() - 1_000;
         },
@@ -660,6 +682,7 @@ export class SdkSession {
       ...(this.options.mcpServers
         ? { mcpServers: this.options.mcpServers() }
         : {}),
+      ...(mcpAllow?.length === 0 ? { strictMcpConfig: true } : {}),
       ...(this.options.allowedTools
         ? { allowedTools: this.options.allowedTools }
         : {}),
@@ -702,7 +725,17 @@ export class SdkSession {
         : {}),
       ...(plugins ? { plugins } : {}),
       ...(this.options.thinking ? { thinking: this.options.thinking } : {}),
-      ...(this.options.settings ? { settings: this.options.settings } : {}),
+      ...(settings ? { settings } : {}),
+      ...(blocked.length > 0 && typeof settings === "object"
+        ? {
+            settings: {
+              ...settings,
+              deniedMcpServers: blocked.map(({ name }) => ({
+                serverName: name,
+              })),
+            },
+          }
+        : {}),
       ...(this.options.extraArgs ? { extraArgs: this.options.extraArgs } : {}),
     };
 
@@ -764,9 +797,28 @@ export class SdkSession {
   stop(): Promise<void> {
     if (process.platform !== "win32") {
       this.endSession();
-      return Promise.resolve();
+      return this.endProcessGroup();
     }
     return this.stopWindowsTree();
+  }
+
+  /** Ends what is left of Claude's process group: SIGTERM, then SIGKILL after 1 s. */
+  private async endProcessGroup(): Promise<void> {
+    const { groupId } = this;
+    this.groupId = undefined;
+    if (groupId === undefined) return;
+    const send = (signal: NodeJS.Signals | 0): boolean => {
+      try {
+        return process.kill(-groupId, signal);
+      } catch {
+        return false;
+      }
+    };
+    send("SIGTERM");
+    for (let polls = 0; send(0); polls += 1) {
+      if (polls === 10) return void send("SIGKILL");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   private async stopWindowsTree(): Promise<void> {
@@ -889,7 +941,7 @@ export class SdkSession {
     this.resolveInputDone();
 
     if (!this.query) {
-      return;
+      return this.endProcessGroup();
     }
 
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -907,11 +959,12 @@ export class SdkSession {
         }),
       ]);
     } catch {
-      void this.stop();
+      this.endSession();
     } finally {
       if (timeout) {
         clearTimeout(timeout);
       }
+      await this.endProcessGroup();
     }
   }
 

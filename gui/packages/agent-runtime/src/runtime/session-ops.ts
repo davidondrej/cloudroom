@@ -319,21 +319,23 @@ export class RuntimeSessionOps {
   async reapIdleProviderSessions(
     args: ReapIdleProviderSessionsArgs,
   ): Promise<ReapIdleProviderSessionsResult> {
-    const reapedSessions: ReapedIdleProviderSession[] = [];
     const targetIds = args.threadId
       ? [args.threadId]
       : this.deps.store.getConfiguredThreadIds();
 
-    for (const threadId of targetIds) {
-      const attempt = () => this.reapOneSession(threadId, args);
-      const reaped = args.runThreadExclusive
-        ? await args.runThreadExclusive(threadId, attempt)
-        : await attempt();
-      if (reaped) {
-        reapedSessions.push(reaped);
-      }
-    }
-    return { reapedSessions };
+    const outcomes = await Promise.allSettled(
+      targetIds.map((threadId) => {
+        const attempt = () => this.reapOneSession(threadId, args);
+        return args.runThreadExclusive
+          ? args.runThreadExclusive(threadId, attempt)
+          : attempt();
+      }),
+    );
+    return {
+      reapedSessions: outcomes.flatMap((outcome) =>
+        outcome.status === "fulfilled" && outcome.value ? [outcome.value] : [],
+      ),
+    };
   }
 
   private async openSession(

@@ -15,6 +15,7 @@ import {
   ensureDataPrivateDir,
 } from "@cloudroom/process-utils";
 import { saveChatImages } from "./chat-images.js";
+import { startCodexAppServerPool } from "./codex-app-server-pool.js";
 import { CommandRouter } from "./command-router.js";
 import { ConnectTunnelClient } from "./connect-tunnel/index.js";
 import { createDaemon, type HostDaemon } from "./daemon.js";
@@ -63,6 +64,7 @@ import {
 } from "./server-connection.js";
 import { writeMachineSuspensionMarker } from "./suspension-marker.js";
 import { TerminalManager } from "./terminals/terminal-manager.js";
+import { listAgentTree } from "./thread-processes.js";
 import { ensureThreadStorageRoot } from "./thread-storage-root.js";
 import { WatchManager } from "./watch-manager.js";
 
@@ -389,37 +391,41 @@ export function startIdleProviderSessionReaper(
 }
 
 /**
- * Checks whether a thread has an active one-shot wake so idle reaping does not
- * kill background work it expects to inspect (#4475). The Automations plugin stores
+ * Threads with an active one-shot wake, so idle reaping does not kill
+ * background work they expect to inspect (#4475). The Automations plugin stores
  * loops in its own database, only read here, as the server's archive does (#3458).
  * No database, or unreadable: none.
  */
-export function threadAwaitsWake(
+export function readPendingWakes(
   dataDir: string,
-  threadId: string,
   logger: HostDaemonLogger,
-): boolean {
+): ReadonlySet<unknown> {
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(join(dataDir, "plugins", "automations", "data.db"), {
       readOnly: true,
     });
   } catch {
-    return false;
+    return new Set();
   }
   try {
-    const row = db
+    // Not every database has pause_reason yet, so it is checked here instead of in SQL.
+    const rows = db
       .prepare(
-        "SELECT 1 FROM automations WHERE enabled = 1 AND trigger_type = 'once' AND target_thread_id = ? LIMIT 1",
+        "SELECT * FROM automations WHERE enabled = 1 AND trigger_type = 'once'",
       )
-      .get(threadId);
-    return row !== undefined;
+      .all();
+    return new Set(
+      rows
+        .filter((row) => row.pause_reason == null)
+        .map((row) => row.target_thread_id),
+    );
   } catch (caught) {
     logger.warn(
-      { ...runtimeErrorLogFields(caught), threadId },
-      "Reading pending wakes failed; releasing the idle session as if none",
+      { ...runtimeErrorLogFields(caught) },
+      "Reading pending wakes failed; releasing idle sessions as if none",
     );
-    return false;
+    return new Set();
   } finally {
     db.close();
   }
@@ -508,9 +514,24 @@ export async function createHostDaemonApp(
       ),
   });
 
-  const runtimeManager = new RuntimeManager({
+  const codexPool =
+    process.env.CLOUDROOM_CODEX_POOL === "1"
+      ? await startCodexAppServerPool({
+          getBaseEnv: () => runtimeManager.getCodexPoolEnv(),
+          logger: options.logger,
+        }).catch((caught) => {
+          options.logger.warn(
+            runtimeErrorLogFields(caught),
+            "Codex app-server pool failed to start; Codex threads will use dedicated processes",
+          );
+          return undefined;
+        })
+      : undefined;
+
+  const runtimeManager: RuntimeManager = new RuntimeManager({
     applyMachineEnvironment: (shell) => machineEnv.shellEnvironment(shell),
     bridgeBundleDir: options.bridgeBundleDir,
+    ...(codexPool ? { providerEnv: { "provider-codex": codexPool.env } } : {}),
     createRuntime: options.createRuntime,
     dataDir: options.dataDir,
     dataDirSkillsRootPath,
@@ -732,14 +753,36 @@ export async function createHostDaemonApp(
     );
   };
 
+  let wakes: ReadonlySet<unknown> | undefined;
   const idleReaper = startIdleProviderSessionReaper({
     isLiteMode: () => connection.liteMode,
-    isMemoryLow,
+    // Runs `sysctl`: skipped when its answer changes nothing.
+    isMemoryLow: async () =>
+      !connection.liteMode &&
+      runtimeManager.listLoadedEnvironments().length > 0 &&
+      isMemoryLow(),
     keepsSession: (threadId) =>
-      threadAwaitsWake(options.dataDir, threadId, options.logger),
+      (wakes ??= readPendingWakes(options.dataDir, options.logger)).has(
+        threadId,
+      ),
     logger: options.logger,
     nowMs: Date.now,
-    runtimeManager,
+    runtimeManager: {
+      async reapIdleProviderSessions(args) {
+        wakes = undefined;
+        const outcome = await runtimeManager.reapIdleProviderSessions(args);
+        const serverUrl = runtimeManager.getShellEnv().ROOM_SERVER_URL;
+        await Promise.allSettled(
+          outcome.reapedSessions.map(async ({ threadId }) => {
+            // Agent and MCP processes that outlived the release. Checked after listing, so a session started since is safe.
+            const endLeftovers = await listAgentTree(threadId, serverUrl);
+            if (!runtimeManager.holdsThreadAgent(threadId))
+              await endLeftovers();
+          }),
+        );
+        return outcome;
+      },
+    },
     setIntervalFn: (fn, ms) => {
       const handle = setInterval(fn, ms);
       return {
@@ -819,6 +862,7 @@ export async function createHostDaemonApp(
       interactiveRegistry.resolve(request);
     },
     runtimeManager,
+    terminals: terminalManager,
     threadStorageRootPath,
   });
 
@@ -971,6 +1015,7 @@ export async function createHostDaemonApp(
       await desktopBrowserBroker.close();
       for (const monitor of monitors) monitor.stop();
       await pluginHostManager.shutdown();
+      await codexPool?.close();
       await options.closeMachineAuthProxy?.();
       await localApi?.close();
       connectTunnel.shutdown();

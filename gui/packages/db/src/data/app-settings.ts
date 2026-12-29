@@ -5,6 +5,7 @@ import {
   defaultAppSettings,
   type AppKeybindingOverrides,
   type AppSettings,
+  type McpScope,
 } from "@cloudroom/domain";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { appSettingsValues } from "../schema.js";
@@ -160,4 +161,22 @@ export function setProjectSummaries(
   summaries: ProjectSummaries,
 ): void {
   upsertSettingValue(db, STORE_KEYS.projectSummaries, summaries, Date.now());
+}
+
+/** A project's or thread's MCP servers. Null: a thread follows its project, and a project allows all. */
+export function getMcpScope(
+  db: DbQueryConnection,
+  ownerId: string,
+): McpScope | null {
+  return (readSingleSetting(db, `mcpScope:${ownerId}`) ?? null) as McpScope | null;
+}
+
+export function setMcpScope(
+  db: DbQueryConnection,
+  ownerId: string,
+  scope: McpScope | null,
+): void {
+  const key = `mcpScope:${ownerId}`;
+  if (scope) upsertSettingValue(db, key, scope, Date.now());
+  else db.delete(appSettingsValues).where(eq(appSettingsValues.key, key)).run();
 }

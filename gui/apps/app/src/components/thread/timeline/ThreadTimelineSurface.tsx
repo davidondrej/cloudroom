@@ -28,6 +28,7 @@ import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
 import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
 import { TimelineReasoningExpansionProvider } from "./TimelineReasoningExpansion.js";
 import { TimelineWorkingIndicator } from "./TimelineWorkingIndicator.js";
+import { useNoInternet } from "./OfflineRow.js";
 import { UnsentVoiceMessages } from "./UnsentVoiceMessages.js";
 import { LoopOffer } from "./LoopOffer.js";
 import { WaitingWakes } from "./WaitingWakes.js";
@@ -228,6 +229,8 @@ export function ThreadTimelineSurface({
     stoppingAnchorAt,
     threadId,
   });
+  // "No internet" stands in for "Working..." until it's back.
+  const noInternet = useNoInternet(timelineRows.at(-1), showOngoingIndicator);
   const showLoadOlderRows =
     hasOlderTimelineRows &&
     onLoadOlderRows !== undefined &&
@@ -311,7 +314,7 @@ export function ThreadTimelineSurface({
             }
           />
         ) : null}
-        <HeightTransition visible={showOngoingIndicator}>
+        <HeightTransition visible={showOngoingIndicator && noInternet !== true}>
           <TimelineWorkingIndicator
             key={ongoingIndicatorKey}
             details={activeThinkingDetails}

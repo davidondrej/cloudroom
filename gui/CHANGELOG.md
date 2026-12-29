@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 227
+
+Tag a teammate into your thread (2026-12-29)
+
+### Changes
+
+- Type @ and a teammate's name in your Cloud thread, and they can join and write to your agent.
+- Share skills and API keys with your team, and pick who gets each key.
+- Terminals keep running when your connection drops, and show the output you missed.
+- When your internet goes out, Claude chats say so, and show when you're back online.
+- Choose which MCPs each project loads, so agents use less memory.
+- Security fixes.
+
 ## 226
 
 Saved logins in the agent browser (2026-12-28)

@@ -70,6 +70,7 @@ import { threadCredits } from "./thread-credits.js";
 import { hostingRequest, publishThreadSite, threadSite } from "./thread-site.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
 import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
+import { teamStateFailed, teamStateReader } from "../skills/team-skills.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
@@ -230,6 +231,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/threads-changed", async context => {
     if (context.req.header("x-cloudroom-relay") !== "threads") return context.json({ message: "Not found" }, 404);
     const { tunnel } = z.object({ tunnel: z.boolean().optional() }).catch({}).parse(await context.req.json().catch(() => ({})));
+    cloudroom(deps).sandboxes.recheckReach();
     cloudroom(deps).sync.changed(tunnel);
     return context.json(null, 202);
   });
@@ -716,19 +718,39 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
 
   // Organizations (docs/scopes/organizations.md): the Organization plugin's requests, passed to the website as this account.
-  const org = (body: { action: string } & Record<string, unknown>) => cloudroom(deps).sandboxes.org(body).catch((error: unknown) => {
+  const orgFailed = (error: unknown): never => {
     const status = error instanceof CloudroomError ? error.status : null;
     throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
-  }) as Promise<Record<string, unknown>>;
+  };
+  const org = (body: { action: string } & Record<string, unknown>) => cloudroom(deps).sandboxes.org(body).catch(orgFailed) as Promise<Record<string, unknown>>;
   app.post("/api/v1/cloudroom/account/org", async (context) => {
     const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
     if (body.action === "script") assertUserClick(deps, context); // Its own route below takes the click.
-    return context.json(await org(body));
+    const readTeam = body.action === "state" ? teamStateReader(deps) : null;
+    const reply = await org(body).catch(async (error: unknown) => {
+      if (readTeam) await teamStateFailed(deps);
+      throw error;
+    });
+    readTeam?.(reply);
+    return context.json(reply);
   });
   // The team's setup script runs next to the user's logins and Mac, so only their own click approves it.
   app.post("/api/v1/cloudroom/account/team-script", async (context) => {
     assertUserClick(deps, context);
     return context.json(await org({ action: "script", ...z.object({ id: z.string().min(1).max(64), approve: z.boolean() }).strict().parse(await context.req.json()) }));
+  });
+
+  // Team API keys (docs/scopes/organizations.md#api-keys): only the user's own click shares or copies one, so no agent
+  // reads a team's keys or hands them out. An agent can still read the list, which never holds a key.
+  const teamKeyId = z.string().min(1).max(64), teamKeyTo = z.array(z.string().max(254)).max(500);
+  const teamKeySchema = z.discriminatedUnion("op", [
+    z.object({ op: z.literal("save"), name: z.string().max(200), value: z.string().max(10_000), to: teamKeyTo }).strict(),
+    z.object({ op: z.literal("share"), id: teamKeyId, add: teamKeyTo, drop: teamKeyTo }).strict(),
+    z.object({ op: z.enum(["remove", "copy"]), id: teamKeyId }).strict(),
+  ]);
+  app.post("/api/v1/cloudroom/account/team-key", async (context) => {
+    assertUserClick(deps, context, "Only the user can share or copy a team API key, with a click in the Cloudroom app.");
+    return context.json(await cloudroom(deps).sandboxes.teamKey(teamKeySchema.parse(await context.req.json())).catch(orgFailed) as Record<string, unknown>);
   });
 
   // Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. Tokens never leave the website.
@@ -817,7 +839,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_gpu", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>;
-    if (body.thread) service.gpuApprovals.waits[reply.next ? "add" : "delete"](body.thread);
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
     else if (body.thread && body.argv[body.argv[0] === "macos" ? 1 : 0] === "stop") void service.gpuApprovals.recheck(body.thread);
@@ -991,8 +1012,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ approved });
   });
   app.post("/api/v1/cloudroom/account/deepapi", async (context) => {
-    const input = z.object({ enabled: z.boolean() }).strict().parse(await context.req.json());
-    await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled);
+    const input = z.object({ enabled: z.boolean().optional(), capPercent: z.number().int().min(0).max(100).optional() }).strict().parse(await context.req.json());
+    await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled, input.capPercent);
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/vm/run", async (context) => {

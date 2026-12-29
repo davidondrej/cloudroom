@@ -1,5 +1,5 @@
 import { pendingInteractions } from "@cloudroom/db";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
@@ -37,11 +37,9 @@ export class GpuApprovals {
   private readonly open = new Map<string, { threadId: string; controller: AbortController; api: Website }>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
-  /** Local threads whose `room-cli gpu` still runs, and so hears the answer (routes.ts). */
-  readonly waits = new Set<string>();
   /** `website` posts to /api/desktop/gpu; `resizeWebsite` posts to /api/desktop/sandbox-resize. `tellLocal` sends a Local
-   *  agent a note, unless it `hears`; the website tells Cloud ones (web/lib/gpu-answer.ts). */
-  constructor(private readonly deps: Deps, private readonly website: Website, private readonly resizeWebsite?: Website, private readonly tellLocal?: (threadId: string, note: string, hears: boolean) => Promise<void>) {}
+   *  agent a note, unless it `heard`; the website tells Cloud ones (web/lib/gpu-answer.ts). */
+  constructor(private readonly deps: Deps, private readonly website: Website, private readonly resizeWebsite?: Website, private readonly tellLocal?: (threadId: string, note: string, heard: () => Promise<boolean>) => Promise<void>) {}
 
   /** Only new records: a replayed request is answered already, or shown again by `reopen` or the agent's next `wait`. */
   follow(threadId: string, record: Asked): void {
@@ -63,11 +61,11 @@ export class GpuApprovals {
     if (data) this.askGpu(threadId, data.id, data, approved);
   }
 
-  /** After an app restart: the cards it closed, if the website says they still wait. */
+  /** After an app restart: the cards that quitting or a crash closed, if the website says they still wait. */
   reopen(): void {
     const { pluginId, statusReason, createdAt } = pendingInteractions;
     const closed = this.deps.db?.select().from(pendingInteractions)
-      .where(and(eq(pluginId, GPU_PLUGIN_ID), eq(statusReason, "server-restarted"), gt(createdAt, Date.now() - CARD_MS))).all() ?? [];
+      .where(and(eq(pluginId, GPU_PLUGIN_ID), inArray(statusReason, ["plugin-disposed", "server-restarted"]), gt(createdAt, Date.now() - CARD_MS))).all() ?? [];
     for (const row of closed) {
       const record = { data: JSON.parse(row.payload).data, timestamp_ms: row.createdAt };
       if (row.rendererId === RENDERER_ID) this.follow(row.threadId, record);
@@ -84,8 +82,8 @@ export class GpuApprovals {
     threadId: string, id: string, api: Website, rendererId: string, schema: z.ZodType<T>, decide: Decide<T>, first?: T, approved?: Approved,
   ): void {
     if (!this.deps.pendingInteractions || this.open.has(id)) return;
-    const controller = new AbortController();
-    this.open.set(id, { threadId, controller, api });
+    const slot = { threadId, controller: new AbortController(), api };
+    this.open.set(id, slot);
     this.watch();
     // No card: the session is no longer pending, or isn't this account's.
     const card = async () => z.object({ approval: schema.optional() }).parse(await api({ card: id })).approval;
@@ -93,9 +91,11 @@ export class GpuApprovals {
       try {
         let approval = first ?? await card(), error: string | undefined;
         while (approval?.id === id) {
+          // A check during the last try may have aborted that card.
+          slot.controller = new AbortController();
           // The ID is for `reopen`. A GPU offer's card stays closed: its job may be over.
           const payload = { ...approval.payload, ...(approved ? {} : { id }), ...(error ? { error } : {}) };
-          const result = await this.request({ pluginId: GPU_PLUGIN_ID, rendererId, threadId, title: approval.title, payload: payload as never, timeoutMs: CARD_MS, signal: controller.signal });
+          const result = await this.request({ pluginId: GPU_PLUGIN_ID, rendererId, threadId, title: approval.title, payload: payload as never, timeoutMs: CARD_MS, signal: slot.controller.signal });
           const answer = result.outcome === "submitted"
             ? z.object({ approve: z.boolean(), volume: z.unknown().optional() }).parse(result.value)
             : result.reason === "user" ? { approve: false, volume: undefined } : null;
@@ -112,7 +112,7 @@ export class GpuApprovals {
             // Still waiting, or the website can't be reached: the card comes back with the error.
             approval = await card().catch(() => approval);
           }
-          if (!approval && note) await this.tellLocal?.(threadId, note, this.waits.has(threadId));
+          if (!approval && note) await this.tellLocal?.(threadId, note, () => this.heard(id, api));
         }
       } catch (error) {
         this.deps.logger?.warn({ threadId, err: error }, "Hardware approval could not be sent");
@@ -121,6 +121,12 @@ export class GpuApprovals {
         this.watch();
       }
     })();
+  }
+
+  /** An agent whose `room-cli gpu wait` runs hears the answer within seconds. */
+  private async heard(id: string, api: Website): Promise<boolean> {
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    return z.object({ heard: z.literal(true) }).safeParse(await api({ card: id, check: true }).catch(() => null)).success;
   }
 
   /** A thread shows one card at a time, so this one waits while another is open. */

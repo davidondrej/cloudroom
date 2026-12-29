@@ -409,7 +409,9 @@ function formatPromptFailureMessage(
     return `${message} ${ANTIGRAVITY_TOKEN_REJECTED_HINT}`;
   }
   return (
-    dialectFailure ?? session.dialect.formatTurnError?.(message) ?? message
+    dialectFailure ??
+    session.dialect.formatTurnError?.(message, session.lastAgentMessageText) ??
+    message
   );
 }
 

@@ -54,6 +54,7 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     awake: !sandbox || rt.sandboxes.isAwake(sandbox ?? ""),
     waking: Boolean(sandbox) && rt.sandboxes.isWaking(sandbox ?? ""),
     agentWaking: Boolean(entry?.agentWaking),
+    commandWaiting: Boolean(entry?.commandWaiting),
     vps: rt.sandboxes.onVps(sandbox ?? ""),
     move: rt.sandboxes.moveState(sandbox ?? ""),
     waiting: rt.sandboxes.waitNotice(sandbox ?? ""),

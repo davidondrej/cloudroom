@@ -77,10 +77,11 @@ export interface CloudroomStatus {
   /** The built-in agent's models this account can't use without a plan or extra credits, such as `gpt-6.3-astra`. Older servers omit this. */
   lockedModels?: string[];
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
-   *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
+   *  of them (0: the thread itself). The sidebar shows a red line under each while it works (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
-  /** The switch in Settings → General → DeepAPI. Null hides it. */
-  deepapi?: { enabled: boolean } | null;
+  /** The switch and the daily cap in Settings → General → DeepAPI. Null hides them. `capPercent`: how much of the plan's
+   *  monthly credits DeepAPI may use a day, 0 for no cap. Older websites omit it. */
+  deepapi?: { enabled: boolean; capPercent?: number } | null;
   /** Set when another computer owns this account's Cloud skills, so this computer can show a one-time notice. */
   skillsOwnedBy?: CloudSkillsSource | null;
 }
@@ -143,6 +144,9 @@ export interface CloudEnvironmentSummary {
   mcpCount: number;
   hasSetup: boolean;
 }
+
+/** `to`: the teammates who get the key, by email. `add` and `drop`: who gets it now, and who no longer does. */
+export type TeamKeyRequest = { op: "save"; name: string; value: string; to: string[] } | { op: "share"; id: string; add: string[]; drop: string[] } | { op: "remove" | "copy"; id: string };
 
 /** One connected GitHub account stored for Cloud environments (tokens never returned). */
 export interface CloudGithubAccountSummary {
@@ -631,7 +635,7 @@ export interface CloudroomArea {
   hermesSignIn(provider: string, apiKey?: string): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
   requestDeepapiConsent(thread: string, id: string, signal?: AbortSignal): Promise<{ approved: boolean }>;
-  setDeepapi(enabled: boolean): Promise<void>;
+  setDeepapi(change: { enabled?: boolean; capPercent?: number }): Promise<void>;
   environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
   updateEnvironment(change: CloudEnvironmentChange): Promise<CloudEnvironment>;
   autoDelete(signal?: AbortSignal): Promise<AutoDeleteSetting>;
@@ -648,6 +652,8 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Needs the user's own click in the app. */
   answerTeamScript(input: { id: string; approve: boolean }): Promise<unknown>;
+  /** Team API keys (docs/scopes/organizations.md#api-keys). Needs the user's own click in the app. `copy` answers the key. */
+  teamKey(input: TeamKeyRequest): Promise<unknown>;
   /** Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. */
   connectors(input: { action: string } & Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
@@ -1066,7 +1072,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     hermesSignIn: (provider, apiKey) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/hermes-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider, apiKey }) })),
     copyLoginsNow: () => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/logins`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     requestDeepapiConsent: (thread, id, signal) => transport.readJson(request("/deepapi-consent", { thread, id }, signal)) as Promise<{ approved: boolean }>,
-    setDeepapi: (enabled) => transport.readVoid(request("/deepapi", { enabled })),
+    setDeepapi: (change) => transport.readVoid(request("/deepapi", change)),
     environment: (signal, envId) => transport.readJson(request(envId ? `/environment?envId=${encodeURIComponent(envId)}` : "/environment", undefined, signal)) as Promise<CloudEnvironment>,
     updateEnvironment: (change) => transport.readJson(request("/environment", change)) as Promise<CloudEnvironment>,
     autoDelete: (signal) => transport.readJson(request("/auto-delete", undefined, signal)) as Promise<AutoDeleteSetting>,
@@ -1077,6 +1083,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
     answerTeamScript: (input) => transport.readJson(request("/team-script", input)),
+    teamKey: (input) => transport.readJson(request("/team-key", input)),
     connectors: (input, signal) => transport.readJson(request("/connectors", input, signal)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),

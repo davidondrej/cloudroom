@@ -139,6 +139,7 @@ import {
   emitPluginMessageQueued,
   emitPluginThreadDeleted,
 } from "../plugins/plugin-thread-events.js";
+import { endTerminals } from "../terminals/terminals.js";
 import { requeueRefusedTurnRequest } from "./queue-waits.js";
 import { failRefusedCompactFollowUp } from "./compact-follow-up.js";
 import { scheduleThreadProvisioningAdvance } from "./thread-provisioning.js";
@@ -1347,7 +1348,7 @@ export function deleteThreadOnMac(deps: AppDeps, thread: Thread): void {
   }
   void stopSharingDeleted(deps);
   cancelAbandonedProviderCreations(deps, thread.id);
-  deps.terminalSessions.closeDeletedThreadTerminals({ threadId: thread.id });
+  endTerminals(deps, { threadId: thread.id }, "thread-deleted");
   requestThreadStorageDeletion(
     deps,
     thread,

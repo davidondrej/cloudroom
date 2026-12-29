@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { arrayMove } from "@cloudroom/client-core";
 import type { TerminalSession } from "@cloudroom/server-contract";
-import { shouldShowRetainedTerminalSession } from "@/lib/threads/threads";
 import {
   areFixedPanelTabsEquivalent,
   createTerminalFixedPanelTab,
@@ -393,37 +392,17 @@ export function buildOrderedSecondaryPanelFileTabs(args: {
 
 // --- Terminal Tab Sync Helpers ---
 
-function visibleTerminalIds(
-  sessions: readonly TerminalSession[],
-  retainedTerminalId: string | null,
-): Set<string> {
+function liveTerminalIds(sessions: readonly TerminalSession[]): Set<string> {
   return new Set(
-    sessions
-      .filter((session) =>
-        shouldShowRetainedTerminalSession({ retainedTerminalId, session }),
-      )
-      .map((s) => s.id),
+    sessions.filter((s) => s.status !== "exited").map((s) => s.id),
   );
-}
-
-export function getRetainedTerminalTabId(args: {
-  activeTab: SecondaryFixedPanelTab | null;
-  isPanelOpen: boolean;
-}): string | null {
-  return args.isPanelOpen && args.activeTab?.kind === "terminal"
-    ? args.activeTab.terminalId
-    : null;
 }
 
 export function pruneTerminalTabsForSessions(args: {
-  retainedTerminalId: string | null;
   tabs: readonly FixedPanelTab[];
   terminalSessions: readonly TerminalSession[];
 }): readonly FixedPanelTab[] {
-  const ids = visibleTerminalIds(
-    args.terminalSessions,
-    args.retainedTerminalId,
-  );
+  const ids = liveTerminalIds(args.terminalSessions);
   const next = args.tabs.filter(
     (t) => t.kind !== "terminal" || ids.has(t.terminalId),
   );
@@ -431,13 +410,11 @@ export function pruneTerminalTabsForSessions(args: {
 }
 
 export function pruneTerminalTabsInFixedPanelState(args: {
-  retainedTerminalId: string | null;
   state: FixedPanelTabsState;
   terminalSessions: readonly TerminalSession[];
 }): FixedPanelTabsState {
   const tabs = pruneTerminalTabsForSessions({
     tabs: args.state.secondary.tabs,
-    retainedTerminalId: args.retainedTerminalId,
     terminalSessions: args.terminalSessions,
   });
   if (tabs === args.state.secondary.tabs) return args.state;
@@ -452,15 +429,14 @@ export function pruneTerminalTabsInFixedPanelState(args: {
 function syncTerminals<T extends SecondaryFixedPanelTab>(
   tabs: readonly T[],
   sessions: readonly TerminalSession[],
-  retainedTerminalId: string | null,
 ): { changed: boolean; tabs: Array<T | TerminalFixedPanelTab> } {
-  const visible = visibleTerminalIds(sessions, retainedTerminalId);
+  const live = liveTerminalIds(sessions);
   const seen = new Set<string>();
   const out: Array<T | TerminalFixedPanelTab> = [];
   let changed = false;
   for (const tab of tabs) {
     if (tab.kind === "terminal") {
-      if (!visible.has(tab.terminalId) || seen.has(tab.terminalId)) {
+      if (!live.has(tab.terminalId) || seen.has(tab.terminalId)) {
         changed = true;
         continue;
       }
@@ -469,7 +445,7 @@ function syncTerminals<T extends SecondaryFixedPanelTab>(
     out.push(tab);
   }
   for (const session of sessions) {
-    if (!visible.has(session.id) || seen.has(session.id)) continue;
+    if (!live.has(session.id) || seen.has(session.id)) continue;
     seen.add(session.id);
     out.push(createTerminalFixedPanelTab({ terminalId: session.id }));
     changed = true;
@@ -479,18 +455,12 @@ function syncTerminals<T extends SecondaryFixedPanelTab>(
 
 export function buildTerminalSyncedSecondaryFileTabs(args: {
   orderedTabs: readonly SecondaryFileFixedPanelTab[];
-  retainedTerminalId: string | null;
   terminalSessions: readonly TerminalSession[];
 }): readonly SecondaryFileFixedPanelTab[] {
-  return syncTerminals(
-    args.orderedTabs,
-    args.terminalSessions,
-    args.retainedTerminalId,
-  ).tabs;
+  return syncTerminals(args.orderedTabs, args.terminalSessions).tabs;
 }
 
 export function syncTerminalTabsInFixedPanelState(args: {
-  retainedTerminalId: string | null;
   state: FixedPanelTabsState;
   terminalSessions: readonly TerminalSession[];
 }): FixedPanelTabsState {
@@ -498,7 +468,6 @@ export function syncTerminalTabsInFixedPanelState(args: {
   const { tabs, changed } = syncTerminals(
     pruned.secondary.tabs,
     args.terminalSessions,
-    args.retainedTerminalId,
   );
   const activeTabId =
     pruned.secondary.activeTabId !== null &&

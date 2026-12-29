@@ -67,13 +67,11 @@ describe("ghostty terminal", () => {
     render(<div data-testid="terminal-host" />);
     const terminal = openTerminal(screen.getByTestId("terminal-host"));
     const onInput = vi.fn<(dataBase64: string) => void>();
-    const onUserInput = vi.fn();
     const replayWriteState = { suppressedWriteCount: 0 };
     terminal.onData((data) => {
       forwardTerminalData({
         data,
         onInput,
-        onUserInput,
         replayWriteState,
         sessionStatus: "running",
       });
@@ -88,7 +86,6 @@ describe("ghostty terminal", () => {
     await nextFrame();
 
     expect(onInput).not.toHaveBeenCalled();
-    expect(onUserInput).not.toHaveBeenCalled();
 
     writeTerminalOutput({
       data: "\u001b[6n",
@@ -106,7 +103,6 @@ describe("ghostty terminal", () => {
     expect(Buffer.from(encodedReply, "base64").toString("utf8")).toBe(
       "\u001b[1;1R",
     );
-    expect(onUserInput).toHaveBeenCalledOnce();
     expect(replayWriteState.suppressedWriteCount).toBe(0);
     terminal.dispose();
   });

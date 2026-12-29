@@ -8,7 +8,6 @@ import type { TerminalCreateTarget } from "@cloudroom/server-contract";
 
 interface ThreadTerminalPanelProps {
   autoFocus?: boolean;
-  canCreateTerminal: boolean;
   isPanelOpen: boolean;
   isPanelPersistedOpen: boolean;
   fixedPanelTarget?: TerminalCreateTarget;
@@ -24,7 +23,6 @@ interface ThreadTerminalPanelProps {
 
 export function ThreadTerminalPanel({
   autoFocus = false,
-  canCreateTerminal,
   isPanelOpen,
   isPanelPersistedOpen,
   fixedPanelTarget,
@@ -38,7 +36,6 @@ export function ThreadTerminalPanel({
   target,
 }: ThreadTerminalPanelProps) {
   const terminalController = useThreadTerminalController({
-    canCreateTerminal,
     isPanelOpen,
     isPanelPersistedOpen,
     fixedPanelTarget,

@@ -2,8 +2,10 @@ import {
   findOrCreateProjectByLocalPathSource,
   getProjectExecutionDefaults,
   getPublicProjectByLocalPathSource,
+  listProjectSourcesByProjectIds,
   listPublicProjects,
   reorderProject,
+  setMcpScope,
   setProjectGitRemoteUrlIfMissing,
   setProjectHidden,
   updateProject,
@@ -12,6 +14,7 @@ import {
   PROMPT_HISTORY_ENTRY_LIMIT,
   stripGitUrlCredentials,
 } from "@cloudroom/domain";
+import { listLocalMcpServers } from "@cloudroom/process-utils";
 import {
   publicApiRoutes,
   typedRoutes,
@@ -155,6 +158,15 @@ export function registerProjectCrudRoutes(
     return context.json(getProjectExecutionDefaults(deps.db, { projectId }));
   });
 
+  router.get(endpoints.mcpServers, (context) => {
+    const projectId = context.req.param("id");
+    requirePublicProject(deps.db, projectId);
+    const sources = listProjectSourcesByProjectIds(deps.db, [projectId]);
+    return context.json({
+      servers: listLocalMcpServers({ dirs: sources.map(({ path }) => path) }),
+    });
+  });
+
   router.get(endpoints.promptHistory, (context, query) => {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
@@ -178,7 +190,10 @@ export function registerProjectCrudRoutes(
     if (payload.hidden !== undefined) {
       setProjectHidden(deps.db, deps.hub, projectId, payload.hidden);
     }
-    if (payload.name !== undefined) {
+    if (payload.mcpConfig !== undefined) {
+      setMcpScope(deps.db, projectId, payload.mcpConfig);
+    }
+    if (payload.name !== undefined || payload.mcpConfig !== undefined) {
       updateProject(deps.db, deps.hub, projectId, { name: payload.name });
     }
 

@@ -15,6 +15,7 @@ import type {
   ThreadContextWindowUsage,
   TimelineApprovalWorkRow,
   TimelineConversationRow,
+  TimelineNonOperationSystemRow,
   TimelineQuestionWorkRow,
   TimelineRow,
   TimelineRowStatus,
@@ -61,6 +62,7 @@ import {
   buildProviderUserRow,
   finalizeOperationRow,
   formatProvisioningDetail,
+  gotNoAnswer,
   interruptOperationRow,
   mergeProvisioningState,
   parseOperationEvent,
@@ -78,7 +80,7 @@ import {
   projectToolEvent,
   type ToolsState,
 } from "./tools.js";
-import { assembleTimelineRows } from "./turns.js";
+import { assembleTimelineRows, isOfflineRow } from "./turns.js";
 import {
   appendVisibleTextBuffer,
   createVisibleTextBuffer,
@@ -92,6 +94,8 @@ import {
 } from "./utils.js";
 
 const MAX_REASONING_DETAIL_CHARS = 32_000;
+/** A shorter gap is a blip nobody needs to see. Claude's first three tries come within 2 seconds. */
+const OFFLINE_AFTER_MS = 1_500;
 
 interface ReasoningLifecycle {
   key: string;
@@ -156,6 +160,8 @@ interface FoldState {
   repeatedWarnings: Map<string, { row: OpRow; count: number }>;
   permGrantsByScopedKey: Map<string, PermGrantRow>;
   questionsByScopedKey: Map<string, TimelineQuestionWorkRow>;
+  /** The agent gets no answer since `row.startedAt`. One row for all its tries, also after its turn gave up. */
+  outage: { row: TimelineNonOperationSystemRow; shown: boolean } | null;
 }
 
 function createFoldState(workspaceRoot: string | null): FoldState {
@@ -190,7 +196,62 @@ function createFoldState(workspaceRoot: string | null): FoldState {
     repeatedWarnings: new Map(),
     permGrantsByScopedKey: new Map(),
     questionsByScopedKey: new Map(),
+    outage: null,
   };
+}
+
+function noteNoAnswer(
+  state: FoldState,
+  event: Extract<ThreadEvent, { type: "provider/error" }>,
+  meta: EventMeta,
+): void {
+  state.outage ??= {
+    row: {
+      id: messageId(event.threadId, "offline", `${meta.seq}`),
+      threadId: event.threadId,
+      turnId: getEventTurnId(event) ?? null,
+      sourceSeqStart: meta.seq,
+      sourceSeqEnd: meta.seq,
+      startedAt: meta.createdAt,
+      createdAt: meta.createdAt,
+      kind: "system",
+      systemKind: "reconnect",
+      title: "No internet",
+      detail: null,
+      status: null,
+      offline: "now",
+    },
+    shown: false,
+  };
+  const { row, shown } = state.outage;
+  row.sourceSeqEnd = meta.seq;
+  row.createdAt = meta.createdAt;
+  if (event.willRetry !== true) row.detail = event.detail ?? null;
+  if (shown || meta.createdAt - row.startedAt < OFFLINE_AFTER_MS) return;
+  state.outage.shown = true;
+  state.rows.push(row);
+}
+
+/** The agent's next sign of life ends the outage. A turn that gave up does not: Internet Watch restarts it. */
+function endOutage(state: FoldState, event: ThreadEvent, meta: EventMeta): void {
+  if (state.outage === null) return;
+  const { row } = state.outage;
+  let until = meta.createdAt;
+  if (event.type === "client/turn/requested" && event.initiator === "user" && state.openTurnIds.size === 0) {
+    // A new message to a turn that gave up. Nobody knows when the internet came back, so the last try counts.
+    until = row.createdAt;
+  } else if (
+    event.type !== "item/started" &&
+    event.type !== "provider/error" &&
+    event.type !== "system/thread/interrupted" &&
+    !(event.type === "turn/completed" && event.status !== "failed")
+  ) {
+    return;
+  }
+  row.offline = "past";
+  row.title = `Offline for ${durationToCompactString(until - row.startedAt)}`;
+  row.detail = null;
+  state.outage = null;
 }
 
 // ── Reasoning & Assistant Helpers ────────────────────────────────────────────
@@ -787,6 +848,17 @@ export function foldEvents(
   };
 
   for (const { event, meta } of ordered) {
+    const noAnswer = gotNoAnswer(event);
+    if (!noAnswer) endOutage(state, event, meta);
+    // Claude also says its last words as a reply.
+    if (
+      state.outage &&
+      event.type === "item/completed" &&
+      event.item.type === "agentMessage" &&
+      event.item.text.startsWith("API Error: ")
+    ) {
+      continue;
+    }
     const turnId = getEventTurnId(event);
     const providerThreadId = getEventProviderThreadId(event);
     const isRootTurn = turnId !== undefined && acceptedRootTurns.has(turnId);
@@ -1240,6 +1312,10 @@ export function foldEvents(
     }
 
     // Errors & reconnects
+    if (noAnswer) {
+      noteNoAnswer(state, event, meta);
+      continue;
+    }
     const errRow = buildErrorRow(event, meta);
     if (errRow) {
       state.rows.push(errRow);
@@ -1568,6 +1644,8 @@ export function buildThreadTimelineTurnDetailsFromEvents(
     kind: "ungrouped",
     rows: nestedRows.filter(
       (r) =>
+        // The chat itself shows it, next to this group.
+        !isOfflineRow(r) &&
         !(
           r.kind === "conversation" &&
           r.role === "user" &&

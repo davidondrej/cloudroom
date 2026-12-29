@@ -62,6 +62,9 @@ export interface AgentRuntimeOptions {
 
   env?: Record<string, string>;
 
+  /** Extra env vars for one provider plugin's bridge, by plugin id. */
+  providerEnv?: Record<string, Record<string, string>>;
+
   shellEnv?: AgentRuntimeShellEnvironment;
 
   threadStorageRootPath?: string;

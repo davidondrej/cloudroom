@@ -1,15 +1,22 @@
-import type {
-  RoomPluginApi,
-  MessageDispatchHookContext,
-  MessageDispatchHookDecision,
-  PluginTurnFailedEvent,
+import {
+  defineRpcContract,
+  type RoomPluginApi,
+  type MessageDispatchHookContext,
+  type MessageDispatchHookDecision,
+  type PluginTurnFailedEvent,
 } from "@cloudroom/plugin-sdk";
+import { z } from "zod";
 import {
   STABLE_STEPS_MS,
   createInternetMonitor,
   probeInternet,
   type InternetMonitor,
 } from "./src/monitor.js";
+
+export const internetRpcContract = defineRpcContract({
+  /** Asked every 5 seconds by an open chat whose agent gets no answer, for its "No internet" line. */
+  online: { input: z.null(), output: z.boolean() },
+});
 
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -208,6 +215,8 @@ export default function plugin(
       );
     }
   });
+
+  room.rpc.register(internetRpcContract, { online: () => probe() });
 
   room.cli.register({
     name: "internet-watch",

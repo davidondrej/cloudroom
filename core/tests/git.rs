@@ -101,6 +101,58 @@ impl Drop for Repo {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn repo_sync_warns_only_with_work_to_push_on_an_unrecognized_thread_branch() {
+    use cloudroom::workspace::repo_sync::{RepoSync, Target};
+    let repo = Repo::new("repo-sync");
+    repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+    repo.git(&["remote", "add", "origin", ".git/github.com/team/app"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&["config", "cloudroom.repo-sync-home", "room/old"]);
+    repo.git(&["checkout", "-qb", "room/loop"]);
+    let sync = RepoSync::new(&cloudroom::config::Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: String::new(),
+        state_dir: repo.0.clone(),
+        repository: repo.0.clone(),
+        api_url: None,
+        store: "test".into(),
+        instance: None,
+        account_home: repo.0.clone(),
+        default_harness: cloudroom::runtime::Kind::Codex,
+        harnesses: Default::default(),
+        storage: None,
+        rpc_timeout: Default::default(),
+        diagnostic_upload: Default::default(),
+        previous_exit_wait: Default::default(),
+    });
+    let repos = serde_json::from_value::<Vec<_>>(json!([
+        {"repo": "team/app", "branch": "main", "every": 30}
+    ]))
+    .unwrap();
+    let check = || {
+        sync.nudge(&repo.0);
+        sync.check(
+            &repos,
+            vec![Target {
+                path: repo.0.canonicalize().unwrap(),
+                tell: Some("loop".into()),
+                busy: false,
+                shared: false,
+            }],
+        )
+    };
+    let notices = check().await;
+    assert!(notices.is_empty(), "{notices:?}");
+    repo.write("note", "local");
+    assert!(check().await[0].1.contains("RepoSync did not push"));
+    fs::remove_file(repo.0.join("note")).unwrap();
+    assert!(check().await.is_empty());
+    repo.git(&["commit", "--allow-empty", "-qm", "local"]);
+    assert!(check().await[0].1.contains("RepoSync did not push"));
+}
+
 /// `path status insertions deletions` for each file, in order.
 fn summary(files: &Value) -> Vec<String> {
     files

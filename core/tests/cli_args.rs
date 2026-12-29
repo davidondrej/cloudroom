@@ -176,7 +176,12 @@ fn a_pull_never_unpacks_an_archive_another_sandbox_swapped_in() {
             .arg(mac.join(source))
             .arg(format!("{}/", vm.join(to).display()))
             .env("TMPDIR", &folder)
-            .stdout(Stdio::null())
+            // #5697: a reader gone before the receipt prints still gets 141 and the temp archive removed.
+            .stdout(if to == "small" {
+                std::io::pipe().unwrap().1.into()
+            } else {
+                Stdio::null()
+            })
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
@@ -269,7 +274,11 @@ fn a_pull_never_unpacks_an_archive_another_sandbox_swapped_in() {
     };
     // With nobody else on the Mac, both kinds of pull land as before.
     let (code, log, _) = pull("notes.txt", "small", None);
-    assert_eq!(code, Some(0), "{log}");
+    assert_eq!((code, log.as_str()), (Some(141), ""));
+    let mut temp = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name());
+    assert!(!temp.any(|name| name.to_string_lossy().starts_with("cloudroom-pull-")));
     assert_eq!(
         std::fs::read(vm.join("small/notes.txt")).unwrap(),
         b"real\n"

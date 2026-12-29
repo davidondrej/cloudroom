@@ -15,6 +15,7 @@ import { readPrimaryHostIdFromDataDir } from "../../services/hosts/primary-host.
 import { runtimeErrorLogFields } from "../../services/lib/error-log-fields.js";
 import type { PluginService } from "../../services/plugins/plugin-service.js";
 import { isLiteMode } from "../../services/system/lite-mode.js";
+import { receiveTerminalReport } from "../../services/terminals/reconnect.js";
 import type { AppDeps } from "../../types.js";
 
 const LEASE_PERSIST_MAX_GAP_MS = 3_000;
@@ -27,7 +28,7 @@ export interface DaemonTransportSocket {
 
 export type DaemonFrameDeps = Pick<
   AppDeps,
-  "config" | "db" | "hub" | "logger" | "sharedPorts" | "terminalSessions"
+  "config" | "db" | "hub" | "logger" | "sharedPorts"
 >;
 
 export type DaemonPluginCallbacks = Pick<
@@ -189,11 +190,7 @@ export function dispatchDaemonFrame(
       });
       return;
     default:
-      env.deps.terminalSessions.handleDaemonTerminalMessage({
-        hostId: env.hostId,
-        message: frame,
-        sessionId: env.sessionId,
-      });
+      receiveTerminalReport(env.deps, env.hostId, frame);
   }
 }
 

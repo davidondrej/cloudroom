@@ -1,4 +1,4 @@
-import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
+import { checkCommandSource } from "@cloudroom/plugin-sdk/internal/command-guard";
 import { fitImages, summarizeFromCache } from "../../../../../core/src/runtime/pi-requests.mjs";
 
 /** Pi's extension registerProvider() ignores top-level compat; each model must carry it.
@@ -913,7 +913,7 @@ export function fitLocalCompaction(
 }
 
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
-const inspectCloudroomCommand = (${checkCommand.toString()});
+const inspectCloudroomCommand = (${checkCommandSource("bash")});
 const fitImages = (${fitImages.toString()});
 const summarizeFromCache = (${summarizeFromCache.toString()});
 const registerLocalProviders = (${registerLocalProviders.toString()});

@@ -4,18 +4,22 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import "@cloudroom/shared-ui/icon-extended";
 import {
   findLocalPathProjectSourceForHost,
   type Host,
   type LocalPathProjectSource,
+  type McpScope,
+  type Project,
 } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Pill } from "@cloudroom/shared-ui/pill";
 import { ResourceOverflowMenu } from "@cloudroom/shared-ui/resource-list";
+import { Switch } from "@cloudroom/shared-ui/switch";
 import {
   ProjectMachineSetupDialog,
   type ProjectMachineSetupDialogTarget,
@@ -44,6 +48,7 @@ import {
   useAddLocalProjectSource,
   useDeleteLocalProjectSource,
   useUpdateLocalProjectSource,
+  useUpdateProject,
 } from "@/hooks/mutations/project-mutations";
 import {
   isHostPathMissing,
@@ -58,6 +63,7 @@ import {
   type LocalPathSubmitParams,
 } from "@/hooks/useLocalPathPicker";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { sdk } from "@/lib/net/sdk";
 import { formatRelativeTime } from "@/lib/threads/time";
 import {
   getSettingsMachineRoutePath,
@@ -65,6 +71,112 @@ import {
 } from "@cloudroom/client-core";
 
 const EMPTY_SOURCES: readonly LocalPathProjectSource[] = [];
+
+const MCP_SOURCE_LABELS: Record<string, string> = {
+  "claude-user": "Claude",
+  "claude-project": "Project",
+  "claude-plugin": "Plugin",
+  "codex-config": "Codex",
+};
+
+function ProjectMcpSettingsSection({ project }: { project: Project }) {
+  const updateProject = useUpdateProject();
+  const found = useQuery({
+    queryKey: ["project-mcp-servers", project.id],
+    queryFn: ({ signal }) =>
+      sdk.projects.mcpServers({ projectId: project.id, signal }),
+  });
+  const scope: McpScope = project.mcpConfig ?? { mode: "all" };
+  const allow = scope.mode === "selected" ? scope.allow : [];
+  const servers = found.data?.servers ?? [];
+  const names = servers.map((server) => server.name);
+  // An allowed server that is gone stays listed, so it can be turned off.
+  const rows = [
+    ...servers,
+    ...allow
+      .filter((name) => !names.includes(name))
+      .map((name) => ({ name, sources: [] })),
+  ];
+  const save = (mcpConfig: McpScope | null) =>
+    updateProject.mutate({ id: project.id, mcpConfig });
+  const choices: [string, McpScope["mode"], McpScope | null][] = [
+    ["All", "all", null],
+    ["Selected", "selected", { mode: "selected", allow: names }],
+    ["None", "none", { mode: "none" }],
+  ];
+
+  return (
+    <SettingsSection
+      title="MCP servers"
+      description="Pick which local MCP servers threads in this project start. Skipping unused servers saves RAM. Cloudroom Connectors always stay available."
+    >
+      <div className="space-y-3">
+        <div className="inline-flex rounded-full border border-border p-0.5">
+          {choices.map(([label, mode, next]) => (
+            <button
+              key={mode}
+              type="button"
+              // Selected starts with every server found, so it waits for them.
+              disabled={
+                updateProject.isPending ||
+                (mode === "selected" && mode !== scope.mode && !found.isSuccess)
+              }
+              onClick={() => mode !== scope.mode && save(next)}
+              className={cn(
+                "rounded-full px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                mode === scope.mode
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {found.isError ? (
+          <p className="text-sm text-destructive">
+            Could not load local MCP servers.
+          </p>
+        ) : scope.mode !== "selected" ? null : found.isPending ||
+          rows.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            {found.isPending
+              ? "Loading MCP servers…"
+              : "No local MCP servers found for Claude Code or Codex."}
+          </p>
+        ) : (
+          <SettingsRowList>
+            {rows.map(({ name, sources }) => (
+              <SettingsRow key={name} className="justify-between">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-mono text-xs">{name}</span>
+                  {sources.map((source) => (
+                    <SettingsBadge key={source}>
+                      {MCP_SOURCE_LABELS[source]}
+                    </SettingsBadge>
+                  ))}
+                </div>
+                <Switch
+                  aria-label={`Allow ${name}`}
+                  checked={allow.includes(name)}
+                  disabled={updateProject.isPending}
+                  onCheckedChange={(on) =>
+                    save({
+                      mode: "selected",
+                      allow: on
+                        ? [...allow, name].sort()
+                        : allow.filter((other) => other !== name),
+                    })
+                  }
+                />
+              </SettingsRow>
+            ))}
+          </SettingsRowList>
+        )}
+      </div>
+    </SettingsSection>
+  );
+}
 
 function DetailList({ rows }: { rows: readonly [string, ReactNode][] }) {
   return (
@@ -486,6 +598,8 @@ function ProjectDetailSettingsContent({
             </button>
           ) : null}
         </SettingsSection>
+
+        <ProjectMcpSettingsSection project={project} />
 
         <SettingsSection
           title="Thread defaults"

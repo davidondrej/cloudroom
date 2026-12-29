@@ -905,6 +905,10 @@ describe("SkillsLibrary library detail routing", () => {
 
   it("shows not found on an unknown library skill detail route", async () => {
     vi.spyOn(sdk.skills, "list").mockResolvedValue({ skills: [] });
+    vi.spyOn(sdk.skills.team, "list").mockResolvedValue({
+      inTeam: false,
+      skills: [],
+    });
 
     const fetchMock = renderLibrarySkillRoute();
 

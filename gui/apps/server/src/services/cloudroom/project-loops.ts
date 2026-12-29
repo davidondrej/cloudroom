@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { getAppSettings, getProject } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
@@ -17,16 +17,18 @@ const ENV_LIMIT = 256_000;
 
 /** A project's .env files on this Mac, packed like a Cloud thread's copy: base64 of a .tgz. Empty when the folder has
  *  none, or when they are other projects' secrets (#1120), so a copy saved before is replaced; null when there is no folder
- *  or it can't be read, so nothing replaces the loops' saved copy. */
+ *  or it can't be read, so nothing replaces the loops' saved copy. Listed and packed from the folder's real path,
+ *  resolved once, so a folder swapped for a link meanwhile sends nothing (`pack`). */
 export async function packedEnv(root: string | undefined, repository: string | null, dataDir: string): Promise<string | null> {
   if (!root) return null;
   if (envRefusal(root, repository)) return "";
-  const files = await localFiles(root, "env").catch(() => null);
-  if (files === null) return null;
+  const top = await realpath(root).catch(() => null);
+  const files = top === null ? null : await localFiles(top, "env").catch(() => null);
+  if (top === null || files === null) return null;
   if (!files.length) return "";
   const dir = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-loop-env-"));
   try {
-    await pack(root, files, join(dir, "env.tgz"));
+    if (!(await pack(top, files, join(dir, "env.tgz"))).packed.length) return "";
     const env = (await readFile(join(dir, "env.tgz"))).toString("base64");
     if (env.length > ENV_LIMIT) throw new ApiError(400, "cloud_automation", "The project's .env files are too large to copy (over 190 KB).");
     return env;

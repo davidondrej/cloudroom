@@ -331,6 +331,7 @@ type ExpectedProjectsKey =
   | "files"
   | "get"
   | "list"
+  | "mcpServers"
   | "paths"
   | "promptHistory"
   | "reorder"

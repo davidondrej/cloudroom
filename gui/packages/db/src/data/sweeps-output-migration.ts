@@ -51,8 +51,10 @@ const LEGACY_IMAGE_TARGET: RetainedEventOutputTarget = (() => {
 const SCAN_COMPLETED_EVENTS_SQL =
   "SELECT id, created_at FROM events WHERE type = ? AND item_kind = ? AND created_at < ? AND (created_at, id) > (?, ?) ORDER BY created_at, id LIMIT ?";
 
+// Keep the migration cutoff as a filter. Otherwise SQLite can use it as
+// the index bound and scan past the window end on every empty search.
 const FIND_COMPLETED_CANDIDATE_SQL =
-  "SELECT id, created_at, created_at AS scan_created_at, data, thread_id FROM events WHERE type = ? AND item_kind = ? AND created_at < ? AND (created_at, id) > (?, ?) AND (created_at, id) <= (?, ?) AND CASE WHEN octet_length(data) > ? THEN 0 WHEN json_valid(data) THEN json_type(data, ?) IN ('text', 'object', 'array') AND json_type(data, ?) IS NULL AND json_extract(data, ?) = ? AND octet_length(json_extract(data, ?)) > ? ELSE 0 END ORDER BY created_at, id LIMIT 1";
+  "SELECT id, created_at, created_at AS scan_created_at, data, thread_id FROM events WHERE type = ? AND item_kind = ? AND (created_at < ?) IS TRUE AND (created_at, id) > (?, ?) AND (created_at, id) <= (?, ?) AND CASE WHEN octet_length(data) > ? THEN 0 WHEN json_valid(data) THEN json_type(data, ?) IN ('text', 'object', 'array') AND json_type(data, ?) IS NULL AND json_extract(data, ?) = ? AND octet_length(json_extract(data, ?)) > ? ELSE 0 END ORDER BY created_at, id LIMIT 1";
 
 const SCAN_LEGACY_IMAGE_EVENTS_SQL =
   "SELECT id, 0 AS created_at FROM events WHERE id > ? ORDER BY id LIMIT ?";

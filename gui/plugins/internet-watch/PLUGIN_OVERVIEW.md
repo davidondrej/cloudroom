@@ -3,6 +3,7 @@ Resume Local threads that died because your internet dropped. When the internet 
 ## What you get
 
 - A "Waiting for internet" card on each thread that lost its connection.
+- In a Claude chat, one "No internet" line instead of an error. It turns into "Back online", then "Offline for 1m 9s".
 - Threads resume within about 10 seconds of the internet coming back, even after an app restart.
 - Flaky Wi-Fi cannot burn your retries: each retry needs the internet to stay up longer (5 s, then 30 s, 2 min, 5 min).
 - Up to 4 retries in a row of its own. Plan-limit and overload retries do not use them up. A turn stops at 9 attempts in all.

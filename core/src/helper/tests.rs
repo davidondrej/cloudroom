@@ -104,7 +104,7 @@ async fn browser_path_streaming_upload_readiness_and_privacy() {
     tokio::spawn(app(tokio::net::UnixListener::bind(&socket).unwrap()));
     let (info, _tasks) = super::tunnel::test_proxy(socket, "test-generation").await;
     let (port, host) = (info.local_port, info.authority().to_owned());
-    assert!(info.healthy().await); // HEAD 405 still proves the transport works.
+    assert!(info.healthy().await.0); // HEAD 405 still proves the transport works.
     let get =
         |path: &str, extra: &str| format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
     let (status, head, body) = request(port, get("/", ""), b"").await;
@@ -1332,5 +1332,119 @@ async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
         }
     });
     assert_eq!(get("bad.pem", moved).await.unwrap().status(), 302);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_relay_that_carries_only_websocket_messages_gets_frames() {
+    // #1798, #3896: as client.py, behind the relay in front of a user's VPS. It refuses the raw upgrade; a real handshake
+    // then carries the same bytes in frames, and the next tunnel starts with one. Core's close with 4409: nothing listens.
+    // Only the readiness probe's own tunnel says where it stopped, not an API request's that fails meanwhile.
+    let root = folder("frames");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (held, release) = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    tokio::spawn({
+        let (seen, held, release) = (seen.clone(), held.clone(), release.clone());
+        async move {
+            let mut probe = None;
+            for answer in ["refuse", "page", "down", "probe", "api"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let key = head
+                    .lines()
+                    .find(|line| line.to_lowercase().starts_with("sec-websocket-key: "))
+                    .map(|line| &line[19..]);
+                seen.lock().unwrap().push(key.is_some());
+                if answer == "refuse" {
+                    let refused =
+                        b"HTTP/1.1 400 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(refused).await;
+                    continue;
+                }
+                let accept = crate::runtime::terminal::ws_accept(key.unwrap());
+                let switched = format!(
+                    "HTTP/1.1 101 X\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                stream.write_all(switched.as_bytes()).await.unwrap();
+                if answer == "down" {
+                    let _ = stream.write_all(&[0x88, 0x02, 0x11, 0x39]).await; // 4409
+                    continue;
+                }
+                if answer == "probe" {
+                    probe = Some(stream); // Opened, and nothing back yet.
+                    held.notify_one();
+                    continue;
+                }
+                if answer == "api" {
+                    let _ = stream.write_all(&[0x88, 0x02, 0x11, 0x96]).await; // 4502
+                    continue;
+                }
+                let (mut frame, mut mask) = ([0u8; 2], [0u8; 4]);
+                stream.read_exact(&mut frame).await.unwrap();
+                stream.read_exact(&mut mask).await.unwrap();
+                let mut data = vec![0u8; usize::from(frame[1] & 0x7f)];
+                stream.read_exact(&mut data).await.unwrap();
+                data.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, byte)| *byte ^= mask[i & 3]);
+                assert!(frame[1] & 0x80 != 0 && data.starts_with(b"GET / HTTP/1.1\r\n"));
+                let page = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+                let mut out = vec![0x82, page.len() as u8];
+                out.extend_from_slice(page);
+                out.extend_from_slice(&[0x88, 0x02, 0x03, 0xe8]);
+                stream.write_all(&out).await.unwrap();
+            }
+            release.notified().await;
+            drop(probe);
+        }
+    });
+    let core = super::net::Core {
+        url: url.clone(),
+        headers: Vec::new(),
+        sandbox: true,
+        thread: None,
+        key: (url, String::new()),
+        config: Value::Null,
+        connection: Value::Null,
+    };
+    let shared = super::net::Shared::new(root.clone());
+    let metadata = json!({"tunnel": true, "reuse": true, "reasons": true});
+    let mut tunnel = super::tunnel::Tunnel::open(
+        &shared,
+        &root,
+        core,
+        3000,
+        "gen".into(),
+        "deadbeefdeadbeef",
+        metadata,
+        false,
+        0,
+    )
+    .await
+    .unwrap();
+    let (port, host) = (tunnel.info.local_port, tunnel.info.authority().to_owned());
+    let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let (status, _, body) = request(port, get.clone(), b"").await;
+    assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+    let (status, _, body) = request(port, get.clone(), b"").await;
+    assert!(status == 502 && String::from_utf8_lossy(&body).contains("isn't running"));
+    let info = tunnel.info.clone();
+    let probe = tokio::spawn(async move { info.healthy().await });
+    held.notified().await;
+    assert_eq!(request(port, get, b"").await.0, 502); // Got HTTP 502 while the probe waits.
+    release.notify_one();
+    let closed = "the tunnel closed before the app answered".to_owned();
+    assert_eq!(probe.await.unwrap(), (false, Some(closed)));
+    assert_eq!(*seen.lock().unwrap(), [false, true, true, true, true]);
+    tunnel.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }

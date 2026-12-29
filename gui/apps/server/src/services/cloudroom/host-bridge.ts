@@ -320,10 +320,9 @@ export class CloudHostBridge {
     return { state: "queued", queuedMessageId: held.id, status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
   }
 
-  /** Cloudroom's own note to a Local agent, unless it is working and `hears` the same from its running command. */
-  async noteLocal(threadId: string, text: string, hears: boolean): Promise<void> {
-    const thread = this.getThread(threadId);
-    if (thread?.executionTarget !== "local" || (hears && thread.status === "active")) return;
+  /** Cloudroom's own note to a Local agent, unless it `heard` the same from its own command. */
+  async noteLocal(threadId: string, text: string, heard: () => Promise<boolean>): Promise<void> {
+    if (this.getThread(threadId)?.executionTarget !== "local" || await heard()) return;
     const { queueParentSystemMessage } = await import("../threads/parent-system-messages.js");
     await queueParentSystemMessage(this.deps as LoggedPendingInteractionWorkSessionDeps, {
       parentThreadId: threadId, input: [{ type: "text", text, mentions: [] }], systemMessageKind: "unlabeled", systemMessageSubject: null,
@@ -566,7 +565,7 @@ export class CloudHostBridge {
     return Boolean(systemPrompt?.includes(ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER));
   }
 
-  resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> { return withPluginContext(input); }
+  resolvePluginMentions(input: PromptInput[], threadId?: string): Promise<PromptInput[]> { return withPluginContext(input, threadId); }
 
   prepareInstructionInput(prompt: { text: string; content?: unknown }, customInstructions: string, limit: number) {
     return prepareCloudInstructionInput(prompt, customInstructions, limit);

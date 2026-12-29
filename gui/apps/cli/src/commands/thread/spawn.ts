@@ -9,6 +9,7 @@ import {
   type EnvironmentMachineSelection,
   type GitBranchSelection,
   type JsonValue,
+  type McpScope,
   type Thread,
 } from "@cloudroom/domain";
 import {
@@ -77,6 +78,7 @@ interface SpawnFlags {
   json?: boolean;
   machine?: string;
   machineInputs?: string;
+  mcp?: string;
   model?: string;
   newEnvironment?: string;
   newMachine?: string;
@@ -99,6 +101,15 @@ interface SpawnFlags {
   sourceThread?: string;
   title?: string;
   visibility?: string;
+}
+
+/** `--mcp none`, `--mcp all`, or `--mcp name1,name2`. */
+function parseMcpScope(flag: string): McpScope {
+  const mode = flag.trim().toLowerCase();
+  if (mode === "none" || mode === "all") return { mode };
+  const names = flag.split(",").map((name) => name.trim()).filter(Boolean);
+  if (names.length > 0) return { mode: "selected", allow: [...new Set(names)] };
+  throw new Error("--mcp requires 'none', 'all', or comma-separated server names.");
 }
 
 export function requireHostId(hostId: string | null): string {
@@ -575,6 +586,10 @@ export function registerSpawnCommand(
       "With --machine cloud: the only API keys it gets, like KEY,.env or none. It can't use this computer either, unless you add --allow-mac",
     )
     .option("--allow-mac", "With --secrets: it can still use this computer")
+    .option(
+      "--mcp <servers>",
+      "MCP servers for this thread: none, all, or comma-separated names (overrides project MCP settings)",
+    )
     .option("--parent-thread <id>", "Parent thread ID for worker thread links")
     .option("--parent-self", "Parent the new thread to ROOM_THREAD_ID")
     .option(
@@ -874,6 +889,7 @@ export function registerSpawnCommand(
 
           const spawnPayload: Parameters<typeof sdk.threads.spawn>[0] = {
             requestId,
+            ...(opts.mcp === undefined ? {} : { mcpConfig: parseMcpScope(opts.mcp) }),
             ...(isCloud
               ? {
                   executionTarget: "cloud" as const,

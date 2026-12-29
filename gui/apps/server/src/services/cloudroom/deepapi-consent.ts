@@ -18,7 +18,6 @@ export function createDeepapiConsent(runtime: CloudRuntime) {
     if (!interactions || signal.aborted) return false;
     const session = await runtime.sandboxes.consentSession(id);
     const claim = await session.send();
-    if (z.object({ allow: z.literal(true) }).safeParse(claim).success) return true;
     // `day` comes only with the daily card: credits used today, and how many more a yes allows.
     const card = z.object({ card: z.literal(id), day: z.object({ used: z.number(), step: z.number() }).optional(), expires: z.number() }).safeParse(claim);
     if (!card.success) return false;

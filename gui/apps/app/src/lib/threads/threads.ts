@@ -1,5 +1,5 @@
 import type { Thread } from "@cloudroom/domain";
-import type { TerminalSession, TimelineRow } from "@cloudroom/server-contract";
+import type { TimelineRow } from "@cloudroom/server-contract";
 import { atom } from "jotai";
 import { atomFamily } from "@/lib/atom-family";
 
@@ -50,33 +50,6 @@ export function hasThreadProvisioningFailure(
         row.systemKind === "error" &&
         row.title === "Provisioning thread failed",
   );
-}
-
-interface RetainedTerminalSessionArgs {
-  retainedTerminalId: string | null;
-  session: TerminalSession;
-}
-
-export function shouldShowRetainedTerminalSession({
-  retainedTerminalId,
-  session,
-}: RetainedTerminalSessionArgs): boolean {
-  switch (session.status) {
-    case "starting":
-    case "running":
-      return true;
-    case "disconnected":
-      return session.id === retainedTerminalId;
-    case "exited":
-      return false;
-  }
-}
-
-export function shouldCloseUnretainedDisconnectedTerminalSession({
-  retainedTerminalId,
-  session,
-}: RetainedTerminalSessionArgs): boolean {
-  return session.status === "disconnected" && session.id !== retainedTerminalId;
 }
 
 export interface ScrollAnchor {

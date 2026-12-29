@@ -16,6 +16,7 @@ import {
   getEnvironment,
   getPreparingEnvironment,
   getProject,
+  getProjectSourceByHost,
   getThread,
   listProjectSourcesByHost,
   listProjectSourcesByProjectIds,
@@ -519,9 +520,6 @@ export async function prepareLocalForkCode(deps: AppDeps, source: Thread, folder
 }
 
 async function localForkFolder(deps: AppDeps, source: Thread): Promise<string> {
-  const hostId = resolvePrimaryHostId(deps);
-  const project = getProject(deps.db, source.projectId);
-  if (hostId && project) await ensureProjectCheckoutForThread(deps, { project, hostId });
   return (await localEnvironment(deps, source).catch((error: unknown) => {
     throw error instanceof ApiError && error.body.code === "teleport_unavailable"
       ? new ApiError(409, "fork_unavailable", `This project has no folder on this ${computer} and no repository to clone. Add its folder here, or fork to Cloud.`)
@@ -711,9 +709,14 @@ async function localEnvironment(deps: AppDeps, thread: Thread) {
   ];
   const environment = candidates.find((candidate) => candidate && candidate.hostId === hostId && !candidate.isWorktree && candidate.path && existsSync(candidate.path));
   if (environment?.path) return { ...environment, path: environment.path };
-  const folder = folders.find((path) => existsSync(path));
+  // A project that is only on GitHub is cloned here first, as for a new Local thread.
+  const project = folders.length ? null : getProject(deps.db, thread.projectId);
+  if (project) await ensureProjectCheckoutForThread(deps, { project, hostId });
+  const folder = project ? getProjectSourceByHost(deps.db, project.id, hostId)?.path : folders.find((path) => existsSync(path));
   if (!folder)
-    throw new ApiError(409, "teleport_unavailable", "This project has no folder on this computer. Add the project folder here, then retry.");
+    throw new ApiError(409, "teleport_unavailable", folders.length
+      ? "This project's folder is no longer on this computer. Set its new place in the project's settings, then retry."
+      : "This project has no folder on this computer and no repository to clone. Choose Add local path in the project's menu, then retry.");
   const created = await provisionUnmanagedEnvironmentForPath(deps, { hostId, path: folder, projectId: thread.projectId });
   if ("failure" in created) throw new ApiError(409, "teleport_unavailable", `${created.failure} The thread stays in Cloud.`);
   return created;

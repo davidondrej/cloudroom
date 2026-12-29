@@ -15,6 +15,7 @@ import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { resolveWindowsShim, windowsExecutableExtensions } from "./windows.js";
 
 export type KnownCli = "codex" | "claude" | "opencode" | "fx";
+export const CODEX_CLI = "codex";
 
 function isExecutableFile(candidate: string): boolean {
   try {
@@ -306,7 +307,9 @@ export function findCliExecutable(
   // OpenAI's official Codex wins over PATH: it is the one copy we can always
   // update, however tangled the Mac's npm or Homebrew copies are.
   const official =
-    cli === "codex" && process.getuid?.() !== 0 ? officialCodexPaths(env) : [];
+    cli === CODEX_CLI && process.getuid?.() !== 0
+      ? officialCodexPaths(env)
+      : [];
   const candidates = withWindowsExtensions(
     [...official, ...pathCandidates(cli, env), ...fallbackCandidates(cli, env)],
     env,

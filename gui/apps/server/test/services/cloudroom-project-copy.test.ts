@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -123,15 +123,15 @@ it("Cloud threads started together share one scan of their project folder, and a
   }
 });
 
-it("Windows packs non-ASCII and long file names so the sandbox's tar unpacks them unchanged (#2224)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+it("packs non-ASCII and long file names so the sandbox's tar unpacks them unchanged, as Windows' tar.exe couldn't (#2224)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cloudroom-project-copy-")));
   const files = ["docs/Financiën.md", `src/${"lang-".repeat(30)}.ts`, "😀 notes.txt"];
   try {
     for (const path of files) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), path);
     }
-    await pack(root, files, join(root, "out.tgz"), "win32");
+    await pack(root, files, join(root, "out.tgz"));
     mkdirSync(join(root, "cloud"));
     execFileSync("tar", ["-xzf", join(root, "out.tgz"), "-C", join(root, "cloud")]);
     expect(files.map((path) => readFileSync(join(root, "cloud", path), "utf8"))).toEqual(files);
@@ -255,17 +255,18 @@ it("a large project Cloud can't clone sends its skills with its .env files, so i
     expect(await skillFiles(root)).toEqual([]);
     // A folder without Git lists them too, but never through a link out of the project.
     rmSync(join(root, ".git"), { recursive: true });
-    const paths = async () => (await skillFiles(root)).map((file) => file.path).sort();
+    const paths = async () => (await skillFiles(root)).sort();
     expect(await paths()).toEqual(skills);
     // A checkout nested in a skill folder is skipped whole, since its ignores aren't read.
     mkdirSync(join(root, ".claude/skills/vendored/.git"), { recursive: true });
     writeFileSync(join(root, ".claude/skills/vendored/SKILL.md"), "x");
     expect(await paths()).toEqual(skills);
-    // A file that grew since it was listed is left out, so the cap holds.
+    // A file that grew past the 10 MB cap since it was listed is left out, so the cap holds, and the others still go.
     const archive = join(outside, "skills.tgz"), listed = await skillFiles(root);
-    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "xx");
+    truncateSync(join(root, ".agents/skills/review/SKILL.md"), 11 * 1024 * 1024);
     expect(await packSkills(root, archive, listed)).toBe(true);
     expect(execFileSync("tar", ["-tzf", archive]).toString().trim()).toBe(".claude/skills/deploy/SKILL.md");
+    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "x");
     rmSync(archive);
     // So is a `.agents` that is its own checkout.
     mkdirSync(join(root, ".agents/.git"));

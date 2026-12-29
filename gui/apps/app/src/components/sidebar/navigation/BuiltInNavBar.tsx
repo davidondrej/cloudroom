@@ -14,6 +14,7 @@ import {
   getSkillsRoutePath,
 } from "@cloudroom/client-core";
 import { isPluginsRoutePath, isSkillsRoutePath } from "@/lib/links/routes";
+import { TeamSkillsDot } from "./TeamSkillsDot";
 import {
   ProjectListNewThreadAction,
   ProjectListSearchThreadsAction,
@@ -57,6 +58,7 @@ function makeResourceEntry(spec: {
   id: string;
   title: string;
   icon: IconName;
+  badge?: ReactNode;
   routePath: string;
   isActive: (pathname: string) => boolean;
   onNavigate?: () => void;
@@ -70,6 +72,7 @@ function makeResourceEntry(spec: {
       <ResourceNavSidebarItem
         icon={spec.icon}
         title={spec.title}
+        badge={spec.badge}
         routePath={spec.routePath}
         isRouteActive={spec.isActive}
         onNavigate={spec.onNavigate}
@@ -145,6 +148,7 @@ export function BuiltInSidebarNavigation({
       id: "skills",
       title: "Skills",
       icon: "Zap",
+      badge: <TeamSkillsDot />,
       routePath: getSkillsRoutePath(),
       isActive: isSkillsRoutePath,
       onNavigate,

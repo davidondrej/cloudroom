@@ -1368,6 +1368,41 @@ describe("slow query index plans", () => {
     db.$client.close();
   });
 
+  it("stops a completed output search at the window end even when timestamps tie", () => {
+    const { db, thread } = setup();
+    try {
+      const data = JSON.stringify({
+        item: { type: "toolCall", result: "x".repeat(40_000) },
+      });
+      db.$client
+        .prepare(`
+          INSERT INTO events (id, thread_id, scope_kind, turn_id, sequence, type, item_kind, created_at, data)
+          VALUES ('a', ?, 'turn', 't', 1, 'item/completed', 'toolCall', 10, '{}'),
+                 ('b', ?, 'turn', 't', 2, 'item/completed', 'toolCall', 10, ?)
+        `)
+        .run(thread.id, thread.id, data);
+      const advance = () =>
+        migrateNextCompletedEventItemOutput(db, {
+          itemKind: "toolCall",
+          outputPath: "result",
+          limit: 1,
+          migratedAt: 11,
+        });
+      const statements = captureStatements(db, () => {
+        expect(advance().action).toBe("scanned");
+      });
+      const candidate = statements.find(({ sql }) =>
+        sql.includes("AS scan_created_at"),
+      )!;
+      expect(queryPlanDetails({ db, ...candidate })).toContain(
+        "(created_at,id)<(?,?)",
+      );
+      expect(advance().eventId).toBe("b");
+    } finally {
+      db.$client.close();
+    }
+  });
+
   it("bounds legacy image generation migration with the event primary key", () => {
     const { db, logger, thread } = setup();
     const migratedAt = Date.now();

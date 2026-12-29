@@ -115,15 +115,17 @@ it("shows a Cloud thread's sandbox resize card from the website and approves the
     id, title: "Resize sandbox to 8 vCPU / 16 GB RAM",
     payload: { from_vcpus: 4, from_memory_gb: 8, target_vcpus: 8, target_memory_gb: 16, target_memory_mib: 16384, extra_ram_credits_per_hour: 600, credits_left: 50_000, reason: "Build OOMed" },
   };
-  const pendingInteractions = { requestPluginInteraction: async (args: { rendererId: string; payload: unknown }) => { shown.push(args); return { outcome: "submitted", value: { approve: true } } as PluginInteractionResult; } };
+  const pendingInteractions = { requestPluginInteraction: async (args: { rendererId: string; payload: unknown; signal: AbortSignal }) => { shown.push(args); return (args.signal.aborted ? { outcome: "cancelled", reason: "request-aborted" } : { outcome: "submitted", value: { approve: true } }) as PluginInteractionResult; } };
   let failOnce = true;
   const approvals = new GpuApprovals(
     { pendingInteractions: pendingInteractions as never },
     async () => ({}),
     async (body) => {
+      // The minute's check lands while the resize applies, so nothing waits then. The failed try still brings the card back.
+      if (body.check) return { pending: false };
       resizeCalls.push(body);
       if (body.card) return { approval: resizeCard };
-      if (failOnce) { failOnce = false; throw new Error("Turn still finishing"); }
+      if (failOnce) { failOnce = false; await approvals.recheck(); throw new Error("Turn still finishing"); }
       return { status: "applied" };
     },
   );
@@ -223,26 +225,30 @@ it.each(["card", "approved budget"])("stops the GPU and says why when the agent 
 });
 
 // Production, 2026-12-28: the GPU sold out between the card and the click. The card closed, and nobody heard why.
-it("brings the card back with the error while it still waits, then tells an idle Local agent why the GPU didn't start", async () => {
+it.each([false, true])("brings the card back with the error while it still waits, then tells a Local agent why the GPU didn't start (heard: %s)", async (heard) => {
   app = await createTestAppHarness();
   const { thread, environment } = seedThreadFixture(app), { gpuApprovals, sandboxes } = cloudroom(app.deps), cards = app.deps.pendingInteractions;
   seedThreadRuntimeState(app.deps, { environmentId: environment.id, threadId: thread.id, providerThreadId: "native" });
   const open = () => cards.listPendingThreadInteractions(thread.id), errors = ["The website can't be reached.", "The GPU could not start: out of stock."];
-  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ decide }) => {
+  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ decide, check }) => {
     if (decide) throw new Error(errors.shift());
-    return errors.length ? { approval: card(9_000) } : {};
+    return check ? { pending: false, heard } : errors.length ? { approval: card(9_000) } : {};
   });
   const approve = () => cards.respondToInteraction({ threadId: thread.id, interactionId: open()[0]!.id, value: { approve: true } });
   gpuApprovals.show(thread.id, card(9_000));
   approve();
   await vi.waitFor(() => expect(open()[0]?.payload).toMatchObject({ data: { error: "The website can't be reached." } }));
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
   approve();
+  await vi.advanceTimersByTimeAsync(10_000);
+  vi.useRealTimers();
   const notes = () => app.db.select().from(events).where(eq(events.type, "client/turn/requested")).all().map((row) => JSON.parse(row.data)).filter((data) => data.initiator === "system");
-  await vi.waitFor(() => expect(notes().map((data) => data.input[0].text)).toEqual(["[Cloudroom] The GPU could not start: out of stock."]));
+  if (heard) await new Promise((resolve) => setTimeout(resolve, 100));
+  await vi.waitFor(() => expect(notes().map((data) => data.input[0].text)).toEqual(heard ? [] : ["[Cloudroom] The GPU could not start: out of stock."]));
   expect(open()).toEqual([]);
 });
 
-it("waits while another card is open, and comes back after an app restart", async () => {
+it("waits while another card is open, and comes back after the app quits or crashes", async () => {
   const { threadId, sandboxes } = await slowThread(), cards = app.deps.pendingInteractions;
   vi.spyOn(sandboxes, "gpu").mockResolvedValue({ approval: card(9_000) });
   const open = () => cards.listPendingThreadInteractions(threadId).map(({ origin }) => (origin as { pluginId: string }).pluginId);
@@ -253,8 +259,10 @@ it("waits while another card is open, and comes back after an app restart", asyn
   expect(open()).toEqual(["secrets"]);
   other.abort();
   await vi.waitFor(() => expect(open()).toEqual(["gpu"]), 5_000);
-  new PendingInteractionLifecycle(app.deps).start();
-  expect(open()).toEqual([]);
-  new GpuApprovals(app.deps, (body) => sandboxes.gpu(body)).reopen();
-  await vi.waitFor(() => expect(open()).toEqual(["gpu"]));
+  for (const close of [() => cards.interruptPluginInteractions("gpu"), () => new PendingInteractionLifecycle(app.deps).start()]) {
+    close();
+    expect(open()).toEqual([]);
+    new GpuApprovals(app.deps, (body) => sandboxes.gpu(body)).reopen();
+    await vi.waitFor(() => expect(open()).toEqual(["gpu"]));
+  }
 });

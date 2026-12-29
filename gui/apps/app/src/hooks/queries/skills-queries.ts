@@ -7,6 +7,7 @@ import {
   skillListResponseSchema,
   type DeleteSkillRequest,
   type SkillSummary,
+  type TeamSkill,
 } from "@cloudroom/server-contract";
 import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
 import { useScopedMutation } from "@/hooks/mutations/mutation-helpers";
@@ -16,6 +17,7 @@ import {
   projectSkillsQueryKey,
   skillContentQueryKey,
   skillFilesQueryKey,
+  teamSkillsQueryKey,
 } from "@/hooks/queries/query-keys";
 import { createLastKnownCache } from "@/lib/settings/caches";
 import { sdk } from "@/lib/net/sdk";
@@ -139,3 +141,21 @@ export function useDeleteSkill(projectId: string) {
     },
   });
 }
+
+const NO_TEAM_SKILLS: readonly TeamSkill[] = [];
+
+/** What the user's team shares (docs/scopes/organizations.md#team-skills). The local server knows it from the
+ *  Organization plugin's poll and says when it changes, so this asks the website nothing. */
+export function useTeamSkills() {
+  const { data } = useQuery({
+    queryKey: teamSkillsQueryKey(),
+    queryFn: ({ signal }) => sdk.skills.team.list({ signal }),
+    staleTime: 60_000,
+    retry: false,
+  });
+  return { inTeam: data?.inTeam ?? false, skills: data?.skills ?? NO_TEAM_SKILLS };
+}
+
+/** A teammate's skill that is not here yet, or changed since it was added. */
+export const isTeamSkillWaiting = (skill: TeamSkill) =>
+  skill.status === "new" || skill.status === "update";

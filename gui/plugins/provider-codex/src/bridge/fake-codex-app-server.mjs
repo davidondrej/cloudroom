@@ -201,6 +201,19 @@ const sigtermDelayMs = script?.sigtermDelayMs ?? 0;
  * child like the real app-server's database. `thread/fork` does not copy them.
  */
 const goalStatePath = script?.goalStatePath ?? null;
+/** `argvLogPath`: one JSON line per child with the args the bridge added after the script path. */
+const argvLogPath = script?.argvLogPath ?? null;
+/**
+ * config/read echoes the `-c projects={...}` trust flag like real Codex. `configProjects` entries win over it, the
+ * way managed settings do, and `configLayers` is returned as the layer list.
+ */
+const flagProjects = Object.fromEntries(
+  [
+    ...(
+      process.argv.find((arg) => arg.startsWith("projects={")) ?? ""
+    ).matchAll(/("(?:[^"\\]|\\.)*")=\{trust_level="untrusted"\}/gu),
+  ].map(([, key]) => [JSON.parse(key), { trust_level: "untrusted" }]),
+);
 
 function logProcessStep(step) {
   if (processLogPath === null) {
@@ -222,6 +235,9 @@ process.on("SIGTERM", () => {
   exitCleanly();
 });
 logProcessStep("spawn");
+if (argvLogPath !== null) {
+  appendFileSync(argvLogPath, `${JSON.stringify(process.argv.slice(3))}\n`);
+}
 let scriptedTurnIndex = 0;
 
 function readArchivedThreadIds() {
@@ -378,7 +394,9 @@ async function handleRequest(message) {
         config: {
           model: script?.configModel ?? null,
           features: { hooks: true },
+          projects: { ...flagProjects, ...script?.configProjects },
         },
+        ...(script?.configLayers ? { layers: script.configLayers } : {}),
       });
       return;
     case "account/rateLimits/read":

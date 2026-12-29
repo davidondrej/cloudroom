@@ -1913,9 +1913,13 @@ export interface PluginMentionProviderRegistration {
    * Resolves one picked item into agent context, called once per unique
    * item at message send time. The returned `context` is attached to the
    * message as an agent-visible (user-hidden) prompt input. Throwing blocks
-   * the send with a visible error.
+   * the send with a visible error. `target.threadId` is the Cloud thread the
+   * message goes to, which may not be the one the item was picked in: a pasted
+   * item keeps its id. Null for a Local or new thread; older apps pass no
+   * `target`. A send that is retried resolves again and must get the same
+   * `context`.
    */
-  resolve(itemId: string):
+  resolve(itemId: string, target?: { threadId: string | null }):
     | {
         context: string;
         experimental_images?: readonly ExperimentalPluginMentionImage[];

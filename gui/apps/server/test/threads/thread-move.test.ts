@@ -482,6 +482,36 @@ describe("thread move", () => {
     });
   });
 
+  it("shows a blocked Cloud self-move when a child is running, while a manual move answers directly", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread, from, to, moveProject } = seedCloudThread(
+        harness,
+        "active",
+      );
+      await setMacAccess(harness.deps, "full");
+      createThread(harness.db, harness.hub, {
+        projectId: from.id,
+        parentThreadId: thread.id,
+        executionTarget: "cloud",
+        providerId: "codex",
+        status: "active",
+      });
+
+      const response = await move(harness, thread.id, to.id);
+      expect(response.status).toBe(409);
+      expect(refusedMoves(harness, thread.id)).toHaveLength(0);
+
+      cloudroom(harness.deps).moveRequest!(thread.id, to.id);
+      await vi.waitFor(() =>
+        expect(refusedMoves(harness, thread.id)).toHaveLength(1),
+      );
+      expect(refusedMoves(harness, thread.id)[0]!.data).toContain(
+        "subagents finish",
+      );
+      expect(moveProject).not.toHaveBeenCalled();
+    });
+  });
+
   it("runs a Cloud agent's own move only while Mac access is Full", async () => {
     await withTestHarness(async (harness) => {
       const { thread, from, to, moveProject } = seedCloudThread(

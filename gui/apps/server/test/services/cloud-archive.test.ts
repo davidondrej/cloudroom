@@ -15,7 +15,9 @@ import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { CloudSync, type SyncHost } from "../../src/services/cloudroom/cloud-sync.js";
 import { CloudThreadStates } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { binding, saveBinding } from "../../src/services/cloudroom/store.js";
 import type { SandboxDirectory, ThreadChange, ThreadPage } from "../../src/services/cloudroom/sandboxes.js";
+import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 
@@ -150,6 +152,37 @@ it("rejects a confirmed archive of a family containing another account's thread 
     expect((await result.json()).code).toBe("cloudroom_other_account");
     for (const thread of [parent, child])
       expect(getThread(harness.db, thread.id)?.archivedAt).toBeNull();
+  } finally {
+    service.stop();
+    await harness.cleanup();
+  }
+});
+
+it.each([
+  { actFrom: 1, home: null, archived: true },
+  { actFrom: 0, home: "elsewhere", archived: true },
+  { actFrom: 1, home: null, archived: false },
+])("mirrors a shared child's CLI archive only while Core still has it archived (#4560) %o", async ({ actFrom, home, archived }) => {
+  const { harness, service, parent, child } = await archiveFixture(true);
+  const session = "cr_child_test";
+  saveBinding(harness.db, child.id, { sessionId: session });
+  service.threadStates.set(child.id, { session, actFrom, home, from: parent.id });
+  vi.spyOn(service.sandboxes, "isAwake").mockReturnValue(true);
+  vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url: "http://127.0.0.1:12341", token: "fixture" });
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/requests/archive")) return Response.json({ archived });
+    if (path !== `/v1/sessions/${session}/stream`) return Response.json({});
+    const record = { sequence: 1, session_id: session, kind: "archive", data: { id: session, archived: true, kept_live: [] } };
+    return new Response(`id: 1\nevent: record\ndata: ${JSON.stringify(record)}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+  });
+  try {
+    // The delivery tick follows idle children at home and only watched ones elsewhere.
+    if (home === "elsewhere") harness.hub.subscribe(createMockHubSocket(), { kind: "thread-detail", threadId: child.id });
+    service.start();
+    await vi.waitFor(() => expect(binding(harness.db, child.id)?.cursor).toBe(1), { timeout: 4000 });
+    expect(getThread(harness.db, child.id)?.archivedAt).toEqual(archived ? expect.any(Number) : null);
+    expect(getThread(harness.db, parent.id)?.archivedAt).toBeNull();
   } finally {
     service.stop();
     await harness.cleanup();

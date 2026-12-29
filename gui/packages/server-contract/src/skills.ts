@@ -73,3 +73,44 @@ export const registrySkillInstallResponseSchema = z.object({
 export type RegistrySkillInstallResponse = z.infer<
   typeof registrySkillInstallResponseSchema
 >;
+
+// Team skills (docs/scopes/organizations.md#team-skills).
+const teamSkill = z.object({
+  name: nonEmpty,
+  /** Who shares it: their first name, and the email that says which one. */
+  who: text,
+  email: text,
+  photo: text.nullable(),
+  mine: flag,
+  description: text,
+  hash: nonEmpty,
+  at: text,
+  /** On this computer. `own`: another skill of the user's has this name, so it is never offered. */
+  status: z.enum(["mine", "new", "update", "added", "own"]),
+  /** Why the user's last edit did not reach the team, like an API key in it. */
+  problem: text.nullable(),
+});
+export type TeamSkill = z.infer<typeof teamSkill>;
+export const teamSkillListSchema = z.object({
+  inTeam: flag,
+  skills: z.array(teamSkill),
+});
+export type TeamSkillList = z.infer<typeof teamSkillListSchema>;
+export const teamSkillTextSchema = z.object({
+  name: nonEmpty,
+  hash: nonEmpty,
+  content: text,
+});
+export type TeamSkillText = z.infer<typeof teamSkillTextSchema>;
+export const teamSkillNameSchema = z.object({ name: nonEmpty });
+export const teamSkillShareSchema = z.object({
+  skillId: nonEmpty.optional(),
+  name: nonEmpty.optional(),
+});
+/** `hash`: the text the user was shown. */
+export const teamSkillAddSchema = z.object({ name: nonEmpty, hash: nonEmpty });
+export const teamSkillAddedSchema = z.object({
+  filePath: nonEmpty,
+  cloudSkippedOwner: nonEmpty.optional(),
+});
+export type TeamSkillAdded = z.infer<typeof teamSkillAddedSchema>;

@@ -29,7 +29,6 @@
               "apps/host-daemon/src/plugin-host-manager.test.ts": 5,
               "apps/host-daemon/src/provider-installation-gate.test.ts": 1,
               "apps/server/test/internal/internal-event-append-ownership.test.ts": 1,
-              "apps/server/test/public/public-terminals.test.ts": 2,
               "apps/server/test/services/cloudroom-account.test.ts": 1,
               "apps/server/test/services/cloudroom-sandboxes.test.ts": 11,
               "apps/server/test/services/plugins/accounts-plugin.test.ts": 1,

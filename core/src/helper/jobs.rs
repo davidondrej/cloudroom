@@ -166,7 +166,8 @@ const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with t
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
-/// Loop denials can flip mid-wake after the user approves an inline chat card; re-check if `woke` moved or after 2 s.
+/// Loop denials can flip mid-wake after the user approves an inline chat card; re-check after 2 s. Every answer is
+/// re-checked if `woke` moved: a teammate typing in the thread takes its Mac access away mid-wake.
 const NO_MAC_CACHE: Duration = Duration::from_secs(2);
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
@@ -1171,6 +1172,8 @@ struct Processes {
     sandboxes: HashMap<String, Sandbox>,
     /// The helper is stopping: no command starts any more.
     stopping: bool,
+    /// How many commands are starting right now (`close` waits for them).
+    starting: usize,
 }
 
 /// A mark to end: the core whose stream keeps it (None: none), the name its processes must allow (`marked`), and its
@@ -1199,8 +1202,8 @@ pub(super) struct Jobs {
     /// "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no thread), until the helper
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
-    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake (`NO_MAC` / `LIMITED` re-check
-    /// once `woke` is touched or after `NO_MAC_CACHE`), one question at a time.
+    /// Why each sandbox core may not use the Mac (`scope`), or None, asked again once `woke` is touched (`NO_MAC` /
+    /// `LIMITED` also after `NO_MAC_CACHE`), one question at a time.
     lists: Mutex<HashMap<Key, CachedScope>>,
     checking: tokio::sync::Mutex<()>,
     pub(super) wanted: Mutex<HashSet<Key>>,
@@ -1409,9 +1412,16 @@ impl Jobs {
 
     /// The helper is stopping: no command starts any more, and none of its read-only commands outlives it.
     pub(super) async fn close(&self) {
+        self.processes.lock().unwrap().stopping = true;
+        for _ in 0..50 {
+            // One that is starting ends below too.
+            if self.processes.lock().unwrap().starting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let shells: Vec<u32> = {
-            let mut processes = self.processes.lock().unwrap();
-            processes.stopping = true;
+            let processes = self.processes.lock().unwrap();
             processes
                 .sandboxes
                 .values()
@@ -1661,8 +1671,8 @@ impl Jobs {
         };
         let cached = || {
             let entry = *self.lists.lock().unwrap().get(&core.key)?;
-            let recheck = matches!(entry.0, Some(NO_MAC | LIMITED));
-            (!recheck || (entry.1.elapsed() < NO_MAC_CACHE && woke_mtime() == entry.2))
+            let denied = matches!(entry.0, Some(NO_MAC | LIMITED));
+            (woke_mtime() == entry.2 && (!denied || entry.1.elapsed() < NO_MAC_CACHE))
                 .then_some(entry.0)
         };
         let mut tries = 0;
@@ -2160,8 +2170,7 @@ impl Jobs {
         };
         let mut result =
             json!({"state": "done", "code": 127, "stdout": "", "stderr": "", "truncated": false});
-        let spawned = {
-            // A stop that arrives while the command starts either skips or kills it.
+        let allowed = {
             let mut processes = self.processes.lock().unwrap();
             let denied = |reason| {
                 Err(std::io::Error::new(
@@ -2180,34 +2189,52 @@ impl Jobs {
                 // command too, as in client.py.
                 denied(UNWANTED)
             } else {
+                processes.starting += 1;
+                Ok(())
+            }
+        };
+        let spawned = match allowed {
+            Ok(()) => {
                 let mut spawn = command(&argv[0]);
                 if let Some(temp) = &temp {
                     spawn
                         .env("TMPDIR", format!("{}/", temp.display()))
                         .env("TMPPREFIX", temp.join("zsh"));
                 }
-                let spawned = spawn
+                spawn
                     .args(&argv[1..])
                     .current_dir(&folder)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn();
-                if let Ok(child) = &spawned
-                    && let Some(pid) = child.id()
-                {
-                    processes.running.insert(id.clone(), pid);
-                    if let Some(mark) = &mark {
-                        let running = Sandbox {
-                            core: Some(core.clone()),
-                            allowed: None,
-                            shell: Some(pid),
-                        };
-                        processes.sandboxes.insert(mark.clone(), running);
+                    .stderr(std::process::Stdio::piped());
+                // Outside the lock and the async threads: a command that is slow to start never holds up other threads'
+                // commands or stops (#382).
+                let spawned = (tokio::task::spawn_blocking(move || spawn.spawn()).await)
+                    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+                let stopped = {
+                    let mut processes = self.processes.lock().unwrap();
+                    processes.starting -= 1;
+                    if let Ok(child) = &spawned
+                        && let Some(pid) = child.id()
+                    {
+                        processes.running.insert(id.clone(), pid);
+                        if let Some(mark) = &mark {
+                            let running = Sandbox {
+                                core: Some(core.clone()),
+                                allowed: None,
+                                shell: Some(pid),
+                            };
+                            processes.sandboxes.insert(mark.clone(), running);
+                        }
                     }
+                    processes.cancelled.contains(&id)
+                };
+                if stopped {
+                    self.cancel(&id); // The stop came while it started.
                 }
                 spawned
             }
+            Err(error) => Err(error),
         };
         let mut child = match spawned {
             Ok(child) => child,

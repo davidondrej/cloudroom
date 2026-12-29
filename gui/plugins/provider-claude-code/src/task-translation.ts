@@ -272,6 +272,25 @@ export function translateClaudeTaskMessage(args: {
   );
 }
 
+/** Ends a foreground Bash call's task with its result, since Claude may never report that end. */
+export function closeForegroundBashTask(
+  tasks: ClaudeTaskMap,
+  toolUseId: string,
+  failed: boolean,
+): ThreadDelta[] {
+  const task = [...tasks.values()].find(
+    (entry) =>
+      entry.toolUseId === toolUseId &&
+      entry.taskType === LOCAL_BASH_TASK_TYPE &&
+      entry.skipTranscript &&
+      !entry.terminal,
+  );
+  if (!task) return [];
+  task.taskStatus = failed ? "failed" : "completed";
+  task.terminal = true;
+  return [closeDeltaFor(task)];
+}
+
 export function buildInterruptedClaudeTaskDeltas(args: {
   tasks: ClaudeTaskMap;
 }): ThreadDelta[] {

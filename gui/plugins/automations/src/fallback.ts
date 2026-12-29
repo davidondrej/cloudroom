@@ -1,4 +1,4 @@
-import { isLoopRefusalFallback, type LoopRefusalFallback } from "@cloudroom/domain";
+import { clampPermissionModeToCeiling, isLoopRefusalFallback, type LoopRefusalFallback } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { TemplateAgent as LoopAgent } from "../templates.js";
 import {
@@ -10,10 +10,15 @@ import {
   type Db,
 } from "./data.js";
 import type { AutomationExecution } from "./rpc-types.js";
+import { providerRoutingForEnvironment } from "./provider-permissions.js";
 
 type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
-  system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
+  providers?: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+  hosts?: { list(args: { signal: AbortSignal }): Promise<{ id: string; maxPermissionMode?: AgentExecution["permissionMode"] }[]> };
+  environments?: Pick<RoomPluginApi["sdk"]["environments"], "get">;
+  system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates"> &
+    Partial<Pick<RoomPluginApi["sdk"]["system"], "config">>;
   cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
     Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets" | "refusalCheck" | "uncensored">>;
   threads: {
@@ -162,26 +167,43 @@ async function atLimit(
   return full.length > 0;
 }
 
+async function machineLimit(
+  sdk: FallbackSdk,
+  { hostId, environmentId }: ReturnType<typeof providerRoutingForEnvironment>,
+  signal: AbortSignal,
+) {
+  const hosts = await sdk.hosts?.list({ signal });
+  if (!hosts?.length) return;
+  // Avoid loading the app settings when the limit is the same on every machine.
+  const first = hosts[0]!.maxPermissionMode;
+  if (hosts.every((host) => host.maxPermissionMode === first)) return first;
+  const id = hostId ?? (environmentId
+    ? (await sdk.environments?.get({ environmentId, signal }))?.hostId
+    : (await sdk.system?.config?.({ signal }))?.primaryHostId);
+  return hosts.find((host) => host.id === id)?.maxPermissionMode;
+}
+
 // Usage shows without a CLI (a Mac with only a Cloud login), so only a provider ready on the loop's host takes over.
 // Only that provider is checked, for at most 5 seconds; no answer in time means it doesn't take over.
 async function canRun(
   sdk: FallbackSdk,
   providerId: string,
   environment: AgentExecution["environment"],
+  permissionMode?: AgentExecution["permissionMode"],
 ): Promise<boolean> {
-  const where =
-    environment.type === "reuse"
-      ? { environmentId: environment.environmentId }
-      : environment.type === "host" && environment.hostId
-        ? { hostId: environment.hostId }
-        : {};
-  const states = await safely(() =>
-    sdk.system?.providerStates({
-      ...where,
-      providerId,
-      signal: AbortSignal.timeout(CAN_RUN_TIMEOUT_MS),
-    }),
-  );
+  const where = providerRoutingForEnvironment(environment);
+  const signal = AbortSignal.timeout(CAN_RUN_TIMEOUT_MS);
+  // Spawn applies the machine limit before validating the provider. Read both alongside the host's readiness check.
+  const [states, providers, ceiling] = await Promise.all([
+    safely(() => sdk.system?.providerStates({ ...where, providerId, signal })),
+    permissionMode && safely(() => sdk.providers?.list({ providerId, signal })),
+    permissionMode && safely(() => machineLimit(sdk, where, signal)),
+  ]);
+  const permissionModes = providers?.find((entry) => entry.id === providerId)?.capabilities.permissionModes;
+  if (permissionMode && permissionModes && ceiling) {
+    const mode = clampPermissionModeToCeiling({ ceiling, permissionMode, permissionModes });
+    if (mode === null || !permissionModes.includes(mode)) return false;
+  }
   const ready =
     states?.providers.some(
       (state) => state.providerId === providerId && state.status === "ready",
@@ -240,8 +262,9 @@ export function canRunSoftRefusalTarget(
   sdk: FallbackSdk,
   target: "uncensored" | "gemini",
   environment: AgentExecution["environment"],
+  permissionMode?: AgentExecution["permissionMode"],
 ): Promise<boolean> {
-  return canRun(sdk, SOFT_REFUSAL_AGENTS[target].providerId, environment);
+  return canRun(sdk, SOFT_REFUSAL_AGENTS[target].providerId, environment, permissionMode);
 }
 
 /** Records a confirmed soft refusal so the loop's next runs switch to the user's chosen target. */
@@ -321,7 +344,7 @@ async function takeover(
       agent.providerId !== execution.providerId &&
       !holdOn(automation.id, agent.providerId) &&
       (await atLimit(sdk, agent.providerId, agent.model, false)) !== true &&
-      (await canRun(sdk, agent.providerId, execution.environment))
+      (await canRun(sdk, agent.providerId, execution.environment, automation.targetThreadId ? undefined : execution.permissionMode))
     )
       return agent;
   }
@@ -372,7 +395,7 @@ export async function loopAgent(
       if (
         targetAgent.providerId !== execution.providerId &&
         !holdOn(automation.id, targetAgent.providerId) &&
-        (await canRun(sdk, targetAgent.providerId, execution.environment)) &&
+        (await canRun(sdk, targetAgent.providerId, execution.environment, execution.permissionMode)) &&
         (await stopped())
       ) {
         switched.add(automation.id);

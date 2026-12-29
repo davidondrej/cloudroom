@@ -276,7 +276,7 @@ export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
 const cloudMemoryOfferSchema = z.object({ itemId: z.string(), sequence: z.number(), gb: z.number(), creditsPerHour: z.number() });
 /** Twice the memory for a thread whose command ran out of it: which command, which event ended it, and what a click gives. */
 export type CloudMemoryOffer = z.infer<typeof cloudMemoryOfferSchema>;
-const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), commandWaiting: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number() }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);
@@ -527,6 +527,11 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
   }, refetchInterval: 1500 });
 }
 
+/** Whether a command in this thread waits for the user's computer to take it. Only reads what the open thread loaded. */
+export function useCommandWaiting(threadId = ""): boolean {
+  return useCloudroomThread(threadId, false).data?.commandWaiting ?? false;
+}
+
 const cloudLoginsSchema = z.object({ issues: z.array(z.object({ provider: z.enum(["codex", "claude-code", "acp-cursor", "acp-antigravity"]), threads: z.number(), loops: z.number() })) });
 /** Agents Cloud refused for their login, with the threads and loops waiting on each. A local call; the server reads the
  *  website's loops at most every 15 minutes. */
@@ -647,21 +652,21 @@ export function useSetMacAccess(onSaved?: (access: MacAccessChoice) => void, opt
   });
 }
 
-/** Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507). The
- *  account cache changes at once and rolls back on failure. */
+/** Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507), and its
+ *  daily cap. The account cache changes at once and rolls back on failure. */
 export function useSetDeepapi() {
   const client = useQueryClient();
   type Account = Awaited<ReturnType<typeof sdk.cloudroom.status>>;
   return useMutation({
     meta: { errorMessage: "Couldn't change DeepAPI." },
-    mutationFn: (enabled: boolean) => sdk.cloudroom.setDeepapi(enabled),
-    onMutate: async (enabled) => {
+    mutationFn: (change: { enabled?: boolean; capPercent?: number }) => sdk.cloudroom.setDeepapi(change),
+    onMutate: async (change) => {
       await client.cancelQueries({ queryKey: ["cloudroom-account"] });
       const previous = client.getQueryData<Account>(["cloudroom-account"]);
-      if (previous?.deepapi) client.setQueryData<Account>(["cloudroom-account"], { ...previous, deepapi: { ...previous.deepapi, enabled } });
+      if (previous?.deepapi) client.setQueryData<Account>(["cloudroom-account"], { ...previous, deepapi: { ...previous.deepapi, ...change } });
       return { previous };
     },
-    onError: (_error, _enabled, context) => { if (context?.previous) client.setQueryData(["cloudroom-account"], context.previous); },
+    onError: (_error, _change, context) => { if (context?.previous) client.setQueryData(["cloudroom-account"], context.previous); },
     onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-account"] }),
   });
 }

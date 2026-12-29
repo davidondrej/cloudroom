@@ -127,13 +127,23 @@ function promptMentionCandidate(
 export function orderPromptMentionSuggestions(
   args: OrderPromptMentionSuggestionsArgs,
 ): OrderedMentionSuggestions {
-  // Threads that match the typed text stay on top, so a file or folder that
-  // matches better, or loads a moment later, can't steal Enter. A "/" in the
-  // query means a path search, so threads get no priority then.
+  const query = args.query.trim().toLowerCase();
+  // A plugin's row typed by its full name, like a teammate's, comes first.
+  const named = args.suggestions.find(
+    (item): item is PluginMentionSuggestion =>
+      item.kind === "plugin" && item.title.trim().toLowerCase() === query,
+  );
+  // Then threads that match the typed text stay on top, so a file or folder
+  // that matches better, or loads a moment later, can't steal Enter. A "/" in
+  // the query means a path search, so threads get no priority then.
   return orderMentionCandidates(
     args.suggestions.map(promptMentionCandidate),
     args.query,
-    args.query.includes("/") ? undefined : THREADS_GROUP_KEY,
+    named
+      ? pluginMentionCandidate(named).groupKey
+      : query.includes("/")
+        ? undefined
+        : THREADS_GROUP_KEY,
   );
 }
 

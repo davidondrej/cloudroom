@@ -1,7 +1,9 @@
 import {
   getProjectPathValidationMessage,
+  mcpScopeSchema,
   normalizeProjectPathInput,
   type ProjectExecutionDefaults,
+  type ProjectMcpServerEntry,
   projectExecutionDefaultsSchema,
   projectSchema,
   type ProjectSource,
@@ -62,6 +64,7 @@ const updateProjectRequestSchema = z
     name: nonEmpty.optional(),
     hidden: flag.optional(),
     gitRemoteUrl: text.trim().min(1).optional(),
+    mcpConfig: mcpScopeSchema.nullable().optional(),
   })
   .refine(
     (changes) => Object.values(changes).some((value) => value !== undefined),
@@ -429,6 +432,9 @@ export const projectRoutes = {
   defaultExecutionOptions: get("/projects/:id/default-execution-options", {
     query: z.object({}),
   }).reply<ProjectExecutionDefaults | null>(),
+  mcpServers: get("/projects/:id/mcp-servers").reply<{
+    servers: ProjectMcpServerEntry[];
+  }>(),
   promptHistory: get("/projects/:id/prompt-history", {
     query: promptHistoryQuerySchema.optional(),
   }).reply<PromptHistoryResponse>(),

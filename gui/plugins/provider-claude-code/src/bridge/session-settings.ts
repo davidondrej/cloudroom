@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { TurnStartParams, TurnSteerParams } from "./commands.js";
 import {
   buildSessionEnv,
@@ -52,6 +53,7 @@ export function toSessionConstructionConfig(
       cwd: params.cwd,
       disallowedTools: params.disallowedTools,
       instructionMode: params.instructionMode,
+      mcpAllow: params.mcpAllow,
       permissionMode: params.permissionMode,
       permissionScope: params.permissionScope,
       plugins: params.plugins,
@@ -245,6 +247,22 @@ export function applyPermissionSetting(
   };
 }
 
+function applyMcpSetting(
+  attachment: ThreadAttachment,
+  mcpAllow: TurnStartParams["mcpAllow"],
+): SettingsRestartRequest | null {
+  const { sessionOptions } = attachment;
+  if (isDeepStrictEqual(sessionOptions.mcpAllow, mcpAllow)) return null;
+  sessionOptions.mcpAllow = mcpAllow;
+  attachment.sessionConstructionConfig.sessionOptions.mcpAllow = mcpAllow;
+  return {
+    mode: "replace",
+    reason:
+      "MCP server settings changed; the Claude session was rebuilt to apply them.",
+    showRuntimeNote: false,
+  };
+}
+
 export function collectTurnSettingsRestarts(
   attachment: ThreadAttachment,
   params: TurnStartParams | TurnSteerParams,
@@ -257,6 +275,7 @@ export function collectTurnSettingsRestarts(
   };
   if ("config" in params) {
     push(applyTurnEnvironment(attachment, params.config));
+    push(applyMcpSetting(attachment, params.mcpAllow));
   }
   push(applyChromeSetting(attachment, params.chromeEnabled));
   push(applySubagentSetting(attachment, params.providerSubagentsEnabled));

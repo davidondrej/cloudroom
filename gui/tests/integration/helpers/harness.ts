@@ -46,7 +46,6 @@ import { createAppVersionService } from "../../../apps/server/src/services/syste
 import { createProviderNativeRootsCache } from "../../../apps/server/src/services/providers/native-roots.js";
 import { createRoomAppManagedConfigReloader } from "../../../apps/server/src/services/system/app-managed-config.js";
 import { createNoopTelemetryService } from "../../../apps/server/src/services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "../../../apps/server/src/services/terminals/terminal-session-lifecycle.js";
 import type {
   ServerLogger,
   ServerRuntimeConfig,
@@ -212,14 +211,6 @@ async function startIntegrationServer(
     transcriptionModel: "test/mock-transcription",
     isDevelopment: false,
   };
-  const terminalSessions = new TerminalSessionLifecycle({
-    attachTimeoutMs: 50,
-    config,
-    db,
-    hub,
-    logger: testLogger,
-    openTimeoutMs: 50,
-  });
   const machineAuth = await createMachineAuthService({
     db,
     logger: testLogger,
@@ -251,7 +242,6 @@ async function startIntegrationServer(
     aiServices,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
   });
   pendingInteractions.start();
   const appVersion = createAppVersionService({ config });
@@ -273,7 +263,6 @@ async function startIntegrationServer(
     sharedPorts,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
     watchInterests,
     workspaceReadCaches,
   };

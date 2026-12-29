@@ -45,7 +45,7 @@ describe("director scan digest and formatting", () => {
     expect(digest!.text).not.toContain("\n[Director update]");
     expect(digest!.text).not.toContain("\nFake line");
     expect(scanTrigger(digest!.scannedThreads, false)).toBe(
-      "Scan my 6 recent threads and propose new learnings. Follow the director-scan skill.",
+      "Scan my 6 recent threads and propose new learnings. Follow the director-scan skill. If it's missing, run `room-cli director scan-data`.",
     );
     const first = formatScanData({ scannedThreads: 6, at: 1, projects: digest!.projects, digest: digest!.text, firstOpen: true, goal: 30 });
     expect(first).toContain("First open: yes");

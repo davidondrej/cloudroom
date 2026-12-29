@@ -415,11 +415,13 @@ export async function buildScanDigest(
   return formatScanDigest([...firstUser.items, ...extraUser.items, ...loops.items]);
 }
 
-/** One-sentence chat message that starts a scan; rules live in the `director-scan` skill and data in `scan-data`. */
-export const scanTrigger = (scannedThreads: number, firstOpen: boolean): string =>
-  firstOpen
-    ? `Introduce yourself, scan my ${scannedThreads} recent threads, and propose initial learnings. Follow the director-scan skill.`
-    : `Scan my ${scannedThreads} recent threads and propose new learnings. Follow the director-scan skill.`;
+/** Short chat message that starts a scan; rules live in the `director-scan` skill and data in `scan-data`. */
+export const scanTrigger = (scannedThreads: number, firstOpen: boolean): string => {
+  const ask = firstOpen
+    ? `Introduce yourself, scan my ${scannedThreads} recent threads, and propose initial learnings.`
+    : `Scan my ${scannedThreads} recent threads and propose new learnings.`;
+  return `${ask} Follow the director-scan skill. If it's missing, run \`room-cli director scan-data\`.`;
+};
 
 /** One-line-per-rule summary for `room-cli director lessons --compact`. A taught lesson keeps its short rule in `meaning`
  *  (`words` is the user's raw transcript); a scan-card or mini-scan lesson keeps it in `words` (`meaning` is the

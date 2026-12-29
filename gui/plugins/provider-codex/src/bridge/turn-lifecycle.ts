@@ -11,6 +11,7 @@ import {
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import type { CollaborationMode } from "../generated/codex-app-server/schema/CollaborationMode.js";
+import { readCodexProjectDocs } from "../project-docs.js";
 import {
   toCodexPermissionSettings,
   toCodexReasoningEffort,
@@ -38,6 +39,7 @@ import {
 } from "./error-classification.js";
 import { maybeReloadFailedMcpServers } from "./mcp-reporting.js";
 import {
+  leavePooledThreads,
   MIN_VERSION_FOR_PLAN_MODE,
   rebuildThreadSession,
   releaseSession,
@@ -228,6 +230,9 @@ export async function handleTurnStart(
         resultSchema: ignoredResultSchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
       });
+      if (session.projectDocsSource !== null) {
+        session.needsProjectDocs = true;
+      }
     } else {
       const permissions = toCodexPermissionSettings({
         additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
@@ -240,17 +245,31 @@ export async function handleTurnStart(
       );
       await maybeReloadFailedMcpServers(session, connection);
 
+      const hadPendingProjectDocs = session.needsProjectDocs;
+      // Codex skips AGENTS.md in an untrusted folder (codexProjectTrustArgs). Send it as a user-input item on the
+      // first turn and after compaction, never in developerInstructions, so untrusted repo text stays at user priority.
+      const projectDocs =
+        hadPendingProjectDocs && session.projectDocsSource !== null
+          ? readCodexProjectDocs({
+              cwd: session.construction.cwd,
+              ...session.projectDocsSource,
+            })
+          : "";
+      const userInput = toCodexUserInput(
+        collaborationMode?.mode === "plan"
+          ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
+          : input,
+      );
+
       // Clear tracked mode before turn/start since even a failed call may switch it.
       if (collaborationMode) session.collaboration.mode = null;
       const reply = await connection.request({
         method: "turn/start",
         params: {
           threadId: codexThreadId,
-          input: toCodexUserInput(
-            collaborationMode?.mode === "plan"
-              ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
-              : input,
-          ),
+          input: projectDocs
+            ? [{ type: "text", text: projectDocs, text_elements: [] }, ...userInput]
+            : userInput,
           approvalPolicy: permissions.approvalPolicy,
           approvalsReviewer: permissions.approvalsReviewer,
           sandboxPolicy: permissions.sandboxPolicy,
@@ -261,6 +280,7 @@ export async function handleTurnStart(
         resultSchema: turnStartReplySchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
       });
+      if (hadPendingProjectDocs) session.needsProjectDocs = false;
       if (collaborationMode) {
         session.collaboration.mode = collaborationMode.mode;
       }
@@ -509,6 +529,7 @@ export async function handleThreadStop(
     ]);
   }
 
+  await leavePooledThreads(session, false);
   const closedSubAgents = session.translator.clearExitedChildThreadState({
     providerThreadId: session.codexThreadId,
   });

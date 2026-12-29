@@ -117,6 +117,7 @@ export const projectCommandsQueryKey = (
   ] as const;
 export const allProjectCommandsQueryKeyPrefix = tagPrefix("projectCommands");
 export const projectSkillsQueryKey = tagKey("projectSkills");
+export const teamSkillsQueryKey = () => ["team-skills"] as const;
 
 // Skills
 export const skillContentQueryKey = (

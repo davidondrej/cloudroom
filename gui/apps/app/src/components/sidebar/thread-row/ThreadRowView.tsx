@@ -1,5 +1,6 @@
 import {
   hasThreadListWorkingActivity,
+  isBusyThread,
   NO_COLLAPSED_CHILD_ACTIVITY,
   type CollapsedChildActivity,
   getThreadRoutePath,
@@ -66,6 +67,7 @@ import {
   composeThreadRowClasses,
   consumeSidebarTitleDoubleClick,
   formatCreditBurnSubtitle,
+  visibleCreditBurn,
   type CreditBurnSummary,
 } from "./row-interactions";
 import {
@@ -227,10 +229,19 @@ export function ThreadRowView({
   const hasChildren = (parentMeta?.childCount ?? 0) > 0;
   const hasHiddenChildren =
     parentMeta !== null && isParentCollapsed && hasChildren;
+  const childActivity =
+    parentMeta?.childActivity ?? NO_COLLAPSED_CHILD_ACTIVITY;
 
   // A thread family burning credits fast gets a small red second line and a red loader (David, 2026-12-24, design 6B,
-  // docs/scopes/credit-burn.md). A GPU or resize row wins.
-  const burnLine = formatCreditBurnSubtitle(burn, waiting);
+  // docs/scopes/credit-burn.md) while it works. A GPU or resize row wins.
+  const burnLine = formatCreditBurnSubtitle(
+    visibleCreditBurn(
+      thread.id,
+      burn,
+      isBusyThread(thread) || childActivity.working,
+    ),
+    waiting,
+  );
   // A two-line row would break the pinned stack, so it scrolls like a normal row.
   const stickyLevel = burnLine ? undefined : parentMeta?.stickyLevel;
 
@@ -241,7 +252,7 @@ export function ThreadRowView({
       hasFailedVoice,
       hasChildren,
       hasHiddenChildren,
-      childActivity: parentMeta?.childActivity ?? NO_COLLAPSED_CHILD_ACTIVITY,
+      childActivity,
     });
 
   // Any other wait (question, approval, API key form, a folded subagent) gets a soft yellow row

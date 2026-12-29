@@ -15,7 +15,10 @@ import type { ServerLogger } from "../../types.js";
 import { isFsErrorWithCode } from "../lib/fs-errors.js";
 import { isRecord } from "./registry-parse.js";
 import { joinHostPathSegments } from "../lib/host-path.js";
-import { REGISTRY_SKILL_PROVENANCE_FILE_NAME } from "./registry-skill-provenance.js";
+import {
+  REGISTRY_SKILL_PROVENANCE_FILE_NAME,
+  TEAM_SKILL_FILE_NAME,
+} from "./registry-skill-provenance.js";
 import { readSharedBuiltinSkillNames } from "./builtin-skills-copy.js";
 
 const SKILL_FILE_NAME = "SKILL.md";
@@ -270,7 +273,8 @@ function walkSkillTreeFilesWithin(
       .sort(sortDirentsByName)) {
       if (
         (currentPath === rootPath &&
-          entry.name === REGISTRY_SKILL_PROVENANCE_FILE_NAME) ||
+          (entry.name === REGISTRY_SKILL_PROVENANCE_FILE_NAME ||
+            entry.name === TEAM_SKILL_FILE_NAME)) ||
         isSkippedSkillTreeEntry(entry.name, entry.isFile(), skipDependencies)
       ) {
         continue;

@@ -12,6 +12,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { PromptInput, RuntimePermissionPolicy } from "@cloudroom/domain";
 import {
   buildCodexConfig,
+  codexProjectTrustArgs,
+  disableMcpServersOutside,
   codexTempRoots,
   buildPrivateDataDenyConfig,
   codexManagedPolicyError,
@@ -805,6 +807,18 @@ describe("buildCodexConfig", () => {
     });
   });
 
+  it("turns off only configured MCP servers outside the allowed ones", () => {
+    const servers = { alpha: {}, beta: {}, "bad.name": {} };
+    expect(disableMcpServersOutside(undefined, servers)).toEqual({});
+    expect(disableMcpServersOutside([], servers)).toEqual({
+      "mcp_servers.alpha.enabled": false,
+      "mcp_servers.beta.enabled": false,
+    });
+    expect(disableMcpServersOutside(["beta", "gone"], servers)).toEqual({
+      "mcp_servers.alpha.enabled": false,
+    });
+  });
+
   it("maps the reasoning level onto model_reasoning_effort", () => {
     expect(
       configFor({ ...FULL_OPTIONS, reasoningLevel: "high" }),
@@ -911,6 +925,86 @@ describe("resolveCodexInstructionOverrides", () => {
     expect(developerInstructions(WORKSPACE_ASK_OPTIONS)).not.toContain(
       "AskForApproval",
     );
+  });
+});
+
+describe("codexProjectTrustArgs", () => {
+  const untrustedFolders = (args: readonly string[]) => {
+    expect(args[0]).toBe("-c");
+    const value = args[1] ?? "";
+    expect(value.startsWith("projects={") && value.endsWith("}")).toBe(true);
+    return Array.from(
+      value.matchAll(/("(?:[^"\\]|\\.)*")=\{trust_level="untrusted"\}/gu),
+      (match) => String(JSON.parse(match[1] ?? "")),
+    );
+  };
+
+  it("adds nothing in Full access", () => {
+    expect(codexProjectTrustArgs("/repo", FULL_OPTIONS)).toEqual([]);
+  });
+
+  it("marks cwd and every folder above it untrusted, each through its own links", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "codex-trust-")));
+    try {
+      // cwd base/one/two is base/b/deep, and only base/one itself leads to base/a.
+      mkdirSync(path.join(base, "a"));
+      mkdirSync(path.join(base, "b", "deep"), { recursive: true });
+      symlinkSync(path.join(base, "a"), path.join(base, "one"));
+      symlinkSync(path.join(base, "b", "deep"), path.join(base, "a", "two"));
+      const folders = untrustedFolders(
+        codexProjectTrustArgs(
+          path.join(base, "one", "two"),
+          WORKSPACE_ASK_OPTIONS,
+        ),
+      );
+      expect(folders).toEqual(
+        expect.arrayContaining([
+          path.join(base, "one", "two"),
+          path.join(base, "b", "deep"),
+          path.join(base, "one"),
+          path.join(base, "a"),
+          path.join(base, "b"),
+          base,
+          path.parse(base).root,
+        ]),
+      );
+      expect(new Set(folders).size).toBe(folders.length);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("quotes any folder name as a TOML string", () => {
+    const odd = '/w/a "quoted" \\ dir.v2/\u007f\ttab';
+    expect(
+      untrustedFolders(codexProjectTrustArgs(odd, AUTO_ASK_OPTIONS, "linux")),
+    ).toEqual(
+      expect.arrayContaining([odd, '/w/a "quoted" \\ dir.v2', "/w", "/"]),
+    );
+    expect(
+      codexProjectTrustArgs(odd, AUTO_ASK_OPTIONS, "linux")[1],
+    ).not.toContain("\u007f");
+  });
+
+  it("adds each Windows folder lowercased like Codex (ASCII only), which it looks up first", () => {
+    expect(
+      untrustedFolders(
+        codexProjectTrustArgs(
+          "C:\\Users\\Änn\\Repo",
+          WORKSPACE_ASK_OPTIONS,
+          "win32",
+        ),
+      ),
+    ).toEqual([
+      "C:\\Users\\Änn\\Repo",
+      "c:\\users\\Änn\\repo",
+      "C:\\Users\\Änn",
+      "c:\\users\\Änn",
+      "C:\\Users",
+      "c:\\users",
+      "C:\\",
+      "c:\\",
+    ]);
   });
 });
 

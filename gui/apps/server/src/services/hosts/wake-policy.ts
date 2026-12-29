@@ -22,6 +22,9 @@ export function hostCommandMayWake(command: HostDaemonRpcCommand): boolean {
     case "environment.hook.cancel":
     case "plugin.host.cancel":
     case "plugin.host.dispose":
+    case "terminal.list":
+    case "terminal.open":
+    case "terminal.read":
       return false;
 
     case "thread.rewind.prepare":

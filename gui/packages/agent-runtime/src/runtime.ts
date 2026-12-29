@@ -83,6 +83,7 @@ class AgentRuntimeHost {
       createProviderIdentityState: (providerId) =>
         this.store.identity.createProviderState({ providerId }),
       env: options.env,
+      providerEnv: options.providerEnv,
       getNextRequestId: allocRequestId,
       handleStdoutLine: ({ line, providerProcess }) =>
         this.inbound.handleStdoutLine(line, providerProcess),

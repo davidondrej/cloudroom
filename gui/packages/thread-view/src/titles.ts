@@ -114,6 +114,8 @@ export interface BuildTimelineRowTitleOptions {
   summaryStyle: "bundle" | "background";
   workStyle: "default" | "summary";
   isActiveLatestBundle?: boolean;
+  /** The user's computer hasn't taken this row's command yet. */
+  waitsForComputer?: boolean;
 }
 
 export interface TimelineActivityIntentTitle {
@@ -429,6 +431,7 @@ function mapSingleExplorationTitle(
 
 function mapExecutionTitle(
   row: TimelineCommandWorkRow | TimelineToolWorkRow,
+  waitsForComputer = false,
 ): TimelineTitle {
   const status = displayStatus(row.approvalStatus, row.status);
   const isCommand = row.workKind === "command";
@@ -469,6 +472,9 @@ function mapExecutionTitle(
   }
 
   const onMac = isMacRemoteCommandRow(row);
+  const runningOnMac = waitsForComputer
+    ? "Waiting for your computer:"
+    : "Running on your computer:";
   const cuAction = parseComputerUseRow(row);
   if (cuAction) {
     const label =
@@ -491,7 +497,7 @@ function mapExecutionTitle(
     const label =
       status === "pending"
         ? onMac
-          ? `Running on your computer:`
+          ? runningOnMac
           : "Running"
         : onMac
           ? `Ran on your computer:`
@@ -508,7 +514,7 @@ function mapExecutionTitle(
   const label =
     status === "pending"
       ? onMac
-        ? `Running on your computer:`
+        ? runningOnMac
         : isCommand
           ? "Running"
           : "Running tool:"
@@ -851,7 +857,7 @@ function mapWorkTitle(
   switch (row.workKind) {
     case "command":
     case "tool":
-      title = mapExecutionTitle(row);
+      title = mapExecutionTitle(row, options.waitsForComputer);
       break;
     case "file-read":
       title = mapFileReadTitle(row);

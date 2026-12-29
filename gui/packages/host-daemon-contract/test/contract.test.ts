@@ -169,6 +169,14 @@ const WORKSPACE_DIFF_AVAILABLE_RESULT: JsonObject = {
 };
 
 const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
+  "terminal.open": { title: "zsh", initialCwd: "/tmp/workspace" },
+  "terminal.read": { chunks: [{ seq: 0, dataBase64: "aGk=" }], nextSeq: 1 },
+  "terminal.list": {
+    terminals: [
+      { terminalId: "term_1" },
+      { terminalId: "term_2", exitCode: 7 },
+    ],
+  },
   "environment.hook.run": {},
   "environment.hook.cancel": { status: "terminated" },
   "desktop.browser.list_instances": { instances: [] },
@@ -255,7 +263,12 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
   },
   "host.mkdir": { ok: true },
   "host.run_script": { stdout: '{"ok":true}\n' },
-  "claude.setup_token": { state: "running", url: null, token: null, screen: [] },
+  "claude.setup_token": {
+    state: "running",
+    url: null,
+    token: null,
+    screen: [],
+  },
   "host.move_path": { ok: true },
   "host.remove_path": { ok: true },
   "host.browse_directory": {
@@ -947,7 +960,6 @@ const CONTRIBUTED_ENV = [
 ] as const;
 
 describe("host-daemon command schemas", () => {
-
   it("uses relative host-plugin timeouts and bounds artifact declarations", () => {
     const command = {
       type: "plugin.host.call" as const,
@@ -3787,42 +3799,33 @@ describe("host-daemon session schemas", () => {
     }
   });
 
-  it("bounds terminal dimensions in daemon websocket messages", () => {
+  it("bounds the size of a terminal and of one read", () => {
+    const terminal = { terminalId: "term_123" };
+    const open = {
+      ...terminal,
+      type: "terminal.open",
+      contributedEnv: [],
+      target: { kind: "host_path", cwd: null },
+      cols: TERMINAL_COLS_MAX,
+      rows: TERMINAL_ROWS_MAX,
+      start: { mode: "shell" },
+    };
+    const read = {
+      ...terminal,
+      type: "terminal.read",
+      sinceSeq: 12,
+      tailBytes: 4 * 1024 * 1024,
+    };
+    const accepts = (command: object) =>
+      hostDaemonOnlineRpcCommandSchema.safeParse(command).success;
+    expect(accepts(open)).toBe(true);
+    expect(accepts({ ...open, cols: TERMINAL_COLS_MAX + 1 })).toBe(false);
+    expect(accepts(read)).toBe(true);
+    expect(accepts({ ...read, tailBytes: read.tailBytes + 1 })).toBe(false);
     expect(
       hostDaemonServerWsMessageSchema.safeParse({
-        type: "terminal.open",
-        contributedEnv: [],
-        requestId: "request-1",
-        terminalId: "term_123",
-        threadId: "thr_123",
-        target: {
-          kind: "workspace",
-          environmentId: "env_123",
-          workspaceContext: {
-            workspacePath: "/tmp/workspace",
-          },
-        },
-        cols: TERMINAL_COLS_MAX,
-        rows: TERMINAL_ROWS_MAX,
-        start: { mode: "shell" },
-      }).success,
-    ).toBe(true);
-    expect(
-      hostDaemonServerWsMessageSchema.safeParse({
+        ...terminal,
         type: "terminal.resize",
-        terminalId: "term_123",
-        cols: TERMINAL_COLS_MAX + 1,
-        rows: TERMINAL_ROWS_MAX,
-      }).success,
-    ).toBe(false);
-    expect(
-      hostDaemonDaemonWsMessageSchema.safeParse({
-        type: "terminal.opened",
-        requestId: "request-1",
-        terminalId: "term_123",
-        shell: "/bin/zsh",
-        title: "zsh",
-        initialCwd: "/tmp/workspace",
         cols: TERMINAL_COLS_MAX,
         rows: TERMINAL_ROWS_MAX + 1,
       }).success,
@@ -3840,23 +3843,6 @@ describe("host-daemon session schemas", () => {
 
     expect(
       hostDaemonServerWsMessageSchema.safeParse({
-        type: "terminal.attach",
-        requestId: "request-1",
-        terminalId: "term_123",
-        sinceSeq: 12,
-        tailBytes: 512 * 1024,
-      }).success,
-    ).toBe(true);
-    expect(
-      hostDaemonServerWsMessageSchema.safeParse({
-        type: "terminal.attach",
-        requestId: "request-1",
-        terminalId: "term_123",
-        sinceSeq: 12,
-      }).success,
-    ).toBe(false);
-    expect(
-      hostDaemonServerWsMessageSchema.safeParse({
         type: "terminal.input",
         terminalId: "term_123",
         dataBase64: maxPayload,
@@ -3869,18 +3855,9 @@ describe("host-daemon session schemas", () => {
       }).success,
     ).toBe(true);
     expect(
-      hostDaemonDaemonWsMessageSchema.safeParse({
-        type: "terminal.replay",
-        requestId: "request-1",
-        terminalId: "term_123",
-        chunks: [
-          {
-            seq: 0,
-            dataBase64: oversizedDecodedPayload,
-          },
-        ],
-        replayStartSeq: 0,
-        nextSeq: 1,
+      hostDaemonTerminalOutputChunkSchema.safeParse({
+        seq: 0,
+        dataBase64: oversizedDecodedPayload,
       }).success,
     ).toBe(false);
     expect(
@@ -3905,7 +3882,9 @@ describe("host-daemon session schemas", () => {
   });
 
   it("normalizes legacy bb-* skill scopes and rootKinds to room-* for protocol compat", () => {
-    const listed = hostDaemonOnlineRpcResultSchemaByType["host.list_skills"].parse({
+    const listed = hostDaemonOnlineRpcResultSchemaByType[
+      "host.list_skills"
+    ].parse({
       skills: [
         {
           id: `skill_${"a".repeat(64)}`,
@@ -3946,7 +3925,10 @@ describe("host-daemon session schemas", () => {
       cwd: null,
       rootPath: null,
     });
-    expect(del).toMatchObject({ type: "host.delete_skill", scope: "room-user" });
+    expect(del).toMatchObject({
+      type: "host.delete_skill",
+      scope: "room-user",
+    });
 
     const write = hostDaemonOnlineRpcCommandSchema.parse({
       type: "host.write_skill",
@@ -3956,6 +3938,9 @@ describe("host-daemon session schemas", () => {
       content: "# skill",
       expectedSha256: "a".repeat(64),
     });
-    expect(write).toMatchObject({ type: "host.write_skill", scope: "room-project" });
+    expect(write).toMatchObject({
+      type: "host.write_skill",
+      scope: "room-project",
+    });
   });
 });

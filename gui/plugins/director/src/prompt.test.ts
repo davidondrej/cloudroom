@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { extractInspectedThreadIds, parseDirectorCommands } from "./parse.js";
 import { focusThreads, type Row } from "./pick.js";
-import { buildPing, candidateLine, oneLine, titleOf, type PingCandidate } from "./prompt.js";
+import { buildPing, candidateLine, oneLine, sweepIds, titleOf, type PingCandidate } from "./prompt.js";
 import type { SyncedState } from "./prompt.js";
 import { syncedStateSchema } from "./cloud.js";
 
@@ -171,4 +171,27 @@ it("sweeps fresh when the focus source, pinned mode or projects change, never fo
     at("pinned threads in Web", mine, syncedStateSchema.parse(old)).isDeep,
   ).toBe(false);
   expect(at("Cloud", { ...mine, source: "cloud" }, old).isDeep).toBe(true);
+});
+
+it("lists an old thread as newly stopped once, even behind 30 newer remembered threads (#5101)", () => {
+  const batch = (from: number) => Array.from({ length: 30 }, (_, i): PingCandidate => ({ ...candidate("Old", "App"), id: `thr_${from + i}`, stoppedAt: from + i }));
+  const at = (candidates: PingCandidate[], prev: SyncedState | null) =>
+    buildPing({ threadId: "thr_dir", now: 1e6, mode: "auto", turn: 31, goal: 30, focusLabel: "all projects",
+      focusScope: { source: "desktop", pinnedOnly: false, projectIds: null }, prompt: "", lessons: [], candidates, prev });
+  // A sweep lists 30 newer threads. The Director checks them, so older ones backfill the light pings.
+  const sweep = at(batch(1000), null);
+  const first = at(batch(1).slice(0, 2), sweep.nextSynced);
+  expect(first.listedIds).toEqual(["thr_1", "thr_2"]);
+  expect(at(batch(1).slice(0, 2), first.nextSynced).listedIds).toEqual([]);
+  // Candidates rotate between two batches (say, a provider limit toggles): main listed 30, 0, 30, 0.
+  let prev = sweep.nextSynced;
+  const counts = [batch(1), batch(1000), batch(1), batch(1000)].map((candidates, i) => {
+    const next = at(candidates, prev);
+    prev = next.nextSynced;
+    // A replacement chat's first sweep puts last the same newest 30 as before.
+    if (i === 1) expect(sweepIds(prev.sweepThreads)).toEqual(new Set(batch(1000).map((c) => c.id)));
+    return next.listedIds.length;
+  });
+  // The ping before a sweep keeps the newest 30, so the sweep deprioritizes the same threads as before.
+  expect([counts, Object.keys(prev.sweepThreads).length]).toEqual([[30, 0, 0, 0], 30]);
 });

@@ -36,6 +36,12 @@ import {
   registrySkillInstallResponseSchema,
   registrySkillSchema,
   registrySkillsPageSchema,
+  teamSkillAddedSchema,
+  teamSkillAddSchema,
+  teamSkillListSchema,
+  teamSkillNameSchema,
+  teamSkillShareSchema,
+  teamSkillTextSchema,
   type DeleteSkillRequest,
   type InstalledPlugin,
   type PluginApplyUpdateResult as PluginApplyUpdateContract,
@@ -58,6 +64,9 @@ import {
   type PluginTokenResponse,
   type PluginUpdateCheckEntry,
   type PublishedPluginRpcMethod,
+  type TeamSkillAdded,
+  type TeamSkillList,
+  type TeamSkillText,
   type RegistryRepositoryStars,
   type RegistrySkill,
   type RegistrySkillDetail,
@@ -404,12 +413,21 @@ export interface SkillsRegistryArea {
   repositoryStars(args: RegistryRepositoryArgs): Promise<RegistryRepositoryStars>;
   search(args?: RegistrySkillsSearchArgs): Promise<RegistrySkillsPage>;
 }
+/** Skills shared inside the user's organization. `add` takes the user's own click in the app. */
+export interface TeamSkillsArea {
+  add(args: { name: string; hash: string }): Promise<TeamSkillAdded>;
+  list(args?: AbortableArgs): Promise<TeamSkillList>;
+  share(args: { name: string } | { skillId: string }): Promise<TeamSkillList>;
+  stop(args: { name: string }): Promise<TeamSkillList>;
+  text(args: { name: string } & AbortableArgs): Promise<TeamSkillText>;
+}
 export interface SkillsArea {
   getContent(args: SkillContentArgs): Promise<SkillContentResponse>;
   list(args: SkillListArgs): Promise<SkillListResponse>;
   listFiles(args: SkillIdentityArgs): Promise<SkillFilesResponse>;
   registry: SkillsRegistryArea;
   remove(args: SkillDeleteArgs): Promise<{ deletedPath: string }>;
+  team: TeamSkillsArea;
   update(args: SkillUpdateArgs): Promise<{ filePath: string; revision: string }>;
 }
 
@@ -443,9 +461,18 @@ export function createSkillsArea({ transport }: CreateSdkAreaArgs): SkillsArea {
     },
   };
 
+  const team: TeamSkillsArea = {
+    add: async (input) => req("/api/v1/team-skills/add", teamSkillAddedSchema, jsonPostInit("POST", teamSkillAddSchema.parse(input))),
+    list: async ({ signal } = {}) => req("/api/v1/team-skills", teamSkillListSchema, { signal }),
+    share: async (input) => req("/api/v1/team-skills/share", teamSkillListSchema, jsonPostInit("POST", teamSkillShareSchema.parse(input))),
+    stop: async (input) => req("/api/v1/team-skills/stop", teamSkillListSchema, jsonPostInit("POST", teamSkillNameSchema.parse(input))),
+    text: async ({ name, signal }) => req(`/api/v1/team-skills/text?${new URLSearchParams({ name })}`, teamSkillTextSchema, { signal }),
+  };
+
   const projSkills = () => transport.api.v1.projects[":id"].skills;
   return {
     registry,
+    team,
     getContent: async ({ projectId, skillId, path, environmentId, signal }) =>
       transport.readJson(
         projSkills().content.$get(

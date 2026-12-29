@@ -48,7 +48,14 @@ current=$(git symbolic-ref -q --short HEAD) || say busy detached
 # Only the target branch or the thread's own branch (Core notes it on first sight) ever pushes: never a teammate's,
 # a fork's pull request, or another thread's branch the agent checked out.
 home=$(git config --get cloudroom.repo-sync-home)
-[ "$current" = "$branch" ] || [ "$current" = "${home:-}" ] || say refused "$current"
+if [ "$current" != "$branch" ] && [ "$current" != "${home:-}" ]; then
+  # Setup can switch branches before Core notes home. Stay quiet if there's nothing to push,
+  # but don't cache a successful sync based on a local tracking ref.
+  g merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" &&
+    changes=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) &&
+    [ -z "$changes" ] && say idle
+  say refused "$current"
+fi
 grep -qs 'filter=lfs' .gitattributes && say failed "this repo uses Git LFS, which RepoSync doesn't support yet."
 # Fetches the target into its private ref, once more after a short pause (a network blip). A failure quotes Git with
 # logins (#1847, up to a URL's last @, since a password may hold a /) and timings removed, so a lasting one is told
@@ -289,7 +296,7 @@ impl RepoSync {
                 .collect();
             let (name, branch, detail) = (&repo.repo, &repo.branch, detail.trim());
             let problem = match result {
-                "pushed" | "clean" | "busy" => None,
+                "pushed" | "clean" | "busy" | "idle" => None,
                 "conflict" => Some(format!(
                     "[Cloudroom] RepoSync could not push {name} to `{branch}`: your commits conflict with newer work on GitHub. Run `git fetch origin {branch} && git rebase origin/{branch}`, resolve the conflicts, and finish the rebase. RepoSync pushes again on its own."
                 )),

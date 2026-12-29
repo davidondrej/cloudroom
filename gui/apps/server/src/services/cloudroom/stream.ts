@@ -496,11 +496,14 @@ export class CloudStream {
       // The website's word that the sandbox was resized, or that the user said no (web/lib/sandbox-resize.ts).
       if (request.startsWith("resize_")) closeMemoryOffer(this.rt.host.db, saved.threadId);
     }
-    const archive = record.kind === "archive" && fresh && acts(record) && this.rt.isHome(saved.threadId);
-    const userArchive = archive && (record.data as { user?: unknown } | null)?.user === true;
+    const archive = record.kind === "archive" && fresh;
+    const homeArchive = archive && acts(record) && this.rt.isHome(saved.threadId);
+    // Shared children have no website row. Even on replay or another computer, mirror Core locally without a cascade.
+    const mirrorArchive = homeArchive ? (record.data as { user?: unknown } | null)?.user === true
+      : archive && shared && record.session_id.startsWith("cr_child_");
     // Read before saving the cursor so a failed status check can retry.
-    const mirroredArchive = userArchive ? await this.hooks.currentUserArchive(saved, client, record.session_id, signal) : null;
-    if (userArchive && signal.aborted) return null;
+    const mirroredArchive = mirrorArchive ? await this.hooks.currentUserArchive(saved, client, record.session_id, signal) : null;
+    if (mirrorArchive && signal.aborted) return null;
     const eventTypes = projectRecord(this.rt.host.db, saved.threadId, record, outage, this.rt.host.liveStreamBuffer);
     // Past history the website only showed, progress is saved as each record is handled (projectRecord saves the
     // cursor otherwise), so a detach right after an action (an archive) never repeats it on the next connect.
@@ -530,7 +533,7 @@ export class CloudStream {
     // website's list shows that (cascade). One that kept live sessions never reaches the website: home shows it.
     // Core holds the report while any other session in the sandbox is open (a side chat, a kept child), so then
     // home shows it here at once, as on main.
-    if (archive && !userArchive) {
+    if (homeArchive && !mirrorArchive) {
       const kept = z.object({ kept_live: z.array(z.string()) }).catch({ kept_live: [] }).parse(record.data).kept_live;
       const live = bindings(this.rt.host.db).filter((b) => b.coreUrl === saved.coreUrl && b.sessionId !== null && kept.includes(b.sessionId)).map((b) => b.threadId);
       const others = bindings(this.rt.host.db).some((b) => b.coreUrl === saved.coreUrl && b.threadId !== saved.threadId && !this.rt.host.getThread(b.threadId)?.archivedAt && !this.rt.host.getThread(b.threadId)?.deletedAt);
@@ -578,9 +581,11 @@ export class CloudStream {
       if (data.out_of_memory === true) this.rt.state(saved.threadId).outOfMemory = true;
       else if (data.state === "running") this.rt.state(saved.threadId).outOfMemory = false;
       this.rt.state(saved.threadId).agentWaking = data.state === "resuming";
+      this.rt.state(saved.threadId).commandWaiting = false; // Also when Core restarted under a waiting command.
     }
+    if (record.kind === "command_waiting") this.rt.state(saved.threadId).commandWaiting = (record.data as { waiting?: unknown } | null)?.waiting === true;
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
-    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
+    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered", "command_waiting"].includes(record.kind));
     return nextHandled;
   }
 

@@ -29,6 +29,7 @@ import {
 import type { FetchProjectAttachment } from "./project-attachments.js";
 import type { RuntimeEntry, RuntimeManager } from "./runtime-manager.js";
 import type { FetchSkillTree } from "./skill-trees.js";
+import type { TerminalManager } from "./terminals/terminal-manager.js";
 
 type DaemonCommandUnion = HostDaemonCommand | HostDaemonOnlineRpcCommand;
 
@@ -106,6 +107,7 @@ export interface CommandDispatchOptions {
     plan: ProviderInstallationCommand;
     providerId: string;
   }) => ReadableStream<Uint8Array>;
+  terminals?: Pick<TerminalManager, "list" | "open" | "read">;
   threadStorageRootPath: string;
 }
 

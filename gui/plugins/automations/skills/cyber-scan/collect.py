@@ -332,6 +332,8 @@ def active_repos(days, limit, limit_github):
                                              "private": r.get("private")}
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
             errors.append(f"GitHub's repo list: failed to load ({e}), so repos only on GitHub were not checked")
+    else:
+        errors.append("The GitHub CLI (gh) was not found, so repos only on GitHub were not checked")
     # Every local repo active in the window; GitHub-only repos are capped (most recently pushed first).
     local = sorted((r for r in repos.values() if r["path"]), key=lambda r: -r["last"])
     remote = sorted((r for r in repos.values() if not r["path"]), key=lambda r: -r["last"])

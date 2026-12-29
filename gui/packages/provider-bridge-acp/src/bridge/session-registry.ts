@@ -235,7 +235,7 @@ export function createSessionRegistry(
 
       const killOpts =
         options.mode === "release"
-          ? undefined
+          ? { tree: true, descendants: true }
           : session.dialect.stopEndsCommands
             ? { ...(options.tree ? { tree: true } : {}), descendants: true }
             : options.tree

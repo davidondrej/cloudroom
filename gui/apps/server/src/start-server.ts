@@ -69,7 +69,6 @@ import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
 import { installAuthFailureTelemetry } from "./services/system/auth-failure-telemetry.js";
 import { installPlanLimitTelemetry } from "./services/system/plan-limit-telemetry.js";
 import { createTelemetryPrivacyFilter, createTelemetryService } from "./services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "./services/terminals/terminal-session-lifecycle.js";
 import { createLifecycleDedupers } from "./lifecycle-dedupers.js";
 import type { ServerRuntimeConfig } from "./types.js";
 import { NotificationHub } from "./ws/hub.js";
@@ -205,19 +204,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   if (serverConfig.ROOM_SERVER_LAUNCH_ID !== undefined) {
     runtimeConfig.launchId = serverConfig.ROOM_SERVER_LAUNCH_ID;
   }
-  const terminalSessions = new TerminalSessionLifecycle({
-    cloudTerminal: (threadId) =>
-      cloudroom({
-        config: runtimeConfig,
-        db,
-        hub,
-        providerRegistry,
-      }).terminalConnection(threadId),
-    config: runtimeConfig,
-    db,
-    hub,
-    logger,
-  });
   const roomAppManagedConfig = await createRoomAppManagedConfigReloader({
     config: runtimeConfig,
     hub,
@@ -259,7 +245,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     aiServices,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
   });
   pendingInteractions.start();
 
@@ -294,7 +279,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       aiServices,
       skillTreeRegistry,
       telemetry,
-      terminalSessions,
       watchInterests,
       sharedPorts,
       workspaceReadCaches,
@@ -346,7 +330,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     pluginSchedules: pluginService,
     plugins: pluginService,
     telemetry,
-    terminalSessions,
     historyStore,
     liveStreamBuffer,
     cloudHistoryCache,
