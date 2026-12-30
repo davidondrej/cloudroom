@@ -227,6 +227,7 @@ export function ImageLightbox({
       </h2>
       {imageSrc ? (
         <img
+          data-streamer-mode-hide="Picture"
           ref={zoom.imageRef}
           src={imageSrc}
           alt={imageAlt}

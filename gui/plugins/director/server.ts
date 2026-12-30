@@ -2055,7 +2055,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         track.count("match");
         const answer = (await room.sdk.cloudroom.director({
           action: "match",
-          message: text.slice(-1000),
+          // Local server redacts secrets and cuts to the last 1,000 chars before anything leaves this computer.
+          message: text.slice(-4_000),
           lessons: lessons.map(({ id, words, meaning }) => ({ id, words, meaning })),
         })) as { match?: { id?: unknown } | null; allowed?: unknown } | null;
         // Free plan or out of Cloud Credits: not an answer, so it is not remembered. Stop asking for a while.

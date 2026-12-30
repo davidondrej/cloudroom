@@ -232,22 +232,32 @@ def text_of(content):
 
 
 def pi(cutoff):
-    for path, mtime in recent(glob.glob(f"{H}/.pi/agent/sessions/**/*.jsonl", recursive=True), cutoff):
+    roots = (".gui-cloudroom/pi-bridge-sessions", ".bb/pi-bridge-sessions", ".pi/agent/sessions")
+    paths = (path for root in roots for path in glob.iglob(f"{H}/{root}/**/*.jsonl", recursive=True))
+    seen = set()
+    for path, mtime in recent(paths, cutoff):
         users, reply, cwd, start, sid, title = [], None, None, None, None, None
         for l in lines(path):
+            # Uncensored shares the bridge folder. Keep the whole chat out of cloud readers' input.
+            if l.get("type") == "model_change" and l.get("provider") == "uncensored":
+                break
             if l.get("type") == "session":
                 sid, cwd, start = l.get("id"), l.get("cwd"), parse_ts(l.get("timestamp"))
             elif l.get("type") == "session_info" and l.get("name"):
                 title = l["name"]
             elif l.get("type") == "message":
                 m = l.get("message") or {}
+                if m.get("provider") == "uncensored":
+                    break
                 if m.get("role") == "user":
                     users.append(text_of(m.get("content")))
                 elif m.get("role") == "assistant":
                     reply = text_of(m.get("content")) or reply
-        r = record("pi", sid or path, path, start or mtime, cwd, title, users, reply)
-        if r and r["ts"] >= cutoff:
-            yield r
+        else:
+            r = record("pi", sid or path, path, start or mtime, cwd, title, users, reply)
+            if r and r["ts"] >= cutoff and r["sid"] not in seen:
+                seen.add(r["sid"])
+                yield r
 
 
 def opencode(cutoff):

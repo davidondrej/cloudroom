@@ -245,26 +245,21 @@ interface SkillTreeFile {
   stat: fs.Stats;
 }
 
+class SkillTreeLimitError extends Error {}
+
 // The whole tree if the host daemon accepts it, else the tree without
 // dependency and cache folders. Throws if that is rejected too, naming the
 // folder and its real size (#3652). The daemon applies the same rule.
-function walkSkillTreeFiles(rootPath: string): SkillTreeFile[] {
-  try {
-    return walkSkillTreeFilesWithin(rootPath, false);
-  } catch {
-    return walkSkillTreeFilesWithin(rootPath, true);
-  }
-}
-
-function walkSkillTreeFilesWithin(
+function walkSkillTreeFiles(
   rootPath: string,
-  skipDependencies: boolean,
+  skipDependencies = false,
 ): SkillTreeFile[] {
   const files: SkillTreeFile[] = [];
   let totalBytes = 0;
+  let sawDependency = false;
   const visit = (currentPath: string, depth: number): void => {
     if (depth > SKILL_TREE_MAX_DEPTH) {
-      throw new Error(
+      throw new SkillTreeLimitError(
         `Skill tree exceeds max depth ${SKILL_TREE_MAX_DEPTH}: ${currentPath}`,
       );
     }
@@ -279,6 +274,11 @@ function walkSkillTreeFilesWithin(
       ) {
         continue;
       }
+      sawDependency ||= isSkippedSkillTreeEntry(
+        entry.name,
+        entry.isFile(),
+        true,
+      );
       const entryPath = path.join(currentPath, entry.name);
       const stat = fs.lstatSync(entryPath);
       if (stat.isSymbolicLink()) {
@@ -300,18 +300,28 @@ function walkSkillTreeFilesWithin(
       // Stop at the limit, so a huge node_modules isn't walked to the end
       // on every turn (#3652).
       if (files.length > SKILL_TREE_MAX_FILES) {
-        throw new Error(
+        throw new SkillTreeLimitError(
           `Skill tree has over ${SKILL_TREE_MAX_FILES} files, over the file limit: ${rootPath}`,
         );
       }
       if (totalBytes > SKILL_TREE_MAX_BYTES) {
-        throw new Error(
+        throw new SkillTreeLimitError(
           `Skill tree has at least ${totalBytes} bytes, over the ${SKILL_TREE_MAX_BYTES} byte limit: ${rootPath}`,
         );
       }
     }
   };
-  visit(rootPath, 0);
+  try {
+    visit(rootPath, 0);
+  } catch (error) {
+    if (
+      skipDependencies ||
+      (error instanceof SkillTreeLimitError && !sawDependency)
+    ) {
+      throw error;
+    }
+    return walkSkillTreeFiles(rootPath, true);
+  }
   return files;
 }
 

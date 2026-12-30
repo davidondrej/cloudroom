@@ -420,6 +420,10 @@ fn launch(folder: &Path, stop: bool) -> Result<()> {
             "launchctl failed (exit code {code}){reason}. {LOGIN_ITEMS}"
         )));
     }
+    // launchd can register the job without starting it (#5562). Without -k, a concurrent start is left alone.
+    if !running(folder)? {
+        let _ = launchctl(&["kickstart", &service]);
+    }
     Ok(())
 }
 

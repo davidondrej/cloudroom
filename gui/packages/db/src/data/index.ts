@@ -10,6 +10,7 @@ export {
   setMcpScope,
   setPluginSafeMode,
   setProjectSummaries,
+  turnOnAutoUpdateOnce,
   upsertSettingValue,
   type ProjectSummaries,
 } from "./app-settings.js";
@@ -103,7 +104,6 @@ export {
   listOpenBackgroundTaskItemRowsForHost,
   listOpenBackgroundTaskItemRowsForThread,
   listOpenTurnInputAcceptedRowsByThreadIds,
-  listRecentNewTurnRequestRows,
   listStoredBufferedTextDeltaRowsByItems,
   listStoredClientTurnRequestIdsInRange,
   listStoredClientTurnRequestRowsByKeys,

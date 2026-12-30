@@ -20,7 +20,7 @@ import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
 import { automaticReasoning, LOOPS_PLUGIN_ID } from "./protocol.js";
 import { SANDBOX_PREFIX, type SandboxDirectory, type ThreadChange } from "./sandboxes.js";
-import { binding, bindings, commands, coreInUse, saveBinding } from "./store.js";
+import { binding, commands, coreInUse, saveBinding } from "./store.js";
 
 /** What the sync needs from the Cloud service (commands.ts). */
 export interface SyncHost {
@@ -36,7 +36,7 @@ export interface SyncHost {
   resendLabel(threadId: string, change: string): void;
   inArchiveOrder?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
   archiveDeferred?: (threadId: string) => boolean;
-  archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
+  archiveRequest?: (threadId: string, websiteHasIt?: boolean) => void;
 }
 
 const syncSchema = z.object({
@@ -130,7 +130,7 @@ export const asleepSince = new Map<string, string>();
 
 export class CloudSync {
   /** The local parts of a user's archive, restore and delete, set by routes.ts; none of them calls the website. */
-  local?: { archive(thread: Thread): void; unarchive(thread: Thread): void; remove(thread: Thread): void };
+  local?: { archive(thread: Thread): Thread | null; unarchive(thread: Thread): void; remove(thread: Thread): void };
   private loaded?: Promise<SyncState>;
   private writing: Promise<void> = Promise.resolve();
   private running: Promise<void> | null = null;
@@ -493,13 +493,13 @@ export class CloudSync {
       if (!state.archived.includes(thread.id)) state.archived.push(thread.id);
       if (state.account) dropPending(state.pendingArchivesByAccount, state.account, thread.id);
       const pending = this.host.threadStates.get(thread.id);
-      // An agent archived it on home: main's archive from the parent, so idle children go with it and working ones stay.
+      // An agent archived it on home: every thread under it goes too.
       if (pending?.cascade && this.host.isHome(thread.id) && !thread.archivedAt) {
         this.host.threadStates.set(thread.id, { ...pending, cascade: undefined });
-        this.host.archiveRequest?.(thread.id, pending.cascade, true);
+        this.host.archiveRequest?.(thread.id, true);
       } else if (!thread.archivedAt && this.host.isHome(thread.id) && this.openChildren(thread.id)) {
         // Archived while home was off: its agent may have archived it, a record home never streamed. After this page,
-        // home reads that record and runs main's archive from the parent (cascadeMissed).
+        // home reads that record and archives the threads under it (cascadeMissed).
         this.missed.add(thread.id);
       } else if (!thread.archivedAt) this.local?.archive(thread);
     }
@@ -725,29 +725,25 @@ export class CloudSync {
     return Boolean(this.deps.db.select({ id: threads.id }).from(threads).where(and(eq(threads.parentThreadId, threadId), isNull(threads.archivedAt), isNull(threads.deletedAt))).limit(1).get());
   }
   /** Home's own thread archived on the website while it was off (`missed`): when its agent archived it, home reads
-   *  that `archive` record (it names the sessions it kept live) from the website's saved history and runs main's archive
-   *  from the parent, so its idle children go and working ones stay, as main did on the replayed record. A user's
-   *  archive elsewhere has no such record: this thread only. If the history can't be read: main's rule, nothing kept. */
+   *  that `archive` record (it names its wake) from the website's saved history and archives every thread under it. A
+   *  user's archive elsewhere has no such record, or the history can't be read: this thread only. */
   private async cascadeMissed(): Promise<void> {
     for (const threadId of [...this.missed]) {
       this.missed.delete(threadId);
       const thread = getThread(this.deps.db, threadId), saved = binding(this.deps.db, threadId);
       if (!thread || thread.archivedAt || !saved?.sessionId) continue;
-      let kept: string[] | null = null;
+      let byAgent = false;
       try {
         for (let after = saved.cursor, pages = 0; pages < 5; pages++) {
           const page = await this.host.sandboxes.records(threadId, saved.sessionId, after);
-          const archive = page.records.filter((record) => record.kind === "archive" && typeof (record.data as { wake?: unknown } | null)?.wake === "string").at(-1);
-          if (archive) kept = z.object({ kept_live: z.array(z.string()) }).catch({ kept_live: [] }).parse(archive.data).kept_live;
-          if (!page.more || !page.records.length) break;
+          byAgent = page.records.some((record) => record.kind === "archive" && typeof (record.data as { wake?: unknown } | null)?.wake === "string");
+          if (byAgent || !page.more || !page.records.length) break;
           after = page.records.at(-1)!.sequence;
         }
       } catch (error) {
         this.deps.logger?.warn({ threadId, error: error instanceof Error ? error.message : String(error) }, "A missed agent archive could not be read");
-        kept = [];
       }
-      const live = kept && bindings(this.deps.db).filter((item) => item.coreUrl === saved.coreUrl && item.sessionId !== null && kept!.includes(item.sessionId)).map((item) => item.threadId);
-      this.host.quietly(null, () => live ? this.host.archiveRequest?.(threadId, live, true) : this.local?.archive(thread));
+      this.host.quietly(null, () => byAgent ? this.host.archiveRequest?.(threadId, true) : this.local?.archive(thread));
     }
   }
 

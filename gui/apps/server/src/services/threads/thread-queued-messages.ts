@@ -90,15 +90,19 @@ export function parseStoredQueuedThreadMessageWaitingOn(
     );
   }
 
-  // Legacy rows created before `turn-starting` was removed behave as ordinary
-  // turn-end waits so existing databases never fail to read.
+  // Legacy rows created before `turn-starting` and `repeated-message` were
+  // removed still read cleanly so existing databases never fail with 500.
   if (
     typeof waitingOn === "object" &&
     waitingOn !== null &&
-    "kind" in waitingOn &&
-    waitingOn.kind === "turn-starting"
+    "kind" in waitingOn
   ) {
-    return { kind: "thread-busy" };
+    if (waitingOn.kind === "turn-starting") {
+      return { kind: "thread-busy" };
+    }
+    if (waitingOn.kind === "repeated-message") {
+      return null;
+    }
   }
 
   const parsed = queuedMessageWaitingOnSchema.safeParse(waitingOn);

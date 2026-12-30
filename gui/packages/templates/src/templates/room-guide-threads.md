@@ -487,7 +487,7 @@ Lifecycle:
   `room-cli cloud retry-start <id>`; otherwise check `thread show` and
   `thread output` first, and send a follow-up only if work is really unfinished.
 
-  room-cli thread archive [ids...]               Archive a thread (and children/hidden forks), or several at once
+  room-cli thread archive [ids...]               Archive a thread and stop everything under it (children, hidden forks), or several at once
     --self                                 Archive current thread
 
   `thread stop` preserves the thread history, metadata, environment, and future

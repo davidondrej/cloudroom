@@ -302,10 +302,11 @@ class CloudroomService {
   saveSpeed(thread: Thread, speed: ServiceTier, tx?: DbTransaction) { this.queueEngine.saveSpeed(thread, speed, tx); }
   changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void) { return this.messaging.changeModel(thread, model, reasoningLevel, checkIdleSession); }
   messageDelivery(threadId: string, rawId: string) { return this.messaging.messageDelivery(threadId, rawId); }
-  send(thread: Thread, payload: SendMessageRequest) { return this.messaging.send(thread, payload); }
+  send(thread: Thread, payload: SendMessageRequest, options?: { beforeEnqueue?: () => () => void }) { return this.messaging.send(thread, payload, options); }
   control(threadId: string, action: "stop" | "resume", offline?: boolean) { return this.messaging.control(threadId, action, offline); }
-  queueMessage(thread: Thread, payload: CloudMessageRequest) { return this.queueEngine.queueMessage(thread, payload); }
+  queueMessage(thread: Thread, payload: CloudMessageRequest, options?: { beforeEnqueue?: () => () => void }) { return this.queueEngine.queueMessage(thread, payload, options); }
   queue(threadId: string, providerId?: string) { return this.queueEngine.queue(threadId, providerId); }
+  listedQueue(threadId: string, providerId?: string) { return this.queueEngine.listed(threadId, providerId); }
   editQueued(thread: Thread, queuedMessageId: string, payload: { input: PromptInput[]; expectedUpdatedAt: number }) { return this.queueEngine.editQueued(thread, queuedMessageId, payload); }
   cancelQueued(thread: Thread, queuedMessageId: string) { return this.queueEngine.cancelQueued(thread, queuedMessageId); }
   reorderQueued(thread: Thread, request: { queuedMessageId: string; previousQueuedMessageId: string | null; nextQueuedMessageId: string | null }) { return this.queueEngine.reorderQueued(thread, request); }

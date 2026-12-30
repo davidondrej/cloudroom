@@ -14,8 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { antigravitySessions } from "../../src/services/cloudroom/session-import-agents.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
+import { editThreadMessage } from "../../src/services/threads/thread-edit-message.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
-import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
+import { nativeForkPoint, pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
 import { switchThreadHarness } from "../../src/services/threads/thread-harness-switch.js";
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { pendingHarnessSwitchSeed, threadMessages } from "../../src/services/threads/thread-transcript.js";
@@ -62,7 +63,7 @@ async function fixtures() {
   ].map((line) => JSON.stringify(line)).join("\n"));
   await writeFile(join(root, "claude", "projects", "-claude-project", "claude-1.jsonl"), [
     { type: "user", cwd: join(root, "claude-project"), timestamp: at(1), message: { role: "user", content: "Refactor the API" } },
-    { type: "assistant", timestamp: at(2), message: { model: "claude-test", content: [{ type: "text", text: "Done refactoring." }] } },
+    { type: "assistant", uuid: "5fc28689-010e-4773-8734-9bb4a8f65878", timestamp: at(2), message: { model: "claude-test", content: [{ type: "text", text: "Done refactoring." }] } },
     { type: "user", isCompactSummary: true, isVisibleInTranscriptOnly: true, timestamp: at(3), message: { role: "user", content: `This session is being continued from a previous conversation.${" Summary.".repeat(9_000)}` } },
     { type: "user", timestamp: at(4), message: { role: "user", content: "<command-name>/exit</command-name>" } },
     { type: "last-prompt", lastPrompt: "Refactor the API" },
@@ -339,6 +340,40 @@ async function sendFirstMessage(harness: TestAppHarness, threadId: string) {
 }
 
 describe("Pi, Hermes, and T3 Code chat import", () => {
+  it("rewinds an imported Claude edit to the previous reply and refuses a missing checkpoint", async () => {
+    const { root, project } = await fixtures();
+    const uuid = "e72bad25-b06e-4d94-8c11-80ae1d0c328f";
+    const reply = { type: "assistant", message: { model: "claude-test", content: [{ type: "text", text: "Done" }] } };
+    await writeFile(join(root, "claude", "projects", "-claude-project", "edit.jsonl"), [
+      { type: "user", cwd: project, message: { content: "First" } },
+      { ...reply, uuid: "8a63e2f5-ceaf-4bfc-aa54-dda82496863f" },
+      { ...reply, uuid },
+      { ...reply, isSidechain: true, uuid: "b2b73521-2032-447b-a067-6c47b3fb2461" },
+      { type: "user", message: { content: "Second" } },
+      reply,
+      { type: "user", message: { content: "Third" } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-edit" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "claude-code", id: "edit" }]);
+      const { threadId } = imported[0]!;
+      const thread = getThread(harness.db, threadId)!;
+      const requests = listEvents(harness.db, { threadId }).filter((row) => row.type === "client/turn/requested");
+      const edit = (index: number) => editThreadMessage(harness.deps, {
+        thread, environment: getEnvironment(harness.db, thread.environmentId!)!,
+        payload: { operationId: `edit-${index}`, expectedRequestSequence: requests[index]!.sequence, input: textInput("Replacement") },
+      });
+      await expect(edit(2)).rejects.toThrow("no editable history checkpoint");
+      await Promise.all([
+        expect(edit(1)).resolves.toMatchObject({ ok: true }),
+        waitForQueuedCommand(harness, ({ command }) => command.type === "thread.rewind.prepare").then(async (rewind) => {
+          expect(rewind.command).toMatchObject({ sourceProviderThreadId: "edit", retainThroughProviderCheckpoint: uuid });
+          await reportQueuedCommandSuccess(harness, rewind, { providerThreadId: "staged" });
+        }),
+      ]);
+    });
+  });
+
   it("lists every app, forks Claude Code and Pi on the first message, and hands Hermes the text", async () => {
     const { root, project } = await fixtures();
     await withTestHarness(async (harness) => {
@@ -468,6 +503,25 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ role: "agent", text: `Reply ${n}` })));
     });
   }, 60_000);
+
+  it("uses the triggering Claude project mention only as a fallback title (#5858)", async () => {
+    const { root, project } = await fixtures();
+    const dir = join(root, "claude", "projects", "-claude-project");
+    const content = `<wake reason="mention" current-time="2026-10-01T10:00:00Z">
+<project>Website</project>
+<message>Earlier context</message>
+<message trigger="true">Fix the header</message>
+</wake>`;
+    const user = JSON.stringify({ type: "user", cwd: project, message: { content } });
+    await writeFile(join(dir, "mention.jsonl"), user);
+    await writeFile(join(dir, "named.jsonl"), user + "\n" + JSON.stringify({ type: "custom-title", customTitle: "Layout" }));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-mention" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "claude-code", id: "mention" }, { harness: "claude-code", id: "named" }]);
+      expect(imported.map(({ threadId }) => getThread(harness.deps.db, threadId)?.title)).toEqual(["Fix the header", "Layout"]);
+      expect(threadMessages(harness.deps.db, imported[0]!.threadId)).toEqual([{ role: "user", text: content }]);
+    });
+  });
 
   it("ignores null Claude message content parts", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-claude-null-"));
@@ -1352,6 +1406,8 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
 
       // Switched Claude -> Codex thread: first turn fails after turn/started without acceptance.
       const codexThread = getThread(harness.deps.db, claudeThreadId)!;
+      const reply = listEvents(harness.db, { threadId: claudeThreadId }).find((row) => row.type === "item/completed")!;
+      expect(await nativeForkPoint(harness.deps, { sourceThread: codexThread, sourceSeqEnd: reply.sequence })).toBeNull();
       const codexEnv = getEnvironment(
         harness.deps.db,
         codexThread.environmentId!,

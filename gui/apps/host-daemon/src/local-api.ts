@@ -16,6 +16,7 @@ import {
   buildLocalAppOrigins,
   type BuildLocalAppOriginsArgs,
 } from "@cloudroom/config/local-app-origins";
+import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import {
   formatClientConfigPath,
   normalizeClientServerOrigin,
@@ -269,6 +270,16 @@ export async function startLocalApiServer(
     );
   };
 
+  app.use("*", async (c, next) => {
+    const hostname = c.req.header("host")?.toLowerCase().replace(/:\d+$/u, "");
+    if (
+      !hostname ||
+      (!isLoopbackHostname(hostname) && !hostname.endsWith(".localhost"))
+    ) {
+      return c.json({ error: "Expected a local Host header" }, 403);
+    }
+    await next();
+  });
   app.use(
     "*",
     cors({

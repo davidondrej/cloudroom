@@ -90,6 +90,7 @@ async function digest(path: string): Promise<string> {
 }
 
 async function nativePath(
+  command: CommandOf<"thread.teleport">,
   harness: string,
   threadId: string,
   nativeId: string,
@@ -138,6 +139,14 @@ async function nativePath(
         ))
       )
         found.push(path);
+    }
+    // Teleport to Local leaves the old worktree's copy behind. Only the parent's workspace is known here.
+    if (found.length > 1 && threadId === command.threadId) {
+      const cwd = command.workspaceContext.workspacePath;
+      const resolved = await realpath(cwd).catch(() => cwd);
+      const folders = [cwd, resolved].map((path) => path.replace(/[^a-zA-Z0-9]/g, "-"));
+      const current = found.filter((path) => folders.includes(basename(dirname(path))));
+      if (current.length === 1) return current[0]!;
     }
   } else if (harness === "cursor") {
     const path = join(
@@ -204,7 +213,7 @@ async function nativeSizes(command: CommandOf<"thread.teleport">) {
         ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(session.nativeId)
           ? join(homedir(), ".gemini", "antigravity-cli", "conversations", `${session.nativeId}.db`)
           : null
-        : await nativePath(session.harness, session.threadId, session.nativeId, true);
+        : await nativePath(command, session.harness, session.threadId, session.nativeId, true);
     if (!source || !(await fits(session.threadId, source, kind).catch(() => false))) continue;
     if (!parent || session.harness !== "codex") continue;
     let path: string = source;
@@ -472,6 +481,7 @@ async function runCapture(
     const source = opencode
       ? await exportOpenCode(session.nativeId, root, workspace, options)
       : await nativePath(
+          command,
           session.harness,
           session.threadId,
           session.nativeId,

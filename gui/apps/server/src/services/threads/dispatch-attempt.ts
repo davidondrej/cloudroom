@@ -104,7 +104,6 @@ import type { TurnRequestRetryMarker } from "./thread-events.js";
 import { restoreInterruptedThreadStartupRequest } from "./thread-provisioning.js";
 import { isHardQueueHeld } from "./thread-parent.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
-import { checkRepeatedMessage } from "./repeated-message-guard.js";
 import { failureHold, queuedRetryAction } from "./turn-failed.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
@@ -678,30 +677,6 @@ async function runDispatchAttempt(
     ) {
       continued.outcome = waitOn({ kind: "interaction" }, null);
       return;
-    }
-
-    if (
-      !sendNow &&
-      !firstDispatch &&
-      attempt === "start-turn" &&
-      queuePayload.kind === "inline" &&
-      !queuePayload.fromComposer
-    ) {
-      const repeat = checkRepeatedMessage(deps.db, {
-        input: payload.input,
-        senderThreadId,
-        threadId: thread.id,
-        // A drained row is already a card of its own, so it never joins one.
-        execution: claimed === null ? execution : null,
-      });
-      if (repeat.kind !== "none") {
-        // A looping sender parks one card, not one per call (#264).
-        continued.outcome =
-          repeat.kind === "join"
-            ? { kind: "queued", entry: repeat.entry }
-            : waitOn({ kind: "repeated-message" }, null);
-        return;
-      }
     }
 
     // A scheduled first message starts the thread, even while a drain sends it (#4040).

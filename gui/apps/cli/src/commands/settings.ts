@@ -72,25 +72,30 @@ function parseJsonOrStringCandidates(raw: string, allowOnOff: boolean): unknown[
   }
 }
 
+function assertGeneralSetting(key: string): keyof AppSettings {
+  const keyCheck = appSettingsSchema.keyof().safeParse(key);
+  if (keyCheck.success) return keyCheck.data;
+  const known = appSettingsSchema.keyof().options.join(", ");
+  throw new Error(`Unknown general setting '${key}'. Known settings: ${known}.`);
+}
+
 function applyGeneralSetting(
   current: AppSettings,
   key: string,
   raw: string,
 ): AppSettings {
-  const keyCheck = appSettingsSchema.keyof().safeParse(key);
-  if (!keyCheck.success) {
-    const known = appSettingsSchema.keyof().options.join(", ");
-    throw new Error(`Unknown general setting '${key}'. Known settings: ${known}.`);
-  }
+  const known = assertGeneralSetting(key);
+  let why: string | undefined;
   for (const candidate of parseJsonOrStringCandidates(raw, true)) {
     const next = appSettingsSchema.strip().safeParse({
       ...current,
-      [keyCheck.data]: candidate,
+      [known]: candidate,
     });
     if (next.success) return next.data;
+    why = next.error.issues.find((issue) => issue.code === "custom")?.message;
   }
   throw new Error(
-    `Invalid value '${raw}' for '${keyCheck.data}'. Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON.`,
+    `Invalid value '${raw}' for '${known}'. ${why ? `${why}.` : "Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON."}`,
   );
 }
 
@@ -185,13 +190,23 @@ export function registerSettingsCommands(
     );
 
   settings
-    .command("general <key> <value>")
-    .description("Set a Settings → General preference")
+    .command("general <key> [value]")
+    .description("Show or set a Settings → General preference")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (key: string, value: string, opts: JsonOutputOptions) => {
+      action(async (key: string, value: string | undefined, opts: JsonOutputOptions) => {
         const sdk = createCliRoomSdk(getUrl());
         const cfg = await sdk.system.config();
+        if (value === undefined) {
+          const saved = cfg.generalSettings[assertGeneralSetting(key)];
+          // Unset, it's this computer's: say which.
+          const shown = key === "timeZone" ? cfg.timeZone : saved;
+          if (outputJson(opts, { [key]: shown })) return;
+          console.log(
+            `${key}: ${typeof shown === "string" ? shown : JSON.stringify(shown)}${key === "timeZone" && saved === null ? " (this computer's)" : ""}`,
+          );
+          return;
+        }
         const updated = await sdk.system.updateGeneralSettings(
           applyGeneralSetting(cfg.generalSettings, key, value),
         );

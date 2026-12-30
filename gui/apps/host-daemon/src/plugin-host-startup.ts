@@ -84,8 +84,7 @@ export interface WorkerSession {
   readyAtMs: number | null;
   readonly child: ChildProcess;
   readonly closed: Promise<void>;
-  readonly tempRootDir: string;
-  readonly tempDir: string;
+  readonly cleanedUp: Promise<void>;
   readonly pending: Map<string, PendingCallRecord>;
   readonly ready: Promise<void>;
   readonly resolveReady: () => void;
@@ -359,6 +358,7 @@ function wireCloseAndCleanup(args: {
   readonly logger: PluginHostManagerOptions["logger"];
 }): {
   readonly closed: Promise<void>;
+  readonly cleanedUp: Promise<void>;
   readonly setStderrDetacher: (detach: () => void) => void;
 } {
   let resolveClosed!: () => void;
@@ -377,22 +377,22 @@ function wireCloseAndCleanup(args: {
     void closed.then(() => clearTimeout(grace));
   });
 
-  void closed
-    .then(() =>
-      safeRemoveInsideRoot({
-        rootDir: args.tempRootDir,
-        targetPath: args.tempDir,
-      }),
-    )
-    .catch((error) => {
-      args.logger.warn(
-        { pluginId: args.pluginId, err: error },
-        "Failed to remove host plugin temporary directory",
-      );
-    });
+  const cleanedUp = closed.then(() =>
+    safeRemoveInsideRoot({
+      rootDir: args.tempRootDir,
+      targetPath: args.tempDir,
+    }),
+  );
+  void cleanedUp.catch((error) => {
+    args.logger.warn(
+      { pluginId: args.pluginId, err: error },
+      "Failed to remove host plugin temporary directory",
+    );
+  });
 
   return {
     closed,
+    cleanedUp,
     setStderrDetacher: (detach) => {
       detachStderr = detach;
     },
@@ -692,8 +692,7 @@ function createWorkerSession(args: {
   readonly child: ChildProcess;
   readonly closed: Promise<void>;
   readonly startedAtMs: number;
-  readonly tempRootDir: string;
-  readonly tempDir: string;
+  readonly cleanedUp: Promise<void>;
 }): WorkerSession {
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
@@ -724,8 +723,7 @@ function createWorkerSession(args: {
     readyAtMs: null,
     child: args.child,
     closed: args.closed,
-    tempRootDir: args.tempRootDir,
-    tempDir: args.tempDir,
+    cleanedUp: args.cleanedUp,
     pending: new Map(),
     ready,
     resolveReady,
@@ -859,7 +857,7 @@ export async function bootWorkerAttempt(
     throw error;
   }
 
-  const { closed, setStderrDetacher } = wireCloseAndCleanup({
+  const { closed, cleanedUp, setStderrDetacher } = wireCloseAndCleanup({
     child,
     pluginId: command.pluginId,
     tempRootDir,
@@ -874,8 +872,7 @@ export async function bootWorkerAttempt(
     child,
     closed,
     startedAtMs,
-    tempRootDir,
-    tempDir,
+    cleanedUp,
   });
   hooks.registerWorker(worker);
 

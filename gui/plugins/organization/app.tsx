@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRoomNavigate, useRealtime, useRpc, type PluginNavPanelProps } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
+import { isStreamerModeOn } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { ShareVisibilityRow } from "@cloudroom/shared-ui/share-row";
 import { GuestChat, Messages } from "./chat.js";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
@@ -239,7 +240,8 @@ function AskPopup() {
   const corner = useCorner("invite", key === answered ? null : key);
   useEffect(() => {
     if (!chat || !corner || document.hasFocus() || typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    new Notification(`${chat.ownerName} wants you in a chat`, { body: chat.title, tag: key! });
+    const hide = isStreamerModeOn();
+    new Notification(hide ? "A chat needs you" : `${chat.ownerName} wants you in a chat`, { body: hide ? "" : chat.title, tag: key! });
   }, [key, Boolean(corner)]);
   if (!chat || !corner) return null;
   const answer = (join: boolean) => {

@@ -296,7 +296,7 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
         )
     };
     let place = "s=$?; [ \"$x\" = \"$d\" ] || { [ $s = 0 ] && ! used && mv -- \"$x/$n\" \"$d\" || s=1; rm -rf \"$x\"; }; \
-                 [ $s != 0 ] || printf '%s\\n' \"$to\"; ";
+                 [ $s != 0 ] || { printf '%s\\n' \"$to\"; exec >/dev/null; }; ";
     // The Mac helper builds the unpack itself from `copy` and places only this item, so an archive can't add other
     // files there (#222). Older helpers run the command above instead.
     let copy =

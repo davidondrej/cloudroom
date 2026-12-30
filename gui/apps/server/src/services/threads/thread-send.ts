@@ -14,6 +14,7 @@ import type {
   TurnRequestTarget,
 } from "@cloudroom/domain";
 import {
+  defuseInstructions,
   flattenPromptInputGroups,
   directorSenderNote,
   isStandaloneBuiltinClearCommand,
@@ -361,7 +362,7 @@ export function formatAgentThreadInput(
     return {
       ...item,
       text: buildAgentThreadMessageText({
-        messageText: item.text,
+        messageText: defuseInstructions(item.text),
         senderNote,
         senderThreadId: args.senderThreadId,
       }),

@@ -1089,7 +1089,7 @@ fn record_refusal(m: &Manager, reason: &'static str, started: Instant) {
     });
 }
 /// The helper's own refusal when this sandbox's settings keep it off the Mac, like a Cloud loop with Mac access off. Asked
-/// of the website only once the Mac is out of reach, so a sleeping Mac doesn't hide it (#4152). None without an answer.
+/// when the Mac is out of reach or before a pick that can't lead to an access grant. None without an answer.
 async fn kept_off(m: &Arc<Manager>) -> Option<&'static str> {
     let mut asked = {
         let mut scope = m.mac.scope.lock().unwrap();

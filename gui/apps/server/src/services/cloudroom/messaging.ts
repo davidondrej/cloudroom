@@ -370,7 +370,7 @@ export class CloudMessaging {
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
-  async send(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
+  async send(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean; beforeEnqueue?: () => () => void }): Promise<SendMessageResponse> {
     const entry = this.rt.state(thread.id);
     if (entry.switching) throw new ApiError(409, "thread_busy", this.rt.host.busyMessage(thread.id) ?? "This thread is switching agents. Send again in a moment.");
     entry.activeSends += 1;
@@ -378,7 +378,7 @@ export class CloudMessaging {
     finally { entry.activeSends = Math.max(0, entry.activeSends - 1); }
   }
 
-  private async sendNow(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
+  private async sendNow(thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean; beforeEnqueue?: () => () => void }): Promise<SendMessageResponse> {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud thread has no core binding; native execution is blocked");
@@ -430,7 +430,13 @@ export class CloudMessaging {
       parsed = followUpPayload(thread.providerId, saved, payload, validated, capabilities = await live());
     }
     if (steer) {
-      this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}), ...(payload.fromComposer === true && !payload.senderThreadId ? { interrupt: true } : {}) });
+      const release = previous ? undefined : options?.beforeEnqueue?.();
+      try {
+        this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}), ...(payload.fromComposer === true && !payload.senderThreadId ? { interrupt: true } : {}) });
+      } catch (error) {
+        release?.();
+        throw error;
+      }
       await this.hooks.deliver(thread.id);
       return { ok: true, delivery: "sent" };
     }
@@ -450,12 +456,18 @@ export class CloudMessaging {
     if (previous) {
       if (!sameStoredPrompt(previous, thread.id, stored, reasoning, saved.reasoning)) throw new ApiError(409, "request_conflict", "Request ID was already used with different content");
     } else {
-      // Hard Queue waits behind the rest and never lifts a Stop, so the stopped messages stay stopped.
-      const jumpQueue = saved.queuePaused && !payload.hardQueue && this.queue.queue(thread.id, thread.providerId).length > 0 && feature(capabilities, "queue_reorder");
-      if (thread.status === "error" && saved.sessionId) this.queue.enqueue(thread.id, randomUUID(), "resume", saved.queuePaused ? { keep_paused: true } : {});
-      this.queue.enqueue(thread.id, id, "prompt", stored);
-      if (jumpQueue) this.queue.enqueue(thread.id, randomUUID(), "reorder", { order: [id] });
-      if (saved.queuePaused && !payload.hardQueue) this.queue.enqueue(thread.id, randomUUID(), "resume", {});
+      const release = options?.beforeEnqueue?.();
+      try {
+        // Hard Queue waits behind the rest and never lifts a Stop, so the stopped messages stay stopped.
+        const jumpQueue = saved.queuePaused && !payload.hardQueue && this.queue.queue(thread.id, thread.providerId).length > 0 && feature(capabilities, "queue_reorder");
+        if (thread.status === "error" && saved.sessionId) this.queue.enqueue(thread.id, randomUUID(), "resume", saved.queuePaused ? { keep_paused: true } : {});
+        this.queue.enqueue(thread.id, id, "prompt", stored);
+        if (jumpQueue) this.queue.enqueue(thread.id, randomUUID(), "reorder", { order: [id] });
+        if (saved.queuePaused && !payload.hardQueue) this.queue.enqueue(thread.id, randomUUID(), "resume", {});
+      } catch (error) {
+        release?.();
+        throw error;
+      }
       const sticky = this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride;
       if (payload.reasoningLevel && sticky && sticky !== payload.reasoningLevel) this.rt.host.setExecutionOverride({ threadId: thread.id, reasoningLevelOverride: payload.reasoningLevel });
       if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, thread.id, id))) this.rt.notify(thread.id, ["client/turn/requested"]);

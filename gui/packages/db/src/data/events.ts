@@ -128,7 +128,6 @@ export {
   isErrorQueueReleaseHeld,
   listLatestThreadStateEventRowsByThreadIds,
   listOpenTurnInputAcceptedRowsByThreadIds,
-  listRecentNewTurnRequestRows,
   listStoredClientTurnRequestIdsInRange,
   listStoredClientTurnRequestRowsByKeys,
   listStoredTurnInputAcceptedRowsByClientRequestIds,

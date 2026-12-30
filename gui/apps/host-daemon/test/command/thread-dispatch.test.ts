@@ -2777,6 +2777,37 @@ describe("reopening a thread before a message", () => {
     return { harness, calls: () => calls };
   }
 
+  it("resumes in a renamed folder on the first idle turn but leaves a busy runtime alone", async () => {
+    const root = await makeTempDir("room-moved-project-");
+    const oldPath = path.join(root, "old");
+    const newPath = path.join(root, "new");
+    await fs.mkdir(oldPath);
+    const before = createFakeRuntime();
+    const after = createFakeRuntime();
+    const runtimeManager = new RuntimeManager({
+      createRuntime: ({ workspacePath }) =>
+        workspacePath === oldPath ? before.runtime : after.runtime,
+    });
+    const options = makeDispatchOptions({ runtimeManager });
+    const submit = (workspacePath: string) => {
+      const command = submitTo("fake", "thread-moved");
+      command.resumeContext.workspaceContext.workspacePath = workspacePath;
+      return dispatchCommand(command, options);
+    };
+    await submit(oldPath);
+    await fs.rename(oldPath, newPath);
+    await expect(submit(newPath)).rejects.toMatchObject({
+      code: "workspace_type_mismatch",
+    });
+    expect(before.state.shutdownCount).toBe(0);
+
+    before.threadControls.endActiveTurn("thread-moved");
+    await submit(newPath);
+    expect(before.state.shutdownCount).toBe(1);
+    expect(after.state.resumedThreadId).toBe("thread-moved");
+    expect(after.state.ranTurnText).toBe("hi");
+  });
+
   it("retries an offline Antigravity reopen and sends the message once", async () => {
     const { harness, calls } = harnessWithFailingResumes(1);
 

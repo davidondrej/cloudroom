@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
@@ -15,6 +17,7 @@ import turnOrigins from "./turn-origins.json" with { type: "json" };
 import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
+const UNSENT_FILE_NAME = "telemetry-unsent.json";
 /** Events wait in memory and reach our own server through the website in batches (ADR 20261102-201050). */
 const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
@@ -408,6 +411,8 @@ export interface TelemetryService {
   /** Sends the hour's usage and performance summaries now. */
   flushHourly(): void;
   flush(): Promise<void>;
+  /** Quit: keeps what isn't sent yet for the next start, so quitting never waits on a slow network. */
+  saveUnsent(): void;
   isEnabled(): boolean;
   pendingCount(): number;
   setEnabled(enabled: boolean): void;
@@ -427,6 +432,21 @@ interface CreateTelemetryServiceArgs {
   logger: ServerLogger;
 }
 
+interface QueuedEvent { id: string; name: string; at: string; properties: object }
+
+/** What the last quit kept (saveUnsent). Reading deletes it, so with telemetry off it is only deleted. */
+function takeUnsent(dataDir: string): QueuedEvent[] {
+  const path = join(dataDir, UNSENT_FILE_NAME);
+  try {
+    const saved: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return Array.isArray(saved) ? saved as QueuedEvent[] : [];
+  } catch {
+    return []; // No file, or a write that was cut off.
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
 const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
@@ -435,6 +455,7 @@ const noopTelemetryService: TelemetryService = {
   recordDesktopCpu: () => {},
   flushHourly: () => {},
   flush: () => Promise.resolve(),
+  saveUnsent: () => {},
   isEnabled: () => false,
   pendingCount: () => 0,
   setEnabled: () => {},
@@ -462,6 +483,7 @@ export function runWithTelemetryAppSurface<T>(
 export async function createTelemetryService(
   args: CreateTelemetryServiceArgs,
 ): Promise<TelemetryService> {
+  const unsent = takeUnsent(args.dataDir);
   if (!args.enabled || args.appVersion === DEFAULTS.appVersion) {
     return noopTelemetryService;
   }
@@ -479,7 +501,7 @@ export async function createTelemetryService(
   let planSource: () => string | null = () => null;
   let privacyFilter: TelemetryPrivacyFilter | null = null;
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
-  const queue: { id: string; name: string; at: string; properties: object }[] = [];
+  const queue = telemetryEnabled ? unsent : [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
   const emptyCpu = () => ({ percentMs: 0, peak: 0, highMs: 0, sampledMs: 0 });
@@ -561,6 +583,14 @@ export async function createTelemetryService(
   return {
     flush,
     flushHourly,
+    saveUnsent(): void {
+      if (queue.length === 0) return;
+      try {
+        writeFileSync(join(args.dataDir, UNSENT_FILE_NAME), JSON.stringify(queue), { mode: 0o600 });
+      } catch (error) {
+        args.logger.debug({ err: error }, "Unsent telemetry could not be saved");
+      }
+    },
     recordDesktopCpu(percent, elapsedMs, env): void {
       if (!telemetryEnabled) return;
       cpu.percentMs += percent * elapsedMs;

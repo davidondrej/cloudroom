@@ -212,6 +212,8 @@ export const automationRpcContract = defineRpcContract({
     input: linkThreadInputSchema,
     output: z.object({ linked: z.boolean() }).strict(),
   },
+  // The server calls this when the user's time zone changes (services/system/time-zone.ts).
+  move_my_time: { input: z.null(), output: z.null() },
   // Cloud automations (ADR 0212) live on the website; the app passes requests through.
   cloud_automations: {
     input: cloudAutomationInputSchema,
@@ -446,6 +448,10 @@ export function createRpcHandlers(
         isAutomationSpawnedThread(db, threadId) &&
         !hasTargetAutomation(db, threadId)
       );
+    },
+    async move_my_time() {
+      await service.moveMyTime();
+      return null;
     },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
       return plan ? planLoops(plan, input) : null;

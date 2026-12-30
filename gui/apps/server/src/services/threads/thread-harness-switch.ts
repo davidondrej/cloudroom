@@ -14,6 +14,7 @@ import {
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   DSH,
+  defuse,
   isStandaloneBuiltinCompactCommand,
   SOFT_REFUSAL_CODE,
   SOFT_REFUSAL_CONTINUE_TEXT,
@@ -26,6 +27,7 @@ import {
   type PromptInput,
   type ReasoningLevel,
   type Thread,
+  type ThreadEventType,
 } from "@cloudroom/domain";
 import type {
   RetryTurnRequest,
@@ -229,6 +231,10 @@ async function switchThenResend(
       !run.cloud &&
       thread.originKind === "fork" &&
       !threadHasProviderSession(deps.db, threadId);
+    const switchHistory = () => historyRows(deps, thread, [
+      "system/interaction/lifecycle",
+      "system/userQuestion/lifecycle",
+    ]);
     // A Core that switches the conversation itself builds the history (#237): no seed then.
     const prepare = async (
       seeded = true,
@@ -247,7 +253,7 @@ async function switchThenResend(
             thread,
             `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
             thread.projectId,
-            history,
+            history ?? switchHistory(),
             softRefusal,
           );
       // An unstarted side chat gets no "Switched from" divider, only the hidden note a model pick writes, which tells
@@ -342,7 +348,7 @@ async function switchThenResend(
     }
     run.step = "save";
     // Read once the stop has saved the old agent's last reply: one read for the seed and the inherited effort (#2692).
-    const history = historyRows(deps, thread);
+    const history = switchHistory();
     const override = resolveOverride(lastTurnReasoningLevel(history));
     const record = await prepare(true, history, permissionMode);
     if (run.late) throw switchTimeout();
@@ -799,13 +805,14 @@ export async function historySeed(
 function historyRows(
   deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db" | "historyStore">,
   thread: Thread,
+  extraTypes: ThreadEventType[] = [],
 ): ReturnType<typeof threadMessageRows> {
   const after = deps.historyStore?.hasHistory(thread.id)
     ? (findLatestJournalContextClearSequence(deps.db, thread.id, deps.historyStore) ?? undefined)
     : (getLatestCompletedThreadContextClearSequence(deps.db, {
         threadId: thread.id,
       }) ?? undefined);
-  return threadMessageRows(deps.db, thread.id, { after }, deps.historyStore);
+  return threadMessageRows(deps.db, thread.id, { after, extraTypes }, deps.historyStore);
 }
 
 /** The conversation so far, as hidden input for a fresh session: a short note with the latest messages, plus the full history as a file. */
@@ -824,7 +831,8 @@ export async function messagesSeed(
       type: "text/markdown",
     }),
   );
-  const tail = transcriptMarkdown(fit(messages, TAIL_CHARS, false));
+  // An earlier reply may quote a web page, so nothing in it may open the envelope Cloudroom's instructions come in.
+  const tail = defuse("cloudroom_custom_instructions", transcriptMarkdown(fit(messages, TAIL_CHARS, false)));
   return [
     {
       type: "text",

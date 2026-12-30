@@ -375,7 +375,7 @@ export class RuntimeManager {
   private readonly createRuntime;
   private readonly hostWatcher;
   private readonly provisionWorkspace;
-  private readonly workspacePathExists;
+  readonly workspacePathExists;
   private baseShellEnv: ShellEnvMap;
   private providerUserEnv: Record<string, string>;
 
@@ -839,10 +839,14 @@ export class RuntimeManager {
       this.pruneSlotIfEmpty(slot);
     }
 
-    for (const entry of readyToShutdown) {
-      await entry.runtime.shutdown();
-    }
+    // Together: each waits for its agents' CLIs to exit, often up to 1 s, and quitting the app waits for all of them.
+    // One that fails must not cut the others short.
+    await Promise.allSettled([
+      ...readyToShutdown.map((entry) => entry.runtime.shutdown()),
+      this.shutdownProviderMaintenanceRuntime(),
+    ]);
     await Promise.allSettled(pendingSettlements);
+    // One that a request started meanwhile.
     await this.shutdownProviderMaintenanceRuntime();
     await this.stopSkillsWatcher();
     this.stopSkillsWatcher = NOOP_STOP_WATCHER;

@@ -16,6 +16,7 @@ import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import * as safeFs from "./safe-fs-remove.js";
 import { ServerResponseError } from "./server-client.js";
 
 type PluginCall = Extract<
@@ -879,6 +880,41 @@ describe("PluginHostManager", () => {
       readFile(join(paths.dataDir, "disposed"), "utf8"),
     ).resolves.toBe("yes");
     await expect(stat(paths.tempDir)).rejects.toThrow();
+  });
+
+  it("finishes worker cleanup without racing a second removal on Windows", async () => {
+    const manager = await createManager();
+    const command = callCommand({ method: "pathsAndSignal" });
+    const { output } = await manager.call(command);
+    const { tempDir, dataDir } = output as { tempDir: string; dataDir: string };
+    const remove = safeFs.safeRemoveInsideRoot;
+    let removing = false;
+    const spy = vi
+      .spyOn(safeFs, "safeRemoveInsideRoot")
+      .mockImplementation(async (options) => {
+        if (options.targetPath !== tempDir) return remove(options);
+        if (removing)
+          throw Object.assign(new Error("delete pending"), { code: "EPERM" });
+        removing = true;
+        try {
+          await remove(options);
+        } finally {
+          removing = false;
+        }
+      });
+    try {
+      await manager.dispose({
+        type: "plugin.host.dispose",
+        pluginId: command.pluginId,
+        generation: command.generation,
+      });
+      await expect(stat(tempDir)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(join(dataDir, "disposed"), "utf8")).resolves.toBe(
+        "yes",
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("backpressures native watch delivery and disposes watches with the worker", async () => {

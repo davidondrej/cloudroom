@@ -27,7 +27,7 @@ The project's repo follows its template, and each Cloud thread started from this
 A cloud `--script`/`--script-file` runs first, as the agent in the project folder, for up to 60 seconds, with bash unless its `#!` line names another program (say, `python3`): in the automation's own sandbox with fresh threads (set up once, asleep between checks), else in the thread's sandbox. Empty output skips the run with no agent turn; any output is added to the prompt; a non-zero exit is a failed run. The script keeps its own state (say, a cursor file) in that sandbox, in the folder `$ROOM_LOOP_STATE` (exit 2 if it is unset), and needs its logins there too. Never keep state in `~/.cache` or `/tmp`: a sandbox rebuilt from its saved copy loses them.
 
 ```bash
-room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--single-pin]
+room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" [--timezone <tz>] | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--single-pin]
 room-cli loop create --cloud --thread <cloudThreadId> --same-thread --name "..." --prompt "..." (--cron ... | --at ... | --in ...)
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]
 ```
@@ -39,6 +39,7 @@ One loop can take turns between agents: repeat `--agent provider,model[,level]` 
 Optional controls (scheduled agent loops, Local and Cloud):
 - `--if-changed [branch]` (`--no-if-changed` on `update`): check remote `HEAD` before waking any sandbox or spawning a thread. Skips silently when unchanged; injects new commits in `<git_changes>` when changed. Cloud allows schedules down to every 5 minutes with `--if-changed`.
 - `--backoff [--max-interval 24h]` (`--no-backoff` on `update`): after 3 consecutive quiet `done` reports, double the interval up to `max-interval`; resets on `acted`/`needs-you` or manual `run`.
+- `--timezone`: leave it out for the user's own loops. They run on the user's time zone and move with it. Name a zone for a loop that must stay there, like a team report. `--timezone mine` makes an old loop follow the user. In a Cloud thread, always name the zone: the default there is UTC.
 - `--single-pin` (`--no-single-pin` on `update`): fresh-thread agent loops only (off by default). When a run pins itself, Cloudroom automatically unpins earlier pinned threads from that same loop; old threads stay unarchived in Review.
 - `room-cli loop report ... --next 15m|24h`: override only the next run of a scheduled loop, then snap back to its normal cron.
 
@@ -51,7 +52,7 @@ Webhooks (ADR 0262): `--webhook` instead of `--cron`/`--at`/`--in` makes a loop 
 Jev loops (Cloud, paid plans): a loop that runs no agent. Use one when each item needs only a yes/no, a pick, or a level: sorting an inbox, labeling issues, filtering alerts. Jev is a fast decision model: it answers in under a second for a fraction of a cent, but it cannot write or use tools.
 
 ```bash
-room-cli loop create --cloud --project <id> --name "..." --cron "<expr>" --timezone <tz> --script-file collect.sh --jev questions.json --act-file act.sh [--secrets KEY,...]
+room-cli loop create --cloud --project <id> --name "..." --cron "<expr>" [--timezone <tz>] --script-file collect.sh --jev questions.json --act-file act.sh [--secrets KEY,...]
 ```
 
 - `collect.sh` prints the items, one per line, each a small JSON object (`{"id": "1", "title": "..."}`). Print only items not handled yet, and nothing to skip the run. Up to 50 items a run.

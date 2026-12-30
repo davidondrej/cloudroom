@@ -753,6 +753,8 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     }
     // Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
     installs.push(home.join(".config/cloudroom"));
+    // Security fix: Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01.
+    installs.push(home.join(".bb/pi-bridge-sessions"));
     installs.extend(jobs::USER_KEYS.split(' ').map(|name| home.join(name)));
     assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
@@ -809,6 +811,17 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
         assert!(profile.contains(rule), "missing {rule}");
     }
     assert!(!profile.contains("com.apple.trustd"));
+    // Old chats that link to a data folder, or to a folder above it, hide neither: this app's tools stay readable.
+    std::fs::create_dir_all(home.join("data")).unwrap();
+    std::fs::create_dir_all(home.join(".bb")).unwrap();
+    for target in [home.clone(), home.join("data")] {
+        std::os::unix::fs::symlink(&target, home.join(".bb/pi-bridge-sessions")).unwrap();
+        let args = jobs::read_only(&home.join("data"), &home, &home.join("temp"), &[]);
+        assert!(!args.iter().any(|arg| {
+            arg.starts_with("MACHINE_") && arg.ends_with(&format!("={}", target.display()))
+        }));
+        std::fs::remove_file(home.join(".bb/pi-bridge-sessions")).unwrap();
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 

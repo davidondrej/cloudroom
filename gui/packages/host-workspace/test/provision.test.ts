@@ -112,6 +112,30 @@ describe("provisionWorkspace", () => {
   });
 
   describe("HostWorkspace git operations", () => {
+    it("keeps personal workspaces out of the home repo but still finds their own Git repo", async () => {
+      const home = await initRepo();
+      for (const folder of [
+        "plugins/environment-personal-workspace/host-data/workspaces/thr_a",
+        "personal-workspaces/env_a",
+      ]) {
+        const cwd = path.join(home, ".gui-cloudroom", folder);
+        await fs.mkdir(cwd, { recursive: true });
+        const ws = await provisionWorkspace({ path: cwd });
+        expect(ws.isGitRepo).toBe(false);
+        await expect(ws.getStatus()).rejects.toMatchObject({
+          code: "not_git_repo",
+        });
+
+        await runGit(["init", "-b", "local"], { cwd });
+        expect(await ws.getCurrentBranch()).toBe("local");
+      }
+
+      const project = path.join(home, "workspaces", "thr_a");
+      await fs.mkdir(project, { recursive: true });
+      const ws = await provisionWorkspace({ path: project });
+      expect(await ws.getCurrentBranch()).toBe("main");
+    });
+
     it("delegates git operations to the underlying Workspace", async () => {
       const repoPath = await initRepo();
       const ws = await provisionWorkspace({

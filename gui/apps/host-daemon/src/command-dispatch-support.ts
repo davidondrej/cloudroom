@@ -273,20 +273,29 @@ export async function requireWorkspaceEnvironment(
   },
   runtimeManager: RuntimeManager,
 ): Promise<RuntimeEntry> {
+  const mismatch = (path: string, hint = "") =>
+    new ExpectedCommandDispatchError(
+      "workspace_type_mismatch",
+      `Loaded environment ${args.environmentId} is bound to ${path}, not ${args.workspaceContext.workspacePath}${hint}`,
+    );
   const current = await runtimeManager.getOrAwait(args.environmentId);
   if (current && current.path !== args.workspaceContext.workspacePath) {
     const forgot = await runtimeManager.forgetIdleEnvironment(
       args.environmentId,
       args.targetThreadId,
     );
-    const hint = forgot ? "" : `. ${busyWorkspaceMessage(current.path)}`;
-    throw new ExpectedCommandDispatchError(
-      "workspace_type_mismatch",
-      `Loaded environment ${args.environmentId} is bound to ${current.path}, not ${args.workspaceContext.workspacePath}${hint}`,
-    );
+    // Threads follow a renamed project folder (#5685). A different existing folder is still a mismatch.
+    if (
+      !forgot ||
+      args.targetThreadId === undefined ||
+      (await runtimeManager.workspacePathExists(current.path))
+    ) {
+      const hint = forgot ? "" : `. ${busyWorkspaceMessage(current.path)}`;
+      throw mismatch(current.path, hint);
+    }
   }
 
-  return runtimeManager.ensureEnvironment({
+  const entry = await runtimeManager.ensureEnvironment({
     environmentId: args.environmentId,
     workspacePath: args.workspaceContext.workspacePath,
     ...(args.injectedSkillSources !== undefined
@@ -297,4 +306,9 @@ export async function requireWorkspaceEnvironment(
       ? { targetThreadId: args.targetThreadId }
       : {}),
   });
+  // Another command can load the environment while the old runtime shuts down.
+  if (entry.path !== args.workspaceContext.workspacePath) {
+    throw mismatch(entry.path);
+  }
+  return entry;
 }

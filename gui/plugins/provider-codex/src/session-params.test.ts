@@ -1118,6 +1118,8 @@ describe("private data deny profile", () => {
   });
 
   it("leaves a missing path out on Linux only where bwrap would make an empty file for it (#3947)", () => {
+    // Not this computer's own Cloudroom, whose folder is listed too.
+    vi.stubEnv("HOME", "/no-home");
     // Outside every folder the sandbox can write: kept, so a secret made
     // mid-session is hidden from the next command.
     expect(
@@ -1159,6 +1161,7 @@ describe("private data deny profile", () => {
         ],
       ).toHaveProperty([path.join(real, "cloudroom.json")], "deny");
     } finally {
+      vi.unstubAllEnvs();
       rmSync(dataDir, { recursive: true, force: true });
     }
   });

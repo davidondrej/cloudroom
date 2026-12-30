@@ -145,8 +145,9 @@ export default async function plugin(room: RoomPluginApi) {
     if (!repo || checked.has(thread.id) || state.excluded.includes(thread.id) || state.mine.some((row) => row.thread === thread.id)) return;
     checked.add(thread.id);
     try {
+      // Local server redacts secrets and cuts `reply` to 2,000 chars before anything leaves this computer.
       const { shared, eligible } = z.object({ shared: z.boolean(), eligible: z.boolean().default(true) }).parse(await website({
-        action: "check", thread: thread.id, repo, title: thread.title ?? "", first: thread.titleFallback ?? "", reply: (lastAssistantText ?? "").slice(0, 2000),
+        action: "check", thread: thread.id, repo, title: thread.title ?? "", first: thread.titleFallback ?? "", reply: (lastAssistantText ?? "").slice(0, 8_000),
       }));
       if (eligible) state.mine.push({ thread: thread.id, shared, locked: false });
       else { state.excluded.push(thread.id); state.mine = state.mine.filter((row) => row.thread !== thread.id); }

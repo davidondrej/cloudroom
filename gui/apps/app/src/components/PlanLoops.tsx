@@ -137,7 +137,7 @@ function Tickets({ data, save, done, refetch, checking }: {
   const enable = useMutation({
     mutationFn: async (input: { projectId: string; templates: string[]; execution: "cloud" | "local" }) => {
       const shown = Object.fromEntries(input.templates.map(id => [id, project.agents[id]?.providerId]));
-      return await rpc("plan_loops_enable", { ...input, providers: shown, mode: data.mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) as Enabled;
+      return await rpc("plan_loops_enable", { ...input, providers: shown, mode: data.mode, timezone: "mine" }) as Enabled;
     },
     onMutate: () => setError(null),
     onSettled: result => { if (!result || (!result.added && result.failed)) void refetch(); },

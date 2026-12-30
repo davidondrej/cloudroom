@@ -4,7 +4,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import {
@@ -108,8 +108,11 @@ const inCloudroom = (path: string) => parts(path).some((part) => part === ".clou
 export function packChangesCommand(archive: string, windows = process.platform === "win32"): string {
   if (!windows) return `tar -czf ${archive} --null -T -`;
   const refuse = (why: string) => `printf '%s ${why}. Remove it in the cloud, then try again. The thread stays in Cloud.\\n' "$f" >&2; exit 3`;
-  const add = `add() { [ -L "$f" ] && [ ! -e "$f" ] && return; if [ -L "$f" ] && [ -d "$f" ]; then ${refuse("is a folder link, which this Windows PC cannot create")}; fi; case "$(realpath -- "$f")" in "$root"/*) ;; *) ${refuse("points outside the project, so Teleport will not copy it to this Windows PC")};; esac; printf '%s\\0' "$f"; }`;
-  return `( set -o pipefail; root=$(pwd -P); ${add}; { while IFS= read -r -d '' f; do if [ -d "$f" ] && [ ! -L "$f" ]; then find "$f" -name .git -prune -o \\( -type f -o -type l \\) -print0 | { while IFS= read -r -d '' f; do add; done; } || exit; else add; fi; done; } | tar -czhf ${archive} --no-recursion --hard-dereference --null -T - )`;
+  // Windows tar silently replaces these characters with underscores or treats a backslash as a separator.
+  const checkName = `case "$f" in *[':*?"<>|\\']*) ${refuse("has a name this Windows PC cannot use")};; esac`;
+  const add = `add() { [ -L "$f" ] && [ ! -e "$f" ] && return; if [ -L "$f" ] && [ -d "$f" ]; then ${refuse("is a folder link, which this Windows PC cannot create")}; fi; ${checkName}; case "$(realpath -- "$f")" in "$root"/*) ;; *) ${refuse("points outside the project, so Teleport will not copy it to this Windows PC")};; esac; printf '%s\\0' "$f"; }`;
+  // PAX marks non-ASCII paths as UTF-8. Windows tar reads plain GNU headers in the local code page.
+  return `( set -o pipefail; root=$(pwd -P); ${add}; { while IFS= read -r -d '' f; do if [ -d "$f" ] && [ ! -L "$f" ]; then find "$f" -name .git -prune -o \\( -type f -o -type l \\) -print0 | { while IFS= read -r -d '' f; do add; done; } || exit; else add; fi; done; } | tar -czhf ${archive} --format=pax --no-recursion --hard-dereference --null -T - )`;
 }
 
 export const teleportingToLocal = (threadId: string) => localTeleports.has(threadId);
@@ -349,14 +352,36 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
 const WORKTREE_SETUP_TIMEOUT_MS = 20 * 60_000;
 type PackedBundle = { data: Buffer; origin: string; full?: () => Promise<Buffer> };
 
-/** Fetches `refspec` from a packed Cloud Git bundle into `folder`'s .git without touching its working tree or HEAD. */
-export async function fetchBundle(folder: string, refspec: string, code: PackedBundle, errorCode: string, dataDir: string): Promise<void> {
+/** Fetches `refspec` from a packed Cloud Git bundle into `folder`'s .git without touching its working tree or HEAD.
+ *  When `verifyParent` is set, the bundle is unpacked in an isolated bare repo first and rejected unless its sole
+ *  parent commit is approved before any object enters `folder`. Returns that verified parent SHA, or undefined. */
+export async function fetchBundle(
+  folder: string,
+  refspec: string,
+  code: PackedBundle,
+  errorCode: string,
+  dataDir: string,
+  verifyParent?: { commonDir: string; allow: (parent: string) => Promise<boolean> },
+): Promise<string | undefined> {
   const temporary = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-bundle-"));
   try {
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
+    const inspect = verifyParent ? join(temporary, "inspect") : null;
+    if (inspect && verifyParent) {
+      await exec("git", [...gitSafetyArgs(), "init", "-q", "--bare", inspect], { env: { ...process.env, ...GIT_NO_FETCH_ENV }, windowsHide: true });
+      const objects = join(verifyParent.commonDir, "objects").replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+      await writeFile(join(inspect, "objects", "info", "alternates"), `"${objects}"\n`);
+    }
+    const sourceRef = refspec.replace(/^\+/, "").split(":")[0]!;
+    const bundleEnv = { ...bundleOnlyEnv(), ...GIT_NO_FETCH_ENV, GIT_ALLOW_PROTOCOL: "file" };
     // GIT_ALLOW_PROTOCOL=file: a checkout's `url.*.insteadOf` can't turn the local bundle into a proxy or SSH fetch.
-    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, refspec], { env: (await repoConfigSafety(folder, { env: bundleOnlyEnv() })).env, windowsHide: true });
+    const fetchInto = async (dir: string, spec: string) =>
+      exec("git", [...gitSafetyArgs(), "-C", dir, "fetch", "-q", "--no-tags", file, spec], {
+        env: dir === folder ? (await repoConfigSafety(folder, { env: bundleEnv })).env : bundleEnv,
+        windowsHide: true,
+      });
+    const fetch = () => fetchInto(inspect ?? folder, inspect ? sourceRef : refspec);
     await fetch().catch(async () => {
       await repoConfigSafety(folder, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
         .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
@@ -369,7 +394,19 @@ export async function fetchBundle(folder: string, refspec: string, code: PackedB
         await fetch();
       });
     });
+    if (!inspect || !verifyParent) return undefined;
+    const lineage = (await exec("git", [...gitSafetyArgs(), "-C", inspect, "rev-list", "--parents", "-n", "1", "FETCH_HEAD"], {
+      env: bundleEnv,
+      windowsHide: true,
+    })).stdout.trim().split(/\s+/u).filter(Boolean);
+    const parent = lineage.length === 2 ? lineage[1] : undefined;
+    if (!parent || !(await verifyParent.allow(parent))) {
+      throw new ApiError(409, errorCode, "The Cloud subagent's edits are based on an untrusted commit that is not in this repository.");
+    }
+    await fetchInto(folder, refspec);
+    return parent;
   } catch (error) {
+    if (error instanceof ApiError) throw error;
     const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
     throw new ApiError(409, errorCode, `The Cloud thread's code could not be copied to this ${computer}: ${reason || "git fetch failed"}`);
   } finally {
@@ -703,11 +740,13 @@ async function localEnvironment(deps: AppDeps, thread: Thread) {
     .filter((source) => source.path && source.hostId === hostId)
     .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
     .map((source) => source.path!);
+  const left = previous ? getEnvironment(deps.db, previous) : null;
   const candidates = [
-    previous ? getEnvironment(deps.db, previous) : null,
+    // The worktree this thread left is deleted soon. The project's own folder can be a worktree too (#5093).
+    left?.isWorktree ? null : left,
     ...folders.map((path) => findProjectEnvironmentByHostPath(deps.db, thread.projectId, hostId, path)),
   ];
-  const environment = candidates.find((candidate) => candidate && candidate.hostId === hostId && !candidate.isWorktree && candidate.path && existsSync(candidate.path));
+  const environment = candidates.find((candidate) => candidate && candidate.hostId === hostId && candidate.path && existsSync(candidate.path));
   if (environment?.path) return { ...environment, path: environment.path };
   // A project that is only on GitHub is cloned here first, as for a new Local thread.
   const project = folders.length ? null : getProject(deps.db, thread.projectId);
@@ -947,9 +986,21 @@ async function copyChanges(root: string, real: string, archive: Buffer, aside: s
     await writeFile(file, archive);
     await mkdir(staged);
     await exec(tarCommand(), ["-xzf", file, "-C", staged], { windowsHide: true });
-    const paths = (await exec(tarCommand(), ["-tzf", file], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout.split(process.platform === "win32" ? /\r?\n/ : "\n")
-      .map((path) => path.split("/").filter((part) => part !== ".").join("/")).filter((path) => path && !path.endsWith("/") && !isAbsolute(path) && !path.split("/").includes("..")
-        && !inGit(path) && !inCloudroom(path));
+    const listed = (await exec(tarCommand(), ["-tzf", file], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
+    const allowed = (path: string) => path && !path.endsWith("/") && !isAbsolute(path) && !path.split("/").includes("..")
+      && !inGit(path) && !inCloudroom(path);
+    let paths = listed.split(process.platform === "win32" ? /\r?\n/ : "\n")
+      .map((path) => path.split("/").filter((part) => part !== ".").join("/")).filter(allowed);
+    // tar can print escapes, Windows code page bytes or '?' for unrepresentable characters. Read the actual names, but still refuse
+    // two archive entries that collapsed into one file during extraction on a case-insensitive disk.
+    if (listed.includes("\\") || (process.platform === "win32" && /[\P{ASCII}?]/u.test(listed))) {
+      const files = (await readdir(staged, { recursive: true, withFileTypes: true }))
+        .filter((entry) => !entry.isDirectory())
+        .map((entry) => relative(staged, join(entry.parentPath, entry.name)).split(sep).join("/")).filter(allowed);
+      if (files.length !== paths.length)
+        throw new ApiError(409, "teleport_unavailable", "The extracted file count changed. Check whether two cloud files are the same file on this computer. The thread stays in Cloud.");
+      paths = files;
+    }
     const top = (await git(root, ["rev-parse", "--show-toplevel"]))?.trim();
     const dirty = base && top && (await realpath(top).catch(() => null)) === real ? await dirtyPaths(root, base) : null;
     // `H`: tracked with no assume-unchanged or skip-worktree flag, which would hide edits from `git status`.

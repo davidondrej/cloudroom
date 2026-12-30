@@ -15,9 +15,10 @@ export const THREAD_MESSAGES = 2_000;
 export const SEARCH_LIMIT = 50;
 const id = z.string().min(1).max(80);
 const thread = z.string().regex(/^thr_[A-Za-z0-9_-]{1,60}$/);
+export const tellModeSchema = z.enum(["queue", "steer", "auto"]).default("queue");
 export const threadRequestSchema = z.discriminatedUnion("action", [
   z.object({ id, action: z.literal("read"), thread, all: z.boolean().default(false) }),
-  z.object({ id, action: z.literal("tell"), thread, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
+  z.object({ id, action: z.literal("tell"), thread, mode: tellModeSchema, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
   z.object({ id, action: z.literal("stop"), thread }),
   z.object({ id, action: z.literal("search"), search: z.string().min(1).transform((words) => words.slice(0, 200)), archived: z.boolean().default(false) }),
   z.object({ id, action: z.literal("queue_list"), thread }),

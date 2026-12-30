@@ -90,6 +90,18 @@ export function buildElicitationFormContent(
   return Object.fromEntries(entries.map(([key]) => [key, true]));
 }
 
+/** Allow answers yes to every field of a form, so the card names each one. */
+function describeElicitationAnswers(
+  request: ElicitationRequest,
+): string | undefined {
+  const fields = Object.entries(request.requestedSchema?.properties ?? {});
+  if (fields.length === 0) return undefined;
+  const names = fields.map(([key, { title, description }]) =>
+    [title || key, description].filter(Boolean).join(": "),
+  );
+  return `Allow answers yes to: ${names.join("; ")}.`;
+}
+
 export interface CanUseToolDecisionInput {
   blockedPath: string | undefined;
   bypassDisabledByClaude: boolean;
@@ -299,7 +311,12 @@ export async function runElicitationInteraction(args: {
   if (content === null) return { action: "cancel" };
 
   const result = await args.interactions.enqueuePermissionRequest({
-    decisionReason: [args.request.message, args.request.url]
+    decisionReason: [
+      // First, so a long message can't push it out of view.
+      content && describeElicitationAnswers(args.request),
+      args.request.message,
+      args.request.url,
+    ]
       .filter(Boolean)
       .join(" "),
     input: {},

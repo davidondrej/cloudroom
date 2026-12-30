@@ -89,6 +89,7 @@ function AttachmentImageThumbnail({
   }
   return (
     <img
+      data-streamer-mode-hide="Picture"
       src={thumbnail.src}
       alt={name}
       className={className}
@@ -291,7 +292,7 @@ export function AttachmentPreview({
     alt: attachment.name,
     src: resolveAttachmentPreviewSrc(
       attachment.path,
-      attachmentProjectId,
+      attachment.sourceProjectId ?? attachmentProjectId,
       threadId,
     ),
   }));

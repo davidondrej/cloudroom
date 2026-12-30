@@ -31,6 +31,7 @@ const cloudLoop: LoopDialogLoop = {
   prompt: PROMPT,
   cron: "*/10 * * * *",
   timezone: "Europe/Prague",
+  myTime: true,
   webhook: false,
   agent: {
     providerId: "claude-code",

@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
-import { endRead, stepsReply } from "./steps.js";
+import { stepsReply } from "./steps.js";
 import { inspectBrowserControl } from "./browser-control.js";
 import {
   detectWindowsDefaultBrowser,
@@ -111,34 +111,67 @@ describe("decideGate", () => {
     expect(decideGate({ tool: "check_permissions", input: {} })).toEqual({ kind: "free" });
   });
 
-  // Cua lets any step, check, or read pick its own window. None may leave the app we checked.
+  // Cua lets any step or read pick its own window. None may leave the app we checked.
   it("keeps all of run_steps in the app on the call", () => {
-    const save = { role: "button", name: "Save" };
+    const token = { element_token: "s1:3" };
     for (const call of [
-      { app: "Notes", steps: [{ click: save }] },
-      { steps: [{ click: { ...save, app: "Cloud" } }] },
-      { steps: [{ tool: "click", args: { ...save, pid: 99 } }] },
-      { steps: [{ tool: "press", ...save, pid: 99, window_id: 7 }] },
+      { app: "Notes", steps: [{ click: token }] },
+      { steps: [{ click: { ...token, app: "Cloud" } }] },
+      { steps: [{ tool: "click", args: { ...token, pid: 99 } }] },
+      { steps: [{ tool: "press_key", key: "enter", pid: 99, window_id: 7 }] },
       { steps: [{ click: { x: 1, y: 2, target: { kind: "window", pid: 99, window_id: 7 } } }] },
       { steps: [{ wait_for: { text: "Allow", app: "Cloudroom" } }] },
-      { steps: [{ click: save, expect: [{ text: "Allow", pid: 99 }] }] },
-      { steps: [{ click: save }], observe: { pid: 99, window_id: 7 } },
-      { steps: [{ click: save }], foreground_fallback: true },
+      { steps: [{ click: token }], observe: { pid: 99, window_id: 7 } },
+      { steps: [{ click: token }], foreground_fallback: true },
       { steps: [{ hover: { x: 1, y: 2, scope: "desktop" } }] },
-      { pid: undefined, steps: [{ click: save }] },
+      // The end read needs a window, and Cua 0.87 would run a pid-less step in its token's app.
+      { window_id: undefined, steps: [{ click: token }] },
+      // Shapes Cua refuses, which we can't hold to the app either.
+      { steps: [{ click: token, press_key: { key: "a" } }] },
+      { steps: [{ tool: "click", args: "s1:3" }] },
+      { steps: [42] },
+      { pid: undefined, steps: [{ click: token }] },
+      { window_id: "7a", steps: [{ click: token }] },
     ])
-      expect(decideGate({ tool: "run_steps", input: { pid: 42, ...call } }).kind, JSON.stringify(call)).toBe("error");
+      expect(decideGate({ tool: "run_steps", input: { pid: 42, window_id: 7, ...call } }).kind, JSON.stringify(call)).toBe(
+        "error",
+      );
 
     // Cua's old name for the same tool.
-    expect(decideGate({ tool: "run_actions", input: { pid: 42, steps: [{ click: save }] } }).kind).toBe("error");
+    expect(decideGate({ tool: "run_actions", input: { pid: 42, window_id: 7, steps: [{ click: token }] } }).kind).toBe(
+      "error",
+    );
 
-    // A window title or ID alone could belong to another app, so it only counts within the call's pid.
-    const input = { pid: 42, steps: [{ click: { ...save, window: "Cloud" } }, { wait_for: { text: "Done", window_id: 7 } }] };
+    // Every step gets the call's pid, and the window Cua would give it, so no token can pick another app. A step that
+    // names only its pid doesn't free the ones after it, as it would in Cua.
+    const input = {
+      pid: 42,
+      window_id: 7,
+      steps: [
+        { click: token },
+        { tool: "press_key", key: "enter" },
+        { set_value: { pid: 42, element_token: "s2:18", value: "51" } },
+        { tool: "set_value", args: { element_token: "s3:1", window_id: 9, value: "x" } },
+        { hover: { x: 1, y: 2, pid: null } },
+        { get_window_state: { include_screenshot: true } },
+      ],
+    };
     expect(decideGate({ tool: "run_steps", input })).toEqual({ kind: "pid", pid: 42 });
     expect(input.steps).toEqual([
-      { click: { ...save, window: "Cloud", pid: 42 } },
-      { wait_for: { text: "Done", window_id: 7, pid: 42 } },
+      { click: { ...token, pid: 42, window_id: 7 } },
+      { tool: "press_key", key: "enter", pid: 42, window_id: 7 },
+      { set_value: { pid: 42, element_token: "s2:18", value: "51" } },
+      { tool: "set_value", args: { element_token: "s3:1", window_id: 9, value: "x", pid: 42 } },
+      { hover: { x: 1, y: 2, pid: 42, window_id: 9 } },
+      { get_window_state: { include_screenshot: true, pid: 42, window_id: 9 } },
     ]);
+    // hover is click's old button "none", so it needs a pid like click.
+    expect(decideGate({ tool: "hover", input: { x: 1, y: 2 } }).kind).toBe("error");
+    // A window ID above 2^53 comes as its decimal string.
+    const big = { pid: 42, window_id: "18446744073709551615", steps: [{ click: { element_token: "s9:1" } }] };
+    expect(decideGate({ tool: "run_steps", input: big })).toEqual({ kind: "pid", pid: 42 });
+    expect(big.steps[0]).toEqual({ click: { element_token: "s9:1", pid: 42, window_id: "18446744073709551615" } });
+    expect(decideGate({ tool: "hover", input: { pid: 42, window_id: 7, x: 1, y: 2 } })).toEqual({ kind: "pid", pid: 42 });
   });
 });
 
@@ -179,10 +212,10 @@ it("hides blocked tools from tools, describe, and the unknown-tool list", async 
     experimental_callHostRpc: ({ input }) => {
       const { tool } = input as { tool: string | null };
       if (tool === null)
-        return "click: Click against a target pid\nrun_script: Run a JavaScript program\n";
+        return "click: Click against a target pid\nset_config: Change Cua Driver settings\n";
       if (tool === "click") return "name: click\n";
       throw new Error(
-        `Unknown tool: ${tool}\nAvailable tools:\n  click\n  run_script`,
+        `Unknown tool: ${tool}\nAvailable tools:\n  click\n  set_config`,
       );
     },
   });
@@ -195,13 +228,13 @@ it("hides blocked tools from tools, describe, and the unknown-tool list", async 
   );
   expect((await run(["tools", "click"])).stdout).toBe("name: click\n");
   expect(
-    JSON.parse((await run(["tools", "run_script"])).stdout ?? "").error,
+    JSON.parse((await run(["tools", "set_config"])).stdout ?? "").error,
   ).toBe("tool_unavailable");
   expect(JSON.parse((await run(["tools", "nope"])).stdout ?? "").message).toBe(
     "Unknown tool: nope\nAvailable tools:\n  click",
   );
   expect(
-    JSON.parse((await run(["call", "run_script", "{}"])).stdout ?? "").error,
+    JSON.parse((await run(["call", "set_config", "{}"])).stdout ?? "").error,
   ).toBe("invalid_call");
   expect(
     fake.harness.experimental_hostRpcCalls.map((call) => call.input),
@@ -1113,7 +1146,7 @@ describe("thread-level approval", () => {
       expect((await Promise.all([click("thr_1"), other()])).sort()).toEqual(["app_busy", undefined]);
       await vi.advanceTimersByTimeAsync(61_000);
 
-      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"steps":[]}'], { threadId: "thr_1" });
+      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"window_id":7,"steps":[]}'], { threadId: "thr_1" });
       await vi.advanceTimersByTimeAsync(1_000);
       // A short call from the same thread doesn't end the long one's hold.
       expect(await click("thr_1")).toBeUndefined();
@@ -1413,33 +1446,25 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     const blind = withoutFilteredSince("run_steps", { pid: 1, steps: [] });
     await shotToFile("run_steps", blind, dir);
     expect((blind.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
-    // Cua makes the reads a call ends with its end read: a final get_window_state or screenshot step.
+    // Cua makes a final get_window_state step, in any step form, its end read. Since 0.87 nothing else counts.
     const click = { click: { element_token: "s1:0" } };
     for (const last of [
       { get_window_state: { include_screenshot: " TRUE " } },
-      { tool: "take_screenshot" },
+      { tool: "get_window_state", include_screenshot: true },
+      { tool: "get_window_state", args: { include_screenshot: true } },
     ]) {
       const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
       await shotToFile("run_steps", ending, dir);
       expect((ending.observe as Record<string, unknown>).screenshot_out_file).toMatch(/\.png$/);
     }
-    // After a failed pixel step Cua still takes one, inline, so a big or default size is capped to fit 8 MiB.
-    // Cua refuses an invalid size before any step acts, so it stays invalid.
-    const overflow = "18446744073709551616";
-    for (const [size, capped] of [
-      [0, 1366], ["4096", 1366], [1024, 1024], [undefined, 1366], [4294967295, 1366],
-      [-1, -1], [1400.5, 1400.5], [null, null], ["big", "big"], [4294967296, 4294967296], [overflow, overflow],
-    ]) {
-      const last = { get_window_state: { include_screenshot: false, max_image_dimension: size } };
-      const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
-      await shotToFile("run_steps", ending, dir);
-      const read = endRead(ending);
-      expect([read.screenshot_out_file, read.max_image_dimension]).toEqual([undefined, capped]);
-    }
+    const shotStep = withoutFilteredSince("run_steps", { pid: 1, steps: [click, { tool: "take_screenshot" }] });
+    await shotToFile("run_steps", shotStep, dir);
+    expect((shotStep.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
+    // Since 0.87 a failed step takes no screenshot, so a read without one is left alone.
     const plainEnd = withoutFilteredSince("run_steps", { pid: 1, steps: [click] });
     await shotToFile("run_steps", plainEnd, dir);
-    expect((plainEnd.observe as Record<string, unknown>).max_image_dimension).toBe(1366);
-    // That one goes to the agent's own file when it names one, at the size it asked for.
+    expect(plainEnd.observe).not.toHaveProperty("max_image_dimension");
+    // An end read goes to the agent's own file when it names one, at the size it asked for.
     for (const observe of [
       { screenshot_out_file: "/tmp/mine.png", max_image_dimension: 0 },
       { screenshot_out_file: "/tmp/mine.png", include_screenshot: true },
@@ -1777,6 +1802,31 @@ describe("browser new-window and separate-instance guards", () => {
 
 describe("browser control detection and setup", () => {
   const err = (code: string) => Object.assign(new Error(code), { code });
+
+  it("skips a leftover Chrome profile on macOS but keeps installed Chrome first when Firefox is default", async () => {
+    for (const chromeInstalled of [true, false]) {
+      const installedBundleIds = ["com.brave.browser"];
+      if (chromeInstalled) installedBundleIds.push("com.google.chrome");
+      const status = await inspectBrowserControl({
+        platform: "darwin",
+        home: "/Users/tester",
+        detectDefault: async () => ({
+          bundleId: "org.mozilla.firefox",
+          name: "Firefox",
+          executablePath: null,
+          installedBundleIds,
+        }),
+        readdir: async (path) =>
+          path.endsWith("/Google/Chrome") || path.endsWith("/BraveSoftware/Brave-Browser")
+            ? []
+            : Promise.reject(err("ENOENT")),
+        readFile: async () => Promise.reject(err("ENOENT")),
+        accessReadable: async () => undefined,
+        probeCdpHttp: async () => false,
+      });
+      expect(status.browserName).toBe(chromeInstalled ? "Google Chrome" : "Brave Browser");
+    }
+  });
 
   it("detects default browser, FDA, remote debugging, fallbacks, and Linux Flatpak", async () => {
     const home = "/Users/tester";
@@ -2235,7 +2285,6 @@ describe("approval gate fail-closed and session isolation", () => {
       "list_windows",
       "get_agent_cursor_state",
       "get_session",
-      "get_guide",
       "end_session",
     ]) {
       expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "free" });

@@ -165,12 +165,12 @@ describe("Windows computer-use helpers", () => {
       failed_step: 1,
       phase: "find",
     });
-    // The agent must know if the step may have acted, or it presses the button twice.
-    expect(stepsReply(stopped({ phase: "find" }))).toBe(
+    // The agent must know if the step may have acted, or it presses the button twice. Cua 0.87 stops a batch out of
+    // time before the step, or in its action.
+    expect(stepsReply(stopped({ phase: "time_budget" }))).toBe(
       "1. click ok: why\n2. click DID NOT RUN: why\n1 more not run\nNo window to read: gone\n",
     );
     expect(stepsReply(stopped({ phase: "action" }))).toContain("2. click FAILED (it may still have acted): why");
-    expect(stepsReply(stopped({ phase: "expect" }))).toContain("2. click CHECK FAILED (the step itself ran): why");
     expect(
       outcomeOf({ exitCode: 1, stdout: "", stderr: "Invalid window handle (0x80070578)" }),
     ).toEqual({ outcome: "stale_hwnd", effect: null });

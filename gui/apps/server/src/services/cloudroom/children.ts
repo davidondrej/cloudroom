@@ -16,7 +16,7 @@ import { defuseInstructions } from "./host-bridge.js";
 import { AGENT_FORK_WAIT, AGENT_FORKS, feature, harnessProfile, isCloudThread, LABEL_FIELDS, LOOP_RUN_SESSION, LOOPS_PLUGIN_ID, publicError, takesNoEffort, WEBSITE_CHILD, type Capabilities, type LabelChange } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, tellModeSchema, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -509,9 +509,10 @@ export class CloudChildren {
 
   /** Saves a message from a parent or child thread and delivers it. Saving the same ID again does nothing. Unlike
    *  a user's message it never resumes a thread the user stopped: like Core's own notices, it waits in the queue.
-   *  `thread`: its row, if the caller just read it. */
+   *  `thread`: its row, if the caller just read it. One its parent's connect closed for Core's archive (#4560) opens
+   *  again as it is saved (queue.ts), so a tell read before that is never dropped. */
   private queuePrompt(threadId: string, id: string, text: string, sender?: string, thread = this.rt.host.getThread(threadId)): boolean {
-    if (!thread || thread.archivedAt || thread.deletedAt || command(this.rt.host.db, id)) return false;
+    if (!thread || (thread.archivedAt !== null && thread.archivedAt !== this.rt.peek(threadId)?.coreArchive) || thread.deletedAt || command(this.rt.host.db, id)) return false;
     try { this.hooks.enqueue(threadId, id, "prompt", { text, ...(sender ? { sender_thread_id: sender } : {}) }); }
     catch (error) { this.rt.host.warn("A message between parent and child threads was not saved", error, { threadId }); return false; }
     if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, threadId, id))) this.rt.notify(threadId, ["client/turn/requested"]);
@@ -528,7 +529,7 @@ export class CloudChildren {
     if (!parentThread || parentThread.archivedAt || parentThread.deletedAt) return;
     const once = (kind: string) => `${kind}_${createHash("sha256").update(`${parent.sessionId}:${record.sequence}`).digest("hex").slice(0, 40)}`;
     if (record.kind === "child_command") {
-      const input = z.object({ id: z.string(), action: z.enum(["tell", "stop", "archive"]), text: z.string().min(1).optional() }).parse(record.data);
+      const input = z.object({ id: z.string(), action: z.enum(["tell", "stop", "archive"]), mode: tellModeSchema, text: z.string().min(1).optional() }).parse(record.data);
       const child = this.rt.host.getThread(input.id), look = reachLookup(this.rt, parent), epoch = this.rt.epoch;
       if (!child || child.parentThreadId !== parentThread.id || this.reportedParent(child, look)?.id !== parentThread.id || !await pathHolds(look, [child.id, parentThread.id]).catch(() => false)) {
         // Not a child this app reports for: a subagent sharing its parent's sandbox messages another thread this way
@@ -540,7 +541,7 @@ export class CloudChildren {
             .then((refusal) => {
               if (refusal) throw new ApiError(403, "thread_access", refusal);
               this.rt.host.requireActiveSender(parentThread.id);
-              return this.tellOther(parentThread.id, child, text, once("tell"));
+              return this.tellOther(parentThread.id, child, text, once("tell"), input.mode);
             })
             .catch((error: unknown) => this.rt.host.warn("A message to another thread was not sent", error, { threadId: parentThread.id }));
         }
@@ -704,7 +705,7 @@ export class CloudChildren {
       else {
         // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
         const sent = `${parent.threadId}:${request.key ?? request.id}`;
-        const output = this.told.get(sent) ?? await this.tellOther(parent.threadId, held, request.text, `tell_${createHash("sha256").update(sent).digest("hex").slice(0, 40)}`);
+        const output = this.told.get(sent) ?? await this.tellOther(parent.threadId, held, request.text, `tell_${createHash("sha256").update(sent).digest("hex").slice(0, 40)}`, request.mode);
         if (this.told.size > 1000) this.told.clear();
         this.told.set(sent, output);
         answer = { output };
@@ -783,15 +784,23 @@ export class CloudChildren {
     return { id: target.id, state: receipt.state, note: "Stop sent." };
   }
 
-  private async tellOther(sender: string, target: Thread, said: string, id: string) {
+  private async tellOther(sender: string, target: Thread, said: string, id: string, mode: z.infer<typeof tellModeSchema>) {
     const director = directorRefusal(this.rt.host.db, target);
     if (director) throw new ApiError(409, "director_chat", director);
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
     // An older Core passes an agent's words on as they were written.
     const text = defuseInstructions(said);
     let sent: { state: string; status?: string; queuedMessageId?: string } = { state: "queued" };
-    if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
-    else this.queuePrompt(target.id, id, `[message from thread:${sender}${directorSenderNote(this.rt.host.getThread(sender))}]\n\n${text}`, sender);
+    if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender, mode);
+    else {
+      const release = this.rt.host.reserveRepeatedTell(target.id, sender, text);
+      try {
+        this.queuePrompt(target.id, id, `[message from thread:${sender}${directorSenderNote(this.rt.host.getThread(sender))}]\n\n${text}`, sender);
+      } catch (error) {
+        release();
+        throw error;
+      }
+    }
     return { id: target.id, state: sent.state, ...(sent.queuedMessageId ? { queuedMessageId: sent.queuedMessageId } : {}), note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
   }
 

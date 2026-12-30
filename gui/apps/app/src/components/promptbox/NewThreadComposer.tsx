@@ -598,6 +598,27 @@ function resolvePanelThreadId(
   );
 }
 
+function attachmentCopies(
+  attachments: PromptDraftAttachment[],
+  projectId: string,
+  fallbackSource?: string,
+) {
+  // With the computer off, phone uploads are staged in memory, independent of the project.
+  if (macIsOff()) return [];
+  const sources = new Map<string, PromptDraftAttachment[]>();
+  for (const file of attachments) {
+    const source = file.sourceProjectId ?? fallbackSource;
+    if (!source || source === projectId) continue;
+    const files = sources.get(source) ?? [];
+    files.push(file);
+    sources.set(source, files);
+  }
+  return [...sources].flatMap(([sourceProjectId, files]) => {
+    const paths = getProjectStoredPromptAttachmentPaths(files);
+    return paths.length ? [{ projectId, sourceProjectId, paths }] : [];
+  });
+}
+
 async function runWithBusyFlag<T>(
   busyRef: { current: boolean },
   setBusy: (busy: boolean) => void,
@@ -1713,7 +1734,30 @@ export function NewThreadComposer({
   }, [seed?.initialPrompt, seedInitialPrompt]);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [isCopyingAttachments, setIsCopyingAttachments] = useState(false);
+  const [pickerCopying, setPickerCopying] = useState(false);
+  // Project selection is per window. A background copy must not rewrite the shared draft.
+  const [copied, setCopied] = useState<{ projectId: string; paths: Set<string> } | null>(null);
+  const { attachments } = promptDraft;
+  const copies = useMemo(() => {
+    const pending = copied?.projectId === projectId
+      ? attachments.filter(file => !copied.paths.has(file.path))
+      : attachments;
+    return attachmentCopies(pending, projectId);
+  }, [attachments, projectId, copied]);
+  const [failedCopy, setFailedCopy] = useState<typeof copies | null>(null);
+  const copyError = failedCopy === copies ? "Couldn’t copy attachments. Switch projects or reattach the files." : null;
+  const isCopyingAttachments = pickerCopying || (copies.length > 0 && !copyError);
+  useEffect(() => {
+    if (!isPaneVisible || pickerCopying || !copies.length || copyError) return;
+    let active = true;
+    void Promise.all(copies.map(copy => sdk.projects.attachments.copy(copy))).then(
+      () => {
+        if (active) setCopied({ projectId, paths: new Set(attachments.map(file => file.path)) });
+      },
+      () => { if (active) setFailedCopy(copies); },
+    );
+    return () => { active = false; };
+  }, [attachments, copies, copyError, isPaneVisible, pickerCopying, projectId]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isUploadingRef = useRef(false);
   const isCopyingAttachmentsRef = useRef(false);
@@ -1766,7 +1810,7 @@ export function NewThreadComposer({
               file,
             });
             if (currentUploadTargetRef.current !== capturedTarget) return;
-            promptDraft.addAttachment(uploaded);
+            promptDraft.addAttachment({ ...uploaded, sourceProjectId: projectId });
           } catch (error) {
             if (currentUploadTargetRef.current === capturedTarget) {
               setComposerError(
@@ -1791,21 +1835,22 @@ export function NewThreadComposer({
       ) {
         return;
       }
-      const attachmentPaths = getProjectStoredPromptAttachmentPaths(
-        promptDraft.getCurrent().attachments,
-      );
+      const current = promptDraft.getCurrent().attachments;
+      const toCopy = attachmentCopies(current, nextValue, projectId);
       await runWithBusyFlag(
         isCopyingAttachmentsRef,
-        setIsCopyingAttachments,
+        setPickerCopying,
         async () => {
-          if (attachmentPaths.length > 0) {
+          if (toCopy.length > 0) {
             setComposerError(null);
             try {
-              await sdk.projects.attachments.copy({
-                projectId: nextValue,
-                sourceProjectId: projectId,
-                paths: attachmentPaths,
-              });
+              await Promise.all(toCopy.map(copy => sdk.projects.attachments.copy(copy)));
+              if (promptDraft.getCurrent().attachments === current) {
+                const paths = new Set(toCopy.flatMap(copy => copy.paths));
+                promptDraft.setAttachments(current.map(file => paths.has(file.path)
+                  ? { ...file, sourceProjectId: nextValue }
+                  : file));
+              }
             } catch (error) {
               setComposerError(
                 getMutationErrorMessage({
@@ -1827,7 +1872,6 @@ export function NewThreadComposer({
       projectId,
       promptDraft,
       setComposerError,
-      setIsCopyingAttachments,
       snapshotDraftBeforeOptionChange,
     ],
   );
@@ -2008,7 +2052,7 @@ export function NewThreadComposer({
     : selectedProviderId === "claude-code"
       ? "Claude Code is not configured in Cloud yet."
       : `${selectedProviderDisplayName ?? "This agent"} isn't available in Cloud. Available: ${cloudHarnessNames(cloudConnection.data)}.`;
-  const submitDisabledReason = executionTarget === "cloud"
+  const submitDisabledReason = copyError ?? (executionTarget === "cloud"
     ? (cloudBlockedReason
         ?? (agyState === "signed_out" ? "Connect Antigravity to send in Cloud"
         : agyState === "checking" ? "Checking Antigravity…"
@@ -2032,7 +2076,7 @@ export function NewThreadComposer({
               ? "Type a message first"
               : null))
     : (claudeGate.reason ??
-        (cloudroomSignedOut ? "Sign in to use Cloudroom Agent" : localSubmitDisabledReason));
+        (cloudroomSignedOut ? "Sign in to use Cloudroom Agent" : localSubmitDisabledReason)));
   const seededMachine =
     seed?.executionTarget !== undefined || seed?.environment !== undefined;
   // A Local pick counts only when Cloud could have taken the thread.
@@ -2309,7 +2353,7 @@ export function NewThreadComposer({
             onAttachFiles: handleAttachFiles,
             onRemove: promptDraft.removeAttachment,
             isAttaching: isUploading || isCopyingAttachments,
-            error: composerError,
+            error: copyError ?? composerError,
             tooBig,
           }}
           promptActions={promptActions}
@@ -2585,6 +2629,7 @@ export function NewThreadComposer({
       isLocalOnlyModel,
       activeModel,
       composerError,
+      copyError,
       setComposerError,
       currentDraft,
       draftStorage,

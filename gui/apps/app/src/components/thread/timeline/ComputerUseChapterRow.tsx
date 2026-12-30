@@ -1,4 +1,12 @@
-import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   analyzeComputerUseChapter,
   buildTimelineRowTitle,
@@ -30,6 +38,9 @@ import {
   type TimelineTitleLinkResolver,
 } from "./TimelineTitleView.js";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
+
+/** The thread asks to allow computer use. Until the answer, no chapter is live. */
+export const ComputerUseWaitsContext = createContext(false);
 
 export interface ComputerUseChapterRowProps {
   row: TimelineWorkSummaryRow;
@@ -237,7 +248,7 @@ function ComputerUseActionRow({
 
 function ComputerUseChapterRowComponent({
   row,
-  active,
+  active: isLatest,
   horizontalPadding,
   autoExpanded = false,
   forceExpanded = false,
@@ -247,6 +258,7 @@ function ComputerUseChapterRowComponent({
   onTitleAction,
   resolveSegmentLinkHref,
 }: ComputerUseChapterRowProps) {
+  const active = !useContext(ComputerUseWaitsContext) && isLatest;
   const activity = useComputerUseActivity(row.threadId);
   const waitsForComputer = useCommandWaiting(row.threadId);
   const chapter = useMemo(

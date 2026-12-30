@@ -23,6 +23,7 @@ import {
   type FileChangeAction,
 } from "./utils.js";
 import {
+  analyzeComputerUseChapter,
   isComputerUseHelperNoiseRow,
   isComputerUseRow,
 } from "./computer-use.js";
@@ -614,11 +615,11 @@ function flushOpenStepAsBundles(
 
   const out: ThreadTimelineViewRow[] = [...leadingThoughts];
   for (const group of groups) {
-    out.push(
-      group.rows.length === 1
-        ? group.rows[0]!
-        : makeSummaryRow("bundle-summary", group.rows),
-    );
+    const summary = makeSummaryRow("bundle-summary", group.rows);
+    // The newest group is still growing, so a computer-use chapter starts with its first action.
+    const isChapter =
+      group === groups.at(-1) && analyzeComputerUseChapter(summary) !== null;
+    out.push(group.rows.length === 1 && !isChapter ? group.rows[0]! : summary);
   }
   return out;
 }

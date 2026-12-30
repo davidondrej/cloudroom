@@ -83,7 +83,12 @@ export async function acceptGpuOffer(deps: AppDeps, item: Item): Promise<void> {
     } catch (error) {
       deps.logger.warn({ threadId, err: error }, "GPU offer failed after its approval");
       // No agent uses this GPU, so don't let it bill.
-      const stopped = await sandboxes.gpu({ argv: ["stop", session], thread: threadId }).then(() => true, (stopError: unknown) => {
+      const stopped = await sandboxes.gpu({ argv: ["stop", session], thread: threadId }).then((stopReply: unknown) => {
+        const parsed = z.object({ exit_code: z.number(), output: z.string().optional() }).safeParse(stopReply);
+        if (parsed.success && parsed.data.exit_code === 0) return true;
+        deps.logger.warn({ threadId, stopReply }, "Unused GPU could not be stopped");
+        return false;
+      }, (stopError: unknown) => {
         deps.logger.warn({ threadId, err: stopError }, "Unused GPU could not be stopped");
         return false;
       });

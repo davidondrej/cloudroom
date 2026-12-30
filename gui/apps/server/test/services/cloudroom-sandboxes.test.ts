@@ -6,16 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { macClis } from "../../src/services/cloudroom/clis.js";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
 import { CloudChildren } from "../../src/services/cloudroom/children.js";
+import { CloudDelivery } from "../../src/services/cloudroom/delivery.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
 import { macSkills, SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { copyRunning } from "../../src/services/cloudroom/project-copy.js";
-import { createTestAppHarness } from "../helpers/test-app.js";
+import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
@@ -39,6 +41,49 @@ const waitFor = async (check: () => boolean, label: string, ms = 5_000) => {
   for (let i = 0; i < ms / 25 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 25));
   if (!check()) throw new Error(`timed out: ${label}`);
 };
+
+it.skipIf(process.platform === "win32").each(["usr/local/bin", ".local/bin"])("installs hf with uv in %s (#5868)", async (bin) => {
+  const home = await mkdtemp(join(tmpdir(), "hf-setup-"));
+  const local = join(home, ".local/bin");
+  try {
+    await writeFile(join(home, "hf"), "#!/bin/sh\n", { mode: 0o755 });
+    vi.stubEnv("PATH", home);
+    const script = macClis().find(cli => cli.name === "hf")!.install;
+    await mkdir(local, { recursive: true });
+    await mkdir(join(home, "usr/local/bin"), { recursive: true });
+    await writeFile(join(home, bin, "uv"), '#!/bin/sh\necho "$*"\n/bin/cp "$0" "$HOME/.local/bin/hf"\n', { mode: 0o755 });
+    const env = { HOME: home, PATH: `${home}/usr/local/bin:${local}` };
+    expect(execFileSync("/bin/bash", ["-c", script], { env, encoding: "utf8" })).toBe("tool install -q huggingface_hub\n");
+  } finally { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); }
+});
+
+it("accepts Core harness IDs for Cloud spawns and rejects unknown providers (#3601)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const website = createServer((_req, res) => res.end("{}"));
+  const delivery = vi.spyOn(CloudDelivery.prototype, "deliver").mockResolvedValue(undefined);
+  const spawn = (providerId: string) => harness.app.request("/api/v1/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      origin: "cli", executionTarget: "cloud", projectId: project.id, requestId: "cloud-spawn",
+      providerId, model: "gemini-4-neon", environment: { type: "project-default" },
+      input: [{ type: "text", text: "Hello", mentions: [] }],
+    }),
+  });
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(website), "a".repeat(64));
+    const created = await spawn("antigravity");
+    expect(created.status, await created.clone().text()).toBe(201);
+    const thread = await created.json();
+    expect(thread.providerId).toBe("acp-antigravity");
+    expect(await (await spawn("acp-antigravity")).json()).toMatchObject({ id: thread.id });
+    const refused = await spawn("local-only");
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ code: "cloudroom_unsupported", message: expect.stringContaining("local-only") });
+  } finally { service.stop(); delivery.mockRestore(); website.close(); await harness.cleanup(); }
+});
 
 it("gives each cloud thread its own sandbox, wakes it only for work, and archives it through the website", async () => {
   const harness = await createTestAppHarness();
@@ -1732,6 +1777,55 @@ it("a saved message that meets a sandbox already gone (404) wakes it again inste
   }
 }, 20_000);
 
+it("a message sent while the sandbox's server restarts waits and goes out by itself, never fails (2026-12-30)", async () => {
+  const harness = await createTestAppHarness();
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  const service = cloudroom(harness.deps);
+  let restarting = true, prompts = 0, dead = 0, coreUrl = "";
+  const serve = (answer: (url: string, input: Record<string, unknown>) => [number, unknown]) => listen(createServer(async (req, res) => {
+    const [status, value] = answer(req.url!, await body(req));
+    res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value));
+  }));
+  coreUrl = await serve((url, input) => {
+    if (restarting) { dead++; return [404, "No running sandbox at this address."]; }
+    if (!url.endsWith("/prompts")) return [404, {}];
+    prompts++;
+    return [202, { session_id: "cr_0", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }];
+  });
+  // The website still lists the thread awake at its old address, yet refuses to wake it: its server restarts.
+  const websiteUrl = await serve((url, input) => {
+    if (url === "/api/desktop/logins") return [200, { claude: false, codex: false, pi: false, github: false }];
+    const live = { thread: input.thread, origin: coreUrl, token: "t".repeat(64) };
+    if (input.action === "awake") return [200, { sandboxes: [{ ...live, thread: thread.id }], recheck_ms: 1 }];
+    if (input.action === "wake" && restarting) return [429, { error: "The server running this thread is restarting. It continues in a few minutes.", code: "sandbox_restarting" }];
+    return [200, { ...live, state: "awake", generation: 1, issue: null }];
+  });
+  const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    await writeFile(join(harness.deps.config.dataDir, "cloudroom-capability-cache.json"), JSON.stringify({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] }));
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+    const sent = await harness.app.request(`/api/v1/threads/${thread.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "mid-restart", mode: "auto", input: [{ type: "text", text: "Continue", mentions: [] }] }) });
+    expect(sent.status, await sent.clone().text()).toBeLessThan(300);
+    const message = () => harness.deps.db.select().from(cloudroomCommands).all().find(row => row.id.endsWith("_mid-restart"))?.state;
+    // The open thread keeps looking its sandbox up, and each try after that meets the dead address.
+    const again = async () => {
+      vi.setSystemTime(Date.now() + 61_000);
+      await service.threadWorkspace(thread.id).catch(() => {});
+      await service.retryReconnect(thread.id).catch(() => {});
+    };
+    while (dead < 12) await again();
+    expect([message(), getThread(harness.deps.db, thread.id)?.status, service.threadStatus(thread.id)?.error]).toEqual(["sending", "active", null]);
+    restarting = false;
+    while (!prompts) await again();
+    expect([message(), prompts]).toEqual(["accepted", 1]);
+  } finally {
+    vi.useRealTimers();
+    service.stop();
+  }
+}, 20_000);
+
 it("a Teleport check whose cached sandbox address stopped answering wakes it again and checks once more; an archived old sandbox says why and stays archived (#1840, #4584)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1801,6 +1895,19 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
     relay.close(); websiteServer.close();
   }
 }, 20_000);
+
+it("vm run asks for --thread only when no thread was given (#281)", () => withTestHarness(async ({ app, config, db, hub }) => {
+  const thread = createThread(db, hub, { executionTarget: "cloud", projectId: PERSONAL_PROJECT_ID, providerId: "codex", status: "idle" });
+  db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://127.0.0.1:9840", sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+  await writeFile(join(config.dataDir, "cloudroom.json"), JSON.stringify({ sandboxToken: "a".repeat(64) }), { mode: 0o600 });
+  const run = async (threadId?: string) => {
+    const response = await app.request("/api/v1/cloudroom/vm/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ command: "true", threadId }) });
+    expect(response.status).toBe(409);
+    return response.json();
+  };
+  expect(await run()).toMatchObject({ code: "cloudroom_vm_run", message: expect.stringContaining("Pass --thread") });
+  expect(await run(thread.id)).toMatchObject({ code: "cloudroom_vm_run", message: "This thread's Core is no longer connected." });
+}));
 
 it("vm run on a sandbox that slept at its cached address wakes it and runs once, and never sends a command that may have run again (#2958)", async () => {
   const harness = await createTestAppHarness();
@@ -2433,7 +2540,7 @@ it("restores active status when a sandbox stream reconnects mid-turn after aslee
     const sessionMatch = req.url?.match(/^\/v1\/sessions\/([^/?]+)$/);
     if (req.method === "GET" && sessionMatch) {
       const sid = sessionMatch[1]!;
-      return json({ session: { session_id: sid, harness: "claude-code", state: sessionStates.get(sid) ?? "idle", native_id: null, current_request: "req_1", last_sequence: 5, queue: [], receipts: {} } });
+      return json({ session: { session_id: sid, harness: "claude-code", state: sessionStates.get(sid) ?? "idle", native_id: null, current_request: "req_1", last_sequence: 5, queue: sid === "cr_resuming" ? ["waits"] : [], receipts: {} } });
     }
     if (req.url?.includes("/stream?")) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -2468,14 +2575,20 @@ it("restores active status when a sandbox stream reconnects mid-turn after aslee
       { threadId: resumingThread.id, coreUrl: `sandbox:${resumingThread.id}`, startRequestId: "s2", sessionId: "cr_resuming", model: "claude-fable-5-2", reasoning: "xhigh", cursor: 5 },
     ]).run();
 
+    // Core took both messages before this app lost touch, and ran only the first since.
+    harness.deps.db.insert(cloudroomCommands).values(["ran", "waits"].map((id, at) => ({ id, threadId: resumingThread.id, command: "prompt" as const, input: JSON.stringify({ text: id }), state: "accepted", createdAt: at }))).run();
+    const known = () => service.listedQueue(resumingThread.id).filter((message) => !message.mayHaveRun).map((message) => message.id);
+
     // Website briefly reports neither awake: asleep() flips both to idle and flags needsStatusSync.
     await waitFor(() => getThread(harness.deps.db, runningThread.id)?.status === "idle" && getThread(harness.deps.db, resumingThread.id)?.status === "idle", "both marked idle while absent from awake list");
+    expect(known()).toEqual([]);
 
     // Both sandboxes reappear awake and reconnect mid-turn without emitting new state records.
     awakeList = [runningThread.id, resumingThread.id];
     await waitFor(() => getThread(harness.deps.db, runningThread.id)?.status === "active", "running thread restored to active on reconnect");
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(getThread(harness.deps.db, resumingThread.id)?.status).toBe("idle");
+    expect(known()).toEqual(["waits"]);
   } finally {
     for (const res of streams) res.end();
     service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup();

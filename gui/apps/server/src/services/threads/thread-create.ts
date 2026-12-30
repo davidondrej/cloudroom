@@ -7,6 +7,7 @@ import {
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
+import { normalizeCloudProvider, unsupportedCloudProvider } from "../cloudroom/events.js";
 import { rememberFirstAgent } from "../system/first-agent.js";
 import { noteMessageSent } from "../system/first-response-telemetry.js";
 import type { TelemetryExecution } from "../system/telemetry.js";
@@ -67,6 +68,7 @@ import {
   type PendingThreadStartContext,
 } from "./dispatch-attempt.js";
 import { setThreadStartupContext } from "@cloudroom/db";
+import { buildExistingThreadExecutionInput } from "./thread-execution-plan.js";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
 import {
   createThreadRecord,
@@ -648,9 +650,17 @@ async function createPendingThreadAndAttemptFirstDispatch(
     );
     if (placementHostId !== null)
       requireEnvironmentPlacementHost(deps, placementHostId);
+    const requested = buildExistingThreadExecutionInput(args.request);
     setThreadStartupContext(deps.db, {
       threadId: thread.id,
-      startupContext: JSON.stringify({ kind: "pending", ...startContext }),
+      startupContext: JSON.stringify({
+        kind: "pending",
+        ...startContext,
+        model: requested.model?.source === "explicit" ? execution.model : undefined,
+        reasoningLevel: requested.reasoningLevel?.source === "explicit"
+          ? execution.reasoningLevel
+          : undefined,
+      }),
     });
 
     await attemptDispatch(deps, {
@@ -961,6 +971,11 @@ export async function createThreadFromRequest(
   const localFork = cloudSourceFork && rawRequestInput.executionTarget !== "cloud" && (rawRequestInput.executionTarget === "local" || rawRequestInput.environment.type !== "project-default");
   const cloudFork = cloudSourceFork && !localFork;
   const toCloud = rawRequestInput.executionTarget === "cloud" || (cloudSourceFork && !localFork);
+  if ((toCloud || cloudChild) && rawRequestInput.providerId !== undefined) {
+    const providerId = normalizeCloudProvider(rawRequestInput.providerId);
+    if (!providerId) throw unsupportedCloudProvider(rawRequestInput.providerId);
+    rawRequestInput = { ...rawRequestInput, providerId };
+  }
   // A fork the source's harness can't clone copies the chat as text (ADR 20261121-141157). A Cloud source reaches a Local
   // clone only through Teleport's copy, which takes Claude Code and Codex.
   const textFork = source !== null && rawRequestInput.originKind === "fork" && Boolean(rawRequestInput.sourceThreadId) && !options.importedText && !options.forkPoint && !options.freshFork && usesTextFork(

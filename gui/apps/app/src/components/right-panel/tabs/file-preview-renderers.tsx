@@ -500,6 +500,7 @@ export function FilePreviewImage({
         }}
       >
         <img
+          data-streamer-mode-hide="Picture"
           src={url}
           alt={alt}
           className="mx-auto block h-auto max-w-full"

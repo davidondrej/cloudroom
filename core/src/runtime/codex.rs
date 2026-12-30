@@ -143,7 +143,10 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
 /// this shows only when a turn runs, and another sandbox's login may still offer it (#4566, as the GUI's #2009 note).
 const UNSUPPORTED_MODEL: &str = "model is not supported when using Codex with a ChatGPT account";
 const UNSUPPORTED_MODEL_NOTE: &str = "This sandbox's Codex login can't use this model. `room-cli provider models codex` lists the models it offers: start a new thread or child with one of them (--model).";
-const PLAIN_CHAT: &str = "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.";
+/// The last line works around openai/codex#46702 (#3920): on Linux, Codex can kill a running command's shell, so the
+/// whole command goes in the wrapper.
+const INSTRUCTIONS: &str = "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.
+Run commands that may take over a minute as `setpriv --pdeathsig clear bash -c '<cmd>'`. Otherwise Codex may kill them (exit 143).";
 
 /// Plain-chat questions (ADR 0108) for every thread Codex builds: start, resume, fork, rewind.
 /// Codex 0.163+ drops both question tools with these keys. 0.153-0.162 still offer
@@ -153,8 +156,8 @@ fn plain_chat(handle: &Handle, params: &mut Value) {
     params["config"]["features.default_mode_request_user_input"] = json!(false);
     params["config"]["tools.experimental_request_user_input.enabled"] = json!(false);
     params["developerInstructions"] = json!(match handle.resolved_system_prompt() {
-        Some(system_prompt) => format!("{PLAIN_CHAT}\n\n{system_prompt}"),
-        None => PLAIN_CHAT.to_owned(),
+        Some(system_prompt) => format!("{INSTRUCTIONS}\n\n{system_prompt}"),
+        None => INSTRUCTIONS.to_owned(),
     });
 }
 
@@ -841,6 +844,7 @@ pub(super) fn for_client(data: &mut Value, native: Option<&str>) -> io::Result<(
 struct Tail {
     path: Option<PathBuf>,
     file: Option<File>,
+    waiting_for_file: bool,
     read_offset: u64,
     committed_offset: u64,
     partial: Vec<u8>,
@@ -853,6 +857,7 @@ impl Tail {
         Self {
             path: Some(path),
             file: None,
+            waiting_for_file: false,
             read_offset: offset,
             committed_offset: offset,
             partial: Vec::new(),
@@ -866,13 +871,24 @@ impl Tail {
             return Ok(vec![]);
         };
         if self.file.is_none() {
-            self.file = Some(
-                match super::files::open(&home.join("sessions"), path, identity) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-                    Err(error) => return Err(error),
-                },
-            );
+            let root = home.join("sessions");
+            // Codex can leave the rollout absent until the first turn. Don't spawn Python every tick.
+            if self.waiting_for_file
+                && root
+                    .join(path)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Ok(vec![]);
+            }
+            match super::files::open(&root, path, identity) {
+                Ok(file) => self.file = Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.waiting_for_file = true;
+                    return Ok(vec![]);
+                }
+                Err(error) => return Err(error),
+            }
         }
         let file = self.file.as_mut().unwrap();
         if file.metadata()?.len() < self.read_offset {

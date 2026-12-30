@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, expect, it, vi } from "vitest";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
-import { localPages } from "@/lib/links/addresses";
+import { hostedPages, localPages } from "@/lib/links/addresses";
 import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PublishSite } from "./PublishSite";
@@ -16,7 +16,7 @@ vi.mock(import("@/hooks/queries/cloudroom-queries"), async (original) => ({ ...(
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 const url = "http://localhost:5173/", { hosting, threadPublish, publishPage, publishable } = vi.mocked(sdk.cloudroom);
-const idle = { step: null, error: null, site: null, behind: false, form: { slug: "acme" } };
+const idle = { step: null, error: null, site: null, sites: 1, behind: false, form: { slug: "acme" } };
 const live = { slug: "acme", url: "https://acme.cloudroom.page", visibility: "public", status: "active", deployBytes: 9 } as const;
 /** The card of a chat with no site yet, whose project has one at `acme`. */
 async function openCard(state: ThreadPublish = idle) {
@@ -70,13 +70,12 @@ it.each([
 });
 
 /** A reply with an API, the site twice, and an address in code. `needsBuild` undefined: none of them can be hosted. Null: that can't be told. */
-function renderReply(needsBuild?: boolean | null, sites: unknown[] = [], state: ThreadPublish = idle) {
-  const content = "Try `curl http://localhost:3000`. The API is http://localhost:8787, the site is http://localhost:5173. Open http://localhost:5173/ now, or http://localhost:5173/?tab=2.";
+function renderReply(needsBuild?: boolean | null, sites: unknown[] = [], state: ThreadPublish = idle, content = "Try `curl http://localhost:3000`. The API is http://localhost:8787, the site is http://localhost:5173. Open http://localhost:5173/ now, or http://localhost:5173/?tab=2.") {
   threadPublish.mockResolvedValue(state);
   publishable.mockResolvedValue(needsBuild === null ? null : needsBuild !== undefined && { url: "http://localhost:5173", needsBuild });
   publishPage.mockResolvedValue({ ...idle, step: "building" });
   hosting.mockResolvedValue({ sites });
-  render(<TooltipProvider><PublishPagesContext value={{ threadId: "thr_1", pages: localPages(content), links: localPages(content) }}><div data-message-column=""><MarkdownPreview content={content} /></div></PublishPagesContext></TooltipProvider>, { wrapper: createQueryClientTestHarness().wrapper });
+  render(<TooltipProvider><PublishPagesContext value={{ threadId: "thr_1", pages: localPages(content), sites: hostedPages(content), links: [...localPages(content), ...hostedPages(content)] }}><div data-message-column=""><MarkdownPreview content={content} /></div></PublishPagesContext></TooltipProvider>, { wrapper: createQueryClientTestHarness().wrapper });
   return () => screen.findByRole("button", { name: "Deploy" });
 }
 
@@ -95,6 +94,11 @@ it("puts a private site online from a reply's link in one click", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Let others in" }));
   await waitFor(() => expect(hosting.mock.calls).toContainEqual([{ action: "set-visibility", slug: "acme", visibility: "public" }]));
   expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+  // A site the agent put online gets the pill on its own link, and a line that ends its paragraph.
+  cleanup();
+  renderReply(false, [], { ...idle, site: { ...live, visibility: "private", updatedAt: 1, local: false } }, "It's live at https://acme.cloudroom.page, in private. See https://acme.cloudroom.page or https://other.cloudroom.page.");
+  await waitFor(() => expect(pills()).toEqual(["acme.cloudroom.pageShare"]));
+  expect((await screen.findByText(/^Hosted on Cloudroom/)).parentElement?.textContent).toBe("It's live at acme.cloudroom.pageShare, in private. See https://acme.cloudroom.page or https://other.cloudroom.page.Hosted on Cloudroom. It stays online when your laptop is closed, and only you can open it.");
 });
 
 it("opens the site's own card when its publish fails, and leaves the other links alone", async () => {

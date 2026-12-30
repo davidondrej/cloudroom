@@ -1,11 +1,16 @@
-import { getAppSettings } from "@cloudroom/db";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { getAppSettings, getThread, listRunningThreads } from "@cloudroom/db";
 import type {
   ProviderCliStatus,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
 import type { WorkSessionDeps } from "../../types.js";
+import { isCloudThread } from "../cloudroom/protocol.js";
 import { reportCliInstall, scrub } from "../cloudroom/setup-telemetry.js";
 import { listPublicHostsWithStatus } from "../lib/entity-lookup.js";
+import { intendedThreadHostId } from "../threads/dispatch-attempt.js";
 import {
   getProviderInstallations,
   reportProviderCliInstallResult,
@@ -51,6 +56,34 @@ function workerFor(deps: WorkSessionDeps) {
   return worker;
 }
 
+/** Whether the user turned off Claude Code's own background updates. Ours then stay off too, until they use the switch. */
+export function claudeUpdatesTurnedOff(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.DISABLE_AUTOUPDATER) return true;
+  const dir = env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  try {
+    return Boolean(JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).env?.DISABLE_AUTOUPDATER);
+  } catch {
+    return false;
+  }
+}
+
+/** The agents with a Local thread starting or at work: an update under one can cost it its Mac folder access (#4943).
+ *  Cloud threads run their own copy, so they never hold an update back. */
+function workingProviders(deps: WorkSessionDeps, hostId: string): Set<string> {
+  const working = new Set<string>();
+  for (const row of listRunningThreads(deps.db)) {
+    const thread = getThread(deps.db, row.id);
+    if (!thread || isCloudThread(thread)) continue;
+    try {
+      // A thread that just started has no workspace yet, only the machine it is headed for.
+      if ((row.hostId ?? intendedThreadHostId(deps, row.id)) === hostId) working.add(thread.providerId);
+    } catch {
+      // Start data another app version saved. It must not end this sweep, or the server with it.
+    }
+  }
+  return working;
+}
+
 function logAutoResult(
   deps: WorkSessionDeps,
   hostId: string,
@@ -92,8 +125,15 @@ async function updateProvider(
       provider,
       actionKind: "update",
       automatic: true,
+      isBusy: () => workingProviders(deps, hostId).has(provider),
     });
-    if (events.length === 0) return;
+    if (events.length === 0) {
+      // Skipped, as when a thread started meanwhile: not a failure. The next sweep asks again.
+      const { attempts, checkedAt } = workerFor(deps);
+      attempts.delete(`${hostId}:${provider}`);
+      checkedAt.delete(`${hostId}:${provider}`);
+      return;
+    }
     const summary = reportProviderCliInstallResult({
       provider,
       trigger: "auto_update",
@@ -146,6 +186,7 @@ export function observeProviderUpdates(
   statuses: ProviderCliStatusResponse,
 ) {
   const { attempts, checkedAt } = workerFor(deps);
+  const working = workingProviders(deps, hostId);
   for (const provider of getAppSettings(deps.db).providerAutoUpdate) {
     const status = statuses[provider];
     const key = `${hostId}:${provider}`;
@@ -179,6 +220,11 @@ export function observeProviderUpdates(
     ) {
       status.autoUpdateState =
         previous.state === "verified" ? "updating" : previous.state;
+      continue;
+    }
+    // The app keeps offering Update meanwhile. The next sweep after the thread is done asks again.
+    if (working.has(provider)) {
+      checkedAt.delete(key);
       continue;
     }
     const failures = previous?.target === target ? previous.failures : 0;
@@ -228,7 +274,9 @@ export async function runProviderAutoUpdates(
       checking.has(host.id)
     )
       continue;
+    const working = workingProviders(deps, host.id);
     const due = providers.filter((provider) => {
+      if (working.has(provider)) return false;
       const key = `${host.id}:${provider}`;
       const checked = checkedAt.get(key);
       const attempt = attempts.get(key);

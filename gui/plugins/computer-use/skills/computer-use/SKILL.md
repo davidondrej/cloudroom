@@ -65,32 +65,29 @@ Look once. Then send all the steps you already know in one call.
    - Row `[N]` is `element_token` `<snapshot_id>:N`.
    - `"include_screenshot":false` is faster and needs no Screen Recording.
    - Shrink huge trees with `max_elements` or `max_depth`.
-3. **Act** with `run_steps`, even for one step:
+3. **Act** with `run_steps`, even for one step. Put the `pid` and `window_id` you read on the call:
 
    ```bash
-   room-cli computer-use call run_steps '{"pid":PID,"steps":[
-     {"click":{"role":"button","name":"Preferences"}},
-     {"wait_for":{"window":"Preferences","role":"button"}},
-     {"click":{"role":"checkbox","name":"Line numbers"},"expect":[{"role":"checkbox","name":"Line numbers","selected":true}]},
-     {"click":{"role":"button","name":"Close"}}]}' --purpose "Turn on line numbers"
+   room-cli computer-use call run_steps '{"pid":PID,"window_id":WID,"steps":[
+     {"click":{"element_token":"s0000002a:4"}},
+     {"set_value":{"element_token":"s0000002a:7","value":"Ada"}},
+     {"press_key":{"key":"return"}}]}' --purpose "Fill in the name"
    ```
 
-   - Point at things by `role` and `name`. Copy names exactly from the tree. A guess like `Close` also hits `Close Tab`.
-   - Use `element_token` for a row without a clear name. Send those steps first: any lookup by name makes tokens stale.
+   - Point at rows by `element_token` from your latest look.
    - Pixels (`x`, `y`) only for canvas, video, custom UI, or a refused token (see Errors). Never guess them.
      - On a Mac, the tree of such a window ends with the words on screen and their `@(x,y)`. Click those. Don't open the screenshot to find words.
      - For the rest, take them from the latest screenshot of that window.
    - Fields, sliders, and popups: `{"set_value":{…,"value":"Ada"}}`.
    - Keys: `{"type_text":{"text":"Ada"}}`, `{"press_key":{"key":"return"}}`, `{"press_key":{"key":"s","modifiers":["cmd"]}}`.
-   - `click` takes `"count":2` for a double-click and `"button":"right"` for a right-click. Also `scroll` and `drag`.
-   - `wait_for` waits before the next step. For a new window, give its title and a `role`, as above. Later steps then stay in it.
-   - `expect` checks a step. Give `text`, or a `role` and `name` with `value`, `selected`, `enabled`, or `gone`.
-   - Add `window_id` to stay in one window. Leave it out when a step opens another.
+   - `click` takes `"count":2` for a double-click and `"button":"right"` for a right-click. `hover` moves the pointer without clicking, for tooltips and hover menus. Also `scroll` and `drag`.
+   - A step that opens something (a menu, a dialog, a new window) ends the call. Read the reply for fresh tokens, then send the next call.
+   - Steps run in the call's window. A step in another window of the same app names its own `window_id`.
    - Menus (`invoke_menu`) and all other tools need their own call.
 4. **Read the reply** as it is. It is plain text: each step, then the whole window after the last one, with fresh tokens. That is your next look.
-   - `ok` alone proves nothing. Use `expect`.
+   - `ok` alone proves nothing. Check the window in the reply.
    - `stale or no longer running` means the window closed.
-   - Add `"observe":{"include_screenshot":true}` when the tree and `expect` can't tell you.
+   - Add `"observe":{"include_screenshot":true}` when the tree can't tell you.
    - Always add it before you submit a form. The tree can mislabel fields.
 5. **A step failed?** The call stopped there. The reply says whether that step may have acted. Check the window, then send only what's left.
 

@@ -52,6 +52,7 @@ export class CloudLifecycle {
     const status = this.rt.host.getThread(threadId)?.status, behind = status === "active" || status === "stopping";
     this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
+    delete this.rt.peek(threadId)?.coreArchive;
     if (behind) saveStatus(this.rt.host.db, threadId, "idle");
     const saved = binding(this.rt.host.db, threadId), sandbox = saved && sandboxThread(saved.coreUrl);
     // An archive here or from the list ends an Undo still pending: no later wake sends its restore (#2246).
@@ -163,6 +164,7 @@ export class CloudLifecycle {
    *  `retry`: a wake sends a pending Undo's restore again, only while it is still pending. */
   async restore(threadId: string, retry = false): Promise<void> {
     const saved = binding(this.rt.host.db, threadId), sandbox = sandboxThread(saved?.coreUrl ?? "");
+    delete this.rt.peek(threadId)?.coreArchive;
     if (!saved || !sandbox) return;
     const shared = sandbox !== threadId && saved.sessionId;
     const sending = commands(this.rt.host.db, threadId, "sending");
@@ -214,6 +216,7 @@ export class CloudLifecycle {
 
   /** Delete: the website erases the thread's own sandbox, snapshots, saved copy, and chat history. Children share it. */
   remove(threadId: string): void {
+    delete this.rt.peek(threadId)?.coreArchive;
     this.rt.resetStartClocks(threadId);
     releaseForkThread(this.rt, threadId);
     const saved = binding(this.rt.host.db, threadId);

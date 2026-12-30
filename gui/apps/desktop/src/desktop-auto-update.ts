@@ -47,7 +47,7 @@ export interface DesktopAutoUpdaterAdapter {
   onUpdateNotAvailable(handler: DesktopAutoUpdateNotAvailableHandler): void;
   // Squirrel.Mac finished unpacking and verifying the zip, so quitAndInstall quits at once.
   onSquirrelReady(handler: () => void): void;
-  quitAndInstall(): void;
+  quitAndInstall(unattended?: boolean): void;
   setAutoDownload(enabled: boolean): void;
   setAutoInstallOnAppQuit(enabled: boolean): void;
   setFeedURL(config: DesktopAutoUpdateFeedConfig): void;
@@ -99,7 +99,7 @@ export interface DesktopAutoUpdateService extends DesktopUpdateService {
   /** Windows and Linux: lets checks and downloads run again after an install that didn't hand off. */
   endInstall(): void;
   /** False when the install is declined (nothing downloaded). */
-  installUpdate(): boolean;
+  installUpdate(unattended?: boolean): boolean;
   /** Windows and Linux: whether the downloaded installer is still on disk. If not, offers the download again. */
   installerReady(): boolean;
   /**
@@ -217,11 +217,12 @@ export function createElectronAutoUpdaterAdapter(
     onSquirrelReady(handler) {
       squirrel.on("update-downloaded", () => handler());
     },
-    quitAndInstall() {
-      // Windows: show only the installer's progress window, then reopen Cloudroom.
+    quitAndInstall(unattended = false) {
+      // Windows: show only the installer's progress window, then reopen Cloudroom. Unattended it stays silent, and only
+      // swaps in a staged version (build/installer.nsh).
       // Linux (#3010): electron-updater runs `mv` and the new AppImage with this env.
       if (process.platform === "linux") dropOwnAppImageMountPaths(process.env);
-      if (process.platform === "win32") updater.quitAndInstall(false, true);
+      if (process.platform === "win32") updater.quitAndInstall(unattended, true);
       else updater.quitAndInstall();
     },
     setAutoDownload(enabled) {
@@ -513,14 +514,14 @@ export function createDesktopAutoUpdateService(
             }),
       });
     },
-    installUpdate(): boolean {
+    installUpdate(unattended): boolean {
       if (!scheduler.getInfo().updateDownloaded) {
         args.logger.warn(
           "Desktop auto-update install requested before an update was downloaded; ignoring.",
         );
         return false;
       }
-      args.updater.quitAndInstall();
+      args.updater.quitAndInstall(unattended);
       return true;
     },
   };

@@ -440,7 +440,7 @@ export function TaskDetailView({ taskKey, compact = false }: { taskKey: string; 
               {(attachmentsQuery.data ?? []).map((att) => (
                 <div key={att.id} className="flex items-center gap-2 rounded-md border border-border bg-card p-2 text-xs">
                   {att.isImage ? (
-                    <img src={attachmentUrl(att.id)} alt={att.fileName} className="size-10 rounded object-cover" />
+                    <img data-streamer-mode-hide="Picture" src={attachmentUrl(att.id)} alt={att.fileName} className="size-10 rounded object-cover" />
                   ) : (
                     <Icon name="File" className="size-4 shrink-0 text-muted-foreground" />
                   )}

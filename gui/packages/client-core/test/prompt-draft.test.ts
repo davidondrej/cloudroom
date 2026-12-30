@@ -1,4 +1,5 @@
 import type { PromptTextMention } from "@cloudroom/domain";
+import { makeThread } from "@cloudroom/test-helpers/domain-fixtures";
 import { describe, expect, it } from "vitest";
 import {
   appendMessageContextToDraft,
@@ -9,6 +10,7 @@ import {
   promptInputToDraft,
   type PromptDraftState,
 } from "../src/prompt/draft.js";
+import { buildFreshThreadRequest } from "../src/prompt/fresh-thread-request.js";
 
 const draftOf = (
   text: string,
@@ -34,6 +36,27 @@ const sentText = (draft: PromptDraftState) => {
   if (first?.type !== "text") throw new Error("expected a text part");
   return first;
 };
+
+it("hands off to a fresh thread without assuming the old context was full", () => {
+  const thread = makeThread();
+  const first = buildFreshThreadRequest({
+    thread,
+    providerId: thread.providerId,
+    execution: {
+      model: "gpt-5.5",
+      reasoningLevel: "medium",
+      permissionMode: "auto",
+      serviceTier: undefined,
+      supportsServiceTier: false,
+      executionInputSources: {},
+    },
+  })?.input[0];
+  if (first?.type !== "text") throw new Error("expected a text part");
+  expect(first.text).not.toContain("context was getting full");
+  expect(wordsUnder(first.text, first.mentions)).toEqual([
+    `@thread:${thread.id}`,
+  ]);
+});
 
 describe("sending a draft and editing it again", () => {
   const quoted = appendMessageContextToDraft(

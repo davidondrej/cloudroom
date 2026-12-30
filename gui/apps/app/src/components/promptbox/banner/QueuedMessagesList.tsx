@@ -949,6 +949,7 @@ function QueuedMessageImageThumbnail({
         </span>
       ) : (
         <img
+          data-streamer-mode-hide="Picture"
           src={thumbnail?.src}
           alt=""
           draggable={false}

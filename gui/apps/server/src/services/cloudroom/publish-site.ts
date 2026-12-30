@@ -15,7 +15,7 @@ import { requirePublicThread, requireReadyEnvironment } from "../lib/entity-look
 import { CloudroomError } from "./client.js";
 import { cloudExecution, cloudroom } from "./commands.js";
 import { savedWorkspacePath } from "./git.js";
-import { lastMessageAt, projectSlug, savedSite, saveSite } from "./hosting-tab.js";
+import { countSites, lastMessageAt, projectSlug, savedSite, saveSite } from "./hosting-tab.js";
 import { isCloudThread } from "./protocol.js";
 import { binding } from "./store.js";
 import { folderAt, hostingRequest, namesFor, siteNames, WEB_FILE, type Upload } from "./thread-site.js";
@@ -64,6 +64,7 @@ export function publishState(deps: AppDeps, threadId: string): ThreadPublish {
     step: job?.step ?? null,
     error,
     site,
+    sites: countSites(db),
     behind: site !== null && sent > site.includes,
     form: job && (job.step || error) ? { slug: job.asked.slug, public: job.asked.public } : { slug: projectSlug(db, thread) ?? newSlug(deps, thread) },
   };

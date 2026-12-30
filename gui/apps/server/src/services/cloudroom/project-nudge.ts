@@ -23,6 +23,7 @@ import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { purposeModels } from "../threads/thread-purpose.js";
 import { cloudroom } from "./commands.js";
+import { redactSecrets } from "./shares.js";
 
 // The wrong-project nudge (docs/scopes/jev-project-selection.md). Each project gets a one-paragraph summary, written in the
 // background by the smallest model on the user's own Claude Code or Codex and rewritten every 7 days. Claude Code explores
@@ -92,7 +93,7 @@ type ProjectCheck = { prompt: string; projects: { id: string; name: string; summ
 export function fitCheck(input: ProjectCheck, projectId: string): ProjectCheck | null {
   const check = {
     ...input,
-    prompt: input.prompt.slice(0, MAX_PROMPT),
+    prompt: redactSecrets(input.prompt, []).slice(0, MAX_PROMPT),
     projects: input.projects.map((project) => ({ ...project, name: project.name.slice(0, MAX_NAME) })),
   };
   while (check.projects.length > MAX_PROJECTS || Buffer.byteLength(JSON.stringify(check)) > MAX_BODY_BYTES) {

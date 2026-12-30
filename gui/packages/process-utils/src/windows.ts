@@ -222,7 +222,8 @@ export function resolvePortableCommand(
 const NPM_SHIM_HEAD =
   "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n";
 const NPM_NODE_SHIM_PROG =
-  '\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  ';
+  '\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n';
+const NPM_NODE_SHIM_END = ")\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ";
 
 /** The file a portable spawn of `command` starts on Windows: PATH only for bare names, never `cwd`. */
 export function resolveWindowsCommandFile(request: {
@@ -266,7 +267,13 @@ export function resolveWindowsShim(request: {
       ? { command: file, args: request.args }
       : unchanged;
   }
-  if (source !== `${NPM_SHIM_HEAD}${NPM_NODE_SHIM_PROG}"%dp0%\\${target}" %*\r\n`) {
+  // cmd-shim 9 moved the PATHEXT change after endLocal. Match both templates exactly.
+  const start = NPM_SHIM_HEAD + NPM_NODE_SHIM_PROG;
+  const run = `"%_prog%"  "%dp0%\\${target}" %*\r\n`;
+  if (
+    source !== `${start}  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n${NPM_NODE_SHIM_END}${run}` &&
+    source !== `${start}${NPM_NODE_SHIM_END}set PATHEXT=%PATHEXT:;.JS;=;% & ${run}`
+  ) {
     return unchanged;
   }
   // Never a bare `node`: Windows looks in the working folder (often a project) before PATH. With no node.exe

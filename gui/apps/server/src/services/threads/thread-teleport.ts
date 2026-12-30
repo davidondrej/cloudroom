@@ -15,6 +15,7 @@ import {
   enqueueHumanClickRequest,
 } from "../../human-click.js";
 import type { AppDeps } from "../../types.js";
+import { CloudroomError } from "../cloudroom/client.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { macAccess } from "../cloudroom/previews.js";
 import { binding, teleportProgress } from "../cloudroom/store.js";
@@ -124,7 +125,7 @@ function launchTeleportToLocal(deps: AppDeps, threadId: string): void {
         thread,
         THREAD_TELEPORT_LOCAL_OPERATION,
         "failed",
-        `Cloudroom couldn't move this thread to Local. ${error instanceof Error ? error.message : String(error)}`,
+        `Teleport to Local failed. ${error instanceof ApiError || error instanceof CloudroomError ? error.message : "Try again, or check the app logs."}`,
       );
     }
   });

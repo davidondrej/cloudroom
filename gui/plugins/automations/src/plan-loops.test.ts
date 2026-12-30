@@ -137,6 +137,17 @@ describe("planLoops and enablePlanLoops", () => {
     expect(state.tracked.at(-1)).toEqual({ action: "enabled", plan: "pro", execution: "cloud", mode: "existing-paid", added: 3, failed: 0 });
   });
 
+  it("reviews commits since the last reviewed SHA on both daily Free and four-hour paid schedules", async () => {
+    const input = { templates: ["side-effects-review"], timezone: "UTC" };
+    await enablePlanLoops(deps, { ...input, projectId: "p_local", execution: "local", mode: "free" });
+    const prompt = expect.stringContaining("git log <last-reviewed-sha>..<remote-tip>");
+    expect(state.createdLocal[0]).toMatchObject({ trigger: { cron: "0 9 * * *" }, execution: { prompt } });
+
+    state.plan = "pro";
+    await enablePlanLoops(deps, { ...input, projectId: "p_new", execution: "cloud", mode: "existing-paid" });
+    expect(state.createdCloud[0]).toMatchObject({ cron: "0 */4 * * *", prompt });
+  });
+
   it("gives a template the provider's default model when the signed-in account doesn't list its own (#3907)", async () => {
     state.plan = "pro";
     state.models.codex = [

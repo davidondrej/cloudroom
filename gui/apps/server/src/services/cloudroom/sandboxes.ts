@@ -1938,7 +1938,8 @@ export class SandboxDirectory {
         const seeded = this.awakeSeeded;
         const before = prev.size;
         const now = Date.now();
-        this.awake = new Map(listed.sandboxes.map(({ thread, origin, token }) => [thread, { origin, token }]));
+        // One its server holds back is listed at its old address, where nobody answers: its wake comes first.
+        this.awake = new Map(listed.sandboxes.filter(({ thread }) => !(this.held(thread) && this.coolingDown(thread))).map(({ thread, origin, token }) => [thread, { origin, token }]));
         this.awakeSeeded = true;
         for (const [thread, view] of this.views) {
           const live = this.awake.get(thread);
@@ -2213,6 +2214,9 @@ export class SandboxDirectory {
   private modeApplied = 0;
   private renewal: z.infer<typeof renewalPlanSchema> | null = null;
   failedRenewal() { return this.renewal; }
+  private grace: string | null = null;
+  /** The plan whose renewal failed stays on until then. Null once the account is on Free. */
+  graceUntil() { return this.grace; }
   /** Whether the account's new cloud threads get sandboxes. Unknown (website unreachable) keeps the last answer. */
   async forNewThreads(): Promise<boolean> {
     const every = this.pausedAnswers ? RECHECK_MS : this.modeEvery;
@@ -2228,7 +2232,7 @@ export class SandboxDirectory {
       queue: z.object({ position: z.number(), total: z.number() }).nullable().default(null), region_blocked: z.boolean().default(false),
       capacity: z.enum(["paid", "priority"]).nullable().default(null),
       plan: z.string().nullable().default(null), preload: z.boolean().default(false),
-      failed_renewal: renewalPlanSchema.or(z.literal("unknown")).nullable().catch(null),
+      failed_renewal: renewalPlanSchema.or(z.literal("unknown")).nullable().catch(null), grace_until: z.string().nullable().catch(null).default(null),
       recheck_ms: recheckMsSchema,
     }).parse(await this.call({ action: "mode" }));
     // A check started before the customer returned from billing must not undo the newer answer.
@@ -2236,7 +2240,8 @@ export class SandboxDirectory {
     this.modeApplied = request;
     const planChanged = Boolean(this.plan && value.plan !== this.plan), usageChanged = Boolean((this.limit?.on && !value.limited) || planChanged);
     this.plan = value.plan;
-    this.renewal = value.plan !== "free" ? null : value.failed_renewal === "unknown" ? this.renewal : value.failed_renewal;
+    this.grace = value.grace_until;
+    this.renewal = value.plan !== "free" && !this.grace ? null : value.failed_renewal === "unknown" ? this.renewal : value.failed_renewal;
     this.modeEvery = value.recheck_ms ?? (value.limited || value.queue || value.capacity || value.region_blocked ? RECHECK_MS : MODE_RECHECK_MS);
     // An upgrade lifts a new-thread or concurrent cap at once; capacity clearing lifts reserved-slot waits.
     const cleared = (code?: string | null) => (code === USAGE_LIMIT && !value.limited) || (code === THREAD_LIMIT && planChanged) || (code === CONCURRENT_LIMIT && planChanged) || (code === CAPACITY_LIMIT && (!value.capacity || planChanged)) || (code === CLOUD_QUEUE && !value.queue) || (code === CLOUD_REGION && !value.region_blocked);
@@ -2657,6 +2662,8 @@ export class SandboxDirectory {
     this.threadsFailed = 0;
   }
 
+  /** Woken again and again, yet nobody answers: the next try waits a minute. */
+  rest(thread: string): void { this.backoff.set(thread, { until: Date.now() + 60_000, delay: 60_000, tries: 1, refusal: null }); }
   /** A broken stream or failed request may mean the sandbox went to sleep; look it up again next time. */
   forget(thread: string): void {
     this.views.delete(thread);
@@ -2791,6 +2798,8 @@ export class SandboxDirectory {
       this.clearRestoreRetry(thread);
     }
   }
+  /** Whether the sandbox's server holds its wake back (restarting, restoring, full): a wait, not a failure. */
+  held(thread: string): boolean { return !this.isAwake(thread) && WAIT_CODES.has(this.backoff.get(thread)?.refusal?.code ?? ""); }
   reconnectReason(thread: string): string | undefined { return this.backoff.get(thread)?.notice; }
   /** The website's words for a wake that waits on its server ("The server running this thread is restarting…") or that
    *  it refused (credits, a plan cap, the queue, the region), until a wake gets through or the sandbox is seen awake. */

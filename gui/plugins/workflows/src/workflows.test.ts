@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { DEFAULT_SETTINGS, type WorkflowRunView } from "./contract.js";
@@ -225,6 +226,41 @@ describe("workflows sandbox & parser", () => {
 });
 
 describe("workflows plugin server, store & CLI", () => {
+  it("uses the workspace path style for named workflows on a Windows primary", async ({ onTestFinished }) => {
+    vi.resetModules();
+    vi.doMock("node:path", () => ({ default: path.win32 }));
+    onTestFinished(() => {
+      vi.doUnmock("node:path");
+      vi.resetModules();
+    });
+    const { default: register } = await import("./server.js");
+    const read = vi.fn(async ({ path: file }: { path: string }) => {
+      if (!path.posix.isAbsolute(file)) throw new Error("Path must be absolute");
+      return { contentEncoding: "utf8", content: SAMPLE_SCRIPT };
+    });
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "workflows",
+      sdk: {
+        system: { config: async () => ({ primaryHostId: "windows" }) },
+        threads: { get: async () => ({ environmentId: "env_1" }) },
+        environments: { get: async () => ({ path: "/home/user/repo", hostId: "linux" }) },
+        files: { read },
+      },
+    });
+    await register(bb);
+    const ctx = { projectId: "proj_1", threadId: "thr_origin" };
+    const valid = await harness.runCli(["validate", "--name", "deploy"], ctx);
+    expect(valid.exitCode, valid.stderr).toBe(0);
+    expect(read).toHaveBeenCalledWith({
+      path: "/home/user/repo/.cloudroom/workflows/deploy.js",
+      rootPath: "/home/user/repo",
+      hostId: "linux",
+    });
+    const outside = await harness.runCli(["validate", "--file", "/home/user/repo-other/deploy.js"], ctx);
+    expect(outside.stderr).toMatch(/must stay inside the workspace root/);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("enforces project isolation on CLI commands, formats list/stop/history, and passes rootPath + hostId on file reads", async () => {
     const readMock = vi.fn(async () => ({
       contentEncoding: "utf8" as const,

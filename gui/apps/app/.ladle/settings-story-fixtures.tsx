@@ -195,6 +195,7 @@ function buildSettingsClient() {
     makeSystemConfig({
       primaryHostId: HOST_IDS.local,
       primaryHostPlatform: "darwin",
+      timeZone: "Europe/Warsaw",
       voiceTranscriptionEnabled: true,
       dataDir: "/Users/dev/.gui-cloudroom",
     }),

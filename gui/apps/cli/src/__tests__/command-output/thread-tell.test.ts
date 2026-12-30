@@ -68,11 +68,6 @@ describe("room-cli thread tell command output", () => {
       "concurrency-limit: 4 of 4 running); it dispatches on its own when that clears, so don't resend it. Run `room-cli thread queue send thread-q qm_1` only if `room-cli thread queue list thread-q` shows it paused by Stop.",
     ],
     [
-      { kind: "repeated-message" },
-      null,
-      "held: this exact message already ran 5 times in a row; a person must send or delete it). Leave it for a person to send or delete: don't resend it or run `room-cli thread queue send thread-q qm_1`.",
-    ],
-    [
       { kind: "time" },
       sendAt,
       `scheduled for ${new Date(sendAt).toLocaleString()}); it dispatches at that time on its own. Do not run \`room-cli thread queue send thread-q qm_1\`: it sends the message now.`,

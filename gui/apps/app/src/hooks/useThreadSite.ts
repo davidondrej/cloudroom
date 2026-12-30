@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { atom } from "jotai";
 import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
 import { appToast } from "@/components/ui/app-toast";
 import { useStoringAccount, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
@@ -20,8 +19,6 @@ export const hostedSitesQuery = { queryKey: SITES, queryFn: async () => (await s
 export function refreshSites(client: QueryClient): void {
   for (const queryKey of [SITES, ["cloudroom-thread-site"], ["cloudroom-thread-publish"]]) void client.invalidateQueries({ queryKey });
 }
-/** The chat whose Deploy button puts the account's first site online, until the card that explains it closes. */
-export const firstSiteAtom = atom<string | null>(null);
 const threadSiteKey = (threadId: string) => ["cloudroom-thread-site", threadId];
 /** `publish` also updates a site that is online. */
 type SiteAction = "publish" | "public" | "private" | "delete";
@@ -33,7 +30,8 @@ const findOnline = (slugs: string[], sites: HostedSite[]) =>
 /** Whether the site this chat put online still is. Only the website knows: a Cloud agent's delete never reaches this app.
  *  `turn` changes after each reply, which can delete it, so each one is asked about once. Null until it answers. */
 export function useLiveSite(threadId: string, turn: number, enabled: boolean): boolean | null {
-  const saved = useThreadPublish(threadId, enabled), slug = saved.data?.site?.slug;
+  // Not right after a deploy: the pill and the card at its link explain it then.
+  const saved = useThreadPublish(threadId, enabled), slug = saved.data?.behind ? saved.data.site?.slug : undefined;
   const { data: sites, isLoading } = useQuery({ ...hostedSitesQuery, queryKey: [...SITES, turn], enabled: enabled && slug !== undefined, staleTime: Infinity });
   const site = enabled && slug && sites ? findOnline([slug], sites) : undefined;
   return saved.isLoading || isLoading ? null : site !== undefined && site.status !== "paused" && site.status !== "killed";

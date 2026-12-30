@@ -88,7 +88,6 @@ import {
 import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
-  availableModelCount,
   MissingModelsNote,
   ModelUnavailable,
   refreshLoginModels,
@@ -332,18 +331,6 @@ export function buildModelNavRows({
   return rows;
 }
 
-// Observe the picker's own query. Saved models can be browsed offline but don't prove readiness.
-function usePiStatus(routing: ExecutionOptionsRouting | undefined, hideLocalOnly: boolean) {
-  const { data, isVerified } = usePickerExecutionOptions({ ...routing, providerId: "pi", enabled: false });
-  if (!isVerified || !data) return null;
-  const error = data.modelLoadError;
-  if (error?.updateHint) return { label: "Update required", count: 0 };
-  if (error?.code === "missing_executable") return { label: "Not installed", count: 0 };
-  if (error && (error.hostUnavailable || error.code !== "auth_required")) return null;
-  const count = error ? 0 : availableModelCount(data, hideLocalOnly);
-  return { label: count ? "Ready" : "Sign in required", count };
-}
-
 interface ModelReasoningPickerProps {
   providerRouting?: ExecutionOptionsRouting;
   providerOptions: readonly ProviderPickerOption[];
@@ -537,7 +524,6 @@ export function ModelReasoningPicker({
     (onSelectedProviderChange !== undefined || onSelectModel !== undefined) &&
     providerOptions.length > 1;
   const queryClient = useQueryClient();
-  const piStatus = usePiStatus(providerRouting, hideLocalOnly);
   // Signs in on the machine that checks models (in a Cloud thread, this Mac),
   // then reloads them. It lives here because the popover closes for its drawer.
   const loginProviderId = useRef<string | null>(null);
@@ -1624,7 +1610,6 @@ export function ModelReasoningPicker({
           {showProviderTabs ? (
             <ModelPickerHarnessStrip
               options={providerOptions}
-              indicatorFor={(id) => id === "pi" ? piStatus : null}
               activeId={activeProviderId}
               activeButtonRef={activeHarnessRef}
               onSelect={handleProviderSelect}
@@ -1638,15 +1623,6 @@ export function ModelReasoningPicker({
           ) : null}
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {activeProviderId === "pi" && hasActiveModelOptions && !checkingPi && !activeModelIsLoading &&
-              !activeModelLoadFailed && !lockModelSelection && !showLocalInstaller && piStatus && piStatus.count > 0 && (
-              <div role="status" className="mx-3 mb-1 flex shrink-0 items-center justify-between border-b border-border pt-1.5 pb-2.5 text-xs">
-                <span className="flex items-center gap-1.5 font-medium text-primary">
-                  <Icon name="Check" className="size-3" /> Pi is ready
-                </span>
-                <span className="text-muted-foreground">{piStatus.count} {piStatus.count === 1 ? "model" : "models"}</span>
-              </div>
-            )}
             {showSearchInput ? (
               <ModelSearchInput
                 inputRef={searchInputRef}

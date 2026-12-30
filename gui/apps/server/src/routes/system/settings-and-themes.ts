@@ -69,6 +69,7 @@ import {
   runProviderAutoUpdates,
 } from "../../services/system/provider-auto-update.js";
 import { readSkillUsage } from "../../services/system/skill-usage.js";
+import { userTimeZone } from "../../services/system/time-zone.js";
 import { readUsageAnalytics } from "../../services/system/usage-analytics.js";
 import type { ServerAppDeps, ServerRuntimeConfig } from "../../types.js";
 
@@ -234,6 +235,7 @@ export function registerSystemSettingsAndThemeRoutes(
       serverAccess: await serverAccessStatus(deps),
       serverUrl,
       telemetryAllowed: deps.config.telemetryAllowed !== false,
+      timeZone: userTimeZone(deps.db),
       voiceTranscriptionEnabled: resolveVoiceTranscriptionEnabled(deps),
     });
   });
@@ -321,6 +323,8 @@ export function registerSystemSettingsAndThemeRoutes(
       systemPromptEnabled:
         incoming.systemPromptEnabled ?? before.systemPromptEnabled,
       telemetryEnabled: incoming.telemetryEnabled ?? before.telemetryEnabled,
+      timeZone:
+        incoming.timeZone !== undefined ? incoming.timeZone : before.timeZone,
     });
 
     // Remote Connect sessions may enable safety guards, never disable them (#3550).

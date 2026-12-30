@@ -37,6 +37,7 @@ describe("room-cli thread action command output", () => {
 
     expect(archivePost).toHaveBeenCalledWith({
       param: { id: "thread-archive-1" },
+      query: { includeLive: "true" },
     });
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Thread thread-archive-1 archived",
@@ -54,6 +55,7 @@ describe("room-cli thread action command output", () => {
 
     expect(archivePost).toHaveBeenCalledWith({
       param: { id: "thread-archive-1" },
+      query: { includeLive: "true" },
     });
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Thread thread-archive-1 archived (1 related thread also archived)",
@@ -72,6 +74,7 @@ describe("room-cli thread action command output", () => {
 
     expect(archivePost).toHaveBeenCalledWith({
       param: { id: "thread-archive-2" },
+      query: { includeLive: "true" },
     });
   });
 
@@ -90,6 +93,7 @@ describe("room-cli thread action command output", () => {
     );
     expect(archivePost).toHaveBeenCalledWith({
       param: { id: "thread-archive-1" },
+      query: { includeLive: "true" },
     });
   });
 

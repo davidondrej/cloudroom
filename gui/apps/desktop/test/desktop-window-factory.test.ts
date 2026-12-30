@@ -266,6 +266,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
     }
   }
 
+  minimize(): void {
+    this.minimized = true;
+  }
+
   restore(): void {
     this.minimized = false;
   }
@@ -275,6 +279,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   show(): void {
+    this.shown = true;
+  }
+
+  showInactive(): void {
     this.shown = true;
   }
 }

@@ -677,6 +677,17 @@ class WindowsPathTests(unittest.TestCase):
                     mock.patch.object(preview, 'windows_set_integrity'):
                 preview.windows_protect_data(data)
             self.assertFalse((home / '.bb').exists())
+            # One that links to a data folder, or to a folder above it, hides neither: tools and worktrees stay readable.
+            (home / '.bb').mkdir()
+            for target in (home, default_data):
+                legacy_sessions.symlink_to(target)
+                labels = []
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.append((Path(path), sddl))):
+                    preview.windows_protect_data(data)
+                    self.assertNotIn(target, preview.hidden_folders(data)[1])
+                self.assertNotIn((target, preview.WINDOWS_HIDDEN), labels)
+                legacy_sessions.unlink()
 
     def test_read_only_hides_browser_harness_tokens(self):
         """Security fix: on Windows, browser-harness's daemon takes requests on loopback with the token in its
@@ -852,6 +863,26 @@ class WindowsLifecycleTests(unittest.TestCase):
 
 @unittest.skipIf(sys.platform == 'win32', 'POSIX file modes')
 class SetupTests(unittest.TestCase):
+    def test_mac_setup_kickstarts_only_a_dormant_preview_helper(self):
+        for dormant in (False, True):
+            with self.subTest(dormant=dormant), tempfile.TemporaryDirectory() as root:
+                folder, connection = Path(root) / 'preview', Path(root) / 'cloudroom.json'
+                folder.mkdir()
+                preview.save(connection, {})
+                kicks = []
+                def launchctl(args, **kwargs):
+                    if args[1] == 'kickstart':
+                        kicks.append(args)
+                    if (args[1] == 'bootstrap' and not dormant) or args[1] == 'kickstart':
+                        preview.exclusive(lock)
+                    return subprocess.CompletedProcess(args, 1 if args[1] == 'print' else 0)
+                with (folder / 'lock').open('a') as lock, mock.patch.object(sys, 'platform', 'darwin'), \
+                        mock.patch.object(Path, 'home', return_value=Path(root)), mock.patch.object(preview, 'identity'), \
+                        mock.patch.object(subprocess, 'run', side_effect=launchctl):
+                    self.assertEqual(preview.configure(folder, connection, True, None), {'enabled': True})
+                    kickstart = ['launchctl', 'kickstart', f'gui/{os.getuid()}/{preview.label(folder)}']
+                    self.assertEqual(kicks, [kickstart] if dormant else [])
+
     def test_each_account_keeps_its_own_key_and_device(self):
         # #109: after an account switch on one Mac, setup refused forever, so Mac access never started again. Switching back
         # must return the first account's device: its sandboxes that slept through the switch refuse any other.
@@ -1189,6 +1220,8 @@ class MacJobTests(unittest.TestCase):
             disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
             # Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
             home / '.config' / 'cloudroom',
+            # Security fix: Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01.
+            home / '.bb' / 'pi-bridge-sessions',
             *(home / name for name in preview.USER_KEYS),
         })
         profile = args[args.index('-p') + 1]
@@ -1466,6 +1499,23 @@ class MacJobTests(unittest.TestCase):
         # A folder swapped after Allow no longer matches what was approved, so it does not start.
         (home / 'temp/b').rename(home / 'temp/old'); (home / 'temp/b').mkdir()
         self.assertNotEqual(preview.real_folder(job['cwd']), (job['cwd'], job['approved_folder']))
+
+    @unittest.skipIf(sys.platform == 'win32', 'Runs Bash with a Unix temp folder')
+    def test_renamed_push_keeps_its_destination_after_shell_logout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'a.txt'
+            source.write_text('copy')
+            data = subprocess.check_output(['tar', '-czf', '-', '-C', folder, source.name])
+            target = source.with_name('new name.txt')
+            command, place, *_ = preview.copy_command({'name': source.name, 'to': str(target)})
+            # Git Bash can run clear at logout (#2614). A renamed copy has no source name to match.
+            shell = ['bash', '-c', r"""trap 'printf "\033[H\033[2J\033[3J"' EXIT; """ + command]
+            copied = subprocess.run(shell, input=data, capture_output=True, check=True)
+            self.assertEqual(target.read_text(), 'copy')
+            self.assertEqual(copied.stdout.splitlines()[-1], place.encode())
+            refused = subprocess.run(shell, input=data, capture_output=True, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(b'already exists', refused.stderr)
 
     @unittest.skipIf(sys.platform == 'win32', 'Mac access is macOS and Linux only')
     def test_push_places_only_its_named_item(self):

@@ -73,7 +73,9 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     const threadId = context.req.param("id");
     const thread = requirePublicThread(deps.db, threadId);
     if (isCloudThread(thread)) {
-      return context.json(cloudroom(deps).queue(threadId, thread.providerId));
+      return context.json(
+        cloudroom(deps).listedQueue(threadId, thread.providerId),
+      );
     }
     return context.json(
       toListedThreadQueuedMessages(

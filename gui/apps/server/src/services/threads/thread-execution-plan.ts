@@ -14,6 +14,7 @@ import {
   currentModel,
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
+  resolvedThreadExecutionOptionsSchema,
   type AvailableModel,
   type CallerExecutionInputSource,
   permissionModeValues,
@@ -414,6 +415,10 @@ export function findKnownProviderModel(
   );
 }
 
+const pendingSelectionSchema = resolvedThreadExecutionOptionsSchema
+  .pick({ model: true, reasoningLevel: true })
+  .partial();
+
 export async function resolveExistingThreadExecutionPlan(
   deps: ExistingThreadExecutionPlanDeps,
   args: ResolveExistingThreadExecutionPlanArgs,
@@ -489,11 +494,18 @@ export async function resolveExistingThreadExecutionPlan(
   })
     ? kept
     : args.input;
+  // A tell can queue before the first turn records the spawn's model and effort (#5885).
+  const fromThreadCreate = args.projectDefaults !== undefined;
+  const pending =
+    !fromThreadCreate && thread.status === "pending" && thread.startupContext !== null
+      ? pendingSelectionSchema.safeParse(JSON.parse(thread.startupContext)).data
+      : undefined;
   const pickedModel = resolveRequiredField<string>([
     input.model?.value,
     thread.modelOverride ?? undefined,
     cloudModel,
     lastExecution?.model,
+    pending?.model,
     projectExecution?.model,
   ]);
   if (!pickedModel) {
@@ -502,7 +514,6 @@ export async function resolveExistingThreadExecutionPlan(
   // A Cloud session keeps the ID it started with: the website runs a retired one.
   const model = thread.executionTarget === "cloud" ? pickedModel : currentModel(pickedModel);
 
-  const fromThreadCreate = args.projectDefaults !== undefined;
   const lastExecutionPermissionMode =
     lastExecution?.permissionMode ??
     (fromThreadCreate || input.permissionMode
@@ -554,6 +565,7 @@ export async function resolveExistingThreadExecutionPlan(
       explicitReasoningLevel,
       thread.reasoningLevelOverride ?? undefined,
       lastExecution?.reasoningLevel,
+      pending?.reasoningLevel,
       projectExecution?.reasoningLevel,
     ],
     DEFAULT_REASONING_LEVEL,

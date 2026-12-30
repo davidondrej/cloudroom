@@ -2,9 +2,24 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 229
+
+Loops follow your time zone (2026-12-30)
+
+### Changes
+
+- Set your time zone once in Settings. Your agents know it, and loops on My time move with you when you travel.
+- Opus 5.6 and Sonnet 5.6 are in the model picker, and Claude Code keeps itself up to date by default.
+- Streamer mode covers pictures and file previews until you click them, and keeps chat text out of notifications.
+- Windows installs updates while you're away, restarts for them much faster, and signs in behind a company VPN.
+- The app quits faster, and clicks respond right after it opens.
+- Copy big files and folders between your computer and your Cloud VM.
+- Teleport to Local works with git worktree folders, and the chat tells you why if a move fails.
+- Security fixes.
+
 ## 228
 
-Agents work from the Windows tray (2026-12-30)
+Two-factor sign-in for your account (2026-12-30)
 
 ### Changes
 

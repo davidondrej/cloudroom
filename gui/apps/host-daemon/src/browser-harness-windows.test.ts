@@ -353,6 +353,44 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
+it.runIf(anyPython && spawnSync(anyPython, ["-P", "-V"]).status === 0)(
+  "runs browser commands when Windows blocks the console stub (#5717)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    // A project file must not shadow the installed package.
+    writeFileSync(join(root, "browser_harness.py"), "");
+    const driver = [
+      "import os, runpy, sys, venv",
+      "main = runpy.run_path(sys.argv[1])['main']",
+      "g = main.__globals__",
+      "g.update(lock=lambda: None, unlock=lambda held: None, install=lambda: sys.exit('unexpected install'))",
+      "v = g['VENV']",
+      "venv.create(v)",
+      "if os.name != 'nt': g.update(SCRIPTS='bin', EXE='', SITE=('lib', 'python%d.%d' % sys.version_info[:2], 'site-packages'))",
+      "(v / '.ready').touch()",
+      "(v / g['SCRIPTS'] / ('browser-harness' + g['EXE'])).touch()",
+      "pkg = v.joinpath(*g['SITE'], 'browser_harness')",
+      "pkg.mkdir()",
+      `(pkg / 'run.py').write_text("import sys\\nprint(sys.argv[1:], sys.stdin.read())\\nsys.exit(7)")`,
+      "sys.exit(main(['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      {
+        cwd: root,
+        encoding: "utf8",
+        input: "hello",
+        env: { PATH: process.env.PATH, HOME: root, USERPROFILE: root },
+      },
+    );
+    expect(run.status, run.stderr).toBe(7);
+    expect(run.stdout.trim()).toBe("['--doctor'] hello");
+  },
+);
+
 // #3606: antivirus or a cleanup tool can remove an executable and leave .ready, so every run raised FileNotFoundError.
 // Runs main() on any OS with the lock, install, patch and the call faked.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
@@ -368,7 +406,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       "m.lock, m.unlock, m.patch = (lambda: None), (lambda held: None), (lambda pkg: None)",
       "m.install = lambda: print('install', end=' ')",
       "scripts = m.VENV / 'Scripts'",
-      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'browser-harness.exe'), end=' ') or 0",
+      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'python.exe'), end=' ') or 0",
       "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
       "for gone in [None, 'browser-harness.exe', 'python.exe']:",
       "    for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",

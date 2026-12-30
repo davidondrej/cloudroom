@@ -147,6 +147,7 @@ export interface DetectedDefaultBrowser {
   bundleId: string | null;
   name: string | null;
   executablePath: string | null;
+  installedBundleIds?: string[];
 }
 
 export interface BrowserControlDeps {
@@ -263,7 +264,15 @@ export async function detectMacDefaultBrowser(): Promise<DetectedDefaultBrowser 
   const name = $.NSFileManager.defaultManager.displayNameAtPath(url.path).js.replace(/\\.app$/, "");
   const execUrl = bundle.executableURL;
   const executablePath = execUrl && !execUrl.isNil() ? execUrl.path.js : null;
-  return JSON.stringify({ bundleId, name, executablePath });
+  const ids = ${JSON.stringify(KNOWN_BROWSERS.filter((b) => b.macProfile).map((b) => b.bundleId))};
+  const result = { bundleId, name, executablePath };
+  if (!bundleId || !ids.includes(bundleId.toLowerCase())) {
+    result.installedBundleIds = ids.filter((id) => {
+      const app = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(id);
+      return app && !app.isNil() && $.NSFileManager.defaultManager.fileExistsAtPath(app.path);
+    });
+  }
+  return JSON.stringify(result);
 })()`,
       ],
       { timeout: 10_000 },
@@ -274,6 +283,7 @@ export async function detectMacDefaultBrowser(): Promise<DetectedDefaultBrowser 
       bundleId: parsed.bundleId ?? null,
       name: parsed.name ?? null,
       executablePath: parsed.executablePath ?? null,
+      installedBundleIds: parsed.installedBundleIds,
     };
   } catch {
     return null;
@@ -327,9 +337,11 @@ async function findFallbackChromiumBrowser(
   home: string,
   readDir: (path: string) => Promise<string[]>,
   installedOnWindows: (browser: KnownBrowser) => Promise<boolean>,
+  installedMacBundleIds?: string[],
 ): Promise<KnownBrowser | null> {
   let unopened: KnownBrowser | null = null;
   for (const browser of KNOWN_BROWSERS) {
+    if (installedMacBundleIds && !installedMacBundleIds.includes(browser.bundleId)) continue;
     if (platform === "win32") {
       if (!(await installedOnWindows(browser))) continue;
       unopened ??= browser;
@@ -375,7 +387,7 @@ export async function inspectBrowserControl(
     };
   }
 
-  const detected = deps.detectDefault
+  const detected: DetectedDefaultBrowser | null = deps.detectDefault
     ? await deps.detectDefault()
     : platform === "darwin"
       ? await detectMacDefaultBrowser()
@@ -404,6 +416,7 @@ export async function inspectBrowserControl(
       readDir,
       async (b) =>
         (await findWindowsBrowserExe(b.bundleId, deps.env, exists)) !== null,
+      detected?.installedBundleIds,
     );
     isDefault = false;
   }

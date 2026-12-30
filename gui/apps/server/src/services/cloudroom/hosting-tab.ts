@@ -67,6 +67,10 @@ export function followSites(db: Db, body: Record<string, unknown>): (reply: unkn
   };
 }
 
+/** How many sites this computer's threads have online. Two threads can share one. */
+export const countSites = (db: Db): number =>
+  new Set(db.select({ json: threadPluginMetadata.metadataJson }).from(threadPluginMetadata).where(eq(threadPluginMetadata.pluginId, SITE)).all().map(({ json }) => (JSON.parse(json) as { slug: string }).slug)).size;
+
 /** What a thread and its project's others put online. */
 function projectSites(db: Db, thread: { id: string; projectId: string }) {
   return db.select({ threadId: threads.id, value: threadPluginMetadata.metadataJson }).from(threadPluginMetadata)

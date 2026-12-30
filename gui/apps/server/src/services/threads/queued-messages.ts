@@ -225,13 +225,13 @@ export function createAutomaticQueuedMessageEligibility(
       }
       case "provisioning":
       case "interaction":
-      case "repeated-message":
         return false;
     }
   };
 }
 
 export interface CreateQueuedMessageForThreadArgs {
+  automationRunId?: string;
   payload: CreateQueuedMessageRequest;
   thread: Thread;
 }
@@ -261,15 +261,36 @@ function admitQueuedMessage(
 }
 
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
+import {
+  clearRepeatedMessageStreaks,
+  reserveRepeatedMessageSend,
+  withRepeatedMessageGuard,
+} from "./repeated-message-guard.js";
 
 export async function createQueuedMessageForThread(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: CreateQueuedMessageForThreadArgs,
 ): Promise<ThreadQueuedMessage> {
-  const { payload, thread } = args;
+  const { automationRunId, payload, thread } = args;
   if (isCloudThread(thread)) {
     const sentAt = Date.now();
-    const queued = await cloudroom(deps).queueMessage(thread, { ...payload, mode: "queue-if-active" });
+    const repeatArgs = {
+      automationRunId,
+      fromComposer: payload.fromComposer,
+      input: payload.input,
+      senderThreadId: payload.senderThreadId,
+      threadId: thread.id,
+    };
+    const queued = await cloudroom(deps).queueMessage(
+      thread,
+      { ...payload, mode: "queue-if-active" },
+      payload.fromComposer
+        ? undefined
+        : { beforeEnqueue: () => reserveRepeatedMessageSend(deps.db, repeatArgs) },
+    );
+    if (payload.fromComposer) {
+      clearRepeatedMessageStreaks(deps.db, thread.id);
+    }
     if (!payload.senderThreadId && payload.input.length > 0) {
       captureUserMessageSentTelemetry(deps, {
         execution: cloudExecution(deps, thread.id),
@@ -302,44 +323,55 @@ export async function createQueuedMessageForThread(
     targetThread: thread,
   });
   const { currentThread, providerThreadId, queuedMessage } =
-    deps.db.transaction(
-      (tx) => {
-        const currentThread = getThread(tx, thread.id);
-        if (!currentThread) {
-          throw new ApiError(404, "thread_not_found", "Thread not found");
-        }
-        const { providerThreadId } = admitQueuedMessage(tx, currentThread);
-        const queuedMessage = createQueuedThreadMessageInTransaction(tx, {
-          threadId: thread.id,
-          content: payload.input,
-          senderThreadId,
-          model: execution.model,
-          reasoningLevel: execution.reasoningLevel,
-          permissionMode: execution.permissionMode,
-          serviceTier: execution.serviceTier,
-          // An explicit "queue this" is a message waiting for the running turn
-          // to end, which is exactly `thread-busy`. Naming it rather than
-          // leaving the wait null keeps every row on one vocabulary, and the
-          // idle drain treats the two identically anyway.
-          //
-          // Queued while the thread is stopping, it is instead a message the
-          // user composed AFTER asking for the stop, so it carries `stopping`
-          // and runs when the stop lands rather than joining the rows the
-          // manual-stop pause holds back.
-          waitingOn:
-            currentThread.status === "stopping"
-              ? { kind: "stopping" }
-              : { kind: "thread-busy" },
-          sendAt: null,
-          payload: payload.fromComposer
-            ? { kind: "inline", fromComposer: true }
-            : { kind: "inline" },
-          systemNotice: null,
-          hardQueue: payload.hardQueue === true,
-        });
-        return { currentThread, providerThreadId, queuedMessage };
+    await withRepeatedMessageGuard(
+      deps.db,
+      {
+        automationRunId,
+        fromComposer: payload.fromComposer,
+        input: payload.input,
+        senderThreadId,
+        threadId: thread.id,
       },
-      { behavior: "immediate" },
+      async () =>
+        deps.db.transaction(
+          (tx) => {
+            const currentThread = getThread(tx, thread.id);
+            if (!currentThread) {
+              throw new ApiError(404, "thread_not_found", "Thread not found");
+            }
+            const { providerThreadId } = admitQueuedMessage(tx, currentThread);
+            const queuedMessage = createQueuedThreadMessageInTransaction(tx, {
+              threadId: thread.id,
+              content: payload.input,
+              senderThreadId,
+              model: execution.model,
+              reasoningLevel: execution.reasoningLevel,
+              permissionMode: execution.permissionMode,
+              serviceTier: execution.serviceTier,
+              // An explicit "queue this" is a message waiting for the running turn
+              // to end, which is exactly `thread-busy`. Naming it rather than
+              // leaving the wait null keeps every row on one vocabulary, and the
+              // idle drain treats the two identically anyway.
+              //
+              // Queued while the thread is stopping, it is instead a message the
+              // user composed AFTER asking for the stop, so it carries `stopping`
+              // and runs when the stop lands rather than joining the rows the
+              // manual-stop pause holds back.
+              waitingOn:
+                currentThread.status === "stopping"
+                  ? { kind: "stopping" }
+                  : { kind: "thread-busy" },
+              sendAt: null,
+              payload: payload.fromComposer
+                ? { kind: "inline", fromComposer: true }
+                : { kind: "inline" },
+              systemNotice: null,
+              hardQueue: payload.hardQueue === true,
+            });
+            return { currentThread, providerThreadId, queuedMessage };
+          },
+          { behavior: "immediate" },
+        ),
     );
   deps.hub.notifyThread(thread.id, ["queue-changed"]);
   if (senderThreadId === null && payload.input.length > 0) {
@@ -766,8 +798,6 @@ export function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): stri
       return "the thread is waiting for you to answer a pending interaction";
     case "stopping":
       return "the thread is still stopping";
-    case "repeated-message":
-      return "the same message already ran several times in a row";
     case "plugin":
       return `it is waiting on the "${waitingOn.pluginId}" plugin`;
     case "time":

@@ -20,7 +20,8 @@ Commands:
   computer-use  Control this sandbox's screen
   gpu           Rent a GPU box
   macos         Use a Mac for Xcode and the iOS Simulator
-  deploy        Deploy a static web app to *.cloudroom.page
+  deploy        Deploy a static or full-stack app to *.cloudroom.page
+  app           Manage full-stack hosted apps
   storage       Upload and manage hosted app files
   decide        Ask questions about many files without reading them
   connectors    Discover and call authenticated Cloudroom Connectors (MCP)
@@ -241,6 +242,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         Some("gpu") => Some(cloudroom::gpu::cli(&args[1..]).await),
         Some("macos") => Some(cloudroom::gpu::cli(&args).await),
         Some("sandbox") => Some(cloudroom::sandbox::cli(&args[1..]).await),
+        Some("app") => Some(cloudroom::hosting::cli_app(&args[1..]).await),
         Some("deploy") => Some(cloudroom::hosting::cli_deploy(&args[1..]).await),
         Some("storage") => Some(cloudroom::hosting::cli_storage(&args[1..]).await),
         Some("decide") => Some(cloudroom::decide::cli(&args[1..]).await),

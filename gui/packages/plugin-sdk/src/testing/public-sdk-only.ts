@@ -18,6 +18,7 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { moduleReferences } from "./module-references.js";
 
 const SKIPPED_DIRECTORIES = new Set(["node_modules", "dist"]);
@@ -36,8 +37,8 @@ function isPrivateCloudroomPackage(specifier: string): boolean {
 
 /** Specifiers plugin code (server, host, bridge, app) may import. */
 const PLUGIN_IMPORT_ALLOWLIST: readonly RegExp[] = [
-  /^@(?:cloudroom|get-bb)\/plugin-sdk$/u,
-  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:host|app|ai-services|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
+  /^@(?:cloudroom-dev|cloudroom|get-bb)\/plugin-sdk$/u,
+  /^@(?:cloudroom-dev|cloudroom|get-bb)\/plugin-sdk\/(?:host|app|ai-services|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
   /^zod$/u,
   /^node:/u,
   /^\.\.?\//u,
@@ -45,7 +46,7 @@ const PLUGIN_IMPORT_ALLOWLIST: readonly RegExp[] = [
 
 /** What a test file may import beyond the plugin allowlist. */
 const TEST_IMPORT_ALLOWLIST: readonly RegExp[] = [
-  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:testing|testing\/app|testing\/host|provider-bridge\/testing)$/u,
+  /^@(?:cloudroom-dev|cloudroom|get-bb)\/plugin-sdk\/(?:testing|testing\/app|testing\/host|provider-bridge\/testing)$/u,
   /^vitest$/u,
 ];
 
@@ -106,6 +107,20 @@ function escapesPackage(
   return isAbsolute(target) || target === ".." || target.startsWith(`..${sep}`);
 }
 
+function hasScaffoldAlias(tsconfig: string): boolean {
+  try {
+    const config = JSON.parse(readFileSync(tsconfig, "utf8"));
+    const options = config?.compilerOptions;
+    return (
+      config?.extends === undefined &&
+      options?.baseUrl === undefined &&
+      isDeepStrictEqual(options?.paths, { "@/*": ["./*"] })
+    );
+  } catch {
+    return false;
+  }
+}
+
 function declaredDependencyNames(packageRoot: string): string[] {
   const manifest: unknown = JSON.parse(
     readFileSync(join(packageRoot, "package.json"), "utf8"),
@@ -135,6 +150,7 @@ export function scanPublicSdkOnly(
   const extra = options.allow ?? [];
   const pluginAllowlist = [...PLUGIN_IMPORT_ALLOWLIST, ...extra];
   const testAllowlist = [...pluginAllowlist, ...TEST_IMPORT_ALLOWLIST];
+  const rootAlias = hasScaffoldAlias(join(packageRoot, "tsconfig.json"));
   const files: string[] = [];
   const violations: PublicSdkOnlyViolation[] = [];
   for (const path of listSourceFiles(packageRoot)) {
@@ -158,6 +174,15 @@ export function scanPublicSdkOnly(
       ) {
         violations.push({ file, specifier, reason: "outside-package" });
       } else if (!allowlist.some((pattern) => pattern.test(specifier))) {
+        // Nested files can have their own tsconfig with a different mapping.
+        if (
+          rootAlias &&
+          dirname(file) === "." &&
+          specifier.startsWith("@/") &&
+          !escapesPackage(packageRoot, path, specifier.slice(2))
+        ) {
+          continue;
+        }
         violations.push({ file, specifier, reason: "outside-allowlist" });
       }
     }

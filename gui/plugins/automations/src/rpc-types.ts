@@ -388,6 +388,8 @@ export const automationResponseSchema = z
     pause: automationPauseSchema.nullable().optional(),
     /** Why a due loop hasn't started yet (#4321): the scheduler's last sweep, never stored. */
     waitingReason: z.string().optional(),
+    /** Its schedule moves with the user's time zone (my-time.ts). */
+    myTime: z.literal(true).optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
     /** A webhook loop's secret URL, only when it is created or replaced: the website keeps just its hash. */

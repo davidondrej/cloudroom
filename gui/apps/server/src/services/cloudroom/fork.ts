@@ -28,12 +28,12 @@ import {
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient, type Harness, type TeleportManifest } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { FAILURE_NOTE, homeFolder, PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { homeFolder, OWN_FILES, PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
 import { staleSandboxAddress } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, isDead } from "./store.js";
-import { allowance, codexLineage, conversationParser, download, findNative, vm } from "./teleport-local.js";
+import { allowance, codexLineage, conversationParser, download, findNative, git, vm } from "./teleport-local.js";
 
 /** A Cloud fork: a new Cloud thread, in its own sandbox, that continues another Cloud thread's conversation
  *  from a chosen turn, with that thread's code (docs/scopes/sandboxes.md). Saved in the fork's first message. */
@@ -50,8 +50,21 @@ export type CloudFork = z.infer<typeof cloudForkSchema>;
 /** A thread's code: a Git bundle, or a .tgz of its files when its folder has no Git history, plus its `origin` URL.
  *  `ref` names the bundle's ref (`refs/cloudroom/<ref>`). `full` packs a complete bundle, for a folder without the
  *  commits a thin bundle leaves out. */
-type Code = { data: Buffer; origin: string; ref: string; full?: () => Promise<Buffer> };
+type Code = { data: Buffer; origin: string; ref: string; full?: () => Promise<Buffer>; local?: { repo: string; commit: string } };
 export const isFiles = (data: Buffer) => data[0] === 0x1f && data[1] === 0x8b;
+/** Reads the commit SHA for `refs/cloudroom/<ref>` from a Git bundle header, or undefined. */
+function bundleHead(data: Buffer, ref: string): string | undefined {
+  const lf = data.indexOf("\n\n"), crlf = data.indexOf("\r\n\r\n");
+  const end = lf > 0 && crlf > 0 ? Math.min(lf, crlf) : lf > 0 ? lf : crlf;
+  if (end <= 0) return undefined;
+  const suffix = ` refs/cloudroom/${ref}`;
+  for (const line of data.subarray(0, end).toString("utf8").split(/\r?\n/u)) {
+    if (!line.endsWith(suffix)) continue;
+    const sha = line.slice(0, -suffix.length);
+    if (/^[0-9a-f]{40,64}$/u.test(sha)) return sha;
+  }
+  return undefined;
+}
 /** Untracked dependencies and caches a Git source leaves out, so a repo without a .gitignore fits the copy (#604). */
 export const UNPACKED = ["node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", ".cache", "target"];
 const skippedNames = () => [...SKIPPED, ".cloudroom"].map((name) => `-name ${quote(name)}`).join(" -o ");
@@ -675,11 +688,13 @@ async function localCode(workspace: string, id: string, checkout?: string): Prom
   if (checkout !== undefined && (await localRepo(checkout))?.commonDir !== repo.commonDir)
     throw new Error(`${workspace} is no longer a worktree of ${checkout}, so Cloudroom did not copy its code`);
   const windows = process.platform === "win32";
-  return packCode({
+  const packed = await packCode({
     run: (script) => localShell(script, workspace, repo),
     read: async (path) => windows ? readFile(msysPathToWindows(path)) : (await exec("cat", [path], { encoding: "buffer", maxBuffer: 1024 * 1024 * 1024 })).stdout,
     remove: (path) => windows ? rm(msysPathToWindows(path), { force: true }) : exec("rm", ["-f", path]),
   }, workspace, id);
+  const commit = packed && !isFiles(packed.data) ? bundleHead(packed.data, packed.ref) : undefined;
+  return packed && commit ? { ...packed, local: { repo: repo.top, commit } } : packed;
 }
 
 /** A Local fork in a new worktree starts from the source folder's code, uncommitted work included, so the two threads
@@ -871,8 +886,6 @@ const START_REF = "refs/cloudroom/start";
 export const SNAPSHOT = "Cloudroom fork: uncommitted changes";
 /** A child's own edits. `known`: the tree of the copy its parent's repo already has. */
 type Edits = { known: string | undefined };
-/** What Cloudroom itself puts in a project's `.cloudroom` folder. The rest, like its `AGENTS.md`, is the user's. */
-const OWN_FILES = [".cloudroom/attachments", ".cloudroom/local-edits", ".cloudroom/teleport", FAILURE_NOTE];
 /** Removes one transfer's files: its archive, the archive's file list, or its bundle (and the lock `git bundle` writes first). */
 const removeTransfer = (id: string) => `rm -f ${["tgz", "tgz.list", "bundle", "bundle.lock"].map((end) => `~/.cache/cloudroom/${id}.${end}`).join(" ")}`;
 /** Deletes transfer files a cut-off pack or landing left behind, once a day old, so no running transfer loses one (#2222). */
@@ -927,7 +940,14 @@ export async function landForkCode(client: CloudroomClient, started: { sessionId
   if (!code) return "The source thread's code was not copied, since it has no project folder.";
   try {
     if (code instanceof Error) throw code;
-    await applyForkCode(client, (await client.sessionWorkspace(started.sessionId)).path, started.transfer, code, stop);
+    const landedCommit = await applyForkCode(client, (await client.sessionWorkspace(started.sessionId)).path, started.transfer, code, stop);
+    const baseCommit = landedCommit ?? code.local?.commit;
+    if (code.local && baseCommit && started.transfer.startsWith("child_")) {
+      const childId = started.transfer.slice("child_".length);
+      if (/^[A-Za-z0-9_-]+$/u.test(childId)) {
+        await git(code.local.repo, ["update-ref", `refs/cloudroom/${childId}-base`, baseCommit]);
+      }
+    }
     return null;
   } catch (error) {
     // A failed upload, or a dropped landing whose shell never reached its `rm`, leaves the archive behind.
@@ -940,15 +960,16 @@ export async function landForkCode(client: CloudroomClient, started: { sessionId
  *  the folder already has changes. A folder with no Git repository gets one. Plain files go on top of a GitHub clone
  *  and delete only symlinks in their way; with no clone they replace the folder's files, so files the source deleted are gone here too;
  *  dependencies, build output and `.cloudroom` stay. */
-async function applyForkCode(client: CloudroomClient, workspace: string, id: string, code: Code, stop?: AbortSignal): Promise<void> {
+async function applyForkCode(client: CloudroomClient, workspace: string, id: string, code: Code, stop?: AbortSignal): Promise<string | undefined> {
   const files = isFiles(code.data);
   const file = `.cache/cloudroom/${id}.${files ? "tgz" : "bundle"}`;
-  await uploadInParts(client, file, code.data);
+  let data = code.data;
+  await uploadInParts(client, file, data);
   if (files) {
     const skipped = [...SKIPPED, ".cloudroom"].map(quote).join(" ");
     // On a GitHub clone, the source's .env files arrive untracked, so a commit that adds one is refused (#2824).
     await vm(client, `mkdir -p ${quote(workspace)} && cd ${quote(workspace)} && python3 -I -c ${quote(PRUNE)} . ~/${file} ${skipped} && tar -xzf ~/${file}; code=$?; rm -f ~/${file}; [ $code = 0 ] && git ls-files -z --others --exclude-standard 2>/dev/null | ${guard(workspace)}; exit $code`, AbortSignal.timeout(PIECE_TIMEOUT));
-    return;
+    return undefined;
   }
   // Past the copy deadline, `files wait` said failed and the agent may have committed: no reset (#2023).
   const land = () => stop?.aborted ? Promise.reject(new Error("The copy deadline passed, so it was not reset")) : client.runOnVm({
@@ -969,11 +990,13 @@ async function applyForkCode(client: CloudroomClient, workspace: string, id: str
   }, AbortSignal.timeout(PIECE_TIMEOUT));
   let result = await land();
   if (result.code === MISSING_HISTORY && code.full) {
-    await uploadInParts(client, file, await code.full());
+    data = await code.full();
+    await uploadInParts(client, file, data);
     result = await land();
   }
   if (result.code !== 0 || result.truncated)
     throw new Error(Buffer.from(result.stderr, "hex").toString().trim() || (result.code === MISSING_HISTORY ? "It needs Git history this sandbox could not fetch" : `Cloud command failed (${result.code})`));
+  return bundleHead(data, code.ref);
 }
 
 const guard = (workspace: string) => `bash -c ${quote(ENV_GUARD)} guard ${quote(workspace)}`;

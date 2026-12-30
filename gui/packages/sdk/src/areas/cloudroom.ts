@@ -69,8 +69,10 @@ export interface CloudroomStatus {
   cloudPaused?: boolean;
   /** The account's plan (free, pro, super, ultra) from the website's mode check; null while billing is off or unknown. */
   plan?: string | null;
-  /** The unpaid plan while the account is temporarily on Free. Older servers omit this. */
+  /** The plan whose renewal payment failed. Older servers omit this. */
   failedRenewal?: "pro" | "super" | "ultra" | "business" | "subscription" | null;
+  /** That plan stays on until then. Null once the account is temporarily on Free. Older servers omit this. */
+  graceUntil?: string | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
   planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
@@ -345,6 +347,8 @@ export interface CloudAutomation {
   prompt: string;
   cron: string | null;
   timezone: string;
+  /** Moves with the user's time zone. Only the Loops plugin knows, on the computer that set it (`timezone: "mine"`). */
+  my_time?: true;
   run_at: string | null;
   enabled: boolean;
   next_run_at: string | null;
@@ -911,6 +915,10 @@ export interface ThreadSite {
 export interface HostedSite {
   slug: string;
   url: string;
+  target?: "r2" | "metal";
+  tier?: string;
+  sleepMinutes?: number;
+  runtime?: string;
   visibility: "public" | "private";
   status: "active" | "grace" | "paused" | "killed";
   /** 0 until its first upload finishes. */
@@ -926,6 +934,8 @@ export interface ThreadPublish {
   error: { code: string; message: string; output?: string; folder?: string } | null;
   /** `local`: it calls a server on the user's computer, which its visitors can't reach. `folder`: where it comes from, the `file:` address of one HTML file. */
   site: Pick<HostedSite, "slug" | "url" | "visibility" | "status"> & { updatedAt: number; local: boolean; folder?: string | null } | null;
+  /** How many sites this computer's threads have online. */
+  sites: number;
   /** A message was sent since the site's code, so an update may be due. */
   behind: boolean;
   /** What the card's form starts with: what the running or failed publish was asked for, else an address to offer. */

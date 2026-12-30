@@ -1,6 +1,6 @@
 import { and, desc, eq, exists, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
-import type { ProjectCopyProgress, TeleportLocalStep } from "@cloudroom/domain";
+import { reasoningLevelSchema, type ProjectCopyProgress, type TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
 import { noteTurnFailed, type CloudFailure } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, notePlanLimit, notePlanLimitEnded, notePlanLimitStatus } from "../system/plan-limit-telemetry.js";
@@ -113,9 +113,23 @@ export function listThreadTransferProgress(db: DbQueryConnection, threadIds: rea
 /** The model and effort each of these Cloud threads runs with. */
 export function cloudExecutions(db: DbQueryConnection, threadIds: readonly string[]): Map<string, { model: string; reasoningLevel: string }> {
   const result = new Map<string, { model: string; reasoningLevel: string }>();
+  // Match CloudQueue.currentReasoning without loading each thread's prompt history.
+  const latestEffort = db.select({ effort: sql`json_extract(${cloudroomCommands.input}, '$.reasoning')` }).from(cloudroomCommands)
+    .where(and(
+      eq(cloudroomCommands.threadId, cloudroomThreads.threadId),
+      eq(cloudroomCommands.command, "prompt"),
+      sql`case when json_valid(${cloudroomCommands.input}) then json_extract(${cloudroomCommands.input}, '$.teleport_handoff') is not true end`,
+    ))
+    .orderBy(desc(cloudroomCommands.createdAt), desc(cloudroomCommands.id)).limit(1);
   for (let offset = 0; offset < threadIds.length; offset += TRANSFER_PROGRESS_BATCH_SIZE) {
-    for (const { threadId, ...run } of db.select({ threadId: cloudroomThreads.threadId, model: cloudroomThreads.model, reasoningLevel: cloudroomThreads.reasoning }).from(cloudroomThreads)
-      .where(inArray(cloudroomThreads.threadId, threadIds.slice(offset, offset + TRANSFER_PROGRESS_BATCH_SIZE))).all()) result.set(threadId, run);
+    const rows = db.select({
+      threadId: cloudroomThreads.threadId, model: cloudroomThreads.model, reasoning: cloudroomThreads.reasoning, effort: sql`${latestEffort}`,
+    }).from(cloudroomThreads)
+      .where(inArray(cloudroomThreads.threadId, threadIds.slice(offset, offset + TRANSFER_PROGRESS_BATCH_SIZE))).all();
+    for (const { threadId, model, reasoning, effort } of rows) {
+      const reasoningLevel = typeof effort === "string" && reasoningLevelSchema.safeParse(effort).success ? effort : reasoning;
+      result.set(threadId, { model, reasoningLevel });
+    }
   }
   return result;
 }
@@ -175,7 +189,7 @@ export function openBindings(db: DbQueryConnection) {
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: hasWork,
+    sending: hasWork, cursor: cloudroomThreads.cursor, accountId: cloudroomThreads.accountId,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(isNull(threads.archivedAt), isNull(threads.deletedAt))).all();
 }
@@ -200,7 +214,7 @@ export function openBinding(db: DbQueryConnection, threadId: string): OpenBindin
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: hasWork,
+    sending: hasWork, cursor: cloudroomThreads.cursor, accountId: cloudroomThreads.accountId,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(eq(cloudroomThreads.threadId, threadId), isNull(threads.archivedAt), isNull(threads.deletedAt))).get() ?? null;
 }
@@ -245,6 +259,81 @@ export function saveBinding(db: DbQueryConnection, threadId: string, values: Par
 
 export function commands(db: DbQueryConnection, threadId: string, state?: Command["state"]): Command[] {
   return db.select().from(cloudroomCommands).where(and(eq(cloudroomCommands.threadId, threadId), state === undefined ? undefined : eq(cloudroomCommands.state, state))).orderBy(cloudroomCommands.createdAt, cloudroomCommands.id).all();
+}
+
+const ended = (state: string) =>
+  ["completed", "cancelled", "interrupted"].includes(state);
+
+/** These threads' work: messages, restores, clears and the like. Picks and stops aren't. One indexed read. */
+function work(db: DbQueryConnection, threadIds: string[]) {
+  return db
+    .select({
+      threadId: cloudroomCommands.threadId,
+      id: cloudroomCommands.id,
+      command: cloudroomCommands.command,
+      state: cloudroomCommands.state,
+    })
+    .from(cloudroomCommands)
+    .where(inArray(cloudroomCommands.threadId, threadIds))
+    .all()
+    .filter((row) =>
+      /^(prompt|steer|edit|rewind|resume|compact|clear|goal|unarchive_session)$/.test(
+        row.command,
+      ),
+    );
+}
+
+/** Of these threads, the ones an app used or with work still to show (#4560): work or a restore saved by an app's ID
+ *  (`app_` or a UUID, Core's `user_request`), or work of any origin that is still on its way or ended other than
+ *  completed, cancelled or stopped (failed, unknown, …). `dated` (`endedWork`) came before Core's archive, so it doesn't
+ *  count. One indexed read. */
+export function used(
+  db: DbQueryConnection,
+  threadIds: string[],
+  dated = new Set<string>(),
+): string[] {
+  return work(db, threadIds)
+    .filter(
+      (row) =>
+        !(dated.has(row.id) && ended(row.state)) &&
+        (/^(app_|[0-9a-f-]{8}-[0-9a-f-]{27}$)/i.test(row.id) ||
+          !ended(row.state)),
+    )
+    .map((row) => row.threadId);
+}
+
+/** These threads' ended work, as `[id, thread]` (#4560). Ended before Core's list is asked for, it's in that list, which
+ *  drops `archived_since` for the user's work after the archive. One indexed read. */
+export function endedWork(
+  db: DbQueryConnection,
+  threadIds: string[],
+): [string, string][] {
+  return work(db, threadIds)
+    .filter((row) => ended(row.state))
+    .map((row) => [row.id, row.threadId]);
+}
+
+/** The open threads under these, one per entry: children, and side chats shown with them (#4560). One read. */
+export function openUnder(db: DbQueryConnection, ids: string[]): string[] {
+  return db
+    .select({ parent: threads.parentThreadId, source: threads.sourceThreadId })
+    .from(threads)
+    .where(
+      and(
+        isNull(threads.archivedAt),
+        isNull(threads.deletedAt),
+        or(
+          inArray(threads.parentThreadId, ids),
+          and(
+            inArray(threads.sourceThreadId, ids),
+            eq(threads.visibility, "hidden"),
+            isNull(threads.parentThreadId),
+          ),
+        ),
+      ),
+    )
+    .all()
+    .map((row) => row.parent ?? row.source!);
 }
 
 export function queuedPrompts(db: DbQueryConnection, threadId: string, all = commands(db, threadId)): Command[] {

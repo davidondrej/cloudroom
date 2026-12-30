@@ -1,3 +1,4 @@
+import { defuse } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { listEnabledWebhookAutomations, type Db } from "./data.js";
 import { errorMessage } from "./run.js";
@@ -21,7 +22,7 @@ export function formatEvents(events: readonly HookEvent[]): string {
   return events
     .map(
       (event) =>
-        `--- webhook ${event.received_at}${event.kind ? ` · ${event.kind}` : ""}\n${event.body.replace(/<\/?webhook_events/gi, "<_webhook_events")}`,
+        `--- webhook ${event.received_at}${event.kind ? ` · ${event.kind}` : ""}\n${defuse("webhook_events", event.body)}`,
     )
     .join("\n");
 }

@@ -305,6 +305,78 @@ describe("plugin agent contributions reach thread runtime config", () => {
     }
   });
 
+  // Any Accounts failure, not only a timeout, stops a turn that needs the saved login (#1190).
+  it("rejects a turn when Accounts fails supplying a login the turn needs", async () => {
+    const rootDir = await writePlugin(pluginsDir, {
+      name: "room-plugin-accounts",
+      serverSource: `
+        export default function plugin(room) {
+          for (const id of ["claude-code", "codex"]) {
+            room.providers.experimental_contributeEnv(id, (context) => {
+              context.onLoginCheck?.(() => id === "claude-code");
+              throw new Error("accounts broke");
+            });
+          }
+        }
+      `,
+    });
+    const service = createPluginService({
+      ...harness.deps,
+      appVersion: "0.9.0",
+      dataDir: pluginsDir,
+      bundledPlugins: [
+        {
+          name: "accounts",
+          pluginId: "accounts",
+          rootDir,
+          autoInstall: true,
+          defaultEnabled: true,
+        },
+      ],
+    });
+    try {
+      await service.start();
+      const resolve = (
+        providerId: string,
+        context: { threadId?: string } = { threadId: "t" },
+      ) =>
+        service.resolveProviderEnv({
+          providerId,
+          context: { ...context, hostId: "h" },
+        });
+      await expect(resolve("claude-code")).rejects.toMatchObject({
+        status: 409,
+        body: {
+          code: "provider_login_error",
+          message: expect.stringContaining("Could not prepare"),
+        },
+      });
+      await expect(resolve("codex")).resolves.toEqual({ entries: [] });
+      await expect(resolve("claude-code", {})).resolves.toEqual({
+        entries: [],
+      });
+      // A message joining a running turn keeps the login that turn began on (#1190).
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const running = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "active",
+      });
+      await expect(
+        resolve("claude-code", { threadId: running.id }),
+      ).resolves.toEqual({ entries: [] });
+    } finally {
+      await service.stop();
+    }
+  });
+
   // After a restart, a turn's env can be asked for while Accounts still loads (#1190).
   it("a turn's env waits for plugins still loading at startup", async () => {
     const db = createConnection(":memory:");

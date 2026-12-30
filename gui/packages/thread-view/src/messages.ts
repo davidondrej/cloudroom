@@ -120,6 +120,9 @@ export const CORE_LOGIN_REJECTED = "login was rejected (not Cloudroom's).";
 /** Claude/Codex plan-limit text when an older Core or saved history missed the wrapper ("You've hit your Fable limit · resets …"). */
 const PROVIDER_PLAN_LIMIT_RE =
   /\bYou['’]ve (?:hit|reached) your (?:\S+\s+){0,4}limit\b/iu;
+// Claude can report a safeguard refusal as a plain Cloud error or a Local HTTP 400.
+const CLAUDE_REFUSAL_RE =
+  /\bsafeguards?\s+(?:flagged|blocked|rejected)\s+(?:this|your|the)\s+(?:message|request|prompt)\b|\b(?:API Error:\s*(?:400\s+)?|Details:\s*)`?\[cyber\]/iu;
 const CODEX_POLICY_CODES = new Set([
   "cyberPolicy",
   "misalignmentPolicyViolation",
@@ -472,7 +475,16 @@ export function buildErrorRow(
       // The wording fallback is only for unclassified errors: an overload saying "requests per minute limit" is no plan limit.
       ((!providerErrorInfo || providerErrorInfo.category === "unknown") &&
         PROVIDER_PLAN_LIMIT_RE.test(combinedText)));
-  const refusal = !isReconnect && providerErrorInfo?.category === "policy";
+  const category = providerErrorInfo?.category ?? "unknown";
+  const claudeRefusal =
+    !isReconnect && !planLimit && !creditsTitle &&
+    (category === "unknown" || category === "bad-request") &&
+    CLAUDE_REFUSAL_RE.test(combinedText);
+  const refusal = claudeRefusal || (!isReconnect && category === "policy");
+  if (claudeRefusal) {
+    title = ERROR_CATEGORY_TITLES.policy;
+    detail = rawDetail ?? rawMessage;
+  }
   const code = event.type === "provider/error" ? providerErrorInfo?.providerCode : event.code;
   if (!isReconnect && !planLimit && !refusal && !creditsTitle &&
       (code === "model_not_found" || code === "modelNotFound" || code === "model_rejected" || code === "invalid_model")) {
@@ -1040,8 +1052,8 @@ export function parseOperationEvent(
         };
       }
       // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
-      // A crash notice appends the raw error (paths, stderr), so it shows fixed text; declined, expired, and other
-      // notices are fixed server text and show as written. Raw details stay in the server log.
+      // Older versions' crash notice appended the raw error (paths, stderr), so it shows fixed text. The rest is safe
+      // server text and shows as written. Raw details stay in the server log.
       const failedTeleportLocal =
         event.operation === THREAD_TELEPORT_LOCAL_OPERATION &&
         event.status === "failed";

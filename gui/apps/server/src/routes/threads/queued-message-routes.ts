@@ -16,6 +16,7 @@ import {
   assertMachinePromptInputAllowed,
   assertMachineThreadAllowed,
 } from "../../machine-access-guard.js";
+import { getGateAuthKind } from "../../request-context.js";
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
 import { requirePublicThread } from "../../services/lib/entity-lookup.js";
 import { emitPluginMessageCancelled } from "../../services/plugins/plugin-thread-events.js";
@@ -29,6 +30,10 @@ import {
   queuedMessageAwaitingAcknowledgementError,
   sendQueuedMessageNow,
 } from "../../services/threads/queued-messages.js";
+import {
+  AUTOMATION_RUN_HEADER,
+  readAutomationRunIdHeader,
+} from "../../services/threads/repeated-message-guard.js";
 import {
   attachQueuedMessageSenderTitles,
   toListedThreadQueuedMessages,
@@ -85,7 +90,12 @@ export function registerThreadQueuedMessageRoutes(
       projectId: thread.projectId,
       threadId: thread.id,
     });
+    const automationRunId =
+      getGateAuthKind(context) === "machine"
+        ? undefined
+        : readAutomationRunIdHeader(context.req.header(AUTOMATION_RUN_HEADER));
     const created = await createQueuedMessageForThread(deps, {
+      automationRunId,
       payload,
       thread,
     });

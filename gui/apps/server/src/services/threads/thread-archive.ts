@@ -65,9 +65,6 @@ interface ArchiveEnvironmentThreadsArgs {
 interface ArchiveThreadAndChildrenArgs {
   parentThread: Thread;
   includeLive?: boolean;
-  liveThreadIds?: readonly string[];
-  /** Left open, however the cascade reached them, without counting as live for their parents (#3158). */
-  keepThreadIds?: readonly string[];
   /** The website already has the parent archived (an agent's own archive, #237): only its children go out. */
   websiteHasRoot?: boolean;
   /** The parent's own agent asked (`room-cli thread archive --self`). */
@@ -315,8 +312,8 @@ export function listThreadsArchivedWith(
 }
 
 /** A Cloud thread another computer or Core archived: this thread only, no cascade, and nothing goes back (#237). */
-export function archiveFromWebsite(deps: AppDeps, thread: Thread): void {
-  archiveThreadWithLifecycleEffects(deps, { environment: null, thread, fromWebsite: true });
+export function archiveFromWebsite(deps: AppDeps, thread: Thread): Thread | null {
+  return archiveThreadWithLifecycleEffects(deps, { environment: null, thread, fromWebsite: true });
 }
 
 export function archiveThreadAndChildren(
@@ -329,18 +326,17 @@ export function archiveThreadAndChildren(
     : listKeptLiveThreads(
         deps,
         args.parentThread,
-        new Set([
-          ...(args.liveThreadIds ?? []),
-          ...listThreadsAwaitingWake(
+        new Set(
+          listThreadsAwaitingWake(
             deps,
             family.filter((thread) => thread.id !== args.parentThread.id),
           ),
-        ]),
+        ),
       );
   const archivedThreadIds: string[] = [];
 
   // A kept thread keeps its side chats too. Check every target before the first write.
-  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? "") && !args.keepThreadIds?.includes(thread.id));
+  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? ""));
   if (args.checkOwner) {
     for (const thread of targets) {
       if (isCloudThread(thread)) args.checkOwner(binding(deps.db, thread.id)?.accountId);
@@ -393,7 +389,7 @@ function listKeptLiveThreads(
 }
 
 /** Threads a one-time loop will prompt again (`room-cli wake`, `loop create --in/--at`, #3458). Archiving one pauses that
- *  wake (docs/scopes/loops.md), so an agent's archive of a thread above it leaves it open, like a working child. The
+ *  wake (docs/scopes/loops.md), so an archive that leaves working children open leaves it open too. The
  *  Loops plugin keeps them in its own database, only read here. No database yet, or unreadable: none, as before. */
 function listThreadsAwaitingWake(
   deps: Pick<AppDeps, "config" | "logger">,

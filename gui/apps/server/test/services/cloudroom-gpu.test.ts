@@ -180,6 +180,20 @@ it("judges a slow command by its own turn's words, never by older ones", async (
   expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "python main.py", said: "Training the classifier." }]]);
 });
 
+it("offers a GPU for inference in the sandbox but skips the same job on the user's computer", async () => {
+  const { turn, run, end, asked } = await slowThread();
+  turn();
+  const command = "python inference.py --model llama --prompt 'Explain room-cli mac run'";
+  const mac = run(`room-cli mac run "${command}"`);
+  expect(await gpuOffer(app.deps, mac)).toBeNull();
+  expect(await gpuOffer(app.deps, run(`FOO="a b" room-cli local run "${command}"`))).toBeNull();
+  end(mac, 6);
+  const cloud = run(command);
+  expect(await gpuOffer(app.deps, { ...cloud, early: true })).toBeNull();
+  expect(asked).not.toHaveBeenCalled();
+  expect(await gpuOffer(app.deps, cloud)).toMatchObject({ label: "50x faster on a GPU" });
+});
+
 it("judges a background job by its real command, not only by the agent's name for it", async () => {
   const { threadId, turn, say, run, asked } = await slowThread();
   turn(); say("On it."); const job = run("whisper talk.mp3", "Write down the interview");
@@ -222,6 +236,17 @@ it.each(["card", "approved budget"])("stops the GPU and says why when the agent 
   if (card) await click; else await expect(click).rejects.toThrow(problem);
   if (card) await vi.waitFor(() => expect(app.db.select().from(events).where(eq(events.type, "system/error")).all().map((row) => JSON.parse(row.data).detail)).toEqual([problem]));
   expect(calls).toEqual([["start"], ...(card ? ["approve"] : []), ["stop", id]]);
+});
+
+it("does not report the GPU as stopped when stop returns a non-zero exit_code", async () => {
+  const { turn, run, sandboxes } = await slowThread();
+  turn(); const job = run("blender -b a.blend -a"); await gpuOffer(app.deps, job);
+  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ argv }) =>
+    Array.isArray(argv) && argv[0] === "stop"
+      ? { output: "GPUs are briefly unavailable.\n", exit_code: 1 }
+      : { output: "", exit_code: 0, next: { argv: ["wait", id] } });
+  vi.spyOn(cloudroom(app.deps), "control").mockRejectedValue(new Error("offline"));
+  await expect(acceptGpuOffer(app.deps, job)).rejects.toThrow("Your agent couldn't be reached, so the GPU will stop by itself once it sits idle. Send it a message to go on.");
 });
 
 // Production, 2026-12-28: the GPU sold out between the card and the click. The card closed, and nobody heard why.

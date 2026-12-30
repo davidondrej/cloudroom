@@ -61,6 +61,7 @@ import {
 } from "./jev-loop.js";
 import { SecretsPicker } from "./secrets-picker.js";
 import { LOOP_PRIORITY_STYLE, shareLabel } from "./templates-view.js";
+import { MY_TIME } from "./src/limits.js";
 import type { ReviewItemStatus } from "./src/rpc-types.js";
 import type { automationRpcContract } from "./src/rpc.js";
 import type { LoopUsage } from "./src/usage.js";
@@ -211,6 +212,8 @@ function cloudAgentValues(
 export type LoopDialogChanges = {
   prompt?: string;
   cron?: string;
+  /** A zone, or `MY_TIME`. */
+  timezone?: string;
   intervalSeconds?: number;
   agent?: ExperimentalProviderModelPickerValue;
   /** Two or more agents that take turns, one per run; a single one is `agent`. */
@@ -235,6 +238,8 @@ export type LoopDialogLoop = {
   intervalSeconds?: number | null;
   allowIntervals?: boolean;
   timezone: string;
+  /** It moves with the user's time zone. */
+  myTime: boolean;
   webhook: boolean;
   agent: ExperimentalProviderModelPickerValue | null;
   /** Two or more agents that take turns; `agent` is the first. */
@@ -373,6 +378,52 @@ function ReadOnlyValue({ children }: { children: ReactNode }) {
     <span className="flex h-8 min-w-0 items-center gap-1.5 px-2 text-sm text-muted-foreground">
       {children}
     </span>
+  );
+}
+
+const cityOf = (timezone: string) =>
+  timezone.split("/").at(-1)!.replaceAll("_", " ");
+
+/** My time moves with the user. The zone the loop had when its dialog opened stays on offer, to go back. */
+function TimeZoneRow({
+  timezone,
+  myTime,
+  onChange,
+}: {
+  timezone: string;
+  myTime: boolean;
+  onChange: (timezone: string, undo: () => void) => void;
+}) {
+  const [opened] = useState(timezone);
+  const [value, setValue] = useDraft(myTime ? MY_TIME : timezone, Object.is);
+  return (
+    <SettingRow label="Time zone">
+      <Select
+        value={value}
+        onValueChange={(next) => {
+          setValue(next);
+          onChange(next, () => setValue(value));
+        }}
+      >
+        <SelectTrigger aria-label="Time zone" className={QUIET_CONTROL}>
+          <SelectValue>
+            {value !== MY_TIME
+              ? cityOf(value)
+              : myTime
+                ? `My time (${cityOf(timezone)})`
+                : "My time"}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={MY_TIME}>My time</SelectItem>
+          {[...new Set([opened, timezone])].map((zone) => (
+            <SelectItem key={zone} value={zone}>
+              Always {cityOf(zone)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </SettingRow>
   );
 }
 
@@ -606,10 +657,15 @@ function nextRunText(loop: LoopDialogLoop, schedule: string, now: number) {
       big: "Waiting",
       small: `Due ${formatScheduleRunTime(loop.nextRunAt)}: ${loop.waiting}`,
     };
+  // The next run is in the viewer's time, a fixed loop's schedule in its city's.
+  const city =
+    !loop.myTime && /[AP]M/u.test(schedule)
+      ? ` ${cityOf(loop.timezone)} time`
+      : "";
   return {
     label: "Next run",
     big: formatTimeUntil(loop.nextRunAt, now),
-    small: `${formatScheduleRunTime(loop.nextRunAt)} · ${schedule}`,
+    small: `${formatScheduleRunTime(loop.nextRunAt)} · ${schedule}${city}`,
   };
 }
 
@@ -1033,6 +1089,13 @@ export function LoopDialog({
                   </Select>
                 )}
               </SettingRow>
+              {loop.cron === null ? null : (
+                <TimeZoneRow
+                  timezone={loop.timezone}
+                  myTime={loop.myTime}
+                  onChange={(timezone, undo) => apply({ timezone }, undo)}
+                />
+              )}
               <SettingRow label={agents && agents.length > 1 ? "Agents" : "Agent"}>
                 {jev ? (
                   <ReadOnlyValue>
@@ -1418,6 +1481,7 @@ export function CloudLoopDialog({
       prompt: automation.prompt,
       cron: automation.cron,
       timezone: automation.timezone,
+      myTime: automation.my_time === true,
       webhook: isCloudWebhook(automation),
       agent: automation.jev_action ? null : pickerValue(automation.agent),
       ...(cloudAgentValues(automation)
@@ -1505,6 +1569,8 @@ export function CloudLoopDialog({
         }
         if (changes.prompt !== undefined) cloudChanges.prompt = changes.prompt;
         if (changes.cron !== undefined) cloudChanges.cron = changes.cron;
+        if (changes.timezone !== undefined)
+          cloudChanges.timezone = changes.timezone;
         if (changes.secrets !== undefined)
           cloudChanges.secrets = changes.secrets;
         if (changes.allowMac !== undefined)

@@ -1,9 +1,14 @@
+import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { describe, expect, it, vi } from "vitest";
+import { appQueryClient } from "@/lib/net/app-query";
 import { cloudApi } from "./cloud-api";
 import { CloudInteractions } from "./cloud-interactions";
+import { withCloud } from "./cloud-picker";
+import { defuseInstructions } from "@cloudroom/domain";
 import {
   CloudThreadEvents,
   cloudPromptHistory,
+  promptText,
   type CloudRecord,
 } from "./cloud-timeline";
 
@@ -92,6 +97,12 @@ describe("Cloud thread items on the phone", () => {
     const feed = new CloudThreadEvents("thr_test");
     feed.add([{ kind: "computer_switched", data: { text: "Switched to Windows PC" }, sequence: 1, timestamp_ms: 1 }]);
     expect(feed.events.map(({ event }) => event)).toMatchObject([{ type: "system/operation", operation: "computer_switched", message: "Switched to Windows PC" }]);
+  });
+
+  it("hides Cloudroom's own note after a first message, never an agent's words behind its heading", () => {
+    const note = "[Cloud fork]\nThis conversation was forked.";
+    expect(promptText({ text: `Fix it\n\n${note}` })).toBe("Fix it");
+    expect(promptText({ text: defuseInstructions(`Done.\n\n${note}`) })).toBe(`Done.\n\n${note.replace("Cloud fork", "Cloud-fork")}`);
   });
 
   it("builds newest-first prompt history from cloud events and queued prompts", () => {
@@ -215,4 +226,71 @@ describe("Cloud thread items on the phone", () => {
       spy.mockRestore();
     }
   });
+});
+
+// Mac off with no saved list: Opus 5.6 comes first, and Opus 5.5 (1M) stays preselected as on main (#5222).
+it.each([
+  ["nothing is awake", {}],
+  [
+    "Cloud lists its own models",
+    {
+      "claude-code": [{ model: "claude-opus-5-6", reasoning_levels: ["high"] }],
+    },
+  ],
+])("keeps the built-in Claude Code default when %s", async (_case, catalog) => {
+  const models = vi.spyOn(cloudApi, "models").mockResolvedValue(catalog);
+  const connection = vi
+    .spyOn(appQueryClient, "ensureQueryData")
+    .mockRejectedValue(new Error("offline"));
+  try {
+    const computer = {
+      providers: [],
+      models: [],
+      selectedOnlyModels: [],
+      modelLoadError: null,
+    } as unknown as SystemExecutionOptionsResponse;
+    const offered = (await withCloud(computer, "claude-code")).models;
+    expect(offered[0]?.model).toBe("claude-opus-5-6");
+    expect(
+      offered.filter((model) => model.isDefault).map((model) => model.model),
+    ).toEqual(["claude-opus-5-5[1m]"]);
+  } finally {
+    models.mockRestore();
+    connection.mockRestore();
+  }
+});
+
+it("adds newer built-in Claude Code versions to an older list above their family, keeping its default (#5222)", async () => {
+  const models = vi.spyOn(cloudApi, "models").mockResolvedValue({});
+  const connection = vi
+    .spyOn(appQueryClient, "ensureQueryData")
+    .mockRejectedValue(new Error("offline"));
+  try {
+    const row = (model: string, isDefault = false) => ({ model, isDefault });
+    const computer = {
+      providers: [],
+      models: [
+        row("claude-opus-5-5[1m]", true),
+        row("claude-fable-5-2"),
+        row("claude-sonnet-5"),
+        row("opus"),
+      ],
+      selectedOnlyModels: [],
+      modelLoadError: null,
+    } as unknown as SystemExecutionOptionsResponse;
+    const offered = (await withCloud(computer, "claude-code")).models;
+    expect(
+      offered.map(({ model, isDefault }) => (isDefault ? `${model}*` : model)),
+    ).toEqual([
+      "claude-opus-5-6",
+      "claude-opus-5-5[1m]*",
+      "claude-fable-5-2",
+      "claude-sonnet-5-6",
+      "claude-sonnet-5",
+      "opus",
+    ]);
+  } finally {
+    models.mockRestore();
+    connection.mockRestore();
+  }
 });

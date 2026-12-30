@@ -32,16 +32,22 @@ const IGNORED_DIRS: &[&str] = &[
     ".cloudroom",
     ".turbo",
     ".vercel",
+    ".venv",
+    "__pycache__",
+    ".npmrc",
+    ".pypirc",
+    ".ssh",
+    ".aws",
 ];
 const UPLOAD_CONCURRENCY: usize = 6;
 const DEPLOY_HELP: &str = "\
 Usage:
-  room-cli deploy [dir] [--name SLUG] [--public] [--json]
+  room-cli deploy [dir] [--name SLUG] [--public] [--static | --start CMD] [--size 256m|512m|1g|2g|4g] [--sleep MIN | --always-on] [--env-stdin] [--json]
   room-cli deploy list [--json]
-  room-cli deploy public <slug>
-  room-cli deploy private <slug>
+  room-cli deploy public|private <slug>
   room-cli deploy rename <old-slug> <new-slug>
   room-cli deploy delete <slug>
+  room-cli deploy share <slug> [--list | --email EMAIL | --link [--label TEXT] [--hours N] | --revoke ID] [--json]
 ";
 const STORAGE_HELP: &str = "\
 Private files, up to 50 GB each. You pay only for what you store.
@@ -212,7 +218,39 @@ pub(crate) fn collect_files(
     Ok(())
 }
 
-fn resolve_deploy_dir(arg: Option<&str>) -> io::Result<PathBuf> {
+fn looks_like_server(root: &Path) -> bool {
+    if [
+        "server.ts",
+        "server.js",
+        "server.mjs",
+        "app.py",
+        "main.py",
+        "requirements.txt",
+        "pyproject.toml",
+        "next.config.js",
+        "next.config.ts",
+        "next.config.mjs",
+    ]
+    .iter()
+    .any(|f| root.join(f).is_file())
+    {
+        return true;
+    }
+    let Ok(bytes) = fs::read(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    ["next", "express", "fastify", "koa", "hono", "elysia"]
+        .iter()
+        .any(|dep| pkg["dependencies"][*dep].is_string())
+        || pkg["scripts"]["start"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_deploy_dir(arg: Option<&str>, static_only: bool) -> io::Result<PathBuf> {
     if let Some(dir) = arg {
         let path = PathBuf::from(dir);
         if !path.is_dir() {
@@ -222,16 +260,111 @@ fn resolve_deploy_dir(arg: Option<&str>) -> io::Result<PathBuf> {
     }
     for candidate in ["dist", "build", "out"] {
         let path = PathBuf::from(candidate);
+        if path.is_symlink() {
+            return Err(io::Error::other(format!(
+                "{candidate} is a link. Pass the folder to deploy: room-cli deploy <dir>."
+            )));
+        }
         if path.is_dir() {
             return Ok(path);
         }
     }
-    if Path::new("index.html").is_file() {
+    if Path::new("index.html").is_file() || (!static_only && looks_like_server(Path::new("."))) {
         return Ok(PathBuf::from("."));
     }
     Err(io::Error::other(
-        "No build folder found (checked dist/, build/, out/, and ./index.html). Pass a directory: room-cli deploy <dir>.",
+        "No build or app folder found. Pass a directory: room-cli deploy <dir>.",
     ))
+}
+
+async fn pack_source_bundle(root: &Path, rel_paths: &[String]) -> io::Result<(PathBuf, u64)> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let list_path = std::env::temp_dir().join(format!("room-deploy-list-{stamp}.txt"));
+    let bundle_path = std::env::temp_dir().join(format!("room-deploy-{stamp}.tar.gz"));
+    let mut list_bytes = Vec::new();
+    for rel in rel_paths {
+        list_bytes.extend_from_slice(rel.as_bytes());
+        list_bytes.push(0);
+    }
+    fs::write(&list_path, list_bytes)?;
+    let run = tokio::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&bundle_path)
+        .arg("-C")
+        .arg(root)
+        .arg("--null")
+        .arg("-T")
+        .arg(&list_path)
+        .output()
+        .await;
+    let _ = fs::remove_file(&list_path);
+    let out = run?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&bundle_path);
+        return Err(io::Error::other(format!(
+            "Could not pack deploy bundle: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let size = fs::metadata(&bundle_path)?.len();
+    Ok((bundle_path, size))
+}
+
+fn read_runtime_stdin() -> io::Result<Value> {
+    use std::io::{IsTerminal, Read};
+    if io::stdin().is_terminal() {
+        return Err(io::Error::other("Pipe a JSON object to --env-stdin."));
+    }
+    let mut bytes = Vec::new();
+    io::stdin().take(32_769).read_to_end(&mut bytes)?;
+    if bytes.len() > 32_768 {
+        return Err(io::Error::other("Runtime env exceeds 32 KB."));
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| io::Error::other("Expected a JSON object on stdin."))
+}
+
+pub async fn cli_app(args: &[String]) -> io::Result<i32> {
+    const HELP: &str = "\
+Usage:
+  room-cli app status|logs|env|stop|resume|restart|always-on <slug> [--json]
+  room-cli app sleep <slug> <minutes> [--json]
+  room-cli app size <slug> <256m|512m|1g|2g|4g> [--json]";
+    if args.is_empty() || args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    let as_json = args.iter().any(|s| s == "--json");
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|s| *s != "--json")
+        .collect();
+    let body = match words.as_slice() {
+        ["sleep", slug, minutes] => {
+            json!({ "action": "app", "op": "sleep", "slug": slug, "minutes": minutes })
+        }
+        ["size", slug, size] => {
+            json!({ "action": "app", "op": "size", "slug": slug, "size": size })
+        }
+        [
+            op @ ("status" | "logs" | "env" | "stop" | "resume" | "restart" | "always-on"),
+            slug,
+        ] => json!({ "action": "app", "op": op, "slug": slug }),
+        _ => return Err(io::Error::other(HELP)),
+    };
+    let reply = call_hosting(body).await?;
+    if as_json {
+        println!("{reply}");
+    } else {
+        println!("{}", text(&reply, "text")?);
+    }
+    Ok(0)
 }
 
 /// Streams a file to or from R2, so a big video never sits in memory. A dropped or stalled transfer starts over.
@@ -318,25 +451,56 @@ fn print_sites(reply: &Value, as_json: bool) {
 pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
     let mut as_json = false;
     let mut public = false;
+    let mut static_only = false;
+    let mut env_stdin = false;
+    let mut share_list = false;
+    let mut share_link = false;
     let mut slug: Option<String> = None;
+    let mut start: Option<String> = None;
+    let mut size: Option<String> = None;
+    let mut sleep = Value::Null;
+    let mut email: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut hours: Option<String> = None;
+    let mut revoke: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut next = |flag: &str| {
+            rest.next()
+                .cloned()
+                .ok_or_else(|| io::Error::other(format!("Missing value for {flag}")))
+        };
+        match arg.as_str() {
             "-h" | "--help" | "help" if pos.is_empty() => {
                 print!("{DEPLOY_HELP}");
                 return Ok(0);
             }
             "--json" => as_json = true,
             "--public" => public = true,
-            "--name" | "--slug" => {
-                i += 1;
-                slug = Some(
-                    args.get(i)
-                        .ok_or_else(|| io::Error::other("Missing value for --name"))?
-                        .clone(),
-                );
+            "--static" => static_only = true,
+            "--env-stdin" => env_stdin = true,
+            "--list" => share_list = true,
+            "--link" => share_link = true,
+            "--always-on" => {
+                if !sleep.is_null() {
+                    return Err(io::Error::other("Choose either --sleep or --always-on."));
+                }
+                sleep = json!(0);
             }
+            "--sleep" => {
+                if !sleep.is_null() {
+                    return Err(io::Error::other("Choose either --sleep or --always-on."));
+                }
+                sleep = json!(next("--sleep")?);
+            }
+            "--name" | "--slug" => slug = Some(next("--name")?),
+            "--start" => start = Some(next("--start")?),
+            "--size" => size = Some(next("--size")?),
+            "--email" => email = Some(next("--email")?),
+            "--label" => label = Some(next("--label")?),
+            "--hours" => hours = Some(next("--hours")?),
+            "--revoke" => revoke = Some(next("--revoke")?),
             flag if flag.starts_with('-') => {
                 return Err(io::Error::other(format!(
                     "Unknown flag: {flag}\n{DEPLOY_HELP}"
@@ -344,7 +508,6 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
             }
             other => pos.push(other.to_owned()),
         }
-        i += 1;
     }
 
     match pos.first().map(String::as_str) {
@@ -356,6 +519,7 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
         Some(vis @ ("public" | "private")) => {
             let target = pos
                 .get(1)
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| io::Error::other(format!("Usage: room-cli deploy {vis} <slug>")))?;
             let reply = call_hosting(
                 json!({ "action": "set-visibility", "slug": target, "visibility": vis }),
@@ -372,7 +536,10 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
             return Ok(0);
         }
         Some("rename") => {
-            let (Some(old), Some(new)) = (pos.get(1), pos.get(2)) else {
+            let (Some(old), Some(new)) = (
+                pos.get(1).filter(|s| !s.trim().is_empty()),
+                pos.get(2).filter(|s| !s.trim().is_empty()),
+            ) else {
                 return Err(io::Error::other(
                     "Usage: room-cli deploy rename <old-slug> <new-slug>",
                 ));
@@ -392,6 +559,7 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
         Some("delete") => {
             let target = pos
                 .get(1)
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| io::Error::other("Usage: room-cli deploy delete <slug>"))?;
             let reply = call_hosting(json!({ "action": "delete", "slug": target })).await?;
             if as_json {
@@ -401,10 +569,61 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
             }
             return Ok(0);
         }
+        Some("share") => {
+            let target = pos
+                .get(1)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| io::Error::other("Usage: room-cli deploy share <slug> [--list | --email EMAIL | --link | --revoke ID]"))?;
+            let body = if let Some(mail) = email {
+                json!({ "action": "share-email", "slug": target, "email": mail })
+            } else if share_link {
+                json!({ "action": "share-link", "slug": target, "label": label, "hours": hours })
+            } else if let Some(id) = revoke {
+                json!({ "action": "share-revoke", "slug": target, "shareId": id })
+            } else {
+                let _ = share_list;
+                json!({ "action": "share-list", "slug": target })
+            };
+            let reply = call_hosting(body).await?;
+            if as_json {
+                println!("{reply}");
+            } else {
+                println!("{}", text(&reply, "text")?);
+            }
+            return Ok(0);
+        }
         _ => {}
     }
 
-    let root = resolve_deploy_dir(pos.first().map(String::as_str))?;
+    let explicit_server = env_stdin || start.is_some() || size.is_some() || !sleep.is_null();
+    if explicit_server && static_only {
+        return Err(io::Error::other(
+            "Choose --static or full-stack flags, not both.",
+        ));
+    }
+    let runtime = if env_stdin {
+        Some(read_runtime_stdin()?)
+    } else {
+        None
+    };
+    let root = resolve_deploy_dir(
+        pos.first()
+            .map(String::as_str)
+            .or(explicit_server.then_some(".")),
+        static_only,
+    )?;
+    let detected = !explicit_server && !static_only && looks_like_server(&root);
+    if detected && root.join("index.html").is_file() {
+        return Err(io::Error::other(
+            "Found both server files and index.html. Pass --start for a full-stack app or --static for static files.",
+        ));
+    }
+    let target = if explicit_server || detected {
+        "metal"
+    } else {
+        "r2"
+    };
+
     let mut files = Vec::new();
     collect_files(&root, &root, &mut files)?;
     if files.is_empty() {
@@ -413,12 +632,78 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
             root.display()
         )));
     }
+
+    if target == "metal" {
+        let rels: Vec<String> = files.iter().map(|(rel, _, _, _)| rel.clone()).collect();
+        let (bundle_path, bundle_bytes) = pack_source_bundle(&root, &rels).await?;
+        let init_res = call_hosting(json!({
+            "action": "deploy-init", "target": "metal", "slug": slug, "public": public,
+            "bundleBytes": bundle_bytes, "size": size, "sleep": sleep, "start": start
+        }))
+        .await;
+        let init = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&bundle_path);
+                return Err(e);
+            }
+        };
+        let upload_res = put_file(
+            text(&init, "bundleUploadUrl")?,
+            &bundle_path,
+            "application/gzip",
+        )
+        .await;
+        let _ = fs::remove_file(&bundle_path);
+        upload_res?;
+
+        let site_id = text(&init, "siteId")?.to_owned();
+        let deploy_id = text(&init, "deployId")?.to_owned();
+        let base = json!({
+            "action": "deploy-commit", "target": "metal", "siteId": site_id, "deployId": deploy_id,
+            "public": public, "size": size, "sleep": sleep, "start": start
+        });
+        let mut first = base.clone();
+        if let Some(env_val) = runtime {
+            first["runtime"] = env_val;
+        }
+        let mut commit = call_hosting(first).await?;
+        for _ in 0..160 {
+            if commit["pending"] != true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let status = call_hosting(
+                json!({ "action": "deploy-status", "siteId": site_id, "deployId": deploy_id }),
+            )
+            .await?;
+            if status["pending"] != true {
+                let mut fin = base.clone();
+                fin["poll"] = json!(true);
+                commit = call_hosting(fin).await?;
+            }
+        }
+        if commit["pending"] == true {
+            return Err(io::Error::other("Build timed out."));
+        }
+        if as_json {
+            println!("{commit}");
+        } else {
+            println!(
+                "{} ({}, full-stack)",
+                commit["site"]["url"].as_str().unwrap_or(""),
+                commit["site"]["visibility"].as_str().unwrap_or("private"),
+            );
+        }
+        return Ok(0);
+    }
+
     let manifest: Vec<Value> = files
         .iter()
         .map(|(rel, _, size, ct)| json!({ "path": rel, "size": size, "contentType": ct }))
         .collect();
     let init = call_hosting(
-        json!({ "action": "deploy-init", "slug": slug, "public": public, "files": manifest }),
+        json!({ "action": "deploy-init", "target": "r2", "slug": slug, "public": public, "files": manifest }),
     )
     .await?;
     let site_id = init["siteId"]

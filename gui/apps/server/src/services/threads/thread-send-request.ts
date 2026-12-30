@@ -12,12 +12,20 @@ import type {
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
 import { maybeReturnNeverStopBridge } from "./never-stop.js";
+import {
+  clearRepeatedMessageStreaks,
+  reserveRepeatedMessageSend,
+  withRepeatedMessageGuard,
+} from "./repeated-message-guard.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
 import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import { captureUserMessageSentTelemetry, sendThreadMessage } from "./thread-send.js";
 
 interface AcceptThreadSendRequestArgs {
+  automationRunId?: string;
   payload: SendMessageRequest;
+  /** True for replays of already-accepted messages (e.g. Cloud child tells). */
+  skipRepeatGuard?: boolean;
   thread: Thread;
   /** Local only: hears whether the host started a sent message's turn. */
   onStartSettled?: (error: Error | null) => void;
@@ -75,9 +83,25 @@ export async function acceptThreadSendRequest(
   if (returned.returned) {
     args = { ...args, thread: returned.thread, payload: returned.payload };
   }
+  const repeatArgs = {
+    automationRunId: args.automationRunId,
+    fromComposer: args.payload.fromComposer,
+    input: args.payload.input,
+    senderThreadId: args.payload.senderThreadId,
+    threadId: args.thread.id,
+  };
   if (isCloudThread(args.thread)) {
     const sentAt = Date.now();
-    const response = await cloudroom(deps).send(args.thread, args.payload);
+    const response = await cloudroom(deps).send(
+      args.thread,
+      args.payload,
+      args.skipRepeatGuard || args.payload.fromComposer
+        ? undefined
+        : { beforeEnqueue: () => reserveRepeatedMessageSend(deps.db, repeatArgs) },
+    );
+    if (args.payload.fromComposer) {
+      clearRepeatedMessageStreaks(deps.db, args.thread.id);
+    }
     if (!args.payload.senderThreadId && args.payload.input.length > 0) {
       captureUserMessageSentTelemetry(deps, {
         execution: cloudExecution(deps, args.thread.id),
@@ -104,6 +128,9 @@ export async function acceptThreadSendRequest(
       thread: args.thread,
       trigger: "user",
     });
+    if (args.payload.fromComposer) {
+      clearRepeatedMessageStreaks(deps.db, args.thread.id);
+    }
     return { ok: true, delivery: "sent" };
   }
 
@@ -113,24 +140,28 @@ export async function acceptThreadSendRequest(
   };
   // The last attempt's request: a rolled-back one never reaches a turn.
   let requestId: string | undefined;
-  const outcome = await attemptDispatch(deps, {
-    thread: args.thread,
-    payload: args.payload,
-    source: { kind: "inline" },
-    queuePayload: args.payload.fromComposer
-      ? { kind: "inline", fromComposer: true }
-      : { kind: "inline" },
-    pluginSubmission: args.payload.pluginSubmission ?? null,
-    origin: null,
-    originPluginId: null,
-    startedOnBehalfOf: null,
-    trigger: "user",
-    onStartSettled: args.onStartSettled,
-    beforeDispatch: (id) => {
-      requestId = id;
-      args.beforeDispatch?.();
-    },
-  });
+  const dispatch = () =>
+    attemptDispatch(deps, {
+      thread: args.thread,
+      payload: args.payload,
+      source: { kind: "inline" },
+      queuePayload: args.payload.fromComposer
+        ? { kind: "inline", fromComposer: true }
+        : { kind: "inline" },
+      pluginSubmission: args.payload.pluginSubmission ?? null,
+      origin: null,
+      originPluginId: null,
+      startedOnBehalfOf: null,
+      trigger: "user",
+      onStartSettled: args.onStartSettled,
+      beforeDispatch: (id) => {
+        requestId = id;
+        args.beforeDispatch?.();
+      },
+    });
+  const outcome = args.skipRepeatGuard
+    ? await dispatch()
+    : await withRepeatedMessageGuard(deps.db, repeatArgs, dispatch);
   if (outcome.kind === "dispatched") {
     return { ok: true, delivery: "sent", ...(requestId ? { requestId } : {}) };
   }

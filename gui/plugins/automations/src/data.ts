@@ -388,6 +388,11 @@ export const migrations = [
    CREATE INDEX IF NOT EXISTS automations_pause_reason_idx
      ON automations(pause_reason)
      WHERE pause_reason IS NOT NULL;`,
+  // Loops on My time, Local and Cloud, and the zone each last moved to (my-time.ts).
+  `CREATE TABLE my_time_loops (
+     loop_id TEXT PRIMARY KEY,
+     timezone TEXT NOT NULL
+   );`,
 ];
 
 function automationRetryDelayMs(consecutiveFailures: number): number {

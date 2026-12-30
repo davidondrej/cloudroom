@@ -18,11 +18,21 @@ Element.prototype.scrollTo ??= () => {};
 // The desktop app adds this proof to its window's requests and sockets.
 const proven = createCallerProofFetch(globalThis.fetch);
 let broken: RegExp | null = null;
-globalThis.fetch = async (input, init) => {
-  if (broken?.test(String(input))) return Response.json({ message: "Broken on purpose" }, { status: 500 });
+type FetchForward = (url: string, init?: RequestInit) => Promise<Response>;
+let intercept: ((url: string, init: RequestInit | undefined, forward: FetchForward) => Promise<Response | undefined>) | null = null;
+const forwardFetch: FetchForward = (url, init) => {
   const headers = new Headers(init?.headers);
   headers.set("origin", server.serverUrl);
-  return proven(new URL(String(input), server.serverUrl), { ...init, headers });
+  return proven(new URL(url, server.serverUrl), { ...init, headers });
+};
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  if (broken?.test(url)) return Response.json({ message: "Broken on purpose" }, { status: 500 });
+  if (intercept) {
+    const custom = await intercept(url, init, forwardFetch);
+    if (custom) return custom;
+  }
+  return forwardFetch(url, init);
 };
 // Node's fetch only sends Node's own files and forms, not jsdom's.
 Object.assign(globalThis, { Blob, File, FormData: (await new Response(new URLSearchParams()).formData()).constructor });
@@ -95,6 +105,7 @@ function closeWindow() {
 afterEach(() => {
   closeWindow();
   broken = null;
+  intercept = null;
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -189,11 +200,139 @@ describe.each(["main chat", "side chat"])("%s", (place) => {
     await chat.findByText(/^Question answered: staging/);
   });
 
-  // Wrong today, seen on 2026-12-28. The rewrite fixes them.
-  it.todo("stops a message that is still being sent");
-  it.todo("keeps a message queued when Stop follows right after it");
+  it("stops a message that is still being sent", async () => {
+    const id = await startThread();
+    const chat = await openChat(id, place);
+    let sendStarted!: () => void;
+    let releaseSend!: () => void;
+    let secondStopDone!: () => void;
+    let released = false;
+    const sendInFlight = new Promise<void>((resolve) => { sendStarted = resolve; });
+    const sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+    const secondStop = new Promise<void>((resolve) => { secondStopDone = resolve; });
+    intercept = async (url, init, forward) => {
+      if (/\/send$/.test(url) && init?.method === "POST") {
+        sendStarted();
+        await sendGate;
+        return forward(url, init);
+      }
+      if (/\/stop$/.test(url) && init?.method === "POST") {
+        const res = await forward(url, init);
+        if (!released) {
+          released = true;
+          releaseSend();
+        } else {
+          secondStopDone();
+        }
+        return res;
+      }
+      return undefined;
+    };
+    await say(chat, "hold_turn");
+    await sendInFlight;
+    await click(chat, "Stop run");
+    await secondStop;
+    await isIdle(id);
+    expect(chat.queryByText("Response to: hold_turn")).toBeNull();
+  });
+
+  it("keeps a message queued when Stop follows right after it", async () => {
+    const id = await startThread();
+    const chat = await openChat(id, place);
+    await say(chat, "hold_turn");
+    await waitFor(() => expect(agentGot(id)).toHaveLength(2));
+    let queueStarted!: () => void;
+    let releaseQueue!: () => void;
+    let stopFiredWhileQueuing = false;
+    let queueReleased = false;
+    const queueInFlight = new Promise<void>((resolve) => { queueStarted = resolve; });
+    const queueGate = new Promise<void>((resolve) => { releaseQueue = resolve; });
+    intercept = async (url, init) => {
+      if (/\/queued-messages$/.test(url) && init?.method === "POST") {
+        queueStarted();
+        await queueGate;
+        return undefined;
+      }
+      if (/\/stop$/.test(url) && init?.method === "POST" && !queueReleased) {
+        stopFiredWhileQueuing = true;
+      }
+      return undefined;
+    };
+    await say(chat, "queued A");
+    await queueInFlight;
+    await click(chat, "Stop run");
+    await waitFor(() => expect(chat.queryByLabelText("Stop run")).toBeNull());
+    expect(stopFiredWhileQueuing).toBe(false);
+    queueReleased = true;
+    releaseQueue();
+    await isIdle(id);
+    expect(agentGot(id)).toEqual(["hello", "hold_turn"]);
+    await click(chat, "Send queued message 1 now");
+    await chat.findByText("Response to: queued A");
+    expect(agentGot(id)).toEqual(["hello", "hold_turn", "queued A"]);
+  });
 });
-it.todo("gives a Cloud message sent again from a side chat its first request ID, so it can't run twice");
+
+it("gives a Cloud message sent again from a side chat its first request ID, so it can't run twice", async () => {
+  const id = await startThread();
+  const sentRequestIds: string[] = [];
+  let failSend = true;
+  let markCloudLoaded!: () => void;
+  const cloudLoaded = new Promise<void>((resolve) => { markCloudLoaded = resolve; });
+  const markCloud = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(markCloud);
+    if (!value || typeof value !== "object") return value;
+    const record = value as Record<string, unknown>;
+    if (record.id === id) return { ...record, executionTarget: "cloud" };
+    if (record.thread && typeof record.thread === "object") {
+      return { ...record, thread: markCloud(record.thread) };
+    }
+    if (Array.isArray(record.threads)) {
+      return { ...record, threads: record.threads.map(markCloud) };
+    }
+    return value;
+  };
+  intercept = async (url, init, forward) => {
+    if (url.includes(`/cloudroom/threads/${encodeURIComponent(id)}`)) {
+      markCloudLoaded();
+      return Response.json({
+        sessionId: "sess_1",
+        paused: false,
+        model: "fake-model",
+        reasoning: "medium",
+        error: null,
+        awake: true,
+        pendingDelivery: 0,
+      });
+    }
+    if (
+      ((!init?.method || init.method === "GET") && /\/threads(\/|\?|$)/.test(url)) ||
+      (init?.method === "POST" && /\/threads\/[^/]+\/read(?:\?|$)/.test(url))
+    ) {
+      const res = await forward(url, init);
+      if (!res.ok) return res;
+      return Response.json(markCloud(await res.json()), { status: res.status });
+    }
+    if (/\/send$/.test(url) && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body ?? "{}")) as { requestId?: string };
+      if (parsed.requestId) sentRequestIds.push(parsed.requestId);
+      if (failSend) return Response.json({ message: "Broken on purpose" }, { status: 500 });
+    }
+    return undefined;
+  };
+  const chat = await openChat(id, "side chat");
+  await cloudLoaded;
+  await say(chat, "run once");
+  await click(chat, "Restore failed message");
+  failSend = false;
+  await waitFor(() => expect(chat.getByLabelText(BOX).textContent).toBe("run once"));
+  await say(chat, "");
+  await chat.findByText("Response to: run once");
+  expect(sentRequestIds).toHaveLength(2);
+  expect(sentRequestIds[0]).toBeTruthy();
+  expect(sentRequestIds[1]).toBe(sentRequestIds[0]);
+  expect(agentGot(id)).toEqual(["hello", "run once"]);
+});
 
 it("edits a sent message and restarts from there", async () => {
   const id = await startThread();

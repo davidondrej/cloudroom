@@ -49,6 +49,8 @@ export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next"
 // Running copies, by copy key, with their thread.
 const copying = new Map<string, string>();
 export const FAILURE_NOTE = ".cloudroom/project-copy-failed.txt";
+/** What Cloudroom itself puts in a project's `.cloudroom` folder. The rest, like its `AGENTS.md`, is the user's. */
+export const OWN_FILES = [".cloudroom/attachments", ".cloudroom/local-edits", ".cloudroom/teleport", FAILURE_NOTE];
 // Next to the folder: `room-cli files wait` let the agent go ahead, so it may be working in it. The app never removes it (#1970).
 const GAVE_UP = ".cloudroom-files-gave-up";
 // Next to the folder: touched with `copying`, then each minute while this app copies into it, so `room-cli files wait` stops

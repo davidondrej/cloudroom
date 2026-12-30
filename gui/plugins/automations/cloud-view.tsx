@@ -23,6 +23,8 @@ export type CloudAutomation = {
   name: string;
   cron: string | null;
   timezone: string;
+  /** Moves with the user's time zone (src/my-time.ts). */
+  my_time?: true;
   run_at: string | null;
   enabled: boolean;
   next_run_at: string | null;
@@ -63,6 +65,7 @@ export type CloudAutomation = {
 export type CloudAutomationChanges = {
   prompt?: string;
   cron?: string;
+  timezone?: string;
   harness?: string;
   model?: string;
   reasoning?: string;

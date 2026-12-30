@@ -3,19 +3,20 @@ import { readFile } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
 import { cloudroomCommands, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import { isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread } from "@cloudroom/domain";
+import { isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
 import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
 import { appRequestId } from "./cloud-threads.js";
 import { automaticReasoning, cloudOffersTier, cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type Capabilities, type CloudMessageRequest } from "./protocol.js";
+import { startsWork } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
-  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
+  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean; beforeEnqueue?: () => () => void }) => Promise<SendMessageResponse>;
   control: (threadId: string, action: "stop" | "resume", offline?: boolean, sendNow?: string) => Promise<void>;
 }
 
@@ -82,6 +83,29 @@ export class CloudQueue {
     }
     const thread = this.rt.host.getThread(threadId);
     if (!thread || !binding(this.rt.host.db, threadId)) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
+    // Work or a clear for a child its parent's connect closed for Core's archive (#4560), sent on its way before that:
+    // the child opens again here in the same step, with Core's restore saved ahead of it, so it never runs hidden. An
+    // archive since (the user's) has another `archivedAt`.
+    if (
+      thread.archivedAt === this.rt.peek(threadId)?.coreArchive &&
+      !thread.deletedAt &&
+      (action === "clear" ||
+        startsWork({
+          command: action,
+          input: JSON.stringify(input),
+        } as Command))
+    ) {
+      this.rt.sync.local?.unarchive(thread);
+      void this.rt.hooks
+        .restore?.(threadId)
+        .catch((error: unknown) =>
+          this.rt.host.warn(
+            "A reopened Cloud child could not be restored in Cloud",
+            error,
+            { threadId },
+          ),
+        );
+    }
     this.insertCommand(this.rt.host.db, thread, id, action, input, at);
     this.rt.notify(threadId);
   }
@@ -119,10 +143,10 @@ export class CloudQueue {
     return uploaded;
   }
 
-  async queueMessage(thread: Thread, payload: CloudMessageRequest) {
+  async queueMessage(thread: Thread, payload: CloudMessageRequest, options?: { beforeEnqueue?: () => () => void }) {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const id = await this.rt.requestId(thread.id, payload.requestId);
-    await this.hooks.send(thread, { ...payload, requestId: id });
+    await this.hooks.send(thread, { ...payload, requestId: id }, options);
     return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!, thread.providerId);
   }
 
@@ -133,6 +157,17 @@ export class CloudQueue {
     if (!prompts.length) return [];
     const provider = providerId ?? (saved.model.startsWith("uncensored/") ? "uncensored" : "");
     return prompts.map((c) => this.queuedMessage(saved, c, provider));
+  }
+
+  /** The queue for the app, which marks what Cloud may have run while this app was away (docs/scopes/queue.md). The app
+   *  is sure once the thread's live stream has answered, or it has read the history its sleeping sandbox saved. A message
+   *  still on its way to Cloud, or one a Stop holds for the user, always waits. */
+  listed(threadId: string, providerId?: string): ThreadQueuedMessage[] {
+    const queue = this.queue(threadId, providerId), saved = binding(this.rt.host.db, threadId), entry = this.rt.peek(threadId);
+    if (!queue.length || !saved || saved.queuePaused) return queue;
+    const ran = entry?.stream?.ran, sure = ran !== undefined || entry?.historyState === `${saved.sessionId}:${saved.cursor}`;
+    const waits = (id: string) => sure ? !ran?.includes(id) : command(this.rt.host.db, id)?.state === "sending";
+    return queue.map((message) => waits(message.id) ? message : { ...message, mayHaveRun: true });
   }
 
   private queuedMessage(saved: Binding, c: Command, provider: string) {

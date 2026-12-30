@@ -1,5 +1,6 @@
 import { followModel } from "@cloudroom/domain/model-levels";
 import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
+import { MY_TIME } from "./src/limits.js";
 import type { AutomationReadResult, ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
 
 // Ready-made loops (docs/scopes/loops.md, Templates). Live list is served from www.cloudroom.dev/loops/templates.json;
@@ -77,6 +78,7 @@ export interface CloudLoopRow {
   name: string;
   cron: string | null;
   timezone: string;
+  my_time?: boolean;
   priority?: number;
   updated_at?: string;
 }
@@ -99,13 +101,13 @@ export function newCopySettings(
   const copies = [
     ...loops.local.flatMap(loop => "problem" in loop ? [] : [{
       name: loop.name,
-      schedule: loop.trigger.triggerType === "schedule" ? { cron: loop.trigger.cron, timezone: loop.trigger.timezone } : null,
+      schedule: loop.trigger.triggerType === "schedule" ? { cron: loop.trigger.cron, timezone: loop.myTime ? MY_TIME : loop.trigger.timezone } : null,
       priority: loop.priority as number | undefined,
       at: loop.updatedAt,
     }]),
     ...loops.cloud.map(loop => ({
       name: loop.name,
-      schedule: loop.cron ? { cron: loop.cron, timezone: loop.timezone } : null,
+      schedule: loop.cron ? { cron: loop.cron, timezone: loop.my_time ? MY_TIME : loop.timezone } : null,
       priority: loop.priority,
       at: Date.parse(loop.updated_at ?? "") || 0,
     })),
@@ -413,7 +415,9 @@ List this repo's direct dependencies, biggest and least used first. Pick the one
     reasoningLevel: "max",
     tokensPerRun: 980_000,
     prompt: `Side effects review. ${READ_ONLY}
-Fetch the default branch and review the commits that landed in the last 4 hours (\`git fetch\`, then \`git log --since="4 hours ago"\` on the remote default branch). If nothing landed, archive this thread.
+Fetch the remote default branch and review every commit since the last reviewed SHA in the Loop notes (\`git log <last-reviewed-sha>..<remote-tip>\`).
+If that SHA is unavailable, review from the start of the last completed review in the run history. If there is none, cover one full interval of this loop's current schedule (\`room-cli loop list --project "$ROOM_PROJECT_ID"\`).
+After a complete review, put the reviewed tip SHA in your Loop note, even if nothing landed.
 Hunt the unintended side effects of those changes: security holes, usage or billing bypasses, data loss, broken older clients, and edge cases the author missed. Confirm each one in the code.${REPORT}`,
   },
   {

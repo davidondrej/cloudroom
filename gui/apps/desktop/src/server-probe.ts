@@ -141,7 +141,8 @@ async function sleep(args: SleepArgs): Promise<void> {
   });
 }
 
-// Windows retries a refused loopback connect for about 2 s, so a free port can take that long to say so.
+// A free port answers at once: on Windows 10 1709 and later Node turns off the 2 s of retries after a refused loopback
+// connect (0-2 ms on Windows Server 2025). Only a loopback that something blocks takes this long.
 const PORT_CHECK_TIMEOUT_MS = 5_000;
 
 // Busy only when a listener accepted the connect, even one that then stays silent, closes, sends junk or resets

@@ -13,12 +13,14 @@ export function RenewalBanner() {
   // CloudroomAccountPanels already refreshes this on return from billing.
   const { data } = useCloudroomAccount(false);
   if (!data?.account || !data.plan) return null;
-  return <AccountBanner key={data.account.id} plan={data.plan} failed={data.plan === "free" ? data.failedRenewal ?? null : null} />;
+  const until = data.graceUntil ?? null;
+  return <AccountBanner key={data.account.id} plan={data.plan} failed={data.plan === "free" || until ? data.failedRenewal ?? null : null} until={until} />;
 }
 
-function AccountBanner({ plan, failed }: { plan: string; failed: keyof typeof plans | null }) {
+/** `until`: the plan stays on for a few days while its payment is retried. */
+function AccountBanner({ plan, failed, until }: { plan: string; failed: keyof typeof plans | null; until: string | null }) {
   const [previous, setPrevious] = useState(failed);
-  const restored = previous === plan ? previous : null;
+  const restored = !failed && previous === plan ? previous : null;
   // Only a return to the same plan merits a confirmation. Expiry leaves the account on Free.
   if (!restored && failed !== previous) setPrevious(failed);
   useUpgradePromptViewed(failed ? "renewal_banner" : null);
@@ -41,7 +43,9 @@ function AccountBanner({ plan, failed }: { plan: string; failed: keyof typeof pl
         <div className="flex min-w-0 flex-col gap-2 @lg:flex-row @lg:items-center @lg:gap-5">
           <p className="text-[15px] leading-snug">
             <strong className="mr-1 text-[16px] font-semibold">{plans[failed]} payment failed.</strong>{" "}
-            You’re on Free until your payment goes through.
+            {until
+              ? `You keep ${plans[failed]} until ${new Date(until).toLocaleDateString("en-US", { month: "short", day: "numeric" })}, with fewer credits.`
+              : "You’re on Free until your payment goes through."}
           </p>
           {!inNativeApp() && <UpdateCard />}
         </div>

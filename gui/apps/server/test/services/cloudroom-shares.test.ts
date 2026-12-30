@@ -1,11 +1,11 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createThread, ensurePersonalProject, events, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
+import { createThread, deleteThread, ensurePersonalProject, events, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import * as sandboxesMod from "../../src/services/cloudroom/sandboxes.js";
-import { continueShare, scheduleAutoUpdateShare, shareThread, threadShare } from "../../src/services/cloudroom/shares.js";
+import { continueShare, redactSecrets, scheduleAutoUpdateShare, shareThread, stopSharing, stopSharingDeleted, threadShare } from "../../src/services/cloudroom/shares.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { installFakePersonalWorkspaceProvider } from "../helpers/environment-provider.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
@@ -130,4 +130,51 @@ it("auto-updates new shares fail-closed with 30s cooldown, account isolation, an
     expect((await threadShare(harness.deps, thread.id))?.autoUpdate).toBe(false);
     expect((await shareThread(harness.deps, thread.id)).autoUpdate).toBe(false);
   });
+});
+
+// The website stops only the signed-in account's shares, and says so for a thread it has no share of too.
+it("never forgets another account's public link: it stops once that account signs in again", async () => {
+  await withTestHarness(async (harness) => {
+    ensurePersonalProject(harness.db);
+    const thread = createThread(harness.db, harness.deps.hub, { projectId: PERSONAL_PROJECT_ID, providerId: "claude-code", title: "Share test" });
+    await writeFile(join(harness.config.dataDir, "thread-shares.json"), JSON.stringify({
+      [thread.id]: { url: "https://cloudroom.dev/s/AAAAAAAAAAAAAAAAAAAAAA", updatedAt: "2026-12-01T00:00:00.000Z", accountId: "usr_work" },
+    }));
+    let userId = "usr_personal";
+    const live = new Set([`usr_work ${thread.id}`]);
+    const sandboxes = cloudroom(harness.deps).sandboxes;
+    vi.spyOn(sandboxes, "account").mockImplementation(async () => ({ userId }) as never);
+    vi.spyOn(sandboxes, "shares").mockImplementation(async (body) => { live.delete(`${userId} ${String(body.thread)}`); return { share: null }; });
+
+    // The user stops sharing, then deletes the thread, while their other account is signed in.
+    await expect(stopSharing(harness.deps, thread.id)).rejects.toMatchObject({ status: 409, body: { code: "cloudroom_other_account" } });
+    deleteThread(harness.db, harness.deps.hub, thread.id);
+    await stopSharingDeleted(harness.deps);
+    expect(await threadShare(harness.deps, thread.id)).not.toBeNull();
+
+    // Back in the account that shared it, the next delete of any thread stops the link.
+    userId = "usr_work";
+    await stopSharingDeleted(harness.deps);
+    expect([...live]).toEqual([]);
+    expect(await threadShare(harness.deps, thread.id)).toBeNull();
+  });
+});
+
+it("a public link loses every known key and short password, and keeps normal text", () => {
+  // Fakes only, joined here so no scanner takes them for real ones. web/lib/shares.test.ts checks the website's copy.
+  const random = "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY";
+  for (const secret of [
+    `whsec_${random}`, ["sbp", "0123456789abcdef".repeat(3).slice(0, 40)].join("_"), `hf_${random}`, `gsk_${random}`, `vcp_${random}`, `tvly-dev-${random}`, `fc-${"0123456789abcdef".repeat(2)}`,
+    ["ASIA", "2B4D6F8H0J2L4N6P"].join(""), ["123456789", `AA${random}x`].join(":"),
+    `https://hooks.slack.com/services/T012AB3CD/B045EF6GH/${random.slice(0, 24)}`, `https://discord.com/api/webhooks/123456789012345678/${random}${random}abcd`,
+  ]) {
+    const safe = redactSecrets(`It is ${secret} now.`, []);
+    expect(safe).toMatch(/^It is .*\[secret removed\].* now\.$/);
+    expect(safe).not.toContain(secret.slice(-20));
+  }
+  for (const line of ["DB_PASSWORD=hunter2 psql", "password: hunter2", '{"password":"hunter2"}', '{\\"password\\": \\"hunter2\\"}', "PGPASSWORD='hunter2' psql"]) {
+    expect(redactSecrets(line, [])).toBe(line.replace("hunter2", "[secret removed]"));
+  }
+  for (const kept of ["password: string;", "const password = hash2(x);", "export PASSWORD_ALGORITHM=sha256", "echo ${DB_PASSWORD:-dev123}", "PGPASSWORD=$PG_PW1 psql", "password=<pass-1>", "Passwords: 8 or more characters", "commit 9e16411141788c67954bceb753bb64ac1dc7057f",
+    `https://hooks.slack.com/services/T00000000/B00000000/${"X".repeat(24)}`, 'hf_hub_download_v2("model")', "STRIPE_WEBHOOK_SECRET=whsec_xxxxxxxxxxxxxxxxxxxxxxxx"]) expect(redactSecrets(kept, [])).toBe(kept);
 });

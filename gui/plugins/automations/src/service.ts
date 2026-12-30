@@ -38,6 +38,8 @@ import {
 } from "./data.js";
 import { createAutomationId } from "./ids.js";
 import { clearHolds } from "./fallback.js";
+import { MY_TIME } from "./limits.js";
+import { moveMyTime, myTimeZone, onMyTime, setMyTime } from "./my-time.js";
 import {
   providerRoutingForEnvironment,
   requireOfferedModel,
@@ -63,6 +65,7 @@ import {
   type AutomationRunListResponse,
   type AutomationRunRpcResponse,
   type AutomationsOverviewResponse,
+  type AutomationTrigger,
   type ResolvedAutomationRunsInput,
   type ResolvedCreateAutomationInput,
   type ReviewResponse,
@@ -117,6 +120,8 @@ export interface AutomationService {
     models?: OfferedModelsRead | null,
   ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
+  /** Moves the loops on My time to the user's zone now. */
+  moveMyTime(): Promise<void>;
   /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
@@ -332,6 +337,43 @@ function requireCanonicalAutomationForWrite(
   return decoded.automation;
 }
 
+function withMyTimeMark(
+  db: Db,
+  automation: AutomationResponse,
+): AutomationResponse {
+  const { id, trigger } = automation;
+  return trigger.triggerType === "schedule" &&
+    onMyTime(db, id, trigger.timezone)
+    ? { ...automation, myTime: true }
+    : automation;
+}
+
+/** `timezone: "mine"` as the user's zone now. */
+async function resolveTrigger(
+  room: Pick<ServiceApi, "sdk">,
+  trigger: AutomationTrigger,
+): Promise<AutomationTrigger> {
+  return trigger.triggerType === "schedule" && trigger.timezone === MY_TIME
+    ? { ...trigger, timezone: await myTimeZone(room) }
+    : trigger;
+}
+
+/** Remembers whether a loop saved with this schedule follows the user's zone. */
+function followTrigger(
+  db: Db,
+  id: string,
+  asked: AutomationTrigger,
+  saved: AutomationTrigger,
+): void {
+  const follows =
+    asked.triggerType === "schedule" && asked.timezone === MY_TIME;
+  setMyTime(
+    db,
+    id,
+    follows && saved.triggerType === "schedule" ? saved.timezone : null,
+  );
+}
+
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
   db: Db,
@@ -340,9 +382,10 @@ function toStoredAutomationReadResult(
   const decoded = decodeAutomationRow(row);
   if (!("error" in decoded)) {
     const waitingReason = loopWaitingReason(db, row);
-    return waitingReason === undefined
-      ? decoded.automation
-      : { ...decoded.automation, waitingReason };
+    return {
+      ...withMyTimeMark(db, decoded.automation),
+      ...(waitingReason === undefined ? {} : { waitingReason }),
+    };
   }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
@@ -755,7 +798,11 @@ export function createAutomationService(args: {
       );
     },
 
-    async create(payload, models) {
+    async create(asked, models) {
+      const payload = {
+        ...asked,
+        trigger: await resolveTrigger(bb, asked.trigger),
+      };
       const project = await requireProjectAvailable(bb, payload.projectId);
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
@@ -815,6 +862,7 @@ export function createAutomationService(args: {
       const waiting = findWaitingWake(db, input);
       if (waiting) return toAutomationResponse(waiting);
       const created = createAutomation(db, input);
+      followTrigger(db, created.id, asked.trigger, payload.trigger);
       // Its URL is shown only now. A loop that can't get one isn't kept.
       let url: string | undefined;
       if (webhook) {
@@ -831,12 +879,15 @@ export function createAutomationService(args: {
       if (enabled) onScheduleChange?.();
       publishAutomationChange(bb, payload.projectId, "automations-changed");
       return {
-        ...toAutomationResponse(created),
+        ...withMyTimeMark(db, toAutomationResponse(created)),
         ...(url ? { webhookUrl: url } : {}),
       };
     },
 
-    async update(input) {
+    async update(asked) {
+      const input = asked.trigger
+        ? { ...asked, trigger: await resolveTrigger(bb, asked.trigger) }
+        : asked;
       const project = await requireProjectAvailable(bb, input.projectId);
       const current = requireProjectAutomation(db, input);
       const currentAutomation = decodeAutomationRow(current).automation;
@@ -1081,6 +1132,8 @@ export function createAutomationService(args: {
           }),
       });
       if (!updated) throw new Error("Loop not found");
+      if (asked.trigger && input.trigger)
+        followTrigger(db, updated.id, asked.trigger, input.trigger);
       if (
         current.pauseReason === "archived" &&
         updated.targetThreadId !== current.targetThreadId
@@ -1109,7 +1162,15 @@ export function createAutomationService(args: {
       if (updated.enabled && (patch.trigger !== undefined || !current.enabled))
         onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      return withMyTimeMark(db, toAutomationResponse(updated));
+    },
+
+    async moveMyTime() {
+      try {
+        await moveMyTime(bb, db);
+      } finally {
+        onScheduleChange?.();
+      }
     },
 
     async delete(input) {
@@ -1156,7 +1217,7 @@ export function createAutomationService(args: {
       });
       if (!updated) throw new Error("Loop not found");
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      return withMyTimeMark(db, toAutomationResponse(updated));
     },
 
     resume(input) {
@@ -1191,7 +1252,7 @@ export function createAutomationService(args: {
       if (!updated) throw new Error("Loop not found");
       onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      return withMyTimeMark(db, toAutomationResponse(updated));
     },
 
     async run(input) {

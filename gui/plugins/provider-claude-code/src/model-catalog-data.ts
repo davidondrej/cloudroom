@@ -35,6 +35,26 @@ export function claudeModelLabel(id: string, tag?: string): string | null {
     : `${capitalized} ${version}`;
 }
 
+/** `claude-opus-5-6` is ["opus", 5.06]: a family and a version that sorts. Other IDs are null. */
+function claudeModelVersion(id: string): readonly [string, number] | null {
+  const match = CLAUDE_MODEL_ID_PATTERN.exec(id);
+  return match
+    ? [match[1]!, Number(match[2]) + Number(match[3] ?? 0) / 100]
+    : null;
+}
+
+/** Where a Claude version goes in a newest-first list: above the first older one of its family. -1 if none. */
+export function aboveOlderClaude(
+  models: readonly { model: string }[],
+  id: string,
+): number {
+  const found = claudeModelVersion(id);
+  return models.findIndex(({ model }) => {
+    const row = claudeModelVersion(model);
+    return found !== null && row?.[0] === found[0] && row[1] < found[1];
+  });
+}
+
 export const DEFAULT_CLAUDE_CODE_MODEL = "claude-opus-5[1m]";
 
 export const CLAUDE_XHIGH_CAPABLE_REASONING_EFFORT_DATA: readonly ClaudeCodeReasoningEffortData[] =
@@ -59,7 +79,13 @@ type ActiveModelSpec = readonly [
   minimumCliVersion?: string,
 ];
 
+// Newest version of each family first (ADR 20261227-223000). Claude Code names 5.6 without [1m]: it has 1M context.
 const ACTIVE_MODEL_SPECS: readonly ActiveModelSpec[] = [
+  [
+    "claude-opus-5-6",
+    "high",
+    "Opus 5.6 with 1M context for complex long coding sessions",
+  ],
   [
     "claude-opus-5-5[1m]",
     "high",
@@ -91,6 +117,11 @@ const ACTIVE_MODEL_SPECS: readonly ActiveModelSpec[] = [
     "claude-opus-4-7[1m]",
     "medium",
     "Opus 4.7 with 1M context for complex long coding sessions",
+  ],
+  [
+    "claude-sonnet-5-6",
+    "high",
+    "Sonnet 5.6 with 1M context for everyday coding tasks",
   ],
   [
     "claude-sonnet-5",

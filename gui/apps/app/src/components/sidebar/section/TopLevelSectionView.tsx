@@ -128,7 +128,6 @@ function SectionDisclosureToggle({
         onToggleCollapsed();
       }}
       onPointerDown={haltPropagation}
-      onKeyDown={haltPropagation}
     >
       <Icon
         name="ChevronRight"

@@ -1,7 +1,7 @@
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { hermesHome } from "@cloudroom/process-utils";
+import { hermesHome, PI_BRIDGE_SESSIONS_DIR_NAME } from "@cloudroom/process-utils";
 import { z } from "zod";
 
 export const DAYS = 91;
@@ -109,14 +109,21 @@ const SOURCES: { id: string; name: string; times: () => Promise<number[]> }[] =
     {
       id: "pi",
       name: "Pi",
-      times: () =>
-        files(
-          join(
-            env("PI_CODING_AGENT_DIR", join(home, ".pi", "agent")),
-            "sessions",
-          ),
-          (name) => name.endsWith(".jsonl"),
-        ),
+      times: async () => {
+        const roots = [
+          join(home, ".gui-cloudroom", PI_BRIDGE_SESSIONS_DIR_NAME),
+          join(home, ".bb", PI_BRIDGE_SESSIONS_DIR_NAME),
+          join(env("PI_CODING_AGENT_DIR", join(home, ".pi", "agent")), "sessions"),
+        ];
+        // Before the scan starts we can identify copied chats only by filename.
+        const seen = new Set<string>();
+        const keep = (name: string) => {
+          if (!name.endsWith(".jsonl") || seen.has(name)) return false;
+          seen.add(name);
+          return true;
+        };
+        return (await Promise.all(roots.map((root) => files(root, keep)))).flat();
+      },
     },
     {
       id: "acp-opencode",

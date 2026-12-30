@@ -52,6 +52,7 @@ interface RoomAppProcessRuntime {
 interface CreateRoomAppProcessLaunchArgs {
   bridgePath: string;
   env: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   runtime: RoomAppProcessRuntime;
 }
 
@@ -63,6 +64,7 @@ interface RoomAppProcessLaunch {
 
 interface CreateRoomAppProcessEnvArgs {
   env: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   runtimeMode: RoomAppProcessRuntimeMode;
 }
 
@@ -101,7 +103,19 @@ export function createRoomAppProcessEnv(
   args: CreateRoomAppProcessEnvArgs,
 ): NodeJS.ProcessEnv {
   if (args.runtimeMode === "electron-node") {
-    return { ...args.env, ELECTRON_RUN_AS_NODE: "1" };
+    const env: NodeJS.ProcessEnv = { ...args.env, ELECTRON_RUN_AS_NODE: "1" };
+    // Node trusts only its bundled roots. A company VPN or proxy that inspects HTTPS signs with its own root, which
+    // Windows trusts, so also load Windows' store (read at process start). It adds roots, never replaces them.
+    if ((args.platform ?? process.platform) === "win32") {
+      const hasSystemCaEnv = Object.entries(env).some(
+        ([key, value]) =>
+          key.toUpperCase() === "NODE_USE_SYSTEM_CA" && value !== undefined,
+      );
+      if (!hasSystemCaEnv) {
+        env.NODE_USE_SYSTEM_CA = "1";
+      }
+    }
+    return env;
   }
 
   const env = { ...args.env };
@@ -141,6 +155,7 @@ export function createRoomAppProcessLaunch(
 ): RoomAppProcessLaunch {
   const env = createRoomAppProcessEnv({
     env: args.env,
+    platform: args.platform,
     runtimeMode: args.runtime.mode,
   });
   return {

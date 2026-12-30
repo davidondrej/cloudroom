@@ -157,15 +157,34 @@ function getExitCode(error: ExecFileException | undefined): number {
   return 1;
 }
 
-function resolveGitProcessEnv(
+// The personal workspace plugin and its older, environment-based layout (#5649).
+function personalWorkspaceCeiling(cwd: string): string | undefined {
+  const parent = path.dirname(path.resolve(cwd));
+  if (
+    parent.endsWith(
+      path.normalize("/plugins/environment-personal-workspace/host-data/workspaces"),
+    ) ||
+    (path.basename(parent) === "personal-workspaces" &&
+      path.basename(cwd).startsWith("env_"))
+  ) {
+    return parent;
+  }
+  return undefined;
+}
+
+export function resolveGitProcessEnv(
+  cwd: string,
   args: ResolveGitProcessEnvArgs,
 ): NodeJS.ProcessEnv {
+  const ceiling = personalWorkspaceCeiling(cwd);
   return {
     ...sanitizeInheritedChildProcessEnv({
       env: process.env,
       ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
     }),
     ...args.env,
+    // Let Git find a repo created here, never a dotfiles repo above it.
+    ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}),
   };
 }
 
@@ -250,7 +269,7 @@ export async function runGit(
     throw createGitCommandCancelledError(args, options.signal.reason);
   }
   try {
-    let env = resolveGitProcessEnv({
+    let env = resolveGitProcessEnv(options.cwd, {
       env: options.env,
       shellPath: options.shellPath,
     });
@@ -443,6 +462,7 @@ async function describeNonGitPathReason(
     return "Path is not accessible";
   }
   const startDir = await fs.realpath(cwd).catch(() => path.resolve(cwd));
+  const ceiling = personalWorkspaceCeiling(cwd);
   let current = startDir;
   while (true) {
     try {
@@ -460,7 +480,7 @@ async function describeNonGitPathReason(
       }
     }
     const parent = path.dirname(current);
-    if (parent === current) {
+    if (parent === current || ceiling !== undefined) {
       break;
     }
     current = parent;
@@ -852,7 +872,7 @@ async function fetchRemoteBranchesNonInteractively(
   cwd: string,
   options: GitTimeoutOptions,
 ): Promise<FetchRemoteBranchesResult> {
-  let env = resolveGitProcessEnv({
+  let env = resolveGitProcessEnv(cwd, {
     shellPath: options.shellPath,
     env: {
       GIT_TERMINAL_PROMPT: "0",
@@ -1033,7 +1053,7 @@ export async function readGitBlob(
   const args = [...gitSafetyArgs(), "cat-file", "blob", target];
   // A partial clone fetches a missing blob, with no transport program the checkout picks (#3721).
   const { env } = await repoConfigSafety(cwd, {
-    env: resolveGitProcessEnv({ env: undefined, shellPath: options.shellPath }),
+    env: resolveGitProcessEnv(cwd, { env: undefined, shellPath: options.shellPath }),
   });
   try {
     const result = await execFileAsync("git", args, {

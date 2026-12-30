@@ -86,6 +86,8 @@ def codex():
                     continue
                 with path.open("a") as file:
                     file.write(json.dumps({"fixture": "launch", "reasoning": params.get("config", {}).get("model_reasoning_effort")}) + "\n")
+                if params["model"] == "late-rollout":
+                    path.unlink()  # Codex can report the path before writing the first turn.
                 slow_exit = params["model"] == "slow-exit"
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
             elif method == "thread/resume":
@@ -516,6 +518,24 @@ class ReplayTests(unittest.TestCase):
         finally:
             self.service.stop()
             private.chmod(0o700)
+
+    @unittest.skipUnless(sys.platform == "linux", "checks child processes via /proc")
+    def test_idle_codex_waits_for_the_rollout_without_spawning_file_helpers(self):
+        from core_e2e import descendants
+        self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "new", "harness": "codex", "model": "late-rollout"}, 202)
+        session = lambda: self.service.session("cr_new")
+        until(lambda: session()["state"] == "idle", "idle Codex", 10)
+        pid = self.service.process.pid
+        time.sleep(.5)  # Allow the first open attempt.
+        initial = descendants(pid)
+        end = time.monotonic() + 0.8  # Three 250 ms capture ticks.
+        while time.monotonic() < end:
+            self.assertFalse(descendants(pid).keys() - initial.keys(), "idle poll spawned a helper")
+            time.sleep(.01)
+        line = '{"fixture":"late"}\n'
+        Path(session()["native_path"]).write_text(line)
+        until(lambda: session()["native_offset"] == len(line), "late rollout captured", 5)
 
     def test_failed_model_discovery_does_not_block_an_explicit_model(self):
         (self.repo / 'models-fail').write_text('reject')
@@ -1368,6 +1388,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("relay_compact_then", self.status()["receipts"])
         self.assertEqual(self.status()["queue"], [])
         self.assertNotIn("/compact", (self.repo / (self.native + ".requests")).read_text().splitlines())
+
+    def test_queue_list_marks_only_clipped_relay_previews(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("running", "hold")
+        self.wait(lambda: self.status()["state"] == "running", "running turn")
+        path = "/v1/sessions/cr_seed/relay"
+        prefix = "é" * 3999
+        for key, text in [("long", prefix + "xy"), ("exact", prefix + "x")]:
+            self.service.request("POST", path, {"request_id": f"relay_{key}_queue", "action": "tell", "text": text})
+        listed = self.service.request("POST", path, {"request_id": "list", "action": "queue_list"})
+        self.assertEqual([m["text"] for m in listed["queuedMessages"]], [prefix + "…", prefix + "x"])
+        self.assertFalse(listed["truncated"])
 
     def test_a_tell_during_a_stop_waits_paused_once(self):
         # #982: a child's tell while its parent's Stop was landing was refused, so the report was lost.

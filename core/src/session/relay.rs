@@ -207,7 +207,7 @@ pub(super) async fn command(
     caller: &str,
     id: &str,
     action: &str,
-    text: Option<&str>,
+    tell: Option<(&str, &str)>,
     to_parent: bool,
     key: Option<&str>,
 ) -> Result<Json<Value>, Failure> {
@@ -245,7 +245,7 @@ pub(super) async fn command(
             caller,
             id,
             action,
-            text,
+            tell,
             if other { MAYBE_NOTE } else { APP_NOTE },
         );
     };
@@ -258,6 +258,7 @@ pub(super) async fn command(
             random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?
         ),
     };
+    let text = tell.map(|(text, _)| text);
     let body = json!({"action":action,"thread":id,"text":text,"request_id":request,"label":other,"parent":to_parent});
     let failed = start_error(m, caller, id).filter(|_| action != "archive");
     let unlock_session = (!(shared && !up)).then_some(caller);
@@ -303,7 +304,7 @@ pub(super) async fn command(
                 caller,
                 id,
                 action,
-                text,
+                tell,
                 if other { MAYBE_NOTE } else { APP_NOTE },
             );
         }
@@ -434,12 +435,13 @@ fn via_app(
     caller: &str,
     id: &str,
     action: &str,
-    text: Option<&str>,
+    tell: Option<(&str, &str)>,
     note: &str,
 ) -> Result<Json<Value>, Failure> {
     let mut data = json!({"id":id,"action":action});
-    if let Some(text) = text {
+    if let Some((text, mode)) = tell {
         data["text"] = json!(text);
+        data["mode"] = json!(mode);
     }
     let _ = record(m, caller, "child_command", data)?;
     Ok(Json(json!({"id":id,"state":"requested","note":note})))
@@ -527,10 +529,12 @@ pub(super) fn session_queue_json(session: &Session) -> Value {
         let raw = super::prompt::latest(&session.prompts, &session.receipts, id)
             .map(super::prompt::text)
             .unwrap_or_default();
-        let text: String = super::prompt::visible_text(&raw)
-            .chars()
-            .take(4_000)
-            .collect();
+        let visible = super::prompt::visible_text(&raw);
+        let mut text: String = visible.chars().take(4_000).collect();
+        if text.len() < visible.len() {
+            text.pop();
+            text.push('…');
+        }
         let sent = session
             .receipts
             .get(id)
@@ -732,14 +736,14 @@ async fn receive(
         // Like `thread archive --self`: the app archives it whenever it next reads the thread.
         "archive" => {
             retire(&m, &id)?;
-            let kept = archive_under(&m, &id)?;
+            archive_under(&m, &id)?;
             // Even when an older archive is recorded: a restore while the sandbox slept never reached this Core, so
             // only a new record, reported with this wake, archives the thread again (#1634).
             let _ = record(
                 &m,
                 &id,
                 "archive",
-                json!({"archived":true,"kept_live":kept,"wake":m.wake_id()}),
+                json!({"archived":true,"wake":m.wake_id()}),
             )?;
             // Archived, it sends no new reports, but one may be in flight, and an earlier session of this thread (say,
             // before a harness switch) may still send its own: the parent holds the archive against those.
@@ -756,10 +760,7 @@ async fn receive(
                 })
                 .collect();
             drop(local);
-            // The ancestor hears what still works and stayed open: archiving this thread again archives those (#4451).
-            return Ok(Json(
-                json!({"id":id,"state":"archived","late":late,"kept_live":kept}),
-            ));
+            return Ok(Json(json!({"id":id,"state":"archived","late":late})));
         }
         _ => return Err(bad("unknown action")),
     };
@@ -1988,24 +1989,17 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        let answer = command(
-            &m,
-            "own",
-            "parent",
-            "tell",
-            Some("halfway"),
-            true,
-            Some("t1_queue"),
-        )
-        .await
-        .unwrap();
+        let tell = Some(("halfway", "queue"));
+        let answer = command(&m, "own", "parent", "tell", tell, true, Some("t1_queue"))
+            .await
+            .unwrap();
         assert_eq!(
             (answer.0["state"].as_str(), answer.0["note"].as_str()),
             (Some("queued"), Some(FOR_APP_NOTE))
         );
         assert_eq!(told("own").await, [json!({"text":"halfway","queue":true})]);
         for id in ["kid", "side"] {
-            let refused = command(&m, id, "parent", "tell", Some("halfway"), true, None)
+            let refused = command(&m, id, "parent", "tell", tell, true, None)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2057,7 +2051,8 @@ mod tests {
             ("own", false),
             ("kid", false),
         ] {
-            let refused = command(&m, id, "thr_own", "tell", Some("hi"), false, None).await;
+            let message = Some(("hi", "queue"));
+            let refused = command(&m, id, "thr_own", "tell", message, false, None).await;
             let said = refused.unwrap_err().1.0["error"]
                 .as_str()
                 .unwrap()
@@ -2156,14 +2151,22 @@ mod tests {
             .append("main", "unarchive", json!({"user":true}), None)
             .unwrap();
         assert!(next_thread_report(&local).is_none() && !local.sessions["main"].archived);
+        // The list dates only the latest archive, none after a restore (#4560). Work the user sent before it, ended or
+        // copied after it, never undoes it.
+        assert_eq!(local.sessions["main"].archived_since, None);
+        let resume = |state: &str| json!({"request_id":"0b6c9a4e-1111-4222-8333-944455556666","command":"resume","state":state,"input":{}});
         local
+            .append("main", "receipt", resume("accepted"), None)
+            .unwrap();
+        let archived_at = local
             .append(
                 "main",
                 "archive",
                 json!({"archived":true,"self":true,"wake":"w1"}),
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .sequence;
         assert_eq!(
             (archive["kind"].as_str(), archive["wake"].as_str()),
             (Some("archived"), Some("w1"))
@@ -2173,15 +2176,22 @@ mod tests {
         local
             .append("main", "receipt", prompt("auto_0123_1"), None)
             .unwrap();
+        for state in ["completed", "accepted"] {
+            local
+                .append("main", "receipt", resume(state), None)
+                .unwrap();
+        }
         assert!(
             local.sessions["main"]
                 .thread_reports
                 .iter()
                 .any(|r| r["kind"] == "archived")
         );
+        assert_eq!(local.sessions["main"].archived_since, Some(archived_at));
         local
             .append("main", "receipt", prompt("app_0123456789ab_x"), None)
             .unwrap();
+        assert_eq!(local.sessions["main"].archived_since, None);
         drop(local);
         let local = Local::open(&dir).unwrap();
         assert!(local.sessions["main"].thread_reports.is_empty());
@@ -2189,6 +2199,22 @@ mod tests {
             local.sessions["main"].last_app_prompt.as_ref().unwrap()["request_id"],
             "app_0123456789ab_x"
         );
+        // The user's prompt came after the archive, also replayed: no app closes the thread for it. Nor for their
+        // resume, as an app sends with a message after a Stop.
+        assert_eq!(local.sessions["main"].archived_since, None);
+        let mut local = local;
+        local
+            .append(
+                "main",
+                "archive",
+                json!({"archived":true,"user":true}),
+                None,
+            )
+            .unwrap();
+        assert!(local.sessions["main"].archived_since.is_some());
+        let resumed = json!({"request_id":"1b6c9a4e-1111-4222-8333-944455556666","command":"resume","state":"accepted","input":{}});
+        local.append("main", "receipt", resumed, None).unwrap();
+        assert_eq!(local.sessions["main"].archived_since, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

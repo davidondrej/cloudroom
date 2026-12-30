@@ -64,6 +64,8 @@ export function unsupportedGnomeHint(shellVersion: string, metadata: string | nu
   return `Cua's "cua WinRects" helper supports only GNOME Shell ${supported.join(", ")}, and this is GNOME Shell ${major ?? "of unknown version"}, so app windows may be hidden and window capture limited. Don't install or enable it: Cua blocks it on newer GNOME after it crashed desktop sessions.`;
 }
 
+// Since Cua 0.87 the Mac download has no cua-launch-helper, so apps the driver launches inherit this env too (Cua
+// still sets their HOME, PATH and TMPDIR). Never put a secret in it.
 export function driverEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -485,21 +487,12 @@ export async function shotToFile(tool: string, args: Record<string, unknown>, sh
   // metadata_only takes no screenshot, and Cua refuses it with screenshot_out_file. A null one still captures.
   if (!target || (tool === "get_desktop_state" && (args.metadata_only === "display" || args.metadata_only === "pointer")))
     return;
-  // run_steps reads its end read from a final get_window_state or screenshot step too. Ours wins over it.
+  // run_steps reads its end read from a final get_window_state step too. Ours wins over it.
   const read = steps ? endRead(args) : target;
-  // The agent's own file gets every screenshot of this read, run_steps' recovery one too, so none comes inline.
+  // The agent's own file gets every screenshot of this read, so none comes inline.
   if (read.screenshot_out_file) return;
-  if ((scalar(read.include_screenshot) ?? !steps) !== true) {
-    // A file forces a capture, so a read without one stays without one. But after a failed pixel step, run_steps' end
-    // read takes one anyway, inline, at the size given or the platform's default (1568 px with no pixel cap on
-    // Windows): keep its long edge where any image fits in 8 MiB (1366² pixels at 4 bytes).
-    // Cua takes a u32. Rewriting an overflowing string can turn a rejected batch into one that runs.
-    const edge = scalar(read.max_image_dimension);
-    const big = edge === undefined || edge === 0 ||
-      (typeof edge === "number" && Number.isInteger(edge) && edge > 1366 && edge <= 0xffff_ffff);
-    if (steps && big) target.max_image_dimension = 1366;
-    return;
-  }
+  // A file forces a capture, so a read without one stays without one. Since Cua 0.87 a failed step takes none either.
+  if ((scalar(read.include_screenshot) ?? !steps) !== true) return;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   const ext = read.screenshot_format === "jpeg" ? "jpg" : "png";
   target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);

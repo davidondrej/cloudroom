@@ -1204,6 +1204,7 @@ class Teleport {
             model:
               getLastExecutionOptions(this.deps, source.threadId)?.model ??
               state.model,
+            instructionsOnly: true,
           });
           return {
             threadId: source.threadId,

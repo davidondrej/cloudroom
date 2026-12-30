@@ -330,6 +330,8 @@ export async function runProviderCliInstall(
     provider: string;
     actionKind: ProviderCliInstallActionKind;
     automatic?: boolean;
+    /** Asked once an automatic update's turn comes. True skips it. */
+    isBusy?: () => boolean;
     /** Runs once the provider and its bridge check out, before the install waits in the host's queue. */
     onAccepted?: () => void;
   },
@@ -360,6 +362,7 @@ export async function runProviderCliInstall(
       if (
         args.automatic &&
         (args.actionKind !== "update" ||
+          args.isBusy?.() ||
           getNonDestroyedHost(deps.db, args.hostId)?.phase !== "active" ||
           !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider))
       ) {

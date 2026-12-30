@@ -58,6 +58,27 @@ it("keeps a fork's embedded images in its transcript instead of splitting them o
   expect(await readFile(join(root, "data", ".cloudroom-tmp", "teleport", "thr_source", "teleport_one", "thr_source.jsonl"), "utf8")).toContain("[Teleport attachment pending: .cloudroom/teleport/teleport_one/attachment/thr_source-image-0.png.");
 });
 
+it("sizes and captures the current Claude worktree after a round trip, refusing ambiguous copies (#3538)", async () => {
+  const projects = join(root, "claude", "projects");
+  const current = join(projects, state.workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+  const transcript = JSON.stringify({ type: "user", sessionId: nativeId, message: { role: "user", content: "back from Cloud" } }) + "\n";
+  await mkdir(current);
+  await writeFile(join(current, `${nativeId}.jsonl`), transcript);
+  const size = (threadId: string) => captureTeleport({
+    type: "thread.teleport", threadId: "thr_source", transferId: "check", action: "size",
+    workspaceContext: { workspacePath: state.workspace },
+    sessions: [{ threadId, nativeId, harness: "claude-code" }],
+  } as never, options());
+  await expect(size("thr_source")).resolves.toMatchObject({ files: [{ size: Buffer.byteLength(transcript) }] });
+  await capture("roundtrip");
+  expect(Buffer.from((await read("roundtrip", 0)).data, "base64").toString()).toBe(transcript);
+
+  await expect(size("thr_child")).rejects.toThrow("Saved claude-code conversation is unavailable");
+  await rename(current, join(projects, "other"));
+  await expect(size("thr_source")).rejects.toThrow("Saved claude-code conversation is unavailable");
+  await expect(capture("ambiguous")).rejects.toThrow("Saved claude-code conversation is unavailable");
+});
+
 it("captures a read-only file (Windows copies the read-only flag)", async () => {
   const transcript = join(root, "claude", "projects", "workspace", `${nativeId}.jsonl`);
   await chmod(transcript, 0o444);

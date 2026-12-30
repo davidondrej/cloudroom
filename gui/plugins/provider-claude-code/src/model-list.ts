@@ -16,7 +16,7 @@ import {
   cloneReasoningEfforts,
   type ClaudeCodeCatalogEntry,
 } from "./model-catalog.js";
-import { claudeModelLabel } from "./model-catalog-data.js";
+import { aboveOlderClaude, claudeModelLabel } from "./model-catalog-data.js";
 
 type EffortProfile = "xhigh" | "sonnet" | "haiku";
 
@@ -256,7 +256,13 @@ export function buildClaudeCodeModels(
     const resolvedId = item.resolvedModel ?? item.value;
     if (includedIds.has(resolvedId)) continue;
     includedIds.add(resolvedId);
-    activeModels.push(materializeDiscoveredEntry(item));
+    // A version the catalog lacks goes above the older ones of its family (ADR 20261227-223000); others go last.
+    const older = aboveOlderClaude(activeModels, resolvedId);
+    activeModels.splice(
+      older < 0 ? activeModels.length : older,
+      0,
+      materializeDiscoveredEntry(item),
+    );
   }
 
   const discoveredIds = new Set<string>();

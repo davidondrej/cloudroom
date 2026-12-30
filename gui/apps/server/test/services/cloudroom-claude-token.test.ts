@@ -12,6 +12,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   cancelClaudeToken,
   connectClaude,
+  hasLocalClaudeToken,
   runDaemonSetupToken,
   submitClaudeTokenCode,
   withClaudeTokenRun,
@@ -223,10 +224,63 @@ exec sleep 30
         },
         { timeout: 3_000 },
       );
-      expect(cancelClaudeToken()).toBe(true);
+      expect(cancelClaudeToken("wrong-id")).toBe(false);
+      expect(hasLocalClaudeToken()).toBe(true);
+      expect(cancelClaudeToken("req-cancel")).toBe(true);
+      expect(hasLocalClaudeToken()).toBe(false);
       await vi.waitFor(() => expect(isPidAlive(helperPid)).toBe(false), {
         timeout: 3_000,
       });
+    } finally {
+      cancelClaudeToken();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+unixIt(
+  "cancelClaudeToken does not cancel a setup-token run once saving starts",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-token-saving-"));
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    const token = `sk-ant-oat01-${"Ab3_-x".repeat(16)}BB`;
+    writeFileSync(
+      join(bin, "claude"),
+      `#!/bin/sh
+"$BROWSER" "${LINK}"
+IFS= read -r pasted
+echo "${token} "
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH ?? ""}`);
+    let releaseSave!: () => void;
+    let saveStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      saveStarted = resolve;
+    });
+    const save = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseSave = resolve;
+          saveStarted();
+        }),
+    );
+    const deps = {
+      config: { dataDir: dir },
+      logger: { warn: vi.fn() },
+    } as unknown as AppDeps;
+    try {
+      await connectClaude("req-saving", save, deps);
+      const submit = submitClaudeTokenCode("CODE_1");
+      await startedPromise;
+      expect(cancelClaudeToken("req-saving")).toBe(false);
+      expect(hasLocalClaudeToken()).toBe(true);
+      releaseSave();
+      await submit;
+      expect(save).toHaveBeenCalledWith(token);
+      expect(withClaudeTokenRun(baseStatus)).toEqual(baseStatus);
     } finally {
       cancelClaudeToken();
       rmSync(dir, { recursive: true, force: true });

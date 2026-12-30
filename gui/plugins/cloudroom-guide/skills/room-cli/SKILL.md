@@ -44,7 +44,7 @@ Side chats are hidden forks, not children: `--parent-thread` never finds them. `
 room-cli thread spawn --parent-self --prompt "Task A"   # once per task
 # End your turn to wait for free — Cloudroom wakes you when children finish
 room-cli thread output CHILD
-room-cli thread archive CHILD_A CHILD_B
+room-cli thread archive CHILD_A CHILD_B   # also stops and archives every thread under them
 ```
 
 Use `room-cli thread wait --children` only if you must block inside one turn (it times out after 9 minutes, or 100 seconds in Cloud, with exit 2).

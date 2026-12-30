@@ -1,6 +1,17 @@
 import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
+import {
+  CALLER_TOKEN_HEADER,
+  canReadServerKey,
+  createServerProofFetch,
+  isLocalCallerProofTarget,
+  LOOP_GRANT_HEADER,
+  SERVER_CALLER_PROOF_PATH,
+  SERVER_READ_PROOF_PATH,
+} from "./caller-proof.js";
+import { resolveConfiguredDataDir, resolveProdDataDir } from "./runtime.js";
 import { isProcessRunning } from "./verified-process-stop.js";
 
 const ROOM_APP_RUNTIME_FILE_NAME = "room-runtime.json";
@@ -13,6 +24,8 @@ const roomAppRuntimeFileSchema = z.object({
   serverUrl: z.string().min(1),
   startedAt: z.string().min(1),
   version: z.string().min(1),
+  // This app's server signs every reply (#4456). Older apps leave it out, and older readers ignore it.
+  signsReplies: z.literal(true).optional(),
 });
 
 export type RoomAppRuntimeFile = z.infer<typeof roomAppRuntimeFileSchema>;
@@ -54,6 +67,7 @@ export async function writeRoomAppRuntimeFile(
     startedAt: args.startedAt,
     surface: args.surface,
     version: args.version,
+    signsReplies: true,
   };
   await makeDataDirOwnerOnly(args.dataDir);
   await writeFile(
@@ -117,11 +131,107 @@ export async function readRoomAppRuntimeFile(
     }
 
     try {
-      const parsed = roomAppRuntimeFileSchema.safeParse(JSON.parse(rawContents));
+      const parsed = roomAppRuntimeFileSchema.safeParse(
+        JSON.parse(rawContents),
+      );
       if (parsed.success) return parsed.data;
     } catch {
       continue;
     }
   }
   return null;
+}
+
+/**
+ * The data folder of the running Cloudroom app whose server is `serverUrl`, when this caller shares it (#4456): the
+ * folder's record names that server and says it signs its replies, its app still runs, and this caller can read the
+ * server's key. Null for anything else (an app from before signing, a joined or tunneled machine, a sandbox that hides
+ * the key, the app stopped), which stays as it was.
+ */
+async function sharedServerDataDir(
+  serverUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = homedir(),
+): Promise<string | null> {
+  if (!isLocalCallerProofTarget(serverUrl)) return null;
+  try {
+    const dataDir = resolveConfiguredDataDir({
+      defaultDataDir: resolveProdDataDir({ homeDir }),
+      env,
+      homeDir,
+    });
+    const record = await readRoomAppRuntimeFile(dataDir);
+    return record?.signsReplies === true &&
+      new URL(record.serverUrl).host === new URL(serverUrl).host &&
+      isProcessRunning(record.pid) &&
+      canReadServerKey(dataDir)
+      ? dataDir
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `fetchImpl` room-cli opts into for its own requests (#4456); the SDK doesn't use it. For a server in this caller's
+ * data folder (sharedServerDataDir), every reply must prove it is that app (createServerProofFetch), so no caller-proof
+ * file is written for another program on its port. A request with a body or auth header also needs a fresh proven reply
+ * first: a caller-proof exchange grants one-shot credit for the immediate next request, else a proven GET /health goes
+ * before it so a restart or reconnect can't expose data to a replacement listener. Other servers are reached as before.
+ */
+export function createSharedServerProofFetch(
+  fetchImpl: typeof fetch,
+  env: NodeJS.ProcessEnv = process.env,
+): typeof fetch {
+  const checkedFetches = new Map<string, Promise<typeof fetch | null>>();
+  // One-shot proof credit earned by a proven caller-proof exchange for the immediate next request.
+  const proofCredits = new Set<string>();
+  const wrapped = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const url = URL.parse(input instanceof Request ? input.url : String(input));
+    if (url === null || !isLocalCallerProofTarget(url.origin)) {
+      return fetchImpl(input, init);
+    }
+    const { origin } = url;
+    let pending = checkedFetches.get(origin);
+    if (pending === undefined) {
+      pending = sharedServerDataDir(origin, env).then((dataDir) =>
+        dataDir === null
+          ? null
+          : createServerProofFetch(() => dataDir, fetchImpl),
+      );
+      checkedFetches.set(origin, pending);
+    }
+    const checked = await pending;
+    if (checked === null) return fetchImpl(input, init);
+    const isProofStart =
+      url.pathname === SERVER_CALLER_PROOF_PATH ||
+      url.pathname === SERVER_READ_PROOF_PATH;
+    const isProofPath = url.pathname.startsWith(SERVER_CALLER_PROOF_PATH);
+    // Match createServerProofFetch: merge Request headers with init.headers so
+    // no credential header on either side goes out before the server proves itself.
+    const headers = new Headers(
+      input instanceof Request ? input.headers : undefined,
+    );
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    const sendsContent =
+      (init?.body ?? (input instanceof Request ? input.body : null)) != null ||
+      headers.has(CALLER_TOKEN_HEADER) ||
+      headers.has(LOOP_GRANT_HEADER) ||
+      headers.has("authorization");
+    if (sendsContent && !isProofStart && !proofCredits.delete(origin)) {
+      const signal =
+        init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      const health = await checked(new URL("/health", origin), { signal });
+      await health.body?.cancel().catch(() => {});
+    }
+    const response = await checked(input, init);
+    if (isProofPath) proofCredits.add(origin);
+    return response;
+  };
+  return wrapped as typeof fetch;
 }

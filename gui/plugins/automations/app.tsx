@@ -54,6 +54,7 @@ import {
 import { PERSONAL_PROJECT_ID } from "./lib/format-schedule";
 import { loopsChanged, PausedLoopsLabel, useCloudLoginFixed, usePlanLoopsChanged } from "./paused-notice";
 import { ScanCard } from "./scan-card";
+import { MY_TIME } from "./src/limits.js";
 import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
@@ -640,7 +641,7 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
           r => (r as { automations?: CloudLoopRow[] }).automations ?? [], () => []),
       ]);
       const settings = new Map(batch.map(template => [template.id, newCopySettings(template, {
-        local, cloud, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        local, cloud, timezone: MY_TIME,
       })]));
       const create = async (template: LoopTemplate, projectId: string) => {
         const { agent, permissionMode } = choices(template, projectId);
@@ -862,6 +863,7 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
       trigger.triggerType === "interval" ? trigger.intervalSeconds : null,
     allowIntervals: execution.mode === "script",
     timezone: trigger.triggerType === "schedule" ? trigger.timezone : "UTC",
+    myTime: automation.myTime === true,
     webhook: trigger.triggerType === "webhook",
     agent: agent
       ? {
@@ -1041,12 +1043,16 @@ function LocalLoopDialog({
                   triggerType: "schedule" as const,
                   cron: changes.cron,
                   timezone:
-                    readable.trigger.triggerType === "schedule"
+                    readable.trigger.triggerType === "schedule" &&
+                    !readable.myTime
                       ? readable.trigger.timezone
-                      : Intl.DateTimeFormat().resolvedOptions().timeZone,
+                      : MY_TIME,
                 },
               }
-            : {}),
+            : changes.timezone !== undefined &&
+                readable.trigger.triggerType === "schedule"
+              ? { trigger: { ...readable.trigger, timezone: changes.timezone } }
+              : {}),
       });
       toast.success("Saved");
       refetch();

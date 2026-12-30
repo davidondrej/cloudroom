@@ -70,13 +70,14 @@ import {
   useChoiceMessage,
 } from "@/components/thread/timeline/MessageChoices";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
+import { useThreadPublish } from "@/hooks/queries/cloudroom-queries";
 import { useThreadFileExists } from "@/hooks/queries/host-path-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
 import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { rewriteLocalhostLinkHref } from "@cloudroom/client-core";
 import { useRewriteLocalhostLinksPreference } from "@/lib/links/link-target";
-import { localPages } from "@/lib/links/addresses";
+import { hostedPages, localPages } from "@/lib/links/addresses";
 import { resolveRouteHref } from "@/lib/links/routes";
 import { RouteAnchor } from "./app-route-anchor.js";
 import { CopyButton } from "./copy-button.js";
@@ -209,6 +210,7 @@ interface HastNode {
   type: string;
   tagName?: string;
   value?: string;
+  properties?: Record<string, unknown>;
   children?: HastNode[];
 }
 
@@ -527,20 +529,46 @@ const PublishSite = lazy(() =>
   })),
 );
 
+/** The hosted sites a block of text links to itself, not in the paragraphs or lists inside it. */
+const hostedLinks = (node: HastNode): string[] =>
+  node.tagName === "a"
+    ? hostedPages(String(node.properties?.href))
+    : (node.children ?? []).flatMap((child) => /^(?:p|[ou]l)$/.test(child.tagName ?? "") ? [] : hostedLinks(child));
+
+/** The gray line under the pill of a site the agent put online (docs/scopes/hosting-offering.md#when-the-agent-deploys).
+ *  It ends the pill's paragraph, so it never splits one. */
+function useHostedLine(node: HastNode | undefined): ReactNode {
+  const reply = useContext(PublishPagesContext);
+  if (!reply?.sites.length || !node) return null;
+  const urls = hostedLinks(node).filter((url) => reply.links.includes(url));
+  return urls.length > 0 && <HostedLine threadId={reply.threadId} urls={urls} />;
+}
+
+/** Says what hosting means, until the account has more than two sites (David, 2026-12-30). */
+function HostedLine({ threadId, urls }: { threadId: string; urls: string[] }) {
+  const chat = useThreadPublish(threadId).data;
+  if (!chat?.site || chat.sites > 2 || chat.site.status !== "active" || chat.site.local || !urls.includes(chat.site.url)) return null;
+  return (
+    <span className="mt-1.5 hidden indent-0 text-balance text-[13px] leading-5 text-muted-foreground select-none [:has([data-publish-pill=site])>&]:block">
+      Hosted on Cloudroom. It stays online when your laptop is closed, and {chat.site.visibility === "public" ? "anyone with the link" : "only you"} can open it.
+    </span>
+  );
+}
+
 function MarkdownAnchor({ children, ...props }: TagProps<"a">) {
   const reply = useContext(PublishPagesContext);
-  const url = reply && (localPages(props.href)[0] ?? linkedPage(props.href));
+  const url = reply && (localPages(props.href)[0] ?? hostedPages(props.href)[0] ?? linkedPage(props.href));
   /** `to`: for the Deploy pill, where an address gets as short as it can. */
   const link = (to?: string) => (
     <PlainAnchor {...props} href={to ?? props.href}>
-      {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$|\.html?$/i.test(flattenLinkLabel(children).text)
+      {to && /^(?:https?:\/\/)?[^\s/]+(?::\d+|\.cloudroom\.page)\/?$|\.html?$/i.test(flattenLinkLabel(children).text)
         ? new URL(to).host.replace(/^p(\d+)-\w+\.localhost:\d+$/, "localhost:$1")
         : children}
     </PlainAnchor>
   );
   if (!reply || !url || !reply.links.includes(url)) return link();
   return (
-    <Suspense fallback={link()}>
+    <Suspense fallback={reply.sites.includes(url) ? <span className="invisible">{link()}</span> : link()}>
       <PublishSite {...reply} url={url} link={link} />
     </Suspense>
   );
@@ -1281,10 +1309,11 @@ const MarkdownH6 = ({ children }: TagProps<"h6">) => (
 function MarkdownParagraph({
   children,
   className: _className,
-  node: _node,
+  node,
   ...rest
 }: TagProps<"p">) {
   const inDirectionBlock = useContext(DirectionBlockContext);
+  const hostedLine = useHostedLine(node);
   return (
     <p
       {...rest}
@@ -1292,6 +1321,7 @@ function MarkdownParagraph({
       className="mb-2 text-foreground last:mb-0"
     >
       {children}
+      {hostedLine}
     </p>
   );
 }
@@ -1352,6 +1382,7 @@ function MarkdownOrderedList({
 }
 
 function MarkdownListItem({ children, node }: TagProps<"li">) {
+  const hostedLine = useHostedLine(node);
   return (
     <li
       dir="auto"
@@ -1365,6 +1396,7 @@ function MarkdownListItem({ children, node }: TagProps<"li">) {
     >
       <DirectionBlockContext.Provider value={true}>
         {children}
+        {hostedLine}
       </DirectionBlockContext.Provider>
     </li>
   );
@@ -1724,6 +1756,7 @@ function MarkdownRenderedImage({
       loading={cachedDims ? undefined : "lazy"}
       data-markdown-image=""
       data-markdown-image-offset={sourceOffset}
+      data-streamer-mode-hide="Picture"
       onClick={(event) => {
         if (openGallery) {
           openGallery(event.currentTarget);

@@ -4414,6 +4414,84 @@ describe("script process containment", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("finds Homebrew Node on macOS after the loop's own PATH (#5517)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-auto-brew-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(async () => {
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      await rm(root, { recursive: true, force: true });
+    });
+    const brew = join(root, "brew");
+    await mkdir(brew);
+    await symlink(process.execPath, join(brew, "node"));
+    const app = join(root, "app");
+    await mkdir(app);
+    await writeFile(join(app, "room-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(join(root, "node"), "#!/bin/sh\necho custom\n", { mode: 0o755 });
+    vi.resetModules();
+    vi.doMock("node:child_process", async (original) => {
+      const child = await original<typeof import("node:child_process")>();
+      return {
+        ...child,
+        spawn(command: string, args: string[], options: SpawnOptions) {
+          // Map both Mac install paths to the fixture, independent of the test machine's Node.
+          const env = { ...options.env };
+          env.PATH = env.PATH?.replace("/opt/homebrew/bin", brew).replace("/usr/local/bin", brew);
+          return child.spawn(command, args, { ...options, env });
+        },
+      };
+    });
+    const runner = await import("./script-runner.js");
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    vi.stubEnv("ROOM_CLI", join(app, "room-cli"));
+    vi.stubEnv("PATH", app);
+    const run = (env?: Record<string, string>) => runner.executeStoredScript({
+      pluginDataDir: root, automationId: "auto", runId: "run", projectId: "proj",
+      scriptSource: "console.log('homebrew')", interpreter: "node", timeoutMs: 5_000,
+      env, serverUrl: "http://127.0.0.1:38886",
+    });
+    expect((await run()).output).toContain("homebrew");
+    expect((await run({ PATH: root })).output).toContain("custom");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "uses the Mac user's Git for Keychain access and falls back to bundled Git (#331)",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "loop-git-"));
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      onTestFinished(async () => {
+        Object.defineProperty(process, "platform", platform);
+        vi.unstubAllEnvs();
+        vi.resetModules();
+        await rm(root, { recursive: true, force: true });
+      });
+      vi.resetModules();
+      const runner = await import("./script-runner.js");
+      const bundled = join(root, "Cloudroom.app/Contents/Resources/git/bin");
+      const user = join(root, "bin");
+      await mkdir(bundled, { recursive: true });
+      await mkdir(user);
+      await symlink("/bin/bash", join(user, "bash"));
+      await writeFile(join(root, "room-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      await writeFile(join(bundled, "git"), "#!/bin/sh\necho bundled\n", { mode: 0o755 });
+      await writeFile(join(user, "git"), "#!/bin/sh\necho keychain\n", { mode: 0o755 });
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      vi.stubEnv("ROOM_CLI", join(root, "room-cli"));
+      vi.stubEnv("PATH", `${bundled}:${user}`);
+      const run = () => runner.executeStoredScript({
+        pluginDataDir: root, automationId: "auto", runId: "run", projectId: "proj",
+        scriptSource: "git --version", interpreter: "bash", timeoutMs: 5_000,
+        serverUrl: "http://127.0.0.1:38886",
+      });
+      expect((await run()).output).toContain("keychain");
+      await rm(join(user, "git"));
+      expect((await run()).output).toContain("bundled");
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "runs the interpreter from the loop's own PATH (#2890)",
     async () => {
@@ -5141,6 +5219,132 @@ describe("loop fallback", () => {
     claudeFull = false;
     vi.setSystemTime(Date.now() + 120_000);
     expect(await run()).toBe("acp-cursor");
+  });
+
+  it("runs a fallback agent the loop doesn't save on its newest model without a write, and saves its own (#5222)", async () => {
+    const db = createTestDb();
+    // Only updateAutomation sets trigger_config.
+    db.exec(
+      "CREATE TEMP TABLE writes (id TEXT); CREATE TEMP TRIGGER w AFTER UPDATE OF trigger_config ON automations BEGIN INSERT INTO writes VALUES (new.id); END",
+    );
+    const listed: Record<string, string> = {
+      "claude-code": "claude-opus-5-6",
+      codex: "gpt-6.3-astra",
+    };
+    const spawned: { model: string }[] = [];
+    const sdk = {
+      cloudroom: {
+        automations: async () => ({
+          fallback: true,
+          agents: [
+            {
+              provider: "claude-code",
+              model: "claude-opus-5-5",
+              reasoning: "high",
+            },
+          ],
+        }),
+      },
+      system: {
+        usageLimits: async ({ providerId }: { providerId: string }) => ({
+          [providerId]: {
+            status: "ok",
+            windows: [
+              {
+                label: "Weekly",
+                usedPercent: providerId === "codex" ? 100 : 10,
+                resetsAt: null,
+              },
+            ],
+          },
+        }),
+        providerStates: async ({ providerId }: { providerId: string }) => ({
+          providers: [{ providerId, status: "ready" }],
+        }),
+        executionOptions: async ({ providerId }: { providerId: string }) => ({
+          models: [
+            {
+              model: listed[providerId],
+              supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+            },
+          ],
+          selectedOnlyModels: [],
+          modelLoadError: null,
+        }),
+      },
+      threads: {
+        spawn: async (args: { model: string }) => (
+          spawned.push(args),
+          {
+            id: `thr_${spawned.length}`,
+            status: "active",
+            archivedAt: null,
+            deletedAt: null,
+          }
+        ),
+      },
+    } as unknown as FallbackSdk;
+    const { executeAgentRun } = await import("./run.js");
+    const room = { ...createAutomationServiceRoom(), sdk } as never;
+    const run = async (id: string, providerId: string, model: string) => {
+      createAutomation(db, {
+        id,
+        projectId: "proj_test",
+        name: id,
+        enabled: true,
+        origin: "human",
+        createdByThreadId: null,
+        nextRunAt: 1,
+        trigger: {
+          triggerType: "schedule",
+          cron: "0 * * * *",
+          timezone: "UTC",
+        },
+        runMode: "agent",
+        execution: {
+          mode: "agent",
+          prompt: "check",
+          providerId,
+          model,
+          reasoningLevel: "high",
+          permissionMode: "full",
+          environment: {
+            type: "host",
+            hostId: "host-mac",
+            workspace: { type: "personal" },
+          },
+        },
+      } as never);
+      const { run } = createManualRun(db, {
+        automationId: id,
+        runMode: "agent",
+        now: Date.now(),
+      });
+      const loop = getAutomation(db, id)!;
+      // Its last run failed, so it checks its agent's limit.
+      await executeAgentRun(room, db, {
+        automation: { ...loop, lastRunStatus: "failed" },
+        run,
+        execution: JSON.parse(loop.execution),
+        onFailure: () => undefined,
+      });
+      return [
+        spawned.at(-1)!.model,
+        JSON.parse(getAutomation(db, id)!.execution).model,
+      ];
+    };
+    // Codex is at its limit: the default Claude Code fallback runs Opus 5.6, and the loop keeps Codex.
+    expect(await run("auto_codex", "codex", "gpt-6.3-astra")).toEqual([
+      "claude-opus-5-6",
+      "gpt-6.3-astra",
+    ]);
+    expect(await run("auto_opus", "claude-code", "claude-opus-5-5")).toEqual([
+      "claude-opus-5-6",
+      "claude-opus-5-6",
+    ]);
+    expect(db.prepare("SELECT id FROM writes").pluck().all()).toEqual([
+      "auto_opus",
+    ]);
   });
 
   it("auto-heals retired Local loop models (fresh and same-thread) and updates same-thread agents directly", async () => {
@@ -6875,6 +7079,48 @@ describe("workflow scan cleanup (#3076)", () => {
     await chmod(dir, 0o700);
     expect(run("cleanup", scan + "/")).toBe(0);
     expect((await readdir(dir)).sort()).toEqual(["alias", "up"]);
+  });
+
+  it("counts and indexes Cloudroom Agent and standalone Pi chats once (#5890)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "room-5890-"));
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    });
+    vi.stubEnv("HOME", dir);
+    vi.stubEnv("USERPROFILE", dir);
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    const bridge = ".gui-cloudroom/pi-bridge-sessions";
+    const standalone = ".pi/agent/sessions/project";
+    for (const [folder, id] of [
+      [bridge, "current"],
+      [".bb/pi-bridge-sessions", "legacy"],
+      [standalone, "standalone"],
+      [bridge, "copied"],
+      [standalone, "copied"],
+    ]) {
+      await mkdir(join(dir, folder), { recursive: true });
+      await writeFile(join(dir, folder, `${id}.jsonl`), [
+        JSON.stringify({ type: "session", id, timestamp: Date.now() }),
+        JSON.stringify({ type: "message", message: { role: "user", content: `Review release notes for ${id}` } }),
+      ].join("\n"));
+    }
+    vi.resetModules();
+    const { agentSessions } = await import("./agent-sessions.js");
+    expect((await agentSessions()).agents.find((a) => a.id === "pi")?.sessions).toBe(4);
+
+    await writeFile(join(dir, bridge, "private.jsonl"), [
+      JSON.stringify({ type: "session", id: "private", timestamp: Date.now() }),
+      JSON.stringify({ type: "model_change", provider: "uncensored" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: "Keep this out of the scan" } }),
+    ].join("\n"));
+    const scan = join(dir, "scan");
+    const extract = join(import.meta.dirname, "../skills/workflow-scan/extract.py");
+    const result = spawnSync("python3", [extract, "index", scan], { encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    const index = await readFile(join(scan, "index.jsonl"), "utf8");
+    expect(index.trim().split("\n").map((line) => JSON.parse(line).sid).sort())
+      .toEqual(["copied", "current", "legacy", "standalone"]);
   });
 
   it("reads OpenCode 2's session_v2 tables and each session OpenCode 1 left behind once (#4323)", async () => {

@@ -93,8 +93,6 @@ function revealHarness(
   button?.scrollIntoView({ block: "nearest", inline, behavior: "instant" });
 }
 
-type Indicator = { label: string; count: number } | null;
-
 /** Harness icons in one row that scrolls sideways; the open harness shows its name. Drag one to reorder. */
 export function ModelPickerHarnessStrip({
   options,
@@ -102,11 +100,9 @@ export function ModelPickerHarnessStrip({
   activeButtonRef,
   onSelect,
   disabledOtherReason,
-  indicatorFor,
   children,
 }: {
   options: readonly ProviderPickerOption[];
-  indicatorFor?: (providerId: string) => Indicator;
   activeId: string;
   activeButtonRef: RefObject<HTMLButtonElement | null>;
   onSelect: (id: string) => void;
@@ -165,7 +161,6 @@ export function ModelPickerHarnessStrip({
                   key={option.value}
                   option={option}
                   active={option.value === activeId}
-                  indicator={option.value !== activeId ? indicatorFor?.(option.value) : null}
                   activeButtonRef={activeButtonRef}
                   canReorder={canReorder && options.length > 1}
                   disabledReason={
@@ -187,7 +182,6 @@ export function ModelPickerHarnessStrip({
 
 function HarnessButton({
   option: { value, label, icon: Logo },
-  indicator,
   active,
   activeButtonRef,
   canReorder,
@@ -195,14 +189,12 @@ function HarnessButton({
   onSelect,
 }: {
   option: ProviderPickerOption;
-  indicator: Indicator | undefined;
   active: boolean;
   activeButtonRef: RefObject<HTMLButtonElement | null>;
   canReorder: boolean;
   disabledReason?: string | undefined;
   onSelect: (id: string) => void;
 }) {
-  const description = indicator ? `${label} · ${indicator.label}` : label;
   const isDisabled = !active && Boolean(disabledReason);
   // Only pointer listeners: Enter and Space still pick the harness.
   const { setNodeRef, listeners, transform, transition, isDragging } =
@@ -214,7 +206,7 @@ function HarnessButton({
         setNodeRef(node);
         if (active) activeButtonRef.current = node;
       }}
-      aria-label={description}
+      aria-label={label}
       aria-pressed={active}
       disabled={isDisabled}
       {...(isDisabled ? {} : listeners)}
@@ -231,7 +223,6 @@ function HarnessButton({
       }}
       className={cn(
         "flex h-7 shrink-0 items-center rounded-lg px-1.5 text-xs outline-none pointer-coarse:h-10 pointer-coarse:px-2.5",
-        indicator && "relative",
         active
           ? "bg-state-hover font-medium text-foreground"
           : isDisabled
@@ -240,9 +231,6 @@ function HarnessButton({
         isDragging && "relative z-10 cursor-grabbing bg-state-hover",
       )}
     >
-      {indicator && (
-        <span aria-hidden className={cn("absolute top-0.5 right-0.5 size-1.5 rounded-full ring-2 ring-popover", indicator.count ? "bg-primary" : "bg-warning-text")} />
-      )}
       {Logo ? (
         <Logo className="size-4 shrink-0 pointer-coarse:size-5" />
       ) : (
@@ -272,7 +260,7 @@ function HarnessButton({
       {/* The open harness already shows its name; no tooltip mid-drag. */}
       {active || isDragging ? null : (
         <TooltipContent side="top">
-          {isDisabled ? `${description} — ${disabledReason}` : description}
+          {isDisabled ? `${label} — ${disabledReason}` : label}
         </TooltipContent>
       )}
     </Tooltip>

@@ -32,6 +32,7 @@ import { createKeyedLock } from "../lib/async-deduper.js";
 import { cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { pruneThreadEventHistory } from "../system/event-pruning.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
+import { reserveRepeatedMessageSend } from "../threads/repeated-message-guard.js";
 import type { createThreadFromRequest } from "../threads/thread-create.js";
 import {
   cloudPluginInstructions,
@@ -67,8 +68,9 @@ export type CloudHostDeps = Pick<AppDeps, "db" | "hub" | "config" | "providerReg
 
 export interface HostHooks {
   teleportRecovery?: () => void;
-  /** Main's archive of a thread and its idle children; `websiteHasIt`: the website already has this thread archived. */
-  archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
+  /** An agent archived this thread, so every thread under it stops and goes too (ADR 20261230-085909). `websiteHasIt`:
+   *  the website already has this thread archived. */
+  archiveRequest?: (threadId: string, websiteHasIt?: boolean) => void;
   /** `failureReason`: Core's error on a failed turn's receipt (#2513). `edits`: how a Local parent takes the child's edits. */
   childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string, edits?: string) => void;
   moveRequest?: (threadId: string, project: string) => void;
@@ -302,15 +304,14 @@ export class CloudHostBridge {
 
   /** A Cloud agent's message to a Local thread, labeled with its sender like any agent message (ADR 0286). A queued
    *  one says what it waits for, or that a person must release it (#3184). */
-  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<{ state: string; status?: string; queuedMessageId?: string }> {
+  async tellLocal(target: Thread, text: string, senderThreadId: string, mode: "queue" | "steer" | "auto"): Promise<{ state: string; status?: string; queuedMessageId?: string }> {
     const [{ acceptThreadSendRequest }, { describeCoreWait }] = await Promise.all([import("../threads/thread-send-request.js"), import("../threads/queued-messages.js")]);
     const sent = await acceptThreadSendRequest(this.deps as LoggedPendingInteractionWorkSessionDeps, {
-      thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId },
+      thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: mode === "steer" ? "steer-if-active" : mode === "auto" ? "auto" : "queue-if-active", senderThreadId },
     });
     if (sent.delivery !== "queued") return { state: sent.delivery };
     const held = sent.queuedMessage;
     if (held.pausedByStop) return { state: "queued", queuedMessageId: held.id, status: "Held: that thread's queue is paused (Stop or lost-turn recovery), so it waits until resumed or sent explicitly. Don't send it again." };
-    if (held.waitingOn?.kind === "repeated-message") return { state: "queued", queuedMessageId: held.id, status: "Held: this exact message already ran several times in a row; someone must send or cancel it. Don't send it again." };
     const current = this.getThread(target.id) ?? target;
     if (held.waitingOn?.kind === "thread-busy" && failureHold(this.deps.db, current) === "sign-in") {
       return { state: "queued", queuedMessageId: held.id, status: "Held: its agent isn't signed in, or its login expired, so it waits until the user signs in. Don't send it again." };
@@ -318,6 +319,15 @@ export class CloudHostBridge {
     // describeCoreWait speaks to the user; here the reader is the sending agent.
     const why = held.waitingOn?.kind === "interaction" ? "the thread is waiting for the user to answer a pending question" : describeCoreWait(held.waitingOn);
     return { state: "queued", queuedMessageId: held.id, status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
+  }
+
+  /** Rate-limit Cloud-to-Cloud tells relayed through this computer. */
+  reserveRepeatedTell(threadId: string, senderThreadId: string, text: string): () => void {
+    return reserveRepeatedMessageSend(this.deps.db, {
+      input: [{ type: "text", text, mentions: [] }],
+      senderThreadId,
+      threadId,
+    });
   }
 
   /** Cloudroom's own note to a Local agent, unless it `heard` the same from its own command. */

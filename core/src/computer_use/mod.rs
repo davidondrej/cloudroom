@@ -47,17 +47,16 @@ const SESSION_TOOLS: &[&str] = &[
     "get_agent_cursor_state",
     "get_browser_state",
     "get_desktop_state",
-    "get_guide",
     "get_recording_state",
     "get_session",
     "get_window_state",
+    "hover",
     "invoke_menu",
     "kill_app",
     "launch_app",
     "parallel_mouse_drag",
     "parse_visual_regions",
     "press_key",
-    "run_script",
     "run_steps",
     "scroll",
     "set_agent_cursor",
@@ -67,9 +66,8 @@ const SESSION_TOOLS: &[&str] = &[
     "start_session",
     "stop_recording",
     "type_text",
-    "verify_state",
 ];
-const BLOCKED_TOOLS: &[&str] = &["set_config", "install_extension", "check_for_update"];
+const BLOCKED_TOOLS: &[&str] = &["set_config", "check_for_update"];
 const USAGE: &str = "Usage: room-cli computer-use status | start | launch <command> [args...] | tools [<tool>] | call <tool> ['<json-args>']";
 
 type Error = Box<dyn std::error::Error>;
@@ -431,7 +429,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .and_then(Value::as_str)
             .is_some_and(|q| !q.is_empty())
         {
-            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.86.0).
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.87.0).
             read.remove("since");
         }
         wants_shot = read
@@ -443,9 +441,14 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis();
             std::fs::create_dir_all(format!("{STATE}/shots"))?;
+            // Since Cua 0.87 a read can ask for a JPEG, which it writes to this file too.
+            let ext = match read.get("screenshot_format").and_then(Value::as_str) {
+                Some("jpeg") => "jpg",
+                _ => "png",
+            };
             read.insert(
                 "screenshot_out_file".into(),
-                format!("{STATE}/shots/{tool}-{stamp}.png").into(),
+                format!("{STATE}/shots/{tool}-{stamp}.{ext}").into(),
             );
         }
     }
@@ -510,7 +513,6 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
         let result = match (step["ok"] == true, step["phase"].as_str()) {
             (true, _) => "ok",
             (_, Some("action")) => "FAILED (it may still have acted)",
-            (_, Some("expect")) => "CHECK FAILED (the step itself ran)",
             _ => "DID NOT RUN",
         };
         let number = step["index"].as_u64()? + 1;

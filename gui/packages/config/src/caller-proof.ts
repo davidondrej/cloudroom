@@ -619,6 +619,11 @@ async function prepareProofDirectory(dataDir: string): Promise<string> {
   return directory;
 }
 
+/** This caller can read the key `dataDir`'s server signs with: a sandbox that hides it can't (#4456). */
+export function canReadServerKey(dataDir: string): boolean {
+  return readServerKey(join(dataDir, CALLER_PROOF_DIRECTORY_NAME)) !== null;
+}
+
 function readServerKey(directory: string): Buffer | null {
   const text = readProofFile(join(directory, SERVER_KEY_FILE_NAME));
   return text !== null && SERVER_KEY_PATTERN.test(text)

@@ -88,6 +88,20 @@ it("runs a JS-target shim as node plus its script: the node.exe beside it, else 
   });
 });
 
+it("unwraps cmd-shim 9's pi.cmd but leaves a wrapper with extra Node arguments alone", () => {
+  const shim = PI_CMD.replace("  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n", "")
+    .replace('"%_prog%"', 'set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"');
+  const npm = dir({ "pi.cmd": shim, "node.exe": "" });
+  const request = { command: "pi", args: ["--mode", "rpc"] };
+  const resolvePi = () => resolveWindowsShim({ ...request, env: { PATH: npm } });
+  expect(resolvePi()).toEqual({
+    command: join(npm, "node.exe"),
+    args: [join(npm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"), ...request.args],
+  });
+  writeFileSync(join(npm, "pi.cmd"), shim.replace('"%_prog%"  ', '"%_prog%" --require ./bootstrap.cjs '));
+  expect(resolvePi()).toEqual(request);
+});
+
 // `\dir` and `C:dir` resolve against the working folder's drive, so they never count; a POSIX host can't express them.
 it.runIf(originalPlatform === "win32")("skips PATH folders that aren't fully qualified", () => {
   const npm = dir({ "pi.cmd": PI_CMD });

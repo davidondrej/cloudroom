@@ -4,12 +4,12 @@ import type { FollowUpExecutionSelection } from "./follow-up.js";
 
 const CONTINUE_PREFIX = "Continue from ";
 const CONTINUE_REST =
-  ". Its context was getting full, so this is a fresh start. Read that thread with room-cli first, then pick up where it left off. If nothing was in progress, say where things stand and wait.";
+  ". Read that thread with room-cli first, then pick up where it left off. If nothing was in progress, say where things stand and wait.";
 
 /**
  * "Fresh thread" on the context card: a new thread in the same folder, with the
  * same agent, model, name, and sidebar section, whose first message points the
- * agent at the thread that ran out of context. Null until a model is known.
+ * agent at the previous thread. Null until a model is known.
  */
 export function buildFreshThreadRequest({
   thread,

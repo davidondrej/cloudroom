@@ -28,6 +28,7 @@ const attachmentSchema = z.object({
   name: z.string(),
   sizeBytes: z.number(),
   mimeType: z.string().optional(),
+  sourceProjectId: z.string().optional(),
 });
 const mentionsSchema = tolerantList(promptTextMentionSchema);
 const contextSchema = z.object({

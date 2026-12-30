@@ -325,7 +325,7 @@ def windows_protect_data(data):
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
     open it by name; so do the desktop app's profile (desktop_profiles) and the user's own keys (USER_KEYS); other
-    computers' machine installs are best effort.
+    computers' machine installs and ~/.bb/pi-bridge-sessions are best effort.
     browser-harness's runtime folder holds its daemons' tokens, and the `cloudroom` CLI's config folder its Compute API key
     (cli_folder): each is made first too, and one missing stops the job, since a daemon or a login could make it later
     without the label. Then browser-harness's daemons from before its folder was hidden stop, and those in the folder
@@ -347,10 +347,7 @@ def windows_protect_data(data):
                    *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
                                                                                  *windows_children(accounts / 'profiles'))),
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
-    legacy_sessions = [path for path in real_paths([Path.home() / '.bb' / 'pi-bridge-sessions'])
-                       if not any(folder == path or path in folder.parents for folder in folders)]
-    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in must) for machine in machines),
-                                             *((path, WINDOWS_HIDDEN, True, False) for path in legacy_sessions)]:
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in must) for machine in machines)]:
         try:
             info = path.stat()
             key = (os.path.normcase(str(path)), info.st_ino, label)
@@ -1674,8 +1671,8 @@ def hidden_folders(data):
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
     another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
     profile on each release channel (DESKTOP_APPS), the `cloudroom` CLI's config folder with its Compute API key
-    (cli_folder), and the user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their
-    LaunchAgent names it."""
+    (cli_folder), Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01 (~/.bb/pi-bridge-sessions), and the
+    user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their LaunchAgent names it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1692,8 +1689,11 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
-    return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
-            real_paths([*machines, *desktop_profiles(), cli_folder(), *(home / name for name in USER_KEYS)]))
+    folders = real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev'])
+    # Not if they link to a data folder, or to one above it: its tools and worktrees stay readable.
+    chats = [path for path in real_paths([home / '.bb' / 'pi-bridge-sessions'])
+             if not any(folder == path or path in folder.parents for folder in folders)]
+    return folders, real_paths([*machines, *desktop_profiles(), cli_folder(), *chats, *(home / name for name in USER_KEYS)])
 
 
 def read_only(data, temp, *marks):
@@ -2264,7 +2264,8 @@ def copy_command(copy, token=None, tmp=True):
                f'COPYFILE_DISABLE=1 {COPY_TAR} --no-xattrs -cf ../p.tar -- "$n") && '
                f'(umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} -xf "$x/p.tar" -C "$b"); }}; ' if inside else
                f'{taken} && mv -- "$x/i/$n" "$to"; ')
-            + """c=$?; fi; clean; [ $c != 0 ] || printf '%s\\n' "$to"; exit $c"""), place, inside, temp
+            # Keep the destination last even when the login shell prints at logout (#2614).
+            + """c=$?; fi; clean; [ $c != 0 ] || { printf '%s\\n' "$to"; exec >/dev/null; }; exit $c"""), place, inside, temp
 
 
 def as_copy(job):
@@ -3583,6 +3584,9 @@ def launch(folder, stop=False):
     if started.returncode:
         reason = ' '.join(started.stderr.decode(errors='replace').split())[:150]
         raise OSError(f'launchctl failed (exit code {started.returncode})' + (': ' + reason if reason else '') + '. ' + LOGIN_ITEMS)
+    # launchd can register the job without starting it (#5562). Without -k, a concurrent start is left alone.
+    if not running(folder):
+        subprocess.run(['launchctl', 'kickstart', domain + '/' + name], capture_output=True)
 
 
 def grant_user(folder):

@@ -114,11 +114,18 @@ it.each([
       JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
     );
   const profile = ["machine", "machine-own", "machine-cloud"].includes(target) ? "pa" : null;
+  // B, and Cursor C in the joined row, have no saved login on this computer.
   await bb.storage.kv.set("accounts:v1", [
     { ...account("a"), profile },
     account("b"),
+    ...(target === "joined"
+      ? [{ ...account("c"), provider: "acp-cursor" }]
+      : []),
   ]);
-  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  await bb.storage.kv.set("order:v1", {
+    "claude-code": ["a", "b"],
+    "acp-cursor": ["c"],
+  });
   await plugin(bb);
   if (target === "started-cloud") {
     await harness.emitThreadEvent("thread.active", {
@@ -133,13 +140,14 @@ it.each([
     });
   status = "active";
   await harness.callRpc("accounts.use", { provider: "claude-code", id: "b" });
-  // A message joining the running turn asks for the env again; the turn stays on A.
+  // A message joining the running turn asks for the env again; the turn stays on A, so B's and C's missing logins
+  // don't stop it (#1190).
+  const turn = { threadId: "t", projectId: "p", hostId: "h" };
   if (target === "joined")
-    await harness.resolveProviderEnv("claude-code", {
-      threadId: "t",
-      projectId: "p",
-      hostId: "h",
-    });
+    for (const provider of ["claude-code", "acp-cursor"])
+      await expect(harness.resolveProviderEnv(provider, turn)).resolves.toEqual(
+        [],
+      );
   await harness.emitThreadEvent(
     "turn.failed",
     makeTurnFailedEvent({
@@ -154,6 +162,13 @@ it.each([
   expect(Object.keys((await bb.storage.kv.get("limits:v1")) ?? {})).toEqual(
     limited,
   );
+  // Once the turn ends, a new one on B or C stops instead.
+  status = "idle";
+  if (target === "joined")
+    for (const provider of ["claude-code", "acp-cursor"])
+      await expect(harness.resolveProviderEnv(provider, turn)).rejects.toThrow(
+        "can't be read",
+      );
 });
 
 it(

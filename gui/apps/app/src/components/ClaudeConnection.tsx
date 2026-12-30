@@ -135,6 +135,10 @@ async function request(
 }
 /** Sign-ins whose link came after Connect returned (Claude Code was still installing or starting); opened once it arrives. */
 const openWhenReady = new Set<string>();
+/** Cloud setup-token attempt currently in flight before its first response arrives. */
+let pendingCloudLoginId: string | null = null;
+/** In-flight Cloud setup-token attempts cancelled before returning, so they never open a stray browser tab. */
+const cancelledCloudLogins = new Set<string>();
 const SIGN_IN_OPEN_EVENT = "cloudroom:claude-sign-in-open";
 let unopenedSignInUrl: string | null = null;
 let openAttempt = 0;
@@ -178,13 +182,22 @@ function useUnopenedSignInUrl(): string | null {
   );
 }
 
-/** Cancels a pending Cloud Claude install/sign-in when leaving setup so it never opens a stray browser tab later. */
-export function cancelPendingClaudeSignIn(loginId: string | null | undefined) {
-  if (loginId) openWhenReady.delete(loginId);
+/** Cancels an in-progress Cloud Claude install or sign-in when leaving setup or picking another agent. */
+export function cancelPendingClaudeSignIn(loginId?: string | null): Promise<boolean> {
+  const pendingId = pendingCloudLoginId;
+  if (pendingId) {
+    pendingCloudLoginId = null;
+    cancelledCloudLogins.add(pendingId);
+  }
+  const ids = [...new Set([loginId, pendingId].filter((id): id is string => Boolean(id)))];
+  if (ids.length === 0) return Promise.resolve(false);
+  for (const id of ids) openWhenReady.delete(id);
   clearUnopenedSignInUrl();
-  void sdk.cloudroom
-    .claudeAuth({ action: "cancel", requestId: loginId || "setup" })
-    .catch(() => {});
+  return Promise.all(
+    ids.map((requestId) =>
+      sdk.cloudroom.claudeAuth({ action: "cancel", requestId }).catch(() => {}),
+    ),
+  ).then(() => true);
 }
 
 /** `quiet`: for screens open all day, like the composer. One check, then again only after a sign-in or 5 minutes
@@ -416,13 +429,26 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
       // Sandboxes have no fallback, so its error must not hide why the token failed.
       let tokenError: unknown = null;
       if (isLogin && target.target === "cloud") {
+        pendingCloudLoginId = requestId;
         const result = await request(target, {
           action: "setup-token",
           requestId,
-        }).catch((error: unknown) => {
-          tokenError = error;
-          return null;
-        });
+        })
+          .catch((error: unknown) => {
+            tokenError = error;
+            return null;
+          })
+          .finally(() => {
+            if (pendingCloudLoginId === requestId) pendingCloudLoginId = null;
+          });
+        if (cancelledCloudLogins.delete(requestId)) {
+          if (result?.state === "waiting") {
+            await sdk.cloudroom
+              .claudeAuth({ action: "cancel", requestId: result.login_id ?? requestId })
+              .catch(() => {});
+          }
+          return { state: "missing", message: null, login_id: null, verification_url: null };
+        }
         if (result && result.state !== "error") return openSignIn(result);
         if (result) tokenError = new Error(result.message ?? "Claude sign-in failed.");
       }

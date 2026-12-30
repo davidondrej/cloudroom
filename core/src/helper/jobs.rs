@@ -670,7 +670,9 @@ pub(super) fn copy_command(
     } else {
         command += &format!(r#"{taken} && mv -- "$x/i/$n" "$to"; "#);
     }
-    command += r#"c=$?; fi; clean; [ $c != 0 ] || printf '%s\n' "$to"; exit $c"#;
+    // Keep the destination last even when the login shell prints at logout (#2614).
+    command +=
+        r#"c=$?; fi; clean; [ $c != 0 ] || { printf '%s\n' "$to"; exec >/dev/null; }; exit $c"#;
     Ok((command, place, inside, temp))
 }
 
@@ -753,9 +755,10 @@ pub(super) fn staged_archive(
 /// Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
 /// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
 /// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
-/// profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key, the
-/// one fixed place its configPath() names (cli/src/cloudroom.ts), and the user's own USER_KEYS. Any of them can be a
-/// link. Older installs could use another folder; their LaunchAgent names it.
+/// profile on each release channel (DESKTOP_APPS), the `cloudroom` CLI's config folder with its Compute API key, the
+/// one fixed place its configPath() names (cli/src/cloudroom.ts), Pi, Cloudroom Agent and Uncensored chats from before
+/// 2026-12-01 (~/.bb/pi-bridge-sessions), and the user's own USER_KEYS. Any of them can be a link. Older installs could
+/// use another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -809,15 +812,18 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             .map(|name| home.join("Library/Application Support").join(name)),
     );
     machines.push(home.join(".config/cloudroom"));
+    let folders = real(vec![
+        data.to_owned(),
+        home.join(".gui-cloudroom"),
+        home.join(".gui-cloudroom-dev"),
+    ]);
+    // Not if they link to a data folder, or to one above it: its tools and worktrees stay readable.
+    let chats = realpath(&home.join(".bb/pi-bridge-sessions"));
+    if !folders.iter().any(|folder| folder.starts_with(&chats)) {
+        machines.push(chats);
+    }
     machines.extend(USER_KEYS.split(' ').map(|name| home.join(name)));
-    (
-        real(vec![
-            data.to_owned(),
-            home.join(".gui-cloudroom"),
-            home.join(".gui-cloudroom-dev"),
-        ]),
-        real(machines),
-    )
+    (folders, real(machines))
 }
 
 /// sandbox-exec arguments for a read-only command; `data` is Cloudroom's folder, which holds its tokens, and `temp` the

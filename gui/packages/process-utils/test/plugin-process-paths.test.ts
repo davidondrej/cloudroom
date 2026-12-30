@@ -260,9 +260,10 @@ it("denies the Pi homes that hold Cloudroom Agent's and Uncensored's inference t
   await mkdir(piHome("snapshots"), { recursive: true });
 
   const paths = privateDataPaths(dataDir);
-  expect(paths.filter((path) => path.includes("bridge-data")).sort()).toEqual(
-    [...known, piHome("provider-next")].sort(),
-  );
+  const plugins = join(dataDir, "plugins"); // Not the real app's, on a computer that has it.
+  expect(
+    paths.filter((path) => path.startsWith(plugins) && path.includes("bridge-data")).sort(),
+  ).toEqual([...known, piHome("provider-next")].sort());
   expect(new Set(paths).size).toBe(paths.length);
 });
 

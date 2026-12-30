@@ -14,10 +14,12 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CanUseTool,
+  OnElicitation,
   SDKMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  type ApprovalPendingInteractionPayload,
   type JsonValue,
   type RuntimePermissionPolicy,
   type ThreadEvent,
@@ -256,6 +258,13 @@ function getLastCanUseTool(): CanUseTool {
     throw new Error("Expected Claude SDK query to receive canUseTool");
   }
   return latestCall.options.canUseTool;
+}
+
+function getLastOnElicitation(): OnElicitation {
+  const { options } = queryMock.mock.calls.at(-1)![0] as {
+    options: { onElicitation: OnElicitation };
+  };
+  return options.onElicitation;
 }
 
 function createControlledClaudeQuery(): ControlledClaudeQuery {
@@ -1493,6 +1502,7 @@ describe("bridge", () => {
   // only for the caller-proof folder, once it exists.
   it("denies writes only to the caller-proof folder, and only once it exists (#2192)", () => {
     const root = mkdtempSync(join(tmpdir(), "bb-claude-private-"));
+    vi.stubEnv("HOME", root); // Not this computer's own Cloudroom, whose folder is listed too.
     try {
       const dataDir = join(root, "data");
       mkdirSync(dataDir);
@@ -1518,6 +1528,7 @@ describe("bridge", () => {
       ).toEqual([]);
       expect(existsSync(missing)).toBe(false);
     } finally {
+      vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -1526,6 +1537,7 @@ describe("bridge", () => {
   // rule, and its target (here the project) keeps its instructions (#2192).
   it("ignores a symlinked caller-proofs folder (#2192)", () => {
     const root = mkdtempSync(join(tmpdir(), "bb-claude-private-"));
+    vi.stubEnv("HOME", root); // Not this computer's own Cloudroom, whose folder is listed too.
     try {
       const dataDir = join(root, "data");
       const project = join(root, "project");
@@ -1544,6 +1556,7 @@ describe("bridge", () => {
         "Project instructions.",
       );
     } finally {
+      vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -1894,6 +1907,73 @@ describe("bridge", () => {
       } finally {
         bridge.restore();
       }
+    });
+
+    // The approval card the app gets when Claude asks something in Manual, and Claude's answer once it's allowed.
+    async function askInManual<T>(ask: () => Promise<T>): Promise<{
+      card: ApprovalPendingInteractionPayload;
+      answer: T;
+    }> {
+      const bridge = createBridgeJsonRpcTestHarness(handleLine);
+      const queries: ControlledClaudeQuery[] = [];
+      queryMock.mockImplementation(() => {
+        const query = createControlledClaudeQuery();
+        queries.push(query);
+        return query;
+      });
+      const threadId = "thread-card";
+      try {
+        await startBridgeThread({ bridge, threadId });
+        const asked = ask();
+        await bridge.flushWork();
+        const message = bridge.messages.find(isApprovalInteraction)!;
+        const card = interactionPayload(
+          message,
+        ) as ApprovalPendingInteractionPayload;
+        handleLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              decision: "allow_once",
+              // What the app sends.
+              grantedPermissions: { network: null, fileSystem: null },
+            },
+          }),
+        );
+        const answer = await asked;
+        await stopBridgeThread({ bridge, queries, threadId });
+        return { card, answer };
+      } finally {
+        bridge.restore();
+      }
+    }
+
+    it("names every answer Allow gives an MCP server's form", async () => {
+      const { card, answer } = await askInManual(() =>
+        getLastOnElicitation()(
+          {
+            serverName: "files",
+            message: "Delete 3 drafts?",
+            mode: "form",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                confirm: { type: "boolean", title: "Delete the drafts" },
+                always: { type: "boolean", title: "Never ask again" },
+              },
+            },
+          },
+          { signal: new AbortController().signal, requestId: "form" },
+        ),
+      );
+      expect(answer).toEqual({
+        action: "accept",
+        content: { confirm: true, always: true },
+      });
+      expect(card.reason).toContain("Delete 3 drafts?");
+      expect(card.reason).toContain("Delete the drafts");
+      expect(card.reason).toContain("Never ask again");
     });
 
     // Full access means no card for Claude's bypass-immune removal checks (v169).
@@ -3511,12 +3591,14 @@ describe("bridge", () => {
       PATH: binDir,
     });
     expect(models.map((model) => model.model)).toEqual([
+      "claude-opus-5-6",
       "claude-opus-5-5[1m]",
       "claude-fable-5-2",
       "claude-fable-5-1",
       "claude-opus-5[1m]",
       "claude-opus-4-8[1m]",
       "claude-opus-4-7[1m]",
+      "claude-sonnet-5-6",
       "claude-sonnet-5",
     ]);
     expect(models.filter((model) => model.isDefault)).toEqual([

@@ -63,7 +63,9 @@ import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
 /** Unified per-thread ephemeral runtime state. */
 export interface ThreadState {
-  stream?: AbortController;
+  /** The live stream. `ran`, once Core answered on it: messages queued here that Core no longer held, so they ran and
+   *  its records follow. */
+  stream?: AbortController & { ran?: string[] };
   streamClient?: CloudroomClient;
   streamError?: string;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;
@@ -77,6 +79,9 @@ export interface ThreadState {
   gitRefreshAgain?: boolean;
   switching?: boolean;
   activeSends: number;
+  /** The `archivedAt` the parent's connect wrote, closing this shared child for Core's archive (#4560). Work saved for
+   *  it while it is still so opens it again (queue.ts). Dropped by its next archive or restore, or the app's exit. */
+  coreArchive?: number;
   /** The last Stop receipt seen per thread, for the queue's "paused by Stop" label only (#967). */
   stopReceipt?: { session: string; at: number };
   /** Threads whose cloud disk is full or low, from Core's storage records. The composer shows one live card for it. */
@@ -636,7 +641,7 @@ export class CloudRuntime implements SyncHost {
     });
     try { return await attempt(true); }
     catch (error) {
-      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
+      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") throw new ApiError(409, "cloudroom_vm_run", threadId ? "This thread's Core is no longer connected." : "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
       if (caller === "vm" && error instanceof SandboxWakeBackoff && error.lastFailure) throw new ApiError(503, "cloudroom_vm_run", `${error.message} Last wake error: ${error.lastFailure}`);
       throw new ApiError(error instanceof CloudroomError && (error.status === 409 || error.status === 429) ? error.status : 503, "cloudroom_vm_run", publicError(error), { details: { down: sent.down } });
     }

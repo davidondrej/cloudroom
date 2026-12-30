@@ -174,6 +174,35 @@ describe("bb app process", () => {
     ).toBe("1");
   });
 
+  it.each([
+    { expected: "1", platform: "win32", user: undefined },
+    { expected: "0", platform: "win32", user: "0" },
+    { expected: undefined, platform: "darwin", user: undefined },
+    { expected: undefined, platform: "linux", user: undefined },
+  ] as const)(
+    "sets NODE_USE_SYSTEM_CA to $expected on $platform when the user set $user",
+    ({ expected, platform, user }) => {
+      const env = createRoomAppProcessEnv({
+        env: user === undefined ? {} : { NODE_USE_SYSTEM_CA: user },
+        platform,
+        runtimeMode: "electron-node",
+      });
+
+      expect(env.NODE_USE_SYSTEM_CA).toBe(expected);
+    },
+  );
+
+  it("keeps a Windows user's NODE_USE_SYSTEM_CA regardless of env key casing", () => {
+    const env = createRoomAppProcessEnv({
+      env: { node_use_system_ca: "0" },
+      platform: "win32",
+      runtimeMode: "electron-node",
+    });
+
+    expect(env.node_use_system_ca).toBe("0");
+    expect(env.NODE_USE_SYSTEM_CA).toBeUndefined();
+  });
+
   it("reuses the primary AppImage mount for a packaged Linux bridge", () => {
     const runtime = resolveRoomAppProcessRuntime({
       env: {
@@ -193,6 +222,7 @@ describe("bb app process", () => {
     const launch = createRoomAppProcessLaunch({
       bridgePath: "/tmp/.mount_bb/resources/app.asar.unpacked/bridge.mjs",
       env: {},
+      platform: "linux",
       runtime,
     });
     expect(launch).toEqual({

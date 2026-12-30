@@ -164,7 +164,7 @@ export async function restartProviderModels(
   return result;
 }
 
-export function availableModelCount(result: SystemExecutionOptionsResponse, hideLocalOnly = false) {
+function availableModelCount(result: SystemExecutionOptionsResponse, hideLocalOnly = false) {
   const { models, selectedOnlyModels } = result;
   if (!hideLocalOnly) return models.length + selectedOnlyModels.length;
   return models.filter((m) => !m.localOnly).length + selectedOnlyModels.filter((m) => !m.localOnly).length;

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -2601,23 +2602,56 @@ export default async function plugin(room: RoomPluginApi) {
     { name: "ANTHROPIC_API_KEY", value: "", reason },
   ];
 
+  // The server asks this check when the env fails or times out: true if an empty env would run another login.
+  type LoginContext = {
+    threadId?: string;
+    hostId?: string;
+    onLoginCheck?: (check: (primaryHostId: string | null) => boolean) => void;
+  };
+  // An added account's login that can't be read stops a new turn instead of running it on another login (#1190).
+  // A message joining a running turn keeps the login that turn began on (#1300), and a call outside a thread, such as
+  // naming one, keeps this computer's: both come with no `threadId` from newTurn.
+  const cantRead = (threadId: string | undefined, message: string) => {
+    if (threadId !== undefined) throw providerLoginError(message);
+  };
+  const claudeUnreadable = (account: Stored) =>
+    `Could not use Claude account ${account.email ?? account.id}: its saved login can't be read. Sign in again to it, or switch accounts, in Settings → Agents → Accounts.`;
+  // Null when no token was saved: another machine then runs on its own login (#531).
+  const accountToken = (threadId: string | undefined, account: Stored) =>
+    readSecret(account.id).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT")
+        cantRead(threadId, claudeUnreadable(account));
+      return null;
+    });
   room.providers.experimental_contributeEnv(
     "claude-code",
-    async (context: { threadId?: string; hostId?: string }) => {
+    async (context: LoginContext) => {
+      let selected: string | undefined;
+      context.onLoginCheck?.((primaryHostId) => {
+        const id = selected ?? current("claude-code");
+        const remote = context.hostId !== (primaryHostId ?? thisComputer);
+        if (id === LOCAL && (!remote || !macCloudReady())) return false;
+        // This computer runs an added account only on its own folder or token.
+        if (!remote) return true;
+        return existsSync(secretPath(id));
+      });
       const threadId = await newTurn(context.threadId);
       await refreshMac();
       const id = current("claude-code");
+      selected = id;
       const ran = noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
       const reason = `Cloudroom account ${account?.email ?? account?.id ?? mac?.email ?? LOCAL}`;
       // A token-only account works on any machine, so it never waits for host-id (#2758).
       if (account && !account.profile) {
-        const secret = await readSecret(account.id).catch(() => null);
+        const secret = await accountToken(threadId, account);
         if (secret) {
           noteOwnLogin(threadId, false);
           return claudeTokenEnv(secret.accessToken, account.plan, reason);
         }
-        noteOwnLogin(threadId, await onAnotherMachine(context.hostId));
+        const remote = await onAnotherMachine(context.hostId);
+        if (!remote) cantRead(threadId, claudeUnreadable(account));
+        noteOwnLogin(threadId, remote);
         room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
         return [];
       }
@@ -2626,8 +2660,11 @@ export default async function plugin(room: RoomPluginApi) {
       // Sign in again replaces the profile and paired machines' token together.
       if (account?.profile) ran.profile = account.profile;
       if (remote) {
-        const tokenId = account ? account.id : macCloudReady() ? LOCAL : null;
-        const secret = tokenId ? await readSecret(tokenId).catch(() => null) : null;
+        const secret = account
+          ? await accountToken(threadId, account)
+          : macCloudReady()
+            ? await readSecret(LOCAL).catch(() => null)
+            : null;
         if (secret) {
           noteOwnLogin(threadId, false);
           return claudeTokenEnv(
@@ -2666,12 +2703,33 @@ export default async function plugin(room: RoomPluginApi) {
 
   room.providers.experimental_contributeEnv(
     "acp-cursor",
-    async (context: { threadId?: string }) => {
+    async (context: LoginContext) => {
       const id = current("acp-cursor");
-      noteThreadAccount(await newTurn(context.threadId), "acp-cursor", id);
+      // As for Claude, another machine runs on its own login when no key was saved (#531).
+      context.onLoginCheck?.(
+        (primaryHostId) =>
+          id !== LOCAL &&
+          (context.hostId === (primaryHostId ?? thisComputer) ||
+            existsSync(secretPath(id))),
+      );
+      const threadId = await newTurn(context.threadId);
+      noteThreadAccount(threadId, "acp-cursor", id);
       const account = accounts.find((entry) => entry.id === id);
-      const key = account ? await readCursorKey(account).catch(() => null) : null;
-      if (!account || !key) return [];
+      if (!account) return [];
+      const key = await readCursorKey(account).catch(
+        async (error: NodeJS.ErrnoException) => {
+          if (
+            error.code !== "ENOENT" ||
+            !(await onAnotherMachine(context.hostId))
+          )
+            cantRead(
+              threadId,
+              `Could not use Cursor account ${account.email ?? account.id}: its saved API key can't be read. Switch accounts, or remove it and add it again, in Settings → Agents → Accounts.`,
+            );
+          return null;
+        },
+      );
+      if (!key) return [];
       const reason = `Cloudroom account ${account.email ?? account.id}`;
       return Object.entries(cursorEnv(key)).map(([name, value]) => ({
         name,
@@ -2685,10 +2743,11 @@ export default async function plugin(room: RoomPluginApi) {
   // Fail closed if the selected account's login can't be placed: never silently run on This Mac's account.
   room.providers.experimental_contributeEnv(
     "acp-antigravity",
-    async (context: { threadId?: string; hostId?: string }) => {
+    async (context: LoginContext) => {
       const id = current("acp-antigravity");
       // Another machine runs on its own agy login: the account's file is only on this computer.
       if (await onAnotherMachine(context.hostId)) return [];
+      context.onLoginCheck?.(() => id !== LOCAL);
       const threadId = await newTurn(context.threadId);
       if (id === LOCAL) {
         await placeAgy().catch(() => {});

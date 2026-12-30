@@ -863,7 +863,7 @@ export function registerSpawnCommand(
           const provider =
             bare && isCloud
               ? await spawnProvider(sdk, {
-                  providerId,
+                  providerId: providerId === "antigravity" ? "acp-antigravity" : providerId,
                   projectId,
                   forkSourceThreadId,
                 }).catch(() => undefined)

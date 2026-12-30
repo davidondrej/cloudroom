@@ -769,11 +769,12 @@ def main(args):
         sys.stdout.write(GUIDE if args[0] == "skill" else VERSION + "\n" if args[0] == "--version" else HELP + "\n")
         return 0
     exe = VENV / SCRIPTS / ("browser-harness" + EXE)
+    python = VENV / SCRIPTS / ("python" + EXE)
     # Under the lock, so parallel first runs install once and never patch the same file at the same time.
     held = lock()
     try:
         # .ready stays when antivirus or a cleanup tool removes an executable, so reinstall then too (#3606).
-        if not all(p.is_file() for p in (VENV / ".ready", exe, VENV / SCRIPTS / ("python" + EXE))):
+        if not all(p.is_file() for p in (VENV / ".ready", exe, python)):
             install()
         remove_old()
         patch(VENV.joinpath(*SITE, "browser_harness"))
@@ -833,7 +834,8 @@ def main(args):
                 except OSError:
                     pass
     try:
-        return subprocess.call([str(exe), *args], env=env)
+        # Smart App Control can block the unsigned console stub (#5717). -P keeps the working directory off the import path.
+        return subprocess.call([str(python), "-P", "-m", "browser_harness.run", *args], env=env)
     except KeyboardInterrupt:
         return 130
 

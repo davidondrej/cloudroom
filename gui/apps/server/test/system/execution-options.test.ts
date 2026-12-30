@@ -995,12 +995,14 @@ describe("resolveSystemExecutionOptions", () => {
           detail: "Provider failed",
         });
         expect(response.models.map((model) => model.model)).toEqual([
+          "claude-opus-5-6",
           "claude-opus-5-5[1m]",
           "claude-fable-5-2",
           "claude-fable-5-1",
           "claude-opus-5[1m]",
           "claude-opus-4-8[1m]",
           "claude-opus-4-7[1m]",
+          "claude-sonnet-5-6",
           "claude-sonnet-5",
           "claude-example-preview",
         ]);
@@ -1134,12 +1136,14 @@ describe("resolveSystemExecutionOptions", () => {
         detail: "Model probe timed out",
       });
       expect(response.models.map((model) => model.model)).toEqual([
+        "claude-opus-5-6",
         "claude-opus-5-5[1m]",
         "claude-fable-5-2",
         "claude-fable-5-1",
         "claude-opus-5[1m]",
         "claude-opus-4-8[1m]",
         "claude-opus-4-7[1m]",
+        "claude-sonnet-5-6",
         "claude-sonnet-5",
       ]);
       expect(

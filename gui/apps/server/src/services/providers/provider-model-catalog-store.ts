@@ -445,6 +445,23 @@ function hideOldVersions({ models, selectedOnlyModels }: Pick<CatalogGood, "mode
   };
 }
 
+/** Claude Code lists only the versions it shipped with. The Cloudroom agent's list comes from our website, which looks
+ *  for new versions every hour: each newer Claude there joins, above the older one of its family. So a new model needs
+ *  neither a new CLI nor an app release (docs/scopes/cloudroom-agent.md#newest-versions). */
+function withNewerClaude(listed: AvailableModel[], ours: readonly AvailableModel[]): AvailableModel[] {
+  const models = [...listed];
+  for (const { id, displayName } of ours) {
+    const model = id.slice(id.lastIndexOf("/") + 1).replace(".", "-");
+    const older = versionsOf(model, models)[0];
+    // On a tie the one already listed comes first.
+    if (!older || versionsOf<{ id: string }>(model, [older, { id: model }])[0] === older) continue;
+    models.splice(models.indexOf(older), 0, {
+      ...older, id: model, model, displayName: displayName.replace("Claude ", ""), description: "", isDefault: false,
+    });
+  }
+  return models;
+}
+
 // Claude accepts exact versions it omits until the first turn. Offer only public version IDs
 // while the new profile warms, never another login's default, private models or aliases.
 function pickerModels(entry: CatalogEntry, current: AvailableModel[]): AvailableModel[] {
@@ -933,6 +950,12 @@ export function createProviderModelCatalogStore(options: {
       const listed = hideOldVersions(settlement.signedOut && existingGood ? existingGood : settlement);
       const { selectedOnlyModels } = listed;
       let { models } = listed;
+      if (providerId === "claude-code") {
+        // Every machine gets this computer's copy: only its list is always kept fresh.
+        const primary = readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ?? hostId;
+        const ours = loadEntry(deps, { hostId: primary, providerId: "cloudroom-agent", scopeKey: "" }).good;
+        models = withNewerClaude(models, ours?.models ?? []);
+      }
       // Pi rechecks its local servers separately. Honor direct refusals and manual rescans.
       if (
         existingGood && providerId !== "pi" && !entry.machineOnly && !refresh.restart &&
@@ -1018,6 +1041,12 @@ export function createProviderModelCatalogStore(options: {
     }
     const changed = before !== pickerView(entry, refresh.fingerprint);
     if (changed && !entry.machineOnly) {
+      if (providerId === "cloudroom-agent") {
+        // Claude Code's list takes its newer versions from this one, so its next read lists again.
+        for (const { key, good } of entries.values()) {
+          if (key.providerId === "claude-code" && good) good.fetchedAt = 0;
+        }
+      }
       schedulePush(deps, hostId);
     }
     log(level, { ...fields, changed });

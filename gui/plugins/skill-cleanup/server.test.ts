@@ -78,6 +78,37 @@ async function boot(args: {
 }
 
 describe("skill-cleanup plugin", () => {
+  it.each([true, false])("protects linked SKILL.md targets with includeThirdParty=%s", async (includeThirdParty) => {
+    const { homeDir, archiveDir } = await makeTempHome();
+    const root = join(homeDir, ".agents/skills");
+    const parent = await createSkill(root, "parent", "Parent", 120);
+    await createSkill(parent, "nested", "Shared", 120);
+    const dirParent = await createSkill(root, "dir-parent", "DirParent", 120);
+    await createSkill(dirParent, "sub", "SubShared", 120);
+    const unused = await createSkill(root, "unused", "Unused", 120);
+    const { call } = await boot({ homeDir, archiveDir, usedSkills: { child: 1 } });
+    await call("updateConfig", { includeThirdParty });
+    const before = await call("runScan", {});
+    expect(before.proposals.map((p) => p.skillName)).toEqual(["dir-parent", "parent", "unused"]);
+
+    const middle = join(root, "middle");
+    await mkdir(middle);
+    await symlink("../parent/nested/SKILL.md", join(middle, "SKILL.md"));
+    const child = join(homeDir, ".claude/skills/child");
+    await mkdir(child, { recursive: true });
+    await symlink("../../../.agents/skills/middle/SKILL.md", join(child, "SKILL.md"));
+    await symlink(join(dirParent, "sub"), join(homeDir, ".claude/skills/sub-link"));
+    await expect(call("applyProposal", { id: before.proposals[1]!.id })).rejects.toThrow(/Another skill/);
+    await expect(call("applyProposal", { id: before.proposals[0]!.id })).rejects.toThrow(/Another skill/);
+    await call("applyAll", {});
+    expect(await exists(unused)).toBe(false);
+    expect(await readFile(join(child, "SKILL.md"), "utf8")).toBe("Shared");
+    expect(await readFile(join(homeDir, ".claude/skills/sub-link/SKILL.md"), "utf8")).toBe("SubShared");
+    const after = await call("runScan", {});
+    expect(after.proposals).toEqual([]);
+    expect(after.lastSummary?.scanned).toBe(includeThirdParty ? 4 : 3);
+  });
+
   it("scans global + third-party skills, respects symlinks and mtime guard, and supports archive -> restore", async () => {
     const { homeDir, archiveDir } = await makeTempHome();
     const agentsRoot = join(homeDir, ".agents/skills");

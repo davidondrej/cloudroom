@@ -929,6 +929,52 @@ describe("environment providers are asked inside provisioning", () => {
     });
   });
 
+  it("shares a Personal parent's workspace only on the same machine (#616)", async () => {
+    await withTestHarness(async (harness) => {
+      const projectId = PERSONAL_PROJECT_ID;
+      const environmentProviderId = "personal-workspace";
+      installTarget({
+        id: environmentProviderId,
+        requiresProjectless: true,
+        provision: () => ({ action: "wait", reason: "Preparing personal workspace" }),
+      });
+      ensurePersonalProject(harness.db);
+      const { host: local } = seedHostSession(harness.deps, { id: "local" });
+      const { host: remote } = seedHostSession(harness.deps, { id: "remote" });
+      seedPrimaryHost(harness.deps, local.id);
+      const workspace = seedEnvironment(harness.deps, {
+        projectId, hostId: local.id, environmentProviderId,
+      });
+      const parent = seedThread(harness.deps, { projectId, environmentId: workspace.id });
+      const onHost = (hostId: string) =>
+        ({ type: "host", hostId, workspace: { type: "personal" } }) as const;
+      const onRemote = {
+        type: "provider",
+        environmentProviderId,
+        machine: { type: "existing", hostId: remote.id },
+        inputs: null,
+      } as const;
+      for (const [environment, expected] of [
+        [onHost(remote.id), onRemote],
+        [onRemote, onRemote],
+        [onHost(local.id), { type: "reuse", environmentId: workspace.id }],
+      ] as const) {
+        const child = await createThreadFromRequest(harness.deps, {
+          environment,
+          input: textInput("Run on my chosen machine"),
+          origin: "cli",
+          parentThreadId: parent.id,
+          projectId,
+          providerId: "codex",
+          startedOnBehalfOf: null,
+        });
+        expect(
+          getThreadProvisionContext(harness.db, child.id)?.request.environmentIntent,
+        ).toMatchObject(expected);
+      }
+    });
+  });
+
   it("opens the workspace-setup block and parks the thread starting on a wait", async () => {
     await withTestHarness(async (harness) => {
       const contexts: TestEnvironmentProviderContext[] = [];

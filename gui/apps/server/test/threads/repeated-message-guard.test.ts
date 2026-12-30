@@ -1,35 +1,32 @@
 import {
-  deleteQueuedThreadMessage,
   getThread,
   hostDaemonSessions,
   listQueuedThreadMessages,
+  threads,
 } from "@cloudroom/db";
+import { eq } from "drizzle-orm";
 import type { PromptInput } from "@cloudroom/domain";
-import type {
-  SendMessageRequest,
-  SendMessageResponse,
-} from "@cloudroom/server-contract";
+import type { SendMessageRequest } from "@cloudroom/server-contract";
 import { afterEach, expect, it, vi } from "vitest";
+import { ApiError } from "../../src/errors.js";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import {
-  sendNextQueuedMessageIfPresent as drain,
-  sendQueuedMessageNow,
-} from "../../src/services/threads/queued-messages.js";
-import {
+  AUTOMATION_RUN_HEADER,
+  MAX_TRACKED_REPEAT_SCOPES,
+  REPEATED_MESSAGE_COOLDOWN_MS as COOLDOWN,
   REPEATED_MESSAGE_LIMIT as LIMIT,
   REPEATED_MESSAGE_WINDOW_MS as WINDOW,
+  reserveRepeatedMessageSend,
 } from "../../src/services/threads/repeated-message-guard.js";
 import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
-import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
 import { textInput } from "../helpers/prompt-input.js";
 import * as seed from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
-// Repeat guard (#264), driven through the real `tell` send path.
+// Repeat rate limit (#264), driven through the real `tell` send path.
 type H = TestAppHarness;
 type Extra = Partial<SendMessageRequest>;
 const TEXT = "keep going";
-const HELD = "repeated-message";
 const P = "provider-repeat";
 
 function seedIdleThread(h: H): string {
@@ -41,157 +38,297 @@ function seedIdleThread(h: H): string {
   return threadId;
 }
 
-/** One send; a turn it starts keeps running. */
-function send(h: H, id: string, extra: Extra = {}) {
-  const base = { input: textInput(TEXT), mode: "queue-if-active" as const };
-  const payload = { ...base, ...extra };
-  return acceptThreadSendRequest(h.deps, { payload, thread: thread(h, id) });
-}
 const thread = (h: H, id: string) => getThread(h.db, id)!;
 const cards = (h: H, id: string) => listQueuedThreadMessages(h.db, id);
 
-function finish(h: H, id: string, failed = false) {
-  const type = failed ? "run.failed" : "run.succeeded";
-  applyLoggedThreadLifecycleEvent(h.deps, { event: { type }, threadId: id });
+function send(h: H, id: string, extra: Extra = {}, automationRunId?: string) {
+  const base = { input: textInput(TEXT), mode: "queue-if-active" as const };
+  return acceptThreadSendRequest(h.deps, {
+    automationRunId,
+    payload: { ...base, ...extra },
+    thread: thread(h, id),
+  });
 }
 
-const outcome = (r: SendMessageResponse) =>
-  r.delivery === "queued" ? r.queuedMessage.waitingOn?.kind : r.delivery;
-const sent = (n: number) => Array<string>(n).fill("sent");
+function finish(h: H, id: string) {
+  applyLoggedThreadLifecycleEvent(h.deps, {
+    event: { type: "run.succeeded" },
+    threadId: id,
+  });
+}
 
-/** `tell` n times, each turn finishing before the next; returns outcomes. */
-async function tell(h: H, id: string, n = 1, extra: Extra = {}) {
-  const results = [];
+async function tell(
+  h: H,
+  id: string,
+  n = 1,
+  extra: Extra = {},
+  automationRunId?: string,
+) {
   for (let i = 0; i < n; i += 1) {
-    results.push(outcome(await send(h, id, extra)));
+    const res = await send(h, id, extra, automationRunId);
+    expect(res.delivery).toBe("sent");
     if (thread(h, id).status === "active") finish(h, id);
   }
-  return results;
+}
+
+function keepDaemonAlive(h: H, now: number) {
+  h.db
+    .update(hostDaemonSessions)
+    .set({ leaseExpiresAt: now + 30_000 })
+    .run();
 }
 
 afterEach(() => vi.restoreAllMocks());
 
-it("holds after a run, joins only exact copies, until the card is gone", async () => {
+it("returns 429 after the limit without parking queue cards, and auto-heals after quiet cooldown", async () => {
   await withTestHarness(async (h) => {
     const id = seedIdleThread(h);
-    expect(await tell(h, id, LIMIT)).toEqual(sent(LIMIT));
-    expect(await tell(h, id)).toEqual([HELD]);
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    await tell(h, id, LIMIT);
+
+    await expect(send(h, id)).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 429 &&
+        err.body.code === "repeated_message_limited",
+    );
     expect(thread(h, id).status).toBe("idle");
-
-    // Other attachments or execution make a card of their own, never dropped.
-    const file = (path: string): Extra => ({
-      input: [...textInput(TEXT), { type: "localFile", path } as PromptInput],
-    });
-    const cases: [Extra, number][] = [
-      [{}, 1],
-      [file("/a.txt"), 2],
-      [file("/b.txt"), 3],
-      [{ reasoningLevel: "high" }, 4],
-    ];
-    for (const [extra, count] of cases) {
-      expect(await tell(h, id, 1, extra)).toEqual([HELD]);
-      expect(cards(h, id)).toHaveLength(count);
-    }
-    // An exact duplicate answers with its own held card's id.
-    const dup = await send(h, id, file("/b.txt"));
-    const dupId = dup.delivery === "queued" ? dup.queuedMessage.id : null;
-    expect(dupId).toBe(cards(h, id)[2]!.id);
-    expect(cards(h, id)).toHaveLength(4);
-
-    const queuedMessageId = cards(h, id)[1]!.id;
-    const now = { mode: "auto" as const, queuedMessageId, threadId: id };
-    await expect(sendQueuedMessageNow(h.deps, now)).resolves.toEqual({
-      delivery: "sent",
-    });
-    expect(thread(h, id).status).toBe("active");
-    finish(h, id);
-
-    // A held same-text card keeps holding past the window, until deleted.
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + WINDOW + 1);
-    // A live daemon heartbeats through the jump (#2171).
-    const leaseExpiresAt = Date.now() + 30_000;
-    h.db.update(hostDaemonSessions).set({ leaseExpiresAt }).run();
-    expect(await tell(h, id)).toEqual([HELD]);
-    expect(cards(h, id)).toHaveLength(3);
-    for (const row of cards(h, id)) {
-      deleteQueuedThreadMessage(h.db, h.deps.hub, row.id);
-    }
-    expect(await tell(h, id)).toEqual(sent(1));
-  });
-});
-
-it("holds a repeat that queued behind a busy turn when it drains", async () => {
-  await withTestHarness(async (h) => {
-    const id = seedIdleThread(h);
-    await tell(h, id, LIMIT - 1);
-    await send(h, id);
-    expect(outcome(await send(h, id))).toBe("thread-busy");
-    finish(h, id);
-
-    await drain(h.deps, { threadId: id });
-    expect(thread(h, id).status).toBe("idle");
-    const waitingOn = JSON.stringify({ kind: HELD });
-    expect(cards(h, id)).toMatchObject([{ waitingOn }]);
-    await expect(drain(h.deps, { threadId: id })).resolves.toBe(false);
-  });
-});
-
-it("neither counts nor breaks the run on steers (even 50) or retries", async () => {
-  await withTestHarness(async (h) => {
-    const id = seedIdleThread(h);
-    await send(h, id);
-    const { environmentId } = thread(h, id);
-    const turn = { providerThreadId: P, threadId: id, turnId: "turn-1" };
-    seed.seedTurnStarted(h.deps, { ...turn, environmentId: environmentId! });
-    for (let i = 0; i < 50; i += 1) {
-      expect(outcome(await send(h, id, { mode: "steer" }))).toBe("sent");
-    }
-    finish(h, id);
-    expect(await tell(h, id, LIMIT - 2)).toEqual(sent(LIMIT - 2));
-
-    await send(h, id);
-    finish(h, id, true);
-    const request = { turnRequestId: null, sendAt: null, reason: "Limited" };
-    const retry = retryFailedTurn(h.deps, { thread: thread(h, id), request });
-    await expect(retry).resolves.toMatchObject({ delivery: "sent" });
-    finish(h, id);
-    expect(await tell(h, id)).toEqual([HELD]);
-  });
-});
-
-it("does not hold after other input, outside the window, or for Loops", async () => {
-  await withTestHarness(async (h) => {
-    const id = seedIdleThread(h);
-    await tell(h, id, LIMIT - 1);
-    await tell(h, id, 1, { input: textInput("something else") });
-    expect(await tell(h, id)).toEqual(sent(1));
-
-    const old = { input: textInput("old repeat") };
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() - WINDOW - 1);
-    await tell(h, id, LIMIT, old);
-    vi.restoreAllMocks();
-    expect(await tell(h, id, 1, old)).toEqual(sent(1));
-
-    const loop = { input: textInput("[room-cli automation due:a1] Check CI") };
-    expect(await tell(h, id, LIMIT + 1, loop)).toEqual(sent(LIMIT + 1));
-  });
-});
-
-it("never holds what a person typed in the app, even after it queued", async () => {
-  await withTestHarness(async (h) => {
-    const id = seedIdleThread(h);
-    const typed = { fromComposer: true as const };
-    expect(await tell(h, id, LIMIT + 1, typed)).toEqual(sent(LIMIT + 1));
-
-    await send(h, id, typed);
-    expect(outcome(await send(h, id, typed))).toBe("thread-busy");
-    finish(h, id);
-    await drain(h.deps, { threadId: id });
-    expect(thread(h, id).status).toBe("active");
     expect(cards(h, id)).toEqual([]);
 
-    // A script's copy of the same text is still held.
-    finish(h, id);
-    expect(await tell(h, id)).toEqual([HELD]);
+    // Hammering during cooldown refreshes it instead of leaking extra turns.
+    now += COOLDOWN - 5_000;
+    keepDaemonAlive(h, now);
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+
+    now += COOLDOWN - 5_000;
+    keepDaemonAlive(h, now);
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+
+    // Going quiet for the full cooldown auto-heals with no manual cleanup.
+    now += COOLDOWN;
+    keepDaemonAlive(h, now);
+    await tell(h, id, 1);
+  });
+});
+
+it("blocks concurrent bursts at ingress without filling the queue", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+    const results = await Promise.allSettled(
+      Array.from({ length: LIMIT + 5 }, () => send(h, id)),
+    );
+    const ok = results.filter((r) => r.status === "fulfilled");
+    const blocked = results.filter(
+      (r) =>
+        r.status === "rejected" &&
+        r.reason instanceof ApiError &&
+        r.reason.status === 429,
+    );
+    expect(ok).toHaveLength(LIMIT);
+    expect(blocked).toHaveLength(5);
+    expect(cards(h, id)).toHaveLength(LIMIT - 1);
+  });
+});
+
+it("allows 1-minute monitors and identical text with different attachments", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    // 1 message per minute never exceeds 7 in 5 minutes.
+    for (let i = 0; i < LIMIT + 2; i += 1) {
+      await tell(h, id, 1);
+      now += 60_000;
+      keepDaemonAlive(h, now);
+    }
+
+    // Same text with different attachments is not treated as identical spam.
+    for (let i = 0; i < LIMIT + 1; i += 1) {
+      await tell(h, id, 1, {
+        input: [
+          ...textInput("analyze"),
+          { type: "localFile", path: `/tmp/${i}.png` } as PromptInput,
+        ],
+      });
+    }
+  });
+});
+
+it("resets on a different message or composer input, and never limits composer sends", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+
+    await tell(h, id, LIMIT);
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+    await tell(h, id, 1, { input: textInput("something else") });
+    await tell(h, id, 1);
+
+    await tell(h, id, LIMIT - 1);
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+    const typed = { fromComposer: true as const };
+    await tell(h, id, LIMIT + 1, typed);
+    await tell(h, id, 1);
+  });
+});
+
+it("exempts agent loops, cloud loops, and distinct script loop runs, while still stopping a tight loop inside one script run", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+
+    await tell(h, id, LIMIT + 2, {
+      input: textInput("[room-cli automation due:a1] Check CI"),
+    });
+    await tell(h, id, LIMIT + 2, {
+      input: textInput('[Cloudroom automation "Watch" due: c1]\n\nCheck prod'),
+    });
+
+    // Scheduled script loop ticks each carry their own ROOM_AUTOMATION_RUN_ID.
+    for (let i = 0; i < LIMIT + 4; i += 1) {
+      await tell(h, id, 1, {}, `arun_${i}`);
+    }
+
+    // A buggy loop inside a single script run shares one run ID and still trips.
+    await tell(h, id, LIMIT, {}, "arun_buggy");
+    await expect(send(h, id, {}, "arun_buggy")).rejects.toMatchObject({
+      status: 429,
+    });
+
+    // HTTP route forwards x-cloudroom-automation-run-id cleanly.
+    const res = await h.app.request(`/api/v1/threads/${id}/send`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [AUTOMATION_RUN_HEADER]: "arun_buggy",
+      },
+      body: JSON.stringify({
+        input: textInput(TEXT),
+        mode: "queue-if-active",
+      }),
+    });
+    expect(res.status).toBe(429);
+
+    // Distinct run ID via HTTP route succeeds even while arun_buggy is limited.
+    const okRes = await h.app.request(`/api/v1/threads/${id}/send`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [AUTOMATION_RUN_HEADER]: "arun_fresh",
+      },
+      body: JSON.stringify({
+        input: textInput(TEXT),
+        mode: "queue-if-active",
+      }),
+    });
+    expect(okRes.status).toBe(200);
+  });
+});
+
+it("rolls back failed sends and isolates senders from each other", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+    const senderA = seedIdleThread(h);
+    const senderB = seedIdleThread(h);
+
+    // A rejected dispatch (archived thread) rolls back and does not consume budget.
+    h.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, id))
+      .run();
+    for (let i = 0; i < LIMIT + 2; i += 1) {
+      await expect(send(h, id)).rejects.toThrow();
+    }
+    h.db
+      .update(threads)
+      .set({ archivedAt: null })
+      .where(eq(threads.id, id))
+      .run();
+    await tell(h, id, LIMIT);
+
+    // Sender A hitting its limit does not block sender B on the same thread.
+    await tell(h, id, LIMIT, { senderThreadId: senderA });
+    await expect(
+      send(h, id, { senderThreadId: senderA }),
+    ).rejects.toMatchObject({ status: 429 });
+    await tell(h, id, 1, { senderThreadId: senderB });
+
+    // Outside the window, old sends drop off naturally.
+    let now = Date.now() + WINDOW + 1;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    keepDaemonAlive(h, now);
+    await tell(h, id, 1, { senderThreadId: senderA });
+  });
+});
+
+it("does not stick in cooldown after concurrent failures, failed composer sends, or replays", async () => {
+  await withTestHarness(async (h) => {
+    const id = seedIdleThread(h);
+
+    // 8 concurrent rejected sends must not leave a phantom cooldown with 0 accepted sends.
+    h.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, id))
+      .run();
+    await Promise.allSettled(
+      Array.from({ length: LIMIT + 2 }, () => send(h, id)),
+    );
+    h.db
+      .update(threads)
+      .set({ archivedAt: null })
+      .where(eq(threads.id, id))
+      .run();
+    await tell(h, id, LIMIT);
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+
+    // A failed composer send (rejected inside dispatch) must not clear an active cooldown.
+    h.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, id))
+      .run();
+    await expect(send(h, id, { fromComposer: true })).rejects.toThrow();
+    h.db
+      .update(threads)
+      .set({ archivedAt: null })
+      .where(eq(threads.id, id))
+      .run();
+    await expect(send(h, id)).rejects.toMatchObject({ status: 429 });
+
+    // Replays of already-accepted Cloud messages (skipRepeatGuard) are never dropped.
+    for (let i = 0; i < LIMIT + 2; i += 1) {
+      const res = await acceptThreadSendRequest(h.deps, {
+        payload: { input: textInput(TEXT), mode: "queue-if-active" },
+        skipRepeatGuard: true,
+        thread: thread(h, id),
+      });
+      expect(res.delivery).toBe("sent");
+      if (thread(h, id).status === "active") finish(h, id);
+    }
+
+    // Active scope tracking stays strictly bounded under burst churn.
+    const fakeDb = {};
+    for (let i = 0; i < MAX_TRACKED_REPEAT_SCOPES + 50; i += 1) {
+      reserveRepeatedMessageSend(fakeDb, {
+        input: textInput("ping"),
+        threadId: `thr_${i}`,
+      });
+    }
+    // The earliest scope was evicted to respect MAX_TRACKED_REPEAT_SCOPES.
+    for (let i = 0; i < LIMIT; i += 1) {
+      reserveRepeatedMessageSend(fakeDb, {
+        input: textInput("ping"),
+        threadId: "thr_0",
+      });
+    }
+    expect(() =>
+      reserveRepeatedMessageSend(fakeDb, {
+        input: textInput("ping"),
+        threadId: "thr_0",
+      }),
+    ).toThrow(ApiError);
   });
 });

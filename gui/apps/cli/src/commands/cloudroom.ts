@@ -1,9 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, constants, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink } from "node:fs/promises";
+import { appendFile, chmod, constants, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { promisify } from "node:util";
+import { gunzipSync } from "node:zlib";
 import { Command } from "commander";
 import type { AutoDeleteDays, CloudEnvironmentChange, CloudVps } from "@cloudroom/sdk";
 import { action } from "../action.js";
@@ -27,7 +28,7 @@ const TAR = process.platform === "win32" ? `${process.env.SystemRoot ?? "C:\\Win
 
 // One `&&` step, so a missing path fails here instead of sending an empty archive. A pulled symlink is followed (-H, -h):
 // skipping it also left nothing to unpack (#1454).
-export const WINDOWS_PULL_ARCHIVE = `ls -d -- "$n" >/dev/null && { l=$(find -H "$n" -type l | wc -l); [ "$l" = 0 ] || printf 'Skipped %s symlink(s): Windows tar cannot create them.\\n' "$l" >&2; find -H "$n" ! -type l -print0 | tar -h --null --no-recursion -czf - -T -; }`;
+export const WINDOWS_PULL_ARCHIVE = `ls -d -- "$n" >/dev/null && { l=$(find -H "$n" -type l | wc -l); [ "$l" = 0 ] || printf 'Skipped %s symlink(s): Windows tar cannot create them.\\n' "$l" >&2; find -H "$n" ! -type l -print0 | tar -h --null --no-recursion -cf - -T -; }`;
 
 const THIS_COMPUTER = process.platform === "win32" ? "this PC" : process.platform === "darwin" ? "this Mac" : "this computer";
 const COMPUTER_TITLE = process.platform === "darwin" ? "Mac" : "Computer";
@@ -94,8 +95,16 @@ async function runOnVm(url: string, target: VmTarget, command: string, stdin = B
   return { stdout: Buffer.from(result.stdout, "hex"), stderr: Buffer.from(result.stderr, "hex") };
 }
 
-// Under the app's 16 MiB stdin limit; the app splits each piece again for the sandbox proxy.
-const PUSH_PIECE = 12 * 1024 * 1024;
+// Under the 16 MiB a command may take in or print; the app splits a pushed piece again for the sandbox proxy.
+const PIECE = 12 * 1024 * 1024;
+
+/** Moves one piece, up to three times. */
+async function retried<T>(move: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try { return await move(); }
+    catch (error) { if (attempt === 3) throw error; }
+  }
+}
 
 /** Appends `file` to `remote` on the VM piece by piece, so big pushes never sit in memory (feedback #490).
  *  Each piece first truncates to its offset, so a retry never duplicates data. */
@@ -103,18 +112,36 @@ async function uploadFile(url: string, target: VmTarget, file: string, remote: s
   const handle = await open(file);
   try {
     const { size } = await handle.stat();
-    for (let offset = 0; offset < size; offset += PUSH_PIECE) {
-      const length = Math.min(PUSH_PIECE, size - offset);
+    for (let offset = 0; offset < size; offset += PIECE) {
+      const length = Math.min(PIECE, size - offset);
       const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, offset);
       const piece = buffer.subarray(0, bytesRead);
-      for (let attempt = 1; ; attempt++) {
-        try { await runOnVm(url, target, `mkdir -p ~/.cache/cloudroom && truncate -s ${offset} ${remote} && cat >> ${remote}`, piece); break; }
-        catch (error) { if (attempt === 3) throw error; }
-      }
-      if (size > PUSH_PIECE) process.stderr.write(`Sent ${Math.round((offset + bytesRead) / 2 ** 20)} of ${Math.round(size / 2 ** 20)} MiB\n`);
+      await retried(() => runOnVm(url, target, `mkdir -p ~/.cache/cloudroom && truncate -s ${offset} ${remote} && cat >> ${remote}`, piece));
+      if (size > PIECE) process.stderr.write(`Sent ${Math.round((offset + bytesRead) / 2 ** 20)} of ${Math.round(size / 2 ** 20)} MiB\n`);
     }
   } finally {
     await handle.close();
+  }
+}
+
+/** Saves the tar that `pack` prints on the VM as `file`, piece by piece, so big pulls never sit in memory. The first piece
+ *  comes with the answer, so a small pull takes one request; the rest waits in the VM's /tmp. Each piece is gzipped, not
+ *  the whole tar: gzipping a big one outlasts the 100 s a proxy waits. Returns `pack`'s stderr, then the rest's size. */
+async function downloadTar(url: string, target: VmTarget, pack: string, file: string): Promise<Buffer> {
+  const rest = `/tmp/cloudroom-pull-${randomUUID()}.tar`;
+  let size: number | undefined;
+  try {
+    const first = await runOnVm(url, target, `set -o pipefail; { ${pack}; } | { head -c ${PIECE} | gzip -1; cat > ${rest}; } && wc -c < ${rest} >&2 && { [ -s ${rest} ] || rm ${rest}; }`);
+    size = Number(lastLine(first.stderr));
+    await appendFile(file, gunzipSync(first.stdout));
+    for (let offset = 0; offset < size; offset += PIECE) {
+      const piece = await retried(async () => gunzipSync((await runOnVm(url, target, `set -o pipefail; dd bs=${PIECE} skip=${offset / PIECE} count=1 iflag=fullblock status=none < ${rest} | gzip -1`)).stdout));
+      await appendFile(file, piece);
+      process.stderr.write(`Received ${Math.round((PIECE + offset + piece.length) / 2 ** 20)} of ${Math.round((PIECE + size) / 2 ** 20)} MiB\n`);
+    }
+    return first.stderr;
+  } finally {
+    if (size !== 0) await runOnVm(url, target, `rm -f ${rest}`).catch(() => {});
   }
 }
 
@@ -141,14 +168,13 @@ async function discard(staging: string): Promise<void> {
  *  into the `target` folder, under a name chosen here; else at `target`, a new name. Returns where the copy landed.
  *  Into a folder it is like `cp -R`: a folder merges with one of the same name (which keeps its own mode),
  *  a file or symlink replaces what is there, and a type clash is refused. A symlink at `to` is replaced, never followed. */
-export async function placePull(archive: Buffer, source: string, target: string, inside: boolean): Promise<string> {
+export async function placePull(archive: string, source: string, target: string, inside: boolean): Promise<string> {
   const taken = (path: string) => new Error(`${path} already exists; nothing was copied.`);
   const staging = await mkdtemp(join(await realpath(inside ? target : dirname(target)), ".cloudroom-"));
   try {
     await new Promise<void>((resolve, reject) => {
-      const tar = spawn(TAR, ["-xzf", "-", "-C", staging], { stdio: ["pipe", "inherit", "inherit"] });
+      const tar = spawn(TAR, ["-xf", archive, "-C", staging], { stdio: ["ignore", "inherit", "inherit"] });
       tar.on("error", reject).on("close", (code) => code === 0 ? resolve() : reject(new Error("Could not unpack the copied files.")));
-      tar.stdin.end(archive);
     });
     const [entry, ...rest] = await readdir(staging);
     if (!entry || rest.length) throw new Error("Could not unpack the copied files.");
@@ -205,11 +231,17 @@ export function registerVmCommands(program: Command, getUrl: () => string): void
       const inside = endsWithSeparator(target) || await stat(target).then((s) => s.isDirectory(), () => false);
       const taken = new Error(`${target} already exists; nothing was copied.`);
       if (!inside && await lstat(target).then(() => true, () => false)) throw taken;
-      const { stdout: archive, stderr } = await runOnVm(getUrl(), options, `p=${quote(source)}; case $p in */) [ -L "\${p%/}" ] && p=$p.;; esac; case $(basename -- "$p") in .|..) p=$(cd -P -- "$p" >/dev/null && pwd -P) || exit 1;; esac; `
-        + `n=$(basename -- "$p"); cd -- "$(dirname -- "$p")" && ${process.platform === "win32" ? WINDOWS_PULL_ARCHIVE : `tar -czf - -- "$n"`} && printf '%s\\n' "$n" >&2`);
-      if (process.platform === "win32") process.stderr.write(stderr.toString().trim().split("\n").slice(0, -1).map((line) => `${line}\n`).join(""));
-      await mkdir(inside ? target : dirname(target), { recursive: true });
-      console.log(JSON.stringify({ copied: source, to: await placePull(archive, source, target, inside) }));
+      const local = await mkdtemp(join(tmpdir(), "room-pull-"));
+      try {
+        const archive = join(local, "pull.tar");
+        const stderr = await downloadTar(getUrl(), options, `p=${quote(source)}; case $p in */) [ -L "\${p%/}" ] && p=$p.;; esac; case $(basename -- "$p") in .|..) p=$(cd -P -- "$p" >/dev/null && pwd -P) || exit 1;; esac; `
+          + `n=$(basename -- "$p"); cd -- "$(dirname -- "$p")" && ${process.platform === "win32" ? WINDOWS_PULL_ARCHIVE : `tar -cf - -- "$n"`}`, archive);
+        if (process.platform === "win32") process.stderr.write(stderr.toString().trim().split("\n").slice(0, -1).map((line) => `${line}\n`).join(""));
+        await mkdir(inside ? target : dirname(target), { recursive: true });
+        console.log(JSON.stringify({ copied: source, to: await placePull(archive, source, target, inside) }));
+      } finally {
+        await rm(local, { recursive: true, force: true });
+      }
     }));
   vm.command("push <local-path> [vm-path]").description(`Copy a file or folder from ${THIS_COMPUTER} to the VM or sandbox, like cp: into an existing folder or a path ending in / (default: agent home), else under that new name, which must not exist yet.`)
     .option(...THREAD_OPTION)

@@ -32,9 +32,13 @@ files). Pick only what its prompt and script need. Without it, it gets all of th
 
 Schedules:
 
-  --cron <expression> --timezone <iana-timezone>
+  --cron <expression> [--timezone <iana-timezone>]
   --at <iso-date-time>
   --in <duration>                 For example: 5m, 2h, or 24h
+
+Without `--timezone`, a new loop runs on the user's time zone (Settings → General)
+and moves with it when they travel. A zone, like `Europe/Warsaw`, keeps it there.
+On update, `--timezone mine` makes a loop follow the user.
 
 Agent execution:
 

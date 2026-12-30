@@ -146,9 +146,9 @@ const NO_LINK_ERROR = "Claude Code did not produce a sign-in link within 45 seco
 
 /** For telemetry: `linkMs` is when Claude printed its sign-in link (null: it never did), `seenAt` the last time a screen
  *  read this sign-in's status, so a timeout tells "the user left" from "the user watched it hang". */
-interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; finishedAt: number | null; stop: () => void; submitCode: (code: string) => Promise<void>; started: number; linkMs: number | null; seenAt: number | null }
+interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; saving: boolean; finishedAt: number | null; stop: () => void; submitCode: (code: string) => Promise<void>; started: number; linkMs: number | null; seenAt: number | null }
 let tokenRun: TokenRun | null = null;
-const newRun = (id: string, stop: () => void, submitCode: (code: string) => Promise<void>): TokenRun => ({ id, url: null, error: null, done: false, finishedAt: null, stop, submitCode, started: Date.now(), linkMs: null, seenAt: null });
+const newRun = (id: string, stop: () => void, submitCode: (code: string) => Promise<void>): TokenRun => ({ id, url: null, error: null, done: false, saving: false, finishedAt: null, stop, submitCode, started: Date.now(), linkMs: null, seenAt: null });
 
 /** Keeps Claude's sign-in link once it is a real one, and when it first appeared. */
 function sawLink(run: TokenRun, url: string | null | undefined, onFirstLink?: () => void): boolean {
@@ -186,9 +186,8 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
   };
   let output = "";
   let pasted = false;
-  let saving = false;
-  const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
-    if (run.done || !child.stdin?.writable) throw failed("Sign-in expired. Start again.");
+  const run = newRun(id, () => { if (!run.saving) finish("Claude sign-in was cancelled."); }, async (code) => {
+    if (run.done || run.saving || !child.stdin?.writable) throw failed("Sign-in expired. Start again.");
     pasted = true;
     child.stdin.write(`${code}\r`);
   });
@@ -213,13 +212,16 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     if (run.done) return;
     output = (output + chunk.toString()).slice(-65536);
     const token = readClaudeToken(output);
-    if (!token || saving) return;
-    saving = true;
+    if (!token || run.saving) return;
+    run.saving = true;
+    clearTimeout(timer);
+    clearTimeout(linkTimer);
+    clearInterval(poll);
     stopChild();
     save(token).then(() => finish(null), (error: unknown) => finish(error instanceof Error ? error.message : String(error)));
   });
-  child.on("error", () => finish("Could not start Claude Code on this computer."));
-  child.on("close", () => { if (!saving && !run.done) finish("Claude sign-in did not finish. Try again."); });
+  child.on("error", () => { if (!run.saving) finish("Could not start Claude Code on this computer."); });
+  child.on("close", () => { if (!run.saving && !run.done) finish("Claude sign-in did not finish. Try again."); });
   return run;
 }
 
@@ -246,8 +248,8 @@ function runWindowsSetupToken(deps: AppDeps, id: string, binary: string, save: (
 /** Polls the daemon's setup-token run. A failed call (the daemon disconnected) ends the sign-in at once. */
 export function runDaemonSetupToken(id: string, binary: string, save: (token: string) => Promise<unknown>, step: SetupTokenStep, report = true): TokenRun {
   let pasted = false;
-  const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
-    if (run.done) throw failed("Sign-in expired. Start again.");
+  const run = newRun(id, () => { if (!run.saving) finish("Claude sign-in was cancelled."); }, async (code) => {
+    if (run.done || run.saving) throw failed("Sign-in expired. Start again.");
     pasted = true;
     const result = await step("input", code);
     if (result.state !== "running" && !result.token) throw failed("Sign-in expired. Start again.");
@@ -266,12 +268,14 @@ export function runDaemonSetupToken(id: string, binary: string, save: (token: st
   const timer = setTimeout(() => finish("Claude sign-in timed out. Try again."), SETUP_TOKEN_TIMEOUT_MS);
   const linkTimer = setTimeout(() => { if (!run.url) finish(NO_LINK_ERROR); }, PRE_LINK_TIMEOUT_MS);
   const check = (action: "start" | "read") => void step(action).then((result) => {
-    if (run.done) return;
+    if (run.done || run.saving) return;
     screen = result.screen;
     sawLink(run, result.url, () => clearTimeout(linkTimer));
     if (result.token) {
+      run.saving = true;
       clearTimeout(timer);
       clearTimeout(linkTimer);
+      clearTimeout(next);
       void step("cancel").catch(() => {});
       save(result.token).then(() => finish(null), (error: unknown) => finish(error instanceof Error ? error.message : String(error)));
       return;
@@ -382,6 +386,11 @@ export function hasActiveClaudeTokenRun(): boolean {
   return Boolean(tokenRun && !tokenRun.done);
 }
 
+/** True when a local setup-token run or its pre-sign-in install is active. */
+export function hasLocalClaudeToken(): boolean {
+  return Boolean((tokenRun && !tokenRun.done) || (installWait && !installWait.error));
+}
+
 /** Feeds a pasted one-time code into the running `claude setup-token` prompt and waits briefly for it to finish. */
 export async function submitClaudeTokenCode(code: string): Promise<void> {
   const clean = code.replace(/[\x00-\x1f\x7f]/g, "").trim();
@@ -396,13 +405,19 @@ export async function submitClaudeTokenCode(code: string): Promise<void> {
   }
 }
 
-/** Stops the running sign-in, or the sign-in waiting for its install; false when neither was running. The install itself goes on. */
-export function cancelClaudeToken(): boolean {
-  const run = tokenRun, wait = installWait;
-  tokenRun = null;
-  installWait = null;
-  run?.stop();
-  return Boolean(run || wait);
+/** Stops the running sign-in, or the sign-in waiting for its install; false when none matched or a token is already saving.
+ *  When `requestId` is given, only a run or install with that ID is stopped so a delayed cancel never kills a newer attempt. */
+export function cancelClaudeToken(requestId?: string): boolean {
+  const run = tokenRun && (!requestId || tokenRun.id === requestId) ? tokenRun : null;
+  const wait = installWait && (!requestId || installWait.id === requestId) ? installWait : null;
+  if (!run && !wait) return false;
+  if (run?.saving) return false;
+  if (run) {
+    tokenRun = null;
+    run.stop();
+  }
+  if (wait) installWait = null;
+  return true;
 }
 
 /** Shows an install or a running sign-in as `waiting`, with the sign-in link once there is one. A failed install stays until the user

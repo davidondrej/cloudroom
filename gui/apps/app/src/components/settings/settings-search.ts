@@ -189,6 +189,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Wallpaper", "background image photo picture gif"],
     ["Always show one-click scans", "workflow cyber scan new thread loops"],
   ]),
+  // After Appearance, so the typo "thme" finds Theme first.
+  ...entries("general", "Time zone", [
+    ["Time zone", "timezone clock hours city travel local loops"],
+  ]),
   ...entries("keyboard", undefined, [
     ["Keyboard shortcuts", "hotkeys keybindings keys"],
     ["Show keyboard hints when holding CMD / Control", "hotkeys command"],

@@ -446,6 +446,35 @@ class MixedHarnessTests(unittest.TestCase):
         until(lambda:self.service.session('cr_pi')['receipts'][key]['state']=='completed','ran '+key,30)
         return json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
 
+    def test_child_without_computer_access_skips_the_picker(self):
+        from workspaces import WorkspaceTests
+        api = WorkspaceTests.api(self)
+        def run(key):
+            # Two older helpers checked in without standby streams.
+            for device in ['a'*32, 'b'*32]:
+                self.service.request('GET',f'/v1/mac/jobs?device={device}',None,403)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            self.addCleanup(connection.close)
+            self.send('pi',key,f"run computer {self.root/'mac.sock'}")
+            def card():
+                return next((r['data'] for r in self.service.records('cr_pi') if r['kind']=='computer_pick'),None)
+            until(lambda:card() or self.service.session('cr_pi')['receipts'][key]['state']=='completed','picker or refusal',10)
+            return card()
+
+        api.allow_mac = False
+        self.previews()
+        self.assertIsNone(run('sub_denied'))
+        self.assertIn('no access to the user',self.ran('sub_denied')['error'])
+
+        # A fresh Core with --secrets none --allow-mac still asks.
+        self.service.stop()
+        api.allow_mac = True
+        self.start()
+        card = run('sub_allowed')
+        self.assertEqual(card['state'],'open')
+        self.service.request('POST',f"/v1/sessions/cr_pi/computer/{card['id']}",{},202)
+        self.settled('pi','sub_allowed')
+
     def test_switching_computers_answers_the_open_card(self):
         # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
         paired = self.previews()

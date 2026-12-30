@@ -1502,7 +1502,7 @@ function findChildTell(
     : null;
   // A tell reaches the parent wrapped in its sender line.
   const told = renderTemplate("agentThreadMessage", {
-    messageText: report.reply ?? "",
+    messageText: defuseInstructions(report.reply ?? ""),
     senderThreadId: item.childThread.id,
   });
   if (

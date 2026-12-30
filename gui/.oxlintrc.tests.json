@@ -30,7 +30,6 @@
               "apps/host-daemon/src/provider-installation-gate.test.ts": 1,
               "apps/server/test/internal/internal-event-append-ownership.test.ts": 1,
               "apps/server/test/services/cloudroom-account.test.ts": 1,
-              "apps/server/test/services/cloudroom-sandboxes.test.ts": 11,
               "apps/server/test/services/plugins/accounts-plugin.test.ts": 1,
               "apps/server/test/services/plugins/builtin-plugins.test.ts": 3,
               "apps/server/test/services/plugins/plugin-background.test.ts": 1,

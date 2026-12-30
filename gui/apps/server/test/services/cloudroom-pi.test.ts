@@ -192,6 +192,7 @@ it.each(["pi", "codex"])("sends selected skills, folder and project tags in Clou
     if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: providerId, provider: "fixture", model: "test-model" }] });
     if (req.url === "/v1/ready") return json({ ready: true });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
+    if (req.method === "GET") return json({}, 404);
     let text = ""; for await (const chunk of req) text += chunk;
     const body = JSON.parse(text);
     const command = req.url === "/v1/sessions" ? "start" : "prompt";

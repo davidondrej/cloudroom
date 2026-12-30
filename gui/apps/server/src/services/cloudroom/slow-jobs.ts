@@ -11,6 +11,9 @@ import { binding } from "./store.js";
 const WORDS =
   /blend|render|\b3d\b|bpy|cycles|\bscene|\bframes?\b|export|train|epoch|\bloss\b|fine-?tun|lora|\bmodels?\b|checkpoint|ckpt|weights|inference|embed|llm|llama|gguf|transformers|torch|tensor|cuda|\bgpu\b|neural|whisper|transcri|speech|audio|\bstems?\b|diffusion|sdxl|flux|comfy|images?\b|photos?\b|video|upscal|yolo|detect|segment|colmap|splat|rembg|learning rate|subtitl|caption|\bsrt\b|qwen|gemma|mi[sx]tral|deepseek|hugging ?face|\bbert|esrgan|gfpgan|controlnet|inpaint|img2|txt2|dreambooth|demucs|vocals|musicgen|diari[sz]|pyannote|nerf|gaussian|photogrammetry|denois|depth map|\bposes?\b|pictures?\b|keras|\bjax\b|resnet|\bu-?net\b|\bcnn\b|\bgan\b|reinforcement/i;
 const ON_GPU_ALREADY = /room-cli gpu/;
+// Like thread-view's MAC_REMOTE_CMD_RE, match a command, not a mention in a model prompt.
+const ON_USER_COMPUTER =
+  /(?:^|[;&|\n(])\s*(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"']\S*)\s+)*(?:timeout\s+(?:-\S+\s+)*\S+\s+)?(?:\S*\/)?(?:room-cli|cloudroom)\s+(?:mac|local)\s+run\b/;
 /** What the check gets to read. `said` is the agent's last sentence or two: without them, `python run.py` could be anything. */
 const MAX_COMMAND = 4_000, MAX_SAID = 400;
 const KEY = "cloudroom_slow_gpu_jobs", SLOW_MS = 5 * 60_000, KEPT = 50, KEPT_MS = 30 * 86_400_000;
@@ -37,7 +40,8 @@ export function gpuJobOf(db: DbQueryConnection, { threadId, itemId }: Item, star
   // A background job only shows Claude's name for it. The call it came from has that name and the real command.
   const real = task && newest(before, inTurn, eq(events.type, "item/started"), eq(field("$.item.arguments.description"), start.command))?.command;
   const job = { command: (extractShellCommandFromString(real || start.command) ?? "").slice(0, MAX_COMMAND), said: (real ? `${text}\n${start.command}` : text).trim().slice(-MAX_SAID), startedAt: start.at };
-  return !ON_GPU_ALREADY.test(job.command) && (WORDS.test(job.command) || WORDS.test(job.said)) ? job : null;
+  if (ON_GPU_ALREADY.test(job.command) || ON_USER_COMPUTER.test(job.command)) return null;
+  return WORDS.test(job.command) || WORDS.test(job.said) ? job : null;
 }
 
 /** What a command runs: Blender, else its script (`train.py`), else its first real word (`whisper`). */
@@ -54,7 +58,7 @@ function alike(db: DbQueryConnection, a: Run, b: Run): boolean {
   return program !== undefined && program === programOf(b.command) && home(a) === home(b);
 }
 
-const kept = (db: DbQueryConnection) => ((readSingleSetting(db, KEY) ?? []) as SlowRun[]).filter((run) => run.at > Date.now() - KEPT_MS);
+const kept = (db: DbQueryConnection) => ((readSingleSetting(db, KEY) ?? []) as SlowRun[]).filter((run) => run.at > Date.now() - KEPT_MS && !ON_USER_COMPUTER.test(run.command));
 
 /** A command in a Cloud thread worked: one that looks like GPU work and took minutes is kept, instead of its last run. */
 export function noteSlowRun(db: DbQueryConnection, item: Item, endedAt: number): void {

@@ -422,7 +422,20 @@ export async function resolveCreateThreadEnvironment(
     if (!parentThread.environmentId) {
       throw new Error("Personal parent thread is missing an environment");
     }
-    return { type: "reuse", environmentId: parentThread.environmentId };
+    const requested = args.requestedEnvironment;
+    const hostId =
+      requested.type === "host"
+        ? requested.hostId
+        : requested.type === "provider" && requested.machine?.type === "existing"
+          ? requested.machine.hostId
+          : undefined;
+    const parentEnvironment =
+      hostId === undefined
+        ? null
+        : getEnvironment(deps.db, parentThread.environmentId);
+    if (parentEnvironment === null || parentEnvironment.hostId === hostId) {
+      return { type: "reuse", environmentId: parentThread.environmentId };
+    }
   }
   if (
     hasLiveParent &&

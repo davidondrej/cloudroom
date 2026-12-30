@@ -210,6 +210,12 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
+Settings → General → Time zone is your time zone. Agents write times in it, and
+loops on "My time" move with it. It follows this computer until you pick one, also
+when you travel (on Windows, after an app restart).
+`room-cli settings general timeZone` shows it. Add a name like `Asia/Bangkok` to
+change it, or `null` to follow this computer again.
+
 The optional Streamer mode plugin hides private things on screen while you record
 or share your screen: API keys, passwords, emails, IP addresses, and your own list
 under "Also hide" (kept on this computer). Install it on the Plugins page, then
@@ -257,16 +263,19 @@ Connect when missing), its CLI version, the Auto-update switch
 With Auto-update on, Cloudroom checks connected machines on startup, on
 reconnect, and every two minutes. A check skips an agent that answered in the
 last 30 minutes: each answer can run npm and `claude doctor` on the machine.
-Opening Settings → Updates still asks the machine right away. Cloudroom
-installs updates as soon as it finds them,
-even while threads run. Settings shows progress. A failed update retries
+Opening Settings → Updates still asks the machine right away. An update waits
+until none of that agent's Local threads on that machine is working; Cloud
+threads don't count. Until then the usual Update button stays, for updating
+right away. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their
 own release channels. On Windows, a Cursor build such as `2026.12.10-bbb5732`
 counts as newer only on a later day: Cursor's launcher there picks builds by
 date (#4235).
-The switch is off by default and shows for agents whose newest version
-Cloudroom can read: npm CLIs and Cursor (from its install script).
+The switch shows for agents whose newest version Cloudroom can read: npm CLIs
+and Cursor (from its install script). Cloudroom turns it on once for Claude
+Code, unless Claude Code's own background updates are off
+(`DISABLE_AUTOUPDATER`). It is off by default for the others.
 Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.

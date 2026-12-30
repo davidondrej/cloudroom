@@ -40,7 +40,6 @@ const WAITS: Record<
   provisioning: { canSendNow: false, icon: "Folder" },
   "host-offline": { canSendNow: false, icon: "CloudOff" },
   interaction: { canSendNow: false, icon: "CircleQuestion" },
-  "repeated-message": { canSendNow: true, icon: "AlertCircle" },
   plugin: { canSendNow: true, icon: null },
 };
 
@@ -69,7 +68,7 @@ export function formatQueuedMessageCountdown(
 
 export const isQueuedMessageSendNowAllowed = (
   waitingOn: QueuedMessageWaitingOn | null,
-): boolean => waitingOn === null || WAITS[waitingOn.kind].canSendNow;
+): boolean => waitingOn === null || (WAITS[waitingOn.kind]?.canSendNow ?? true);
 
 export const queuedMessageHasWaitLine = ({
   failureReason,
@@ -87,7 +86,7 @@ export function queuedMessageWaitIcon({
 }: QueuedMessageState): IconName | null {
   if (failureReason !== null) return "AlertCircle";
   if (payload.kind === "retry") return "RotateCcw";
-  return waitingOn && WAITS[waitingOn.kind].icon;
+  return waitingOn ? (WAITS[waitingOn.kind]?.icon ?? null) : null;
 }
 
 export const queuedMessageFallbackTitle = ({
@@ -147,8 +146,6 @@ export function describeQueuedMessageWait({
       return `Waiting for ${waitingOn.hostName} to be ready`;
     case "interaction":
       return "Waiting for your reply";
-    case "repeated-message":
-      return "Held: same message sent many times in a row";
     case "plugin":
       return holder && `H${holder.slice(1)}`;
   }

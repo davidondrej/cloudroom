@@ -196,12 +196,17 @@ pub struct Session {
     pub checkpoint: Option<Value>,
     pub rewind_request: Option<String>,
     pub parent_session: Option<String>,
-    // The parent an archive detached this working child from (#603): archiving that parent again archives it (#4451).
+    // The parent an older Core's archive detached this working child from: archiving that parent again archives it (#4451).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_from: Option<String>,
     // Archived by `room-cli thread archive`; `thread list` hides it unless asked.
     #[serde(default)]
     pub archived: bool,
+    // The record that archived it, while nothing the user did came after: the session list says the archive is the
+    // user's latest word, so an app can close its row (#4560). None after a restore or the user's work, and for an
+    // archive an older Core's snapshot kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_since: Option<u64>,
     // Pinned by `room-cli thread pin` or `thread spawn --pin`; lets late-joining apps pin a shared child once.
     #[serde(default)]
     pub pinned: bool,

@@ -25,6 +25,10 @@ import { editThreadMessage } from "../../services/threads/thread-edit-message.js
 import { getLastProviderThreadId } from "../../services/threads/thread-events.js";
 import { continueInFreshSession } from "../../services/threads/thread-harness-switch.js";
 import { installThreadMoves } from "../../services/threads/thread-move.js";
+import {
+  AUTOMATION_RUN_HEADER,
+  readAutomationRunIdHeader,
+} from "../../services/threads/repeated-message-guard.js";
 import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
 import { ensureThreadIsWritable } from "../../services/threads/thread-send.js";
 import { retryFailedTurn } from "../../services/threads/turn-retry.js";
@@ -70,8 +74,12 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       projectId: thread.projectId,
       threadId: thread.id,
     });
+    const automationRunId =
+      getGateAuthKind(context) === "machine"
+        ? undefined
+        : readAutomationRunIdHeader(context.req.header(AUTOMATION_RUN_HEADER));
     return context.json(
-      await acceptThreadSendRequest(deps, { payload, thread }),
+      await acceptThreadSendRequest(deps, { automationRunId, payload, thread }),
     );
   });
 

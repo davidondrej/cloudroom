@@ -474,22 +474,26 @@ function prependPackagedMacGitBin(): void {
   process.env.PATH = `${gitBin}:${current}`;
 }
 
-// True on this version's first launch here; the marker's mtime is when that was.
+// `versionChanged` on this version's first launch here; the marker's mtime is when that was. Clearing takes about 0.6 s on
+// a Mac, so the backend starts meanwhile: only loading a page has to wait for `cleared`.
 async function clearRendererCacheOnVersionChange(
   userDataPath: string,
   desktopVersion: string,
-): Promise<boolean> {
+): Promise<{ versionChanged: boolean; cleared: Promise<void> }> {
   const markerPath = join(userDataPath, RENDERER_CACHE_VERSION_FILE);
   const previous = await readFile(markerPath, "utf8").then(
     (text) => text.trim(),
     () => null,
   );
   if (previous === desktopVersion) {
-    return false;
+    return { versionChanged: false, cleared: Promise.resolve() };
   }
-  await session.defaultSession.clearCache();
-  await writeFile(markerPath, desktopVersion, "utf8").catch(() => undefined);
-  return true;
+  // A failed clear must not stop the app from opening: the page itself is never reused without asking the server.
+  const cleared = session.defaultSession.clearCache().then(
+    () => writeFile(markerPath, desktopVersion, "utf8").catch(() => undefined),
+    (error: unknown) => desktopLogger.warn(`Clearing the page cache failed; the next start tries again: ${String(error)}`),
+  );
+  return { versionChanged: true, cleared };
 }
 let currentWindowUrl: string | null = null;
 let logViewerLineBuffer: LogLineBuffer | null = null;
@@ -2407,7 +2411,8 @@ function appUpdateNeedsPassword(): boolean {
   );
 }
 
-async function installDownloadedUpdate(): Promise<void> {
+/** `unattended`: nobody at this computer clicked, so Windows' installer must not show a window. */
+async function installDownloadedUpdate(unattended = false): Promise<void> {
   if (desktopAutoUpdateService === null) {
     return;
   }
@@ -2518,7 +2523,7 @@ async function installDownloadedUpdate(): Promise<void> {
       app.once("before-quit", (event) => event.preventDefault());
       setTimeout(() => app.exit(0), UPDATE_QUIT_TIMEOUT_MS);
     }
-    handedOff = desktopAutoUpdateService.installUpdate();
+    handedOff = desktopAutoUpdateService.installUpdate(unattended);
   } finally {
     if (!handedOff && !reopens) updateInstallStarted = false;
     // Windows: the backend may already be stopped, so an install that didn't hand off reopens this version.
@@ -3224,6 +3229,9 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
 }
 
 async function runDesktopApp(): Promise<void> {
+  // Chromium opens at most 6 connections to one address. Right after launch, calls that wait on our website filled all 6,
+  // and every click that needed data hung until one finished. The app's own server needs no such limit.
+  app.commandLine.appendSwitch("ignore-connections-limit", "127.0.0.1");
   // Must run before the first await: Electron reads feature switches once the main script's
   // synchronous part has finished.
   if (process.platform === "win32") {
@@ -3518,9 +3526,9 @@ async function runDesktopApp(): Promise<void> {
   });
   const userDataPath = app.getPath("userData");
   desktopUserDataPath = userDataPath;
-  const versionChanged =
-    app.isPackaged &&
-    (await clearRendererCacheOnVersionChange(userDataPath, desktopVersion));
+  const { versionChanged, cleared: rendererCacheCleared } = app.isPackaged
+    ? await clearRendererCacheOnVersionChange(userDataPath, desktopVersion)
+    : { versionChanged: false, cleared: Promise.resolve() };
 
   assertPathExists({ label: "room-runtime bridge", path: bridgePath });
   assertPathExists({
@@ -3831,25 +3839,23 @@ async function runDesktopApp(): Promise<void> {
         ),
     );
   }
-  if (process.platform === "win32") {
-    void takeFailedWindowsUpdate(userDataPath, desktopVersion)
-      .then((version) => {
-        if (version === null) return;
-        desktopLogger.error(`Restart to update didn't install ${version}; offering the download again.`);
-        desktopAutoUpdateService?.markInstallFailed(version);
-      })
-      .catch(() => undefined);
+  const failedWindowsUpdate =
+    process.platform === "win32" ? await takeFailedWindowsUpdate(userDataPath, desktopVersion).catch(() => null) : null;
+  if (failedWindowsUpdate !== null) {
+    desktopLogger.error(`Restart to update didn't install ${failedWindowsUpdate}; offering the download again.`);
+    desktopAutoUpdateService.markInstallFailed(failedWindowsUpdate);
   }
   desktopAutoUpdateService.subscribe(() => {
     sendDesktopInfoChanged();
   });
-  // A password prompt or Windows installer must never pop up unattended, so skip idle and remote-window installs.
-  if (process.platform !== "win32" && !updateNeedsPassword) {
+  // Nothing may pop up unattended. A password prompt would, so skip idle and remote-window installs then. On Windows they
+  // wait for a staged version: the installer swaps it in silently, or reopens the old one (build/installer.nsh).
+  if (!updateNeedsPassword) {
     idleInstall = startIdleInstall({
-      // After a failed install only a click (here, a browser, or a phone) tries again, never an idle Mac.
-      autoInstall: !restartFailed && !shipItFailed,
+      // After a failed install only a click (here, a browser, or a phone) tries again, never an idle computer.
+      autoInstall: !restartFailed && !shipItFailed && failedWindowsUpdate === null,
       isUpdateDownloaded: () =>
-        desktopAutoUpdateService?.getInfo().updateDownloaded === true,
+        desktopAutoUpdateService?.getInfo().updateDownloaded === true && windowsUpdateStager?.ready() !== false,
       systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
       isBusyNow: () => activeVoiceWebContentsIds.size > 0,
       hasRunningThreads: async () =>
@@ -3864,7 +3870,8 @@ async function runDesktopApp(): Promise<void> {
       },
       install: async () => {
         desktopLogger.info("Installing the downloaded update: this computer was idle, or a window asked to restart.");
-        await installDownloadedUpdate();
+        // "restart now" in a window here was clicked at most 15 s ago: then Cloudroom reopens in front, as usual.
+        await installDownloadedUpdate(powerMonitor.getSystemIdleTime() >= 60);
       },
     });
   }
@@ -4090,6 +4097,8 @@ async function runDesktopApp(): Promise<void> {
     },
     displayWorkAreas: null,
     hideWindows: hideWindowsForTests,
+    // Set by the Windows installer after an idle update (build/installer.nsh).
+    startMinimized: process.argv.includes("--cloudroom-minimized"),
     icon: nativeImage.createFromPath(iconPath),
     isLinuxTransparent: hasLinuxWindowArgument({
       argument: LINUX_TRANSPARENT_WINDOW_ARGUMENT,
@@ -4120,9 +4129,10 @@ async function runDesktopApp(): Promise<void> {
   roomAppLoaded = false;
   startupRetryUrl = null;
   currentWindowUrl = createLoadingViewUrl();
-  const windowsReady = desktopWindowFactory.restoreSavedWindows({
-    initialUrl: currentWindowUrl,
-  });
+  const windowsReady = Promise.all([
+    desktopWindowFactory.restoreSavedWindows({ initialUrl: currentWindowUrl }),
+    rendererCacheCleared,
+  ]);
   // Marks a failed restore handled while the server starts; the awaits below still throw it.
   void windowsReady.catch(() => undefined);
   if (serverTargetStore.getTarget().kind === "builtin") {

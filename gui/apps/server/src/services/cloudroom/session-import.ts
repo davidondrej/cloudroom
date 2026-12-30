@@ -47,7 +47,7 @@ export interface LeftOut {
 }
 // `skip`: why the import would bring nothing over. findSessions reports such a chat in `skipped` and never lists it.
 export interface Found extends NativeSession { path: string; skip?: string; project?: string; projectName?: string; repo?: string; native?: { harness: string; id?: string; path?: string; moved?: boolean } }
-export interface Turn { at: number; text: string; model: string; replies: { at: number; text: string }[] }
+export interface Turn { at: number; text: string; model: string; replies: { at: number; text: string }[]; importedClaudeCheckpointId?: string }
 export type Line = Record<string, any>;
 
 export const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
@@ -315,9 +315,18 @@ async function claudeSessions(files: string[], options: FileScan): Promise<Found
     const updatedAt = await lastMessageAt(path, info, (line) => line.isSidechain !== true && (line.type === "assistant" || claudeUserText(line) !== null), tail);
     // Claude replied, but to slash commands, images, or other agents only: the import would bring over nothing, so say why.
     const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
-    return { id, title: shorten(title ?? first ?? id), cwd, moved, updatedAt, path, ...skip ? { skip } : {} };
+    return { id, title: shorten(title ?? claudePromptTitle(first ?? id)), cwd, moved, updatedAt, path, ...skip ? { skip } : {} };
   });
   return chats.map(({ moved, ...chat }) => ({ ...chat, cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(moved && options.exists(moved, canOpen) ? moved : chat.cwd)) }));
+}
+
+function claudePromptTitle(text: string): string {
+  if (!/^<wake\b[^<>]*\sreason="mention"/.test(text) || !text.endsWith("</wake>")) return text;
+  const trigger = /<message\b[^<>]*\strigger="true"[^<>]*>/.exec(text);
+  if (!trigger) return text;
+  const start = trigger.index + trigger[0].length;
+  const end = text.indexOf("</message>", start);
+  return end < 0 ? text : text.slice(start, end).trim() || text;
 }
 
 function canOpen(folder: string): boolean {
@@ -403,6 +412,7 @@ async function claudeTurns(path: string): Promise<Turn[]> {
     if (typeof line.message.model === "string" && !line.message.model.startsWith("<")) model = line.message.model;
     const last = turns.at(-1);
     if (last?.replies.length === 0) last.model = model;
+    if (last) last.importedClaudeCheckpointId = typeof line.uuid === "string" && line.uuid.trim() ? line.uuid : undefined;
     const text = line.message.content.filter((block: Line) => block?.type === "text").map((block: Line) => block.text).join("\n").trim();
     if (text) turns.at(-1)?.replies.push({ at, text });
   }
@@ -588,7 +598,8 @@ export function historyRows(session: Found, turns: Turn[]): StoredEventRow[] {
       const itemId = `${turnId}-i${replyIndex}`;
       add("item/completed", reply.at, { providerThreadId, item: { type: "agentMessage", id: itemId, text: reply.text } }, turnId, itemId);
     });
-    add("turn/completed", turn.replies.at(-1)?.at ?? turn.at, { providerThreadId, status: "completed" }, turnId);
+    // A generic providerCheckpointId would let a different harness fork this Claude session after a switch.
+    add("turn/completed", turn.replies.at(-1)?.at ?? turn.at, { providerThreadId, status: "completed", importedClaudeCheckpointId: turn.importedClaudeCheckpointId }, turnId);
   });
   return rows;
 }

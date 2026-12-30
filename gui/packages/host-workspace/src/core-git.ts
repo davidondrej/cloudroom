@@ -2,8 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { WorkspaceDiffTarget } from "@cloudroom/domain";
-import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
-import { WorkspaceError, type GitProcessOptions } from "./git.js";
+import { resolveGitProcessEnv, WorkspaceError, type GitProcessOptions } from "./git.js";
 
 const BINARY = process.platform === "win32" ? "cloudroom.exe" : "cloudroom";
 /** The OS and CPU a Core build runs on, as a joined machine's host package names its folder. */
@@ -78,7 +77,7 @@ export function coreGit<T>(
     const child = execFile(binary, ["git", ...args.map(String)], {
       cwd,
       encoding: "utf8",
-      env: sanitizeInheritedChildProcessEnv({ env: process.env, ...(options.shellPath !== undefined ? { shellPath: options.shellPath } : {}) }),
+      env: resolveGitProcessEnv(cwd, { env: undefined, shellPath: options.shellPath }),
       maxBuffer: MAX_OUTPUT_BYTES,
       timeout: options.timeoutMs ?? TIMEOUT_MS,
       windowsHide: true,

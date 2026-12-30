@@ -323,16 +323,23 @@ function formatLineAnchor(lineRange: FilePreviewLineRange | null): string {
     : `#L${lineRange.startLineNumber}-L${lineRange.endLineNumber}`;
 }
 
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu;
+
+// UTF-16 input can contain unpaired surrogates, which encodeURIComponent rejects.
+const encodeFileUrlSegment = (segment: string) =>
+  encodeURIComponent(segment.replace(LONE_SURROGATE_RE, "\uFFFD"));
+
 export function buildLocalFileAnchorHref(
   link: MarkdownPreviewLocalFileLink | null,
   originalHref: string | undefined,
 ): string | undefined {
   if (link && isWindowsDriveLocalFilePath(link.path)) {
     const [drive = "", ...segments] = link.path.split(/[\\/]+/u);
-    return `file:///${drive}/${segments.map(encodeURIComponent).join("/")}${formatLineAnchor(link.lineRange)}`;
+    return `file:///${drive}/${segments.map(encodeFileUrlSegment).join("/")}${formatLineAnchor(link.lineRange)}`;
   }
   if (!link || !link.path.startsWith("/")) {
     return originalHref;
   }
-  return `file://${link.path.split("/").map(encodeURIComponent).join("/")}${formatLineAnchor(link.lineRange)}`;
+  return `file://${link.path.split("/").map(encodeFileUrlSegment).join("/")}${formatLineAnchor(link.lineRange)}`;
 }

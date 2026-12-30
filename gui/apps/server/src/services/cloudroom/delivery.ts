@@ -642,8 +642,8 @@ export class CloudDelivery {
   }
 
   private async handleCommandRefusal(threadId: string, saved: Binding, pending: Command, error: unknown, ctx: { rejectedCommand: boolean; step: string }): Promise<"return" | "continue" | "throw"> {
-    // A stale sandbox address: the catch below wakes it again, so keep the command unsent.
-    const stale = sandboxThread(saved.coreUrl) && staleSandboxAddress(error) && (this.rt.peek(threadId)?.rewoken ?? 0) < STALE_REWAKES;
+    // A dead sandbox address: nobody there refused the command, so it stays unsent until the sandbox answers.
+    const stale = sandboxThread(saved.coreUrl) && staleSandboxAddress(error) && (!sessionNotFound(error) || (this.rt.peek(threadId)?.rewoken ?? 0) < STALE_REWAKES);
     const targeted = ["steer", "edit", "cancel", "reorder"].includes(pending.command) || (pending.command === "model" && Boolean(JSON.parse(pending.input).idleSessionId));
     if (stale || !refused(error, targeted, error instanceof SandboxAsleep)) return "throw";
     if (pending.command === "steer") {
@@ -672,14 +672,15 @@ export class CloudDelivery {
 
   private handleDeliveryError(threadId: string, saved: Binding, error: unknown, ctx: { deliveringCommand: boolean; rejectedCommand: boolean; step: string; client?: CloudroomClient }): void {
     if (error instanceof CloudroomError && error.code === SIGNED_OUT) return; // Not a failure: it waits for the next sign-in.
-    // A stale sandbox address: forget it and wake it again, a few times, before failing the thread's start
-    // (feedback #596, #1076). The 1.5 s delivery timer makes the next try.
-    const sandbox = sandboxThread(saved.coreUrl), stale = Boolean(sandbox) && staleSandboxAddress(error);
+    // A stale sandbox address: forget it and wake it again, a few times, before the thread shows an error
+    // (feedback #596, #1076). The 1.5 s delivery timer makes the next try, then one a minute. A wake its server holds
+    // back (restarting) is no try. The website's own answer to a wake is no address: it is shown as it is.
+    const sandbox = sandboxThread(saved.coreUrl), stale = Boolean(sandbox) && ctx.step !== "wake" && staleSandboxAddress(error);
     const entry = this.rt.state(threadId);
-    if (sandbox && stale && entry.rewoken < STALE_REWAKES) {
-      entry.rewoken += 1;
+    if (sandbox && stale) {
       this.rt.sandboxes.forget(sandbox);
-      return;
+      if (this.rt.sandboxes.held(sandbox) || ++entry.rewoken <= STALE_REWAKES) return;
+      this.rt.sandboxes.rest(sandbox);
     }
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
     // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
@@ -687,7 +688,7 @@ export class CloudDelivery {
     if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") void this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
-    const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));
+    const permanent = stale && !sessionNotFound(error) ? false : error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));
     // A start Core refuses "for now" (a failing login or model check) retries forever. After 2 minutes of that, its
     // Cloud parent hears why, once, so it doesn't wait blind or spawn a twin (#865).
     const unstarted = !binding(this.rt.host.db, threadId)?.sessionId, live = this.rt.host.getThread(threadId);

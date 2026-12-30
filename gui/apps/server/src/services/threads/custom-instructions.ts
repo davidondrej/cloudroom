@@ -15,8 +15,10 @@ import { getAppSettings, getInstalledPlugin, latestContextResetSequence, listThr
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
+import { userTimeZone } from "../system/time-zone.js";
 import { appendTargetedSystemPromptRules } from "./targeted-system-prompts.js";
 
+export { defuseInstructions } from "@cloudroom/domain";
 export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
 const ORGANIZATION_PLUGIN_ID = "organization";
 export const ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER = `The following instructions come from the Cloudroom plugin "${ORGANIZATION_PLUGIN_ID}":\n`;
@@ -52,6 +54,7 @@ export function cloudroomSystemPrompt(
     director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
     uncensored: options.uncensored ? "on" : "",
     free: options.free ? "on" : "",
+    timeZone: userTimeZone(db),
   });
   // Cloud applies targeted rules in Core at spawn time so loops, snapshots, and cross-harness children stay exact.
   return kind === "local"
@@ -129,10 +132,6 @@ export function resolveCustomInstructions(context: Context): string {
 const RESEND_AFTER_MESSAGES = 20;
 const REMOVED = "None now. The user removed them, so the earlier ones no longer apply.";
 const BLOCK = "<cloudroom_custom_instructions>";
-/** Another agent's words for a thread's prompt: every opening or closing tag of the envelope these instructions come
- *  in, in any case or spacing, becomes `<_cloudroom_custom_instructions`, since agents trust it and every chat hides it.
- *  As `defuse` in web/lib/model.ts; safe text comes back unchanged. */
-export const defuseInstructions = (text: string) => text.replace(/<\s*(?:\/\s*)?cloudroom_custom_instructions/gi, "<_cloudroom_custom_instructions");
 const hashOf = (text: string) => (text ? createHash("sha256").update(text).digest("hex").slice(0, 16) : "");
 
 /**

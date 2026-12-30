@@ -457,6 +457,13 @@ pub(super) async fn choose(
     let Some(session) = askable(m, peer) else {
         return unasked().await;
     };
+    // Only a human turn can unlock access after picking a computer.
+    if !m.interactive_human_turn(&session)
+        && let Some(why) = super::kept_off(m).await
+    {
+        super::record_refusal(m, "kept_off", began);
+        return Err(conflict(why));
+    }
     let id = format!(
         "pick-{}-{}",
         mac.run,

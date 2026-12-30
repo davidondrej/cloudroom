@@ -53,6 +53,15 @@ const httpUrl = z.url({ abort: true }).refine((value) => {
   return /^https?:$/.test(protocol) && !username && !password;
 });
 
+/** A name Intl and cron both know, like Asia/Bangkok. Not an offset like +07:00, which cron refuses. */
+const timeZone = text.refine((name) => {
+  try {
+    return /^[A-Za-z]/.test(name) && Boolean(Intl.DateTimeFormat("en", { timeZone: name }));
+  } catch {
+    return false;
+  }
+}, "Use a time zone name like Europe/Warsaw");
+
 const codexContextWindow = num
   .int()
   .min(CODEX_CONTEXT_WINDOW_MIN)
@@ -78,6 +87,8 @@ export const appSettingsSchema = z.strictObject({
   cloudroomInferenceEnabled: flag.default(true),
   /** Uses less memory, CPU and graphics on this computer (docs/scopes/lite-mode.md). */
   liteMode: flag.default(false),
+  /** Agents write times in it, and loops on "My time" move with it. Null: this computer's. */
+  timeZone: timeZone.nullable().default(null),
   /** Overrides Codex's `model_context_window`. Null: Codex's default. */
   codexContextWindow: codexContextWindow.default(null),
   /** Moves threads to Cloudroom Agent when a plan limit hits. */

@@ -1171,7 +1171,8 @@ export function assembleTimelineRows(
     }
   }
 
-  for (const row of rootRows) {
+  for (let i = 0; i < rootRows.length; i += 1) {
+    const row = rootRows[i]!;
     if (row.turnId === null) {
       drafts.push({
         kind: "row",
@@ -1200,11 +1201,14 @@ export function assembleTimelineRows(
         }
       }
     }
-    // A late Claude echo would become the final reply and hide the billing card inside the turn.
+    // Drop Claude's echo before grouping can put the model fallback notice between it and the error.
     if (turn.status === "error" && row.kind === "conversation" && row.role === "assistant") {
-      const prev = turn.rows.at(-1);
-      if (prev?.kind === "system" && prev.systemKind === "error" &&
-          prev.usageCreditsRequired && matchesErrorEcho(row.text, prev)) continue;
+      const echoes = (error: TimelineSourceRow | undefined) =>
+        error?.kind === "system" && error.systemKind === "error" &&
+        (error.refusal || error.usageCreditsRequired) &&
+        (error.turnId === null || error.turnId === row.turnId) &&
+        matchesErrorEcho(row.text, error);
+      if (echoes(rootRows[i + 1]) || echoes(turn.rows.at(-1))) continue;
     }
     turn.rows.push(row);
   }

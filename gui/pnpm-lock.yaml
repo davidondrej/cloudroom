@@ -572,7 +572,7 @@ importers:
         version: 13.0.3
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.4(@cloudflare/workers-types@4.20260702.1)(@opentelemetry/api@1.9.0)(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)
@@ -1489,7 +1489,7 @@ importers:
         version: 13.0.3
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       esbuild:
         specifier: ^0.28.0
         version: 0.28.1
@@ -2055,7 +2055,7 @@ importers:
         version: link:../../packages/shared-ui
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       room-environment-provider-host:
         specifier: workspace:*
         version: link:../../packages/environment-provider-host
@@ -6688,8 +6688,8 @@ packages:
   cose-base@2.2.0:
     resolution: {integrity: sha512-AzlgcsCbUMymkADOJtQm3wO9S3ltPfYOFD5033keQn9NJzIbtnZj+UdBJe7DYml/8TdbtHJW3j58SOnKhWY/5g==}
 
-  cron-parser@5.5.0:
-    resolution: {integrity: sha512-oML4lKUXxizYswqmxuOCpgFS8BNUJpIu6k/2HVHyaL8Ynnf3wdf9tkns0yRdJLSIjkJ+b0DXHMZEHGpMwjnPww==}
+  cron-parser@5.10.6:
+    resolution: {integrity: sha512-kpoxgQyveO1l29nw+FWdvmotyV7eOSzGHQpxiXOEZIDOjqO1iR6kfgJ0PVHTuV26uBemKq3ppzma7dHFAG7viw==}
     engines: {node: '>=18'}
 
   cross-spawn@7.1.2:
@@ -11996,7 +11996,7 @@ snapshots:
     dependencies:
       layout-base: 2.0.1
 
-  cron-parser@5.5.0:
+  cron-parser@5.10.6:
     dependencies:
       luxon: 3.7.2
 

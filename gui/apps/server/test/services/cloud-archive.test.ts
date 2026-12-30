@@ -314,27 +314,24 @@ it("restores shared child loops and keeps the Core restore queued until its sand
   }
 });
 
-it("an agent's own archive leaves children in their own sandboxes open, working or idle (#3158)", async () => {
+it("an agent's own archive takes every thread under it, also working ones and ones in sandboxes of their own", async () => {
   const { harness, service, parent, child } = await archiveFixture(false);
   const add = (sandbox: string, under: object) => {
     const made = createThread(harness.db, harness.hub, { projectId: parent.projectId, executionTarget: "cloud", providerId: "codex", status: "idle", ...under });
     harness.db.insert(cloudroomThreads).values({ threadId: made.id, coreUrl: `sandbox:${sandbox || made.id}`, sessionId: "cr_" + made.id, startRequestId: "first_" + made.id, model: "test-model", reasoning: "medium" }).run();
     return made;
   };
-  // Own-sandbox children show idle here, as a child that just took its first prompt can: under the parent, under an
-  // idle child in the parent's sandbox, and under the parent's side chat.
-  const idle = add("", { parentThreadId: parent.id }), shared = add(parent.id, { parentThreadId: parent.id });
+  // Own-sandbox children: under the parent, one of them working, under a child in the parent's sandbox, and under the
+  // parent's side chat.
+  const working = add("", { parentThreadId: parent.id, status: "active" }), shared = add(parent.id, { parentThreadId: parent.id });
   const side = add(parent.id, { sourceThreadId: parent.id, visibility: "hidden" });
-  const open = [child, idle, add("", { parentThreadId: shared.id }), add("", { parentThreadId: side.id })];
+  const own = [child, working, add("", { parentThreadId: shared.id }), add("", { parentThreadId: side.id })];
   const archived = vi.spyOn(service.sandboxes, "archive").mockResolvedValue();
   vi.stubGlobal("fetch", async () => Response.json({}));
   try {
-    service.archiveRequest?.(parent.id, []);
-    // Threads in the parent's sandbox follow Core's `kept_live`, as before: idle, they go with the parent.
-    for (const gone of [parent, shared, side]) expect(getThread(harness.db, gone.id)?.archivedAt).toEqual(expect.any(Number));
-    for (const thread of open) expect(getThread(harness.db, thread.id)?.archivedAt).toBeNull();
-    await vi.waitFor(() => expect(archived).toHaveBeenCalledWith(parent.id));
-    for (const thread of open) expect(archived).not.toHaveBeenCalledWith(thread.id);
+    service.archiveRequest?.(parent.id);
+    for (const gone of [parent, shared, side, ...own]) expect(getThread(harness.db, gone.id)?.archivedAt).toEqual(expect.any(Number));
+    for (const thread of [parent, ...own]) await vi.waitFor(() => expect(archived).toHaveBeenCalledWith(thread.id));
   } finally {
     service.stop();
     await harness.cleanup();
@@ -434,3 +431,250 @@ it("persists failed archives for retry, cancels on restore, drops permanent erro
     await harness.cleanup();
   }
 });
+
+it("closes shared children Core archived as their parent connects, bottom up, and opens one again for work on its way (#4560)", async () => {
+  const { harness, service, parent, post } = await archiveFixture(true);
+  await writeFile(
+    join(harness.config.dataDir, "cloudroom.json"),
+    JSON.stringify({ sandboxToken: "a".repeat(64) }),
+    { mode: 0o600 },
+  );
+  saveBinding(harness.db, parent.id, { cursor: 2 });
+  // Children an older app followed up to Core's archive (sequence 2), with Core's entry and a command each.
+  type Row = {
+    under?: string;
+    cursor?: number;
+    account?: string;
+    status?: "error";
+    command?: string;
+    core?: object;
+  };
+  const rows: Record<string, Row> = {
+    stuck: { command: "tell_k prompt completed" },
+    mid: { command: "task_m prompt completed" },
+    leaf: { under: "mid" },
+    holder: {},
+    held: { under: "holder", core: { queued: 1 } },
+    behind: { cursor: 1 },
+    other: { account: "another" },
+    open: { core: { archived: false } },
+    told: { core: { last_app_prompt: { request_id: "app_t", sequence: 1 } } },
+    working: { core: { state: "running" } },
+    asked: { command: "app_q prompt accepted" },
+    restored: {
+      command: "0b6c9a4e-1111-4222-8333-944455556666 unarchive_session failed",
+    },
+    // Core lists `archived_since` while nothing the user did came after the archive: their earlier work doesn't count.
+    // A send after a Stop, and a restore and send: each with its automatic resume (a UUID).
+    messaged: {
+      command:
+        "1b6c9a4e-1111-4222-8333-944455556666 resume completed,app_0123456789ab_m prompt completed",
+      core: {
+        last_app_prompt: { request_id: "app_m", sequence: 1 },
+        archived_since: 2,
+      },
+    },
+    resent: {
+      command:
+        "2b6c9a4e-1111-4222-8333-944455556666 unarchive_session completed,3b6c9a4e-1111-4222-8333-944455556666 resume completed,app_0123456789ab_r prompt completed",
+      core: {
+        last_app_prompt: { request_id: "app_r", sequence: 1 },
+        archived_since: 2,
+      },
+    },
+    // A resume Core took after the archive: Core lists no `archived_since`.
+    resumedAfter: {
+      command: "4b6c9a4e-1111-4222-8333-944455556666 resume completed",
+    },
+    during: {
+      command: "app_0123456789ab_d prompt sending",
+      core: {
+        last_app_prompt: { request_id: "app_d", sequence: 1 },
+        archived_since: 2,
+      },
+    },
+    failed: { command: "task_f prompt failed,tell_z prompt completed" },
+    queuedTell: { command: "tell_q prompt accepted" },
+    sent: {},
+    tell: {},
+  };
+  const ids: Record<string, string> = {},
+    sessions: object[] = [],
+    posts: string[] = [],
+    lists: AbortSignal[] = [];
+  for (const [name, row] of Object.entries(rows)) {
+    const id = (ids[name] = createThread(harness.db, harness.hub, {
+      projectId: parent.projectId,
+      parentThreadId: ids[row.under ?? ""] ?? parent.id,
+      executionTarget: "cloud",
+      providerId: "codex",
+      status: row.status ?? "idle",
+    }).id);
+    harness.db
+      .insert(cloudroomThreads)
+      .values({
+        threadId: id,
+        coreUrl: `sandbox:${parent.id}`,
+        sessionId: `cr_child_${name}`,
+        startRequestId: name,
+        model: "m",
+        reasoning: "medium",
+        cursor: row.cursor ?? 2,
+        accountId: row.account,
+      })
+      .run();
+    for (const item of row.command?.split(",") ?? []) {
+      const [command, kind, state] = item.split(" ");
+      harness.db
+        .insert(cloudroomCommands)
+        .values({
+          id: command,
+          threadId: id,
+          command: kind as "prompt",
+          input: "{}",
+          state: state as "failed",
+          createdAt: 1,
+        })
+        .run();
+    }
+    sessions.push({
+      session_id: `cr_child_${name}`,
+      state: "sleeping",
+      archived: true,
+      last_sequence: 2,
+      ...row.core,
+    });
+  }
+  vi.spyOn(service.sandboxes, "isAwake").mockReturnValue(true);
+  vi.spyOn(service.sandboxes, "hasAwakeIssue").mockReturnValue(false);
+  vi.spyOn(service.sandboxes, "connection").mockResolvedValue({
+    url: "http://127.0.0.1:12341",
+    token: "fixture",
+  });
+  const list = createDeferredPromise<void>(),
+    relisted = createDeferredPromise<void>(),
+    status = createDeferredPromise<void>(),
+    connected = createDeferredPromise<void>();
+  let drop = () => {};
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (!url.startsWith("http://127.0.0.1:12341")) return Response.json({});
+    if (init?.method === "POST") posts.push(path);
+    if (path === "/v1/capabilities")
+      return Response.json({
+        version: 1,
+        repository: "/code",
+        stop: true,
+        resume: true,
+        launch_settings: true,
+        harnesses: [{ id: "codex", model: "m" }],
+      });
+    if (path === "/v1/sessions") {
+      if (lists.push(init!.signal!) === 2) relisted.resolve();
+      await list.promise;
+      return Response.json({ total: sessions.length, sessions });
+    }
+    if (path === `/v1/sessions/cr_${parent.id}`) {
+      connected.resolve();
+      await status.promise;
+      return Response.json({
+        session: {
+          session_id: `cr_${parent.id}`,
+          harness: "codex",
+          state: "idle",
+          last_sequence: 2,
+          queued: 0,
+          current_request: null,
+        },
+      });
+    }
+    if (!path.endsWith("/stream")) return Response.json({});
+    const own = path === `/v1/sessions/cr_${parent.id}/stream`;
+    return new Response(
+      own
+        ? new ReadableStream({
+            start: (controller) => void (drop = () => controller.close()),
+          })
+        : null,
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  });
+  const read = (name: string) => getThread(harness.db, ids[name]!)!;
+  const archived = () =>
+    Object.keys(ids).filter((name) => read(name).archivedAt);
+  const saved = (name: string) =>
+    harness.db
+      .select()
+      .from(cloudroomCommands)
+      .where(eq(cloudroomCommands.threadId, ids[name]!))
+      .orderBy(cloudroomCommands.createdAt)
+      .all()
+      .map((row) => row.command);
+  try {
+    // The stream drops during its status sync: the list its connect asks for ends with it, and nothing closes.
+    service["rt"].state(parent.id).needsStatusSync = true;
+    service.start();
+    await connected.promise;
+    drop();
+    status.resolve();
+    await vi.waitFor(() => expect(lists[0]?.aborted).toBe(true));
+    // A send and an agent's tell read their child before the reconnect closes it.
+    const stale = { sent: read("sent"), tell: read("tell") };
+    // A message Core takes while the reconnect's list is on its way: the list may predate it.
+    await relisted.promise;
+    harness.db
+      .update(cloudroomCommands)
+      .set({ state: "completed" })
+      .where(eq(cloudroomCommands.threadId, ids.during!))
+      .run();
+    list.resolve();
+    await vi.waitFor(
+      () =>
+        expect(archived()).toEqual([
+          "stuck",
+          "mid",
+          "leaf",
+          "messaged",
+          "resent",
+          "sent",
+          "tell",
+        ]),
+      { timeout: 6000 },
+    );
+    expect(posts).toEqual([]);
+    // Each opens again as its work or a clear is saved, with Core's restore saved ahead of it.
+    service["queueEngine"].enqueue(ids.sent!, "clear_1", "clear", {});
+    await service.send(stale.sent, {
+      mode: "auto",
+      input: [{ type: "text", text: "more", mentions: [] }],
+    });
+    await service["children"]["tellOther"](
+      parent.id,
+      stale.tell,
+      "hi",
+      "thread_t",
+      "auto",
+    );
+    expect(archived()).toEqual(["stuck", "mid", "leaf", "messaged", "resent"]);
+    expect([saved("sent"), saved("tell")]).toEqual([
+      ["unarchive_session", "clear", "prompt"],
+      ["unarchive_session", "prompt"],
+    ]);
+    // One the user restored and archived again by hand stays archived.
+    await post(ids.stuck!, "unarchive");
+    await post(ids.stuck!, "archive-all?includeLive=true");
+    const hand = read("stuck").archivedAt;
+    service["queueEngine"].enqueue(ids.stuck!, "app_late", "prompt", {
+      text: "late",
+    });
+    expect(read("stuck").archivedAt).toBe(hand);
+    // They closed together, so "Restore with children" brings the leaf back too.
+    await post(ids.mid!, "unarchive?withChildren=true");
+    expect(archived()).toEqual(["stuck", "messaged", "resent"]);
+  } finally {
+    list.resolve();
+    status.resolve();
+    service.stop();
+    await harness.cleanup();
+  }
+}, 20_000);

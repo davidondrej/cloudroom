@@ -29,6 +29,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ApiError } from "../../errors.js";
 import { redactSecrets } from "../cloudroom/shares.js";
+import { teleportBlocked } from "../cloudroom/store.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import * as Marketplace from "../plugin-catalog/marketplace-manifest.js";
 import {
   marketplacePublisherLabel,
@@ -101,6 +103,7 @@ import {
   nextCronRunAt,
   raceTimeout,
   settledWithin,
+  TimeoutError,
 } from "./plugin-time-box.js";
 import { createPluginUpdates } from "./plugin-updates.js";
 import { createPluginUsageTelemetry } from "./plugin-usage-telemetry.js";
@@ -1346,12 +1349,24 @@ async function resolveProviderEnv(
     if (onlyPluginId !== undefined && pluginId !== onlyPluginId) continue;
     const resolve = plugin.handle.providerEnvResolvers.get(providerId);
     if (resolve === undefined) continue;
+    // Only the bundled Accounts plugin knows whether an empty env would switch logins.
+    type LoginCheck = (primaryHostId: string | null) => boolean;
+    let needsLogin: LoginCheck | undefined;
+    const request =
+      pluginId === "accounts" && threadId !== undefined
+        ? {
+            ...context,
+            onLoginCheck(check: LoginCheck) {
+              needsLogin = check;
+            },
+          }
+        : context;
     const outcome = await ctx.runtime.invokeWrapped(
       pluginId,
       `provider environment for ${providerId}`,
       async () =>
         raceTimeout(
-          Promise.resolve(resolve(context)).then((value) =>
+          Promise.resolve(resolve(request)).then((value) =>
             HostPolicy.validatePluginProviderEnvEntries(value),
           ),
           ctx.providerEnvResolveTimeoutMs,
@@ -1365,15 +1380,23 @@ async function resolveProviderEnv(
       ) {
         throw new ApiError(409, "provider_login_error", outcome.cause.message);
       }
+      // Teleport reads instructions without starting a Local turn. Besides a timeout, a message joining a running
+      // turn keeps the login that turn began on (#1300).
+      const timedOut = outcome.cause instanceof TimeoutError;
       if (
-        providerId === "acp-antigravity" &&
-        outcome.cause instanceof Error &&
-        outcome.cause.message.startsWith("timed out after ")
+        (timedOut && providerId === "acp-antigravity") ||
+        (threadId !== undefined &&
+          needsLogin?.(readPrimaryHostIdFromDataDir(ctx.deps)) &&
+          !teleportBlocked(ctx.deps.db, threadId) &&
+          (timedOut ||
+            Db.getThread(ctx.deps.db, threadId)?.status !== "active"))
       ) {
         throw new ApiError(
           409,
           "provider_login_error",
-          "Timed out preparing the selected Antigravity account. Try again or switch accounts.",
+          `${timedOut ? "Timed out preparing" : "Could not prepare"} the selected ${
+            providerId === "acp-antigravity" ? "Antigravity " : ""
+          }account. Try again or switch accounts.`,
         );
       }
       ctx.deps.logger.warn(

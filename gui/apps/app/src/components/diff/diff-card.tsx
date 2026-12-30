@@ -332,6 +332,7 @@ export function GitDiffCardImagePreviewBody({
               onClick={() => setExpandedIdx(i)}
             >
               <img
+                data-streamer-mode-hide="Picture"
                 src={side.url}
                 alt={altFor(side)}
                 style={IMAGE_TRANSPARENCY_CHECKER_STYLE}

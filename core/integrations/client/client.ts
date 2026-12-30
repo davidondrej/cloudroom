@@ -88,6 +88,9 @@ export type SessionSummary = {
   /** Cores with `cloud_threads` (#237). */
   title?: string | null;
   archived?: boolean;
+  /** Newer Cores: the record that archived it, while nothing the user did came after (#4560). None after a restore or
+   *  the user's work, and for an archive an older Core saved. */
+  archived_since?: number | null;
   parent_thread?: string | null;
   last_app_prompt?: { request_id: string; sequence: number } | null;
 };

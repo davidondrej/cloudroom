@@ -51,7 +51,7 @@ it("changes nothing online when a publish fails, and says why", async () => {
   // A first publish where nobody picked who can open it.
   expect((await publish(fresh)).error).not.toBeNull();
   fails = "";
-  expect(await publish(threadId, false)).toMatchObject({ error: null, site: { visibility: "private" } });
+  expect(await publish(threadId, false)).toMatchObject({ error: null, site: { visibility: "private" }, sites: 1 });
 });
 
 it("keeps a site when one of its files is deleted, and forgets it once the site is", async () => {

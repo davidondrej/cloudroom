@@ -4,6 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { dirname, join, sep } from "node:path";
 import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
@@ -387,6 +388,31 @@ it.skipIf(process.platform !== "linux")("A Windows Teleport refuses a link out o
   } finally {
     Object.defineProperty(process, "platform", platform);
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Windows Teleport preserves UTF-8 filenames despite tar escapes and rejects duplicate entries", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-locale-"));
+  const root = join(temp, "local"), name = "docs/中文.md";
+  try {
+    mkdirSync(root);
+    mkdirSync(join(temp, "docs"));
+    writeFileSync(join(temp, name), "cloud");
+    // GNU tar in the C locale prints octal escapes even though extraction preserves the name.
+    vi.stubEnv("LC_ALL", "C");
+    const pack = (...files: string[]) => execFileSync("bash", ["-c", packChangesCommand("-", true)], { cwd: temp, input: files.join("\0") + "\0" });
+    const archive = pack(name);
+    // Windows tar needs the UTF-8 PAX path to extract the file under its original name.
+    expect(gunzipSync(archive).includes(" path=" + name + "\n")).toBe(true);
+    await applyChanges(root, archive, "run", null, temp);
+    expect(readFileSync(join(root, name), "utf8")).toBe("cloud");
+    await expect(applyChanges(root, pack(name, name), "twins", null, temp)).rejects.toThrow("are the same file");
+    // Windows tar would rename this to what_.md and could overwrite a different file.
+    writeFileSync(join(temp, "what?.md"), "other");
+    expect(() => pack(name, "what?.md")).toThrow("what?.md");
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 

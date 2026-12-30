@@ -71,6 +71,7 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
   isMinimized(): boolean;
   loadURL(url: string): Promise<void>;
   maximize(): void;
+  minimize(): void;
   on(
     eventName:
       | "close"
@@ -83,10 +84,11 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
       | "unmaximize",
     listener: () => void,
   ): void;
-  once(eventName: "ready-to-show", listener: () => void): void;
+  once(eventName: "ready-to-show" | "restore", listener: () => void): void;
   restore(): void;
   setFullScreen(isFullScreen: boolean): void;
   show(): void;
+  showInactive(): void;
   webContents: DesktopWindowWebContents;
 }
 
@@ -103,6 +105,8 @@ interface CreateDesktopWindowFactoryArgs {
   createWindowStateKey(): WindowStateKey;
   displayWorkAreas: DisplayWorkArea[] | null;
   hideWindows?: boolean;
+  /** The windows restored at start wait in the taskbar: an idle update must not open them over a film or a game. */
+  startMinimized?: boolean;
   icon: DesktopWindowIcon;
   isLinuxTransparent: boolean;
   isMac: boolean;
@@ -415,18 +419,23 @@ export function createDesktopWindowFactory(
       activeWindows.set(stateKey, record);
       args.registerWindow?.(browserWindow);
 
-      // On macOS, maximize() and setFullScreen() also show a hidden window.
+      const minimized = args.startMinimized === true && restoreState === "restoring";
+      // maximize() and setFullScreen() also show a hidden window.
       if (restoredState.isMaximized && !args.hideWindows) {
-        browserWindow.maximize();
+        if (minimized) browserWindow.once("restore", () => browserWindow.maximize());
+        else browserWindow.maximize();
       }
-      if (restoredState.isFullScreen && !args.hideWindows) {
+      if (restoredState.isFullScreen && !args.hideWindows && !minimized) {
         browserWindow.setFullScreen(true);
       }
 
       browserWindow.once("ready-to-show", () => {
-        if (!args.hideWindows) {
-          browserWindow.show();
-        }
+        if (args.hideWindows) return;
+        if (minimized) {
+          // minimize() alone still takes the focus from whatever is on screen.
+          browserWindow.showInactive();
+          browserWindow.minimize();
+        } else browserWindow.show();
       });
       const scheduleIfNormal = () => {
         if (!browserWindow.isMinimized()) {

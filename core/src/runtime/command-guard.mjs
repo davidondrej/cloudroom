@@ -8,7 +8,7 @@ export function checkCommand(command) {
   // starts another prefix, so each command has one reading and checks stay linear.
   const word = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()'"]+)`;
   const path = String.raw`(?:[^\s;&|()'"]*/)?`;
-  const wrapper = String.raw`(?:sudo|doas|command|builtin|exec|env|nohup|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)`;
+  const wrapper = String.raw`(?:sudo|doas|command|builtin|exec|env|nohup|setpriv|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)`;
   const [shell, cli] = [String.raw`(?:ba|da|k|z)?sh`, String.raw`(?:room-cli|cloudroom)`];
   const value = String.raw`\s+(?![-\d]|\w+=|${path}(?:${wrapper}|${shell}|${cli})(?=\s))${word}`;
   const prefix = String.raw`(?:\w+=${word}?\s+` +

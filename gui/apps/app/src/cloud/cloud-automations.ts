@@ -414,6 +414,9 @@ export class CloudAutomations {
       rawInput !== null && typeof rawInput === "object" && !Array.isArray(rawInput)
         ? (rawInput as Json)
         : {};
+    // The computer keeps which loops follow the user (plugins/automations/src/my-time.ts). While it's off, they get this zone.
+    if (input.timezone === "mine")
+      input.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     try {
       if (method === "automations_overview") {
         return ok({ automations: [] });
