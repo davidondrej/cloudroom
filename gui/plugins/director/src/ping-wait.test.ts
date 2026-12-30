@@ -1,4 +1,4 @@
-import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, expect, it, vi } from "vitest";
 import directorPlugin, { DEFAULTS } from "../server.js";
 
@@ -58,4 +58,60 @@ it("a ping whose read adopts another, busy Director chat tries again in about a 
   expect(result).toMatchObject({ text: "Switched to another Director chat", sent: 0 });
   expect(result.wait).toBeGreaterThanOrEqual(55_000);
   expect(result.wait).toBeLessThanOrEqual(70_000);
+});
+
+const LEARNED = { reviewed: 30, approved: 30, goal: 30, lessons: [] };
+
+/** Pinned to Local, with the account's busy Cloud chat as the only known chat. The switch to `to` lands in the ping's own read. */
+async function pingAcrossSwitch(to: "cloud" | "auto" | "local") {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  let environment = "local", claimed = false;
+  const sent: unknown[] = [], spawned: unknown[] = [];
+  const row = (id: string) => ({ ...makeThreadResponse({ id, executionTarget: id === "thr_cloud" ? "cloud" : "local", status: id === "thr_cloud" ? "active" : "idle", providerId: DEFAULTS.agent.providerId }), title: id, visibility: "visible", projectId: "proj_1", latestAttentionAt: Date.now() - 3_600_000, hasPendingInteraction: false, queuedWork: "none" });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ ready: true, account: { id: "acct_1" } }),
+        claudeAuth: async () => ({ state: "connected" }),
+        director: async (input: { action?: string }) => {
+          if (input.action === "claim_ping") { claimed = true; return { claimed: true, nextPingAt: null }; }
+          if (claimed) environment = to; // the other device switches right after the claim
+          return { ...LEARNED, threadId: "thr_cloud", config: { environment }, state: {} };
+        },
+      } as never,
+      projects: { list: async () => [] as never },
+      system: { executionOptions: async () => ({ models: [], providers: [] }) } as never,
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => row(threadId),
+        list: async (input: { hasParent?: boolean }) => (input.hasParent ? [] : [row("thr_a")]),
+        archive: async () => {}, update: async () => ({}),
+        send: async (input: unknown) => void sent.push(input),
+        spawn: async (input: unknown) => { spawned.push(input); return row("thr_new"); },
+        defaultExecutionOptions: async () => DEFAULTS.agent,
+        context: async () => ({ usage: null }),
+        events: { list: async () => [] },
+      } as never,
+    },
+  });
+  await bb.storage.kv.set("look", 3);
+  await bb.storage.kv.set("agentSet", true);
+  await bb.storage.kv.set("welcomed", "thr_old");
+  await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, environment: "local", mode: "autonomous", autonomous: true });
+  await bb.storage.kv.set("learned", { ...LEARNED, account: "acct_1", at: 0 });
+  await bb.storage.kv.set("state", { threadId: "thr_cloud", fallbackThreadId: null, seen: {}, nextAt: Date.now() + 3_600_000, last: null });
+  await directorPlugin(bb);
+  await vi.waitFor(async () => expect((await bb.storage.kv.get<{ at: number }>("learned"))!.at).toBeGreaterThan(0));
+  vi.setSystemTime(Date.now() + 61 * 60_000);
+  const service = harness.runService("ping");
+  await vi.advanceTimersByTimeAsync(5_000);
+  await vi.waitFor(async () => expect((await bb.storage.kv.get<{ last: { text: string } | null }>("state"))!.last?.text).toBeTruthy());
+  const { last } = (await bb.storage.kv.get<{ last: { text: string } }>("state"))!;
+  service.controller.abort();
+  await harness.dispose();
+  return { text: last.text, sent: sent.length, spawned: spawned.length };
+}
+
+it.each(["cloud", "auto"] as const)("a ping holds back when the Director leaves Local for %s mid-ping: its busy Cloud chat was never checked", async (to) => {
+  expect(await pingAcrossSwitch(to)).toEqual({ text: "The Director environment changed", sent: 0, spawned: 0 });
 });

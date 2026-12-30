@@ -31,8 +31,8 @@ export async function sessionSystemPrompt(
   const rules = legacy ? undefined : rt.host.organizationInstructions(thread.id, thread.projectId);
   if (!legacy && !rules) return base;
 
-  // sandboxReach reuses the wake response and only asks the website on a cache miss.
-  const reach = await rt.sandboxes.sandboxReach(sandbox).catch(() => undefined);
+  // sandboxReach reuses the wake response and only asks the website on a cache miss: the environment holds for the wake.
+  const reach = await rt.sandboxes.sandboxReach(sandbox, false, false).catch(() => undefined);
   if (reach?.environment !== null) return legacy ? rebuild() : base;
   return rules ? [base, rules].filter(Boolean).join("\n\n") : base;
 }

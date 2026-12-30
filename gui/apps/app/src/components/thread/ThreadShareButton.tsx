@@ -81,7 +81,7 @@ function SiteRow({ site: { online, ready, hasFolder, run, doing, error }, copied
   if (!online) {
     return (
       <Row icon="Globe" title="The site" line={ready ? HOSTING_PRICE : `Needs a build. ${HOSTING_PRICE}`} error={error}>
-        <RowButton white busy={busy} onClick={publish}>{ready ? (doing === "publish" ? "Publishing…" : "Publish") : doing === "publish" ? "Asking…" : "Ask agent"}</RowButton>
+        <RowButton white busy={busy} onClick={publish}>{ready ? (doing === "publish" ? "Deploying…" : "Deploy") : doing === "publish" ? "Asking…" : "Ask agent"}</RowButton>
       </Row>
     );
   }

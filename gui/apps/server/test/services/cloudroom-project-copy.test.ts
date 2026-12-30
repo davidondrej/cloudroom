@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planNewProjectCopy, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -244,7 +244,7 @@ it("a large project Cloud can't clone sends its skills with its .env files, so i
       runOnVm: async (_input: unknown, _signal?: AbortSignal, bytes?: Uint8Array) => { if (bytes?.length) pieces.push(Buffer.from(bytes)); return { code: 0, stdout: "", stderr: "" }; },
     } as unknown as CloudroomClient;
     // Skills alone are worth a copy, without any .env file.
-    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills" });
+    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills", keyList: async () => null });
     expect(job).toMatchObject({ repository: null, clone: false, copyAll: false });
     writeFileSync(join(root, ".env"), "S=1\n");
     await new Promise<void>((resolve) => copyProject(deps, client, job!, () => resolve()));
@@ -365,6 +365,34 @@ it("a clone whose checkout fails names the cause Git gave, not the footer after 
   expect(gitSaid(footer.join("\n"))).toBe(footer.join("\n"));
 });
 
+it("warming a project syncs an origin added later, only for this computer's folder (#5420)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_mine" });
+    const { host: other } = seedHostSession(deps, { id: "host_other" });
+    seedPrimaryHost(deps, host.id);
+    const { project } = seedProjectWithSource(deps, { hostId: host.id, path: root });
+    const { project: elsewhere } = seedProjectWithSource(deps, { hostId: other.id, path: root, name: "Other" });
+    const { sandboxes } = cloudroom(deps);
+    vi.spyOn(sandboxes, "account").mockResolvedValue({ website: "http://localhost", userId: "test", token: "fixture" });
+    const sync = vi.spyOn(sandboxes, "projects").mockResolvedValue({});
+    execFileSync("git", ["-C", root, "init", "-q"]);
+    execFileSync("git", ["-C", root, "remote", "add", "origin", "git@github.com:example/app.git"]);
+
+    await refreshProjectRemote(deps, elsewhere.id);
+    expect(getProject(deps.db, elsewhere.id)?.gitRemoteUrl).toBeNull();
+    await refreshProjectRemote(deps, project.id);
+    expect(sync).toHaveBeenCalledWith({ action: "upsert", project: expect.objectContaining({ project_id: project.id, repository: "https://github.com/example/app" }) });
+    expect(sync).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
 it("a project folder on this computer decides its repo: its own checkout's origin is saved, not the repo it was added inside (#1850) or an old one (#2548)", async () => {
   const harness = await createTestAppHarness();
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
@@ -440,7 +468,7 @@ it("a project whose GitHub origin has a token saves it clean and copies as a Git
     const saved = getProject(deps.db, project.id)?.gitRemoteUrl ?? null;
     expect(saved).toBe("https://github.com/example/app.git");
     // The template (sandboxProject) clones githubRepository(saved); the copy must agree, empty folder or pre-cloned.
-    const plan = (filled: boolean) => planProjectCopyOrThrow(deps, { workspace: async () => ({ path: "/w" }), runOnVm: async () => ({ code: filled ? 1 : 0 }) } as unknown as CloudroomClient, thread.id, "w");
+    const plan = (filled: boolean) => planProjectCopyOrThrow(deps, { workspace: async () => ({ path: "/w" }), runOnVm: async () => ({ code: filled ? 1 : 0 }) } as unknown as CloudroomClient, thread.id, "w", { keyList: async () => null });
     expect(await plan(false)).toMatchObject({ repository: githubRepository(saved), clone: true, copyAll: false });
     expect(await plan(true)).toMatchObject({ repository: githubRepository(saved), clone: false, copyAll: false });
     // A project with neither a local folder on this machine nor a GitHub remote skips /v1/workspaces altogether.
@@ -451,6 +479,37 @@ it("a project whose GitHub origin has a token saves it clean and copies as a Git
     expect(workspaceChecked).toBe(false);
   } finally {
     rmSync(app, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it("a lost session's copy plan asks for its key list only with a folder here to send, and never waits past 10 seconds (ADR 0160)", async () => {
+  const harness = await createTestAppHarness();
+  const folder = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_slow" });
+    seedPrimaryHost(deps, host.id);
+    // The website never answers.
+    let asked = () => {};
+    const asking = new Promise<void>((resolve) => { asked = resolve; });
+    const keyList = vi.fn(() => { asked(); return new Promise<null>(() => {}); });
+    const plan = (path: string, githubRepoId: number) => {
+      const { project } = seedProjectWithSource(deps, { hostId: host.id, path });
+      setProjectGithubRepo(deps.db, deps.hub, project.id, { githubRepoId, gitRemoteUrl: "https://github.com/example/app" });
+      const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+      return planNewProjectCopy(deps, { workspace: async () => null } as unknown as CloudroomClient, thread.id, "w", { key: thread.id, keyList });
+    };
+    expect(await plan(join(folder, "missing"), 1)).toMatchObject({ clone: true, localPath: null });
+    expect(keyList).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const slow = plan(folder, 2);
+    await asking;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await slow).toMatchObject({ clone: true, localPath: folder, noEnv: true });
+  } finally {
+    vi.useRealTimers();
+    rmSync(folder, { recursive: true, force: true });
     await harness.cleanup();
   }
 });

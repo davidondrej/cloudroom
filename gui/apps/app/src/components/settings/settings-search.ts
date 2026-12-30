@@ -56,6 +56,7 @@ const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
   ["DeepAPI", "web search research scrape agents"],
   ["Pay with Cloud Credits", "deepapi cloud credits charge cost"],
   ["Daily limit", "deepapi cloud credits cap spending budget percent"],
+  ["DeepAPI key", "replace rotate revoke reset leaked new api key"],
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [

@@ -530,7 +530,7 @@ const PublishSite = lazy(() =>
 function MarkdownAnchor({ children, ...props }: TagProps<"a">) {
   const reply = useContext(PublishPagesContext);
   const url = reply && (localPages(props.href)[0] ?? linkedPage(props.href));
-  /** `to`: for the Publish pill, where an address gets as short as it can. */
+  /** `to`: for the Deploy pill, where an address gets as short as it can. */
   const link = (to?: string) => (
     <PlainAnchor {...props} href={to ?? props.href}>
       {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$|\.html?$/i.test(flattenLinkLabel(children).text)

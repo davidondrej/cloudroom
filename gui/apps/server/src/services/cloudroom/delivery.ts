@@ -40,7 +40,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, VPS_MISSING, sandboxThread, startRefused, wakeNotice } from "./sandboxes.js";
 import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
+import { baseBranch, binding, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unfinishedBindings, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
 import { startCapabilities } from "./start-models.js";
@@ -95,7 +95,7 @@ export class CloudDelivery {
     void this.rt.me().catch(() => {});
     this.rt.sync.start();
     void this.children.reports.deliver();
-    for (const saved of bindings(this.rt.host.db)) {
+    for (const saved of unfinishedBindings(this.rt.host.db)) {
       this.messaging.holdRejectedStart(saved.threadId);
       this.transfers.pauseCutCopy(saved.threadId);
       if (this.rt.host.db.transaction((tx) => projectInitialPrompt(tx, saved.threadId))) this.rt.notify(saved.threadId, ["client/turn/requested"]);
@@ -341,7 +341,7 @@ export class CloudDelivery {
       const parentThread = relayed ? { parent_thread: parent } : {};
       target = options.workspace && options.workspace !== ROOT_WORKSPACE ? options.workspace : null;
       if (fork && !capabilities.fork) throw new ApiError(503, "cloudroom_update", "Update the cloud core to fork Cloud threads. Your message is saved.");
-      const plan = { key: copyKey(sandbox, target ?? ""), branch: recovering ? undefined : baseBranch(initial?.input) };
+      const plan = { key: copyKey(sandbox, target ?? ""), branch: recovering ? undefined : baseBranch(initial?.input), keyList: () => this.rt.keyList(threadId) };
       // The project's loops and cloud catalog get its current .env files (ADR 20261101-004659).
       if (target) {
         syncLoopEnv(this.rt.host.deps, this.rt.sandboxes, thread?.projectId);

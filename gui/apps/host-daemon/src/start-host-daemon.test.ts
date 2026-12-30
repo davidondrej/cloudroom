@@ -3,8 +3,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHostDaemonApp } from "./app.js";
+import { writeHostAuthState } from "./auth-state.js";
 import { usesSecureInternalFetchTransport } from "./server-client.js";
 import { startHostDaemon } from "./start-host-daemon.js";
+
+// Stops a start that got past enrollment, before anything spawns.
+vi.mock("./app.js", () => ({
+  createHostDaemonApp: vi.fn(async () => {
+    throw new Error("stopped before app");
+  }),
+}));
 
 describe("startHostDaemon over a remote http:// server URL (#2194)", () => {
   let dataDir = "";
@@ -97,6 +106,57 @@ describe("startHostDaemon over a remote http:// server URL (#2194)", () => {
     } finally {
       redirecting.close();
       elsewhere.close();
+    }
+  });
+});
+
+describe("startHostDaemon next to room-runtime's own server (#4456)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("takes the launch flag out of its env, gives an unproven server no enroll key, and hands the proof check to the session", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-own-server-"));
+    const bearers: string[] = [];
+    const squatter = createServer((req, res) => {
+      if (req.headers.authorization) bearers.push(req.headers.authorization);
+      res.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+    await new Promise<void>((resolve) =>
+      squatter.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = squatter.address() as { port: number };
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_SERVER_URL", `http://127.0.0.1:${port}`);
+    vi.stubEnv("ROOM_SERVER_SHARES_DATA_DIR", "1");
+    try {
+      const error = await startHostDaemon({
+        enrollKey: "fake-enroll-key",
+        hostId: "host-test",
+        hostName: "test",
+      }).catch((caught: unknown) => caught);
+      expect(String(error)).toMatch(/could not prove/u);
+      expect(bearers).toEqual([]);
+      // Children spawn with process.env: none of them gets the flag.
+      expect(process.env.ROOM_SERVER_SHARES_DATA_DIR).toBeUndefined();
+
+      // Already enrolled: the session's WebSocket and caller token check the same proof.
+      await writeHostAuthState(dataDir, {
+        hostId: "host-test",
+        hostKey: "fake-host-key",
+      });
+      vi.stubEnv("ROOM_SERVER_SHARES_DATA_DIR", "1");
+      await expect(
+        startHostDaemon({
+          bbExecutableDirectory: dataDir,
+          hostId: "host-test",
+          hostName: "test",
+        }),
+      ).rejects.toThrow(/stopped before app/u);
+      expect(vi.mocked(createHostDaemonApp)).toHaveBeenCalledWith(
+        expect.objectContaining({ serverProofFetch: expect.any(Function) }),
+      );
+    } finally {
+      squatter.close();
+      await rm(dataDir, { recursive: true, force: true });
     }
   });
 });

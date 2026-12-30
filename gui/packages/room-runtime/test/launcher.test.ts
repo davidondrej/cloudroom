@@ -42,6 +42,7 @@ import {
 import {
   daemonLogSize,
   noteDaemonExit,
+  requestEnrollKey,
   waitForHostDaemonStatus,
 } from "../src/processes.js";
 import type {
@@ -620,9 +621,31 @@ describe("bb-app launcher", () => {
         ...runtime.env,
         ROOM_SERVER_HEADERS: '{"x-bb-connect-machine":"private-inherited"}',
         ROOM_CONNECT_MACHINE_CREDENTIAL: "private-legacy-join",
+        ROOM_SERVER_SHARES_DATA_DIR: "1",
+        Room_Server_Shares_Data_Dir: "1",
       }, runtime.context.serverUrl);
 
     expect(JSON.stringify([runtime.env, daemonEnv])).not.toContain("private-");
+    // A joined machine's server never shares its data folder (#4456).
+    expect(Object.keys(daemonEnv).filter((key) => /shares_data_dir/iu.test(key))).toEqual([]);
+  });
+
+  it("takes an enroll key only from its own server once it proves it (#4456)", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-enroll-proof-"));
+    const server = createServer((_request, response) => {
+      response.writeHead(201, { "content-type": "application/json" });
+      response.end(JSON.stringify({ enrollKey: "fake-enroll-key", hostId: "host-1" }));
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      await expect(requestEnrollKey(url, null, dataDir)).rejects.toThrow(/could not prove/u);
+      // A joined machine asks as before.
+      await expect(requestEnrollKey(url, null)).resolves.toMatchObject({ enrollKey: "fake-enroll-key" });
+    } finally {
+      server.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps full-stack startup local even when managed config has a server URL", async () => {

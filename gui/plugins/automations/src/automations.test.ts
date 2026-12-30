@@ -4514,6 +4514,57 @@ describe("script environment", () => {
     }
   });
 
+  it("falls back only for a broken Windows Python alias and keeps the loop's PATH first (#4827)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-auto-python-path-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(async () => {
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      vi.doUnmock("node:fs");
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      await rm(root, { recursive: true, force: true });
+    });
+    const store = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps";
+    const installed = "C:\\Python\\python.exe";
+    const venv = "\\\\server\\venv\\Scripts\\python.exe";
+    const files = new Set([store + "\\python3.exe", installed, venv]);
+    let storeWorks = false;
+    const broken = (command: string) => command === "python3" && !storeWorks;
+    const spawn = vi.fn((command: string) => {
+      const child = new ChildProcess();
+      queueMicrotask(() => child.emit("close", broken(command) ? 9009 : 0));
+      return child;
+    });
+    vi.resetModules();
+    vi.doMock("node:fs", async (original) => ({
+      ...await original<object>(),
+      statSync: (path: string) => ({ isFile: () => files.has(path) }),
+    }));
+    vi.doMock("node:child_process", async (original) => ({
+      ...await original<object>(),
+      spawn,
+      execFile: (command: string, args: string[], _options: object, done: (error: unknown) => void) =>
+        done(broken(command) && args[0] === "--version" ? { code: 9009 } : null),
+    }));
+    const runner = await import("./script-runner.js");
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.stubEnv("PATH", store + ";C:\\Python");
+    vi.stubEnv("ROOM_PYTHON", "C:\\app\\python.exe");
+    const run = (env?: Record<string, string>) => runner.executeStoredScript({
+      pluginDataDir: root, automationId: "auto", runId: "run", projectId: "proj",
+      scriptSource: "print('ready')", interpreter: "python3", timeoutMs: 5_000,
+      env, serverUrl: "http://127.0.0.1:38886",
+    });
+    expect((await run()).exitCode).toBe(0);
+    await run({ PATH: "\\\\server\\venv\\Scripts" });
+    vi.stubEnv("PATH", store);
+    await run();
+    storeWorks = true;
+    await run();
+    expect(spawn.mock.calls.map(([command]) => command)).toEqual([installed, venv, "C:\\app\\python.exe", "python3"]);
+  });
+
   it("gives Windows scripts the app's own Python, as Local threads get it (#3467)", async () => {
     const root = await mkdtemp(join(tmpdir(), "bb-auto-python-"));
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;

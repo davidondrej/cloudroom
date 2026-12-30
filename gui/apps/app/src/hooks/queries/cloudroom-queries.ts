@@ -653,13 +653,13 @@ export function useSetMacAccess(onSaved?: (access: MacAccessChoice) => void, opt
 }
 
 /** Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507), and its
- *  daily cap. The account cache changes at once and rolls back on failure. */
+ *  daily cap. The account cache changes at once and rolls back on failure. `replace` swaps a leaked key for a new one. */
 export function useSetDeepapi() {
   const client = useQueryClient();
   type Account = Awaited<ReturnType<typeof sdk.cloudroom.status>>;
   return useMutation({
     meta: { errorMessage: "Couldn't change DeepAPI." },
-    mutationFn: (change: { enabled?: boolean; capPercent?: number }) => sdk.cloudroom.setDeepapi(change),
+    mutationFn: (change: Parameters<typeof sdk.cloudroom.setDeepapi>[0]) => sdk.cloudroom.setDeepapi(change),
     onMutate: async (change) => {
       await client.cancelQueries({ queryKey: ["cloudroom-account"] });
       const previous = client.getQueryData<Account>(["cloudroom-account"]);

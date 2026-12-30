@@ -1,6 +1,8 @@
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom/plugin-sdk/testing";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import directorPlugin from "../server";
+
+afterEach(() => vi.useRealTimers());
 
 const fallback = makeThreadResponse({ id: "thr_fallback", executionTarget: "local", status: "idle", providerId: "claude-code" });
 const cloud = makeThreadResponse({ id: "thr_cloud", executionTarget: "cloud", status: "active", providerId: "claude-code" });
@@ -46,4 +48,61 @@ it("still starts the Cloud Director on open when Cloud is available and no other
   expect(opened).toEqual([{ threadId: cloud.id }, { threadId: cloud.id }]);
   expect(sends).toEqual([]);
   expect(spawns).toHaveLength(1);
+});
+
+it.each([[false, null], [true, null], [false, cloud.id]])("does not open the Local fallback when Cloud only syncs during its lookup, Cloud ready: %s, main chat: %s", async (ready, threadId) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  let environment = "auto", holdNext = false, opening = false;
+  let release: (() => void) | null = null;
+  const answer = () => ({ threadId: threadId ?? "thr_remote", reviewed: 3, approved: 3, goal: 30, lessons: [], config: { environment }, state: {} });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ account: { id: "acct_fake" }, ready }),
+        claudeAuth: async () => ({ state: "connected" }),
+        director: async () => {
+          if (holdNext) {
+            holdNext = false;
+            await new Promise<void>((resolve) => (release = resolve));
+          }
+          return answer();
+        },
+      },
+      projects: { list: async () => [] as never },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          if (threadId === cloud.id) return { ...cloud, status: "idle" };
+          if (threadId !== fallback.id) throw Object.assign(new Error("missing"), { status: 404, code: "thread_not_found" });
+          if (opening && release) {
+            // Another computer picked Cloud only, and the app's slow read now says so.
+            environment = "cloud";
+            release();
+            release = null;
+            await vi.waitFor(async () => expect((await bb.storage.kv.get<{ environment: string }>("config"))!.environment).toBe("cloud"));
+          }
+          return fallback;
+        },
+        list: async () => [],
+        send: async () => ({}),
+        spawn: async () => cloud,
+        defaultExecutionOptions: async () => ({}),
+      },
+    } as never,
+  });
+  await bb.storage.kv.set("config", { environment: "auto", ping: false });
+  await bb.storage.kv.set("state", { threadId, fallbackThreadId: fallback.id, seen: {}, nextAt: Date.now() + 3_600_000, last: null });
+  await bb.storage.kv.set("agentSet", true);
+  await bb.storage.kv.set("welcomed", "thr_old");
+  await directorPlugin(bb);
+  await vi.waitFor(async () => expect(await bb.storage.kv.get("learned")).toBeTruthy()); // the read at boot
+  vi.setSystemTime(Date.now() + 11 * 60_000);
+  holdNext = true;
+  const viewing = harness.callRpc("get", null).catch(() => null);
+  await vi.waitFor(() => expect(release).not.toBeNull());
+  opening = true;
+  await expect(harness.callRpc("open", null)).rejects.toThrow("The Director environment changed. Try again.");
+  await viewing;
+  expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
 });

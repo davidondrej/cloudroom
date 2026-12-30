@@ -87,7 +87,7 @@ function pageNames(deps: AppDeps, thread: Thread, page: string): [string, string
 
 export function startPublish(deps: AppDeps, threadId: string, asked: Publish): ThreadPublish {
   const thread = requirePublicThread(deps.db, threadId), cloud = isCloudThread(thread);
-  if (jobs.get(threadId)?.step) throw new ApiError(409, "site_publishing", "This site is already being published.");
+  if (jobs.get(threadId)?.step) throw new ApiError(409, "site_publishing", "This site is already being deployed.");
   const target = targetOf(thread, asked.url), sent = lastMessageAt(deps.db, threadId);
   jobs.set(threadId, { asked, step: "building" });
   deps.telemetry.recordFeatureUsage(cloud ? cloudExecution(deps, threadId) : "local", { site_publish: 1 });
@@ -98,7 +98,7 @@ export function startPublish(deps: AppDeps, threadId: string, asked: Publish): T
   }).catch((error: unknown) => {
     if (!(error instanceof ApiError)) deps.logger.warn({ err: error, threadId }, "A site could not be published");
     const { code, message, details } = error instanceof ApiError ? error.body
-      : { code: "site_publish_failed", message: error instanceof CloudroomError ? error.message : "The site could not be published. Try again.", details: undefined };
+      : { code: "site_publish_failed", message: error instanceof CloudroomError ? error.message : "The site could not be deployed. Try again.", details: undefined };
     const { output, folder } = z.object({ output: z.string().optional(), folder: z.string().optional() }).safeParse(details).data ?? {};
     jobs.set(threadId, { asked, step: null, error: { code, message, ...(output ? { output } : {}), ...(folder ? { folder } : {}) }, failedAt: Date.now(), live: Boolean(savedSite(deps.db, threadId)) });
   });
@@ -151,7 +151,7 @@ async function fits(deps: AppDeps, thread: Thread, found: Built): Promise<boolea
     && files.length <= MAX_FILES && files.every((file) => SITE_PATH.test(file.path)) && files.reduce((sum, file) => sum + file.size, 0) <= MAX_BYTES;
 }
 
-const otherFolder = (message = "This page doesn’t run in this thread’s project, so it can’t be published from here.") => new ApiError(409, "site_other_folder", message);
+const otherFolder = (message = "This page doesn’t run in this thread’s project, so it can’t be deployed from here.") => new ApiError(409, "site_other_folder", message);
 
 /** The port behind the page. A Cloud preview carries its sandbox's own port in its name (`p5173-1a2b3c4d.localhost`). */
 function pagePort(url: string, cloud: boolean): number {
@@ -212,8 +212,8 @@ async function build(deps: AppDeps, threadId: string, target: Target, look = fal
   if (answer.code === "build_failed") throw new ApiError(409, "site_build_failed", "The build failed.", { details: { output: answer.output ?? "" } });
   if (answer.code === "needs_build") throw new ApiError(409, "site_needs_build", "This site needs a new build first.", { details: { folder: answer.folder } });
   if (answer.code === "needs_server") throw new ApiError(409, "site_needs_server", "This app needs a server, and Cloudroom hosts static sites for now.");
-  if (answer.code === "other_folder") throw otherFolder(`This page runs from ${answer.folder ?? "another folder"}, not from this thread’s project. Publish it from a thread there.`);
-  throw new ApiError(502, "site_publish_failed", `The site could not be published: ${answer.message ?? "unknown error"}`);
+  if (answer.code === "other_folder") throw otherFolder(`This page runs from ${answer.folder ?? "another folder"}, not from this thread’s project. Deploy it from a thread there.`);
+  throw new ApiError(502, "site_publish_failed", `The site could not be deployed: ${answer.message ?? "unknown error"}`);
 }
 
 const tooSlow = () => new ApiError(504, "site_publish_timeout", `The build did not finish in ${BUILD_MS / 60_000} minutes.`);
@@ -222,7 +222,7 @@ async function inSandbox(deps: AppDeps, threadId: string, folder: string, script
   const sandbox = cloudroom(deps), started = Date.now(), text = (hex: string) => Buffer.from(hex, "hex").toString();
   try {
     const { code, stdout, stderr } = await sandbox.runOnVm({ command: "node --input-type=module -", stdin: Buffer.from(script).toString("hex"), cwd: folder, keep: true }, threadId, AbortSignal.timeout(BUILD_MS));
-    if (code !== 0) throw new ApiError(502, "site_publish_failed", `The site could not be published: ${text(stderr).trim().slice(-300) || `exit code ${code}`}`);
+    if (code !== 0) throw new ApiError(502, "site_publish_failed", `The site could not be deployed: ${text(stderr).trim().slice(-300) || `exit code ${code}`}`);
     return text(stdout);
   } catch (error) {
     // A proxy can drop a long build's request. The build goes on (`keep`) and saves its answer, so wait for that.

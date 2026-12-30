@@ -1603,6 +1603,29 @@ describe("acp bridge", () => {
     });
   });
 
+  it("marks only local Hermes config models as unavailable to Cloud pickers", async () => {
+    const modelsFile = join(workspaceDir, "models.txt");
+    const local = "custom:ollama:qwen4-heretic";
+    const hosted = "custom:openrouter:qwen4-heretic";
+    writeFileSync(modelsFile, [local, hosted].join(","));
+    const id = sendModelList({
+      dialectId: "hermes",
+      envVars: { FAKE_ACP_MODEL_CONFIG: "1", FAKE_ACP_MODELS_FILE: modelsFile },
+      nativeReasoning: {
+        configId: "reasoning_effort",
+        supportedLevels: ["medium"],
+        defaultLevel: "medium",
+      },
+    });
+    const { models } = (await waitForResponse(id)).result as {
+      models: AvailableModel[];
+    };
+    expect(models.map((m) => m.model)).toEqual([local, hosted]);
+    expect(models.filter((m) => !m.localOnly).map((m) => m.model)).toEqual([
+      hosted,
+    ]);
+  });
+
   it("names Hermes' configured default model when session discovery finds no list", async () => {
     const hermes = {
       dialectId: "hermes",
@@ -4121,6 +4144,33 @@ describe("acp bridge", () => {
       updates[0]?.rateLimits.windows[0]?.resetsAtMs,
     ).toBeGreaterThanOrEqual(sentAt + 1_464_000);
   });
+
+  it.each(["", " I switched providers and finished."])(
+    "treats only a standalone Antigravity credit notice as a limit (#5654), suffix %j",
+    async (suffix) => {
+      const { providerThreadId } = await startThread({
+        dialectId: "antigravity",
+        providerId: "acp-antigravity",
+      });
+      const reply = "Your AI credits balance is too low to continue." + suffix;
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text: `reply:${reply}`, mentions: [] }],
+        }),
+      );
+      const turn = await waitForTurnCompleted();
+      if (suffix) {
+        expect(turn.status).toBe("completed");
+        expect(agentMessageTexts().join("")).toBe(reply);
+        return;
+      }
+      expect(turn.status).toBe("failed");
+      expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+        detail: reply,
+        errorInfo: { category: "rate-limit", httpStatusCode: 429 },
+      });
+    },
+  );
 
   it("fails an Antigravity turn on a mid-turn media-budget executor error without emitting a 429, and ignores plain text without ⚠", async () => {
     const { providerThreadId } = await startThread({

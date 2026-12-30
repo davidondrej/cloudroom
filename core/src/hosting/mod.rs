@@ -150,6 +150,7 @@ fn mime_for(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
         Some("gif") => "image/gif",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",

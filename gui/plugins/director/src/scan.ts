@@ -513,7 +513,7 @@ If the command prints a \`::director-mode{...}\` line, include that exact line o
 Do not message, retry, or touch any other thread.
 
 --- RECENT USER MESSAGES (${kept.length}) ---
-${blocks.join("\n")}`;
+${blocks.join("\n").replace(/^/gm, "> ")}`;
 }
 
 const rawProposalItemSchema = z.object({

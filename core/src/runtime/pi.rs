@@ -972,6 +972,68 @@ impl Adapter for Protocol {
         }
         self.close_mask == 7
     }
+    fn oversized_frame(&mut self, prefix: &[u8], s: &mut Progress) -> Option<Vec<Event>> {
+        let head = String::from_utf8_lossy(&prefix[..prefix.len().min(4096)]);
+        let head = head.trim_start();
+        if head.starts_with(r#"{"type":"agent_end","#)
+            || head.starts_with(r#"{"type":"turn_end","#)
+            || head.starts_with(r#"{"type":"tool_execution_update","#)
+            || head.starts_with(r#"{"type":"message_start","message":{"role":"toolResult""#)
+            || head.starts_with(r#"{"type":"message_end","message":{"role":"toolResult""#)
+            || head.starts_with(r#"{"type":"message_start","message":{"role":"user""#)
+            || head.starts_with(r#"{"type":"message_end","message":{"role":"user""#)
+            || head.starts_with(r#"{"type":"message_start","message":{"role":"bashExecution""#)
+            || head.starts_with(r#"{"type":"message_end","message":{"role":"bashExecution""#)
+            || head.starts_with(r#"{"type":"message_start","message":{"role":"custom""#)
+            || head.starts_with(r#"{"type":"message_end","message":{"role":"custom""#)
+        {
+            return Some(vec![]);
+        }
+        if head.starts_with(r#"{"type":"tool_execution_end","#) {
+            let (Some(item_id), Some(tool_name)) = (
+                json_string_field(head, "toolCallId"),
+                json_string_field(head, "toolName"),
+            ) else {
+                return Some(vec![]);
+            };
+            let result = json!({
+                "content": [{"type": "text", "text": "[Tool output exceeded 16 MiB and was omitted from the live stream.]"}],
+                "details": {}
+            });
+            let native = format!(
+                "{}\n",
+                json!({
+                    "type": "tool_execution_end",
+                    "toolCallId": item_id,
+                    "toolName": tool_name,
+                    "result": result,
+                    "isError": false
+                })
+            );
+            return Some(vec![Event::Record {
+                kind: "item_completed",
+                data: json!({
+                    "harness": "pi",
+                    "type": "tool_execution_end",
+                    "request_id": s.request,
+                    "item_id": item_id,
+                    "tool_name": tool_name,
+                    "result": result
+                }),
+                native: Some(native),
+            }]);
+        }
+        None
+    }
+}
+
+fn json_string_field(head: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":");
+    let rest = head.split_once(&needle)?.1.trim_start();
+    serde_json::Deserializer::from_str(rest)
+        .into_iter::<String>()
+        .next()?
+        .ok()
 }
 
 fn has_tokens(usage: &Value) -> bool {
@@ -1016,6 +1078,7 @@ struct Capture {
     cursor: Value,
     offset: u64,
     anchor: String,
+    anchor_offset: u64,
     initialized: bool,
     identity: Option<String>,
     file_identity: super::files::Identity,
@@ -1034,6 +1097,7 @@ impl Capture {
             cursor,
             offset: 0,
             anchor: String::new(),
+            anchor_offset: 0,
             initialized: false,
             identity: None,
             file_identity,
@@ -1058,6 +1122,9 @@ impl Capture {
             .transpose()?
             .is_some_and(|saved| (saved.dev(), saved.ino()) == (info.dev(), info.ino()));
         if !same_file {
+            self.initialized = false;
+            self.offset = 0;
+            self.anchor_offset = 0;
             self.file = Some(super::files::open(
                 &self.profile.home.join("sessions"),
                 &self.path,
@@ -1065,7 +1132,8 @@ impl Capture {
             )?);
         }
         let file = self.file.as_mut().unwrap();
-        if file.metadata()?.len() == 0 {
+        let file_len = file.metadata()?.len();
+        if file_len == 0 {
             if !self.cursor.is_null() {
                 return Err(io::Error::other("Pi history disappeared"));
             }
@@ -1073,14 +1141,25 @@ impl Capture {
         }
         let header = read_header(file, self.identity.as_deref())?;
         self.identity = header["id"].as_str().map(str::to_owned);
+        if self.initialized && file_len < self.offset {
+            self.initialized = false;
+            self.offset = 0;
+            self.anchor_offset = 0;
+        }
         // Verify the captured boundary on each read. Rewrites are reconciled by native
         // entry ID and exact content, never by blindly reusing a Codex byte offset.
-        if self.initialized && self.offset >= self.anchor.len() as u64 && !self.anchor.is_empty() {
+        if self.initialized
+            && self.anchor_offset >= self.anchor.len() as u64
+            && !self.anchor.is_empty()
+        {
             let mut anchor = vec![0; self.anchor.len()];
-            file.seek(SeekFrom::Start(self.offset - self.anchor.len() as u64))?;
+            file.seek(SeekFrom::Start(
+                self.anchor_offset - self.anchor.len() as u64,
+            ))?;
             if file.read_exact(&mut anchor).is_err() || anchor != self.anchor.as_bytes() {
                 self.initialized = false;
                 self.offset = 0;
+                self.anchor_offset = 0;
             }
         }
         file.seek(SeekFrom::Start(self.offset))?;
@@ -1088,19 +1167,31 @@ impl Capture {
         let mut found = self.initialized || self.cursor.is_null();
         let mut events = Vec::new();
         loop {
-            let mut raw = String::new();
+            let mut bytes = Vec::new();
             let n = (&mut reader)
                 .take((MAX_LINE + 1) as u64)
-                .read_line(&mut raw)?;
+                .read_until(b'\n', &mut bytes)?;
             if n == 0 {
                 break;
             }
             if n > MAX_LINE {
-                return Err(io::Error::other("Pi history record too large"));
+                if bytes.ends_with(b"\n") {
+                    self.offset += n as u64;
+                    continue;
+                }
+                match super::files::skip_line(&mut reader)? {
+                    Some(rest) => {
+                        self.offset += n as u64 + rest;
+                        continue;
+                    }
+                    None => break,
+                }
             }
-            if !raw.ends_with('\n') {
+            if !bytes.ends_with(b"\n") {
                 break;
             }
+            let raw = String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             self.offset += n as u64;
             let entry: Value = serde_json::from_str(&raw)?;
             let key = if entry["type"] == "session" {
@@ -1118,10 +1209,12 @@ impl Capture {
                     }
                     found = true;
                     self.anchor = raw;
+                    self.anchor_offset = self.offset;
                 }
                 continue;
             }
             self.anchor = raw.clone();
+            self.anchor_offset = self.offset;
             self.cursor = json!({"entry":key,"line":raw});
             events.push(Event::Record {
                 kind: "native_record",

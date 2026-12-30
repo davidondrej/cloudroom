@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 228
+
+Agents work from the Windows tray (2026-12-30)
+
+### Changes
+
+- On Windows, closing the window keeps Cloudroom in the tray, so your agents, loops, and notifications carry on.
+- Protect your account with two-factor sign-in, using Google Authenticator or any app like it.
+- Arlen 1 joins the Uncensored models.
+- The app starts faster when you have thousands of Cloud threads.
+- Approve a bigger Cloud sandbox while your agent is busy, and it resizes once the agent is free.
+- Teleport and import work with long OpenCode chats, including the agent's replies.
+- A new status page at status.cloudroom.run shows if anything is down.
+- Security fixes.
+
 ## 227
 
 Tag a teammate into your thread (2026-12-29)

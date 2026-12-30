@@ -765,12 +765,13 @@ function AssistantConversationMessage({
   const linkRouting = useMemo(
     () =>
       buildMarkdownMessageLinkRouting({
+        messageId: id,
         onOpenLink,
         onOpenLocalFileLink,
         threadId,
         workspaceRootPath,
       }),
-    [onOpenLink, onOpenLocalFileLink, threadId, workspaceRootPath],
+    [id, onOpenLink, onOpenLocalFileLink, threadId, workspaceRootPath],
   );
 
   const messageDirectiveRegistry = useMessageDirectiveRegistry();

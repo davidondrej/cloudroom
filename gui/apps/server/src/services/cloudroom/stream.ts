@@ -348,8 +348,9 @@ export class CloudStream {
     if (signal.aborted) return;
     // Its agent may now ask for other threads, so confirm its sandbox's reach while the website answers. A wake's view
     // carries it, but a sandbox found through the awake list (woken on the phone, by a Loop, or restored after eviction)
-    // doesn't. Kept per live Core token, so a reconnect asks nothing (#4153).
-    void this.rt.sandboxReach(saved.threadId, saved).catch(() => {});
+    // doesn't. Kept per live Core token, so a reconnect asks nothing (#4153). Its Mac access holds only seconds, unless
+    // it is the Director's, so this never asks for that again.
+    void this.rt.sandboxReach(saved.threadId, saved, false).catch(() => {});
     // Earlier sessions come from a website that lists threads (its saved records); a Core without `continued` has none.
     const empty = !shared && saved.cursor === 0 && !this.rt.host.hasShownEvents(saved.threadId) && await this.rt.sandboxes.followsThreads().catch(() => false);
     let snapshot: Session | null = null;
@@ -585,7 +586,7 @@ export class CloudStream {
     }
     if (record.kind === "command_waiting") this.rt.state(saved.threadId).commandWaiting = (record.data as { waiting?: unknown } | null)?.waiting === true;
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
-    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered", "command_waiting"].includes(record.kind));
+    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
     return nextHandled;
   }
 

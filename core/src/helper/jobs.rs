@@ -166,8 +166,12 @@ const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with t
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
-/// Loop denials can flip mid-wake after the user approves an inline chat card; re-check after 2 s. Every answer is
-/// re-checked if `woke` moved: a teammate typing in the thread takes its Mac access away mid-wake.
+/// How long after asking the website's answer on a sandbox stands (`Jobs::limited`): a teammate typing in the thread
+/// takes its Mac access away mid-wake, and the website waits as long before it delivers their first message
+/// (`MAC_KEEP_MS` in web/lib/thread-metadata.ts). As client.py's.
+const SCOPE_KEEP: Duration = Duration::from_secs(5);
+/// A loop's denial stands less: the user's chat card can lift it mid-wake, and Core tries again 2.2 s after it
+/// (core/src/mac/mod.rs).
 const NO_MAC_CACHE: Duration = Duration::from_secs(2);
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
@@ -185,7 +189,18 @@ const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
 type Key = (String, String);
-type CachedScope = (Option<&'static str>, Instant, Option<SystemTime>);
+/// `scope`'s answer, when it was asked, and `woke`'s mtime then (`Jobs::limited`).
+type CachedScope = (
+    Option<&'static str>,
+    (Instant, SystemTime),
+    Option<SystemTime>,
+);
+
+/// Whether an answer asked at `asked` still stands `keep` on, by both clocks: the wall clock goes on while the Mac
+/// sleeps, and `Instant` never goes back. As client.py's.
+pub(super) fn standing(asked: (Instant, SystemTime), keep: Duration) -> bool {
+    asked.0.elapsed() < keep && asked.1.elapsed().is_ok_and(|age| age < keep)
+}
 
 /// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). A named Cloud environment
 /// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
@@ -1202,8 +1217,8 @@ pub(super) struct Jobs {
     /// "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no thread), until the helper
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
-    /// Why each sandbox core may not use the Mac (`scope`), or None, asked again once `woke` is touched (`NO_MAC` /
-    /// `LIMITED` also after `NO_MAC_CACHE`), one question at a time.
+    /// Why each sandbox core may not use the Mac (`scope`), or None, asked again after `SCOPE_KEEP` (`NO_MAC_CACHE` for a
+    /// loop's denial) or once `woke` is touched, one question at a time.
     lists: Mutex<HashMap<Key, CachedScope>>,
     checking: tokio::sync::Mutex<()>,
     pub(super) wanted: Mutex<HashSet<Key>>,
@@ -1658,8 +1673,9 @@ impl Jobs {
     }
 
     /// Why this sandbox may not use the Mac at all, or None (`scope`). The website's row decides, never the sandbox,
-    /// whose agent has root. Each wake brings a new token, and a sandbox's keys or Cloud environment change only when it
-    /// starts over, so the answer is kept per core. A failed check refuses and asks again at the next job.
+    /// whose agent has root. A yes stands `SCOPE_KEEP` from when it was asked, also one that came late, so a lost signal
+    /// never keeps it. A loop's denial stands `NO_MAC_CACHE`, and a moved `woke` asks again at once. A failed check
+    /// refuses and asks again at the next job.
     async fn limited(&self, core: &Core) -> Option<String> {
         if !core.sandbox {
             return None;
@@ -1670,10 +1686,13 @@ impl Jobs {
                 .ok()
         };
         let cached = || {
-            let entry = *self.lists.lock().unwrap().get(&core.key)?;
-            let denied = matches!(entry.0, Some(NO_MAC | LIMITED));
-            (woke_mtime() == entry.2 && (!denied || entry.1.elapsed() < NO_MAC_CACHE))
-                .then_some(entry.0)
+            let (limited, asked, woke) = *self.lists.lock().unwrap().get(&core.key)?;
+            let keep = if matches!(limited, Some(NO_MAC | LIMITED)) {
+                NO_MAC_CACHE
+            } else {
+                SCOPE_KEEP
+            };
+            (woke_mtime() == woke && standing(asked, keep)).then_some(limited)
         };
         let mut tries = 0;
         loop {
@@ -1685,7 +1704,7 @@ impl Jobs {
             if let Some(limited) = cached() {
                 return limited.map(Into::into);
             }
-            let woke = woke_mtime();
+            let (woke, asked) = (woke_mtime(), (Instant::now(), SystemTime::now()));
             let answer: Result<Option<&'static str>> = async {
                 let token = text(&core.connection, "sandboxToken")
                     .ok_or_else(|| Error::value("No sign-in to check"))?;
@@ -1710,21 +1729,29 @@ impl Jobs {
             }
             .await;
             tries += 1;
-            match answer {
-                Ok(limited) => {
-                    self.lists
-                        .lock()
-                        .unwrap()
-                        .insert(core.key.clone(), (limited, Instant::now(), woke));
-                    return limited.map(Into::into);
+            if let Ok(limited) = answer {
+                self.lists
+                    .lock()
+                    .unwrap()
+                    .insert(core.key.clone(), (limited, asked, woke));
+            }
+            // A refusal counts however late it came. A yes that came too late, or while `woke` moved, may be older than a
+            // change.
+            match answer.map(|limited| {
+                if limited.is_some() {
+                    Some(limited)
+                } else {
+                    cached()
                 }
-                // A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
-                // decides at once.
-                Err(Error::Net { .. } | Error::Http(408 | 429 | 500..)) if tries < 3 => {
+            }) {
+                Ok(Some(limited)) => return limited.map(Into::into),
+                // A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes that
+                // came too late. Any other answer decides at once.
+                Ok(None) | Err(Error::Net { .. } | Error::Http(408 | 429 | 500..)) if tries < 3 => {
                     drop(one);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(_) => return Some(UNCONFIRMED_KEYS.into()),
+                _ => return Some(UNCONFIRMED_KEYS.into()),
             }
         }
     }
@@ -2227,10 +2254,13 @@ impl Jobs {
                             processes.sandboxes.insert(mark.clone(), running);
                         }
                     }
+                    // A stop, or for a read-only command what `end_unwanted` and `close` end, came while it started.
                     processes.cancelled.contains(&id)
+                        || mark.is_some()
+                            && (processes.stopping || !self.wanted.lock().unwrap().contains(core))
                 };
                 if stopped {
-                    self.cancel(&id); // The stop came while it started.
+                    self.cancel(&id);
                 }
                 spawned
             }

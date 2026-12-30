@@ -477,13 +477,17 @@ function mapExecutionTitle(
     : "Running on your computer:";
   const cuAction = parseComputerUseRow(row);
   if (cuAction) {
-    const label =
-      status === "pending" ? cuAction.pendingLabel : cuAction.completedLabel;
+    const waits = waitsForComputer && cuAction.onMac && status === "pending";
+    const label = waits
+      ? runningOnMac
+      : status === "pending"
+        ? cuAction.pendingLabel
+        : cuAction.completedLabel;
     const segments: TimelineTitleSegment[] = [
       seg(label, { shimmer: status === "pending" }),
       seg(cuAction.target, { em: true, truncate: true }),
     ];
-    if (cuAction.onMac) {
+    if (cuAction.onMac && !waits) {
       segments.push(seg(`on your computer`, { accent: "muted" }));
     }
     return makeTitle(

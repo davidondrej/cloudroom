@@ -19,7 +19,7 @@ import { useSendThreadMessage } from "@/hooks/mutations/thread-runtime-mutations
 import { threadPublishKey, useCloudroomAccount, useCloudroomSignIn, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
-import { askToPublish, HOSTING_PRICE, hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
+import { askToPublish, firstSiteAtom, HOSTING_PRICE, hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
 import { getLocalStorage } from "@/lib/settings/storage";
 import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { recordFeatureUse } from "@/lib/feature-usage";
@@ -51,8 +51,24 @@ const BUSY = "border-transparent bg-foreground/15 text-foreground disabled:opaci
 export const LINE = "border-foreground/22";
 
 const NOTE = "rounded-lg border border-menu-border bg-menu-surface text-popover-foreground shadow-menu";
-/** Shown before the click that puts a new page online. */
-const FIRST_NOTE = <>Only you can open it.<br />{HOSTING_PRICE}.</>;
+const Fact = ({ icon, children, action }: { icon: string; children: ReactNode; action?: ReactNode }) => (
+  <li className="flex gap-2"><Icon name={icon} className="mt-px size-3.5 shrink-0 text-muted-foreground" aria-hidden /><span className="min-w-0 flex-1">{children}</span>{action}</li>
+);
+const Dismiss = ({ className, onClick }: { className: string; onClick: () => void }) => (
+  <button type="button" aria-label="Dismiss" onClick={onClick} className={cn("flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground outline-none hover:bg-state-hover hover:text-foreground focus-visible:ring-2", RING, className)}><Icon name="X" className="size-3.5" aria-hidden /></button>
+);
+/** Shown before the click that puts a new page online: what it does, and the price. */
+const FirstNote = ({ slug }: { slug: string }) => (
+  <TooltipContent side="bottom" align="start" className={cn(NOTE, "w-[298px] rounded-xl px-4 py-3 leading-[1.4]")}>
+    <p className="text-[13px] font-medium">Cloudroom hosts this page for you</p>
+    <ul className="mt-2 grid gap-1.5 text-muted-foreground">
+      <Fact icon="Globe"><span className="text-foreground">{slug}.cloudroom.page</span></Fact>
+      <Fact icon="Laptop">Stays online when your laptop is closed</Fact>
+      <Fact icon="Lock">Only you can open it, until you share it</Fact>
+    </ul>
+    <p className="mt-2.5 border-t border-foreground/10 pt-2 text-[11px] text-subtle-foreground">{HOSTING_PRICE}</p>
+  </TooltipContent>
+);
 
 const Dot = ({ on }: { on: boolean }) => <span className={cn("size-2 shrink-0 rounded-full", on ? "bg-foreground dark:bg-white" : "border border-foreground/55")} aria-hidden />;
 const Spin = () => <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />;
@@ -81,7 +97,7 @@ const startedFrom = new Map<string, "pill" | "browser">();
 
 /**
  * Puts a localhost page online at `<name>.cloudroom.page` (docs/scopes/hosting-offering.md#publish-button): the built-in
- * browser's Publish button or, with `link`, a pill around that link in a reply. `link()` is the reply's own link, and
+ * browser's Deploy button or, with `link`, a pill around that link in a reply. `link()` is the reply's own link, and
  * `link(to)` a short one. `pages`: every page the newest replies link to, whose first one we can host gets the pill, and
  * `links` this reply's own. One can be an HTML file the agent made, as a `file:` address (#a-page-the-agent-made there).
  * `visible`: the page is on screen, so the card may cover it.
@@ -101,6 +117,7 @@ export function PublishSite({ threadId, url, pages = [], links = [], visible = t
 function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; needsBuild?: boolean; name?: string; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
   const client = useQueryClient(), from = link ? "pill" : "browser", file = url.startsWith("file:");
   const [open, setOpen] = useState(false);
+  const [firstSite, setFirstSite] = useAtom(firstSiteAtom);
   const shown = open && visible;
   useBrowserDimmingOverlay(shown);
 
@@ -124,7 +141,12 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
       return sdk.cloudroom.threadPublish(thread.id);
     },
     // A read from before the change would put the old state back.
-    onMutate: () => { startedFrom.set(thread.id, from); return client.cancelQueries({ queryKey }); },
+    onMutate: ({ action }) => {
+      startedFrom.set(thread.id, from);
+      // A new site's deploy reads the account's sites right before it.
+      if (action === "publish") setFirstSite(!slug && client.getQueryData<HostedSite[]>(hostedSitesQuery.queryKey)?.every((one) => one.deployBytes === 0) ? thread.id : null);
+      return client.cancelQueries({ queryKey });
+    },
     onSuccess: (value, { action }) => {
       client.setQueryData(queryKey, value);
       if (action === "delete") client.setQueryData<HostedSite[]>(hostedSitesQuery.queryKey, (all) => all?.filter((one) => one.slug !== slug));
@@ -139,22 +161,25 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
   const publishing = step !== null || oneClick.busy || (change.isPending && change.variables.action === "publish");
   const bubble = useFirstPageBubble(`${thread.id} ${url}`, file && oneClick.offered && !publishing && !shown && !again && signedIn && Date.now() - thread.latestAttentionAt < DAY);
   const wasBusy = useRef(false);
-  // A publish that fails after its card was closed opens it again.
+  // What its card says is only true of a private page that works on its own. Share's card has the words for any other.
+  const first = firstSite === thread.id && state?.site?.status === "active" && state.site.visibility === "private" && !state.site.local;
+  // A publish that fails after its card was closed opens it again. So does the account's first site, once it is online.
   useEffect(() => {
     if (wasBusy.current && step === null && !again && (startedFrom.get(thread.id) ?? from) === from) {
-      if (failed) setOpen(true);
-      else refreshSites(client);
+      if (failed || first) setOpen(true);
+      if (!failed) refreshSites(client);
     }
     wasBusy.current = step !== null;
-  }, [step, failed, client, again, from, thread.id]);
+  }, [step, failed, first, client, again, from, thread.id]);
   if (!state || again) return link?.();
   const { site } = state;
   if (link && (bubble.waiting || (!shown && !site && !publishing && !oneClick.offered))) return link();
   const update = () => { if (site) change.mutate({ action: "publish", slug: site.slug }); };
   const online = site !== null && site.status !== "paused" && site.status !== "killed";
   const due = site !== null && state.behind && signedIn && thread.runtime.displayStatus === "idle";
-  const label = site ? (online ? "Live" : "Offline") : publishing ? "Publishing" : "Publish";
-  const card = { thread, free, publishing, step, change, state, main, close: () => setOpen(false) };
+  const label = site ? (online ? "Live" : "Offline") : publishing ? "Deploying" : "Deploy";
+  const close = () => { setOpen(false); change.reset(); if (site) setFirstSite(null); };
+  const card = { thread, free, publishing, step, change, state, main, close };
   // The pill's button opens the card once the site is up to date. Before that it puts it online right away.
   const acts = !shown && !publishing && (!site || due), live = online && !due && !publishing;
   // A reply that repeats its link gets one pill, on the first.
@@ -172,11 +197,11 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
           <span className="min-w-0 truncate text-muted-foreground">Preview it privately at <span className="font-medium text-foreground">{state.form.slug}.cloudroom.page</span></span>
           <Tooltip>
             <TooltipTrigger asChild>
-              <button type="button" onClick={() => { bubble.close("opened"); oneClick.start(); }} className={cn("ml-1.5 flex h-[26px] shrink-0 cursor-pointer select-none items-center rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2", WHITE)}>Publish</button>
+              <button type="button" onClick={() => { bubble.close("opened"); oneClick.start(); }} className={cn("ml-1.5 flex h-[26px] shrink-0 cursor-pointer select-none items-center rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2", WHITE)}>Deploy</button>
             </TooltipTrigger>
-            <TooltipContent side="bottom" className={NOTE}>{FIRST_NOTE}</TooltipContent>
+            <FirstNote slug={state.form.slug} />
           </Tooltip>
-          <button type="button" aria-label="Dismiss" onClick={() => bubble.close("closed")} className={cn("-ml-1 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground outline-none hover:bg-state-hover hover:text-foreground focus-visible:ring-2", RING)}><Icon name="X" className="size-3.5" aria-hidden /></button>
+          <Dismiss className="-ml-1" onClick={() => bubble.close("closed")} />
         </PopoverContent>
       </Popover>
     );
@@ -188,7 +213,7 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
           {publishing ? <Spin /> : "Update"}
         </Button>
       ) : null}
-      <Popover open={shown} onOpenChange={(next) => { setOpen(next); if (!next) change.reset(); }}>
+      <Popover open={shown} onOpenChange={(next) => next ? setOpen(true) : close()}>
         {link ? (
           <span data-publish-pill="" ref={once} className="relative -top-px -my-1 inline-flex h-7 max-w-full items-center rounded-full bg-foreground/8 p-[3px] align-middle text-[13px] leading-5 text-foreground">
             <span className="flex min-w-0 items-center gap-1.5 px-2.5 [&_a]:truncate [&_a]:no-underline [&_a>svg]:hidden"><Icon name={!live ? (file ? "FileCode" : "Laptop") : site?.visibility === "public" ? "Globe" : "Lock"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />{link(live ? site?.url : file ? undefined : url)}</span>
@@ -196,12 +221,12 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
               <TooltipTrigger asChild>
                 <PopoverTrigger asChild>
                   <button type="button" disabled={publishing} onClick={(event) => { if (acts) { event.preventDefault(); oneClick.start(); } }} className={cn("flex h-full shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-2.5 font-medium outline-none focus-visible:ring-2", publishing ? "text-muted-foreground" : WHITE)}>
-                    {publishing ? <><Spin />{site ? "Updating" : "Publishing"}</> : due ? "Update" : site ? <>{online ? "Share" : label}<Icon name="ChevronDown" className="size-3 opacity-70" aria-hidden /></> : label}
+                    {publishing ? <><Spin />{site ? "Updating" : "Deploying"}</> : due ? "Update" : site ? <>{online ? "Share" : label}<Icon name="ChevronDown" className="size-3 opacity-70" aria-hidden /></> : label}
                   </button>
                 </PopoverTrigger>
               </TooltipTrigger>
               {/* The price shows before the click that starts it. */}
-              {acts ? <TooltipContent side="bottom" className={NOTE}>{site ? "Puts the newest version online." : FIRST_NOTE}</TooltipContent> : null}
+              {!acts ? null : site ? <TooltipContent side="bottom" className={NOTE}>Puts the newest version online.</TooltipContent> : <FirstNote slug={state.form.slug} />}
             </Tooltip>
           </span>
         ) : (
@@ -213,8 +238,8 @@ function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn,
             </Button>
           </PopoverTrigger>
         )}
-        <PopoverContent align="end" sideOffset={6} mobileTitle="Publish this site" autoFocusRef={main} className="w-[340px] rounded-xl border-menu-border bg-menu-surface p-4 shadow-menu">
-          {!signedIn ? <SignInCard main={main} live={site !== null} /> : site ? <LiveCard {...card} site={site} online={online} onUpdate={update} /> : <PublishForm {...card} sites={sites} />}
+        <PopoverContent align="end" sideOffset={6} mobileTitle="Deploy this site" autoFocusRef={main} onFocusOutside={(event) => { if (first) event.preventDefault(); }} className="w-[340px] rounded-xl border-menu-border bg-menu-surface p-4 shadow-menu">
+          {!signedIn ? <SignInCard main={main} live={site !== null} /> : site ? <LiveCard {...card} site={site} first={first} shown={shown} online={online} onUpdate={update} /> : <PublishForm {...card} sites={sites} />}
         </PopoverContent>
       </Popover>
     </>
@@ -250,7 +275,7 @@ const message = (id: string, text: string) => ({ id, input: [{ type: "text" as c
 /** Chats whose pill was counted since the app started. */
 const counted = new Set<string>();
 
-/** The pill's Publish or Update, in one click. A new site goes to a new address and only its user can open it. When that
+/** The pill's Deploy or Update, in one click. A new site goes to a new address and only its user can open it. When that
  *  isn't clear, or a touch screen can't show the price first, it opens the card. `needsBuild`: known once the page can go online. */
 function useOneClick({ thread, file, needsBuild, signedIn, state, publish, openCard }: { thread: ThreadResponse; file: boolean; needsBuild?: boolean; signedIn: boolean; state?: ThreadPublish | null; publish: (input: Change) => void; openCard: () => void }) {
   const client = useQueryClient(), send = useSendThreadMessage(), touch = usePointerCoarse();
@@ -307,7 +332,7 @@ function SignInCard({ main, live }: Pick<CardProps, "main"> & { live: boolean })
   const signIn = useCloudroomSignIn();
   return (
     <div className="grid grid-cols-1 gap-3">
-      <Heading icon={<Icon name="Globe" className="size-4" />} title={live ? "This site is live" : "Publish this site"}>{live ? "Sign in to Cloudroom to manage it." : "Sign in to Cloudroom to put it online."}</Heading>
+      <Heading icon={<Icon name="Globe" className="size-4" />} title={live ? "This site is live" : "Deploy this site"}>{live ? "Sign in to Cloudroom to manage it." : "Sign in to Cloudroom to put it online."}</Heading>
       <Button ref={main} type="button" disabled={signIn.isPending} className={WHITE} onClick={() => signIn.mutate("signIn")}>Sign in</Button>
     </div>
   );
@@ -328,7 +353,7 @@ function PublishForm({ thread, free, publishing, step, change, state, main, clos
   const publish = () => { if (sites.isError) void sites.refetch(); else if (ready) change.mutate({ action: "publish", slug, public: open }); };
   return (
     <form className="grid grid-cols-1 gap-3" onSubmit={(event) => { event.preventDefault(); if (upgrade) openUpgrade("publish_site"); else publish(); }}>
-      <Heading icon={<Icon name="Globe" className="size-4" />} title="Publish this site">Stays online when your laptop is closed.</Heading>
+      <Heading icon={<Icon name="Globe" className="size-4" />} title="Deploy this site">Stays online when your laptop is closed.</Heading>
       <div className="grid gap-1.5">
         <label className={cn("flex h-8 cursor-text items-center rounded-md border px-2 text-xs focus-within:border-foreground/50", LINE)}>
           <input
@@ -349,7 +374,7 @@ function PublishForm({ thread, free, publishing, step, change, state, main, clos
         {upgrade ? (
           <Button ref={main} type="submit" className={WHITE}>Upgrade to share it</Button>
         ) : (
-          <Button ref={main} type="submit" disabled={publishing || !SLUG.test(slug)} aria-disabled={!ready} className={publishing ? BUSY : cn(WHITE, "aria-disabled:opacity-60")}>{publishing ? <><Spin />{stepLabel(step)}</> : sites.isError ? "Try again" : "Publish"}</Button>
+          <Button ref={main} type="submit" disabled={publishing || !SLUG.test(slug)} aria-disabled={!ready} className={publishing ? BUSY : cn(WHITE, "aria-disabled:opacity-60")}>{publishing ? <><Spin />{stepLabel(step)}</> : sites.isError ? "Try again" : "Deploy"}</Button>
         )}
       </Trouble>
       <p className="text-center text-[11px] text-subtle-foreground">{upgrade ? "Public sites come with every paid plan." : `${HOSTING_PRICE}. Take it down any time.`}</p>
@@ -357,12 +382,37 @@ function PublishForm({ thread, free, publishing, step, change, state, main, clos
   );
 }
 
-function LiveCard({ thread, publishing, step, change, state, main, close, site, online, onUpdate }: CardProps & { site: NonNullable<ThreadPublish["site"]>; online: boolean; onUpdate: () => void }) {
+/** Opens by itself once an account's first site is online, and says what that means (David, 2026-12-29). Someone may be
+ *  typing, so it takes no focus, and the chat box getting it back with the window doesn't close it. Letting others in turns
+ *  it into Share's card, which has the link to copy and any error. */
+function FirstLiveCard({ site, onClose, onShare }: { site: NonNullable<ThreadPublish["site"]>; onClose: () => void; onShare: () => void }) {
+  return (
+    <div className="grid grid-cols-1 gap-3">
+      <div className="flex items-center gap-2 text-sm font-medium"><Dot on />Your page is live on Cloudroom<Dismiss className="-my-1 -mr-1.5 ml-auto" onClick={onClose} /></div>
+      <div className="flex gap-2">
+        <div className={cn("flex h-8 min-w-0 flex-1 items-center rounded-md border px-2 text-xs", LINE)}><span className="truncate">{site.url.replace(/^https?:\/\//, "")}</span></div>
+        <Button type="button" size="sm" className={cn("h-8 gap-1 px-3", WHITE)} onClick={() => void openUrlInExternalBrowser(site.url)}>Open<Icon name="ArrowUpRight" className="size-3.5" aria-hidden /></Button>
+      </div>
+      <ul className="grid gap-2 border-t border-foreground/10 pt-3 text-xs">
+        <Fact icon="Laptop">Works when your laptop is closed</Fact>
+        <Fact icon="Lock" action={<button type="button" onClick={onShare} className="shrink-0 cursor-pointer text-muted-foreground underline decoration-foreground/30 underline-offset-2 hover:text-foreground">Let others in</button>}>Only you can open it</Fact>
+        <Fact icon="Clock">Stays online until you take it down</Fact>
+      </ul>
+      <p className="-mt-0.5 text-[11px] text-subtle-foreground">{HOSTING_PRICE}</p>
+    </div>
+  );
+}
+
+function LiveCard({ thread, publishing, step, change, state, main, close, site, first, shown, online, onUpdate }: CardProps & { site: NonNullable<ThreadPublish["site"]>; first: boolean; shown: boolean; online: boolean; onUpdate: () => void }) {
+  // It keeps explaining while it fades out, and not when it opens again.
+  const [explains, setExplains] = useState(first);
+  if (explains && shown && !first) setExplains(false);
   const [confirming, setConfirming] = useState(false);
   const { copied, copy } = useClipboardCopy({ text: site.url });
   const pending = change.isPending ? change.variables?.action : undefined;
   const who = pending === "private" || pending === "public" ? pending : site.visibility;
   const trouble = TROUBLE[site.status];
+  if (explains) return <FirstLiveCard site={site} onClose={close} onShare={() => { setExplains(false); change.mutate({ action: "public" }); }} />;
   return (
     <div className="grid grid-cols-1 gap-3">
       <Heading icon={<Dot on={online} />} title={online ? "Live" : "Offline"}>{trouble ?? (who === "public" ? "Anyone with the link can open it." : "Only you can open it.")}</Heading>
@@ -424,11 +474,11 @@ function Trouble({ thread, change, error, publishing, close, deploy, onRetry, ch
         </>
       ) : problem.code === "site_needs_build" ? (
         // The agent builds it in its own sandbox. The app publishes it then, so it never runs the project's code itself.
-        <Button type="button" disabled={send.isPending} className={WHITE} onClick={() => ask(`Build the site in ${problem.folder ? `\`${problem.folder}\`` : "this project"} so it can go online. Only build it: I'll publish it from the browser.`)}>Ask the agent to build it</Button>
+        <Button type="button" disabled={send.isPending} className={WHITE} onClick={() => ask(`Build the site in ${problem.folder ? `\`${problem.folder}\`` : "this project"} so it can go online. Only build it: I'll deploy it from the browser.`)}>Ask the agent to build it</Button>
       ) : problem.code === "site_needs_server" ? (
         <Button type="button" disabled={send.isPending} className={WHITE} onClick={() => ask(`Put this app online with \`${deploy}\`. Cloudroom Hosting serves static files only, so first make it build to static files, if it can work without a server (in Next.js: \`output: "export"\`). If it can't, change nothing and tell me why.`)}>Ask the agent for a static version</Button>
       ) : problem.code === "site_other_files" ? (
-        <Button type="button" disabled={send.isPending} className={WHITE} onClick={() => ask(`Put this site online with \`${deploy}\`. Its folder also holds files that aren't part of the site, so first put only what the page needs in a folder of its own, and deploy that. Leave out notes, data and keys.`)}>Ask the agent to publish it</Button>
+        <Button type="button" disabled={send.isPending} className={WHITE} onClick={() => ask(`Put this site online with \`${deploy}\`. Its folder also holds files that aren't part of the site, so first put only what the page needs in a folder of its own, and deploy that. Leave out notes, data and keys.`)}>Ask the agent to deploy it</Button>
       ) : hasLink ? (
         <Button type="button" className={WHITE} onClick={() => openUpgrade("publish_site")}>{/credits/i.test(text) ? "Get more credits" : "Upgrade"}</Button>
       ) : children}

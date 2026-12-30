@@ -31,26 +31,128 @@ const MAX_CPU_MS = 16 * MINUTE;
 const IDLE = "No command running";
 // Programs that run something else: their first argument says what (`pnpm install`, `tsx repro.ts`).
 const RUNNERS = new Set(["pnpm", "npm", "npx", "yarn", "bun", "bunx", "tsx", "node", "deno", "python", "python3", "uv", "pip", "pip3", "cargo", "go", "git", "gh", "room-cli", "make", "docker"]);
+// Cheap setup steps at the start of a chain: the label names the command after them (`git fetch && pytest` is
+// `pytest`), or the last of them when nothing else follows (#5791).
+const SETUP = new Set(["cd", "source", ".", "export", "mkdir", "set", "for"]), GIT_SETUP = new Set(["fetch", "checkout", "switch", "pull"]);
+// Wrappers the label looks through, with their options that take a value (`sudo -u postgres psql` is `psql`).
+const WRAPPERS = new Map([
+  ["sudo", /^-[CDghpRrTtUu]$|^--(?:user|group|host|prompt|chdir|chroot|role|type|other-user|close-from|command-timeout)$/],
+  ["timeout", /^-[ks]$|^--(?:kill-after|signal)$/], ["time", /^-[fo]$/], ["exec", /^-a$/],
+]);
+// `python -m X` and `uv run X` are labeled as X. Only these options are stepped over; any other keeps `python` or `uv run`.
+const PYTHON_FLAG = /^-[BbdEIiOPqRSsuvx]+$/, UV_FLAG = /^(?:--(?:frozen|locked|no-sync|isolated|quiet)?|-q|--[\w-]+=.*)$/s, UV_VALUE = /^--(?:with|python)$/;
+const OPERATOR = /\d*(?:&>>?|[<>]&|>>|<<<|<>|>\||[<>])|&&|\|\||;;|[;\n&]|\|&?/y, UNSURE = /\d*<<(?!<)|[<>]?[()]/y;
+const OPENERS = new Map([["$'", "$'"], ["$(", ")"], ["${", "}"]]), PLAIN = /[^ \t\n;&|<>()'"`\\$]+/y;
 const cache = new Map<string, { at: number; value: ThreadCredits }>();
+type Token = { op: "" | "list" | "pipe" | "redirect"; raw: string; value: string };
 
-const base = (word: string) => word.replace(/^['"]|['"]$/g, "").split("/").pop() || word;
+/** What a word may show as in a label: a plain program, script, module or subcommand name (including a plain quoted
+ * path like `"scripts/train.py"`). "" for options (`-…`) or anything that could hold a value: `=`, `$`, backslashes,
+ * spaces, operators, URLs or `user:pass@host`. */
+function shown(word: Token | undefined): string {
+  if (!word) return "";
+  const raw = /^'[^']*'$|^"[^"]*"$/.test(word.raw) ? word.raw.slice(1, -1) : word.raw;
+  const name = !raw.startsWith("-") && /^[\w./~@:+-]+$/.test(raw) && !/:\/\/|:.*@|@.*:/.test(raw) ? raw.split("/").pop()! : "";
+  return /^(?:\.|\w[\w.@:+-]*)$/.test(name) ? name : "";
+}
+
+/** Index just past the quote or substitution that opens at `i`, or 0 when it never closes. */
+function closing(text: string, i: number): number {
+  for (const stack: string[] = []; i < text.length; i++) {
+    const top = stack.at(-1), c = text[i]!, two = text.slice(i, i + 2);
+    if (top && (c === top || (top === "$'" && c === "'"))) { stack.pop(); if (!stack.length) return i + 1; }
+    else if (top === "'") continue;
+    else if (c === "\\") i++;
+    else if (top === "$'") continue;
+    else if (OPENERS.has(two) && !(top === '"' && two === "$'")) { stack.push(OPENERS.get(two)!); i++; }
+    else if (c === "`" || (top !== '"' && (c === "'" || c === '"')) || (c === "(" && top === ")")) stack.push(c === "(" ? ")" : c);
+  }
+  return 0;
+}
+
+/** The words and operators of a shell command, left to right. Quotes, escapes, line continuations and `$(…)`, `${…}`
+ * or backtick substitutions stay inside their word. Stops before a heredoc, a subshell or an unclosed quote, so text
+ * it can't be sure of never becomes a word. */
+function tokens(command: string): Token[] {
+  const out: Token[] = [], text = command.replace(/\r\n/g, "\n"); // CRLF ends a line; only spaces and tabs split words, as in bash
+  for (let i = 0; i < text.length;) {
+    const c = text[i]!;
+    if (c === " " || c === "\t" || text.startsWith("\\\n", i)) { i += c === "\\" ? 2 : 1; continue; }
+    if (c === "#") { i = text.indexOf("\n", i); if (i < 0) break; continue; }
+    UNSURE.lastIndex = OPERATOR.lastIndex = i;
+    if (UNSURE.test(text)) break;
+    const op = OPERATOR.exec(text)?.[0];
+    if (op) { out.push({ op: /[<>]/.test(op) ? "redirect" : /^\|&?$/.test(op) ? "pipe" : "list", raw: op, value: op }); i += op.length; continue; }
+    let raw = "", value = "";
+    while (i < text.length && !/[ \t\n;&|<>()]/.test(text[i]!)) {
+      const start = i, first = text[i]!;
+      PLAIN.lastIndex = i;
+      i = PLAIN.test(text) ? PLAIN.lastIndex : OPENERS.has(text.slice(i, i + 2)) || /['"`]/.test(first) ? closing(text, i)
+        : Math.min(i + (first === "\\" ? 2 : 1), text.length);
+      if (!i) return out;
+      const part = text.slice(start, i);
+      raw += part;
+      value += first === "'" ? part.slice(1, -1) : first === '"' ? part.slice(1, -1).replace(/\\([$`"\\\n])/g, (_, ch: string) => (ch === "\n" ? "" : ch))
+        : first === "\\" ? part.slice(1).replace("\n", "") : part;
+    }
+    if (!raw) break;
+    out.push({ op: "", raw, value });
+  }
+  return out;
+}
+
+/** A step's words from its program on: past assignments, wrappers, `do`, `corepack`, `python -m` and `uv run`. */
+function command(words: Token[]): Token[] {
+  let i = 0;
+  for (let before = -1; before !== i;) {
+    before = i;
+    const word = words[i]?.raw ?? "", options = WRAPPERS.get(word);
+    if (/^[A-Za-z_]\w*=/.test(word) || word === "do" || word === "corepack") i++;
+    else if (options) {
+      for (i++; /^-./.test(words[i]?.raw ?? ""); i++) if (options.test(words[i]!.raw)) i++;
+      if (word === "timeout") i++; // its duration
+    } else if (/^python[\d.]*$/.test(shown(words[i]))) {
+      let j = i + 1;
+      while (PYTHON_FLAG.test(words[j]?.raw ?? "")) j++;
+      if (words[j]?.raw === "-m" && shown(words[j + 1])) i = j + 1;
+    } else if (word === "uv" && words[i + 1]?.raw === "run") {
+      let j = i + 2;
+      while (UV_FLAG.test(words[j]?.raw ?? "") || UV_VALUE.test(words[j]?.raw ?? "")) j += UV_VALUE.test(words[j]!.raw) ? 2 : 1;
+      if (shown(words[j])) i = j;
+    }
+  }
+  return words.slice(i);
+}
+
+/** A step's label: the program, plus what it runs. Every word goes through `shown`, on every path. */
+function name([program, ...rest]: Token[]): string {
+  const p = shown(program);
+  if (/^(?:bash|sh|zsh)$/.test(p) && /^-\w*c$/.test(rest[0]?.raw ?? "") && rest[1]) return commandLabel(rest[1].value);
+  if (["pnpm", "npx", "yarn", "npm", "bunx"].includes(p) && ["exec", "dlx", "x"].includes(rest[0]?.raw ?? "") && rest[1]) return (shown(rest[1]) || p).slice(0, 40);
+  const what = RUNNERS.has(p) ? shown(rest[0]) : "";
+  return (what ? `${p} ${what}` : p || "shell").slice(0, 40);
+}
 
 /** A short, safe name for a shell command: the program, plus what it runs. Never other arguments, values or paths. */
 export function commandLabel(raw: string): string {
-  const wrapped = /^(?:\S*\/)?(?:bash|sh|zsh)\s+-\w*c\s+(['"])([\s\S]*)\1\s*$/.exec(raw.trim());
-  if (wrapped) return commandLabel(wrapped[2]!);
-  let text = raw.trim();
-  for (let before = ""; before !== text;) {
-    before = text;
-    text = text.replace(/^cd\s+\S+\s*(?:&&|;)\s*/, "").replace(/^for\s+\w+\s+in[^;]*;\s*do\s+/, "")
-      .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, "").replace(/^(?:timeout\s+\S+|time|exec|sudo(?:\s+-\S+)*)\s+/, "");
+  const all = tokens(raw);
+  let last = "";
+  for (let i = 0, fallback = false; i < all.length; i++) {
+    const words: Token[] = []; // one step: its first command's words, without redirects
+    for (let piped = false; i < all.length && all[i]!.op !== "list"; i++) {
+      if (all[i]!.op === "redirect") i += all[i + 1]?.op === "" ? 1 : 0;
+      else if (all[i]!.op === "pipe") piped = true;
+      else if (!piped) words.push(all[i]!);
+    }
+    const cmd = command(words), setup = !cmd.length || SETUP.has(cmd[0]!.raw) || (shown(cmd[0]) === "git" && GIT_SETUP.has(cmd[1]?.raw ?? ""));
+    if (fallback) fallback = all[i]?.raw === "||"; // `|| true` belongs to the setup step before it
+    else if (!setup) return name(cmd);
+    else {
+      if (cmd.length) last = name(cmd);
+      fallback = all[i]?.raw === "||";
+    }
   }
-  let [first = "", ...rest] = text.split(/\s+/);
-  first = base(first);
-  if (first === "corepack" && rest[0]) [first, ...rest] = [base(rest[0]), ...rest.slice(1)];
-  if (["pnpm", "npx", "yarn", "npm", "bunx"].includes(first) && ["exec", "dlx", "x"].includes(rest[0] ?? "") && rest[1]) return base(rest[1]).slice(0, 40);
-  if (RUNNERS.has(first) && rest[0] && !rest[0].startsWith("-")) return `${first} ${base(rest[0])}`.slice(0, 40);
-  return (first || "shell").slice(0, 40);
+  return last || "shell";
 }
 
 // Shell command argument keys across harnesses: Claude/Pi/ACP (`command`), Antigravity (`CommandLine`),

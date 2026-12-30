@@ -1099,8 +1099,8 @@ export default function bbExtension(pi) {
   registerCloudroomProvider(pi, process.env.ROOM_PI_CLOUDROOM_PROVIDER);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
-  const tools = config.tools;
-  const guardEnabled = config.commandGuardEnabled !== false;
+  const tools = Array.isArray(config?.tools) ? config.tools : [];
+  const guardEnabled = config?.commandGuardEnabled !== false;
   // Pi repairs partial JSON as it streams. Never execute a local tool on a guessed argument.
   const argumentsByIndex = new Map();
   const incompleteCalls = new Set();

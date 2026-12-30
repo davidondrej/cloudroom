@@ -146,6 +146,7 @@ pub(super) const RETRIED: &[(&str, &str)] = &[
 
 /// Antigravity's quota notices (agy 1.5.14+), each a heading and the sentences it may add before "Resets in …".
 const QUOTA_NOTICES: &[(&str, &str)] = &[
+    ("Your AI credits balance is too low to continue.", ""),
     (
         "Individual quota reached.",
         "Please upgrade your subscription to increase your limits.",
@@ -746,6 +747,7 @@ mod tests {
             ("Individual quota reached. Resets in 1h 24m.".into(), true),
             ("Individual quota reached. Resets in 0s.".into(), true),
             ("Individual quota reached. Resets in 5.".into(), false),
+            ("Your AI credits balance is too low to continue.".into(), false),
         ] {
             let (status, error, _) = turn(&[&reply]);
             assert_eq!((status.as_str(), error.contains("resets, at ")), ("failed", clock), "{reply}");
@@ -791,6 +793,7 @@ mod tests {
 
         for reply in [
             "It said: ⚠ Individual quota reached. Resets in 2m.",
+            "Your AI credits balance is too low to continue. I switched providers and finished.",
             "Individual quota reached. Resets in 2m. Then I finished the migration and the tests pass.",
             "Individual quota reached earlier, so I retried.\nResets in 2m.",
             "Individual quota reached earlier. I finished the migration. Resets in 2m.",

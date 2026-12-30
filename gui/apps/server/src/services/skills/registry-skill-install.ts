@@ -69,21 +69,31 @@ function parsePaxHeaders(data: Buffer): Record<string, string> {
   return out;
 }
 
-function parseTarEntries(tar: Buffer): TarEntry[] {
+/** `complete` only when the archive reached its two-block end marker; a cut or bad member discards every entry. */
+function parseTarEntries(tar: Buffer): {
+  complete: boolean;
+  entries: TarEntry[];
+} {
   const entries: TarEntry[] = [];
+  const discarded = { complete: false, entries: [] };
   let offset = 0;
   let pax: Record<string, string> = {};
   let gnuLongName: string | null = null;
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
+    if (header.every((byte) => byte === 0)) {
+      // The end marker is two zero blocks; one alone may be a cut archive.
+      const next = tar.subarray(offset + 512, offset + 1024);
+      const complete = next.length === 512 && next.every((byte) => byte === 0);
+      return { complete, entries };
+    }
     const typeFlag = String.fromCharCode(header[156] ?? 0);
     const rawSize = parseOctal(header, 124, 136);
     const size = pax.size ? Number(pax.size) : rawSize;
-    if (!Number.isSafeInteger(size) || size < 0) return [];
+    if (!Number.isSafeInteger(size) || size < 0) return discarded;
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
-    if (dataEnd > tar.length) return [];
+    if (dataEnd > tar.length) return discarded;
     const data = tar.subarray(dataStart, dataEnd);
     offset = dataStart + Math.ceil(size / 512) * 512;
     if (typeFlag === "x") {
@@ -124,7 +134,7 @@ function parseTarEntries(tar: Buffer): TarEntry[] {
       data,
     });
   }
-  return entries;
+  return { complete: false, entries };
 }
 
 function skillDirRank(dir: string, skillId: string): number {
@@ -223,14 +233,14 @@ async function downloadGithubSkillDirect(args: {
   destinationPath: string;
   packageRef: string;
   skillId: string;
-}): Promise<boolean> {
+}): Promise<"downloaded" | "failed" | "missing"> {
   const match = GITHUB_REPO_PATTERN.exec(args.packageRef);
-  if (!match || match[2] === "." || match[2] === "..") return false;
+  if (!match || match[2] === "." || match[2] === "..") return "failed";
   const tar = await fetchGithubTarball(`${match[1]}/${match[2]}`);
-  if (!tar) return false;
-  const entries = parseTarEntries(tar);
+  if (!tar) return "failed";
+  const { complete, entries } = parseTarEntries(tar);
   const skillPrefix = findTarSkillPrefix(entries, args.skillId);
-  if (skillPrefix === null) return false;
+  if (skillPrefix === null) return complete ? "missing" : "failed";
   const prefixWithSlash = skillPrefix === "" ? "" : `${skillPrefix}/`;
   const skillEntries =
     prefixWithSlash === ""
@@ -295,13 +305,15 @@ async function downloadGithubSkillDirect(args: {
       mode: entry.mode & 0o100 ? 0o755 : 0o644,
     });
   }
-  return true;
+  return "downloaded";
 }
 
 interface InstallCommandResult {
   ok: boolean;
   /** npx itself is not on PATH: Node.js with npm is missing. */
   missingNpx?: boolean;
+  /** It ran and exited with a non-zero code: not a timeout, kill, or spawn error. */
+  exitedNonZero?: boolean;
   stderr: string;
   stdout: string;
 }
@@ -379,10 +391,15 @@ async function runRegistrySkillsCli(args: {
     }).then(
       ({ stdout, stderr }) => ({ ok: true, stdout, stderr }),
       (
-        error: NodeJS.ErrnoException & { stderr?: string; stdout?: string },
+        error: Error & {
+          code?: number | string;
+          stderr?: string;
+          stdout?: string;
+        },
       ) => ({
         ok: false,
         missingNpx: error.code === "ENOENT",
+        exitedNonZero: typeof error.code === "number",
         stdout: error.stdout ?? "",
         stderr: error.stderr || (error.message ?? String(error)),
       }),
@@ -426,6 +443,7 @@ async function runRegistrySkillsCli(args: {
       clearTimeout(timer);
       finish({
         ok: !timedOut && code === 0,
+        exitedNonZero: !timedOut && typeof code === "number" && code !== 0,
         stdout,
         stderr: timedOut ? "Skill install timed out" : stderr,
       });
@@ -685,12 +703,12 @@ export async function installServerRegistrySkill(args: {
       "skills",
       args.skillId,
     );
-    const downloadedDirect = await downloadGithubSkillDirect({
+    const direct = await downloadGithubSkillDirect({
       destinationPath: extractedSkillPath,
       packageRef: args.packageRef,
       skillId: args.skillId,
     });
-    if (!downloadedDirect) {
+    if (direct !== "downloaded") {
       const result = await runRegistrySkillsCli({
         cwd: extractionRoot,
         packageRef: args.packageRef,
@@ -703,6 +721,14 @@ export async function installServerRegistrySkill(args: {
             424,
             "registry_install_requires_npm",
             `Installing registry skills needs Node.js with npm (${detail || "npx failed"}). Install Node.js from https://nodejs.org, restart Cloudroom, then try again.`,
+          );
+        }
+        // skills.sh still lists skills deleted or renamed upstream (#5607).
+        if (direct === "missing" && result.exitedNonZero) {
+          throw new ApiError(
+            404,
+            "registry_skill_unavailable",
+            `Skill "${args.skillId}" no longer exists in ${args.packageRef}`,
           );
         }
         throw new ApiError(

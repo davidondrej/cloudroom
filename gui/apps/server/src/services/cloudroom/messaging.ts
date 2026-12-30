@@ -20,7 +20,7 @@ import { retryHermes } from "./hermes-retry.js";
 import { cancelUnsentCompact, clearContext, compact, keyFields, setGoal, type CloudGoal } from "./session-controls.js";
 import { requireSignedIn } from "./signed-out.js";
 import type { CloudRuntime } from "./runtime.js";
-import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
+import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, VPS_MISSING, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { cloudThreadStatus } from "./thread-status.js";
 import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
@@ -506,7 +506,7 @@ export class CloudMessaging {
       if (error instanceof SandboxAsleep) return this.hooks.asleep(threadId);
       // The website refused the wake before starting the sandbox (out of credits, a plan limit, Free's daily budget), so
       // nothing runs there. The stop waits for the next wake, ahead of later work.
-      const refusedWake = startRefused(error) || (error instanceof CloudroomError && error.code === BUDGET_LIMIT);
+      const refusedWake = startRefused(error) || (error instanceof CloudroomError && (error.code === BUDGET_LIMIT || error.code === VPS_MISSING));
       // A repair's 429 still fails: the sandbox may be running there. A restore's is held like no answer: its sandbox
       // waits in the server's restore line, often for many minutes (Metal, 2026-11-17), and Stop failed all that time.
       const restoring = error instanceof CloudroomError && error.code === "sandbox_restoring";

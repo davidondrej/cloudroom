@@ -555,6 +555,11 @@ trait Adapter: Send {
     fn ignores_non_json_stdout(&self) -> bool {
         false
     }
+    /// Handles a stdout line that exceeded MAX_LINE instead of killing the harness.
+    /// Returns `Some(events)` to drain and discard the rest of the line, or `None` to fail the process.
+    fn oversized_frame(&mut self, _prefix: &[u8], _progress: &mut Progress) -> Option<Vec<Event>> {
+        None
+    }
 }
 
 /// `ROOM_THREAD_ID` and `ROOM_PROJECT_ID` for the agent's shells, the names Local uses (#199).

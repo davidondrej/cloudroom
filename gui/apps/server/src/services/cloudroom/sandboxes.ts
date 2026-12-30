@@ -228,6 +228,17 @@ type SecretsAnswer = z.infer<typeof secretsAnswerSchema>;
 /** What the sandbox a thread runs in may reach (`sandboxReach`). `macJobs`: its own Mac access or the user's thread-only
  *  grant (#4236); it and `unlockable` come from websites that say. */
 export type SandboxReach = { keys: string[] | null; environment: string | null; allowMac: boolean; macJobs?: boolean; unlockable?: boolean };
+/** How long a confirmed answer's Mac access stands after it was asked: a teammate typing in a thread takes it away
+ *  mid-wake, and the website waits as long before it delivers their message (`MAC_KEEP_MS` in
+ *  web/lib/thread-metadata.ts). As the Mac helpers' `SCOPE_KEEP`; change them together. */
+const REACH_KEEP_MS = 5_000;
+/** When a question was sent, by the wall clock, which goes on while the Mac sleeps, and `performance.now()`, which never
+ *  goes back. */
+type Asked = { at: number; tick: number };
+const askedNow = (): Asked => ({ at: Date.now(), tick: performance.now() });
+/** A wake's or lookup's view: its reach holds keys and the environment, never Mac access past `lasting`. */
+const SEEN: Asked = { at: 0, tick: -Infinity };
+const standing = ({ at, tick }: Asked) => Date.now() - at >= 0 && Date.now() - at < REACH_KEEP_MS && performance.now() - tick < REACH_KEEP_MS;
 /** All attempts and backoffs share one budget inside the 17 s `threadRequest` deadline (#4153). */
 const SECRETS_TIMEOUT_MS = 15_000;
 const SECRETS_RETRY_MS = [250, 500] as const;
@@ -1384,7 +1395,7 @@ async function packConfigTar(home: string, files: string[]): Promise<Buffer> {
   const startedAt = Date.now();
   const run = promisify(execFile)(
     tarCommand(),
-    ["-c", "-h", ...(process.platform === "linux" ? ["--hard-dereference"] : []), "--no-recursion", "--format", "ustar", "-C", home, "--null", "-T", "-"],
+    ["-c", "-h", "-f", "-", ...(process.platform === "linux" ? ["--hard-dereference"] : []), "--no-recursion", "--format", "ustar", "-C", home, "--null", "-T", "-"],
     { encoding: "buffer", maxBuffer: CONFIG_TAR_LIMIT, timeout: CONFIG_TAR_TIMEOUT_MS, windowsHide: true, env: { ...process.env, COPYFILE_DISABLE: "1" } },
   );
   run.child.stdin?.on("error", () => {}).end(files.join("\0") + "\0");
@@ -1551,18 +1562,21 @@ export class SandboxDirectory {
 
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
-  /** Confirmed website `secrets` answers kept per live sandbox `(origin, token)`, matching the Mac helpers
-   *  (core/src/helper/jobs.rs `limited`). A sandbox's keys and Cloud environment never change without a fresh wake and
-   *  token. Its Mac access can: `recheckReach`. Unconfirmed answers and failures are never kept. */
-  private readonly confirmedReach = new Map<string, { key: string; value: SecretsAnswer; recheck?: true }>();
+  /** Confirmed website `secrets` answers kept per live sandbox `(origin, token)`. A sandbox's keys and Cloud environment
+   *  never change without a fresh wake and token. Its Mac access can: `recheckReach`, and it holds `REACH_KEEP_MS` from
+   *  `asked`, as in the Mac helpers (core/src/helper/jobs.rs `limited`). Unconfirmed answers and failures are never kept. */
+  private readonly confirmedReach = new Map<string, { key: string; value: SecretsAnswer; asked: Asked; recheck?: true }>();
   private readonly secretsInFlight = new Map<
     string,
     {
       key: string | null;
       controller: AbortController;
-      promise: Promise<SecretsAnswer>;
+      promise: Promise<{ value: SecretsAnswer; asked: Asked }>;
     }
   >();
+  /** A sandbox whose Mac access never goes mid-wake, so its confirmed answer holds while its Core token does, through
+   *  website outages (#4153): the Director's, since no teammate types in it or above it. Set by the runtime. */
+  lasting: (thread: string) => boolean = () => false;
   /** Binds login work to the account signed in now, or nowhere once `signal` is aborted (#1940). */
   private async bind(signal = this.session.signal, status: number | null = null): Promise<AccountRequest> {
     const account = await this.account();
@@ -1872,7 +1886,7 @@ export class SandboxDirectory {
       if (known && view.reach) {
         // An older website's wake view lacks `mac_jobs` and `unlockable`: parent checks then fail closed (#5045).
         const { keys, environment, ...rest } = view.reach;
-        this.saveConfirmedReach(view.thread, key, { secrets: environment ? [] : keys, keys, ...rest, found: true, environment });
+        this.saveConfirmedReach(view.thread, key, { secrets: environment ? [] : keys, keys, ...rest, found: true, environment }, SEEN);
       } else if (this.confirmedReach.get(view.thread)?.key !== key) {
         this.confirmedReach.delete(view.thread);
       }
@@ -2300,16 +2314,17 @@ export class SandboxDirectory {
    *  thread. `confirmed`, for checks that allow on null: undefined too unless the website says it found the row, as the
    *  Mac helper requires (core/src/helper/jobs.rs `limited`). */
   async loopSecrets(thread: string, confirmed = false): Promise<string[] | null | undefined> {
-    const { secrets, found } = await this.secretsAnswer(thread);
+    const { secrets, found } = await this.secretsAnswer(thread, false, false);
     return found === false || (confirmed && found !== true) ? undefined : secrets;
   }
   /** A thread's sandbox's key list (as `loopSecrets` confirms it) and its Cloud environment (null: Default, ADR
    *  20261201-163000), from the same answer: undefined unless the website says it found the row and names its
    *  environment, which an older website doesn't. A named environment's `secrets` is always empty, so `keys`, its row's
    *  real list, decides its Thread access when the website sends it. `macJobs`: whether the Mac helper runs its jobs, with
-   *  the user's thread-only grant (#4236), which only the parent check reads (`reachHolds`). */
-  async sandboxReach(thread: string, fresh = false): Promise<SandboxReach | undefined> {
-    const { secrets, keys, allow_mac, mac_jobs, found, environment, unlockable } = await this.secretsAnswer(thread, fresh);
+   *  the user's thread-only grant (#4236), which only the parent check reads (`reachHolds`). `mac`: false when the caller
+   *  reads only the keys and the environment, which hold for the wake, so it never asks again for Mac access. */
+  async sandboxReach(thread: string, fresh = false, mac = true): Promise<SandboxReach | undefined> {
+    const { secrets, keys, allow_mac, mac_jobs, found, environment, unlockable } = await this.secretsAnswer(thread, fresh, mac);
     const resolvedKeys = keys === undefined ? secrets : keys;
     return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(mac_jobs !== undefined ? { macJobs: !environment && mac_jobs } : {}), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
   }
@@ -2344,7 +2359,7 @@ export class SandboxDirectory {
     const awake = this.awake.get(thread);
     return awake ? `${awake.origin}\0${awake.token}` : null;
   }
-  private saveConfirmedReach(thread: string, key: string, value: SecretsAnswer): void {
+  private saveConfirmedReach(thread: string, key: string, value: SecretsAnswer, asked: Asked): void {
     if (value.found !== true || value.environment === undefined) return;
     if (this.confirmedReach.size >= CONFIRMED_REACH_LIMIT && !this.confirmedReach.has(thread)) {
       for (const [savedThread, saved] of this.confirmedReach) {
@@ -2355,7 +2370,7 @@ export class SandboxDirectory {
         if (oldest !== undefined) this.confirmedReach.delete(oldest);
       }
     }
-    this.confirmedReach.set(thread, { key, value });
+    this.confirmedReach.set(thread, { key, value, asked });
   }
   private cancelSecretsLookup(
     thread: string,
@@ -2370,66 +2385,69 @@ export class SandboxDirectory {
    *  own tree too (`accessRefusal`), so it gets the real lists, never the empty ones older apps get for such a sandbox.
    *  A website before `v: 2` refuses it with a 400, and then answers the plain request with the real lists. Confirmed
    *  answers are kept per live `(origin, token)`, concurrent lookups share one request, and transient network/5xx/429/408
-   *  failures retry twice within the shared deadline (#2059, #4153). */
-  private async secretsAnswer(thread: string, fresh = false): Promise<SecretsAnswer> {
+   *  failures retry twice within the shared deadline (#2059, #4153). `mac`: the caller acts on its Mac access, so unless
+   *  the sandbox is `lasting`, only an answer asked within `REACH_KEEP_MS` counts, also a shared or late one. */
+  private async secretsAnswer(thread: string, fresh = false, mac = true): Promise<SecretsAnswer> {
     if (fresh) this.invalidateReach(thread);
+    const timed = mac && !this.lasting(thread);
     const liveKey = this.liveCoreKey(thread);
     if (liveKey) {
       const cached = this.confirmedReach.get(thread);
-      if (cached && cached.key === liveKey && !cached.recheck) return cached.value;
+      if (cached && cached.key === liveKey && !cached.recheck && (!timed || standing(cached.asked))) return cached.value;
     }
-    const running = this.secretsInFlight.get(thread);
-    if (running?.key === liveKey) return running.promise;
-    this.cancelSecretsLookup(thread);
-    const controller = new AbortController();
-    const cancel = AbortSignal.any([this.session.signal, controller.signal]);
-    const deadline = Date.now() + SECRETS_TIMEOUT_MS;
-    const run = (async () => {
-      const ask = (v2: boolean) =>
-        this.call(
-          { action: "secrets", thread, ...(v2 ? { v: 2 } : {}) },
-          "sandboxes",
-          undefined,
-          deadline,
-          cancel,
-        );
-      let v2 = true;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const raw = await ask(v2).catch((error: unknown) => {
-            if (v2 && error instanceof CloudroomError && error.status === 400) {
-              v2 = false;
-              return ask(false);
+    let running = this.secretsInFlight.get(thread);
+    if (running?.key !== liveKey) {
+      this.cancelSecretsLookup(thread);
+      const controller = new AbortController();
+      const cancel = AbortSignal.any([this.session.signal, controller.signal]);
+      const deadline = Date.now() + SECRETS_TIMEOUT_MS;
+      const promise = (async () => {
+        const ask = (v2: boolean) =>
+          this.call(
+            { action: "secrets", thread, ...(v2 ? { v: 2 } : {}) },
+            "sandboxes",
+            undefined,
+            deadline,
+            cancel,
+          );
+        let v2 = true;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const asked = askedNow();
+            const raw = await ask(v2).catch((error: unknown) => {
+              if (v2 && error instanceof CloudroomError && error.status === 400) {
+                v2 = false;
+                return ask(false);
+              }
+              throw error;
+            });
+            cancelled(cancel);
+            const value = secretsAnswerSchema.parse(raw);
+            if (liveKey && this.liveCoreKey(thread) === liveKey) {
+              this.saveConfirmedReach(thread, liveKey, value, asked);
             }
-            throw error;
-          });
-          cancelled(cancel);
-          const parsed = secretsAnswerSchema.parse(raw);
-          if (liveKey && this.liveCoreKey(thread) === liveKey) {
-            this.saveConfirmedReach(thread, liveKey, parsed);
+            return { value, asked };
+          } catch (error) {
+            const delay = SECRETS_RETRY_MS[attempt];
+            if (
+              delay === undefined ||
+              Date.now() + delay >= deadline ||
+              !transientSecretsError(error, cancel)
+            )
+              throw error;
+            await waitWithAbort(delay, cancel);
           }
-          return parsed;
-        } catch (error) {
-          const delay = SECRETS_RETRY_MS[attempt];
-          if (
-            delay === undefined ||
-            Date.now() + delay >= deadline ||
-            !transientSecretsError(error, cancel)
-          )
-            throw error;
-          await waitWithAbort(delay, cancel);
         }
-      }
-    })().finally(() => {
-      if (this.secretsInFlight.get(thread)?.controller === controller)
-        this.secretsInFlight.delete(thread);
-    });
-    this.secretsInFlight.set(thread, {
-      key: liveKey,
-      controller,
-      promise: run,
-    });
-    return run;
+      })().finally(() => {
+        if (this.secretsInFlight.get(thread)?.controller === controller)
+          this.secretsInFlight.delete(thread);
+      });
+      running = { key: liveKey, controller, promise };
+      this.secretsInFlight.set(thread, running);
+    }
+    const { value, asked } = await running.promise;
+    if (timed && !standing(asked)) throw new CloudroomConnectionError("Cloudroom couldn't confirm this sandbox's Mac access in time. Try again.");
+    return value;
   }
   /** Whether this run last saw the sandbox awake, without asking the website. */
   isAwake(thread: string): boolean { return this.views.get(thread)?.state === "awake" || this.awake.has(thread); }
@@ -3535,9 +3553,10 @@ export class SandboxDirectory {
   /** Gives this computer the signed-in account's DeepAPI key for the built-in DeepAPI skill, paid from Cloud Credits
    *  (ADR 20261115-235507). Our files name their account, so another account's key is replaced. The user's own DeepAPI
    *  setup always wins and is never touched. Every 30 minutes; after a failure, at most once a minute. `enabled` and
-   *  `capPercent` are the switch and the daily cap in Settings → General → DeepAPI, saved on the website. */
-  async copyDeepapiKey(enabled?: boolean, capPercent?: number): Promise<void> {
-    const changed = enabled !== undefined || capPercent !== undefined;
+   *  `capPercent` are the switch and the daily cap in Settings → General → DeepAPI, saved on the website. `replace` ends a
+   *  leaked key everywhere and brings its new one here. */
+  async copyDeepapiKey(enabled?: boolean, capPercent?: number, replace?: true): Promise<void> {
+    const changed = enabled !== undefined || capPercent !== undefined || replace !== undefined;
     if (!changed && Date.now() < this.deepapiNext) return;
     this.deepapiNext = Date.now() + RECHECK_MS;
     // Bound to the account signed in now: its key and its name in the files belong together.
@@ -3553,7 +3572,7 @@ export class SandboxDirectory {
     }
     // The key goes into shell files, so only the letters of a DeepAPI key are accepted.
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional(), capPercent: z.number().optional() })
-      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }), ...(capPercent === undefined ? {} : { capPercent }) }, "logins", only,
+      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }), ...(capPercent === undefined ? {} : { capPercent }), ...(replace ? { replace } : {}) }, "logins", only,
         // Until the website answers with a daily cap, so an account that missed its first one still gets it.
         undefined, undefined, this.deepapi?.enabled && this.deepapi.capPercent !== undefined ? undefined : { "X-Cloudroom-DeepAPI": "6" }));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled, capPercent: answer.capPercent };

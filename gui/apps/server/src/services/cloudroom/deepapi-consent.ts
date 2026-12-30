@@ -12,21 +12,20 @@ export function createDeepapiConsent(runtime: CloudRuntime) {
     return last.result;
   };
 
-  // Local and Cloud commands can only name a card. Its terms and deadline come from the website.
+  // Local and Cloud commands can only name a card. Its terms come from the website.
   async function askDeepapi(threadId: string, id: string, signal: AbortSignal): Promise<boolean> {
     const interactions = runtime.host.deps.pendingInteractions;
     if (!interactions || signal.aborted) return false;
     const session = await runtime.sandboxes.consentSession(id);
     const claim = await session.send();
     // `day` comes only with the daily card: credits used today, and how many more a yes allows.
-    const card = z.object({ card: z.literal(id), day: z.object({ used: z.number(), step: z.number() }).optional(), expires: z.number() }).safeParse(claim);
+    const card = z.object({ card: z.literal(id), day: z.object({ used: z.number(), step: z.number() }).optional() }).safeParse(claim);
     if (!card.success) return false;
-    const { day, expires } = card.data;
-    const timeoutMs = Math.min(60_000, expires - Date.now());
-    if (timeoutMs <= 0) return false;
+    const { day } = card.data;
     const result = await interactions.requestPluginInteraction({
       threadId, pluginId: "accounts", rendererId: "deepapi-consent", title: "DeepAPI",
-      payload: { day: day ?? null }, timeoutMs, signal: AbortSignal.any([signal, session.signal]),
+      // The website closes the card 60 seconds after it opened. This computer's clock may be off, so don't compare them.
+      payload: { day: day ?? null }, timeoutMs: 55_000, signal: AbortSignal.any([signal, session.signal]),
     });
     if (result.outcome !== "submitted" || signal.aborted) return false;
     const { approve } = z.object({ approve: z.boolean() }).parse(result.value);

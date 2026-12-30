@@ -9,7 +9,6 @@ import type { SystemConfigResponse } from "@cloudroom/server-contract";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { systemConfigQueryKey } from "@/hooks/queries/query-keys";
 import { getLocalStorage } from "@/lib/settings/storage";
-import { getMutationErrorMessage } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
 import { sdk } from "@/lib/net/sdk";
 
@@ -38,7 +37,7 @@ export interface SentAttachmentPart {
 
 export type SentAttachmentSaveState =
   | { kind: "offer"; signature: string; projectId: string; paths: string[] }
-  | { kind: "saving" }
+  | { kind: "saving"; retrying: boolean }
   | { kind: "saved" }
   | {
       kind: "error";
@@ -177,7 +176,11 @@ export async function runAttachmentCloudSave(
   const list = [...new Set(paths.filter(isProjectUploadedAttachmentPath))];
   if (list.length === 0) return;
 
-  setEntry(signature, { kind: "saving" });
+  // Silent the first time. After Retry the row says so, as a try can last 90 seconds.
+  setEntry(signature, {
+    kind: "saving",
+    retrying: entries.get(signature)?.kind === "error",
+  });
 
   try {
     let state = await sdk.cloudroom.saveAttachments(projectId, list);
@@ -202,20 +205,14 @@ export async function runAttachmentCloudSave(
     }
 
     setEntry(signature, { kind: "saved" });
-  } catch (error) {
+  } catch {
     if (generations.get(signature) !== gen) return;
     setEntry(signature, {
       kind: "error",
       signature,
       projectId,
       paths: list,
-      error: getMutationErrorMessage({
-        error,
-        fallbackMessage:
-          list.length === 1
-            ? "The file did not upload."
-            : "The files did not upload.",
-      }),
+      error: `${list.length === 1 ? "File" : "Files"} not saved to Cloud Storage`,
     });
   }
 }

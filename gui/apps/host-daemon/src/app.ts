@@ -124,6 +124,7 @@ interface CreateHostDaemonAppOptions {
   runtimeShellEnv?: AgentRuntimeOptions["shellEnv"];
   runtimeShellEnvResolvedAtMs?: number;
   serverHeaders?: Record<string, string>;
+  serverProofFetch?: FetchFn;
   serverUrl: string;
   sessionWarning?: RuntimeManagerOptions["sessionWarning"];
 }
@@ -953,6 +954,7 @@ export async function createHostDaemonApp(
     }),
     serverClient,
     serverHeaders: options.serverHeaders,
+    serverProofFetch: options.serverProofFetch,
     serverUrl: options.serverUrl,
     setSession: (next) => {
       session.transition(next?.sessionId ?? null);

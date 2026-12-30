@@ -488,6 +488,7 @@ class Teleport {
       const nativeId = getLastProviderThreadId(this.deps, source.id);
       if (
         env?.hostId === environment.hostId &&
+        (env.path || source.archivedAt) &&
         nativeId &&
         harnessOf(source.providerId)
       )
@@ -513,12 +514,14 @@ class Teleport {
           ? `${name} runs on another computer, so Teleport can't take its conversation from this ${HERE}. Archive it to leave it out, then Teleport.`
           : !harnessOf(source.providerId)
             ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
-            : !nativeId && pendingImportFork(this.deps.db, source.id)
-              ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
-              : !nativeId && threadHasProviderSession(this.deps.db, source.id)
-                ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
-                  `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
-                : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
+            : !env?.path
+              ? `${name} has no workspace folder on this ${HERE} yet. Open its workspace or archive it to leave it out, then Teleport.`
+              : !nativeId && pendingImportFork(this.deps.db, source.id)
+                ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
+                : !nativeId && threadHasProviderSession(this.deps.db, source.id)
+                  ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
+                    `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
+                  : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
       );
     });
     const last = getLastExecutionOptions(this.deps, threadId);
@@ -1193,6 +1196,8 @@ class Teleport {
             throw new Error(
               "Source instructions are unavailable; nothing was transferred.",
             );
+          // A removed worktree has no instructions to read. Keep the archived child's history.
+          if (thread.parentThreadId && thread.archivedAt && !environment.path) return null;
           const config = await resolveThreadRuntimeCommandConfig(this.deps, {
             thread,
             environment,
@@ -1208,7 +1213,7 @@ class Teleport {
         }),
       );
       const extraText = JSON.stringify({
-        instructionSnapshots,
+        instructionSnapshots: instructionSnapshots.filter(Boolean),
         instructions:
           "This is reference history. Do not replay past tool actions. Queued follow-ups are delivered separately.",
         threads: state.sessions.map((source) => ({

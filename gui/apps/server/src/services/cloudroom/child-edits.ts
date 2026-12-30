@@ -70,9 +70,11 @@ export async function takeEdits(deps: AppDeps, childId: string): Promise<string>
         `${git_} ls-files -v | LC_ALL=C sed -n 's/^[a-z] //p' > "$paths" && ${git_} update-index --no-assume-unchanged --stdin < "$paths" && ${git_} update-index --remove --stdin < "$paths" || exit 1`,
         own && `${git_} --literal-pathspecs add -f -- ${own} || exit 1`,
       ].join("\n")),
+      // Git opens a submodule here to merge it, and would fetch its missing commits with the submodule's own config.
+      `git ls-tree -r "$commit" > "$paths" && ! grep -q '^160000 ' "$paths" || export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none`,
       `env "GITHEAD_$commit=yours" GITHEAD_${edits.newest}=subagent ${git_} merge-recursive ${edits.base} -- "$commit" ${edits.newest} >/dev/null 2>"$err"; [ $? -le 1 ] || { cat "$err" >&2; echo "If any file changed, bring yours back: ${undo}" >&2; exit 1; }`,
       own && `${git_} --literal-pathspecs checkout -q "$commit" -- ${own} || exit 1`,
-      `printf '%s\\0' "${undo}"; ${git_} diff --name-only -z --diff-filter=U`,
+      `printf '%s\\0' "${undo}"; ${git_} diff --name-only -z --diff-filter=U --ignore-submodules=dirty`,
     );
     await git(repo.top, ["update-ref", `${edits.ref}-taken`, edits.newest]);
     return [

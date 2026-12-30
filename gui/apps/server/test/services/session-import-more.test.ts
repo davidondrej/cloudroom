@@ -1128,6 +1128,30 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     return { project };
   }
 
+  it("imports OpenCode v2 replies from ordered text parts only when inline text is missing", async () => {
+    await agentFixtures();
+    const db = new Database(process.env.OPENCODE_DB!);
+    db.exec(`CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT);
+      INSERT INTO session_message VALUES ('sm3', 'oc-v2', 'user', 2, 1765792200000, '{"text":"What changed?"}'),
+        ('sm4', 'oc-v2', 'assistant', 3, 1765792300000, '{"content":[]}');
+      INSERT INTO session_part VALUES ('sm2', 0, '{"type":"text","text":"Duplicate"}'),
+        ('sm4', 3, '{"type":"text","text":"Added tests."}'),
+        ('sm4', 1, '{"type":"reasoning","text":"Hidden"}'),
+        ('sm4', 2, '{"type":"tool","text":"Tool output"}'),
+        ('sm4', 0, '{"type":"text","text":"Fixed imports."}');`);
+    db.close();
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-opencode" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "acp-opencode", id: "oc-v2" }]);
+      expect(threadMessages(harness.deps.db, imported[0]!.threadId)).toEqual([
+        { role: "user", text: "Build OpenCode import" },
+        { role: "agent", text: "OpenCode v2 reply." },
+        { role: "user", text: "What changed?" },
+        { role: "agent", text: "Fixed imports.\nAdded tests." },
+      ]);
+    });
+  });
+
   it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
     const { project } = await agentFixtures();
     await withTestHarness(async (harness) => {

@@ -60,12 +60,12 @@ export function formatPiStartupTimeoutError(
 export function buildPiChildEnv(
   overrides: Record<string, string>,
 ): NodeJS.ProcessEnv {
-  return {
-    ...withoutBridgeRuntimeEnv(
-      sanitizeInheritedChildProcessEnv({ env: process.env }),
-    ),
-    ...overrides,
-  };
+  const env = withoutBridgeRuntimeEnv(
+    sanitizeInheritedChildProcessEnv({ env: process.env }),
+  );
+  // A parent Pi session's tools file is not ours; sessions pass their own (#5718).
+  delete env.PI_BB_TOOLS_FILE;
+  return { ...env, ...overrides };
 }
 
 function commandExistsOnPath(command: string, env: NodeJS.ProcessEnv): boolean {

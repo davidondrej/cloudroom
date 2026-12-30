@@ -194,8 +194,13 @@ def brew():
 
 # ---------- repos ----------
 
+# A repo's own config must not pick a program to run here: no file watcher, signature check or fetch of missing objects.
+GIT = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]
+GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
 def git(repo, *args, timeout=30):
-    return run(["git", "-C", repo, *args], timeout=timeout)
+    return run([*GIT, "-C", repo, *args], timeout=timeout, env=GIT_ENV)
 
 
 def github_name(url):
@@ -492,7 +497,8 @@ def requirements(text):
 
 def repo_packages(path):  # None: git couldn't list the repo's files, so it wasn't checked (#3144)
     try:
-        p = subprocess.run(["git", "-C", path, "ls-files"], capture_output=True, text=True, timeout=30, errors="replace")
+        p = subprocess.run([*GIT, "-C", path, "ls-files"], capture_output=True, text=True, timeout=30, errors="replace",
+                           env={**os.environ, **GIT_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode:

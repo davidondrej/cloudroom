@@ -89,6 +89,29 @@ esac
   await expect(captureTeleport(command("import"), options)).rejects.toThrow("older copy");
 });
 
+it.skipIf(process.platform === "win32")("rejects malformed OpenCode exports but captures a large chat when the CLI exits immediately (#5395)", async () => {
+  await writeFile(join(root, "opencode"), `#!/usr/bin/env node
+if (process.argv[2] === "--version") console.log("2.3.0");
+else {
+  process.stdout.write(require("node:fs").readFileSync("chat.json"));
+  process.exit(0);
+}
+`, { mode: 0o755 });
+  const command = {
+    type: "thread.teleport", threadId: "thr_source", transferId: "oc_large", action: "capture",
+    workspaceContext: { workspacePath: state.workspace },
+    sessions: [{ threadId: "thr_source", nativeId: "ses_large", harness: "opencode" }],
+  } as never;
+  const opts = { dataDir: join(root, "data"), runtimeManager: { getShellEnv: () => ({ PATH: `${root}:${process.env.PATH}` }) } } as never;
+  const file = join(state.workspace, "chat.json");
+  await writeFile(file, "{");
+  await expect(captureTeleport(command, opts)).rejects.toThrow(SyntaxError);
+  const chat = JSON.stringify({ info: { id: "ses_large" }, messages: [{ text: "é".repeat(1024 * 1024) }] });
+  await writeFile(file, chat);
+  await captureTeleport(command, opts);
+  expect(await readFile(join(root, "data", ".cloudroom-tmp", "teleport", "thr_source", "oc_large", "thr_source.jsonl"), "utf8")).toBe(chat);
+});
+
 it("sends the GUI history with an Antigravity chat, since the server needs it to finish the move", async () => {
   const home = join(root, "home");
   const conversations = join(home, ".gemini", "antigravity-cli", "conversations");

@@ -1,9 +1,9 @@
 import { useEffect } from "react";
-import { atom, useAtom } from "jotai";
+import { atom, useAtom, useAtomValue } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
-import { useLiveSite } from "@/hooks/useThreadSite";
+import { firstSiteAtom, useLiveSite } from "@/hooks/useThreadSite";
 import { getLocalStorage } from "@/lib/settings/storage";
 import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 import { useSitesOffer } from "@/lib/sites-offer";
@@ -16,7 +16,9 @@ const cardAtom = atom<null | "asking" | "open" | "done">(null);
 export function SitesCard({ threadId, turn, idle, attached }: { threadId: string; turn: number; idle: boolean; attached: boolean }) {
   const [card, setCard] = useAtom(cardAtom);
   const { asks, has, check, turnOn } = useSitesOffer();
-  const live = useLiveSite(threadId, turn, asks && idle && card !== "done" && getLocalStorage()?.getItem(DONE_KEY) !== "1");
+  // The card that explains a first site goes first.
+  const waits = useAtomValue(firstSiteAtom) === threadId;
+  const live = useLiveSite(threadId, turn, asks && idle && !waits && card !== "done" && getLocalStorage()?.getItem(DONE_KEY) !== "1");
   // The sidebar's row goes by a daily check, which can be older than this site.
   useEffect(() => { if (live && !has) check(); }, [live, has, check]);
   const budget = useCardBudget();

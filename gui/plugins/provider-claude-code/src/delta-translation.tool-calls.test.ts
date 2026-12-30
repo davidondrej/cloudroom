@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import {
   ITEM_ID_PATTERN,
@@ -689,6 +690,72 @@ describe("claude tool-use translation (delta path)", () => {
         }),
       }),
     );
+  });
+
+  it("preserves leading underscores in MCP server names", () => {
+    const harness = createClaudeDeltaHarness();
+
+    const events = harness.translate({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "tool-mcp-underscores",
+            name: "mcp____server__tool",
+            input: {},
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/started",
+        item: expect.objectContaining({
+          type: "toolCall",
+          server: "__server",
+          tool: "tool",
+        }),
+      }),
+    );
+  });
+
+  it("handles malformed MCP tool names without quadratic backtracking", () => {
+    const harness = createClaudeDeltaHarness();
+    const toolName = `mcp__${"a__".repeat(16_000)}\n`;
+
+    const started = performance.now();
+    const events = harness.translate({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "tool-mcp-malformed",
+            name: toolName,
+            input: {},
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+    const elapsed = performance.now() - started;
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/started",
+        item: expect.objectContaining({
+          type: "toolCall",
+          tool: toolName,
+          status: "pending",
+        }),
+      }),
+    );
+    expect(elapsed).toBeLessThan(100);
   });
 
   it("preserves parent_tool_use_id on nested sdk/message events", () => {

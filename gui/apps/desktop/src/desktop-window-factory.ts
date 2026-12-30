@@ -462,9 +462,9 @@ export function createDesktopWindowFactory(
         if (args.isQuitting() || restoreState !== "idle") {
           return;
         }
-        // Snapshot the last open window before destruction: on Linux/Windows closing it
-        // triggers app.quit() after `closed` (when activeWindows is empty), and on macOS
-        // reopening from the Dock should reuse its geometry.
+        // Snapshot the last open window before destruction: on Linux closing it triggers
+        // app.quit() after `closed` (when activeWindows is empty), and on macOS reopening
+        // from the Dock should reuse its geometry. Windows mostly just hides it.
         if (
           activeWindows.size === 1 &&
           activeWindows.get(stateKey) === record

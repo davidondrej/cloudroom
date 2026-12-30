@@ -764,19 +764,34 @@ export async function executeStoredScript(args: {
   const cliDir = process.env.ROOM_CLI_DIR?.trim();
   const python =
     cliDir && isAbsolute(cliDir) ? bundledWindowsPython(cliDir) : undefined;
-  const hasPython = Object.keys(scriptEnv).some((key) =>
+  const pythonKey = Object.keys(scriptEnv).find((key) =>
     process.platform === "win32"
       ? key.toUpperCase() === "ROOM_PYTHON"
       : key === "ROOM_PYTHON",
   );
-  if (python !== undefined && !hasPython) scriptEnv.ROOM_PYTHON = python;
+  if (python !== undefined && !pythonKey) scriptEnv.ROOM_PYTHON = python;
   const cwd = scriptsRoot(args.pluginDataDir);
   await mkdir(cwd, { recursive: true });
   let shellWarning = "";
-  const loopCommand =
+  let loopCommand =
     process.platform === "win32"
       ? loopWindowsInterpreter(interpreter, loopPath)
       : null;
+  if (process.platform === "win32" && interpreter === "python3" && !loopCommand) {
+    // A Store alias can be a real Python. Probe it without running the loop's script twice (#4827).
+    try {
+      await execFileAsync(interpreter, ["--version"], {
+        cwd, env: normalizeWindowsEnv(scriptEnv), timeout: 5_000, windowsHide: true,
+      });
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === 9009 || code === "ENOENT") {
+        loopCommand =
+          loopWindowsInterpreter(interpreter, process.env.PATH) ??
+          absoluteLoopFolder(scriptEnv[pythonKey ?? "ROOM_PYTHON"] ?? "");
+      }
+    }
+  }
   const windowsShell =
     process.platform !== "win32"
       ? null

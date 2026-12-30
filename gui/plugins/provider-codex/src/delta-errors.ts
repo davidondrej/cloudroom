@@ -413,7 +413,13 @@ export function buildHookFailureWarning(
 
   const sourceFile = getStringProperty(run, "sourcePath")?.split(/[\\/]/).pop();
   const eventName = getStringProperty(run, "eventName") ?? "Codex";
-  const hookLabel = `${eventName} hook${sourceFile ? ` in ${sourceFile}` : ""}`;
+  // Command Guard is the only PreToolUse hook we inject through Codex session flags.
+  const hookLabel =
+    status === "failed" &&
+    eventName === "preToolUse" &&
+    run.source === "sessionFlags"
+      ? "Cloudroom Command Guard"
+      : `${eventName} hook${sourceFile ? ` in ${sourceFile}` : ""}`;
 
   const stableRun = { ...run };
   delete stableRun.id;
@@ -438,6 +444,7 @@ export function buildHookFailureWarning(
 }
 
 const ACCESS_DENIED_RE = /permission denied|access is denied/i;
+export const MCP_COMMAND_NOT_FOUND = "Its command was not found.";
 
 // Map raw MCP startup errors to sanitized user-facing reasons without quoting URLs or tokens (#4494).
 const MCP_ERROR_CLASSIFIERS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -450,7 +457,7 @@ const MCP_ERROR_CLASSIFIERS: ReadonlyArray<readonly [RegExp, string]> = [
   [/timed out|timeout/i, "It took too long to start."],
   [
     /os error 2\b|no such file|cannot find the file|program not found|not recognized as/i,
-    "Its command was not found.",
+    MCP_COMMAND_NOT_FOUND,
   ],
   [
     /error sending request|connection refused|could not connect|dns error|failed to lookup/i,
@@ -505,6 +512,10 @@ export function codexMcpStartupReason(params: {
     typeof params.name === "string" && params.name.length > 0
       ? params.error.replaceAll(params.name, "")
       : params.error;
+
+  if (process.platform === "win32" && /\bos error 3\b/i.test(scrubbed)) {
+    return MCP_COMMAND_NOT_FOUND;
+  }
 
   for (const [pattern, label] of MCP_ERROR_CLASSIFIERS) {
     if (pattern.test(scrubbed)) return label;

@@ -280,7 +280,7 @@ async function runCapture(
     if (session?.harness !== "opencode" || !command.file)
       throw new Error("Unsupported Teleport import");
     const cwd = await realpath(command.workspaceContext.workspacePath);
-    const imported = await runOpenCode("import", command.file, cwd, options);
+    const imported = await runOpenCode("import", command.file, cwd, root, options);
     // OpenCode 2 keeps a chat it already has instead of adding its new
     // messages. Only a copy with the same messages, as a retried move leaves,
     // counts as imported; resuming an older one would lose turns.
@@ -290,7 +290,7 @@ async function runCapture(
         return Array.isArray(list) ? JSON.stringify(list) : undefined;
       };
       const local = messages(
-        (await runOpenCode("export", session.nativeId, cwd, options)).stdout,
+        (await runOpenCode("export", session.nativeId, cwd, root, options)).stdout,
       );
       if (!local || local !== messages(await readFile(command.file, "utf8")))
         throw new Error(
@@ -825,6 +825,7 @@ async function runOpenCode(
   action: "export" | "import",
   arg: string,
   cwd: string,
+  root: string,
   options: CommandDispatchOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   const env = {
@@ -834,8 +835,9 @@ async function runOpenCode(
   };
   // Found the way agent startup finds it: OpenCode's installer folder is often
   // off PATH, and Windows runs its .exe or .cmd (#2277).
-  const run = (args: string[]) =>
-    execPortableFile(findCliExecutable("opencode", env) ?? "opencode", args, {
+  const cli = findCliExecutable("opencode", env) ?? "opencode";
+  const run = (args: string[], command = cli) =>
+    execPortableFile(command, args, {
       cwd,
       env,
       maxBuffer: HOST_ARTIFACT_MAX_BYTES,
@@ -848,9 +850,23 @@ async function runOpenCode(
     (out) => out.stdout,
     () => "",
   );
-  return Number(/(\d+)\.\d+\.\d+/.exec(version)?.[1] ?? 1) < 2
-    ? run([action, arg])
-    : run(["session", action, "--standalone", arg]);
+  const args = Number(/(\d+)\.\d+\.\d+/.exec(version)?.[1] ?? 1) < 2
+    ? [action, arg]
+    : ["session", action, "--standalone", arg];
+  if (action !== "export" || process.platform === "win32") return run(args);
+
+  // OpenCode can exit before a large write to a pipe drains (#5395). Give
+  // stdout a private file, as Teleport from Cloud does. Pass paths as arguments.
+  const path = join(root, `opencode-${randomUUID()}.json`);
+  await writeFile(path, "", { flag: "wx", mode: 0o600 });
+  try {
+    const { stderr } = await run(["-c", 'exec "$@" > "$0"', path, cli, ...args], "/bin/sh");
+    if ((await stat(path)).size > HOST_ARTIFACT_MAX_BYTES)
+      throw new Error("Native history exceeds the bounded capture size");
+    return { stdout: await readFile(path, "utf8"), stderr };
+  } finally {
+    await rm(path, { force: true });
+  }
 }
 
 async function exportOpenCode(
@@ -863,6 +879,7 @@ async function exportOpenCode(
     "export",
     nativeId,
     workspace,
+    root,
     options,
   ).catch((error: unknown) => {
     // Too big for the buffer: the server ends the transfer on this text like a Cancel (#2280).

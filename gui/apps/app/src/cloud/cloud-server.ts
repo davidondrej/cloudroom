@@ -2370,6 +2370,7 @@ class CloudServer {
         pendingDelivery: 0,
         ...saved,
         awake,
+        commandWaiting: awake && thread?.events.commandWaiting === true,
         ...(model ? { model } : {}),
         ...(summary?.reasoning ? { reasoning: summary.reasoning } : {}),
         ...(thread?.events.speed ? { serviceTier: thread.events.speed } : {}),

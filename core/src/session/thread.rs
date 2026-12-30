@@ -1072,8 +1072,10 @@ async fn deepapi_consent(
     Json(card): Json<String>,
 ) -> Result<Json<bool>, Failure> {
     let session = caller(&m, peer, "deepapi-consent")?;
-    if !m.interactive_human_turn(&session) || card.len() != 36 {
-        return Ok(Json(false));
+    // Nobody watches a loop, so it never asks. A subagent's card also shows in its parent's chat.
+    let watched = !m.unattended_loop(&session);
+    if !watched || card.len() != 36 {
+        return Ok(Json(watched && card == "supported"));
     }
     // Parallel searches share the card, but each CLI process needs its own reply slot.
     let id = format!("consent_{}", request_key(None)?);
@@ -1093,9 +1095,6 @@ async fn deepapi_consent(
 
 pub async fn consent_cli(args: &[String]) -> io::Result<i32> {
     let [id] = args else { return Ok(2) };
-    if id == "supported" {
-        return Ok(0);
-    }
     let reply = crate::mac::request_within(
         crate::mac::SOCKET,
         "POST",

@@ -655,6 +655,10 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
       res.end("{}");
       return;
     }
+    if (body.action === "get") { // Thread access, which the Director never asks.
+      res.end(JSON.stringify({ level: "full" }));
+      return;
+    }
     if (body.action === "secrets") {
       secretsCalls += 1;
       const next = secretsQueue.shift() ?? "drop";
@@ -699,10 +703,10 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
         const answers = new Map<string, unknown>();
         const client = { answerChild: vi.fn(async (_session: string, id: string, answer: unknown) => { answers.set(id, answer); }) };
         let seq = 0;
-        const askLocal = async (action: "read" | "tell" = "read") => {
+        const askLocal = async (action: "read" | "tell" = "read", from = dir.id) => {
           const id = `thread_${++seq}`;
           await internals.children.threadRequest(
-            binding(harness.db, dir.id),
+            binding(harness.db, from),
             client,
             {
               kind: "thread_request",
@@ -912,6 +916,46 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
         } finally {
           clock.mockRestore();
         }
+
+        // Security fix: a teammate's first message takes a sandbox's Mac access away mid-wake (web/lib/org-guests.ts), and
+        // its signal may be lost. Any other sandbox's Mac access counts only from an answer asked under 5 s ago, by both
+        // clocks, never from its wake. Its keys and Cloud environment hold for the wake.
+        const steered = createThread(harness.deps.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+        harness.db.insert(cloudroomThreads).values({ threadId: steered.id, coreUrl: `sandbox:${steered.id}`, sessionId: "cr_steered", nativeId: "native", startRequestId: "start_steered", model: "test-model", reasoning: "medium" }).run();
+        await service.sandboxes.connection(steered.id, { id: project.id, repository: null, folder: "project" }, true);
+        const readSteered = () => askLocal("read", steered.id);
+        secretsCalls = 0;
+        expect(await service.sandboxes.sandboxReach(steered.id, false, false)).toMatchObject({ allowMac: true });
+        expect(secretsCalls).toBe(0);
+        secretsQueue.push([200, confirmed]);
+        expect(await readSteered()).toMatchObject({ output: { id: local.id } });
+        expect(await readSteered()).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(1);
+        // Whole ms: with fractions, `tick + 25_000 - (tick + 20_000)` can come out just under 5_000.
+        const tick = Math.ceil(performance.now());
+        const ran = vi.spyOn(performance, "now").mockReturnValue(tick + 5_000);
+        try {
+          secretsQueue.push([200, { ...confirmed, allow_mac: false }]);
+          expect(await readSteered()).toEqual({ error: expect.stringMatching(NO_MAC) });
+          expect(secretsCalls).toBe(2);
+          // Once it is that old, a website outage refuses, as does a Mac that slept (only the wall clock went on).
+          ran.mockReturnValue(tick + 10_000);
+          expect(await readSteered()).toEqual({ error: expect.stringMatching(UNCONFIRMED) });
+          expect(secretsCalls).toBe(5);
+          ran.mockReturnValue(tick + 15_000);
+          secretsQueue.push([200, confirmed], [200, { ...confirmed, allow_mac: false }]);
+          expect(await readSteered()).toMatchObject({ output: { id: local.id } });
+          const slept = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_000);
+          try {
+            expect(await readSteered()).toEqual({ error: expect.stringMatching(NO_MAC) });
+          } finally { slept.mockRestore(); }
+          expect(secretsCalls).toBe(7);
+          // An answer that came 5 s after it was asked counts for no one sharing it.
+          ran.mockReturnValue(tick + 20_000);
+          secretsQueue.push([200, confirmed, async () => { ran.mockReturnValue(tick + 25_000); }]);
+          await expect(Promise.all([service.sandboxes.sandboxReach(steered.id), service.sandboxes.sandboxReach(steered.id)])).rejects.toThrow(/Mac access in time/);
+          expect(secretsCalls).toBe(8);
+        } finally { ran.mockRestore(); }
 
         // stop() aborts an in-flight retry backoff timer before the next attempt runs.
         secretsCalls = 0;

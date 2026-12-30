@@ -28,11 +28,11 @@ import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/thre
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { readWrapped } from "../../src/services/system/wrapped.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
-import { createTestAppHarness } from "../helpers/test-app.js";
+import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 import { beginProjectDeletion } from "../../src/services/projects/project-deletion.js";
 import { availableModelFixture } from "../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
-import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
+import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadFixture, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { THREAD_HARNESS_SWITCH_OPERATION, threadScope, turnScope } from "@cloudroom/domain";
 import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands, threads, threadPluginMetadata } from "@cloudroom/db";
 
@@ -2277,6 +2277,50 @@ it.each(["codex", "pi"])("edits and cancels queued Cloud %s prompts, then steers
   } finally {
     service.stop(); core.closeAllConnections(); await new Promise<void>((resolve) => core.close(() => resolve())); await harness.cleanup();
   }
+});
+
+it("Teleports archived child history even after its worktree is gone (#5067)", async () => {
+  await withTestHarness(async (harness) => {
+    const { deps, db, hub } = harness;
+    const { host, project, thread, environment } = seedThreadFixture(harness);
+    const gone = seedEnvironment(deps, { hostId: host.id, projectId: project.id, status: "destroyed", path: null });
+    const removed = seedThread(deps, { projectId: project.id, parentThreadId: thread.id, environmentId: gone.id, title: "Lost worktree child" });
+    const kept = seedThread(deps, { projectId: project.id, parentThreadId: thread.id, environmentId: environment.id });
+    archiveThread(db, hub, kept.id);
+    for (const row of [thread, removed, kept])
+      seedThreadRuntimeState(deps, { threadId: row.id, environmentId: row.environmentId, providerThreadId: row.id });
+    const blocked = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "check" }),
+    });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ code: "teleport_unavailable", message: expect.stringContaining("Lost worktree child") });
+    archiveThread(db, hub, removed.id);
+    const client = new CloudroomClient({ url: "http://127.0.0.1", token: "x".repeat(40) });
+    vi.spyOn(client, "checkTeleport").mockResolvedValue({ ok: true });
+    vi.spyOn(client, "capabilities").mockResolvedValue({ teleport: true });
+    vi.spyOn(cloudroom(deps), "teleportClient").mockResolvedValue(client);
+    const hostCommand = (type: string) => waitForQueuedCommand(harness, ({ command }) => command.type === type);
+    for (const action of ["check", "start"]) {
+      const response = harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }),
+      });
+      await reportQueuedCommandSuccess(harness, await hostCommand("thread.teleport"), { files: [] });
+      expect((await response).ok).toBe(true);
+    }
+    await reportQueuedCommandSuccess(harness, await hostCommand("thread.stop"), { providerCheckpointId: null });
+    await vi.waitFor(() => {
+      expect(teleportProgress(db, thread.id)?.error).toBeUndefined();
+      expect(listQueuedCommands(harness, "thread.teleport")).toHaveLength(1);
+    });
+    const capture = await hostCommand("thread.teleport");
+    const { command } = capture;
+    if (command.type !== "thread.teleport" || !command.extraText) throw new Error("Missing capture");
+    const history = JSON.parse(command.extraText);
+    expect(history.threads).toContainEqual(expect.objectContaining({ threadId: removed.id }));
+    expect(history.instructionSnapshots).toMatchObject([{ threadId: thread.id }, { threadId: kept.id }]);
+    teleports(deps).abandon(thread.id);
+    await reportQueuedCommandError(harness, capture, { errorCode: "command_failed", errorMessage: "Cancelled" });
+  });
 });
 
 it("shows Teleport the moment it starts, and never leaves a failed or interrupted check stuck", async () => {

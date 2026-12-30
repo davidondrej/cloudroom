@@ -1,5 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { describe, expect, it } from "vitest";
+import { findStandaloneSlashCommands } from "../../../packages/server-contract/src/projects.js";
 import type { Lesson } from "./learn.js";
 import {
   buildScanDigest,
@@ -151,6 +152,14 @@ describe("adaptive mini-scan", () => {
     expect(s2.generation).toBe(1);
     expect(s2.emptyStreak).toBe(0);
     expect(s2.entries.map((e) => e.text)).toEqual(["other account"]);
+  });
+
+  it("keeps /swarm in a mini-scan as history while a fresh request still runs it", () => {
+    const text = "run /swarm to fix the tests";
+    const prompt = miniScanPrompt([{ threadId: "thr_1", project: "cloudroom", title: "Tests", text, at: 1 }]);
+    expect(prompt).toContain(text);
+    expect(findStandaloneSlashCommands(prompt)).toEqual([]);
+    expect(findStandaloneSlashCommands(text)).toMatchObject([{ name: "swarm" }]);
   });
 
   it("groups messages by thread, sanitizes newline injection, and nudges mature Directors to refine auto rules", () => {

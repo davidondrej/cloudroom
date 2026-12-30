@@ -8,9 +8,10 @@ import {
   SettingsManager,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { fitImages, summarizeFromCache } from "../../../../../core/src/runtime/pi-requests.mjs";
 import { getSupportedThinkingLevels } from "./catalog.js";
+import { buildPiChildEnv } from "./pi-launch.js";
 import {
   fitLocalCompaction,
   fitLocalMaxTokens,
@@ -41,22 +42,26 @@ it("compacts our own models from the prompt cache, and leaves anything doubtful 
   const reply = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }] };
   const result = (text: string) => ({ role: "toolResult", toolCallId: "c", content: [{ type: "text", text }] });
   const chat = [entry("task", { role: "user" }), entry("reply", reply), entry("result", result("x".repeat(9_000))), entry("next", { role: "user" }), entry("later", { role: "assistant" })];
-  const last = { payload: { tools: ["read"], max_tokens: 1, messages: ["system", "task"] }, leaf: "task", provider: "uncensored", model: "m", at: Date.now(), tokens: 200_000 };
+  const last = { payload: { tools: ["read"], max_tokens: 1, reasoning_effort: "high", messages: ["system", "task"] }, leaf: "task", provider: "uncensored", model: "m", at: Date.now(), tokens: 200_000 };
   let sent: { messages: unknown[] } | undefined;
-  const compact = async (text: string, { stopReason = "stop", kept = "reply", at = last.at } = {}) => {
+  const compact = async (text: string, { stopReason = "stop", kept = "reply", at = last.at, effort = "high", extra = {} as Record<string, unknown>, tokens = last.tokens } = {}) => {
     sent = undefined;
     const complete = async (_model: unknown, context: { messages: unknown[] }, options: { maxTokens: number; onPayload: (payload: object) => typeof sent }) => {
       sent = options.onPayload({ max_tokens: options.maxTokens, messages: context.messages });
       return { stopReason, content: [{ type: "text", text }] };
     };
     const preparation = { firstKeptEntryId: kept, tokensBefore: 1, fileOps: { read: new Set(["a.ts"]), written: new Set(), edited: new Set() } };
-    const done = await summarizeFromCache({ ...last, at }, { preparation, branchEntries: chat, signal: new AbortController().signal }, { model: { provider: "uncensored", id: "m", maxTokens: 32_768 }, modelRegistry: { complete } });
+    const done = await summarizeFromCache({ ...last, tokens, payload: { ...last.payload, reasoning_effort: effort, ...extra }, at }, { preparation, branchEntries: chat, signal: new AbortController().signal }, { model: { provider: "uncensored", id: "m", maxTokens: 32_768 }, modelRegistry: { complete } });
     return done?.compaction.summary;
   };
   const checkpoint = "## Goal\nShip it\n## Next Steps\n1. Test";
   expect(await compact(`Sure.\n${checkpoint}`)).toBe(`${checkpoint}\n\n<read-files>\na.ts\n</read-files>`);
-  // The last request word for word, then only its answer, then the ask.
-  expect(sent).toEqual({ tools: ["read"], max_tokens: 32_768, messages: ["system", "task", reply, result("x".repeat(2_000)), expect.objectContaining({ role: "user" })] });
+  // The last request word for word (with reasoning lowered to low), then only its answer, then the ask.
+  expect(sent).toEqual({ tools: ["read"], max_tokens: 32_768, reasoning_effort: "low", messages: ["system", "task", reply, result("x".repeat(2_000)), expect.objectContaining({ role: "user" })] });
+  await compact(checkpoint, { effort: "none" });
+  expect(sent).toEqual(expect.objectContaining({ reasoning_effort: "none" }));
+  await compact(checkpoint, { tokens: 250_000, extra: { thinking: { type: "enabled", budget_tokens: 16_000 } } });
+  expect(sent).toEqual(expect.objectContaining({ thinking: { type: "enabled", budget_tokens: 2_136 } }));
 
   expect(await compact("The ## Goal is clear. I fixed the bug.")).toBeUndefined();
   expect(await compact("## Goal\nI can't help with that.")).toBeUndefined();
@@ -610,6 +615,18 @@ it("serializes fitLocalSystemPrompt into ROOM_PI_EXTENSION_SOURCE without bundle
   };
   fn(opts, { contextWindow: 2150 });
   expect(opts.skills.map((s) => s.name)).toEqual(["g0"]);
+});
+
+it("ignores a tools file that a parent Pi left in the env (#5718)", async () => {
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const file = join(mkdtempSync(join(tmpdir(), "room-pi-parent-")), "tools.json");
+  writeFileSync(file, "[]");
+  vi.stubEnv("PI_BB_TOOLS_FILE", file);
+  expect(buildPiChildEnv({}).PI_BB_TOOLS_FILE).toBeUndefined();
+  expect(buildPiChildEnv({ PI_BB_TOOLS_FILE: "own.json" }).PI_BB_TOOLS_FILE).toBe("own.json");
+  await expect(loadExtension()).resolves.toBeDefined();
 });
 
 /** Runs the extension with a stub Pi: its hooks, the messages it sends, and its reports to the bridge. */

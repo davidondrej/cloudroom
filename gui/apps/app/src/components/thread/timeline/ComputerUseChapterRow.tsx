@@ -14,6 +14,7 @@ import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { timelineRowsSignature } from "@cloudroom/client-core";
 import { useComputerUseActivity } from "@/lib/computer-use-active";
+import { useCommandWaiting } from "@/hooks/queries/cloudroom-queries";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { LiveDurationText } from "./LiveDurationText.js";
 import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
@@ -101,8 +102,10 @@ function ComputerUseActionRow({
   renderWorkRowBody,
   onTitleAction,
   resolveSegmentLinkHref,
+  waitsForComputer,
 }: {
   item: ComputerUseChapterItem;
+  waitsForComputer: boolean;
   resolveImageViewSrc?: ThreadTimelineImageViewSrcResolver;
   workspaceRootPath: string | undefined;
   renderWorkRowBody?: (workRow: TimelineViewWorkRow) => ReactNode;
@@ -167,7 +170,11 @@ function ComputerUseActionRow({
                   : "text-muted-foreground/65 transition-colors group-hover:text-muted-foreground",
               )}
             >
-              {isPending ? action.pendingLabel : action.completedLabel}
+              {!isPending
+                ? action.completedLabel
+                : waitsForComputer && action.onMac
+                  ? "Waiting for your computer:"
+                  : action.pendingLabel}
             </span>
             <span
               className={cn(
@@ -241,6 +248,7 @@ function ComputerUseChapterRowComponent({
   resolveSegmentLinkHref,
 }: ComputerUseChapterRowProps) {
   const activity = useComputerUseActivity(row.threadId);
+  const waitsForComputer = useCommandWaiting(row.threadId);
   const chapter = useMemo(
     () =>
       analyzeComputerUseChapter(row, {
@@ -410,6 +418,7 @@ function ComputerUseChapterRowComponent({
                 <ComputerUseActionRow
                   key={item.row.id}
                   item={item}
+                  waitsForComputer={waitsForComputer}
                   resolveImageViewSrc={resolveImageViewSrc}
                   workspaceRootPath={workspaceRootPath}
                   renderWorkRowBody={renderWorkRowBody}

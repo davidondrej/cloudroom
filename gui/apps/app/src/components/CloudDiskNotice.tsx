@@ -34,9 +34,10 @@ const UPGRADE_MS = 15 * 60_000;
  * A low or full Cloud disk with its fixes right beside it (docs/scopes/storage-offering.md#full-disk): one line above the
  * composer, or, in the `chat`, a row where a full disk stopped the agent. Both places render it, and it shows in the right
  * one. The server shows it only once Core has measured the disk. White and neutral gray: David wants no lime here.
+ * It starts over for each thread by itself, so callers give it no key: one shared with a sibling stacked a copy per render (#5206).
  */
 export function CloudDiskNotice({ chat = false, ...props }: DiskNoticeProps) {
-  return (props.disk.paused && props.disk.reason === "disk_capacity") === chat ? <DiskNotice chat={chat} {...props} /> : null;
+  return (props.disk.paused && props.disk.reason === "disk_capacity") === chat ? <DiskNotice key={props.threadId} chat={chat} {...props} /> : null;
 }
 
 /** On a VPS the host shares the disk, so this thread alone often can't free enough (#3210). */

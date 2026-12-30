@@ -2,6 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   CALLER_PROOF_REQUIRED_CODE,
   CALLER_PROOF_TIMED_OUT_MESSAGE,
+  CALLER_TOKEN_HEADER,
+  createServerProofFetch,
 } from "@cloudroom/config/caller-proof";
 import { isSecureOrLoopbackUrl } from "@cloudroom/config/loopback";
 import type {
@@ -160,6 +162,62 @@ export function assertSecureServerUrl(
   throw new Error(
     `Refusing to connect to ${serverUrl} over plain HTTP: this machine's key would travel unencrypted. Use an https:// server address (Cloudroom Connect or your own HTTPS domain), or, on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 in this machine's env.json.`,
   );
+}
+
+const PROBE_DEADLINE_MS = 5_000;
+const PROBE_TRIES = 3;
+const PROBE_PAUSE_MS = 250;
+
+/**
+ * For a server that shares this data folder (room-runtime's own, #4456): every
+ * reply from it must prove it is this user's Cloudroom (createServerProofFetch),
+ * and a request that carries the host key or a caller token goes only after a
+ * proven /health. Other origins pass as they are.
+ */
+export function createServerProofGate(
+  serverUrl: string,
+  dataDir: string,
+  fetchImpl: FetchFn,
+  deadlineMs: number | null = PROBE_DEADLINE_MS,
+): FetchFn {
+  const { origin } = new URL(serverUrl);
+  const proven = createServerProofFetch(() => dataDir, fetchImpl);
+  // Up to 3 tries of /health within one deadline (5 s by default, null: none), so a blip on first launch doesn't abort enrollment and
+  // a stalled listener holds a keyed request (or shutdown) at most that long. One try may use all of it. The keyed request goes once.
+  const proveServer = async (callerSignal: AbortSignal | undefined) => {
+    const deadline =
+      deadlineMs === null ? undefined : AbortSignal.timeout(deadlineMs);
+    const signal = AbortSignal.any(
+      [callerSignal, deadline].filter((each) => each !== undefined),
+    );
+    for (let tries = 1; ; tries += 1) {
+      try {
+        const health = await proven(new URL("/health", origin), { signal });
+        await health.body?.cancel().catch(() => {});
+        return;
+      } catch (caught) {
+        callerSignal?.throwIfAborted();
+        // A stalled probe fails like a refused connection, so reconnects and event retries handle it the same way.
+        if (deadline?.aborted) {
+          throw new TypeError("fetch failed", { cause: caught });
+        }
+        if (tries === PROBE_TRIES) throw caught;
+        await delay(PROBE_PAUSE_MS, undefined, { signal }).catch(() => {});
+      }
+    }
+  };
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== origin) return fetchImpl(input, init);
+    // As fetch does: init's headers replace a Request's own.
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    if (headers.has("authorization") || headers.has(CALLER_TOKEN_HEADER)) {
+      await proveServer(init?.signal ?? undefined);
+    }
+    return proven(input, init);
+  };
 }
 
 function asRecord(input: unknown): Record<string, unknown> | null {

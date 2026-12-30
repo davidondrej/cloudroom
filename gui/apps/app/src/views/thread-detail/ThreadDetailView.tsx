@@ -3494,7 +3494,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                     )}
                     {fullDisk && (
                       <CloudDiskNotice
-                        key={thread.id}
                         chat
                         threadId={thread.id}
                         disk={fullDisk}

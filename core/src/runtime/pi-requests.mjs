@@ -68,7 +68,7 @@ export async function summarizeFromCache(last, { preparation, branchEntries, cus
   }
   // 262,144 tokens hold the prompt and the answer, and thinking counts as answer.
   const maxTokens = Math.min(model.maxTokens, 262_144 - last.tokens - 2_000 - since.length * 800);
-  if (maxTokens < 8_000) return;
+  if (maxTokens < 6_000) return;
   const ask = `Pause the task. This chat is about to be shortened. Write a checkpoint that replaces its older messages, so another model can continue the work without them.
 
 - Reply with the checkpoint only. Don't call tools. Think briefly.
@@ -106,12 +106,25 @@ Use this exact format:
   // Core gives a compaction 10 minutes. A stuck request must leave time for Pi's own way.
   const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(240_000)]), maxTokens, cacheRetention: "none" };
   // Assigned on its own line: a bundler wraps a function inside an object literal in a helper the app's copy doesn't have.
-  options.onPayload = (payload) => ({
-    ...last.payload,
-    ...("max_tokens" in payload && { max_tokens: maxTokens }),
-    ...("max_completion_tokens" in payload && { max_completion_tokens: maxTokens }),
-    messages: [...last.payload.messages, ...payload.messages],
-  });
+  options.onPayload = (payload) => {
+    const next = {
+      ...last.payload,
+      ...("max_tokens" in payload && { max_tokens: maxTokens }),
+      ...("max_completion_tokens" in payload && { max_completion_tokens: maxTokens }),
+      messages: [...last.payload.messages, ...payload.messages],
+    };
+    // Lower reasoning effort for compaction so thinking doesn't eat the summary token budget.
+    if (model.provider === "uncensored" || "reasoning_effort" in next) {
+      next.reasoning_effort = next.reasoning_effort === "none" ? "none" : "low";
+    }
+    if (next.output_config && typeof next.output_config === "object" && !Array.isArray(next.output_config) && next.output_config.effort) {
+      next.output_config = { ...next.output_config, effort: "low" };
+    }
+    if (next.thinking && typeof next.thinking === "object" && !Array.isArray(next.thinking) && next.thinking.type === "enabled" && typeof next.thinking.budget_tokens === "number") {
+      next.thinking = { ...next.thinking, budget_tokens: Math.min(next.thinking.budget_tokens, Math.max(1_024, Math.floor(maxTokens / 4))) };
+    }
+    return next;
+  };
   let reply;
   try {
     reply = await modelRegistry.complete(model, { messages: [...since, { role: "user", content: ask, timestamp: Date.now() }] }, options);

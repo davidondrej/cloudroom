@@ -160,6 +160,8 @@ export class CloudThreadEvents {
     { text: string; content: PromptInput[]; at: number }
   >();
   waitingVersion = 0;
+  /** A command waits for the user's computer to take it (`command_waiting`, core/src/mac/away.rs). */
+  commandWaiting = false;
   private remember(
     requestId: string,
     item: { text: string; content: PromptInput[]; at: number },
@@ -262,6 +264,10 @@ export class CloudThreadEvents {
         operationId: `cloud-computer:${record.sequence}`, status: "completed", message: text(object(record.data).text) }];
     }
     const data = object(record.data);
+    if (record.kind === "command_waiting") {
+      this.commandWaiting = data.waiting === true;
+      return [];
+    }
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =
       piText || record.kind === "receipt" ? [] : this.closePiReply();
@@ -369,6 +375,7 @@ export class CloudThreadEvents {
     }
     if (record.kind === "state") {
       this.state = text(data.state) || this.state;
+      this.commandWaiting = false; // Also when Core restarted under a waiting command.
       // The agent's process is gone, and its commands with it: Claude never reports how they ended.
       if (CLOUD_AGENT_GONE_STATES.includes(this.state)) {
         for (const [id, command] of this.commands) out.push(cloudBackgroundCommandEnd(this.commandBase(), id, command, "stopped", record.timestamp_ms));

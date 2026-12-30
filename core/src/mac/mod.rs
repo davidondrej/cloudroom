@@ -1904,9 +1904,18 @@ const SHOTS: &str = "/tmp/cloudroom-mac-computer-use";
 /// shows it and the user approves computer use once per thread (docs/scopes/computer-use.md). This sandbox's own screen
 /// stays `room-cli computer-use`. Every call counts as a change: Read-only refuses it, Ask first asks.
 async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
+    print_result(computer_use_job(socket, args, std::env::var("ROOM_THREAD_ID")).await?).await
+}
+
+/// The finished job `computer_use` prints, with the app's reply made ready for this sandbox.
+async fn computer_use_job(
+    socket: &str,
+    args: &[String],
+    thread: std::result::Result<String, std::env::VarError>,
+) -> io::Result<Value> {
     // A shared child has no app thread, so only its browser setup card goes without one: the helper's exported, verified
     // owning thread names it (#3183). Every other call needs its own thread, so a child never uses its parent's approval.
-    let thread = match std::env::var("ROOM_THREAD_ID") {
+    let thread = match thread {
         Err(std::env::VarError::NotPresent) if args == ["setup", "--browser"] => String::new(),
         Ok(thread)
             if !thread.is_empty()
@@ -1971,11 +1980,30 @@ async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
             )
             .into_bytes();
         }
+        // Only the user gives permissions (#5750): an agent tried to turn on App control and Chrome scripting with
+        // `mac run` while its approval card waited.
+        if let Ok(mut reply) = serde_json::from_slice::<Value>(&stdout)
+            && matches!(
+                reply["error"].as_str(),
+                Some(
+                    "approval_pending"
+                        | "permissions_missing"
+                        | "app_denied"
+                        | "setup_pending"
+                        | "setup_dismissed"
+                )
+            )
+        {
+            let message = reply["message"].as_str().unwrap_or_default();
+            reply["message"] = format!("{message} {USER_ONLY}").trim_start().into();
+            stdout = format!("{reply}\n").into_bytes();
+        }
         value["stdout"] = hex(&stdout).into();
     }
-    print_result(value).await
+    Ok(value)
 }
 
+const USER_ONLY: &str = "Only the user can allow this. Wait for them. Never approve prompts or change macOS or browser permissions yourself, with `room-cli mac run` or any other way.";
 const NO_OWNER: &str = "This shared child has no thread of its own, and the Cloudroom app on the user's computer is too old to use its parent's. Ask the user to update Cloudroom on that computer, or to finish browser setup there in Settings > Plugins > Computer Use (Browser control), then retry.";
 const OLD_APP_CU: &str = "The Cloudroom app on the user's computer is too old for Computer Use. Ask the user to update Cloudroom on that computer, then retry.";
 
@@ -3158,6 +3186,82 @@ mod tests {
         let error = answer.await.unwrap_err();
         let _ = std::fs::remove_file(&socket);
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    }
+
+    /// #5750: a Cloud agent tried to turn on App control and Chrome scripting itself while its approval card waited.
+    /// The user's computer (a fake helper here) answers pending or missing, and the reply says only the user can allow it.
+    #[tokio::test]
+    async fn a_pending_or_missing_permission_tells_the_agent_to_wait_for_the_user() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("cloudroom-cu-{}.sock", std::process::id()));
+        for (code, reply) in [
+            (
+                3,
+                r#"{"error":"approval_pending","message":"Cloudroom is asking the user to allow Computer Use in this thread. Tell the user, then run the same command again. Do not end your turn."}"#,
+            ),
+            (
+                1,
+                r#"{"error":"permissions_missing","message":"macOS doesn't let Cloudroom control apps yet. Ask the user to click Grant next to App control in Settings > Plugins > Computer Use (or run `room-cli computer-use setup` while they watch), then retry."}"#,
+            ),
+            (
+                1,
+                r#"{"error":"app_denied","message":"The user denied Computer Use access in this thread. Do not retry; ask the user what to do instead."}"#,
+            ),
+            (
+                3,
+                r#"{"error":"setup_pending","message":"Cloudroom is showing the Browser control setup card for Google Chrome. Tell the user to finish the steps and click Check & retry, then run `room-cli mac computer-use setup --browser` again. Do not end your turn."}"#,
+            ),
+            (0, r#"{"ok":true}"#),
+        ] {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let helper = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mark = loop {
+                    let mut chunk = [0; 4096];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "no mark in the job");
+                    seen.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    if let Some(at) = text.find("cloudroom-computer-use-")
+                        && text.len() >= at + 39
+                    {
+                        break text[at..at + 39].to_owned();
+                    }
+                };
+                let stdout = format!("Last login: today\n{mark}\n{reply}\n");
+                let job = serde_json::json!({"state": "done", "code": code, "stdout": super::hex(stdout.as_bytes()), "stderr": ""});
+                let answer =
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{job}");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let args = ["call", "click", "{}"].map(String::from);
+            let job =
+                super::computer_use_job(socket.to_str().unwrap(), &args, Ok("thr_test".into()))
+                    .await
+                    .unwrap();
+            helper.await.unwrap();
+            assert_eq!(job["code"], code);
+            let stdout = super::unhex(job["stdout"].as_str().unwrap()).unwrap();
+            let got: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            let sent: serde_json::Value = serde_json::from_str(reply).unwrap();
+            if code == 0 {
+                assert_eq!(got, sent);
+                continue;
+            }
+            let message = got["message"].as_str().unwrap();
+            assert_eq!(got["error"], sent["error"]);
+            assert!(
+                message.starts_with(sent["message"].as_str().unwrap()),
+                "{message}"
+            );
+            assert!(
+                message.contains("Only the user") && message.contains("room-cli mac run"),
+                "{message}"
+            );
+        }
+        let _ = std::fs::remove_file(&socket);
     }
 
     /// #4089: a plain-text or empty error from Core shows its status and text, not a JSON parse error.

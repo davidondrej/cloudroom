@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -11,7 +11,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { waitForProcessExit } from "@cloudroom/config/child-process-exit";
 import type { AppContext } from "../src/context.js";
 import { waitForServerHealth } from "../src/processes.js";
-import { startServerProcess, type Processes } from "../src/start.js";
+import {
+  startDaemonProcess,
+  startServerProcess,
+  type Processes,
+} from "../src/start.js";
 
 interface ListeningServer {
   close(): Promise<void>;
@@ -279,6 +283,34 @@ describe("startServerProcess", () => {
       expect(processes.server).toBeNull();
     } finally {
       await foreign.close();
+    }
+  });
+});
+
+describe("startDaemonProcess", () => {
+  it("tells only its own daemon that the server shares its data folder (#4456)", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-daemon-env-"));
+    try {
+      const context = {
+        ...createStartContext({
+          serverEntry: join(dataDir, "server.mjs"),
+          serverPort: await reserveFreePort(),
+        }),
+        daemonEntry: join(dataDir, "fake-daemon.mjs"),
+      };
+      writeFileSync(
+        context.daemonEntry,
+        `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(dataDir, "flag"))}, String(process.env.ROOM_SERVER_SHARES_DATA_DIR));`,
+      );
+      await startDaemonProcess(
+        context,
+        { PATH: process.env.PATH, ROOM_HOST_ID: "host-1" },
+        { daemon: null, server: null },
+      ).catch(() => undefined);
+      expect(readFileSync(join(dataDir, "flag"), "utf8")).toBe("1");
+    } finally {
+      rmSync(dataDir, { force: true, recursive: true });
     }
   });
 });

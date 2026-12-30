@@ -18,11 +18,14 @@ import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
+import { syncProjectToCloud } from "./project-sync.js";
 import { sandboxThread, waitWithAbort } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
 import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
+/** The only keys the thread's sandbox may hold (`CloudRuntime.keyList`): null for every key, undefined when unconfirmed. */
+type KeyList = () => Promise<string[] | null | undefined>;
 // `key` is the copy target: one folder on a shared VM, or one per thread sandbox.
 // New threads get a clone of the chosen branch (default branch if none) and `.env` files, or all files of a small project not on GitHub.
 // A GitHub project with no folder on the Mac (`localPath` null) is cloned only.
@@ -92,7 +95,9 @@ export async function projectRemote(deps: Deps, project: { id: string; gitRemote
   if (saved !== null && !ownFolders(deps, project.id).includes(path)) return saved;
   const remote = stripGitUrlCredentials((await git(path, ["remote", "get-url", "origin"], 5_000))?.trim() ?? "") || null;
   if (saved === null) {
-    if (remote) setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, remote);
+    if (remote && setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, remote)) {
+      if (cloudRepository(remote) && ownFolders(deps, project.id).includes(path)) syncProjectToCloud(deps, project.id);
+    }
     return remote;
   }
   if (!remote || remoteKey(remote) === remoteKey(saved)) return saved;
@@ -114,7 +119,7 @@ export function ownFolders(deps: Deps, projectId: string): string[] {
 /** Saves the folder's repo before a project's sandbox is warmed, so its template and loops clone it. */
 export async function refreshProjectRemote(deps: Deps, projectId: string): Promise<void> {
   const project = getProject(deps.db, projectId);
-  const path = project?.gitRemoteUrl ? localProjectPath(deps, project.id) : undefined;
+  const path = project && project.id !== PERSONAL_PROJECT_ID ? ownFolders(deps, project.id).find(existsSync) : undefined;
   if (project && path) await projectRemote(deps, project, path);
 }
 
@@ -172,10 +177,12 @@ export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThro
 /** A new thread's copy (#337): a request its just-claimed sandbox drops is tried once more a second later, and an error
  *  that remains throws, so the thread is told instead of starting with an empty folder. Its sandbox gets 10 seconds in
  *  all, so the first message never waits long (ADR 0160); the caller plans again later (#1040). Each try gets its own
- *  deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. */
-export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, options: { key: string; branch?: string }): Promise<ProjectCopyJob | null> {
+ *  deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. A key list
+ *  not confirmed in those 10 seconds counts as unconfirmed. */
+export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, options: { key: string; branch?: string; keyList: KeyList }): Promise<ProjectCopyJob | null> {
   const end = Date.now() + 10_000;
-  const plan = (ms: number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, signal: AbortSignal.timeout(ms) });
+  const keyList: KeyList = () => Promise.race([options.keyList(), new Promise<undefined>(done => setTimeout(done, end - Date.now(), undefined).unref())]);
+  const plan = (ms: number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, keyList, signal: AbortSignal.timeout(ms) });
   return plan(6_000)
     .catch(async (error: unknown) => {
       await new Promise(resolve => setTimeout(resolve, 1_000));
@@ -193,7 +200,7 @@ export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId
  *  has files too, but only while its status still reads `copying`: older apps wrote none for a move. Its clone isn't
  *  repeated once it landed (#1970). The key defaults to the thread's own sandbox, so moves into separate sandboxes of
  *  one project never skip each other (#2120). */
-export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, signal }: { localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; signal?: AbortSignal } = {}): Promise<ProjectCopyJob | null> {
+export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, keyList, signal }: { localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; keyList?: KeyList; signal?: AbortSignal } = {}): Promise<ProjectCopyJob | null> {
   const project = getProject(deps.db, getThread(deps.db, threadId)?.projectId ?? "");
   if (!project) return null;
   if (copying.has(key)) throw new Error(BUSY);
@@ -213,7 +220,10 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   // A home folder is never uploaded whole, since it holds other projects and logins (#1120).
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
   // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in session-controls.ts).
-  const noEnv = z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(command(deps.db, `first_${threadId}`)?.input ?? "{}")).data?.no_env === true;
+  // A thread the website or another computer started has no such choice saved here, so `keyList` decides: unconfirmed, none go.
+  // Without a folder here there are none to send, so it isn't asked.
+  const first = command(deps.db, `first_${threadId}`), keys = first || teleport || path === null ? null : await keyList?.().catch(() => undefined);
+  const noEnv = first ? z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(first.input)).data?.no_env === true : keys !== null && !keys?.includes(".env");
   // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
   const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
@@ -397,14 +407,16 @@ async function vm(client: CloudroomClient, command: string, bytes?: Buffer<Array
   if (result.code !== 0) throw new Error(Buffer.from(result.stderr, "hex").toString().trim() || `Cloud command failed (${result.code})`);
 }
 
-/** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy. */
-export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+const dropped = (error: unknown) => error instanceof CloudroomError && error.retryable;
+/** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy.
+ *  `again` says which failures to retry instead. */
+export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal, again = dropped): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
       signal?.throwIfAborted();
       return await attempt();
     } catch (error) {
-      if (tries === 7 || !(error instanceof CloudroomError && error.retryable)) throw error;
+      if (tries === 7 || !again(error)) throw error;
       const ms = Math.min(2_000 * 2 ** (tries - 1), 30_000);
       if (signal) await waitWithAbort(ms, signal);
       else await new Promise((resolve) => setTimeout(resolve, ms));

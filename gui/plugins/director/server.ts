@@ -1643,9 +1643,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const compactedAt = await maybeAutoCompact(live);
         if (compactedAt !== null) return soon(`Auto-compacting context (${compactedAt}%)`);
         // Until the user answers a proposal, it asks about nothing else.
-        const before = directorId(), known = await learned(true), teaching = !isAutonomous(config, known ?? saved);
+        const before = directorId(), environment = config.environment, known = await learned(true), teaching = !isAutonomous(config, known ?? saved);
         // That read may have adopted another Director chat: ping again soon, so every check runs on that chat.
         if (directorId() !== before) return soon("Switched to another Director chat");
+        if (config.environment !== environment) return soon("The Director environment changed");
         // Lessons are saved with the account, so Learning waits for a sign-in instead of acting alone.
         if (known === null && teaching) return done("waiting", "Sign in to Cloudroom to keep learning", {}, cloudMode);
         if (waiting(known, live)) {
@@ -2355,6 +2356,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       let live = await director();
       if (config.environment === "auto" && live?.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
         const fallback = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
+        requireTarget("local"); // Cloud only can sync in during the lookup.
         if (fallback !== null && fallback.archivedAt === null && fallback.deletedAt === null) return { threadId: fallback.id };
       }
       if (live !== null) {
@@ -2378,6 +2380,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       if (live === null && config.environment === "auto" && state.fallbackThreadId && (!cloudAvailable(status) || remoteSnapshot?.threadId)) {
         const fallback = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
+        requireTarget("local"); // Cloud only can sync in during the lookup.
         if (fallback !== null && fallback.archivedAt === null && fallback.deletedAt === null) live = fallback;
       }
       // A first-time user gets the initial thread scan (or plain intro if they have <5 threads), unless the Director is busy.

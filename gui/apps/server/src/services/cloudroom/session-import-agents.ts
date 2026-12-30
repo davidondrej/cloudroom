@@ -271,11 +271,17 @@ async function opencodeTurns(path: string, id: string): Promise<Turn[]> {
   return withDb(path, (db) => {
     const tables = tableNames(db), rows: ChatRow[] = [];
     if (tables.has("session_message")) {
-      const v2 = db.prepare("SELECT type, data, time_created FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq, time_created, id").all(id) as { type: "user" | "assistant"; data: string; time_created: unknown }[];
+      const v2 = db.prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq, time_created, id").all(id) as { id: string; type: "user" | "assistant"; data: string; time_created: unknown }[];
       if (v2.length) {
+        const partsStmt = tables.has("session_part") ? db.prepare("SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal") : null;
         for (const row of v2) {
           const data = parseLine(row.data);
-          rows.push({ role: row.type, text: textOf(data?.content ?? data?.text), at: toMs(row.time_created) ?? Date.now(), model: opencodeModel(data) });
+          let text = textOf(data?.content ?? data?.text);
+          if (!text && row.type === "assistant" && partsStmt) {
+            const parts = partsStmt.all(row.id) as { data: string }[];
+            text = textOf(parts.map((part) => parseLine(part.data)));
+          }
+          rows.push({ role: row.type, text, at: toMs(row.time_created) ?? Date.now(), model: opencodeModel(data) });
         }
         return buildTurns(rows);
       }

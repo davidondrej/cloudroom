@@ -136,8 +136,8 @@ function SitesPage() {
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-5xl space-y-9 px-4 pt-4 pb-10 md:px-10">
         <Section title="Sites" icon="Globe" half={view?.sites ?? null} onRetry={() => void load()}
-          add={{ label: "New site", prompt: "Publish this project as a private site on cloudroom.page." }}
-          empty={"Ask any agent to “publish this site”, and it goes online at your-name.cloudroom.page."}
+          add={{ label: "New site", prompt: "Deploy this project as a private site on cloudroom.page." }}
+          empty={"Ask any agent to “deploy this site”, and it goes online at your-name.cloudroom.page."}
           row={(site) => {
             const isPublic = site.visibility === "public";
             return (

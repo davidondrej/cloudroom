@@ -635,7 +635,7 @@ export interface CloudroomArea {
   hermesSignIn(provider: string, apiKey?: string): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
   requestDeepapiConsent(thread: string, id: string, signal?: AbortSignal): Promise<{ approved: boolean }>;
-  setDeepapi(change: { enabled?: boolean; capPercent?: number }): Promise<void>;
+  setDeepapi(change: { enabled?: boolean; capPercent?: number; replace?: true }): Promise<void>;
   environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
   updateEnvironment(change: CloudEnvironmentChange): Promise<CloudEnvironment>;
   autoDelete(signal?: AbortSignal): Promise<AutoDeleteSetting>;

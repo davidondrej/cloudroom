@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
 import type { ProjectCopyProgress, TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
@@ -151,6 +151,20 @@ export function sessionThreads(
 
 export function bindings(db: DbQueryConnection): Binding[] {
   return db.select(bindingColumns).from(cloudroomThreads).all();
+}
+
+/** The threads whose start, project copy or queue an earlier run may have left unfinished: the only ones a start
+ *  repairs. Checking every thread instead kept the server's port closed for 5 s on a Mac with 17,000 of them. */
+export function unfinishedBindings(db: DbQueryConnection): Binding[] {
+  const unsettledPrompt = db.select({ id: cloudroomCommands.id }).from(cloudroomCommands)
+    .where(and(eq(cloudroomCommands.threadId, cloudroomThreads.threadId), eq(cloudroomCommands.command, "prompt"), inArray(cloudroomCommands.state, ["sending", "accepted", "failed"])));
+  const cutCopy = db.select({ id: threadPluginMetadata.threadId }).from(threadPluginMetadata)
+    .where(and(eq(threadPluginMetadata.threadId, cloudroomThreads.threadId), eq(threadPluginMetadata.pluginId, projectCopyNamespace), sql`json_extract(${threadPluginMetadata.metadataJson}, '$.phase') in ('cloning', 'uploading')`));
+  return db.select(bindingColumns).from(cloudroomThreads).where(or(
+    and(isNull(cloudroomThreads.sessionId), like(cloudroomThreads.error, "Cloudroom rejected the request (HTTP 409)%")),
+    exists(unsettledPrompt),
+    exists(cutCopy),
+  )).all();
 }
 
 export type OpenBinding = ReturnType<typeof openBindings>[number];

@@ -6,6 +6,7 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   statSync,
@@ -314,7 +315,25 @@ export function findCliExecutable(
     [...official, ...pathCandidates(cli, env), ...fallbackCandidates(cli, env)],
     env,
   );
-  return selectCliCandidate(cli, candidates);
+  const found = selectCliCandidate(cli, candidates);
+  if (found || process.platform !== "win32" || cli !== "hermes") return found;
+
+  const local = env.LOCALAPPDATA?.trim();
+  if (
+    !local ||
+    !isAbsolute(local) ||
+    !windowsExecutableExtensions(env).includes(".exe")
+  ) return null;
+  const alias = join(local, "Microsoft", "WindowsApps", "hermes.exe");
+  if (isExecutableFile(alias)) return alias;
+  // Node can deny stat on a Store alias (#5140, nodejs/node#36790).
+  // Check its target, but let Windows launch the alias.
+  try {
+    const target = readlinkSync(alias);
+    return isAbsolute(target) && isExecutableFile(target) ? alias : null;
+  } catch {
+    return null;
+  }
 }
 
 export function findBrokenCliLink(

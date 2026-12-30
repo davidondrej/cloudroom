@@ -1,6 +1,9 @@
 import { dshModels, isStandaloneBuiltinCompactCommand } from "@cloudroom/domain";
 import type { AvailableModel } from "@cloudroom/domain";
-import { syncHermesLocalProvidersConfig } from "@cloudroom/process-utils/local-models";
+import {
+  isLocalProviderId,
+  syncHermesLocalProvidersConfig,
+} from "@cloudroom/process-utils/local-models";
 import {
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
@@ -328,6 +331,17 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
     if (dialectId === "dsh") {
       if (!discovered.models) throw new Error("DeepSeek Harness returned no model catalog. Check the dsh installation.");
       replyWithModels(dshModels(discovered.models));
+      return;
+    }
+    if (agentDialect?.id === "hermes" && discovered.models) {
+      // Hermes config options identify the local provider only in the model ID.
+      replyWithModels(
+        discovered.models.map((model) =>
+          isLocalProviderId(model.id.replace(/^custom:/iu, ""))
+            ? { ...model, localOnly: true }
+            : model,
+        ),
+      );
       return;
     }
     if (discovered.models) {

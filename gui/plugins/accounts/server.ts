@@ -148,12 +148,12 @@ export default async function plugin(room: RoomPluginApi) {
     commands: [],
     async run([id], ctx) {
       if (!id || !ctx.threadId) return { exitCode: 1 };
-      if (id === "supported") return { exitCode: 0 };
       const unattended = await room.sdk.plugins.callRpc({
         pluginId: "automations", method: "running_in_thread", input: { threadId: ctx.threadId },
         outputSchema: z.boolean(), signal: ctx.signal,
       }).catch(() => false);
       if (unattended) return { exitCode: 1 };
+      if (id === "supported") return { exitCode: 0 };
       const answer = await room.sdk.cloudroom.requestDeepapiConsent(ctx.threadId, id, ctx.signal);
       return { exitCode: answer.approved ? 0 : 1 };
     },

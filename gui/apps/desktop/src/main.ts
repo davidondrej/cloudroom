@@ -21,6 +21,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Menu,
   nativeImage,
   nativeTheme,
   net,
@@ -30,6 +31,7 @@ import {
   screen,
   session,
   shell,
+  Tray,
   type Event,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
@@ -213,6 +215,7 @@ import {
   resumeThreadsAfterUpdate,
   runningLocalThreadIds,
   hasLocalBackgroundWork,
+  hasWork,
   noteUpdateAttempt,
   readUpdateAttempt,
   saveUpdateAttempt,
@@ -437,6 +440,8 @@ const logViewerCopyRequestSchema = z
   .strict();
 
 let desktopWindowFactory: DesktopWindowFactory | null = null;
+// Windows only. Kept here so it is never garbage collected, which would remove the icon.
+let tray: Tray | null = null;
 let desktopBrowserViewManager: DesktopBrowserViewManager | null = null;
 let desktopBrowserBroker: DesktopBrowserBroker | null = null;
 let desktopBrowserBrokerClient: ReturnType<
@@ -2316,6 +2321,29 @@ async function stopOwnedRuntime(): Promise<void> {
   }
 }
 
+/** Windows: with the tray icon up and a server running, closing the window leaves Cloudroom running, as on a Mac. */
+function staysInTray(): boolean {
+  return tray !== null && currentRuntime !== null && !isSessionEnding();
+}
+
+/** Hides the last app window instead of closing it: its page sends the finish notifications. */
+function closeToTray(event: Event, browserWindow: BrowserWindow): void {
+  const { id } = browserWindow.webContents;
+  const lastAppWindow = applicationWindowWebContentsIds.size === 1 && applicationWindowWebContentsIds.has(id);
+  // With the mic on, really close it, so nothing listens out of sight.
+  if (!lastAppWindow || activeVoiceWebContentsIds.has(id)) return;
+  event.preventDefault();
+  browserWindow.hide();
+  if (currentRuntime === null || !desktopAutoUpdateService?.getInfo().updateDownloaded) return;
+  // A waiting update installs when the app quits, so with nothing running, still quit.
+  void hasWork(currentRuntime.serverUrl).then(
+    (working) => {
+      if (!working && !browserWindow.isDestroyed() && !browserWindow.isVisible()) app.quit();
+    },
+    () => undefined,
+  );
+}
+
 function handleBeforeQuit(event: Event): void {
   // The update install sets `quitting` first, so it never asks.
   const runtimeUrl = currentRuntime?.serverUrl ?? null;
@@ -2682,6 +2710,7 @@ function registerDesktopUpdateIpc(): void {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (!window) return;
     if (window.isMinimized()) window.restore();
+    if (tray !== null) window.show(); // Closing it only hid it.
     // Sign-in finishes in the browser, so the app must take focus from it.
     app.focus({ steal: true });
     window.focus();
@@ -3249,8 +3278,7 @@ async function runDesktopApp(): Promise<void> {
     return;
   }
 
-  app.on("second-instance", (_event, argv) => {
-    deliverArgvShareLink(argv);
+  const showWindow = () => {
     if (
       desktopWindowFactory === null ||
       updateInstallStarted ||
@@ -3273,6 +3301,10 @@ async function runDesktopApp(): Promise<void> {
       initialUrl: currentWindowUrl,
       stateKey: null,
     });
+  };
+  app.on("second-instance", (_event, argv) => {
+    deliverArgvShareLink(argv);
+    showWindow();
   });
   // cloudroom:// links bring the app forward. Share links also go to the app, which copies the shared thread.
   app.on("open-url", (event, url) => {
@@ -3331,7 +3363,7 @@ async function runDesktopApp(): Promise<void> {
   }
   app.on("before-quit", handleBeforeQuit);
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
+    if (process.platform !== "darwin" && !staysInTray()) {
       app.quit();
     }
   });
@@ -3372,9 +3404,13 @@ async function runDesktopApp(): Promise<void> {
         browserWindow.hide();
       });
     }
-    // Windows and Linux quit when the last window closes, so ask while it is still open.
+    // Linux, and Windows with no tray or server, quit when the last window closes, so ask while it is still open.
     if (process.platform !== "darwin") {
       browserWindow.on("close", (event) => {
+        if (!quitting && staysInTray()) {
+          closeToTray(event, browserWindow);
+          return;
+        }
         const lastWindow = BrowserWindow.getAllWindows().every(
           (other) => other === browserWindow || other.isDestroyed(),
         );
@@ -3532,6 +3568,18 @@ async function runDesktopApp(): Promise<void> {
 
   await initOpenAtLogin(userDataPath, appImagePath);
 
+  if (process.platform === "win32" && !hideWindowsForTests) {
+    // The file is 1024 px and the tray draws it at 16 to 32.
+    tray = new Tray(nativeImage.createFromPath(iconPath).resize({ width: 32 }));
+    tray.setToolTip(applicationName);
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { click: showWindow, label: "Open" },
+        { click: () => app.quit(), label: "Quit" },
+      ]),
+    );
+    tray.on("click", showWindow);
+  }
   if (hideWindowsForTests) {
     app.dock?.hide();
   } else if (

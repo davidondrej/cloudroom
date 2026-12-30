@@ -241,6 +241,20 @@ fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
     ] {
         assert!(jobs::scope(&answer).is_err(), "{answer}");
     }
+    // A teammate's first message takes Mac access away mid-wake (web/lib/org-guests.ts), and its signal may never touch
+    // `woke`. An earlier yes stands 5 s from when it was asked, by both clocks, never longer.
+    let (now, wall, keep) = (
+        std::time::Instant::now(),
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(jobs::standing((now, wall), keep));
+    assert!(!jobs::standing(
+        (now.checked_sub(keep).unwrap(), wall),
+        keep
+    ));
+    assert!(!jobs::standing((now, wall - keep), keep)); // The Mac slept: Instant stops then.
+    assert!(!jobs::standing((now, wall + keep), keep)); // Its clock went back.
 }
 
 #[test]

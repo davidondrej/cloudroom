@@ -7,6 +7,7 @@ import type { MarkdownPreviewLocalFileLinkHandler } from "./markdown-local-file-
 import { buildThreadHostFileContentUrl } from "@/lib/links/content-urls";
 
 interface BuildMarkdownMessageLinkRoutingArgs {
+  messageId?: string;
   onOpenLink?: MarkdownPreviewLinkHandler;
   onOpenLocalFileLink?: MarkdownPreviewLocalFileLinkHandler;
   threadId?: string;
@@ -14,6 +15,7 @@ interface BuildMarkdownMessageLinkRoutingArgs {
 }
 
 export function buildMarkdownMessageLinkRouting({
+  messageId,
   onOpenLink,
   onOpenLocalFileLink,
   threadId,
@@ -32,10 +34,14 @@ export function buildMarkdownMessageLinkRouting({
     routing.onOpenLink = onOpenLink;
   }
   if (threadId !== undefined) {
+    // Both Markdown and the browser cache images that an agent may overwrite between replies.
+    const version =
+      messageId === undefined ? "" : `&${new URLSearchParams({ message: messageId })}`;
     routing.localImage = {
       absolutePaths: { kind: "trusted-host" },
-      cacheKey: threadId,
-      resolveSrc: ({ path }) => buildThreadHostFileContentUrl(threadId, path),
+      cacheKey: threadId + version,
+      resolveSrc: ({ path }) =>
+        buildThreadHostFileContentUrl(threadId, path) + version,
       ...(workspaceRootPath === undefined
         ? {}
         : {

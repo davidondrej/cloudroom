@@ -149,6 +149,7 @@ impl Process {
             let mut next = 0u64;
             let mut state = Progress::default();
             let mut line = Vec::new();
+            let mut skipping_oversized = false;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut deadline = None;
             let mut output_closed = false;
@@ -157,7 +158,15 @@ impl Process {
             // History capture is a backup: a failure is logged once and retried later, never fatal.
             let mut capture_error = None;
             let reason = loop {
-                let mut bounded = (&mut output).take((MAX_LINE + 1 - line.len()) as u64);
+                if skipping_oversized {
+                    line.clear();
+                }
+                let limit = if skipping_oversized {
+                    65536
+                } else {
+                    MAX_LINE + 1 - line.len()
+                };
+                let mut bounded = (&mut output).take(limit as u64);
                 tokio::select! {
                     _ = stopping.changed(), if deadline.is_none() => {
                         receiver.close();
@@ -199,7 +208,27 @@ impl Process {
                     result = bounded.read_until(b'\n', &mut line), if !output_closed => {
                         if matches!(result, Ok(0)) && deadline.is_some() { output_closed = true; continue; }
                         if !matches!(result, Ok(n) if n > 0) { break "harness stdout closed"; }
-                        if line.len() > MAX_LINE || !line.ends_with(b"\n") { break "invalid or oversized harness frame"; }
+                        if skipping_oversized {
+                            let done = line.ends_with(b"\n");
+                            line.clear();
+                            if done { skipping_oversized = false; }
+                            continue;
+                        }
+                        if line.len() > MAX_LINE {
+                            if let Some(records) = adapter.oversized_frame(&line, &mut state) {
+                                let done = line.ends_with(b"\n");
+                                line.clear();
+                                line.shrink_to(65536);
+                                skipping_oversized = !done;
+                                progress.send_replace(state.clone());
+                                let mut disconnected = false;
+                                for record in records { if events.send(record).await.is_err() { disconnected = true; break; } }
+                                if disconnected { break "recording owner disconnected"; }
+                                continue;
+                            }
+                            break "invalid or oversized harness frame";
+                        }
+                        if !line.ends_with(b"\n") { break "invalid or oversized harness frame"; }
                         let raw = match String::from_utf8(std::mem::take(&mut line)) { Ok(s) => s, Err(_) => break "invalid harness UTF-8" };
                         let value: Value = match serde_json::from_str::<Value>(&raw) {
                             Ok(v) if !adapter.ignores_non_json_stdout() || v.is_object() => v,

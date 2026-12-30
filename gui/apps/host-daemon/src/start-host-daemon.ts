@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
-import { loadHostDaemonStartConfig } from "@cloudroom/config/host-daemon";
+import {
+  createCallerProofFetch,
+  isLocalCallerProofTarget,
+} from "@cloudroom/config/caller-proof";
+import {
+  loadHostDaemonStartConfig,
+  takeServerSharesDataDir,
+} from "@cloudroom/config/host-daemon";
 import {
   createHostWatcher,
   createSubprocessParcelWatcherBackend,
@@ -35,7 +41,11 @@ import {
   resolvePowerShellExecutionPolicyDefault,
   resolveRoomExecutablePathInDirectory,
 } from "./runtime-shell-env.js";
-import { assertSecureServerUrl, type FetchFn } from "./server-client.js";
+import {
+  assertSecureServerUrl,
+  createServerProofGate,
+  type FetchFn,
+} from "./server-client.js";
 
 type StartHostDaemonOptions = {
   autoUpdate?: boolean;
@@ -154,6 +164,8 @@ async function ensureHostCredentials(args: {
 export async function startHostDaemon(
   options: StartHostDaemonOptions = {},
 ): Promise<HostDaemon> {
+  // Read once and removed before anything spawns: watchers, installers and agents must not inherit it (#4456).
+  const serverSharesDataDir = takeServerSharesDataDir(process.env);
   const { connectionConfig, dataDir } = loadHostDaemonStartConfig({});
   let activeLogger: HostDaemonLogger | null = null;
   let onLockLost: () => void = () => process.exit(1);
@@ -182,22 +194,38 @@ export async function startHostDaemon(
       providedHostName: options.hostName,
     });
 
-    // Refuse redirects so host credentials and session payloads never leave the configured origin (#2194).
-    const serverFetch = createCallerProofFetch((input, init) =>
-      fetch(input, { ...init, redirect: "error" }),
-    );
     const serverUrl = resolveServerUrl({
       providedServerUrl: connectionConfig.ROOM_SERVER_URL,
     });
     if (!serverUrl) throw new Error("Host daemon server URL is required");
     assertSecureServerUrl(serverUrl);
+    // Refuse redirects so host credentials and session payloads never leave the configured origin (#2194).
+    const plainFetch: FetchFn = (input, init) =>
+      fetch(input, { ...init, redirect: "error" });
+    // Only room-runtime's own server shares this data folder and can prove it; a joined or tunneled machine can't (#4456).
+    const provesItself =
+      serverSharesDataDir && isLocalCallerProofTarget(serverUrl);
+    const serverProofFetch = provesItself
+      ? createServerProofGate(serverUrl, dataDir, plainFetch)
+      : undefined;
+    const serverFetch = createCallerProofFetch(serverProofFetch ?? plainFetch);
 
     const hostKey = await ensureHostCredentials({
       dataDir,
       enrollKey: options.enrollKey,
       hostId: identity.hostId,
       hostName: identity.hostName,
-      serverFetch,
+      // No deadline of its own: room-runtime's limit for the daemon to connect ends a first launch, and it skips time asleep.
+      serverFetch: provesItself
+        ? createCallerProofFetch(
+            createServerProofGate(
+              serverUrl,
+              dataDir,
+              plainFetch,
+              null,
+            ),
+          )
+        : serverFetch,
       serverHeaders: options.serverHeaders,
       serverUrl,
     });
@@ -268,6 +296,7 @@ export async function startHostDaemon(
       runtimeShellEnv,
       runtimeShellEnvResolvedAtMs,
       serverHeaders: options.serverHeaders,
+      serverProofFetch,
       serverUrl,
       sessionWarning: shellBuilder.gitNotice.sessionWarning,
     });

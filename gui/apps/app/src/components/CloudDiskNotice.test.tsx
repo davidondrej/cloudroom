@@ -46,3 +46,26 @@ it("lists what fills the disk, offers to clear caches only when that helps, and 
   await click("Let the agent clean up");
   expect(calls).toEqual(["send", "clear", "clear", "send"]);
 });
+
+it("shows one card however often the chat renders, none once there is room, and starts over for each thread (#5206)", async () => {
+  cleanup();
+  // In the chat it sits after the (empty) usage limit row and before the GitHub login row, which keeps the thread's key.
+  const LoginRow = (_: { threadId: string }) => null, client = new QueryClient(), count = () => screen.queryAllByRole("alert").length;
+  const ui = (threadId: string, usedBytes: number | null, paused = true) => (<QueryClientProvider client={client}>
+    {null}
+    {usedBytes !== null && <CloudDiskNotice chat={paused} threadId={threadId} disk={{ paused, reason: "disk_capacity", usedBytes, totalBytes: 33.7e9 }} />}
+    <LoginRow key={threadId} threadId={threadId} />
+  </QueryClientProvider>);
+  const view = render(ui("thr_1", 33.6e9));
+  for (let used = 1; used <= 5; used++) view.rerender(ui("thr_1", 33.6e9 + used));
+  expect(count()).toBe(1);
+  view.rerender(ui("thr_1", null)); // the disk recovered
+  expect(count()).toBe(0);
+
+  view.rerender(ui("thr_1", 28.3e9, false));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Dismiss" })); });
+  view.rerender(ui("thr_1", 28.4e9, false));
+  expect(count()).toBe(0);
+  view.rerender(ui("thr_2", 28.4e9, false));
+  expect(count()).toBe(1);
+});

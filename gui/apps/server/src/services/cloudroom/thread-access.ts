@@ -52,7 +52,7 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   if (!keys && !mac) return null;
   const why = keys ? `This sandbox has only the API keys picked for it${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox";
   const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
-  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
+  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents still work. Only child threads can use \`room-cli thread tell --parent\`. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
 
 /** A name in a key list that takes access away, like the website's `isMark` (web/lib/loop-secrets.ts): an outside
@@ -134,7 +134,7 @@ export const NARROWER_PARENT = "This thread can't move under that one: it lacks 
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).
  *  Like the website's (web/lib/mobile.ts). */
-export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents, its parent (`room-cli thread tell --parent`) and the other threads of its own Cloud environment still work.";
+export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents and the other threads of its own Cloud environment still work. Only child threads can use `room-cli thread tell --parent`.";
 export const UNCONFIRMED_ENVIRONMENT = "Cloudroom couldn't confirm which Cloud environment that thread is in, so it didn't reach it. Try again.";
 /** A tell to a Director chat the account replaced or archived (#5179). Like the website's (web/lib/mobile/tree.ts). */
 export const PAST_DIRECTOR = "Not delivered: that thread is a past Director chat, which no longer takes messages, and sending it again won't help. Say what it needed in your reply here instead; the user sees it.";

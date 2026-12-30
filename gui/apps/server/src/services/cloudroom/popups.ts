@@ -26,7 +26,9 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean; releases?: Releases };
+/** A warning a teammate wrote by hand: what the user sent, and why it isn't allowed (docs/scopes/banning-policy.md). */
+export type ManualWarning = { id: string; at: number; items: { message: string; reason: string }[] };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; manualWarning?: ManualWarning | null; directorTrial?: boolean; halfOff?: boolean; releases?: Releases };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -78,7 +80,9 @@ const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
 const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
 const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false), release_notes: releasesSchema });
+// Looser than the website's own limits, so it can change them without an app release.
+const manualWarningSchema = z.object({ id: z.string().max(80), at: z.string(), items: z.array(z.object({ message: z.string().max(1000), reason: z.string().max(300) })).min(1).max(10) }).nullable().catch(null).default(null);
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, manual_warning: manualWarningSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false), release_notes: releasesSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -99,13 +103,14 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   strike: value.strike ? { ...value.strike, at: Date.parse(value.strike.at) } : null,
   softStrike: value.soft_strike ? { ...value.soft_strike, at: Date.parse(value.soft_strike.at) } : null,
   localHandoff: value.local_handoff ? { ...value.local_handoff, at: Date.parse(value.local_handoff.at) } : null,
+  manualWarning: value.manual_warning ? { ...value.manual_warning, at: Date.parse(value.manual_warning.at) } : null,
   directorTrial: value.director_trial,
   halfOff: value.half_off,
   releases: value.release_notes,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false, release_notes: [] });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, manual_warning: null, director_trial: false, half_off: false, release_notes: [] });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -330,6 +335,16 @@ export async function confirmStrike(deps: AppDeps): Promise<boolean> {
   if (!account) return false;
   if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, strike: null, softStrike: null };
   return z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ strike: "seen" })).ok;
+}
+
+/** Saves "I understand" on a warning the team sent by hand. It shows again if the save fails. */
+export async function confirmManualWarning(deps: AppDeps, id: string): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ manual_warning: id }));
+  // Read the account again: another warning may be waiting.
+  if (ok && cache?.key === cacheKey(deps, account.userId)) cache = null;
+  return ok;
 }
 
 /** Saves dismissal of the Cloud-to-Local handoff band. */

@@ -11,7 +11,9 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; answer: string | null }[] };
+/** A warning a teammate wrote by hand after reviewing the account (docs/scopes/banning-policy.md). */
+export type ManualWarning = { id: string; items: { message: string; reason: string }[] };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; manualWarning?: ManualWarning | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; answer: string | null }[] };
 /** The card after an update: this account's own fixes, then what is new. Three rows in all. */
 export type ReleaseNotes = { version: string; fixed: string[]; lines: string[] };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
@@ -19,6 +21,7 @@ const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
 const STRIKE_PATH = "/api/v1/cloudroom/strike";
 const HANDOFF_PATH = "/api/v1/cloudroom/local-handoff";
+const MANUAL_WARNING_PATH = "/api/v1/cloudroom/manual-warning";
 const NOTES_PATH = "/api/v1/cloudroom/release-notes";
 // The website saves a strike a few seconds after the message that caused it.
 const STRIKE_CHECK_MS = 8_000;
@@ -196,6 +199,26 @@ export function useStrikeWarning() {
   return { strike, softStrike, confirm };
 }
 
+/** The team's own warning, riding on the shared pop-up query. `confirm` closes it at once and saves "I understand". */
+export function useManualWarning() {
+  const warning = usePopupState().data?.manualWarning ?? null;
+  const client = useQueryClient();
+  // A refresh already in flight can return the same warning before the answer is saved.
+  const [confirmed, setConfirmed] = useState<string | null>(null);
+  const id = warning?.id;
+  const confirm = useCallback(() => {
+    if (!id) return;
+    setConfirmed(id);
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, manualWarning: null });
+    void fetchWithAppSurface(MANUAL_WARNING_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) })
+      .then(async (response) => response.ok && (await response.json() as { ok?: boolean }).ok === true)
+      .catch(() => false)
+      // Not saved: the next pop-up check shows it again.
+      .then((saved) => { if (!saved) setConfirmed(null); });
+  }, [client, id]);
+  return { warning: id === confirmed ? null : warning, confirm };
+}
+
 /** Calm Cloud-to-Local handoff band (docs/scopes/uncensored.md), riding on the shared pop-up query. */
 export function useLocalHandoff() {
   const handoff = usePopupState().data?.localHandoff ?? null;
@@ -231,7 +254,7 @@ export function checkStrikeSoon(client: QueryClient) {
     strikeCheck = null;
     void fetchWithAppSurface(`${PATH}?fresh=1`).then(async (response) => {
       const fresh = response.ok ? await response.json() as State | null : null;
-      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null, softStrike: fresh.softStrike ?? null, localHandoff: fresh.localHandoff ?? null });
+      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null, softStrike: fresh.softStrike ?? null, localHandoff: fresh.localHandoff ?? null, manualWarning: fresh.manualWarning ?? null });
     }).catch(() => undefined);
   }, STRIKE_CHECK_MS);
 }

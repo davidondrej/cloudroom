@@ -10,10 +10,11 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import type { HostDaemonLogger } from "./logger.js";
 import type { ProtocolSelfUpdater } from "./protocol-self-update.js";
-import type { ServerClient } from "./server-client.js";
+import type { FetchFn, ServerClient } from "./server-client.js";
 import {
   createNodeWebSocketConstructor,
   type NodeWebSocketHeaders,
+  type WebSocketServerProof,
 } from "./websocket-constructor.js";
 
 const SOCKET_DEFAULTS = {
@@ -53,6 +54,7 @@ export type ReconnectingWebSocketConfig = {
   readonly minReconnectionDelay: number;
   readonly protocols?: string[];
   readonly reconnectionDelayGrowFactor: number;
+  readonly serverProof?: WebSocketServerProof;
 };
 
 export type CreateReconnectingWebSocket = (
@@ -112,6 +114,8 @@ export type ServerConnectionOptions = {
   readonly protocolSelfUpdater?: ProtocolSelfUpdater;
   readonly serverClient: ServerClient;
   readonly serverHeaders?: Record<string, string>;
+  /** Set only when the server shares this data folder: it must prove itself (createServerProofGate). */
+  readonly serverProofFetch?: FetchFn;
   readonly serverUrl: string;
   readonly setSession?: (session: HostDaemonSessionOpenResponse | null) => void;
   readonly startupTimeoutMs?: number;
@@ -121,7 +125,10 @@ export function createDefaultReconnectingWebSocket(
   urlProvider: () => Promise<string>,
   options: ReconnectingWebSocketConfig,
 ): ReconnectingWebSocketLike {
-  const ctor = createNodeWebSocketConstructor(options.headers);
+  const ctor = createNodeWebSocketConstructor(
+    options.headers,
+    options.serverProof,
+  );
   return new ReconnectingWebSocket(urlProvider, options.protocols ?? [], {
     WebSocket: ctor,
     connectionTimeout: options.connectionTimeout,

@@ -1,4 +1,4 @@
-// Finds the site behind a localhost page, for the browser's Publish button (docs/scopes/hosting-offering.md), or checks an
+// Finds the site behind a localhost page, for the browser's Deploy button (docs/scopes/hosting-offering.md), or checks an
 // HTML file the agent linked to (`INPUT.page`, #a-page-the-agent-made there).
 // publish-site.ts runs it where the project lives: on the user's computer (`host.run_script`) or in a Cloud sandbox
 // (`runOnVm`). Only in a Cloud sandbox (`INPUT.build`) does it run the project's build. On the user's computer it runs

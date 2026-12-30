@@ -76,7 +76,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmManualWarning, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { releaseNotes, saveReleaseNotesSeen } from "./release-notes.js";
 import { loopCard } from "./loop-card.js";
 import { quietNudge, quietNudgeOpened } from "./quiet-nudge.js";
@@ -410,8 +410,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
     return context.json({ ...answers, ...(hideEarlyFree ? { planLoops: null } : {}), releaseNotes: await releaseNotes(deps, releases ?? []), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
   });
-  // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
+  // "I understand" on the first-strike banner and on a warning from the team, and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
+  app.post("/api/v1/cloudroom/manual-warning", async (context) => {
+    const { id } = z.object({ id: z.string().min(1).max(80) }).strict().parse(await context.req.json());
+    return context.json({ ok: await confirmManualWarning(deps, id).catch(() => false) });
+  });
   app.post("/api/v1/cloudroom/local-handoff", async (context) => context.json({ ok: await confirmLocalHandoff(deps).catch(() => false) }));
   // The user closed "New in v222", or read it and moved on (docs/scopes/release-notes.md).
   app.post("/api/v1/cloudroom/release-notes", async (context) => {
@@ -1012,8 +1016,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ approved });
   });
   app.post("/api/v1/cloudroom/account/deepapi", async (context) => {
-    const input = z.object({ enabled: z.boolean().optional(), capPercent: z.number().int().min(0).max(100).optional() }).strict().parse(await context.req.json());
-    await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled, input.capPercent);
+    const input = z.object({ enabled: z.boolean().optional(), capPercent: z.number().int().min(0).max(100).optional(), replace: z.literal(true).optional() }).strict().parse(await context.req.json());
+    await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled, input.capPercent, input.replace);
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/vm/run", async (context) => {

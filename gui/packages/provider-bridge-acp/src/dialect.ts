@@ -671,6 +671,8 @@ function antigravityLimitError(reply: string): { resetsInMs: number | null } {
   };
 }
 
+const ANTIGRAVITY_CREDIT_NOTICE = "Your AI credits balance is too low to continue.";
+
 // A signed-out `agy acp` answers session/new with "Authentication required", so the picker offers `agy acp --login`.
 export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
@@ -685,6 +687,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   limitNotices: [
     "Individual quota reached",
     "Third-party quota reached",
+    ANTIGRAVITY_CREDIT_NOTICE,
     ANTIGRAVITY_VERIFY_NOTICE,
     ANTIGRAVITY_EXECUTOR_ERROR_PREFIX,
   ],
@@ -692,6 +695,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   // Only the notice alone is Google's check or executor failure: a reply that goes on after it streams as it comes.
   // Executor errors require the leading "⚠" just like Core's `antigravity::executor_error` and `endTurnError`.
   mayBeLimitNotice: (reply, raw) =>
+    (!reply.startsWith(ANTIGRAVITY_CREDIT_NOTICE) || reply.trim() === ANTIGRAVITY_CREDIT_NOTICE) &&
     (!reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE) &&
     (!reply.startsWith(ANTIGRAVITY_EXECUTOR_ERROR_PREFIX) ||
       (!reply.trim().includes("\n") && (raw === undefined || /^\s*⚠/u.test(raw)))),

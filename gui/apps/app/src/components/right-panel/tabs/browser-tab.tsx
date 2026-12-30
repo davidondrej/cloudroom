@@ -1127,7 +1127,7 @@ export function BrowserTabDeck({
   environmentId: string | null;
   canShowNativeBrowserView: boolean;
   canHandleBrowserCommands?: boolean;
-  /** Its thread is a real one, so its localhost pages get the Publish button. */
+  /** Its thread is a real one, so its localhost pages get the Deploy button. */
   canPublish?: boolean;
   onNativeFocus?: () => void;
   threadId: string;

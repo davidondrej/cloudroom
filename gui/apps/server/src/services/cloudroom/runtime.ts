@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { getHost } from "@cloudroom/db";
-import { cloudGitEnvironmentId, PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
+import { cloudGitEnvironmentId, DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
 import type { MoreDisk } from "@cloudroom/sdk";
 import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
@@ -218,6 +218,8 @@ export class CloudRuntime implements SyncHost {
     this.sandboxes.onSignedOut = (token) => void this.hooks.disconnectRefused?.(token).catch((error: unknown) => this.host.warn("The sign-out the website asked for was not saved", error));
     this.sandboxes.onRefunds = (refunds) => this.host.recordCreditRefunds(refunds);
     this.sandboxes.keySource = (thread) => keySourceOf(command(host.db, `first_${thread}`)?.input);
+    // The website never lets a teammate into the Director's hidden sandbox (web/lib/loop-secrets.ts `neverShared`).
+    this.sandboxes.lasting = (thread) => { const found = host.getThread(thread); return found?.originPluginId === DIRECTOR_PLUGIN_ID && found.visibility === "hidden" && found.parentThreadId === null; };
     this.sandboxes.skipLogins = async () => {
       const markers = await loginMarkers(host.deps);
       // Disconnect signed these CLIs out, so a login on this Mac now is a new sign-in (ADR 0327).
@@ -485,10 +487,10 @@ export class CloudRuntime implements SyncHost {
 
   /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
    *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
-   *  key and is in Default. */
-  async sandboxReach(threadId: string, saved?: Binding): Promise<SandboxReach | undefined> {
+   *  key and is in Default. `mac`: as `SandboxDirectory.sandboxReach`. */
+  async sandboxReach(threadId: string, saved?: Binding, mac = true): Promise<SandboxReach | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
-    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true };
+    return sandbox ? this.sandboxes.sandboxReach(sandbox, false, mac) : { keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */
@@ -509,15 +511,16 @@ export class CloudRuntime implements SyncHost {
       if (syncLogins && wakes()) await this.hooks.beforeWake?.();
       const wake = wakes();
       const thread = this.host.getThread(sandbox);
-      const project = this.sandboxProject(thread?.projectId), parent = thread?.parentThreadId ?? undefined;
+      const project = this.sandboxProject(thread?.projectId), parent = thread?.parentThreadId ?? undefined, pending = this.peek(sandbox)?.undo;
       // A sandbox archived while one of its threads is active comes back only for an Undo here whose restore didn't land.
       // Any other archive (its agent's, another computer's, one the list is still applying) wins, and the list brings it
-      // here (#2246).
+      // here (#2246). A wake sent while that restore was `pending` asks again once it lands: its refusal is out of date.
       const found = await this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId).catch(async (error: unknown) => {
         if (!(error instanceof CloudroomError && error.code === "sandbox_archived") || !coreInUse(this.host.db, SANDBOX_PREFIX + sandbox)) throw error;
         const undo = this.peek(sandbox)?.undo;
-        if (!undo || this.host.getThread(undo)?.archivedAt !== null) { this.sync.changed(); throw error; }
-        await this.hooks.restore?.(undo, true);
+        if (undo && this.host.getThread(undo)?.archivedAt === null) await this.hooks.restore?.(undo, true);
+        else if (!pending) { this.sync.changed(); throw error; }
+        this.sandboxes.retryNow(sandbox);
         return this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId);
       });
       if (!found) throw new SandboxAsleep();

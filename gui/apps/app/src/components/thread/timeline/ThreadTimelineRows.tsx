@@ -905,7 +905,7 @@ function findReply(
   return null;
 }
 
-/** What the Publish pill may go on, by reply: the localhost pages of the newest one that links to any (in a Cloud thread,
+/** What the Deploy pill may go on, by reply: the localhost pages of the newest one that links to any (in a Cloud thread,
  *  its sandbox's preview links), and the HTML files of the newest one that links to those. Newest first. */
 function findPages(
   rows: readonly ThreadTimelineViewRow[],

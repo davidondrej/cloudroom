@@ -491,6 +491,26 @@ class WindowsPathTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     preview.copy_command({'name': 'a.txt', 'to': bad_to})
 
+    def test_windows_preview_tools_run_without_a_console(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(preview, 'WINDOWS', True), \
+                mock.patch.object(preview, 'NO_WINDOW', 0x08000000), mock.patch.object(subprocess, 'run') as run:
+            folder = Path(root)
+            def keygen(*args, **kwargs):
+                (folder / 'id_ed25519').touch()
+                (folder / 'id_ed25519.pub').write_text('ssh-ed25519 test')
+            run.side_effect = keygen
+            self.assertEqual(preview.identity(folder), 'ssh-ed25519 test')
+            self.assertEqual(preview.identity(folder), 'ssh-ed25519 test')
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs.get('creationflags', 0), preview.NO_WINDOW)
+
+            run.side_effect = None
+            run.return_value.stdout = b'issuer=test'
+            with mock.patch.object(socket, 'create_connection'), mock.patch.object(preview.ssl, 'create_default_context'), \
+                    mock.patch.dict(preview.ISSUERS, clear=True):
+                self.assertEqual(preview.issuer('https://localhost'), 'direct issuer=test')
+            self.assertEqual(run.call_args.kwargs.get('creationflags', 0), preview.NO_WINDOW)
+
     def test_windows_job_env_strips_server_vars(self):
         env = preview.windows_job_env('echo hi', {
             'PATH': r'C:\Windows\System32',
@@ -965,7 +985,7 @@ class MacJobTests(unittest.TestCase):
                 answer = answers.pop(0)
                 if isinstance(answer, Exception):
                     raise answer
-                return answer
+                return answer() if callable(answer) else answer
             def core(key, sandbox=True):
                 return SimpleNamespace(url='http://core', headers={}, key=key, sandbox=sandbox, thread='thr_run',
                                        fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None,
@@ -1020,6 +1040,57 @@ class MacJobTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
             # A sandbox refused for its key list or Cloud environment never makes the Mac download a job's input.
             self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
+            # Security fix: a teammate's first message takes the sandbox's Mac access away mid-wake (web/lib/org-guests.ts),
+            # and its signal may never touch `woke`. An earlier yes then stands SCOPE_KEEP s from when it was asked, by both
+            # clocks, never longer.
+            yes, no = ({'secrets': None, 'environment': None, 'found': True, 'allow_mac': allow} for allow in (True, False))
+            moved = [0.0, 0.0]  # How far the monotonic and the wall clock went on.
+            def told_yes(name):
+                on, answers[:] = core(name), [yes]
+                self.assertIsNone(jobs.limited(on))
+                answers[:] = [no]  # The teammate typed.
+                return on
+            def late(answer):
+                def reply():
+                    moved[0] += preview.SCOPE_KEEP
+                    return answer
+                return reply
+            asked.clear()
+            with mock.patch.object(preview, 'control', control), mock.patch.object(preview.time, 'sleep', lambda _: None), \
+                    mock.patch.object(preview.time, 'monotonic', lambda real=time.monotonic: real() + moved[0]), \
+                    mock.patch.object(preview.time, 'time', lambda real=time.time: real() + moved[1]):
+                ran = told_yes('ran')
+                moved[0] += preview.SCOPE_KEEP - .5
+                self.assertIsNone(jobs.limited(ran))
+                moved[0] += .5
+                self.assertEqual(jobs.limited(ran), preview.NO_MAC_SCOPE)
+                # The Mac slept (only the wall clock went on), or its clock went back.
+                slept = told_yes('slept')
+                moved[1] += preview.SCOPE_KEEP
+                self.assertEqual(jobs.limited(slept), preview.NO_MAC_SCOPE)
+                back = told_yes('back')
+                moved[1] -= 1
+                self.assertEqual(jobs.limited(back), preview.NO_MAC_SCOPE)
+                # A moved `woke` asks again at once.
+                woke = told_yes('woke')
+                (folder / 'woke').touch()
+                self.assertEqual(jobs.limited(woke), preview.NO_MAC_SCOPE)
+                # A yes that comes SCOPE_KEEP s after it was asked is asked again, and refuses when each one is late. A
+                # refusal counts however late it came.
+                answers[:] = [late(yes), no]
+                self.assertEqual(jobs.limited(core('late')), preview.NO_MAC_SCOPE)
+                answers[:] = [late(yes)] * 3
+                self.assertEqual(jobs.limited(core('too late')), unconfirmed)
+                answers[:] = [late(no)]
+                self.assertEqual(jobs.limited(core('late no')), preview.NO_MAC_SCOPE)
+                # A loop's denial stands NO_MAC_CACHE s: Core tries again 2.2 s after the user lifts it (core/src/mac/mod.rs).
+                denied = told_yes('denied')
+                moved[0] += preview.SCOPE_KEEP
+                self.assertEqual(jobs.limited(denied), preview.NO_MAC_SCOPE)
+                answers[:] = [yes]
+                moved[0] += preview.NO_MAC_CACHE
+                self.assertIsNone(jobs.limited(denied))
+            self.assertEqual(len(asked), 17)
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):
         # Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs, input, and

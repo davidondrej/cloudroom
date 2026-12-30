@@ -16,17 +16,21 @@ vi.mock("node:child_process", async () => {
   const { promisify } = await import("node:util");
   Object.defineProperty(execFileMock, promisify.custom, {
     value: (file: string, args: readonly string[], options: object) =>
-      new Promise((resolve, reject) => {
-        execFileMock(
-          file,
-          args,
-          options,
-          (error: Error | null, stdout = "", stderr = "") => {
-            if (error) reject(error);
-            else resolve({ stdout, stderr });
-          },
-        );
-      }),
+      // Like Node's own, the promise has the `child`: the Git guard closes its input.
+      Object.assign(
+        new Promise((resolve, reject) => {
+          execFileMock(
+            file,
+            args,
+            options,
+            (error: Error | null, stdout = "", stderr = "") => {
+              if (error) reject(error);
+              else resolve({ stdout, stderr });
+            },
+          );
+        }),
+        { child: {} },
+      ),
   });
   return {
     ...actual,

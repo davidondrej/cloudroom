@@ -390,6 +390,7 @@ async function createAppFixture(
     closeMachineAuthProxy?: () => Promise<void>;
     createWebSocket?: CreateReconnectingWebSocket;
     exitProcess?: (code: number) => void;
+    serverProofFetch?: boolean;
   } = {},
 ): Promise<HostDaemonAppFixture> {
   const dataDir = await makeTempDir("bb-host-daemon-app-test-");
@@ -415,6 +416,9 @@ async function createAppFixture(
     ...(options.exitProcess ? { exitProcess: options.exitProcess } : {}),
     ...(options.closeMachineAuthProxy
       ? { closeMachineAuthProxy: options.closeMachineAuthProxy }
+      : {}),
+    ...(options.serverProofFetch
+      ? { serverProofFetch: fetchRecorder.fetchFn }
       : {}),
   });
 
@@ -902,6 +906,25 @@ describe("createHostDaemonApp", () => {
           source: "postEvents",
         },
         "Server reported inactive daemon session; reconnecting",
+      );
+    } finally {
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("makes the session's WebSocket prove the server when it shares the data folder (#4456)", async () => {
+    const createWebSocket = vi.fn(createOpeningWebSocket());
+    const { app, dataDir } = await createAppFixture(
+      {},
+      { createWebSocket, serverProofFetch: true },
+    );
+    try {
+      await app.connection.start();
+      expect(createWebSocket).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({
+          serverProof: { dataDir, serverUrl: "http://127.0.0.1:3334" },
+        }),
       );
     } finally {
       await app.daemon.shutdown("test", 0);

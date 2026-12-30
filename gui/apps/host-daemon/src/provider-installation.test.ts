@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { spawn as spawnPty } from "node-pty";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ProviderInstallationInProgressError,
@@ -10,6 +11,9 @@ import {
   type ProviderInstallationProcess,
   type ProviderInstallationProcessSpawner,
 } from "./provider-installation.js";
+
+vi.mock("./terminals/core-pty.js", () => ({ corePtyAdapter: () => null }));
+vi.mock("node-pty", { spy: true });
 
 vi.mock("@cloudroom/process-utils", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cloudroom/process-utils")>()),
@@ -127,6 +131,56 @@ describe("streamProviderInstallation", () => {
     firstProcess.close(0);
     await readEvents(first);
   });
+
+  it("releases the provider lock when kill throws on timeout or cancel", async () => {
+    const throwingProcess = () => {
+      const proc = fakeProcess();
+      proc.kill = vi.fn(() => {
+        throw new Error("kill failed");
+      });
+      return proc;
+    };
+
+    vi.useFakeTimers();
+    try {
+      const firstProc = throwingProcess();
+      const timedOut = streamProviderInstallation({
+        providerId: "kill-throws",
+        plan: { command: "one", args: [], displayCommand: "one" },
+        processSpawner: { spawn: () => firstProc },
+        timeoutMs: 1,
+      });
+      vi.advanceTimersByTime(1);
+      expect((await readEvents(timedOut)).at(-1)).toMatchObject({
+        type: "error",
+        message: "Provider installation timed out.",
+      });
+      expect(firstProc.kill).toHaveBeenCalledWith("SIGTERM");
+
+      const secondProc = throwingProcess();
+      const cancelled = streamProviderInstallation({
+        providerId: "kill-throws",
+        plan: { command: "two", args: [], displayCommand: "two" },
+        processSpawner: { spawn: () => secondProc },
+      });
+      await expect(cancelled.cancel()).resolves.toBeUndefined();
+      expect(secondProc.kill).toHaveBeenCalledWith("SIGTERM");
+
+      const thirdProc = fakeProcess();
+      const retried = streamProviderInstallation({
+        providerId: "kill-throws",
+        plan: { command: "three", args: [], displayCommand: "three" },
+        processSpawner: { spawn: () => thirdProc },
+      });
+      thirdProc.close(0);
+      expect((await readEvents(retried)).at(-1)).toMatchObject({
+        type: "completed",
+        success: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // A default Git for Windows install puts only git\cmd on PATH (#1251).
@@ -151,6 +205,34 @@ it("runs sh installers with Git's shell when Windows has no sh on PATH", async (
 });
 
 describe("streamProviderInstallation with node-pty", () => {
+  it.each(["win32", "linux"])("allows a retry after an installer times out on %s", async (platform) => {
+    const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const kill = vi.fn((signal?: string) => {
+      if (platform === "win32" && signal) throw new Error("Signals not supported on windows.");
+    });
+    const pty = { kill, onData: vi.fn(), onExit: vi.fn() };
+    const install = () => {
+      vi.mocked(spawnPty, { partial: true }).mockReturnValueOnce(pty);
+      return streamProviderInstallation({
+        providerId: "timeout-" + platform,
+        plan: { command: import.meta.filename, args: [], displayCommand: "install" },
+        timeoutMs: 1,
+      });
+    };
+    vi.useFakeTimers();
+    Object.defineProperty(process, "platform", { ...original, value: platform });
+    try {
+      const stream = install();
+      vi.advanceTimersByTime(1);
+      expect((await readEvents(stream)).at(-1)).toMatchObject({ type: "error", message: "Provider installation timed out." });
+      await install().cancel();
+      expect(kill.mock.calls).toEqual(platform === "win32" ? [[], []] : [["SIGTERM"], ["SIGTERM"]]);
+    } finally {
+      Object.defineProperty(process, "platform", original);
+      vi.useRealTimers();
+    }
+  });
+
   const tempDirs: string[] = [];
 
   afterEach(async () => {

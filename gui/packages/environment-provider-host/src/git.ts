@@ -79,6 +79,9 @@ export function gitSafetyArgs(hooks = false): string[] {
           "-c",
           // Git LFS on Windows reads `/dev/null` as a folder in the checkout and writes its hooks there (#4283).
           `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+          // A checkout, reset or restore would start a Git in each submodule, under the submodule's own config.
+          "-c",
+          "submodule.recurse=false",
           ...[
             "post-checkout",
             "post-commit",
@@ -128,6 +131,8 @@ const FIRST_WINS_KEYS: [RegExp, string[]][] = [
   [/^remote\..*\.(?:uploadpack|receivepack)$/su, ["protocol.file.allow=never"]],
   [/^gc\.recentobjectshook$/u, ["gc.auto=0", "maintenance.auto=false"]],
 ];
+/** Whether Git may read this URL, or one that starts with it, from this computer: no `host:` or `scheme:` in front. */
+const mayBeLocal = (url: string) => !/^(?!file:)[^/\\:]{2,}:/iu.test(url);
 /** What Git runs when these are unset; an empty value would run nothing and fail. */
 const UNSET_PROGRAMS = new Map([
   ["core.sshcommand", "ssh"],
@@ -154,6 +159,8 @@ interface RepoConfigSafety {
    * `core.unsetEnvVars` over the checkout's, which could make Git for Windows drop these settings for the Git it starts.
    */
   hookSettings: string;
+  /** Gives each local-path remote with an upload pack of the checkout's a transport Git doesn't have. */
+  packSettings: string;
   proxyOff: boolean;
   askPassOff: boolean;
   filtersOff: boolean;
@@ -165,6 +172,7 @@ interface RepoConfigSafety {
 const NO_SAFETY: RepoConfigSafety = {
   settings: "",
   hookSettings: "",
+  packSettings: "",
   proxyOff: false,
   askPassOff: false,
   filtersOff: false,
@@ -199,6 +207,9 @@ function withSafety(
   env: NodeJS.ProcessEnv,
   safety: RepoConfigSafety,
 ): { env: NodeJS.ProcessEnv; filtersOff: boolean; offFilters: string[]; requiredOff: string[] } {
+  // `file` in `GIT_ALLOW_PROTOCOL`, as when fetching a Cloud bundle, beats `protocol.file.allow=never`.
+  const allowsFile = env.GIT_ALLOW_PROTOCOL?.split(":").includes("file") === true;
+  const settings = [safety.settings, allowsFile ? safety.packSettings : ""].filter(Boolean);
   return {
     env: {
       ...env,
@@ -212,10 +223,10 @@ function withSafety(
       env.GIT_ASKPASS === undefined
         ? { GIT_ASKPASS: env.SSH_ASKPASS }
         : {}),
-      ...(safety.settings === ""
+      ...(settings.length === 0
         ? {}
         : {
-            GIT_CONFIG_PARAMETERS: [env.GIT_CONFIG_PARAMETERS, safety.settings]
+            GIT_CONFIG_PARAMETERS: [env.GIT_CONFIG_PARAMETERS, ...settings]
               .filter(Boolean)
               .join(" "),
           }),
@@ -387,6 +398,9 @@ export async function repoConfigSafety(
 
   const groups = new Map<string, { off: boolean; keep: string[] }>();
   const blocks = new Set<string>();
+  const packs = new Set<string>();
+  const remoteUrls = new Map<string, string[]>();
+  let rewritesToLocal = false;
   const hooks = new Set<string>();
   const home = env.HOME ?? homedir();
   // Stamped even when missing, as one that appears later can add hooks: the user's global and system files, and
@@ -478,6 +492,10 @@ export async function repoConfigSafety(
       hooks.add(`hook.${hook[1]}.enabled=false`);
       continue;
     }
+    const url = /^remote\.(.*)\.url$/su.exec(key);
+    if (url !== null) remoteUrls.set(url[1]!, [...(remoteUrls.get(url[1]!) ?? []), value]);
+    const rewrite = /^url\.(.*)\.insteadof$/su.exec(key);
+    if (rewrite !== null) rewritesToLocal ||= mayBeLocal(rewrite[1]!);
     if (!PROGRAM_KEY.test(key)) continue;
     // Every credential helper key feeds one list, and an empty one empties it.
     const name = key.startsWith("credential.") ? "credential.helper" : key;
@@ -490,14 +508,15 @@ export async function repoConfigSafety(
         group.keep.push(`${key}=${value}`);
         keepsCommandLine ||= file === undefined;
       }
-    } else if (firstWins !== undefined) {
-      for (const setting of firstWins[1]) blocks.add(setting);
     } else if (!nameable) {
       // No setting can name it.
       throw new WorkspaceError(
         "untrusted_git_config",
         `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
       );
+    } else if (firstWins !== undefined) {
+      for (const setting of firstWins[1]) blocks.add(setting);
+      if (key.endsWith(".uploadpack")) packs.add(key.slice("remote.".length, -".uploadpack".length));
     } else {
       group.off = true;
     }
@@ -550,6 +569,15 @@ export async function repoConfigSafety(
       ...settings.filter((setting) => setting.startsWith("core.unsetenvvars=")),
       ...hooks,
     ]),
+    packSettings: quote(
+      [...packs]
+        // Git fetches from the first URL, or the name when there is none; from Git 2.46 an empty one restarts the list.
+        .filter((name) => {
+          const urls = remoteUrls.get(name) ?? [""];
+          return rewritesToLocal || urls.includes("") || mayBeLocal(urls[0]!);
+        })
+        .map((name) => `remote.${name}.vcs=off`),
+    ),
     proxyOff,
     askPassOff,
     filtersOff,

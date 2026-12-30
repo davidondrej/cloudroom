@@ -883,7 +883,8 @@ def issuer(url):
             context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # Only to read who signed it, never to send data.
             with socket.create_connection(key, timeout=3) as raw, context.wrap_socket(raw, server_hostname=key[0]) as tls:
                 der = tls.getpeercert(binary_form=True)
-            out = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer'], input=der, capture_output=True, timeout=3).stdout
+            out = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer'],
+                                 input=der, capture_output=True, timeout=3, creationflags=NO_WINDOW).stdout
             ISSUERS[key] = 'direct ' + out.decode(errors='replace').strip()[:90] if out.strip() else 'issuer unknown'
     return ISSUERS[key]
 
@@ -1558,7 +1559,8 @@ def identity(folder):
     if not key.exists() and not public.exists():
         # Windows 10 and 11 include OpenSSH's ssh-keygen on PATH.
         try:
-            subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True, capture_output=True)
+            subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, capture_output=True, creationflags=NO_WINDOW)
         except FileNotFoundError:
             if not WINDOWS:
                 raise
@@ -2410,7 +2412,19 @@ NO_MAC_SCOPE = ("Mac access is turned off for this Cloud loop. Do not retry. "
                 'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
 LIMITED_SCOPE = ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
                  'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+# How many seconds after asking the website's answer on a sandbox stands (MacJobs.limited): a teammate typing in the
+# thread takes its Mac access away mid-wake, and the website waits as long before it delivers their first message
+# (`MAC_KEEP_MS` in web/lib/thread-metadata.ts). Change them together.
+SCOPE_KEEP = 5
+# A loop's denial stands less: the user's chat card can lift it mid-wake, and Core tries again 2.2 s after it
+# (core/src/mac/mod.rs).
 NO_MAC_CACHE = 2
+
+
+def standing(asked, keep):
+    """Whether an answer asked at `asked` (time.monotonic(), time.time()) still stands `keep` s on, by both clocks: the wall
+    clock goes on while the Mac sleeps, and time.monotonic() never goes back."""
+    return time.monotonic() - asked[0] < keep and 0 <= time.time() - asked[1] < keep
 
 
 def sandbox_scope(answer):
@@ -2446,8 +2460,8 @@ class MacJobs:
         # Ask first: one dialog at a time. "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no
         # thread), until the helper restarts or the access level changes.
         self.asking, self.trusted, self.level = threading.Lock(), set(), None
-        # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked once per wake (limited), one question at
-        # a time. The helper restarts with every app launch, so this stays small.
+        # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked again after SCOPE_KEEP s (NO_MAC_CACHE s for
+        # a loop's denial, limited), one question at a time. The helper restarts with every app launch, so this stays small.
         self.lists, self.checking = {}, threading.Lock()
         # Read-only commands carry this helper's mark, this run's (`boot`), and their own (read_only). `sandboxes` maps
         # each mark to end to the core whose stream keeps it (None: none), the name its processes must allow (marked), and
@@ -2542,9 +2556,9 @@ class MacJobs:
 
     def limited(self, core):
         """Why this sandbox may not use the Mac at all, or None (sandbox_scope). The website's row decides, never the
-        sandbox, whose agent has root. Every answer re-checks if `woke` moved: a teammate typing in the thread takes its
-        Mac access away mid-wake. Loop denials also after NO_MAC_CACHE s (thread-level grant). A failed check refuses and
-        asks again next job."""
+        sandbox, whose agent has root. A yes stands SCOPE_KEEP s from when it was asked, also one that came late, so a lost
+        signal never keeps it. A loop's denial stands NO_MAC_CACHE s, and a moved `woke` asks again at once. A failed
+        check refuses and asks again next job."""
         if not core.sandbox:
             return None
         def woke_mtime():
@@ -2556,9 +2570,8 @@ class MacJobs:
             entry = self.lists.get(core.key)
             if entry is None:
                 return None
-            value, at, woke = entry
-            denied = value in (NO_MAC_SCOPE, LIMITED_SCOPE)
-            if woke_mtime() != woke or denied and time.monotonic() - at >= NO_MAC_CACHE:
+            value, asked, woke = entry
+            if woke_mtime() != woke or not standing(asked, NO_MAC_CACHE if value in (NO_MAC_SCOPE, LIMITED_SCOPE) else SCOPE_KEEP):
                 return None
             return value
         for attempt in range(3):
@@ -2568,7 +2581,7 @@ class MacJobs:
                     limited = cached()
                     try:
                         if limited is None:
-                            woke = woke_mtime()
+                            woke, asked = woke_mtime(), (time.monotonic(), time.time())
                             account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
                             uuid.UUID(account)
                             if not token or not core.thread:
@@ -2576,8 +2589,13 @@ class MacJobs:
                             credential = base64.b64encode((account + ':' + token).encode()).decode()
                             answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
                                              'POST', {'Authorization': 'Basic ' + credential})
-                            limited = sandbox_scope(answer)
-                            self.lists[core.key] = (limited, time.monotonic(), woke)
+                            value = sandbox_scope(answer)
+                            self.lists[core.key] = (value, asked, woke)
+                            # A refusal counts however late it came. A yes that came too late, or while `woke` moved, may be
+                            # older than a change.
+                            limited = value or cached()
+                            if limited is None:
+                                raise TimeoutError('Sandbox scope answer too old')
                     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                         # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
                         # decides at once.
@@ -2983,9 +3001,9 @@ class MacJobs:
                         self.running[job['id']] = process
                         if sandboxed:
                             self.sandboxes[mark] = (core.key, None, process)
-                        stopped = job['id'] in self.cancelled
+                        stopped = job['id'] in self.cancelled or sandboxed and (self.stopping or core.key not in self.wanted)
                     self.lock.notify_all()
-            if stopped:  # The stop came while it started.
+            if stopped:  # A stop, or for a read-only command what end_unwanted and close end, came while it started.
                 self.cancel(job['id'])
             output = {'stdout': bytearray(), 'stderr': bytearray()}
             def read(name):

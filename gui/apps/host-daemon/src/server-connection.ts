@@ -606,7 +606,11 @@ export class ServerConnection {
         const sessionId =
           stagedSessionId ?? (await this.requestNewSession()).sessionId;
         stagedSessionId = null;
-        callerProofToken = await callerTokenFor(this.options.serverUrl);
+        const { serverProofFetch } = this.options;
+        callerProofToken = await callerTokenFor(
+          this.options.serverUrl,
+          serverProofFetch ? { fetch: serverProofFetch } : {},
+        );
         return this.buildWebSocketUrl(sessionId);
       },
       {
@@ -625,6 +629,12 @@ export class ServerConnection {
         }),
         maxRetries: Number.POSITIVE_INFINITY,
         protocols: buildHostDaemonWebSocketProtocols(),
+        ...(this.options.serverProofFetch && {
+          serverProof: {
+            dataDir: this.options.dataDir,
+            serverUrl: this.options.serverUrl,
+          },
+        }),
       },
     );
     this.socket = ws;

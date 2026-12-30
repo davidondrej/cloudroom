@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { atom } from "jotai";
 import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
 import { appToast } from "@/components/ui/app-toast";
 import { useStoringAccount, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
@@ -15,10 +16,12 @@ export const askToPublish = (name: string, { live, open }: { live?: string; open
 const SITES = ["cloudroom-hosted-sites"];
 /** The account's sites, from the website. */
 export const hostedSitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
-/** A site changed in the Share menu or in the browser's Publish card, so the other one reads it again. */
+/** A site changed in the Share menu or in the browser's Deploy card, so the other one reads it again. */
 export function refreshSites(client: QueryClient): void {
   for (const queryKey of [SITES, ["cloudroom-thread-site"], ["cloudroom-thread-publish"]]) void client.invalidateQueries({ queryKey });
 }
+/** The chat whose Deploy button puts the account's first site online, until the card that explains it closes. */
+export const firstSiteAtom = atom<string | null>(null);
 const threadSiteKey = (threadId: string) => ["cloudroom-thread-site", threadId];
 /** `publish` also updates a site that is online. */
 type SiteAction = "publish" | "public" | "private" | "delete";
@@ -53,7 +56,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
   const builtQuery = { queryKey: threadSiteKey(threadId), queryFn: ({ signal }: { signal: AbortSignal }) => sdk.cloudroom.threadSite(threadId, signal), staleTime: 5_000 };
   const built = useQuery({ ...builtQuery, enabled: canHost && open }).data;
   const sites = useQuery({ ...hostedSitesQuery, enabled: canHost && open && Boolean(built?.folder || built?.online.length) }).data;
-  // Until the website answers, the address this thread published to, so a site that is online never starts at Publish.
+  // Until the website answers, the address this thread published to, so a site that is online never starts at Deploy.
   const last = sites ? undefined : built?.online[0];
   const online: (Pick<HostedSite, "slug" | "url"> & Partial<HostedSite>) | undefined =
     built && sites ? findOnline(built.online, sites) : last ? { slug: last, url: `https://${last}.cloudroom.page` } : undefined;
@@ -93,7 +96,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
       else if (done) copy(done.url);
     },
     onError: (error, action) => {
-      if (!isOpen()) showMutationErrorToast({ error, fallbackMessage: `The site could not be ${action === "publish" ? "published" : action === "delete" ? "deleted" : "changed"}` });
+      if (!isOpen()) showMutationErrorToast({ error, fallbackMessage: `The site could not be ${action === "publish" ? "deployed" : action === "delete" ? "deleted" : "changed"}` });
     },
   });
 

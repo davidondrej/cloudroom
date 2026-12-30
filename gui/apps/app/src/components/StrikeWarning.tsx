@@ -15,13 +15,12 @@ import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingModal } from "@/hooks/useBrowserDimmingModal";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
-import { useLocalHandoff, usePopupSlot, useStrikeWarning, type LocalHandoff } from "@/lib/popups";
+import { useLocalHandoff, useManualWarning, usePopupSlot, useStrikeWarning, type LocalHandoff } from "@/lib/popups";
 import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { sdk } from "@/lib/net/sdk";
 import { getThreadDisplayTitle } from "@/lib/threads/threads";
-import { WarningBand, type BandRow } from "./WarningBand";
-
-const TERMS_URL = "https://www.cloudroom.dev/terms";
+import { ManualWarning } from "./ManualWarning";
+import { TERMS_URL, WarningBand, type BandRow } from "./WarningBand";
 
 // The Uncensored harness icon (gui/plugins/provider-uncensored/icons/uncensored.svg).
 const UncensoredIcon = () => (
@@ -164,16 +163,18 @@ function LocalHandoffBand({ handoff, dismiss }: { handoff: LocalHandoff; dismiss
 }
 
 // The strike warning banner and calm Cloud-to-Local handoff band (docs/scopes/uncensored.md): full-width band over a
-// blurred app. Priority: hard strike > soft-strike 3 warning > handoff band.
+// blurred app. Priority: a warning from the team > hard strike > soft-strike 3 warning > handoff band.
 export function StrikeWarning() {
   const { strike, softStrike, confirm } = useStrikeWarning();
   const { handoff, dismiss } = useLocalHandoff();
+  const manual = useManualWarning();
   const active = strike ?? softStrike;
   const isSoft = !strike && Boolean(softStrike);
-  const open = active !== null || handoff !== null;
+  const open = manual.warning !== null || active !== null || handoff !== null;
   // Takes the one pop-up slot so nothing else opens while it shows. It never waits for the slot itself.
   usePopupSlot("strike", open);
   useBrowserDimmingModal(open);
+  if (manual.warning) return <ManualWarning key={manual.warning.id} items={manual.warning.items} confirm={manual.confirm} />;
   if (!active) return handoff ? <LocalHandoffBand handoff={handoff} dismiss={dismiss} /> : null;
   const left = active.step ? Number(active.step.split(" of ")[1]) - Number.parseInt(active.step) : 1;
   return (

@@ -2,6 +2,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
@@ -20,6 +21,12 @@ const BENEFITS = [
   "Private to you. 60 credits per GB a month",
 ] as const;
 
+// The look of an unsent voice message (UnsentVoiceMessages.tsx).
+const ROW =
+  "py-2 pr-1 text-right text-xs text-balance text-muted-foreground";
+const ACTION =
+  "relative cursor-pointer font-medium text-foreground hover:underline before:absolute before:-inset-x-1 before:-inset-y-2 before:content-['']";
+
 export function AutoSaveUploadsCard({
   projectId,
   paths,
@@ -31,7 +38,15 @@ export function AutoSaveUploadsCard({
   const systemConfigQuery = useSystemConfig({ enabled: state?.kind === "offer" });
   const updateGeneralSettings = useUpdateGeneralSettings();
 
-  if (!state || state.kind === "saving" || state.kind === "saved") return null;
+  if (!state || state.kind === "saved") return null;
+
+  if (state.kind === "saving") {
+    return state.retrying ? (
+      <div role="status" className={ROW}>
+        <Shine active>Retrying…</Shine>
+      </div>
+    ) : null;
+  }
 
   if (state.kind === "offer") {
     const currentSettings = systemConfigQuery.data?.generalSettings;
@@ -100,26 +115,34 @@ export function AutoSaveUploadsCard({
     <div
       role="alert"
       data-autosave-uploads-status="error"
-      className="mt-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs text-muted-foreground"
+      className={ROW}
     >
-      <span>{text}</span>
+      <Icon
+        name="CloudOff"
+        className="mr-1.5 inline size-3.5 align-text-bottom"
+        aria-hidden
+      />
+      {text}
       {url ? (
         <button
           type="button"
-          className="cursor-pointer text-foreground underline underline-offset-2"
+          className={cn(ACTION, "ml-1.5")}
           onClick={() => void openUrlInExternalBrowser(url)}
         >
           Get credits
         </button>
       ) : null}
+      <span aria-hidden className="mx-1.5">
+        ·
+      </span>
       <button
         type="button"
-        className="cursor-pointer text-foreground underline underline-offset-2"
+        className={ACTION}
         onClick={() =>
           void runAttachmentCloudSave(state.signature, state.projectId, state.paths)
         }
       >
-        Try again
+        Retry
       </button>
     </div>
   );

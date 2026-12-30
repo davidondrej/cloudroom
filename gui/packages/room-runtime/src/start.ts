@@ -9,6 +9,7 @@ import {
   clearOwnRoomAppRuntimeFile,
   formatRoomAppRuntimeFilePath,
 } from "@cloudroom/config/app-runtime-file";
+import { SERVER_SHARES_DATA_DIR_ENV } from "@cloudroom/config/host-daemon";
 import { parseServerBindHost } from "@cloudroom/config/server";
 import { ROOM_LOOPBACK_HOST } from "@cloudroom/config/runtime";
 import {
@@ -99,11 +100,12 @@ export async function startServerProcess(args: {
   }
 }
 
-async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, processes: Processes): Promise<ManagedProcessRun> {
+export async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, processes: Processes): Promise<ManagedProcessRun> {
   const run = spawnManaged({
     processName: "daemon",
     entry: context.daemonEntry,
-    env: createDaemonEnv(context, env, context.serverUrl),
+    // Our own server, on our data folder: the daemon makes it prove itself before it sends the host key (#4456).
+    env: { ...createDaemonEnv(context, env, context.serverUrl), [SERVER_SHARES_DATA_DIR_ENV]: "1" },
     logDir: context.logDir,
   });
   const startedAt = Date.now();
