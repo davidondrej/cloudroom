@@ -536,7 +536,7 @@ function SkillsCard({ accountId }: { accountId: string }) {
     <Card
       icon="Brain"
       title="Skills"
-      description="Choose skills on this computer. These choices do not update your Cloudroom threads."
+      description="Choose skills on this computer. These choices do not update your linked cloud threads."
       action={
         all.length > 0 && (
           <div className="relative w-56 shrink-0">
@@ -560,7 +560,7 @@ function SkillsCard({ accountId }: { accountId: string }) {
         <>
           <p role="status" className="border-t border-border bg-surface-recessed/60 px-4 py-2.5 text-xs text-subtle-foreground">
             {devBlocked
-              ? "Dev build: Cloudroom production sync is blocked and these settings are read-only."
+              ? "Dev build: production cloud sync is blocked and these settings are read-only."
               : data.localOnly !== true
                 ? "This server may copy skills when saving, so choices are read-only until it is updated."
                 : "Cloud skill copying is paused. Choices are saved only on this computer."}

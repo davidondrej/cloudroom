@@ -667,22 +667,22 @@ export function registerSpawnCommand(
                 unknown && !cloudTarget && opts.requestId === undefined
                   ? await findSpawnedThread(sdk, projectId, id, () =>
                       console.error(
-                        `Cloudroom at ${getUrl()} has not confirmed the spawn (${reason}); its thread ${id} is still pending, so it is read until it starts, not spawned again. If this command stops, check it with: room-cli thread show ${id}`,
+                        `bapX at ${getUrl()} has not confirmed the spawn (${reason}); its thread ${id} is still pending, so it is read until it starts, not spawned again. If this command stops, check it with: bapx-cli thread show ${id}`,
                       ),
                     )
                   : null;
               if (made === "gone")
                 throw new Error(
-                  `Cloudroom at ${getUrl()} did not answer the spawn in time (${reason}), then removed thread ${id} before it started: a check refused it or its start stopped. It was not spawned again; re-run with --request-id ${requestId} to try again and see why, which can't make a duplicate.`,
+                  `bapX at ${getUrl()} did not answer the spawn in time (${reason}), then removed thread ${id} before it started: a check refused it or its start stopped. It was not spawned again; re-run with --request-id ${requestId} to try again and see why, which can't make a duplicate.`,
                 );
               if (made === "pending")
                 throw new CliExitError(
-                  `Cloudroom at ${getUrl()} did not answer the spawn in time (${reason}), and thread ${id} is still pending ${SPAWN_PENDING_WAIT_MS / 1000} seconds later, so it was not spawned again. Check its start with: room-cli thread show ${id}. If it never starts, re-run with --request-id ${requestId}: that gets this thread, never a duplicate.`,
+                  `bapX at ${getUrl()} did not answer the spawn in time (${reason}), and thread ${id} is still pending ${SPAWN_PENDING_WAIT_MS / 1000} seconds later, so it was not spawned again. Check its start with: bapx-cli thread show ${id}. If it never starts, re-run with --request-id ${requestId}: that gets this thread, never a duplicate.`,
                   1,
                 );
               if (made) {
                 console.error(
-                  `Cloudroom at ${getUrl()} did not answer the spawn in time (${reason}), but thread ${made.id} exists (${made.status}), so it was not spawned again. Check its start with: bapx-cli thread show ${made.id}`,
+                  `bapX at ${getUrl()} did not answer the spawn in time (${reason}), but thread ${made.id} exists (${made.status}), so it was not spawned again. Check its start with: bapx-cli thread show ${made.id}`,
                 );
                 thread = made;
                 break;
@@ -690,14 +690,14 @@ export function registerSpawnCommand(
               // Said at once: an agent's command timeout can stop this before the last attempt.
               if (unknown && !unconfirmed)
                 console.error(
-                  `Cloudroom at ${getUrl()} has not confirmed the spawn (${reason}); retrying. If this command stops, re-run it with --request-id ${requestId} to get the thread instead of a duplicate.`,
+                  `bapX at ${getUrl()} has not confirmed the spawn (${reason}); retrying. If this command stops, re-run it with --request-id ${requestId} to get the thread instead of a duplicate.`,
                 );
               unconfirmed ||= unknown;
               if (!unconfirmed) throw error;
               // The same request ID joins a slow create still running (a first clone, a waking machine).
               if (unknown && attempt < SPAWN_ATTEMPTS) continue;
               throw new Error(
-                `Cloudroom at ${getUrl()} did not confirm the spawn (${reason}). The thread may already exist: re-run with --request-id ${requestId} to get it instead of a duplicate.`,
+                `bapX at ${getUrl()} did not confirm the spawn (${reason}). The thread may already exist: re-run with --request-id ${requestId} to get it instead of a duplicate.`,
               );
             }
           }

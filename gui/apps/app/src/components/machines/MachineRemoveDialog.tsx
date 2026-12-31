@@ -27,7 +27,7 @@ export function machineRemoveLabel(host: Host): string {
 
 export function machineRemovalConsequences(host: Host): string {
   if (canForgetMachine(host)) {
-    return "Cloudroom can't reach it, so its files stay on it. Its environments remain as read-only history.";
+    return "bapX can't reach it, so its files stay on it. Its environments remain as read-only history.";
   }
   if (host.type === "ephemeral") {
     return "The compute and its saved snapshots are deleted. Its environments remain as read-only history.";

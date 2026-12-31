@@ -89,7 +89,7 @@ async function tryPluginCommandProxy(
     } else if (result.outcome === "invalid") {
       // Not "unknown command": the command may exist, but discovery failed (#1494).
       console.error(
-        `Cannot run bapx-cli ${candidate}: Cloudroom at ${getUrl()} ${result.detail}`,
+        `Cannot run bapx-cli ${candidate}: bapX at ${getUrl()} ${result.detail}`,
       );
     }
     return result.outcome === "ok" ? result.contributions : undefined;

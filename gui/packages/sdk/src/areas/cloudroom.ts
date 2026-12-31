@@ -19,8 +19,6 @@ export type CloudroomThreadStatus = { model: string; reasoning: string; error?: 
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };
-/** `room-cli usage`'s website answer (web/lib/data.ts usageAnswer). Null plan: billing is off; null credits: still counting. */
-export type CloudroomUsage = { plan: string | null; credits?: number | null; credits_limit?: number; extra_credits?: number; text?: string; history?: unknown };
 
 export interface CloudroomStatus {
   storage?: CloudroomStorage | null;
@@ -65,7 +63,7 @@ export interface CloudroomStatus {
   plan?: string | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
-  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
+  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
    *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
@@ -431,7 +429,6 @@ export interface CloudroomArea {
    *  words while its sandbox's server restarts or is full. */
   threadStatus(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadStatus | null>;
   /** `room-cli usage`: the account's Cloud Credits and, with a view (days, threads, or a thread ID), the last 7 days' `text`. */
-  usage(view?: string): Promise<CloudroomUsage>;
   /** One website read per thread a minute at most (the app server caches it). */
   threadCredits(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadCredits>;
   retryStart(threadId: string): Promise<void>;
@@ -601,7 +598,6 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     runOnVm: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/vm/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }>,
     logout: () => transport.readVoid(request("/logout", {})),
     threadStatus: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal })) as Promise<CloudroomThreadStatus | null>,
-    usage: (view) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/account/usage${view ? `?view=${encodeURIComponent(view)}` : ""}`)) as Promise<CloudroomUsage>,
     threadCredits: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/credits`, { signal })) as Promise<CloudroomThreadCredits>,
     threadWorkspace: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/workspace`, { signal })) as Promise<CloudroomThreadWorkspace | null>,
     teleport: (threadId, action = "start", choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...choice }) })) as Promise<TeleportProgress>,

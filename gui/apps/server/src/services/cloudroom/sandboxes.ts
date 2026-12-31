@@ -150,7 +150,7 @@ export type CloudCapacity = "paid" | "priority";
 /** The account's Cloud Credits in the rolling 30 days (ADR 0307), for the sidebar card; null credits while metering is stale. */
 /** Plan credits used this credit period, when they refill (ADR 20261108-142517; null from older websites), and credits
  *  left in live packs (ADR 0317): 0 from older websites. */
-export type PlanUsage = { plan: string; credits: number | null; creditsLimit: number; resetsAt: string | null; extraCredits: number; extraCreditsTotal: number; callEligible?: boolean;
+export type PlanUsage = { plan: string; credits: number | null; creditsLimit: number; resetsAt: string | null; extraCredits: number; extraCreditsTotal: number;
   /** Free's new Cloud threads left this month and in the rolling hour, null when uncapped or from older websites (scans fit in them, #2645). */
   threadsLeft?: number | null; threadsHourLeft?: number | null };
 /** A thread family burning credits fast, shown under its top thread in the sidebar (docs/scopes/credit-burn.md): credits
@@ -1507,7 +1507,7 @@ export class SandboxDirectory {
     this.usageRefresh = this.call({ action: "usage" }).then((value) => {
       // A website without credits (say, rolled back) shows no card rather than old units.
       const parsed = z.object({ plan: z.string(), credits: z.number().nullable(), credits_limit: z.number(), resets_at: z.string().nullable().catch(null),
-        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0), call_eligible: z.boolean().optional(), threads_left: z.number().nullable().catch(null), threads_hour_left: z.number().nullable().catch(null) }).safeParse(value);
+        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0), threads_left: z.number().nullable().catch(null), threads_hour_left: z.number().nullable().catch(null) }).safeParse(value);
       const recheck = z.object({ recheck_seconds: z.number().default(600) }).parse(value).recheck_seconds;
       // The website returns awake families above its low mark, and marks the hot ones. A line, once shown, stays
       // until its family drops below that mark, so it never blinks on and off. Older websites send none; `null` means
@@ -1518,8 +1518,7 @@ export class SandboxDirectory {
       if (parsed.success && parsed.data.plan === "free" && parsed.data.extra_credits > 0) this.liftFreeCap();
       this.usage = {
         value: parsed.success ? { plan: parsed.data.plan, credits: parsed.data.credits, creditsLimit: parsed.data.credits_limit, resetsAt: parsed.data.resets_at,
-          extraCredits: parsed.data.extra_credits, extraCreditsTotal: parsed.data.extra_credits_total, callEligible: parsed.data.call_eligible ?? parsed.data.plan !== "free",
-          threadsLeft: parsed.data.threads_left, threadsHourLeft: parsed.data.threads_hour_left } : null,
+          extraCredits: parsed.data.extra_credits, extraCreditsTotal: parsed.data.extra_credits_total, threadsLeft: parsed.data.threads_left, threadsHourLeft: parsed.data.threads_hour_left } : null,
         next: Date.now() + Math.max(recheck, 60) * 1000,
       };
     }, () => { this.usage = { value: this.usage?.value ?? null, next: Date.now() + RECHECK_MS }; }).finally(() => { this.usageRefresh = null; });
@@ -1553,11 +1552,6 @@ export class SandboxDirectory {
   /** When the account's credits were used, hour by hour (Settings → Analytics). Asked only while that page is open. */
   async usageWave(): Promise<unknown> {
     return z.object({ wave: z.unknown() }).parse(await this.call({ action: "usage_wave" })).wave ?? null;
-  }
-
-  /** `room-cli usage [--days | --threads | THREAD_ID]` on this computer: the website's answer, as Cloud threads get it. */
-  async usageView(view?: string): Promise<unknown> {
-    return this.call({ action: "usage_view", ...(view ? { view } : {}) });
   }
 
   /** One Cloud thread's billed credits and its sandbox's CPU per minute, for the purpose card. Asked when it opens. */

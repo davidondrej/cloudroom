@@ -32,22 +32,23 @@ function show(account: unknown, hidden = false) {
   render(<TooltipProvider><PlanCard /></TooltipProvider>);
 }
 
-it("labels linked-account expanded credits and billing as Cloudroom", () => {
+it("does not introduce upstream-branded billing labels to the existing linked-account meter", () => {
   show(linked);
-  expect(screen.getByRole("region", { name: "Cloudroom Free plan" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Cloudroom billing" })).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Free plan" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Get more credits" })).toBeTruthy();
 });
 
-it("keeps Cloudroom identity in the compact credit meter", () => {
+it("keeps existing compact meter labels instead of upstream branding", () => {
   show(linked, true);
-  expect(screen.getByRole("button", { name: /Cloudroom Free/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Open Cloudroom billing" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Free/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Upgrade" })).toBeTruthy();
 });
 
 it.each([{ account: null }, { signedOut: true }, { selfHosted: true }])(
-  "does not present Cloudroom credits on an unrelated connection: %j",
+  "does not present a stale linked-account meter on an unrelated connection: %j",
   (overrides) => {
     show({ ...linked, ...overrides });
-    expect(screen.queryByText(/Cloudroom Free/)).toBeNull();
+    expect(screen.queryByText(/Free plan/)).toBeNull();
+    expect(screen.queryByText(/Get more credits/)).toBeNull();
   },
 );

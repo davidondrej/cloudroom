@@ -95,7 +95,7 @@ async function reportMachineCleanup(
   ) {
     const forget =
       host.status === "disconnected"
-        ? `\nGone for good? Forget it with: room-cli machine forget ${hostId}`
+        ? `\nGone for good? Forget it with: bapx-cli machine forget ${hostId}`
         : "";
     throw new Error(
       `Machine ${hostId} cleanup failed: ${host.lifecycle.message ?? "unknown error"}\nRetry with: bapx-cli machine retry-cleanup ${hostId}${forget}`,
@@ -649,7 +649,7 @@ export function registerMachineCommands(
         if (
           !opts.yes &&
           !(await confirmDestructiveAction(
-            `Forget machine ${hostId}? Cloudroom can't reach it, so its files stay on it.`,
+            `Forget machine ${hostId}? bapX can't reach it, so its files stay on it.`,
           ))
         )
           return;

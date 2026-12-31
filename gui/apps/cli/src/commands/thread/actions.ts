@@ -977,7 +977,7 @@ async function describeFailedSend(
   if (error instanceof BbHttpError && error.status < 500) {
     // Its error ID finds the app log line that says which check refused it (#2755).
     const errorId = (error.body as { errorId?: unknown } | null)?.errorId;
-    if (typeof errorId === "string") error.message += ` (error ID ${errorId}, in the Cloudroom app's log)`;
+    if (typeof errorId === "string") error.message += ` (error ID ${errorId}, in the bapX app's log)`;
     return error;
   }
   const requestId = await retryId();
