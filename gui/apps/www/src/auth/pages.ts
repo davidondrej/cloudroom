@@ -115,6 +115,16 @@ export function accountPages(): Record<string, string> {
           </form>
           <p class="account-status" id="profile-status" role="status"></p>
           <button class="button button-secondary" id="profile-retry" type="button" hidden>Retry loading profile</button>
+          <section id="profile-draft-review" aria-label="Previous unsaved draft" hidden>
+            <h3>Previous draft</h3>
+            <p class="account-help">Compare this draft with the latest saved profile above. Restoring it does not save changes.</p>
+            <dl>
+              <dt>Organization name</dt><dd id="profile-draft-name"></dd>
+              <dt>Business description</dt><dd id="profile-draft-details"></dd>
+            </dl>
+            <button class="button button-secondary" id="profile-use-draft" type="button">Restore previous draft</button>
+            <button class="button button-secondary" id="profile-dismiss-draft" type="button">Dismiss draft</button>
+          </section>
         </section>
         <a href="https://docs.bapx.in/private-core/">Set up bapX Agents</a>
         <button class="button button-secondary" id="account-sign-out" type="button">Sign out</button>

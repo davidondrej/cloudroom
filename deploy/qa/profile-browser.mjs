@@ -195,8 +195,10 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       const initial = await api("/api/auth/business-profile", 200);
       assert.equal(initial.profile, null);
       const organization = "Synthetic profile A " + id;
-      await fill("organization-name", organization);
-      await fill("business-details", "First synthetic edit");
+      // Padding is valid after trimming, but would exceed the 2 KiB API
+      // request limit if sent verbatim.
+      await fill("organization-name", " ".repeat(2100) + organization + " ");
+      await fill("business-details", " ".repeat(2100) + "First synthetic edit ");
       await js(`
         const original=window.fetch;
         window.fetch=async (...args)=>{
@@ -221,6 +223,8 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await api("/api/auth/business-profile", 409, { ...mutation, businessDetails: "Stale mutation" });
       await api("/api/auth/business-profile", 409, { ...mutation, accountId: "wrong-account" });
       await api("/api/auth/business-profile", 422, { ...mutation, role: "operator" });
+      const controls = await api("/api/auth/business-profile", 400, { ...mutation, businessDetails: "Design\tprinting" });
+      assert.match(controls.message, /Replace tabs with spaces/);
       await fill("organization-name", "😀".repeat(100));
       await fill("business-details", "🪷".repeat(240));
       assert.ok(await js("return document.querySelector('#business-profile-form').checkValidity()"));
@@ -258,15 +262,41 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await waitText("profile-status", "Business profile saved.");
       assert.equal((await api("/api/auth/business-profile", 200)).revision, 3);
 
+      // A genuine concurrent revision makes the visible form stale. Recovery
+      // must show the latest saved profile and an explicitly restorable draft.
+      const concurrent = await api("/api/auth/business-profile", 200, {
+        accountId: initial.accountId, expectedRevision: 3, organizationName: organization,
+        businessDetails: "Concurrent synthetic edit",
+      });
+      assert.equal(concurrent.revision, 4);
+      await click("#business-profile-form button");
+      await until(() => js("return document.querySelector('#profile-retry')?.checkVisibility()"), "conflict retry");
+      assert.ok(await js("return !document.querySelector('#business-profile-form').checkVisibility() && document.querySelector('#business-details').value===''"));
+      await click("#profile-retry");
+      await until(() => js("return document.querySelector('#profile-draft-review')?.checkVisibility()"), "private conflict draft");
+      assert.equal(await js("return document.querySelector('#business-details').value"), "Concurrent synthetic edit");
+      assert.equal(await js("return document.querySelector('#profile-draft-details').textContent"), "Third synthetic edit");
+      await click("#profile-use-draft");
+      assert.equal(await js("return document.querySelector('#business-details').value"), "Third synthetic edit");
+      await click("#business-profile-form button");
+      await waitText("profile-status", "Business profile saved.");
+      assert.equal((await api("/api/auth/business-profile", 200)).revision, 5);
+
       // Hold an actual A profile GET. Switch the real session cookie to B
       // before delivering it, then verify the account auto-reloads without
       // showing A's private field in B's account.
       const intercept = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
         const originalFetch=window.fetch.bind(window);
+        let checkingReplacement=false;
         window.fetch=async (...args)=>{
           const response=await originalFetch(...args);
           if(args[0]==="/api/auth/business-profile" && !args[1]?.method){
             await new Promise(resolve=>{window.resumeProfileRead=resolve;});
+            checkingReplacement=true;
+          }
+          if(checkingReplacement && args[0]==="/api/auth/session"){
+            checkingReplacement=false;
+            await new Promise(resolve=>{window.resumeReplacementSession=resolve;});
           }
           return response;
         };
@@ -278,6 +308,9 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await api("/api/auth/sign-out", 204, {});
       await api("/api/auth/sign-in", 200, { identifier: memberB, password: memberPassword });
       await js("window.resumeProfileRead()");
+      await until(() => js("return typeof window.resumeReplacementSession==='function'"), "replacement identity pending");
+      assert.ok(await js("return !document.querySelector('#business-profile-form').checkVisibility() && document.querySelector('#organization-name').value==='' && document.querySelector('#business-details').value===''"));
+      await js("window.resumeReplacementSession()");
       await waitText("account-identifier", memberB);
       await until(() => js("return document.querySelector('#business-profile-form')?.checkVisibility()"), "B profile visible");
       assert.ok(await js("return document.querySelector('#organization-name').value==='' && document.querySelector('#business-details').value===''"));

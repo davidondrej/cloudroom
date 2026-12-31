@@ -25,14 +25,20 @@ impl Profile {
         let details = details.trim();
         if name.is_empty()
             || name.chars().count() > 100
-            || name.chars().any(char::is_control)
             || details.is_empty()
             || details.chars().count() > 240
-            || details.chars().any(|c| c.is_control() && c != '\n')
         {
             return Err(Failure(
                 StatusCode::BAD_REQUEST,
                 "Enter an organization name (up to 100 characters) and business description (up to 240 characters).",
+            ));
+        }
+        if name.chars().any(char::is_control)
+            || details.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return Err(Failure(
+                StatusCode::BAD_REQUEST,
+                "Replace tabs with spaces and remove other control characters. Only the business description may contain line breaks.",
             ));
         }
         Ok(Self {
@@ -280,6 +286,10 @@ mod tests {
         assert!(Profile::validated(&"😀".repeat(100), &"🪷".repeat(240)).is_ok());
         assert!(Profile::validated(&"😀".repeat(101), "Design").is_err());
         assert!(Profile::validated("Studio", &"🪷".repeat(241)).is_err());
+        assert_eq!(
+            Profile::validated("Studio", "Design\tprinting").unwrap_err().1,
+            "Replace tabs with spaces and remove other control characters. Only the business description may contain line breaks."
+        );
         for (name, detail) in [
             (" ", "Design"),
             ("Studio", "\n"),

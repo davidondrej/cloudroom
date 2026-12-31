@@ -3,6 +3,8 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
+Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
+
 - Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
 
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
@@ -15,9 +17,13 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 - Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.
 
+- Document the paid-only Smart, Pro, and Max Cloud offer and separately list
+  live web capabilities, staging evidence, and pending signup, hosting,
+  billing, and mail features.
+
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 
-- Let signed-in members save and update a private business profile after signup. Clear the form when the current member cannot be verified, support transient-read retries and Unicode scalar limits, and isolate simultaneous saves to each member.
+- Let invited members maintain a private business profile after signin. Verify session and revision before showing or saving profile data; recover from ambiguous saves with a fresh read and explicit same-member draft review.
 
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
 

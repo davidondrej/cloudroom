@@ -4,7 +4,7 @@ An invited member can enter an organization name and a short business descriptio
 
 ## Invitation and profile checks
 
-On December 10, the isolated candidate at `10659739da62d11f45e2e441318df41bdddaf243` passed the following checks using two disposable members and an operator. Each member used a fresh Ego browser profile, one at 1440×1000 and the other at 390×844. The second member shared the fixture server and account store with the first.
+On December 10, the isolated candidate at `10659739da62d11f45e2e441318df41bdddaf243` encountered a status assertion mismatch (400 versus actual 422). The corrected candidate `35fb62cfc210e92bad1ea0df4dc40f3804f11723`, as recorded in the [accepted PR evidence](https://github.com/getwinharris/agency/pull/193), passed the following checks using two disposable members and an operator. Each member used a fresh Ego browser profile, one at 1440×1000 and the other at 390×844. The second member shared the fixture server and account store with the first.
 
 | Action | Observed result |
 | --- | --- |
@@ -49,3 +49,27 @@ Independent review of `76a38982a353792f469beaf0a563aa72b9610bf8` reproduced a pr
 Visibility and page transitions now invalidate in-flight verifications. Focus, visible restoration and persisted pageshow request a fresh session. A superseded verification cannot populate or reveal fields; the identifier is obscured until the current verification succeeds. The exact corrected source and profile test suite passed all 13 cases in Node 24, including the original 10 cases and three new race cases. The fixture is synthetic and browser-like; it is not a Chromium or production acceptance test. Reconciled the separate #215 launch-date changes with main without changing signup or checkout gates. No customer data or production settings were touched.
 
 A separate follow-up regression on `eae0dc01db8b62e4da60f24d8f910def45a5cc9d` showed that an otherwise correct same-member focus check could supersede a committed save's receipt, leaving the previous revision available for another edit. A lost response after storage has the same recovery risk. Both cases now require a fresh profile read through the existing retry control before another write. The two additional synthetic cases passed with the original 13 (15/15 total); no browser or production acceptance is claimed.
+
+### Actual disposable Chrome acceptance and follow-up review
+
+The isolated branch source `6c2fbc79cd4fe83264d182464d450ea3c965ea3f` passed
+[Public web browser job 164109233416](https://github.com/getwinharris/agency/actions/runs/53001693601/job/164109233416)
+with Chrome and ChromeDriver 158.0.8127.88. The disposable image
+`sha256:6311e372ba39ccbd7efd3e14d023edc32f812ad4bcffebe8b2c45c328ad95e7e`
+served tested PR merge revision `06a1f27116901adefa4c60bbd4ce0618309bc1fc`.
+Both 1440×1000 and 390×844 profile journeys passed, including input disabling
+during a delayed save. This was not production acceptance.
+
+Two further independent RED cases showed that whitespace-padded valid fields
+could exceed the 2 KiB body limit and that an unsuperseded ambiguous save
+could leave a stale revision available. The candidate now submits trimmed
+values, gives a specific message for disallowed control characters, and
+requires a freshly verified profile read for a lost/5xx/conflicting save
+before another mutation. A same-member draft is available only for explicit
+review after that read and is never auto-applied or persisted in the browser.
+Definitive 400/429 rejections leave editable fields intact. The strengthened
+late-profile test checks empty hidden fields before the replacement session
+response completes, then invalidation. The exact updated Node 24 profile
+suite passed 22/22; new real Chrome and Core checks remain required. Reconciled
+the separate paid-only documentation merge with current main; no launch
+dates, entitlement, account signup gate or production data changed.

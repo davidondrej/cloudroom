@@ -73,18 +73,29 @@ function assertScrubbed(h) {
   assert.equal(h.element("business-profile-form").hidden, true);
   assert.equal(h.element("organization-name").value, "");
   assert.equal(h.element("business-details").value, "");
+  assert.equal(h.element("profile-draft-review").hidden, true);
+  assert.equal(h.element("profile-draft-name").textContent, "");
+  assert.equal(h.element("profile-draft-details").textContent, "");
 }
 
-test("a late profile response cannot populate the previous member's form after a session switch", async () => {
-  let resolveProfile;
+test("a late profile response cannot populate the previous member's form before or after replacement-session verification", async () => {
+  let resolveProfile, resolveReplacement, sessionReads = 0;
   const delayed = new Promise(resolve => { resolveProfile = resolve; });
-  const h = harness({ handle: (endpoint) => endpoint === "business-profile" ? delayed : undefined });
+  const replacement = new Promise(resolve => { resolveReplacement = resolve; });
+  const h = harness({ handle: (endpoint) => {
+    if (endpoint === "business-profile") return delayed;
+    if (endpoint === "session" && ++sessionReads === 2) return replacement;
+  }});
   await flush();
   assert.deepEqual(h.requests.map(r => r.endpoint), ["session", "business-profile"]);
   h.state.user = "B";
   resolveProfile(response(200, { accountId: "A", revision: 1, profile: privateProfile }));
   await flush();
   assert.equal(h.requests.at(-1).endpoint, "session");
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, []);
+  resolveReplacement(response(200, { id: "B", role: "member", identifier: "B" }));
+  await flush();
   assert.deepEqual(h.navigation, ["reload"]);
   assertScrubbed(h);
   assert.equal(h.element("account-details").hidden, true);
@@ -396,4 +407,114 @@ test("a superseded verification after a lost save response also forces profile r
   await flush();
   assert.equal(h.element("business-profile-form").hidden, false);
   assert.equal(h.element("business-details").value, "Stored despite lost response");
+});
+
+test("long raw padding is trimmed before the bounded profile POST", async () => {
+  const h = harness();
+  await flush();
+  h.element("organization-name").value = " ".repeat(2100) + "Studio ";
+  h.element("business-details").value = " ".repeat(2100) + "Design ";
+  await h.element("business-profile-form").emit("submit");
+  const post = h.requests.filter(request => request.method === "POST").at(-1);
+  assert.equal(post.body.organizationName, "Studio");
+  assert.equal(post.body.businessDetails, "Design");
+  assert.ok(Buffer.byteLength(JSON.stringify(post.body)) <= 2048);
+});
+
+for (const status of [undefined, 503]) test(
+  "a committed save with an ambiguous response requires a fresh read before another mutation: " + status,
+  async () => {
+    let written = false;
+    const h = harness({ handle(endpoint, options, state) {
+      if (endpoint === "business-profile" && options.method === "POST" && !written) {
+        written = true;
+        const input = JSON.parse(options.body);
+        state.profile = { organizationName: input.organizationName, businessDetails: input.businessDetails };
+        state.revision++;
+        return status ? response(status, { message: "Could not confirm save." }) : Promise.reject(new Error("Lost response after storage"));
+      }
+    }});
+    await flush();
+    h.element("business-details").value = "Persisted A";
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.state.revision, 2);
+    assertScrubbed(h);
+    assert.equal(h.element("profile-retry").hidden, false);
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.requests.filter(request => request.method === "POST").length, 1);
+    h.element("profile-retry").emit("click");
+    await flush();
+    assert.equal(h.element("business-details").value, "Persisted A");
+    assert.equal(h.element("profile-draft-review").hidden, true);
+    h.element("business-details").value = "New edit";
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.requests.filter(request => request.method === "POST").at(-1).body.expectedRevision, 2);
+  }
+);
+
+test("a conflict exposes the latest saved profile and preserves the private draft for explicit review", async () => {
+  let conflicted = false;
+  const h = harness({ handle(endpoint, options, state) {
+    if (endpoint === "business-profile" && options.method === "POST" && !conflicted) {
+      conflicted = true;
+      state.profile = { organizationName: "Current A", businessDetails: "Concurrent edit" };
+      state.revision = 2;
+      return response(409, { message: "Your profile changed." });
+    }
+  }});
+  await flush();
+  h.element("organization-name").value = "Draft A";
+  h.element("business-details").value = "Unapplied edit";
+  await h.element("business-profile-form").emit("submit");
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("organization-name").value, "Current A");
+  assert.equal(h.element("business-details").value, "Concurrent edit");
+  assert.equal(h.element("profile-draft-review").hidden, false);
+  assert.equal(h.element("profile-draft-name").textContent, "Draft A");
+  assert.equal(h.element("profile-draft-details").textContent, "Unapplied edit");
+  h.listeners.get("focus")();
+  assert.equal(h.element("profile-draft-review").hidden, true);
+  assert.equal(h.element("profile-draft-details").textContent, "");
+  await flush();
+  assert.equal(h.element("profile-draft-review").hidden, false);
+  h.element("profile-use-draft").emit("click");
+  assert.equal(h.element("business-details").value, "Unapplied edit");
+  assert.equal(h.element("profile-draft-review").hidden, true);
+  assert.equal(h.requests.filter(request => request.method === "POST").length, 1);
+  await h.element("business-profile-form").emit("submit");
+  assert.equal(h.requests.filter(request => request.method === "POST").at(-1).body.expectedRevision, 2);
+  assert.equal(h.state.profile.businessDetails, "Unapplied edit");
+});
+
+test("a pending conflict draft is cleared on an account change and never exposed to another member", async () => {
+  const h = harness({ handle(endpoint, options, state) {
+    if (endpoint === "business-profile" && options.method === "POST") return response(409, { message: "Your profile changed." });
+  }});
+  await flush();
+  h.element("business-details").value = "Private A conflict draft";
+  await h.element("business-profile-form").emit("submit");
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("profile-draft-review").hidden, false);
+  h.state.user = "B";
+  h.listeners.get("focus")();
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+});
+
+for (const status of [400,429]) test("definitive save rejection remains editable: " + status, async () => {
+  const h=harness({handle(endpoint,options) {
+    if (endpoint === "business-profile" && options.method === "POST") return response(status, {message:"Definitive rejection"});
+  }});
+  await flush();
+  h.element("business-details").value = "Current unsaved edit";
+  await h.element("business-profile-form").emit("submit");
+  assert.equal(h.element("business-profile-form").hidden,false);
+  assert.equal(h.element("business-details").disabled,false);
+  assert.equal(h.element("business-details").value,"Current unsaved edit");
+  assert.equal(h.element("profile-retry").hidden,true);
 });

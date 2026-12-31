@@ -274,7 +274,15 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   const name = byId("organization-name");
   const details = byId("business-details");
   const retry = byId("profile-retry");
+  const draftReview = byId("profile-draft-review");
+  const draftName = byId("profile-draft-name");
+  const draftDetails = byId("profile-draft-details");
+  const applyDraft = byId("profile-use-draft");
+  const dismissDraft = byId("profile-dismiss-draft");
   const save = form.querySelector("button");
+  // A locally held draft is shown only after a fresh same-member profile read.
+  // It is never stored in browser persistence, sent elsewhere or auto-applied.
+  let pendingDraft = null;
   let revision = null;
   let loaded = false;
   let working = false;
@@ -289,10 +297,16 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
     retry.hidden = isInvalidated() || loaded || working;
     retry.disabled = working || isInvalidated();
     save.disabled = name.disabled = details.disabled = working || !loaded || isInvalidated();
+    const showDraft = !form.hidden && !working && Boolean(pendingDraft);
+    draftReview.hidden = !showDraft;
+    applyDraft.disabled = dismissDraft.disabled = !showDraft;
+    draftName.textContent = showDraft ? pendingDraft.organizationName : "";
+    draftDetails.textContent = showDraft ? pendingDraft.businessDetails : "";
   }
-  function clearProfile() {
+  function clearProfile(preserveDraft = false) {
     // Clear, rather than just hide, values when identity cannot be established.
     generation++;
+    if (!preserveDraft) pendingDraft = null;
     loaded = false;
     revision = null;
     name.value = details.value = "";
@@ -343,10 +357,13 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
     obscured = false;
     return true;
   }
-  function requireReloadAfterUnconfirmedSave(attempt) {
+  function requireReloadAfterUnconfirmedSave(attempt, submitted = null, error = null) {
     if (isInvalidated() || generation !== attempt) return;
-    clearProfile();
-    feedback.textContent = "Could not confirm the save. Reload your profile before trying again.";
+    pendingDraft = submitted;
+    clearProfile(true);
+    feedback.textContent = error?.status === 409
+      ? "Your profile changed. Reload to review the latest version before saving."
+      : "Could not confirm the save. Reload your profile before trying again.";
     feedback.classList.toggle("account-error", true);
   }
   function populate(profile) {
@@ -369,7 +386,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   async function load() {
     if (working || isInvalidated()) return;
     working = true;
-    clearProfile();
+    clearProfile(true);
     const attempt = generation;
     feedback.textContent = "";
     feedback.classList.toggle("account-error", false);
@@ -384,6 +401,8 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       if (!verifiedNow(verified) || generation !== attempt) return;
       revision = current.revision;
       populate(current.profile);
+      if (pendingDraft && current.profile?.organizationName === pendingDraft.organizationName
+        && current.profile?.businessDetails === pendingDraft.businessDetails) pendingDraft = null;
       loaded = true;
       revealVerified(verified);
     } catch (error) {
@@ -398,6 +417,21 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
 
   section.hidden = false;
   retry.addEventListener("click", () => void load());
+  applyDraft.addEventListener("click", () => {
+    if (!pendingDraft || !loaded || working || obscured || isInvalidated()) return;
+    name.value = pendingDraft.organizationName;
+    details.value = pendingDraft.businessDetails;
+    pendingDraft = null;
+    validateText();
+    feedback.textContent = "Previous draft restored. Review it before saving.";
+    feedback.classList.toggle("account-error", false);
+    syncForm();
+  });
+  dismissDraft.addEventListener("click", () => {
+    if (!loaded || working || obscured || isInvalidated()) return;
+    pendingDraft = null;
+    syncForm();
+  });
   name.addEventListener("input", validateText);
   details.addEventListener("input", validateText);
   form.addEventListener("submit", async (event) => {
@@ -410,10 +444,11 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
     working = true;
     syncForm();
     const attempt = generation;
+    const submitted = { organizationName: name.value.trim(), businessDetails: details.value.trim() };
     feedback.textContent = "";
     try {
       const saved = await request("business-profile", {
-        accountId, expectedRevision: revision, organizationName: name.value, businessDetails: details.value,
+        accountId, expectedRevision: revision, ...submitted,
       });
       obscure();
       const verified = await sameSession(true);
@@ -422,6 +457,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
         return;
       }
       revision = saved.revision;
+      pendingDraft = null;
       populate(saved.profile);
       revealVerified(verified);
       const uncertain = saved.state === "durabilityUnconfirmed";
@@ -432,8 +468,15 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       obscure();
       const verified = await sameSession(true);
       if (verifiedNow(verified) && generation === attempt) {
-        revealVerified(verified);
-        showError(error);
+        if (error.status === 409 || !Number.isInteger(error.status) || error.status >= 500) {
+          // A conflict or ambiguous response may mean the revision changed.
+          // Retain only this verified member's submitted draft, privately,
+          // and require a fresh read before allowing another POST.
+          requireReloadAfterUnconfirmedSave(attempt, submitted, error);
+        } else {
+          revealVerified(verified);
+          showError(error);
+        }
       } else {
         requireReloadAfterUnconfirmedSave(attempt);
       }
@@ -482,6 +525,9 @@ async function showAccount() {
     byId("organization-name").value = "";
     byId("business-details").value = "";
     byId("profile-heading").textContent = "Set up your business profile";
+    byId("profile-draft-name").textContent = "";
+    byId("profile-draft-details").textContent = "";
+    byId("profile-draft-review").hidden = true;
     byId("business-profile").hidden = true;
     byId("business-profile-form").hidden = true;
     byId("account-details").hidden = true;
