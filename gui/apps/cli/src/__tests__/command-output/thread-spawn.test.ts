@@ -1264,6 +1264,47 @@ describe("room-cli thread spawn command output", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it.each(["claude-code", "acp-antigravity"])(
+    "room-cli forwards the selected model and branch for a linked Cloud %s child",
+    async (providerId) => {
+      vi.stubEnv("ROOM_THREAD_ID", "thr_parent");
+      const model = "claude-opus-5-5";
+      const callerDefaults = vi.fn(async () => ({ model: `${model}[1m]` }));
+      const post = vi.fn(async () =>
+        fixtures.makeThread({
+          id: "thr_child",
+          projectId: "proj-1",
+          parentThreadId: "thr_parent",
+          providerId,
+        }),
+      );
+      stubServerApi({
+        "v1.threads.:id.default-execution-options.$get": callerDefaults,
+        "v1.threads.$post": post,
+      });
+
+      await runCommand(
+        [
+          "thread", "spawn", "--project", "proj-1", "--machine", "cloud",
+          "--parent-self", "--provider", providerId, "--model", model,
+          "--base-branch", "feature/child-check", "--prompt", "Read the test marker",
+        ],
+        register,
+      );
+
+      expect(post).toHaveBeenCalledWith({
+        json: expect.objectContaining({
+          executionTarget: "cloud",
+          baseBranch: "feature/child-check",
+          parentThreadId: "thr_parent",
+          providerId,
+          model,
+        }),
+      });
+      expect(callerDefaults).not.toHaveBeenCalled();
+    },
+  );
+
   describe("--environment-provider", () => {
     const providers = [
       {
