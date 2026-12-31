@@ -305,8 +305,8 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   }
   async function sameSession(fresh = false) {
     if (isInvalidated()) return false;
-    // Focus and timer checks may share active work. A profile response needs
-    // a new session read *after* it arrives, never an earlier in-flight read.
+    // Only passive polling may share a read. A focus/restore or profile
+    // response needs a session read sent after that event.
     if (verification && !fresh) return verification;
     const version = ++verificationVersion;
     verification = (async () => {
@@ -318,8 +318,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
           return false;
         }
         byId("account-identifier").textContent = latest.identifier;
-        if (!document.hidden && !pageAway) obscured = false;
-        return true;
+        return version;
       } catch (error) {
         if (isInvalidated() || version !== verificationVersion) return false;
         if (error.status === 401) {
@@ -335,6 +334,14 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       }
     })();
     return verification;
+  }
+  function verifiedNow(version) {
+    return version !== false && version === verificationVersion && !isInvalidated();
+  }
+  function revealVerified(version) {
+    if (!verifiedNow(version) || document.hidden || pageAway) return false;
+    obscured = false;
+    return true;
   }
   function populate(profile) {
     name.value = profile?.organizationName ?? "";
@@ -367,14 +374,16 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
         invalidateAccount();
         return;
       }
-      if (!await sameSession(true) || generation !== attempt || isInvalidated()) return;
+      const verified = await sameSession(true);
+      if (!verifiedNow(verified) || generation !== attempt) return;
       revision = current.revision;
       populate(current.profile);
       loaded = true;
-      if (!document.hidden && !pageAway) obscured = false;
+      revealVerified(verified);
     } catch (error) {
       // A storage error does not establish that the account is still ours.
-      if (await sameSession(true) && generation === attempt && !isInvalidated()) showError(error);
+      const verified = await sameSession(true);
+      if (verifiedNow(verified) && generation === attempt) showError(error);
     } finally {
       working = false;
       syncForm();
@@ -401,43 +410,53 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
         accountId, expectedRevision: revision, organizationName: name.value, businessDetails: details.value,
       });
       obscure();
-      if (!await sameSession(true) || generation !== attempt || isInvalidated()) return;
+      const verified = await sameSession(true);
+      if (!verifiedNow(verified) || generation !== attempt) return;
       revision = saved.revision;
       populate(saved.profile);
+      revealVerified(verified);
       const uncertain = saved.state === "durabilityUnconfirmed";
       feedback.classList.toggle("account-error", uncertain);
       if (uncertain) feedback.textContent = "Changes are visible, but durable storage could not be confirmed. Reload to verify.";
       else feedback.textContent = saved.state === "unchanged" ? "Business profile is up to date." : "Business profile saved.";
     } catch (error) {
       obscure();
-      if (await sameSession(true) && generation === attempt && !isInvalidated()) showError(error);
+      const verified = await sameSession(true);
+      if (verifiedNow(verified) && generation === attempt) {
+        revealVerified(verified);
+        showError(error);
+      }
     } finally {
       working = false;
       syncForm();
     }
   });
 
-  async function checkVisibleSession() {
+  async function checkVisibleSession(fresh = false) {
     if (document.hidden || pageAway || isInvalidated()) return;
-    if (!await sameSession() || isInvalidated() || document.hidden || pageAway) return;
-    obscured = false;
-    syncForm();
+    const verified = await sameSession(fresh);
+    if (revealVerified(verified)) syncForm();
   }
   function obscure() {
+    // Invalidate any read started before this visibility boundary. Existing
+    // waiters may complete, but cannot restore private values or visibility.
+    verificationVersion++;
+    verification = undefined;
     obscured = true;
+    byId("account-identifier").textContent = "";
     syncForm();
   }
   // Storage notifications can be blocked. BroadcastChannel handles that case
   // immediately, and these checks also work if both channels are unavailable.
-  addEventListener("focus", () => { obscure(); void checkVisibleSession(); });
+  addEventListener("focus", () => { obscure(); void checkVisibleSession(true); });
   document.addEventListener("visibilitychange", () => {
     obscure();
-    if (!document.hidden) void checkVisibleSession();
+    if (!document.hidden) void checkVisibleSession(true);
   });
   addEventListener("pagehide", () => { pageAway = true; obscure(); });
   addEventListener("pageshow", (event) => {
     pageAway = false;
-    if (event.persisted) { obscure(); void checkVisibleSession(); }
+    if (event.persisted) { obscure(); void checkVisibleSession(true); }
   });
   setInterval(() => void checkVisibleSession(), 15_000);
   void load();

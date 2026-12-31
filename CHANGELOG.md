@@ -3,6 +3,8 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
+- Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
+
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
 
 - Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.

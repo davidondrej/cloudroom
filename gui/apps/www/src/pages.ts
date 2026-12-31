@@ -182,7 +182,7 @@ export function publicPages() {
 <main id="main" class="shell download-page">
   <header class="download-intro">
     <h1>bapX pricing</h1>
-    <p>Compare monthly Cloud plans for hosting, workspace storage and business email. Public launch is planned for 1 January 2027 (IST). Allowances are proposed and checkout is closed.</p>
+    <p>Compare monthly Cloud plans for hosting, workspace storage and business email. Public launch is planned for 5 February 2027 (IST). Allowances are proposed and checkout is closed.</p>
   </header>
   <section class="download-grid" aria-label="bapX plans">
     <article class="download-card">

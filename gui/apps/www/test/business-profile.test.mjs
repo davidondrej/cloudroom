@@ -266,3 +266,78 @@ test("a profile save never reuses a session check sent before the profile respon
   assertScrubbed(h);
   assert.equal(h.element("account-identifier").textContent, "");
 });
+
+test("identity switch while old polling check pending cannot re-show on fresh focus", async () => {
+  let reads = 0, finish;
+  const stale = new Promise(resolve => { finish = resolve; });
+  const h = harness({ handle(endpoint) {
+    if (endpoint === "session" && ++reads === 3) return stale;
+  }});
+  await flush();
+  assert.equal(h.element("organization-name").value, "Private A");
+  h.intervals[0].callback();
+  assert.equal(reads, 3);
+  h.document.hidden = true;
+  h.documentListeners.get("visibilitychange")();
+  h.state.user = "B";
+  h.document.hidden = false;
+  h.documentListeners.get("visibilitychange")();
+  h.listeners.get("focus")();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  finish(response(200, { id: "A", role: "member", identifier: "A" }));
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, true, "Private A was shown to B after stale pre-switch polling response");
+  assertScrubbed(h);
+});
+
+test("BFCache restore requires a fresh session and old poll cannot unhide the profile", async () => {
+  let reads = 0, finishOld, finishNew;
+  const old = new Promise(resolve => { finishOld = resolve; });
+  const fresh = new Promise(resolve => { finishNew = resolve; });
+  const h = harness({ handle(endpoint) {
+    if (endpoint === "session" && ++reads === 3) return old;
+    if (endpoint === "session" && reads === 4) return fresh;
+  }});
+  await flush();
+  h.intervals[0].callback();
+  assert.equal(reads, 3);
+  h.listeners.get("pagehide")();
+  h.state.user = "B";
+  h.listeners.get("pageshow")({ persisted: true });
+  assert.equal(reads, 4);
+  assert.equal(h.element("business-profile-form").hidden, true);
+  finishOld(response(200, { id: "A", role: "member", identifier: "A" }));
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  finishNew(response(200, { id: "B", role: "member", identifier: "B" }));
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+});
+
+test("a superseded restore cannot reveal fields while the newest focus check waits", async () => {
+  let reads = 0, finishRestore, finishFocus;
+  const restoring = new Promise(resolve => { finishRestore = resolve; });
+  const focused = new Promise(resolve => { finishFocus = resolve; });
+  const h = harness({ handle(endpoint) {
+    if (endpoint === "session" && ++reads === 3) return restoring;
+    if (endpoint === "session" && reads === 4) return focused;
+  }});
+  await flush();
+  h.document.hidden = true;
+  h.documentListeners.get("visibilitychange")();
+  h.document.hidden = false;
+  h.documentListeners.get("visibilitychange")();
+  h.state.user = "B";
+  h.listeners.get("focus")();
+  assert.equal(reads, 4);
+  assert.equal(h.element("account-identifier").textContent, "");
+  finishRestore(response(200, { id: "A", role: "member", identifier: "A" }));
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  assert.equal(h.element("account-identifier").textContent, "");
+  finishFocus(response(200, { id: "B", role: "member", identifier: "B" }));
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+});
