@@ -1,4 +1,4 @@
-import { LIMITED_NOTE, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
+import { isExperiment, limitedNote, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
 import { localProjectNote } from "./project-copy.js";
 import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import { cloudPromptLimit, feature, type Capabilities } from "./protocol.js";
@@ -16,10 +16,10 @@ export async function sessionSystemPrompt(
 ): Promise<string | undefined> {
   const rebuild = async () => {
     const project = rt.host.getProject(thread.projectId);
-    const limited = typeof initial?.secrets === "string" && initial.secrets !== "all";
+    const secrets = initial?.secrets;
     const note = [
-      project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(rt.host.deps, project.id) : undefined,
-      limited && LIMITED_NOTE,
+      project && project.id !== PERSONAL_PROJECT_ID && !isExperiment(initial?.secrets as string | undefined) ? await localProjectNote(rt.host.deps, project.id) : undefined,
+      typeof secrets === "string" && secrets !== "all" && limitedNote(secrets),
     ].filter(Boolean).join("\n\n") || undefined;
     return rt.host.snapshotSystemPrompt(rt.host.db, thread, rt.sandboxes, note, !sandbox).system_prompt;
   };

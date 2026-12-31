@@ -1409,7 +1409,9 @@ function printAutomation(
       `  Model:     ${automation.execution.model}${automation.execution.pinModel ? " (pinned)" : ""}`,
       `  Reasoning: ${automation.execution.reasoningLevel}`,
       `  Tier:      ${automation.execution.serviceTier ?? "-"}`,
-      `  Permission: ${automation.execution.permissionMode}`,
+      automation.execution.targetThreadId !== undefined
+        ? "  Permission: set on the target thread"
+        : `  Permission: ${automation.execution.permissionMode}`,
       `  Target:    ${automation.execution.targetThreadId ?? "new thread each run"}`,
     );
     if (automation.execution.singlePin) lines.push("  Single pin: latest run only (--single-pin)");

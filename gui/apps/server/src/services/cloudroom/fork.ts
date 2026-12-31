@@ -857,7 +857,8 @@ export function snapshotScript(ref: string, keep: boolean, skip: readonly string
     `tmp=$(mktemp -d) || exit 1`,
     `index="$tmp/index"; paths="$tmp/paths"; subs="$tmp/subs"; err="$tmp/err"`,
     `trap 'rm -f "$index" "$index.lock" "$paths" "$subs" "$err"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
-    `cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
+    // Preserve the index timestamp so Git rechecks same-size edits made in the same second as staging.
+    `cp -p "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
     // A submodule's own Git config can run outside the agent sandbox. Exclude gitlinks from add and stage their
     // HEADs with update-index. Refresh before each pass because add -u can turn a tracked file into a gitlink.
     `add() {

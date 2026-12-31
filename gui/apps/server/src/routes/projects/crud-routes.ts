@@ -22,8 +22,11 @@ import {
 } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { getCallerMachineHostId } from "../../machine-access-guard.js";
+import { cloudroom } from "../../services/cloudroom/commands.js";
 import {
   cloudRepository,
+  localProjectPath,
+  projectRemote,
   remoteKey,
 } from "../../services/cloudroom/project-copy.js";
 import {
@@ -57,11 +60,11 @@ import {
   parseProjectIncludeOptions,
 } from "./responses.js";
 
-function reconcileProjectRemoteUrl(
+async function reconcileProjectRemoteUrl(
   deps: AppDeps,
   project: { id: string; gitRemoteUrl: string | null },
   requestedUrl: string,
-): void {
+): Promise<void> {
   const normalized = cloudRepository(stripGitUrlCredentials(requestedUrl));
   if (!normalized || !cloudRepository(normalized)) {
     throw new ApiError(
@@ -70,22 +73,29 @@ function reconcileProjectRemoteUrl(
       "Use a GitHub or GitLab.com repository URL, like https://github.com/owner/repo.",
     );
   }
-  const savedUrl =
+  let savedUrl =
     project.gitRemoteUrl ??
     setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, normalized)
       ?.gitRemoteUrl ??
     null;
-  const savedRepo =
-    savedUrl === null
-      ? null
-      : cloudRepository(stripGitUrlCredentials(savedUrl));
-  if (savedRepo === null || remoteKey(savedRepo) !== remoteKey(normalized)) {
+  const matches = (url: string | null) =>
+    url !== null &&
+    remoteKey(cloudRepository(stripGitUrlCredentials(url))) === remoteKey(normalized);
+  const moving = project.gitRemoteUrl !== null && !matches(savedUrl);
+  if (moving) {
+    const path = localProjectPath(deps, project.id);
+    await projectRemote(deps, project, path, normalized);
+    savedUrl = requirePublicStandardProject(deps.db, project.id).gitRemoteUrl;
+  }
+  if (!matches(savedUrl)) {
     throw new ApiError(
       409,
       "invalid_request",
       "This project already has a different Git remote. To change it, change the origin of its folder.",
     );
   }
+  // Warm-up tells Cloud to move the template and loops while the move is still in memory.
+  if (moving) void cloudroom(deps).warmSandbox(project.id).catch(() => {});
 }
 
 export function registerProjectCrudRoutes(
@@ -185,7 +195,7 @@ export function registerProjectCrudRoutes(
 
     // Only fills a missing remote; saved remotes track folder origin (#2548, #4657).
     if (payload.gitRemoteUrl !== undefined) {
-      reconcileProjectRemoteUrl(deps, project, payload.gitRemoteUrl);
+      await reconcileProjectRemoteUrl(deps, project, payload.gitRemoteUrl);
     }
     if (payload.hidden !== undefined) {
       setProjectHidden(deps.db, deps.hub, projectId, payload.hidden);

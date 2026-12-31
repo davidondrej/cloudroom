@@ -57,6 +57,7 @@ struct AskPending {
     session: String,
     /// It asks for access to a computer, not to unlock something else, such as a deploy.
     mac: bool,
+    kind: &'static str,
     reply: oneshot::Sender<bool>,
     sent: Option<oneshot::Sender<()>>,
 }
@@ -789,8 +790,16 @@ pub(super) async fn card(
 ) -> Result<Json<Value>> {
     super::local_auth(&m, peer)?;
     let session = (peer.1).and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)));
-    let line = session.and_then(|session| waiting(&m.mac.pick, &session));
-    Ok(Json(json!({"line": line})))
+    let pick = &m.mac.pick;
+    let line = session.as_ref().and_then(|session| waiting(pick, session));
+    let unlock = session.and_then(|session| {
+        (pick.ask_pending.lock().unwrap().values())
+            .any(|p| p.sent.is_none() && p.kind == "access_unlock_request" && p.session == session)
+            .then_some(
+                "Waiting for the user to unlock full access for this thread on a card in the chat.",
+            )
+    });
+    Ok(Json(json!({"line": line, "unlock": unlock})))
 }
 
 pub(super) fn waiting(pick: &Picks, session: &str) -> Option<&'static str> {
@@ -838,6 +847,7 @@ async fn ask_card(
         AskPending {
             session: session.to_owned(),
             mac: !open["write"].is_null(),
+            kind: record_kind,
             reply,
             sent: Some(sent),
         },

@@ -214,7 +214,10 @@ export function registerFilePreviewRoutes(
       ? path.win32.join(lease.rootPath, ...segments)
       : path.posix.join(lease.rootPath, ...segments);
     const htmlRequested = isHtmlMediaType(lookupMimeType(relative) || null);
+    const isGet = context.req.method === "GET";
     const ifNoneMatch = context.req.header("if-none-match");
+    const ifRange = isGet ? context.req.header("if-range") : undefined;
+    const range = isGet ? context.req.header("range") : undefined;
 
     return serveDaemonFileContent(
       deps,
@@ -234,15 +237,15 @@ export function registerFilePreviewRoutes(
         }
         return createDaemonFileContentResponse(result, {
           headers,
-          ifNoneMatch: htmlContent ? undefined : ifNoneMatch,
+          ...(htmlContent ? {} : { ifNoneMatch, ifRange, range }),
         });
       },
       htmlRequested
         ? undefined
         : {
             directLocal: {
-              ifRange: context.req.header("if-range"),
-              range: context.req.header("range"),
+              ifRange,
+              range,
             },
           },
     );

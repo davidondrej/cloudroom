@@ -242,7 +242,8 @@ export const projectCommandsQuerySchema = workspaceQuery
   .strict();
 export type ProjectCommandsQuery = z.infer<typeof projectCommandsQuerySchema>;
 
-/** Cloudroom's own slash commands. A built-in plugin holds each one's rules (docs/scopes/swarm.md). */
+/** Cloudroom's own slash commands. A built-in plugin holds each one's rules (docs/scopes/swarm.md), except
+ *  `/experiment`'s: it locks its thread, so it can't be switched off (docs/scopes/experiments.md). */
 export const CLOUDROOM_COMMANDS = [
   {
     name: "swarm",
@@ -251,6 +252,13 @@ export const CLOUDROOM_COMMANDS = [
     description: "Run a team of agents on one task",
     argumentHint: "<task>",
     pluginId: "swarm",
+  },
+  {
+    name: "experiment",
+    source: "command",
+    origin: "builtin",
+    description: "Reads your code. Can’t push. No API keys.",
+    argumentHint: "<task>",
   },
 ] as const satisfies readonly ProviderCommand[];
 

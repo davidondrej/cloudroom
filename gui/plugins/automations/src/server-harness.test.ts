@@ -345,6 +345,21 @@ describe("automations server plugin harness", () => {
     expect(nextRun("Once")).toBe(next.toLocaleString());
   });
 
+  it("loop show uses the thread's permission for same-thread runs only (#729)", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    const trigger = { triggerType: "schedule" as const, cron: "0 9 * * *", timezone: "UTC" };
+    const same = await createAgentAutomation(harness, { trigger, targetThreadId: THREAD_ID });
+    const fresh = await createAgentAutomation(harness, { trigger });
+    const show = (id: string) => harness.runCli(["show", id, "--project", PROJECT_ID]);
+    const target = await show(same.id);
+    const spawned = await show(fresh.id);
+    await harness.dispose();
+
+    expect(target.stdout).toContain("Permission: set on the target thread");
+    expect(target.stdout).not.toContain("Permission: accept-edits");
+    expect(spawned.stdout).toContain("Permission: accept-edits");
+  });
+
   it("creates a script automation through CLI and lists it through both CLI and RPC", async () => {
     const { harness } = await bootAutomationsPlugin();
     const runAt = new Date(Date.now() + 60_000).toISOString();

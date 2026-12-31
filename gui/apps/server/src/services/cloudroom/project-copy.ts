@@ -1,4 +1,4 @@
-import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
+import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, isExperiment, PERSONAL_PROJECT_ID, START_REPO, stripGitUrlCredentials } from "@cloudroom/domain";
 import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -33,8 +33,9 @@ type KeyList = () => Promise<string[] | null | undefined>;
 /** `noEnv`: the thread's sandbox may not have the project's `.env` files (ADR 0342), so none are sent. `resumed`: a copy
  *  that goes on after a pause or an app restart, while the agent may already be working, so a move's edits go aside (#1970).
  *  `forkCode`: a fork's or child's code replaces folder files after this copy, so its agent must wait for it (no heartbeat).
- *  `prefix`: the Mac folder's path inside its repo (`gems/pkg/`), whose files land there in the Cloud clone (#626). */
-export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean; prefix?: string };
+ *  `prefix`: the Mac folder's path inside its repo (`gems/pkg/`), whose files land there in the Cloud clone (#626).
+ *  `experiment`: its code comes as files, from `codeLink`, never with a GitHub login (docs/scopes/experiments.md). */
+export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean; prefix?: string; experiment?: boolean; codeLink?: () => Promise<string> };
 
 const exec = promisify(execFile);
 // A stalled piece counts as dropped, so the retry sends it again.
@@ -91,11 +92,13 @@ export function remoteKey(remote: unknown): string | null {
  *  or a folder added inside another repo that became its own checkout, #1850), the new one is saved, so the copy,
  *  template, loops and sync follow it. A folder without an origin keeps the saved remote; a project without one picks
  *  the folder's up here. */
-export async function projectRemote(deps: Deps, project: { id: string; gitRemoteUrl: string | null }, path: string | null | undefined): Promise<string | null> {
+export async function projectRemote(deps: Deps, project: { id: string; gitRemoteUrl: string | null }, path: string | null | undefined, requestedRepo?: string): Promise<string | null> {
   if (!path) return project.gitRemoteUrl;
   const saved = project.gitRemoteUrl;
   if (saved !== null && !ownFolders(deps, project.id).includes(path)) return saved;
   const remote = stripGitUrlCredentials((await git(path, ["remote", "get-url", "origin"], 5_000))?.trim() ?? "") || null;
+  // A rejected project update must not save an unrelated origin.
+  if (requestedRepo !== undefined && remoteKey(cloudRepository(remote)) !== remoteKey(requestedRepo)) return saved;
   if (saved === null) {
     if (remote && setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, remote)) {
       if (cloudRepository(remote) && ownFolders(deps, project.id).includes(path)) syncProjectToCloud(deps, project.id);
@@ -225,10 +228,11 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   // A thread the website or another computer started has no such choice saved here, so `keyList` decides: unconfirmed, none go.
   // Without a folder here there are none to send, so it isn't asked.
   const first = command(deps.db, `first_${threadId}`), keys = first || teleport || path === null ? null : await keyList?.().catch(() => undefined);
-  const noEnv = first ? z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(first.input)).data?.no_env === true : keys !== null && !keys?.includes(".env");
+  const start = first && z.object({ no_env: z.boolean().optional(), secrets: z.string().optional() }).safeParse(JSON.parse(first.input)).data;
+  const noEnv = first ? start?.no_env === true : keys !== null && !keys?.includes(".env"), experiment = isExperiment(start?.secrets);
   // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
-  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
+  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}), ...(experiment ? { experiment } : {}) };
   // A Mac folder that can't be read has no `.env` files to send, so it reads as nothing left, never as a reason to wait.
   return clone || copyAll || teleport || (path !== null && ((!noEnv && (await localFiles(path, "env").catch(() => [])).length) || (!repository && (await skillFiles(path)).length))) ? job : null;
 }
@@ -289,7 +293,7 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
       // A failed private GitHub clone that didn't upload whole files still surfaces as an error so the timeline can offer one-click login recovery.
       // Any user-initiated retry also reports its real error instead of flipping quietly to `complete`.
       const githubLoginFailed = !job.teleport && !gitlabRepository(job.repository) && !message.includes("copied without Git history") && isCloudGithubLoginError(message);
-      const quiet = job.localPath !== null && !job.teleport && !job.explicitRetry && !githubLoginFailed;
+      const quiet = job.localPath !== null && !job.teleport && !job.explicitRetry && !githubLoginFailed && !job.experiment;
       if (!quiet) report({ phase: "error", completed: 0, total: 0, error: message });
       await writeFailureNote(client, job, message).catch(() => {});
       await (quiet ? land(undefined, message) : land(message));
@@ -319,9 +323,10 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   let cloneError: string | null = null;
   if (job.clone && job.repository) {
     const branch = job.teleport && job.localPath ? (await git(job.localPath, ["rev-parse", "--abbrev-ref", "HEAD"]))?.trim() : job.branch;
-    cloneError = await clone(client, target, job.repository, branch, !job.teleport);
+    const get = async () => clone(client, target, job.repository!, branch, !job.teleport, job.experiment ? await job.codeLink!() : undefined);
+    cloneError = await get();
     // A short pause first, since an immediate retry often hits the same GitHub timeout (#555).
-    if (cloneError) cloneError = await new Promise((resolve) => setTimeout(resolve, 10_000)).then(() => clone(client, target, job.repository!, branch, !job.teleport));
+    if (cloneError) cloneError = await new Promise((resolve) => setTimeout(resolve, 10_000)).then(get);
   }
   const cloned = job.clone && !cloneError;
   // Git for Windows checks text files out with CRLF, so the cloud checkout must ignore line-ending-only changes.
@@ -356,6 +361,8 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
       await rm(folder, { recursive: true, force: true });
     }
   }
+  // An uploaded folder has no Git, and an experiment's changes are read as the difference with its first commit.
+  if (job.experiment) await vm(client, `cd -- ${quote(target)} && { [ -e .git ] || { ${START_REPO}; }; }`);
   // Hook scripts Git ignores never arrive, and a missing one can block Claude Code's every Bash call, so say which (#3273).
   const hooks = job.localPath ? await ignoredHookScripts(job.localPath) : [];
   const names = (items: string[], room: number) => {
@@ -381,7 +388,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
 async function writeFailureNote(client: CloudroomClient, job: ProjectCopyJob, message: string): Promise<void> {
   const target = (await client.workspace(job.workspace))?.path;
   if (!target) return;
-  const next = job.localPath
+  const next = job.localPath && !job.experiment
     ? localFilesNote(job.localPath)
     : "Tell the user, since the files are not available anywhere else.";
   const note = `Cloudroom could not copy this project into the cloud, so do not wait for more files.\n\n${message}\n\n${next}\n`;
@@ -458,8 +465,9 @@ export async function projectRepository(deps: Deps, projectId: string, path: str
 }
 
 /** Returns null once the clone is in place, or why it failed. gc.auto=0: auto-packing during `git log -S` in a blobless
- * clone fills the sandbox disk with deleted packs the search still holds open. */
-async function clone(client: CloudroomClient, target: string, repository: string, branch?: string, requireBranch = false): Promise<string | null> {
+ * clone fills the sandbox disk with deleted packs the search still holds open. `link`: an experiment's, whose code is
+ * downloaded as files instead. */
+async function clone(client: CloudroomClient, target: string, repository: string, branch?: string, requireBranch = false, link?: string): Promise<string | null> {
   const gitlab = Boolean(gitlabRepository(repository));
   const temporary = quote(`${target}.cloudroom-clone`);
   // Holds the clone's shell PID while it runs, so an answer the connection lost can be checked against what really happened.
@@ -477,8 +485,9 @@ async function clone(client: CloudroomClient, target: string, repository: string
       `rm -rf -- ${temporary}`,
       // Git's words in English, so the reason finds them in any language (#3784). LANGUAGE beats LC_ALL and LC_MESSAGES
       // for messages only, and leaves every other locale setting as the user has it.
-      `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
-      branch && branch !== "HEAD" ? (gitlab && requireBranch
+      link ? `set -o pipefail; mkdir -p -- ${temporary} && curl -fsSL --retry 3 "$(cat)" | tar -xzf - -C ${temporary} --strip-components=1 && (cd -- ${temporary} && ${START_REPO}) || { rm -rf -- ${temporary}; exit 1; }`
+        : `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
+      branch && branch !== "HEAD" && !link ? (gitlab && requireBranch
         ? `git -C ${temporary} checkout --quiet -B ${quote(branch)} ${quote("refs/remotes/origin/" + branch)} -- || { rm -rf -- ${temporary}; exit 1; }`
         : `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true`) : "",
       // Merged, never skipping a folder or replacing a file: Teleport may have put a file the chat mentioned (`src/new.ts`) in
@@ -487,7 +496,8 @@ async function clone(client: CloudroomClient, target: string, repository: string
       `rm -rf -- ${temporary}`,
       `test -e ${quote(`${target}/.git`)} || { echo 'The clone did not reach the project folder.' >&2; exit 1; }`,
     ].join("\n"),
-    stdin: "",
+    // Never in the command, which Core's diagnostics keep.
+    stdin: Buffer.from(link ?? "").toString("hex"),
     keep: true,
   }, AbortSignal.timeout(CLONE_TIMEOUT)).catch((error: unknown) => {
     if (error instanceof CloudroomError && error.retryable) return error;

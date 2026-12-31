@@ -1088,6 +1088,39 @@ mod tests {
         }
     }
 
+    /// Agents believe Cloudroom's envelope and sender tag, so words from another agent, a person or a page must not hold
+    /// one. New code that writes one? Put such words through `agent_text` first, then count it here with the reason.
+    #[test]
+    fn only_reviewed_code_writes_cloudrooms_own_markers() {
+        let reviewed = [
+            ("observability/system.rs", 1), // our own words and numbers
+            ("session/guard.rs", 2),        // our own words and numbers
+            ("session/mod.rs", 4),          // the latest messages, cleaned in `render_markdown`
+            ("session/sleep.rs", 1),        // our own words and numbers
+            ("session/thread.rs", 1),       // before words `tell_text` cleaned
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut found, mut folders) = (std::collections::BTreeMap::new(), vec![src.clone()]);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.split("#[cfg(test)]").next().unwrap();
+                    let writes = code.matches("<cloudroom_custom_instructions>\\n").count()
+                        + code.matches("[message from thread:{").count();
+                    if writes > 0 {
+                        let name = path.strip_prefix(&src).unwrap().to_string_lossy();
+                        found.insert(name.replace('\\', "/"), writes);
+                    }
+                }
+            }
+        }
+        assert_eq!(found, reviewed.map(|(name, n)| (name.to_owned(), n)).into());
+    }
+
     /// The latest messages go inside the note Cloudroom writes for the next agent, so an earlier reply that quotes a web
     /// page can't close that note and go on as the user. The full history is a file, not part of the prompt.
     #[test]

@@ -183,6 +183,18 @@
     border-color: var(--pill-surface-selected-border);
   }
 
+  /* `/experiment`: a solid blue label (David, 2026-12-30). */
+  .prompt-experiment {
+    --pill-foreground: var(--experiment-foreground);
+    --pill-icon: var(--experiment-foreground);
+    --pill-surface: linear-gradient(var(--experiment), var(--experiment));
+    --pill-surface-selected: color-mix(
+      in oklab,
+      var(--experiment) 75%,
+      var(--canvas)
+    );
+  }
+
   .prompt-skill-mention {
     color: var(--skill-mention-foreground);
   }
@@ -1159,6 +1171,13 @@
   to {
     --room-send-ring: 360deg;
   }
+}
+
+/* The send button of a box with `/experiment`: the label's blue, and its usual arrow (David, 2026-12-30). */
+[data-promptbox]:has(.prompt-experiment) [data-promptbox-submit-action] {
+  background: var(--experiment);
+  border-color: transparent;
+  color: var(--experiment-foreground);
 }
 
 [data-first-agent-countdown] [data-promptbox-submit-action] {

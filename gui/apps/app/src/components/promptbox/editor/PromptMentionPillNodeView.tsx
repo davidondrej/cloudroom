@@ -1,8 +1,10 @@
 import { useContext, type KeyboardEvent, type MouseEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import {
+  isExperimentLabel,
   isHarnessCommand,
   isSkillMention,
+  PROMPT_EXPERIMENT_CLASS,
   PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
@@ -92,7 +94,11 @@ export function PromptMentionPillNodeView({ node }: NodeViewProps) {
           ? PROMPT_HARNESS_COMMAND_CLASS
           : isSkill
             ? PROMPT_SKILL_MENTION_CLASS
-            : cn(PROMPT_MENTION_PILL_CLASS, EDITOR_PILL_CLASS),
+            : cn(
+                PROMPT_MENTION_PILL_CLASS,
+                EDITOR_PILL_CLASS,
+                isExperimentLabel(resource) && PROMPT_EXPERIMENT_CLASS,
+              ),
         activate && "cursor-pointer",
         activate && isSkill && "hover:underline",
       )}

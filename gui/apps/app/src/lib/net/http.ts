@@ -70,20 +70,51 @@ function errorMessage(response: Response, text: string, body: unknown) {
   );
 }
 
-async function toHttpError(response: Response): Promise<HttpError> {
+async function parseErrorResponse(response: Response): Promise<{
+  body: unknown;
+  message: string;
+}> {
   const raw = await response.text().catch(() => "");
   const text = raw.replace(/\s+/g, " ").trim();
   const isJson =
     /^[{[]/.test(text) ||
     response.headers.get("content-type")?.includes("application/json");
   const body = isJson ? parseJson(text) : undefined;
+  return { body, message: errorMessage(response, text, body) };
+}
+
+async function toHttpError(response: Response): Promise<HttpError> {
+  const { body, message } = await parseErrorResponse(response);
   return new HttpError({
     status: response.status,
-    message: errorMessage(response, text, body),
+    message,
     code: errorCode(body),
     body,
     tunnelUnavailable: tunnelOffline(response) || tunnelTimedOut(response),
   });
+}
+
+/** Probes a media URL after `<video>`/`<audio>`/`<img>` fails so server errors like 413 size caps surface cleanly. */
+export async function readMediaErrorMessage(
+  url: string,
+  fallback: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (/^(?:blob|data):/iu.test(url)) return fallback;
+  try {
+    const response = await fetchWithAppSurface(url, {
+      headers: { Range: "bytes=0-0" },
+      signal,
+    });
+    if (response.ok || response.status === 206) {
+      void response.body?.cancel();
+      return fallback;
+    }
+    const { message } = await parseErrorResponse(response);
+    return message || fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export async function request<T>(

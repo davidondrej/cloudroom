@@ -8,7 +8,7 @@ import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
 import { cloudroomThreads, createEventId, createRemoteProject, events, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, unpinThread, updateThread } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema, THREAD_HARNESS_SWITCH_OPERATION, threadScope } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, EXPERIMENT_TAG, reasoningLevelSchema, THREAD_HARNESS_SWITCH_OPERATION, threadScope } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
@@ -21,6 +21,9 @@ import { cloudRepository } from "./project-copy.js";
 import { automaticReasoning, LOOPS_PLUGIN_ID } from "./protocol.js";
 import { SANDBOX_PREFIX, type SandboxDirectory, type ThreadChange } from "./sandboxes.js";
 import { binding, commands, coreInUse, saveBinding } from "./store.js";
+
+/** A row's tag here (`originPluginId`): the app shows an experiment's flask, and the Director scan skips Loop runs. */
+const tagOf = (row: ThreadChange) => row.experiment ? EXPERIMENT_TAG : row.loop ? LOOPS_PLUGIN_ID : null;
 
 /** What the sync needs from the Cloud service (commands.ts). */
 export interface SyncHost {
@@ -576,9 +579,10 @@ export class CloudSync {
     }
     // An agent pin applies once per timestamp: a local unpin stays unpinned until an agent pins it again later.
     this.applyPin(row, state, buffer, thread.id);
-    // An older app adopted a Cloud Loop run without the Loops tag: tag it once its row comes again.
-    if (row.loop && row.director !== true && thread.originPluginId === null) {
-      this.deps.db.update(threads).set({ originPluginId: LOOPS_PLUGIN_ID }).where(eq(threads.id, thread.id)).run();
+    // A child its parent's record brought here, or a Loop run an older app adopted, has no tag yet.
+    if (tagOf(row) && row.director !== true && thread.originPluginId === null) {
+      this.deps.db.update(threads).set({ originPluginId: tagOf(row) }).where(eq(threads.id, thread.id)).run();
+      buffer.notifyProject(thread.projectId, ["threads-changed"]);
     }
     // An older app adopted the account's Cloud Director as a normal visible thread: hide it once upgraded.
     if (row.director === true && thread.parentThreadId === null) {
@@ -681,7 +685,7 @@ export class CloudSync {
         ...(parent ? { parentThreadId: parent } : {}),
         ...(isDirector ? { visibility: "hidden" as const, originPluginId: DIRECTOR_PLUGIN_ID, pluginMetadata: { pluginId: DIRECTOR_PLUGIN_ID, metadata: { role: "director" } } } : {}),
         // A Cloud Loop run carries the Loops tag like a Local one, so the Director scan and the checklist know it.
-        ...(row.loop && !isDirector ? { originPluginId: LOOPS_PLUGIN_ID } : {}),
+        ...(tagOf(row) && !isDirector ? { originPluginId: tagOf(row) } : {}),
         title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at),
       });
       tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: automaticReasoning(thread.providerId, row.model!, row.reasoning ?? "medium") }).run();

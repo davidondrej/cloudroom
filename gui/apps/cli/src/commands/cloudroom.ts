@@ -11,7 +11,7 @@ import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { resolveContextThreadId } from "../context-env.js";
 import { resolveLocalHostId } from "../daemon.js";
-import { outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
+import { CLOUD_CREDIT_LIMIT, FREE_THREAD_LIMIT, cloudStartWait, outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
 import { VPS_HINT_TIMEOUT_MS, vpsDiskLine } from "./machine.js";
 
 /** VM paths may start with ~ (the agent home); everything else stays literal. */
@@ -407,6 +407,10 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       createCliRoomSdk(getUrl(), VPS_HINT_TIMEOUT_MS).cloudroom.vps().then((found) => (found.connected ? found : null), () => null),
     ]);
     if (!outputJson(options, { ...status, vps })) console.log(`${status.account?.email ?? "Signed out"}\n${status.signingIn ? "Waiting for browser confirmation" : status.ready ? "Cloud connected" : status.error ?? "Cloud unavailable"}${status.signInError ? `\n${status.signInError}` : ""}${status.previews?.explained && status.previews.state === "offline" && status.previews.message ? `\n${COMPUTER_TITLE} access and previews can't connect: ${status.previews.message}` : ""}${vps ? `\n${vpsDiskLine(vps)}` : ""}`);
+    if (!options.json) {
+      if (status.cloudLimit?.kind === "threads") console.log(FREE_THREAD_LIMIT);
+      else if (status.cloudLimit?.kind === "credits") console.log(CLOUD_CREDIT_LIMIT);
+    }
   }));
   group.command("check").description(`Make ${COMPUTER_TITLE} access and previews check their connection to Cloudroom now`).option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     await createCliRoomSdk(getUrl()).cloudroom.checkPreviews();
@@ -691,8 +695,11 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       if (!outputJson(options, share)) console.log(share ? share.url : "Not shared.");
     }));
   group.command("retry-start <thread-id>").description("Explicitly retry a rejected cloud start with its saved prompt").option("--json", "Print JSON").action(action(async (threadId: string, options: JsonOutputOptions) => {
-    await createCliRoomSdk(getUrl()).cloudroom.retryStart(threadId);
-    if (!outputJson(options, { ok: true })) console.log("Cloud start retried with the original request ID.");
+    const cloud = createCliRoomSdk(getUrl()).cloudroom;
+    await cloud.retryStart(threadId);
+    if (outputJson(options, { ok: true })) return;
+    const status = await cloud.threadStatus(threadId, AbortSignal.timeout(5_000)).catch(() => null);
+    console.log(cloudStartWait(status) ?? "Cloud start retried with the original request ID.");
   }));
   group.command("clear-disk <thread-id>").description("Free a full Cloud disk: deletes package caches and Git-ignored node_modules, dist, .next and other build folders. Code, .env files and chats stay").option("--json", "Print JSON").action(action(async (threadId: string, options: JsonOutputOptions) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.clearDisk(threadId);

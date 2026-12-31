@@ -1,3 +1,4 @@
+import { pageNotesAsWords } from "@cloudroom/client-core";
 import { renderTemplate } from "@cloudroom/templates";
 import { getThread, threads, updateThread } from "@cloudroom/db";
 import {
@@ -122,7 +123,11 @@ export function cleanPromptText(input: PromptInput[]): string {
       .filter((part) => part.type === "text")
       // Hidden notes for the agent (like a fork's "[Local fork]" note) never name a thread.
       .filter((part) => part.visibility !== "agent-only")
-      .map((part) => replacePromptTextMentions(part.text, part.mentions).trim())
+      .map((part) =>
+        pageNotesAsWords(
+          replacePromptTextMentions(part.text, part.mentions),
+        ).trim(),
+      )
       .join(" ")
       .replace(/\s+/gu, " ")
       .trim()

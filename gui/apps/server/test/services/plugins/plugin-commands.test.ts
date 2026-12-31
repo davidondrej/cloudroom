@@ -1,7 +1,10 @@
 import type { PromptInput } from "@cloudroom/domain";
 import { afterEach, describe, expect, it } from "vitest";
 import { setPluginAgentContributions } from "../../../src/services/plugins/plugin-agent-contributions.js";
-import { resolvePluginCommandInputs } from "../../../src/services/plugins/plugin-mentions.js";
+import {
+  asksForExperiment,
+  resolvePluginCommandInputs,
+} from "../../../src/services/plugins/plugin-mentions.js";
 import { getLeadingAgentOnlyInput } from "../../../src/services/threads/deferred-first-turn-context.js";
 import { appendPluginMentionContext } from "../../../src/services/threads/thread-send.js";
 
@@ -85,5 +88,24 @@ describe("resolvePluginCommandInputs", () => {
     expect(await resolvePluginCommandInputs([chip({ harness: "acp-antigravity" })])).toEqual([]);
     plugin(false);
     expect(await resolvePluginCommandInputs([chip()])).toEqual([]);
+  });
+
+  it("/experiment locks a new thread by its chip or typed first, and needs no plugin for its rules", async () => {
+    const typed = (text: string): PromptInput => ({ type: "text", text, mentions: [] });
+    const picked = chip({ name: "experiment", label: "experiment" });
+    expect(asksForExperiment([picked])).toBe(true);
+    expect(asksForExperiment([typed(" /experiment try SQLite")])).toBe(true);
+    // The user's own command of that name, a message about the command, and hidden text.
+    for (const input of [
+      chip({ name: "experiment", label: "experiment", origin: "user" }),
+      typed("explain /experiment"),
+      typed("/experiments"),
+      { ...typed("/experiment x"), visibility: "agent-only" } as PromptInput,
+    ]) {
+      expect(asksForExperiment([input])).toBe(false);
+    }
+    expect(await resolvePluginCommandInputs([picked])).toMatchObject([
+      { visibility: "agent-only", text: expect.stringContaining("room-cli thread spawn --experiment") },
+    ]);
   });
 });

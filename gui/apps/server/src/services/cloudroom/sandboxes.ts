@@ -94,7 +94,7 @@ const threadChangeSchema = z.object({
   thread: rawThreadIdSchema, session: z.string().regex(/^cr_[A-Za-z0-9_-]{1,80}$/), project: z.string(), project_name: z.string().nullable(),
   repository: z.string().nullable(), title: z.string().nullable(), state: z.enum(["open", "archived", "deleted", "local"]), sandbox: z.string().nullable(),
   harness: z.string().nullable(), model: z.string().nullable(), reasoning: z.string().nullable(), parent: z.string().nullable(),
-  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), hidden: z.boolean().optional(), director: z.boolean().optional(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
+  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), experiment: z.boolean().optional(), hidden: z.boolean().optional(), director: z.boolean().optional(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
 });
 export type ThreadChange = z.infer<typeof threadChangeSchema>;
 const threadPageSchema = z.object({ threads: z.array(threadChangeSchema), next: z.string(), more: z.boolean(), recheck_ms: z.number().int().positive().default(3_600_000), recheck_offline_ms: z.number().int().positive().default(600_000) });
@@ -1662,6 +1662,14 @@ export class SandboxDirectory {
         throw new TransferCreditRefusal(message, response.status, value.transferMessage);
       throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
     }
+    if (!stale && path === "sandboxes" && (body.action === "usage" || body.action === "usage_view")) {
+      const extra = (value as { extra_credits?: unknown } | null)?.extra_credits;
+      if (typeof extra === "number") {
+        // A top-up can change eligibility. Only the website can distinguish bought credits from gifts.
+        if (extra > this.lastExtraCredits && this.uncensoredGrant?.value?.eligible === false) this.uncensoredGrant.until = 0;
+        this.lastExtraCredits = extra;
+      }
+    }
     if (!stale) this.cloudAnswered(path);
     return value;
   }
@@ -2608,6 +2616,7 @@ export class SandboxDirectory {
     this.signIns = null;
     this.agentGrant = null;
     this.uncensoredGrant = null;
+    this.lastExtraCredits = 0;
     this.mcpNames.clear();
     this.mcpAt = 0;
     this.mcpDigest = null;
@@ -2877,6 +2886,8 @@ export class SandboxDirectory {
   async archive(thread: string): Promise<void> { this.drop(thread); await this.call({ action: "archive", thread }); }
   async refreshCodex(thread: string): Promise<void> { await this.call({ action: "codex", thread }); }
   async refreshGithub(thread: string): Promise<void> { await this.call({ action: "github", thread }); }
+  /** A short-lived download link for an experiment's code, so its sandbox never gets a GitHub login. */
+  async codeLink(thread: string, repository: string, branch?: string): Promise<string> { return z.object({ url: z.string().url() }).parse(await this.call({ action: "code", thread, repository, branch })).url; }
   /** An unarchive right after an archive finds the sandbox busy until the archive ends (up to ~60 s), so keep trying. */
   async restore(thread: string, session?: string): Promise<void> {
     this.drop(thread);
@@ -3175,6 +3186,7 @@ export class SandboxDirectory {
     }
   }
 
+  private lastExtraCredits = 0;
   private uncensoredGrant: UncensoredCache | null = null;
 
   /** Cache per sign-in for a day, or 10 minutes while waiting for eligibility or confirmation (#4164). */

@@ -43,6 +43,7 @@ Spawning:
     --request-id <id>              Stable creation ID; after an unanswered spawn, re-run with it to get that thread, not a duplicate
     --service-tier <tier>          Service tier: fast, default
     --permission-mode <mode>       Permission mode: accept-edits, auto, or full
+    --experiment                   A Cloud thread that reads the code but can't ship it: no GitHub login, .env files, API keys or computer
     --mcp <servers>                MCP servers for this thread: none, all, or comma-separated names (overrides project MCP settings)
     --plan                         Send the prompt as the provider's /plan action (plan first, execute after approval)
     --section <id>                 Create the thread in a section
@@ -66,6 +67,9 @@ Spawning:
   included. `room-cli thread take THREAD` merges its edits into that folder,
   which it saves first. With --base-branch or --secrets, or when that folder
   has no Git commits, it starts from GitHub instead and shares work there.
+  --experiment starts it from GitHub too, as plain files. It keeps only the login
+  of its own agent. Hand it a key with --secrets KEY. Read what it changed with
+  `room-cli thread show THREAD --git-diff`. It can't fork, move or switch agent.
   An idle status does not prove a queued message completed; verify its output.
 
   Execution defaults resolve from explicit flags, live parent execution, and

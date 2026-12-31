@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { getHost } from "@cloudroom/db";
-import { cloudGitEnvironmentId, DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
+import { cloudGitEnvironmentId, DIRECTOR_PLUGIN_ID, isExperiment, PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
 import type { MoreDisk } from "@cloudroom/sdk";
 import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
@@ -222,7 +222,8 @@ export class CloudRuntime implements SyncHost {
     this.sandboxes.onRemoteAwake = () => { if (!host.config.appVersion.startsWith("0.0.0")) void checkPreviewsNow(host.deps).catch(() => {}); };
     this.sandboxes.onSignedOut = (token) => void this.hooks.disconnectRefused?.(token).catch((error: unknown) => this.host.warn("The sign-out the website asked for was not saved", error));
     this.sandboxes.onRefunds = (refunds) => this.host.recordCreditRefunds(refunds);
-    this.sandboxes.keySource = (thread) => keySourceOf(command(host.db, `first_${thread}`)?.input);
+    // An experiment gets only its own agent's login (web/lib/loop-secrets.ts `experimentKeys`), so its wake names it.
+    this.sandboxes.keySource = (thread) => { const from = keySourceOf(command(host.db, `first_${thread}`)?.input); return isExperiment(from?.secrets) ? { ...from!, harness: host.getThread(thread)?.providerId } : from; };
     // The website never lets a teammate into the Director's hidden sandbox (web/lib/loop-secrets.ts `neverShared`).
     this.sandboxes.lasting = (thread) => { const found = host.getThread(thread); return found?.originPluginId === DIRECTOR_PLUGIN_ID && found.visibility === "hidden" && found.parentThreadId === null; };
     this.sandboxes.skipLogins = async () => {
@@ -665,11 +666,11 @@ export class CloudRuntime implements SyncHost {
     }
   }
 
-  /** Runs a read-only Git script in a cloud thread's checkout. Never wakes the sandbox: a sleeping one throws SandboxAsleep. */
-  async runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  /** Runs a read-only Git script in a cloud thread's checkout. Without `wake`, a sleeping sandbox throws SandboxAsleep. */
+  async runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal, wake = false): Promise<Buffer> {
     const saved = binding(this.host.db, threadId);
     if (!saved?.sessionId) throw new CloudThreadUnstarted();
-    const client = await this.client(saved, false);
+    const client = await this.client(saved, wake);
     const path = savedWorkspacePath(saved.lastWorkspace) ?? (await client.sessionWorkspace(saved.sessionId, signal)).path;
     // A start mark skips anything the login shell prints before the script runs.
     const limit = AbortSignal.timeout(CHECKOUT_READ_TIMEOUT_MS);

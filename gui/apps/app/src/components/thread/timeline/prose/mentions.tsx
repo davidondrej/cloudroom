@@ -9,8 +9,10 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { promptMentionClipboardDataAttributes } from "@/components/promptbox/mentions/prompt-mention-clipboard";
 import {
+  isExperimentLabel,
   isHarnessCommand,
   isSkillMention,
+  PROMPT_EXPERIMENT_CLASS,
   PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
@@ -76,8 +78,11 @@ export function resolveThreadMentionResource(
   return found ? found.resource : { kind: "thread", threadId, label: threadId };
 }
 
-function pillClasses(clickable: boolean, skill: boolean): string {
-  if (skill) {
+function pillClasses(
+  clickable: boolean,
+  resource: PromptMentionResource,
+): string {
+  if (isSkillMention(resource)) {
     return cn(
       PROMPT_SKILL_MENTION_CLASS,
       clickable ? "cursor-pointer hover:underline" : "cursor-default",
@@ -87,6 +92,7 @@ function pillClasses(clickable: boolean, skill: boolean): string {
     PROMPT_MENTION_PILL_CLASS,
     "bg-surface-raised/50 font-normal no-underline hover:no-underline",
     clickable ? "cursor-pointer hover:bg-state-hover" : "cursor-default",
+    isExperimentLabel(resource) && PROMPT_EXPERIMENT_CLASS,
   );
 }
 
@@ -130,7 +136,10 @@ export function PromptMentionPill({
     <>
       <PromptMentionIcon
         resource={resource}
-        className="size-3.5 shrink-0 self-center text-muted-foreground"
+        className={cn(
+          "size-3.5 shrink-0 self-center",
+          !isExperimentLabel(resource) && "text-muted-foreground",
+        )}
       />
       <span className="truncate">{resource.label}</span>
     </>
@@ -138,7 +147,7 @@ export function PromptMentionPill({
 
   if (!interactive) {
     return (
-      <span className={pillClasses(false, skill)} {...clipAttrs} title={tooltip}>
+      <span className={pillClasses(false, resource)} {...clipAttrs} title={tooltip}>
         {content}
       </span>
     );
@@ -149,7 +158,7 @@ export function PromptMentionPill({
       <span
         role="link"
         tabIndex={0}
-        className={pillClasses(true, skill)}
+        className={pillClasses(true, resource)}
         {...clipAttrs}
         title={tooltip}
         onClick={(e: MouseEvent<HTMLSpanElement>) => {
@@ -172,7 +181,7 @@ export function PromptMentionPill({
   if (resource.kind === "thread" && linkHref) {
     return (
       <RouteAnchor
-        className={pillClasses(true, skill)}
+        className={pillClasses(true, resource)}
         {...clipAttrs}
         href={linkHref}
         title={tooltip}
@@ -185,7 +194,7 @@ export function PromptMentionPill({
   if (resource.kind === "thread" && resource.projectId) {
     return (
       <Link
-        className={pillClasses(true, skill)}
+        className={pillClasses(true, resource)}
         {...clipAttrs}
         to={getThreadRoutePath({
           projectId: resource.projectId,
@@ -201,7 +210,7 @@ export function PromptMentionPill({
   if (resource.kind === "project") {
     return (
       <Link
-        className={pillClasses(true, skill)}
+        className={pillClasses(true, resource)}
         {...clipAttrs}
         to={getProjectComposeRoutePath(resource.projectId)}
         title={tooltip}
@@ -217,7 +226,7 @@ export function PromptMentionPill({
       return (
         <button
           type="button"
-          className={pillClasses(true, skill)}
+          className={pillClasses(true, resource)}
           {...clipAttrs}
           onClick={openPath}
           title={tooltip}
@@ -229,7 +238,7 @@ export function PromptMentionPill({
   }
 
   return (
-    <span className={pillClasses(false, skill)} {...clipAttrs} title={tooltip}>
+    <span className={pillClasses(false, resource)} {...clipAttrs} title={tooltip}>
       {content}
     </span>
   );

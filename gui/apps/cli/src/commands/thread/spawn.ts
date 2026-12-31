@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
   jsonValueSchema,
+  EXPERIMENT,
   looksLikePath,
   PERSONAL_PROJECT_ID,
   threadVisibilitySchema,
@@ -68,6 +69,7 @@ const CLOUD_DESTINATION = {
 
 interface SpawnFlags {
   allowMac?: boolean;
+  experiment?: boolean;
   baseBranch?: string;
   environment?: string;
   environmentInputs?: string;
@@ -587,6 +589,10 @@ export function registerSpawnCommand(
     )
     .option("--allow-mac", "With --secrets: it can still use this computer")
     .option(
+      "--experiment",
+      "A Cloud thread that reads the project's code but can't ship it: no GitHub login, .env files, API keys or computer. Hand it a key with --secrets KEY. Read what it changed with thread show ID --git-diff",
+    )
+    .option(
       "--mcp <servers>",
       "MCP servers for this thread: none, all, or comma-separated names (overrides project MCP settings)",
     )
@@ -670,8 +676,15 @@ export function registerSpawnCommand(
           );
         }
 
-        const machineTarget = resolveMachineTargetOption(opts);
+        const machineTarget =
+          resolveMachineTargetOption(opts) ??
+          (opts.experiment ? "cloud" : undefined);
         const isCloud = machineTarget === "cloud";
+        if (opts.experiment && (!isCloud || opts.allowMac)) {
+          throw new Error(
+            "An experiment always runs in Cloud, without this computer: leave out --machine and --allow-mac.",
+          );
+        }
         if (
           isCloud &&
           (envValue ||
@@ -896,7 +909,9 @@ export function registerSpawnCommand(
                   ...(opts.baseBranch?.trim()
                     ? { baseBranch: opts.baseBranch.trim() }
                     : {}),
-                  cloudSecrets: opts.secrets,
+                  cloudSecrets: opts.experiment
+                    ? `${EXPERIMENT},${opts.secrets === "none" ? "" : (opts.secrets ?? "")}`
+                    : opts.secrets,
                   cloudAllowMac: opts.allowMac || undefined,
                 }
               : {}),

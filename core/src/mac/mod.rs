@@ -1650,7 +1650,26 @@ pub(crate) async fn request(
     path: &str,
     body: Option<Value>,
 ) -> io::Result<Value> {
-    request_within(socket, method, path, body, None).await
+    let (field, limit) = match path {
+        "/jobs" => ("line", None),
+        "/storage" | "/hosting" => {
+            // Allow a 70 s website call on either side of the unlock. Writes keep Core's own limits and retries.
+            let read = matches!(
+                body.as_ref().and_then(|b| b["action"].as_str()),
+                Some("storage-list" | "storage-usage" | "storage-link" | "list")
+            );
+            (
+                "unlock",
+                read.then_some(UNLOCK_WAIT + Duration::from_secs(140)),
+            )
+        }
+        _ => return request_within(socket, method, path, body, None).await,
+    };
+    let mut answer = std::pin::pin!(request_within(socket, method, path, body, limit));
+    tokio::select! {
+        result = &mut answer => result,
+        () = show_card(socket, field) => answer.await,
+    }
 }
 
 /// `request` that gives up after `limit`, saying which step Core stalled at, so a Core that is busy or restarting
@@ -1756,21 +1775,21 @@ fn unreadable(head: &[u8], body: &[u8]) -> io::Error {
     )
 }
 
-/// Sends a command to `/jobs`. While a card in the chat waits on the user for it, says so once on stderr (#4739). A
-/// card opens within its first 3 minutes or never, so a long command stops asking then.
 pub(crate) async fn send_job(socket: &str, body: Value) -> io::Result<Value> {
-    let mut answer = std::pin::pin!(request(socket, "POST", "/jobs", Some(body)));
+    request(socket, "POST", "/jobs", Some(body)).await
+}
+
+/// Report a waiting card once on stderr. Long commands stop checking after three minutes (#4739).
+async fn show_card(socket: &str, field: &str) {
     for _ in 0..36 {
-        if let Ok(value) = tokio::time::timeout(Duration::from_secs(5), &mut answer).await {
-            return value;
-        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let card = request_within(socket, "GET", "/card", None, Some(QUICK)).await;
-        if let Some(line) = card.ok().as_ref().and_then(|c| c["line"].as_str()) {
-            eprintln!("{line}");
+        if let Some(line) = card.ok().as_ref().and_then(|c| c[field].as_str()) {
+            use std::io::Write;
+            let _ = writeln!(io::stderr(), "{line}");
             break;
         }
     }
-    answer.await
 }
 
 /// Returns the finished command's stdout, or an error with its output.
@@ -3186,6 +3205,35 @@ mod tests {
         let error = answer.await.unwrap_err();
         let _ = std::fs::remove_file(&socket);
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    }
+
+    #[tokio::test]
+    async fn storage_checks_for_an_unlock_card_without_delaying_the_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Duration, timeout};
+        let socket = std::env::temp_dir().join(format!("storage-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let body = serde_json::json!({"action":"storage-usage"});
+        let call = super::request(socket.to_str().unwrap(), "POST", "/storage", Some(body));
+        let core = async {
+            let (mut usage, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 512];
+            while !buf.contains(&b'}') {
+                assert!(usage.read(&mut buf).await.unwrap() > 0);
+            }
+            let probe = timeout(Duration::from_secs(8), listener.accept()).await;
+            std::fs::remove_file(&socket).unwrap();
+            let (mut card, _) = probe.expect("storage waited silently").unwrap();
+            card.read_exact(&mut buf[..10]).await.unwrap();
+            assert_eq!(&buf[..10], b"GET /card ");
+            usage
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"bytes\":12}")
+                .await
+                .unwrap();
+            card
+        };
+        let (reply, _pending_card) = tokio::join!(timeout(Duration::from_secs(10), call), core);
+        assert_eq!(reply.unwrap().unwrap()["bytes"], 12);
     }
 
     /// #5750: a Cloud agent tried to turn on App control and Chrome scripting itself while its approval card waited.

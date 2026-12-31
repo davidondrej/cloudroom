@@ -896,11 +896,9 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
       ? { fallback: execution.fallback !== false }
       : {}),
     runsOn: agent
-      ? `${
-          execution.targetThreadId !== undefined
-            ? "Existing thread"
-            : automationEnvironmentLabel(execution)
-        } · ${PERMISSION_LABELS[execution.permissionMode] ?? execution.permissionMode}`
+      ? execution.targetThreadId !== undefined
+        ? "Existing thread · Uses its permissions"
+        : `${automationEnvironmentLabel(execution)} · ${PERMISSION_LABELS[execution.permissionMode] ?? execution.permissionMode}`
       : "Local · script",
     secrets: { fixed: `Everything on this ${COMPUTER}` },
     ...(agent ? { usageKey: { automationId: automation.id } } : {}),

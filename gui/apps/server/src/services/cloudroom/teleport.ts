@@ -61,7 +61,7 @@ import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
-import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
+import { capabilitiesSchema, coreModel, harnessProfile, refuseExperiment, telemetryErrorCode } from "./protocol.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import {
@@ -126,6 +126,7 @@ function harnessOf(providerId: string): Harness | undefined {
 export function assertTeleportAllowed(thread: Thread | null): void {
   if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
     throw new ApiError(409, "teleport_unavailable", DIRECTOR_TELEPORT_MESSAGE);
+  refuseExperiment(thread);
 }
 
 const blocksTeleport = (deps: AppDeps, child: Thread) =>

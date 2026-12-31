@@ -13,6 +13,7 @@ export * from "./event-data.js";
 export * from "./event-items.js";
 export * from "./event-rows.js";
 export * from "./events.js";
+export * from "./experiment.js";
 export * from "./git-state.js";
 export * from "./git-url-credentials.js";
 export * from "./gitlab-repository.js";

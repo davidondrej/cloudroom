@@ -171,6 +171,54 @@ it.each([
       );
 });
 
+it.each([true, false])("a Cloud Claude limit leaves the selected local login healthy (saw start: %s)", async (sawStart) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-cloud-"));
+  dirs.push(dataDir);
+  const thread = makeThreadResponse({ id: "t", providerId: "claude-code", executionTarget: "cloud" });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: { threads: { get: async () => thread } },
+  });
+  await fs.writeFile(path.join(dataDir, ".claude.json"), JSON.stringify({
+    oauthAccount: { emailAddress: "local@example.com" },
+  }));
+  await bb.storage.kv.set("accounts:v1", [account("added")]);
+  await bb.storage.kv.set("mac-login:v1", true);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["local", "added"] });
+  await bb.storage.kv.set("cloud:v1", "added");
+  const reset = Date.now() + 3 * 86_400_000;
+  vi.stubEnv("CLAUDE_CONFIG_DIR", dataDir);
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+  try {
+    await plugin(bb);
+    if (sawStart) await harness.emitThreadEvent("thread.active", { thread });
+    await harness.emitThreadEvent("turn.failed", makeTurnFailedEvent({
+      threadId: thread.id,
+      errorInfo: { category: "rate-limit", providerCode: "cloud_plan_limit", httpStatusCode: 429 },
+      rateLimits: {
+        providerId: "claude-code",
+        kind: "subscription-window",
+        status: "blocked",
+        windows: [{ providerKey: "seven_day", label: null, status: "blocked", resetsAtMs: reset }],
+        reachedReason: "seven_day",
+        overageStatus: null,
+        overageReason: null,
+      },
+    }));
+    expect(await harness.callRpc("accounts.list", { provider: "claude-code" })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "local", inUse: true, limitedUntil: null }),
+        expect.objectContaining({ id: "added", limitedUntil: reset }),
+      ]),
+    );
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 it(
   "Antigravity rejects a malformed token file with many braces without hanging",
   { timeout: 1_000 },
@@ -1206,7 +1254,7 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
     await bb.storage.kv.set("accounts:v1", [
       { ...account("added"), profile: "added", plan: "pro", tier: "pro" },
     ]);
-    await bb.storage.kv.set("cloud:v1", "added");
+    await bb.storage.kv.set("cloud:v1", login);
     await bb.storage.kv.set("order:v1", {
       "claude-code": login === "local" ? ["local", "added"] : ["added", "local"],
     });

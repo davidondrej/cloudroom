@@ -35,7 +35,7 @@ import {
   type ModelShortcutCommandSuggestion,
   type TypeaheadSuggestion,
 } from "./mentions/typeahead-types";
-import { isSkillMention } from "./mentions/prompt-mention-display";
+import { isExperimentLabel, isSkillMention } from "./mentions/prompt-mention-display";
 import {
   isPromptActionAtCursor,
   promptActionCommand,
@@ -414,15 +414,16 @@ export function usePromptTypeahead({
     const editor = api.ref.current;
     if (!editor || active === null || active.char !== "/") return;
     const trailingText = pillSpacer(editor.state.doc, active.to);
+    const resource = item.insertAsText
+      ? null
+      : promptCommandResourceFromSuggestion({
+          suggestion: item,
+          trigger: active.char,
+        });
     insertPill({
       editor,
       range: { from: active.from, to: active.to },
-      resource: item.insertAsText
-        ? null
-        : promptCommandResourceFromSuggestion({
-            suggestion: item,
-            trigger: active.char,
-          }),
+      resource,
       serializedText: `${active.char}${item.name}`,
       trailingText,
       dismissal: {
@@ -435,6 +436,10 @@ export function usePromptTypeahead({
       },
       clearQuery: () => command.onQueryChange(null),
     });
+    // An experiment always runs in Cloud, so a new thread's row says so.
+    if (resource && isExperimentLabel(resource)) {
+      locationCommands?.find(({ name }) => name === "cloud")?.onSelect();
+    }
   };
 
   // Our own commands change a setting instead of inserting text, so they only

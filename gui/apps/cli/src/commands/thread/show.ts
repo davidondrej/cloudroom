@@ -1,5 +1,6 @@
 import { prependOlderTimelineRows } from "@cloudroom/client-core";
 import {
+  cloudGitEnvironmentId,
   describeThreadInterruption,
   resolveEnvironmentMergeBaseBranch,
   type Environment,
@@ -531,9 +532,24 @@ export function registerShowCommand(
           return cachedEnv;
         };
 
+        // A Cloud thread's Git answers under an ID made from its own, and it compares with its default branch.
+        const cloudGitId =
+          thread.executionTarget === "cloud"
+            ? cloudGitEnvironmentId(threadId)
+            : null;
+        const cloudBase = async (environmentId: string): Promise<string> => {
+          const res = await sdk.environments.status({ environmentId });
+          return res.outcome === "available"
+            ? res.workspace.branch.defaultBranch
+            : "main";
+        };
+
         const resolveMergeBase = async (override?: string): Promise<string> => {
           const branch =
-            override ?? resolveEnvironmentMergeBaseBranch(await getEnv());
+            override ??
+            (cloudGitId
+              ? await cloudBase(cloudGitId)
+              : resolveEnvironmentMergeBaseBranch(await getEnv()));
           if (!branch) {
             throw new Error(
               "Thread environment does not have a merge base branch",
@@ -552,9 +568,10 @@ export function registerShowCommand(
         }
 
         let gitDiff: GitDiffOutcome | undefined;
-        if (opts.gitDiff && thread.environmentId) {
+        const gitId = cloudGitId ?? thread.environmentId;
+        if (opts.gitDiff && gitId) {
           const query = await buildDiffQuery(opts, resolveMergeBase);
-          gitDiff = await loadGitDiff(sdk, thread.environmentId, query);
+          gitDiff = await loadGitDiff(sdk, gitId, query);
         }
 
         const envId = thread.environmentId;

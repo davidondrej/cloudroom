@@ -2775,6 +2775,16 @@ export default async function plugin(room: RoomPluginApi) {
     },
   );
 
+  // Cloud can still be on another account, for example when this computer's login isn't approved for Cloud.
+  const turnAccount = (provider: Provider, target?: string) => {
+    if (target !== "cloud" || provider !== "claude-code" || inCloud === null || cloudPending !== null)
+      return current(provider);
+    const known = inCloud === LOCAL
+      ? macCloudReady()
+      : accounts.some((account) => account.provider === provider && account.id === inCloud);
+    return known ? inCloud : current(provider);
+  };
+
   room.events.on("turn.failed", async (event) => {
     const category = event.errorInfo?.category;
     // Wait for a login switch without limiting the whole account.
@@ -2818,9 +2828,9 @@ export default async function plugin(room: RoomPluginApi) {
     if (!provider.success || (modelCredits && provider.data !== "claude-code")) return;
     // The machine's own login hit its limit: no account here is limited, and no switch here moves the thread.
     if (onOwnLogin(thread)) return;
-    // Local turns started before plugin startup have no known account. Cloud uses the selected login.
+    // Local turns started before plugin startup have no known account.
     const ran = observed?.key.startsWith(`${provider.data}:`) ? observed : undefined;
-    const used = ran?.id ?? current(provider.data);
+    const used = ran?.id ?? turnAccount(provider.data, thread?.executionTarget);
     // Cloud Antigravity only matches the desktop pick once Cloud confirmed following it.
     if (thread?.executionTarget === "cloud" && provider.data === "acp-antigravity" && agyInCloud !== used)
       return;
@@ -2957,7 +2967,7 @@ export default async function plugin(room: RoomPluginApi) {
       thread.executionTarget === "cloud" &&
       (thread.providerId === "claude-code" || thread.providerId === "acp-antigravity")
     )
-      noteThreadAccount(thread.id, thread.providerId, current(thread.providerId));
+      noteThreadAccount(thread.id, thread.providerId, turnAccount(thread.providerId, thread.executionTarget));
   });
   room.events.on("thread.failed", ({ thread }) => {
     turnBegan.delete(thread.id);

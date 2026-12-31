@@ -17,6 +17,8 @@ export interface ThreadCreateServiceRequestInput {
   executionTarget?: "local" | "cloud";
   requestId?: string;
   baseBranch?: string;
+  cloudSecrets?: CreateThreadRequest["cloudSecrets"];
+  cloudAllowMac?: CreateThreadRequest["cloudAllowMac"];
   environment: CreateThreadEnvironmentArgs;
   executionInputSources?: CreateThreadRequest["executionInputSources"];
   /**

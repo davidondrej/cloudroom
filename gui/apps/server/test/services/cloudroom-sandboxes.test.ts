@@ -1012,7 +1012,7 @@ it("sends a new thread's first message before its project copy starts, so a slow
 // killed branch switch ends as failed. A failed check or status write holds the first message until a retry marks it,
 // and one that keeps failing fails the start. A Personal child's folder comes from its session.
 it.each([
-  ["existing checkout", null], ["fresh clone", null], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
+  ["existing checkout", null], ["fresh clone", null], ["fresh clone", "room base"], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
   ["existing checkout", "checkout probe"], ["personal child", "checkout probe"], ["existing checkout", "status write"], ["existing checkout", "status write x3"],
   ["existing checkout", "agent branch"], ["existing checkout", "leftover branch"], ["existing checkout", "leftover tag"], ["child", null], ["child", "agent branch"], ["child", "leftover env"], ["fresh clone", "clone 504"], ["existing checkout", "branch dropped"], ["existing checkout", "workspace slow"], ["child", "workspace late"],
 ] as const)("`room-cli files wait` reads a new thread's %s as copying until its branch and files are ready (#816, fault: %s)", async (kind, fault) => {
@@ -1025,6 +1025,11 @@ it.each([
   git(join(root, "seed"), "add", "-A"); git(join(root, "seed"), "commit", "-q", "-m", "Base");
   git(root, "clone", "-q", "--bare", "seed", origin);
   if (kind !== "fresh clone") git(root, "clone", "-q", origin, folder);
+  const baseBranch = fault === "room base" ? "room/other-1234" : fault === "leftover tag" ? "origin/main" : undefined;
+  if (fault === "room base") {
+    git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Other thread");
+    git(join(root, "seed"), "push", "-q", origin, `HEAD:refs/heads/${baseBranch}`);
+  }
   // A Cloud child in a sandbox of its own gets its parent's code, committed here, once its copy lands.
   const source = join(root, "parent");
   if (kind === "child") { git(root, "clone", "-q", origin, source); await writeFile(join(source, "file0.txt"), "parent\n"); git(source, "commit", "-qam", "Parent work"); }
@@ -1123,7 +1128,8 @@ it.each([
   if (fault === "workspace late") vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...args: unknown[]) => later(run, ms === 9 * 60_000 ? 8_000 : ms, ...args)) as typeof setTimeout);
   try {
     await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
-    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(fault === "leftover tag" ? { baseBranch: "origin/main" } : {}), executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
+    const localParent = fault === "room base" ? createThread(harness.deps.db, harness.deps.hub, { executionTarget: "local", projectId: project.id, providerId: "codex", status: "idle" }) : null;
+    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ baseBranch, executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: localParent?.id ?? parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
     expect(created.status, await created.clone().text()).toBe(201);
     if (fault === "status write x3") {
       const thread = (await created.json()) as { id: string };
@@ -1147,6 +1153,12 @@ it.each([
     // The agent's own branch keeps its commit; a child's code lands only on the thread's branch (#1377).
     else if (fault === "agent branch") expect({ ...atDone, log: git(folder, "log", "--format=%s", "feature") }).toEqual({ marker: kind === "child" ? expect.stringMatching(/^failed: The folder was already on the agent's own branch feature/) : "ready", branch: "feature", status: "", log: "Agent work\nBase" });
     else expect(atDone).toEqual({ marker: kind === "personal child" ? expect.stringMatching(/^failed: The source thread's code was not copied/) : "ready", branch: expect.stringMatching(/^room\//), status: "" });
+    if (fault === "room base") {
+      const { id } = await created.json() as { id: string };
+      expect(atDone!.branch).toBe(`room/files-ready-${id.slice(-4)}`);
+      expect(git(folder, "log", "-1", "--format=%s")).toBe("Other thread");
+      expect(git(folder, "rev-parse", `${baseBranch}@{upstream}`)).toBe(git(folder, "rev-parse", "HEAD"));
+    }
     if (kind === "child" && !fault) expect(git(folder, "log", "-1", "--format=%s")).toBe("Parent work");
     if (fault?.startsWith("leftover")) {
       // A refused switch renames the old branch, as main's child landing does; a refreshed one keeps it.
@@ -3047,6 +3059,36 @@ it("Uncensored re-asks 10 minutes after a 'not eligible' answer, so bought credi
     expect(await service.sandboxes.uncensored()).toMatchObject({ token: "fake-token" });
     expect(calls).toBe(2);
   } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
+});
+
+it.each(["CLI", "desktop"])("rechecks a denied Uncensored turn when %s usage shows a top-up (#5309)", async (source) => {
+  let extra = 100, checks = 0;
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (input.action === "mode") return res.end(JSON.stringify({ sandboxes: true, plan: "free" }));
+    if (input.action === "usage" || input.action === "usage_view")
+      return res.end(JSON.stringify({ plan: "free", credits: 0, credits_limit: 1000, extra_credits: extra }));
+    checks++;
+    res.end(JSON.stringify(extra >= 10_000 ? { eligible: true, accepted: true, token: "fake-token", expiresAt: Date.now() + 60_000,
+      models: [{ id: "test" }], baseUrl: "http://localhost" } : { eligible: false }));
+  });
+  const url = await listen(website);
+  const directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  const usage = () => source === "CLI" ? directory.usageView() : directory.refreshUsageNow();
+  const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    await usage();
+    await expect(directory.uncensoredForTurn()).rejects.toMatchObject({ status: 403 });
+    clock.mockReturnValue(now + 30_000);
+    await usage();
+    await expect(directory.uncensoredForTurn()).rejects.toMatchObject({ status: 403 });
+    expect(checks).toBe(1);
+    extra += 10_000;
+    clock.mockReturnValue(now + 60_000);
+    await usage();
+    await expect(directory.uncensoredForTurn()).resolves.toMatchObject({ token: "fake-token" });
+  } finally { clock.mockRestore(); directory.reset(); website.close(); }
 });
 
 it("a spawn that lands on the account's own idle VPS skips a cached Cloud credits refusal, and its wake keeps the credits notice (#4424)", async () => {

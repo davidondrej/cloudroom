@@ -8,7 +8,10 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import type { ProviderModelCatalogScope } from "@cloudroom/domain";
+import {
+  ACP_AGENT_MANAGED_REASONING_EFFORT,
+  type ProviderModelCatalogScope,
+} from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import {
   hostsQueryKey,
@@ -437,6 +440,31 @@ describe("useThreadCreationOptions", () => {
     act(() => result.current.setSelectedModel("project-default"));
     await waitFor(() => expect(result.current.reasoningLevel).toBe("high"));
     expect(result.current.executionInputSources.reasoningLevel).toBeUndefined();
+  });
+
+  it("keeps a supported effort when ACP reports a placeholder instead of a real medium-only model (#712)", async () => {
+    const response = executionOptionsResponse();
+    response.providers[0]!.reasoningLevels = [
+      { id: "medium", label: "Medium" },
+      { id: "max", label: "Max" },
+    ];
+    response.models[0]!.supportedReasoningEfforts = [ACP_AGENT_MANAGED_REASONING_EFFORT];
+    response.models[1]!.supportedReasoningEfforts = [{ reasoningEffort: "medium", description: "Medium" }];
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue(response);
+    const { result } = renderHook(
+      () => useThreadCreationOptions({ initialProviderId: GLOBAL_PROVIDER_ID, initialReasoningLevel: "max" }),
+      { wrapper: createQueryClientTestHarness().wrapper },
+    );
+
+    await waitFor(() => expect(result.current.selectedModel).toBe("global-model"));
+    expect(result.current.reasoningLevel).toBe("max");
+    expect(result.current.reasoningOptions).toEqual([]);
+
+    act(() => result.current.setReasoningLevel("ultra"));
+    expect(result.current.reasoningLevel).toBe("max");
+    act(() => result.current.setSelectedModel("project-model"));
+    expect(result.current.reasoningLevel).toBe("medium");
+    expect(result.current.reasoningOptions.map((option) => option.value)).toEqual(["medium"]);
   });
 
   it("persists the reconciled reasoning level when switching to a shorter model ladder", async () => {

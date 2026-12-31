@@ -266,6 +266,27 @@ export async function threadShare(deps: AppDeps, threadId: string, fresh = false
   return result;
 }
 
+/** The signed-in account, for a click that changes a thread's link. The website changes only this account's shares, so
+ *  another account's link — including an older record without accountId — is never replaced or forgotten while it still opens. */
+async function sharingAccount(deps: AppDeps, threadId: string, entry: StoredShare | undefined, checkOpen = true): Promise<string | undefined> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) throw new ApiError(409, "cloudroom_signed_out", "Sign in to Cloudroom to share threads.");
+  const accountId = accountIdOf(account);
+  if (!entry) return accountId;
+  if (entry.accountId && accountId && entry.accountId === accountId) return accountId;
+  const token = entry.url.match(TOKEN)?.[1];
+  if (!entry.accountId || !accountId) {
+    const remote = shareLinkSchema.nullable().catch(null).parse((await website(deps, { action: "get", thread: threadId }) as { share?: unknown }).share ?? null);
+    if (token && remote?.url.match(TOKEN)?.[1] === token) return accountId;
+  }
+  const opens = !checkOpen || await website(deps, { action: "open", token }).then(() => true, (error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return false;
+    throw error;
+  });
+  if (opens) throw new ApiError(409, "cloudroom_other_account", "Another Cloudroom account shared this thread. Sign in to that account to update or stop it.");
+  return accountId;
+}
+
 export async function shareThread(deps: AppDeps, threadId: string): Promise<ThreadShare> {
   const thread = getThread(deps.db, threadId);
   if (!thread || thread.deletedAt) throw new ApiError(404, "thread_not_found", "Thread not found.");
@@ -276,7 +297,7 @@ export async function shareThread(deps: AppDeps, threadId: string): Promise<Thre
   if (!raw.messages.length) throw new ApiError(409, "nothing_to_share", "This thread has no messages to share yet.");
   const built = (await buildSharePayload(thread, raw))!;
   const existing = (await readStore(deps))[threadId];
-  const accountId = accountIdOf(await cloudroom(deps).sandboxes.account().catch(() => null));
+  const accountId = await sharingAccount(deps, threadId, existing);
   const value = await website(deps, { action: "save", ...built.payload });
   const link = shareLinkSchema.parse((value as { share?: unknown }).share);
   // New shares default to auto-update after replies; older grandfathered shares keep their saved preference.
@@ -441,13 +462,9 @@ async function runAutoUpdateShare(deps: AppDeps, threadId: string): Promise<void
   }
 }
 
-export async function stopSharing(deps: AppDeps, threadId: string): Promise<void> {
+async function stopShareEntry(deps: AppDeps, threadId: string, checkOpen: boolean): Promise<void> {
   const entry = (await readStore(deps))[threadId], link = entry?.url;
-  const accountId = accountIdOf(await cloudroom(deps).sandboxes.account());
-  // The website stops only this account's shares. Forgetting another account's would leave its link public for good.
-  if (entry?.accountId && accountId && entry.accountId !== accountId) {
-    throw new ApiError(409, "cloudroom_other_account", "Another Cloudroom account shared this thread. Sign in to that account to stop sharing it.");
-  }
+  await sharingAccount(deps, threadId, entry, checkOpen);
   cancelAutoUpdate(deps.config.dataDir, threadId);
   await website(deps, { action: "stop", thread: threadId });
   await updateStore(deps, (store) => { delete store[threadId]; });
@@ -455,13 +472,22 @@ export async function stopSharing(deps: AppDeps, threadId: string): Promise<void
   track(deps, "stopped", link, threadId);
 }
 
+export function stopSharing(deps: AppDeps, threadId: string): Promise<void> {
+  return stopShareEntry(deps, threadId, true);
+}
+
 /** Deleting a thread or project also deletes its shared copies, so old links stop working. Checks every share this
  *  computer made, so one that a signed-out or offline delete, or one under another account, missed goes with the next delete. */
 export async function stopSharingDeleted(deps: AppDeps): Promise<void> {
   try {
-    for (const threadId of Object.keys(await readStore(deps))) {
+    const account = await cloudroom(deps).sandboxes.account();
+    if (!account) return;
+    const accountId = accountIdOf(account);
+    for (const [threadId, entry] of Object.entries(await readStore(deps))) {
+      // Another account's link waits for that account. Asking whether it still opens would load the whole thread each time.
+      if (entry.accountId && accountId && entry.accountId !== accountId) continue;
       const thread = getThread(deps.db, threadId);
-      if (!thread || thread.deletedAt) await stopSharing(deps, threadId).catch(() => {});
+      if (!thread || thread.deletedAt) await stopShareEntry(deps, threadId, false).catch(() => {});
     }
   } catch { /* never fails a delete; the next one tries again */ }
 }

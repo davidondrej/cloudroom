@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { cliSelectsModel, encodeClientTurnRequestIdNumber, EXPERIMENT_TAG, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import { createPiLocalModelChecker, isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
@@ -248,6 +248,12 @@ export function isCloudThread(thread: Pick<Thread, "executionTarget">): boolean 
 
 export function requireNativeThread(thread: Pick<Thread, "executionTarget">): void {
   if (isCloudThread(thread)) throw new ApiError(409, "cloudroom_unsupported", "This action is not supported for Cloud threads. Native execution is blocked.");
+}
+
+/** An experiment stays in its own sandbox, with the one agent login it has: no fork, Teleport, other agent, or other project
+ *  (a move brings that project's `.env` files). docs/scopes/experiments.md */
+export function refuseExperiment(thread: Pick<Thread, "originPluginId"> | null): void {
+  if (thread?.originPluginId === EXPERIMENT_TAG) throw new ApiError(409, "cloudroom_unsupported", "An experiment stays in its own sandbox, with its own agent. Start a new thread instead.");
 }
 
 export function storageMessage(storage: Storage | null): string | null {
@@ -634,7 +640,7 @@ export const young = (record: SessionRecord) => record.timestamp_ms === undefine
 export const keySourceOf = (input: string | undefined) =>
   input ? z.object({ key_source: z.string().optional(), secrets: z.string().optional(), allow_mac: z.boolean().optional() })
     .transform(({ key_source: from, ...asked }) => ({ from, ...asked })).safeParse(JSON.parse(input)).data : undefined;
-export type KeySource = ReturnType<typeof keySourceOf>;
+export type KeySource = (NonNullable<ReturnType<typeof keySourceOf>> & { harness?: string }) | undefined;
 
 /** Commands that make the agent run. A goal's pause or clear doesn't. */
 export const startsWork = (item: Command) => ["prompt", "steer", "resume", "compact", "rewind"].includes(item.command)

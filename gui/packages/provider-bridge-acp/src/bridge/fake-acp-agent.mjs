@@ -762,6 +762,7 @@ async function handlePrompt(message) {
         options: [
           { optionId: "yes", name: "Allow", kind: "allow_once" },
           { optionId: "always", name: "Always allow", kind: "allow_always" },
+          { optionId: "session", name: "Allow for this session", kind: "allow_always" },
           { optionId: "no", name: "Deny", kind: "reject_once" },
         ],
       });

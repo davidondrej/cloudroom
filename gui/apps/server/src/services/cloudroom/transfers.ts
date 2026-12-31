@@ -192,8 +192,10 @@ export class CloudTransfers {
       // The default branch is fetched by name, so `origin/<default>` moves too and the Diff panel compares against it.
       const fetchBase = !base ? `{ { origin_head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) && git fetch -q origin "refs/heads/\${origin_head#origin/}" 2>/dev/null; } || ${fetch("HEAD")}; }` : base.startsWith("origin/") ? `{ ${fetch(`refs/heads/${base.slice(7)}`)} || ${fetch(`refs/heads/${base}`)}; }` : fetch(`refs/heads/${base}`);
       const leftover = `case "$current" in ${own}) ;; *) { [ -z "$(git status --porcelain -uno)" ] && ! git rev-parse -q --verify "$current@{upstream}" >/dev/null && ${fetchBase} && git checkout -q --no-overwrite-ignore -b ${quoted} FETCH_HEAD 2>/dev/null; } || ${rename} ;; esac`;
+      // A clone tracks its selected base, even a room/ or cloudroom/ branch. An unpushed snapshot still needs the refresh above (#5264).
+      const fromRoom = base ? `if [ "$current" = '${base}' ] && git rev-parse -q --verify "$current@{upstream}" >/dev/null; then git checkout -q -b ${quoted}; else ${leftover}; fi` : leftover;
       const script = create
-        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ${leftover} ;; *) ${moves}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
+        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ${fromRoom} ;; *) ${moves}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
         // A rename moves only this thread's branch, never a leftover one setup has yet to replace.
         : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in ${own}${bootstrap ? `|'${bootstrap}'` : ""}) ${rename} ;; esac`;
       // One switch at a time per checkout: a retry waits for the try whose answer was lost, then finds its branch and
@@ -205,7 +207,10 @@ export class CloudTransfers {
       if (create && result.code === kept && branch) { onKept?.(branch); return null; }
       // A detached checkout exits 0 with no branch to switch. A failed or killed command, or any other branch, means the
       // switch failed (#816).
-      if (!create || (result.code === 0 && (!branch || /^(room|cloudroom)\//.test(branch)))) return null;
+      if (!create || (result.code === 0 && !branch)) return null;
+      if (result.code === 0 && branch && /^(room|cloudroom)\//.test(branch)) {
+        return branch === base ? `Cloudroom could not switch to the thread's branch ${name}. The folder is still on the base branch ${base}.` : null;
+      }
       return `Cloudroom could not switch the folder to the thread's branch ${name}${branch ? `, so it is still on ${branch}` : ""}. Git said: ${Buffer.from(result.stderr, "hex").toString().trim().slice(-300) || `exit code ${result.code}`}`;
     } catch (error) {
       // A rename that fails never blocks the agent; the next title change retries.
@@ -265,7 +270,7 @@ export class CloudTransfers {
   /** Copies a new thread's project. If its sandbox sleeps or drops mid-copy (say, the usage cap paused it), the copy waits
    *  and restarts on the thread's next connection, up to 3 times, instead of failing. */
   copy(client: CloudroomClient, job: ProjectCopyJob, landed: Landed, after?: Promise<void>, tries = 0): void {
-    copyProject(this.rt.host.deps, client, job, (error, partial) => {
+    copyProject(this.rt.host.deps, client, { ...job, codeLink: () => this.rt.sandboxes.codeLink(job.threadId, job.repository!, job.branch) }, (error, partial) => {
       // A copy that falls short shows no error card, so the log is where we see how often it happens.
       if (error ?? partial) this.rt.host.warn("Cloud project copy fell short", error ?? partial, { threadId: job.threadId });
       return landed(error, client, partial);

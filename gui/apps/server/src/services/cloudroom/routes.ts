@@ -142,7 +142,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (!threadId) return next();
     const problem = browserRequestProblem(context, deps);
     if (problem) throw new ApiError(problem.status, "forbidden_origin", problem.error);
-    return context.json(await cloudGitResponse(deps, threadId, context, (script, stdin) => cloudroom(deps).runInCheckout(threadId, script, stdin, context.req.raw.signal)));
+    // Only `room-cli thread show --git-diff` asks for the whole diff, maybe long after the thread finished, so it wakes the sandbox.
+    const wake = context.req.path.endsWith("/diff");
+    return context.json(await cloudGitResponse(deps, threadId, context, (script, stdin) => cloudroom(deps).runInCheckout(threadId, script, stdin, context.req.raw.signal, wake)));
   });
   app.use("/api/v1/cloudroom", localOnly);
   app.use("/api/v1/cloudroom/*", localOnly);
@@ -1505,6 +1507,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       }
     }
     if (["/tabs", "/read", "/unread", "/pin", "/unpin", "/pin-order"].includes(path)) return next();
+    if (context.req.method === "PATCH" && path === "/plugin-metadata") return next();
     if (context.req.method === "POST" && ["/archive-all", "/unarchive"].includes(path)) return next();
     if (context.req.method === "DELETE" && path === "") return next();
     if (context.req.method === "POST" && ["/send", "/queued-messages", "/stop", "/compact", "/context/clear", "/edit-message", "/move", "/host-files/exist"].includes(path)) return next();

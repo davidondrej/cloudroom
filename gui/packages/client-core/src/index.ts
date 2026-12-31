@@ -10,6 +10,7 @@ export * from "./prompt/fork.js";
 export * from "./prompt/fresh-thread-request.js";
 export * from "./prompt/mentions.js";
 export * from "./prompt/message-context.js";
+export * from "./prompt/page-notes.js";
 export * from "./prompt/permission.js";
 export * from "./prompt/queued.js";
 export * from "./sidebar/harnessThreadGroups.js";

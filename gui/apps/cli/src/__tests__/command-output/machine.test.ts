@@ -15,6 +15,8 @@ import {
   resolveMachineId,
 } from "../../commands/machine.js";
 import { registerCloudCommands } from "../../commands/cloudroom.js";
+import { registerListCommand } from "../../commands/thread/list.js";
+import { makeThread } from "../helpers/command-output-fixtures.js";
 
 const hosts: Host[] = [
   {
@@ -344,6 +346,47 @@ describe("room-cli machine command output", () => {
         ).toBe(true);
     },
   );
+
+  it("shows Free's thread cap on status, retry and list only while blocked (#5262)", async () => {
+    const register: CommandRegistrar = (program) => {
+      registerCloudCommands(program, () => "http://server");
+      registerListCommand(program.command("thread"), () => "http://server");
+    };
+    const thread = makeThread({ id: "thr_new", projectId: "proj", providerId: "codex", executionTarget: "cloud", status: "pending" });
+    stubServerApi({
+      "v1.threads.$get": async () => [thread, { ...thread, id: "thr_other" }],
+      "v1.projects.$get": async () => [],
+    });
+    const output = async (...args: string[]) => {
+      vi.mocked(console.log).mockClear();
+      await runCommand(args, register);
+      return collectLogPayloads(vi.mocked(console.log)).join("\n");
+    };
+    for (const capped of [true, false]) {
+      vi.mocked(globalThis.fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/thr_new")) return Response.json({ launchCap: capped });
+        if (String(url).endsWith("/account")) return Response.json({ ready: true, cloudLimit: capped ? { kind: "threads", resetsAt: null } : null });
+        return Response.json({ ok: true });
+      });
+      const status = await output("cloud", "status");
+      const retry = await output("cloud", "retry-start", thread.id);
+      const list = await output("thread", "list");
+      expect(status).toContain("Cloud connected");
+      expect(status.includes("cloudroom.dev/billing")).toBe(capped);
+      expect(retry).toContain(capped ? "cloudroom.dev/billing" : "Cloud start retried with the original request ID.");
+      expect(list).toContain("pending");
+      expect(list.includes("@thread:thr_new You reached the Free plan")).toBe(capped);
+      expect(list).not.toContain("@thread:thr_other You reached");
+    }
+    vi.mocked(globalThis.fetch).mockImplementation(async (url) => {
+      if (String(url).endsWith("/thr_new")) return Response.json({ waiting: "You started 10 new cloud threads this month, the Free plan's limit. It resets on Jan 31, or upgrade or buy credits at cloudroom.dev/billing.", launchCap: true });
+      if (String(url).endsWith("/account")) return Response.json({ ready: true, cloudLimit: { kind: "credits", resetsAt: null } });
+      return Response.json({ ok: true });
+    });
+    expect(await output("cloud", "status")).toContain("out of Cloud Credits");
+    expect(await output("cloud", "retry-start", thread.id)).toContain("It resets on Jan 31");
+    expect(await output("thread", "list")).toContain("@thread:thr_new You started 10 new cloud threads this month");
+  });
 
   it("room-cli cloud status shows the VPS's disk and why it takes no new threads (#1512)", async () => {
     const disk = { used: 91 * 1024 ** 3, total: 100 * 1024 ** 3 };

@@ -222,10 +222,10 @@ function isKnownBinaryMediaMimeType(mimeType: string): boolean {
   );
 }
 
-function matchesIfRange(
+export function matchesIfRange(
   ifRange: string | undefined,
   entityTag: string,
-  lastModified: string,
+  lastModified?: string,
 ): boolean {
   if (ifRange === undefined) return true;
   const trimmed = ifRange.trim();
@@ -233,10 +233,13 @@ function matchesIfRange(
   if (trimmed.startsWith('"') || trimmed.startsWith("W/")) {
     return !trimmed.startsWith("W/") && trimmed === entityTag;
   }
-  return trimmed === lastModified;
+  if (lastModified === undefined || trimmed !== lastModified) return false;
+  // RFC 9110 §8.8.2.2: HTTP-date is only a strong validator when strictly older than the current second.
+  const modifiedMs = Date.parse(lastModified);
+  return Number.isFinite(modifiedMs) && Date.now() - modifiedMs >= 2_000;
 }
 
-function parseSingleByteRange(
+export function parseSingleByteRange(
   rangeHeader: string | undefined,
   size: number,
 ): { start: number; end: number } | "unsatisfiable" | null {

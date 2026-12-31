@@ -1,6 +1,8 @@
 import {
   CLOUD_NATIVE_FORK_PROVIDERS,
+  EXPERIMENT,
   followModel,
+  isExperiment,
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
@@ -8,6 +10,8 @@ import {
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { normalizeCloudProvider, unsupportedCloudProvider } from "../cloudroom/events.js";
+import { refuseExperiment } from "../cloudroom/protocol.js";
+import { asksForExperiment } from "../plugins/plugin-mentions.js";
 import { rememberFirstAgent } from "../system/first-agent.js";
 import { noteMessageSent } from "../system/first-response-telemetry.js";
 import type { TelemetryExecution } from "../system/telemetry.js";
@@ -819,6 +823,10 @@ export async function createThreadFromRequest(
     forkPoint?: ThreadForkPoint;
   } = {},
 ): Promise<CreatedThread> {
+  // `/experiment` in a new thread's first message locks it (docs/scopes/experiments.md). A fork already ran, so its agent
+  // starts a locked thread instead (EXPERIMENT_RULES).
+  if (!rawRequestInput.originKind && !rawRequestInput.sourceThreadId && !isExperiment(rawRequestInput.cloudSecrets) && asksForExperiment(rawRequestInput.input))
+    rawRequestInput = { ...rawRequestInput, executionTarget: "cloud", environment: { type: "project-default" }, cloudSecrets: EXPERIMENT, cloudAllowMac: undefined, permissionMode: undefined };
   const project = requirePublicProjectForThreadCreate(
     deps,
     rawRequestInput.projectId,
@@ -864,6 +872,7 @@ export async function createThreadFromRequest(
   }
   const sourceId = rawRequestInput.sourceThreadId ?? rawRequestInput.parentThreadId;
   const source = sourceId ? getThread(deps.db, sourceId) : null;
+  refuseExperiment(source);
   // Imported chats are old work: they start nothing and keep the model they ran.
   const importsChat =
     options.importedFork !== undefined ||

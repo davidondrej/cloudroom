@@ -312,7 +312,7 @@ describe("claude-code interactive requests", () => {
       subject: {
         kind: "file_change",
         itemId: "toolu_edit",
-        writeScope: null,
+        writeScope: "/tmp/project/README.md",
         sessionGrant: {
           network: null,
           fileSystem: {

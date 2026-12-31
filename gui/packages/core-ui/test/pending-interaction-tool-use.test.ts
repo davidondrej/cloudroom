@@ -71,6 +71,16 @@ describe("describePendingInteractionToolUse", () => {
     });
   });
 
+  it("names what Allow for session grants, as every other card does", () => {
+    const interaction = toolUseInteraction({ reason: null });
+    if (interaction.payload.kind !== "approval") throw new Error("unexpected");
+    interaction.payload.sessionGrantLabel = "Approve for this session";
+    expect(formatPendingInteractionSubjectDetailLines(interaction)).toEqual([
+      "Tool: mcp__github__create_issue",
+      "Session grant: Approve for this session",
+    ]);
+  });
+
   it("falls back to the present-tense label and omits the optional lines", () => {
     const interaction = toolUseInteraction({ reason: null });
     expect(formatPendingInteractionSummary({ interaction })).toBe(

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import { LIMITED_NOTE, cliSelectsModel, cloudLoginProvider, defaultReasoningLevel, isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, PERSONAL_PROJECT_ID, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { EXPERIMENT_TAG, isExperiment, limitedNote, cliSelectsModel, cloudLoginProvider, defaultReasoningLevel, isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, PERSONAL_PROJECT_ID, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, EditMessageRequest, EditMessageResponse, SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudAccountAuth } from "./account-auth.js";
@@ -73,7 +73,7 @@ export class CloudMessaging {
     // a pushed branch, or gets fewer keys (that folder can hold .env files), starts from GitHub.
     const localCode = !codeFrom && parent && sandbox && !limited && !request.baseBranch && request.projectId === parent.projectId && request.projectId !== PERSONAL_PROJECT_ID
       && await hasLocalCode(this.rt.host.deps, parent) ? parent.id : undefined;
-    const envFiles = request.cloudSecrets?.split(",").some((name) => name.trim() === ".env");
+    const experiment = isExperiment(request.cloudSecrets), envFiles = !experiment && request.cloudSecrets?.split(",").some((name) => name.trim() === ".env");
     const keys = { ...await keyFields(this.rt, codeFrom), ...(limited ? { secrets: request.cloudSecrets, ...(envFiles ? {} : { no_env: true }) } : {}), allow_mac: request.cloudAllowMac };
     const project = this.rt.host.getProject(request.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
@@ -132,7 +132,7 @@ export class CloudMessaging {
     if (capabilities && remoteModel && !piDefault && !((sandbox || slowHealth) && profile?.models === null) && !(sandbox && request.providerId === "acp-opencode")) validateReasoning(request.providerId, remoteModel.model, reasoning, capabilities);
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const providerId = request.providerId;
-    const projectNote = [project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id), limited && LIMITED_NOTE].filter(Boolean).join("\n\n") || undefined;
+    const projectNote = [project.id === PERSONAL_PROJECT_ID || experiment ? undefined : await localProjectNote(this.rt.host.deps, project.id), limited && limitedNote(request.cloudSecrets)].filter(Boolean).join("\n\n") || undefined;
     let created = false;
     const titleInput = request.input.filter((part) => part.visibility !== "agent-only");
     const thread = this.rt.host.db.transaction((tx) => {
@@ -145,8 +145,8 @@ export class CloudMessaging {
         ...(fork ? { originKind: "fork" as const, sourceThreadId: fork.sourceThreadId } : {}),
         title: request.title, titleFallback: this.rt.host.deriveTitleFallback(titleInput), pinned: request.pinned, sectionId: request.sectionId, visibility: request.visibility,
         mcpConfig: request.mcpConfig,
-        originPluginId: request.originPluginId,
-        pluginMetadata: request.pluginMetadata && request.originPluginId ? { pluginId: request.originPluginId, metadata: request.pluginMetadata } : null,
+        originPluginId: experiment ? EXPERIMENT_TAG : request.originPluginId,
+        pluginMetadata: !experiment && request.pluginMetadata && request.originPluginId ? { pluginId: request.originPluginId, metadata: request.pluginMetadata } : null,
       });
       tx.insert(cloudroomThreads).values({ threadId: made.id, coreUrl: connection ? connection.url : SANDBOX_PREFIX + made.id, startRequestId, model, reasoning }).run();
       tx.insert(cloudroomCommands).values({

@@ -22,6 +22,7 @@ import {
   ROOM_DESKTOP_BROWSER_MAX_TITLE_LENGTH,
   ROOM_DESKTOP_BROWSER_MAX_URL_LENGTH,
   clampRoomDesktopBrowserViewBounds,
+  roomDesktopPageToolsEventSchema,
   type RoomDesktopBrowserAttachRequest,
   type RoomDesktopBrowserFindInPageRequest,
   type RoomDesktopBrowserFindResult,
@@ -38,13 +39,19 @@ import {
   type RoomDesktopBrowserStopFindInPageRequest,
   type RoomDesktopBrowserViewportBounds,
   type RoomDesktopBrowserViewBounds,
+  type RoomDesktopPageToolsMessage,
+  type RoomDesktopPageToolsState,
+  type RoomDesktopSetPageToolsRequest,
 } from "@cloudroom/desktop-contract";
 import type { AppShortcutInput } from "@cloudroom/domain";
 import { SAVED_BROWSER_PROFILE_PREFIX } from "@cloudroom/host-daemon-contract";
 import type { DesktopBrowserShortcut } from "./desktop-browser-shortcuts.js";
 import {
+  PAGE_TOOLS_EVENT_CHANNEL,
+  PAGE_TOOLS_STATE_CHANNEL,
   ROOM_DESKTOP_BROWSER_FIND_RESULT_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_TAB_CHANNEL,
+  ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL,
   ROOM_DESKTOP_BROWSER_FOCUSED_CHANNEL,
   ROOM_DESKTOP_BROWSER_SCOPED_OPEN_TAB_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
@@ -68,7 +75,7 @@ const POPUP_MAX_HEIGHT = 900;
 
 const RESIZE_SNAPSHOT_HIDE_CAP_MS = 80;
 const RESIZE_SNAPSHOT_JPEG_QUALITY = 70;
-/** A card can stay open over its page for minutes, unlike a resize. */
+/** A card can stay open over its page for minutes, unlike a resize. Drawings go to the agent. */
 const STILL_JPEG_QUALITY = 90;
 const RENDERER_RECOVERY_DELAY_MS = 250;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 2;
@@ -200,6 +207,8 @@ interface BrowserViewEntry {
   visible: boolean;
   hiddenSweeps: number;
   activeFindRequestId: number | null;
+  /** What the page bar shows, and the site it is for. */
+  pageTools: { origin: string | null; state: RoomDesktopPageToolsState } | null;
 }
 
 export type DesktopBrowserHostWebContentsPayload =
@@ -210,7 +219,8 @@ export type DesktopBrowserHostWebContentsPayload =
   | RoomDesktopBrowserScopedOpenTabRequest
   | RoomDesktopBrowserSnapshot
   | RoomDesktopBrowserTabRef
-  | RoomDesktopBrowserFindResult;
+  | RoomDesktopBrowserFindResult
+  | RoomDesktopPageToolsMessage;
 
 export interface DesktopBrowserHostContentBounds {
   height: number;
@@ -246,6 +256,8 @@ export interface CreateDesktopBrowserViewManagerArgs {
   ) => DesktopBrowserShortcut | null;
   focusHostWebContents: (hostWebContentsId: number) => void;
   isLiteMode?: () => boolean;
+  /** Draws the page bar. Without it, pages get none. */
+  pageToolsPreloadPath?: string;
   partition?: string;
   /** Electron's sessionData path; when set, temporary automation partitions left by earlier runs are deleted. */
   sessionDataPath?: string;
@@ -333,6 +345,7 @@ export interface DesktopBrowserViewManager {
   stopFindInPage(
     args: HostScopedRequestArgs<RoomDesktopBrowserStopFindInPageRequest>,
   ): void;
+  setPageTools(args: HostScopedRequestArgs<RoomDesktopSetPageToolsRequest>): void;
   captureStill(args: HostScopedTabArgs): Promise<string | null>;
   beginWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   endWindowResize(hostWindow: DesktopBrowserHostWindow): void;
@@ -527,6 +540,7 @@ export function createDesktopBrowserViewManager(
   args: CreateDesktopBrowserViewManagerArgs,
 ): DesktopBrowserViewManager {
   const partition = args.partition ?? ROOM_BROWSER_PARTITION;
+  const { pageToolsPreloadPath } = args;
   const entries = new Map<string, BrowserViewEntry>();
   const unloadedTabs = new Map<string, UnloadedTab>();
   const automationTabListeners = new Set<() => void>();
@@ -711,6 +725,60 @@ export function createDesktopBrowserViewManager(
       hostWindow,
       ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
       buildBrowserState(tabId, entry),
+    );
+  }
+
+  /** A tab that went to another site keeps the bar off it until the app says so. */
+  function sendPageTools({ pageTools, webContents }: BrowserViewEntry): void {
+    const isItsSite = pageTools?.origin === webOrigin(webContents.getURL());
+    webContents.send(
+      PAGE_TOOLS_STATE_CHANNEL,
+      pageTools && isItsSite ? pageTools.state : null,
+    );
+  }
+
+  function wirePageTools(
+    hostWindow: DesktopBrowserHostWindow,
+    tabId: string,
+    entry: BrowserViewEntry,
+  ): void {
+    const { webContents } = entry;
+    webContents.on("dom-ready", () => {
+      if (entry.pageTools !== null) sendPageTools(entry);
+    });
+    webContents.ipc.handle(
+      PAGE_TOOLS_EVENT_CHANNEL,
+      async ({ senderFrame }, payload: unknown) => {
+        const { data: event } =
+          roomDesktopPageToolsEventSchema.safeParse(payload);
+        if (
+          event === undefined ||
+          senderFrame === null ||
+          senderFrame.parent !== null ||
+          entry.pageTools === null ||
+          !entry.visible
+        ) {
+          return;
+        }
+        let picture: string | null = null;
+        if (event.type === "drawing" && !event.isEmpty) {
+          const image = await webContents.capturePage();
+          if (image.isEmpty()) return;
+          picture = jpegDataUrl(image, STILL_JPEG_QUALITY);
+        }
+        send(hostWindow, ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL, {
+          tabId,
+          event,
+          picture,
+        });
+        // What the user types next belongs in the message box.
+        if (
+          (event.type === "tag" || picture !== null) &&
+          hostWindow.isFocused?.() === true
+        ) {
+          args.focusHostWebContents(hostWindow.webContents.id);
+        }
+      },
     );
   }
 
@@ -994,6 +1062,7 @@ export function createDesktopBrowserViewManager(
     const view = new WebContentsView({
       webPreferences: {
         ...hardenedWebPreferences(tabPartition),
+        ...(pageToolsPreloadPath ? { preload: pageToolsPreloadPath } : {}),
         backgroundThrottling: args.profile.kind === "personal",
       },
     });
@@ -1016,8 +1085,10 @@ export function createDesktopBrowserViewManager(
       visible: false,
       hiddenSweeps: 0,
       activeFindRequestId: null,
+      pageTools: null,
     };
     wireWebContents(args.hostWindow, args.tabId, entry);
+    if (pageToolsPreloadPath) wirePageTools(args.hostWindow, args.tabId, entry);
     let stage: BaseWindow | null = null;
     if (process.platform === "win32" && args.hostWindow.isMinimized?.()) {
       // Windows never paints a view first added to a minimized window, so every screenshot
@@ -1476,6 +1547,15 @@ export function createDesktopBrowserViewManager(
     },
     setVisibleWithoutFocus({ hostWindow, request }) {
       setEntryVisibility({ hostWindow, request }, false);
+    },
+    setPageTools({ hostWindow, request }) {
+      const entry = entries.get(browserViewKey(hostWindow, request.tabId));
+      if (!entry || entry.webContents.isDestroyed()) return;
+      entry.pageTools = request.state && {
+        origin: webOrigin(entry.webContents.getURL()),
+        state: request.state,
+      };
+      sendPageTools(entry);
     },
     async captureStill({ hostWindow, tabId }) {
       const entry = entries.get(browserViewKey(hostWindow, tabId));

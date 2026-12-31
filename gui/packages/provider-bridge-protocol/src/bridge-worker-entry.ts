@@ -1,7 +1,8 @@
-import { rmSync } from "node:fs";
+import { realpath as resolveLinks, rmSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { createPluginProcessTempDir } from "@cloudroom/process-utils";
 import { readBoundedLines } from "./bridge-kit/bounded-line-reader.js";
 import {
@@ -59,7 +60,13 @@ async function resolveWorkerTempDir(
 ): Promise<string> {
   if (runtimeTempDir !== undefined && isAbsolute(runtimeTempDir)) {
     const candidate = resolve(runtimeTempDir);
-    const expectedParent = join(await realpath(dataDir), ".cloudroom-tmp");
+    // Match createPluginProcessTempDir when Windows rejects the native directory lookup.
+    const realDataDir = await realpath(dataDir).catch((error: NodeJS.ErrnoException) => {
+      if (process.platform === "win32" && error.code === "EISDIR")
+        return promisify(resolveLinks)(dataDir);
+      throw error;
+    });
+    const expectedParent = join(realDataDir, ".cloudroom-tmp");
     if (
       basename(candidate).startsWith(`${TEMP_DIR_PREFIX}-`) &&
       dirname(candidate) === expectedParent

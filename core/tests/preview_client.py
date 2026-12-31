@@ -491,6 +491,24 @@ class WindowsPathTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     preview.copy_command({'name': 'a.txt', 'to': bad_to})
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the Windows push with GNU tar and Bash')
+    def test_windows_push_accepts_escaped_emoji_but_rejects_forbidden_names(self):
+        # Make GNU tar escape the emoji as octal bytes, as Git Bash does even in UTF-8 (#5559).
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(preview, 'WINDOWS', True), \
+                mock.patch.object(preview, 'COPY_TAR', 'env LC_ALL=C tar'):
+            target = Path(folder) / 'out'
+            command, *_ = preview.copy_command({'name': 'icons', 'to': str(target)}, tmp=False)
+            def push(name):
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                    archive.addfile(tarfile.TarInfo('icons/' + name))
+                return subprocess.run(['bash', '-c', command], input=data.getvalue(), capture_output=True, check=False)
+            for bad in ('a\nb', 'COM¹.txt', r'\360\237\221\221.txt'):
+                self.assertIn(b'names Windows cannot store', push(bad).stderr)
+            copied = push('👑.txt')
+            self.assertEqual(copied.returncode, 0, copied.stderr)
+            self.assertTrue((target / '👑.txt').is_file())
+
     def test_windows_preview_tools_run_without_a_console(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(preview, 'WINDOWS', True), \
                 mock.patch.object(preview, 'NO_WINDOW', 0x08000000), mock.patch.object(subprocess, 'run') as run:
@@ -551,10 +569,12 @@ class WindowsPathTests(unittest.TestCase):
                    'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
                    'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
                    'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519',
+                   'plugins/automations/data.db', 'plugins/automations/data.db-wal',  # A plugin's database: loops' API keys.
                    'desktop/Network/Cookies']  # A Dev build's desktop profile (run-electron-dev.mjs).
         with tempfile.TemporaryDirectory() as home:
             data = Path(home).resolve() / 'data'
             shared = ['bin/room-cli', 'browser-harness/python.exe', 'worktrees/w/a.txt', 'attachments/p/a.png', 'AGENTS.md',
+                      'plugins/automations/logs/plugin.log', 'plugins/environment-git-worktree/host-data/worktrees/w/a.txt',
                       'plugins/accounts/profiles/p1/settings.json']  # On Windows a hard link to the user's own ~/.claude file.
             for name in (*private, *shared):
                 (data / name).parent.mkdir(parents=True, exist_ok=True)
@@ -571,8 +591,9 @@ class WindowsPathTests(unittest.TestCase):
             # that hold private files themselves get a label for what is made in them later, and nothing else.
             accounts = data / 'plugins/accounts'
             self.assertEqual({path: label for path, label in labels.items() if 'IO' in label[0]},
-                             {data: (preview.WINDOWS_NEW_FILES_HIDDEN, False), **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
-                                                                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
+                             {**{path: (preview.WINDOWS_NEW_FILES_HIDDEN, False) for path in (data, data / 'plugins/automations')},
+                              **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
+                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
             # A folder that holds secrets is made first, so what is made in it while a command runs inherits its label.
             fresh = Path(home).resolve() / 'fresh'
             fresh.mkdir()

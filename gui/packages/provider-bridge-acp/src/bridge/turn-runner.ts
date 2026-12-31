@@ -124,11 +124,19 @@ export function buildPromptContentBlocks(
           break;
         }
         try {
-          const data = readFileSync(item.path).toString("base64");
+          const bytes = readFileSync(item.path);
+          const header = bytes.toString("latin1", 0, 12);
+          let mimeType = mimeTypeFromExtension(item.path);
+          if (header.startsWith("\x89PNG\r\n\x1a\n")) mimeType = "image/png";
+          else if (header.startsWith("\xff\xd8\xff")) mimeType = "image/jpeg";
+          else if (header.startsWith("GIF87a") || header.startsWith("GIF89a"))
+            mimeType = "image/gif";
+          else if (header.startsWith("RIFF") && header.slice(8) === "WEBP")
+            mimeType = "image/webp";
           blocks.push({
             type: "image",
-            data,
-            mimeType: mimeTypeFromExtension(item.path),
+            data: bytes.toString("base64"),
+            mimeType,
           });
         } catch (error) {
           blocks.push({

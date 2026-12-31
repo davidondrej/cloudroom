@@ -482,6 +482,7 @@ struct Progress {
     model: Option<String>,
     processes: HashSet<String>,
     auto: bool,
+    agy_instructed: bool,
 }
 impl Progress {
     fn started(&mut self) -> Option<Event> {

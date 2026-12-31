@@ -61,6 +61,28 @@ function BoxLayer({ video, onDone }: { video: HTMLVideoElement; onDone: (box?: D
   );
 }
 
+/** Pauses both native playback and simulated reverse playback. */
+const pauseVideo = (video: HTMLVideoElement) => {
+  if (video.paused) video.dispatchEvent(new Event("pause"));
+  else video.pause();
+};
+
+/** Waits for an in-flight seek to decode its frame before reading a screenshot. */
+function waitUntilSettled(video: HTMLVideoElement): Promise<void> {
+  if (!video.seeking) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      video.removeEventListener("seeked", done);
+      video.removeEventListener("error", done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, 1_500);
+    video.addEventListener("seeked", done, { once: true });
+    video.addEventListener("error", done, { once: true });
+  });
+}
+
 function VideoReview({ path, Original }: PluginFileOpenerProps) {
   const composer = useComposer();
   const { projectId } = useRoomContext();
@@ -69,9 +91,11 @@ function VideoReview({ path, Original }: PluginFileOpenerProps) {
   const [boxing, setBoxing] = useState(false);
 
   /** Starts a line with the time in the chat box, ready to type or talk. */
-  async function note(video: HTMLVideoElement, picture?: Promise<Blob>) {
-    video.pause();
+  async function note(video: HTMLVideoElement, frame?: { box?: DOMRect }) {
+    pauseVideo(video);
+    if (frame) await waitUntilSettled(video);
     const time = toTime(video.currentTime);
+    const picture = frame ? capture(video, frame.box) : undefined;
     const heading = `Notes on ${path}\n`;
     try {
       if (picture && !projectId) throw new Error("Open the video in a thread to add a screenshot.");
@@ -97,8 +121,8 @@ function VideoReview({ path, Original }: PluginFileOpenerProps) {
   const times = [...new Set(composer.text.match(TIMES))];
   const tools = video ? [
     { key: "n", label: "Note", icon: "MessageSquarePlus" as const, run: () => note(video) },
-    { key: "s", label: "Screenshot", icon: "Image" as const, run: () => note(video, capture(video)) },
-    { key: "b", label: "Box", icon: "Square" as const, run: () => { video.pause(); setBoxing(!boxing); } },
+    { key: "s", label: "Screenshot", icon: "Image" as const, run: () => note(video, {}) },
+    { key: "b", label: "Box", icon: "Square" as const, run: () => { pauseVideo(video); setBoxing(!boxing); } },
   ] : [];
 
   return (
@@ -135,7 +159,7 @@ function VideoReview({ path, Original }: PluginFileOpenerProps) {
               onDone={(box) => {
                 setBoxing(false);
                 // A click without a drag cancels.
-                if (box && Math.abs(box.width * box.height) > 1e-4) void note(video, capture(video, box));
+                if (box && Math.abs(box.width * box.height) > 1e-4) void note(video, { box });
               }}
             />
           )}

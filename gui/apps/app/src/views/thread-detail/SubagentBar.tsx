@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import type { ThreadListEntry } from "@cloudroom/domain";
+import { EXPERIMENT_TAG, type ThreadListEntry } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   DropdownMenu,
@@ -113,6 +113,12 @@ function LivePill({ agent, offset }: { agent: Subagent; offset: number }) {
         <Icon
           name="AlertCircle"
           className="size-3.5 shrink-0 text-warning-text"
+        />
+      ) : agent.thread.originPluginId === EXPERIMENT_TAG ? (
+        <Icon
+          name="Beaker"
+          aria-label="Experiment"
+          className="size-3.5 shrink-0 motion-safe:animate-pulse"
         />
       ) : (
         <SubagentGrid offset={offset} />

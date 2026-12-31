@@ -101,6 +101,41 @@ it.skipIf(process.platform !== "linux")("names the Git-ignored scripts the proje
   }
 });
 
+it.skipIf(process.platform !== "linux")("an experiment's code comes as files: no clone, history, remote or .env files (docs/scopes/experiments.md)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-experiment-")), commands: string[] = [];
+  try {
+    // GitHub's archive holds one folder. The sandbox is bash here.
+    for (const [path, text] of [["app-1a2b/a.txt", "from GitHub"], ["mac/a.txt", "from here"], ["mac/.env", "KEY=secret"]] as const) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    execFileSync("tar", ["-czf", join(root, "code.tgz"), "-C", root, "app-1a2b"]);
+    const client = {
+      workspace: async (folder: string) => ({ path: join(root, folder) }),
+      alive: async () => {},
+      runOnVm: async ({ command, stdin }: { command: string; stdin?: string }, _signal?: AbortSignal, bytes?: Uint8Array) => {
+        commands.push(command);
+        const result = spawnSync("bash", ["-c", command], { cwd: root, input: bytes ?? Buffer.from(stdin ?? "", "hex") });
+        return { code: result.status ?? 1, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex") };
+      },
+    } as unknown as CloudroomClient;
+    const copied = async (workspace: string, repository: string | null) => {
+      const error = await new Promise((resolve) => copyProject(harness.deps, client, { threadId: "thr_exp", workspace, key: workspace, localPath: join(root, "mac"), repository, clone: repository !== null, copyAll: repository === null, teleport: false, noEnv: true, experiment: true, codeLink: async () => `file://${root}/code.tgz` }, resolve));
+      const git = (...args: string[]) => execFileSync("git", ["-C", join(root, workspace), ...args]).toString().trim();
+      return [error, git("branch", "--show-current"), git("remote"), git("log", "--format=%s"), git("ls-files"), readFileSync(join(root, workspace, "a.txt"), "utf8")];
+    };
+    expect(await copied("github", "https://github.com/acme/app")).toEqual([undefined, "main", "", "start", "a.txt", "from GitHub"]);
+    // The link opens the code, so it never lands in a command, which Core's diagnostics keep.
+    expect(commands.join("\n")).not.toMatch(/git clone|code\.tgz/);
+    // A small project that is not on GitHub is uploaded instead.
+    expect(await copied("files", null)).toEqual([undefined, "main", "", "start", "a.txt", "from here"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
 it("Cloud threads started together share one scan of their project folder, and a later one scans again (#267)", async () => {
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
   try {

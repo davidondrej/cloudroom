@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  realpath as resolveLinks,
   realpathSync,
 } from "node:fs";
 import { mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
@@ -117,7 +118,12 @@ export const DATA_TEMP_DIR_NAME = ".cloudroom-tmp";
 
 async function privateDataTempDir(dataDir: string): Promise<string> {
   await mkdir(dataDir, { recursive: true });
-  const realDataDir = await realpath(dataDir);
+  const realDataDir = await realpath(dataDir).catch((error: NodeJS.ErrnoException) => {
+    // On Windows the native resolver can reject a directory. Walk its links with Node's callback API.
+    if (process.platform === "win32" && error.code === "EISDIR")
+      return promisify(resolveLinks)(dataDir);
+    throw error;
+  });
   // No other account may be able to replace the data folder or a folder above it.
   if (process.platform !== "win32" && (await othersCanChange(realDataDir))) {
     throw new Error(
@@ -363,6 +369,16 @@ function dataFolderPaths(root: string): string[] {
     ...PRIVATE_DATA_FILES.map((name) => join(root, name)),
     // Every plugin's secret settings and HTTP token.
     ...childPaths(plugins, (name) => join(name, "secrets")),
+    // Every plugin's own database (`room.storage.database()`), once it
+    // exists: Loops' holds the API keys of its scripts, Workflows' and
+    // Director's what users and agents wrote. Never the plugin's whole
+    // folder: worktrees and attachments are in some.
+    ...["data.db", "data.db-wal", "data.db-shm", "data.db-journal"].flatMap(
+      (file) =>
+        childPaths(plugins, (name) =>
+          existsSync(join(plugins, name, "data.db")) ? join(name, file) : null,
+        ),
+    ),
     // Any other plugin's Pi home, once it exists.
     ...childPaths(plugins, (name) =>
       existsSync(join(plugins, name, PI_HOME)) ? join(name, PI_HOME) : null,

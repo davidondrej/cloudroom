@@ -790,6 +790,9 @@
   --pill-foreground: var(--ink);
   --pill-icon: var(--ink);
   --pill-shadow: none;
+  /* `/experiment`, in light and dark: the same blue with dark text. */
+  --experiment: #69c1fc;
+  --experiment-foreground: oklch(0.2 0.02 300);
   /* Skill mentions: electric lime is unreadable on white, so light uses olive-lime. */
   --skill-mention-foreground: #4d7c0f;
   --harness-command-foreground: #0f766e;

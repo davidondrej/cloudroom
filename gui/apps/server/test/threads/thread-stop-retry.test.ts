@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { getThread, listEvents, markThreadDeleted } from "@cloudroom/db";
+import { createThread, getThread, listEvents, markThreadDeleted } from "@cloudroom/db";
 import type { EnvironmentRow } from "@cloudroom/db";
 import type { Thread } from "@cloudroom/domain";
 import { describe, expect, it } from "vitest";
@@ -420,6 +420,33 @@ describe("thread stop dispatch", () => {
           memory: { usedBytes: 70 * 2 ** 30, totalBytes: 128 * 2 ** 30 },
         },
       ]);
+    });
+  });
+
+  it("acknowledges a Cloud mac run memory report but still rejects a Local thread without an environment", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      for (const executionTarget of ["cloud", "local"] as const) {
+        const thread = createThread(harness.db, harness.hub, {
+          projectId: project.id,
+          executionTarget,
+          providerId: "codex",
+          status: "active",
+        });
+        const response = await harness.app.request("/internal/session/thread-memory-limit", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            threadId: thread.id,
+            usedBytes: 10 * 2 ** 30,
+            totalBytes: 16 * 2 ** 30,
+          }),
+        });
+        expect(response.status).toBe(executionTarget === "cloud" ? 200 : 409);
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
+      }
     });
   });
 

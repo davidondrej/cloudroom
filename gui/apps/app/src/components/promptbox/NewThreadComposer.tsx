@@ -1956,6 +1956,10 @@ export function NewThreadComposer({
     ) => submitProgrammaticallyRef.current(options, pluginSubmission),
     [],
   );
+  const attachFilesRef = useRef(handleAttachFiles);
+  useLayoutEffect(() => {
+    attachFilesRef.current = handleAttachFiles;
+  }, [handleAttachFiles]);
   const pluginComposerHost = useMemo<PluginComposerHost>(
     () => ({
       scope: { kind: "new-thread", projectId },
@@ -1964,6 +1968,7 @@ export function NewThreadComposer({
       subscribeDraft: promptDraft.subscribe,
       setDraft: promptDraft.setDraft,
       focus: focusPromptBox,
+      attachFiles: (files) => attachFilesRef.current(files),
       submit: submitProgrammaticallyThroughRef,
     }),
     [

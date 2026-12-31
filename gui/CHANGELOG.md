@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 230
+
+Draw and comment on your site (2026-12-31)
+
+### Changes
+
+- Comment, draw, and tag on your localhost site in the right panel, and your agent knows exactly what you mean.
+- Type /experiment to start a Cloud thread that reads your code but can't ship any changes.
+- Play videos in slow motion or in reverse, and jump to any moment in Cloud videos.
+- On Windows, Computer Use starts on more PCs, and browser setup repairs itself after an interrupted install.
+- The app window opens reliably at startup instead of sometimes staying blank.
+- Security fixes.
+
 ## 229
 
 Loops follow your time zone (2026-12-30)

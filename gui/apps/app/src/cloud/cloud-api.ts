@@ -24,6 +24,7 @@ export interface CloudThreadSummary {
   last_turn_at?: string | null;
   /** Where it runs; missing from older websites. */
   machine?: "cloud" | "vps";
+  experiment?: boolean;
 }
 
 export interface CloudProjectSummary {

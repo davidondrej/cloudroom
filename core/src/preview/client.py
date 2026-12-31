@@ -158,6 +158,8 @@ _WIN_PROTECTED = set()
 WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config.json', 'env.json', 'machine-environment-key',
                            'desktop-browser-broker.json', 'cloudroom-codex-accounts.json', 'thread-shares.json',
                            *(f'{db}.db{end}' for db in ('cloudroom', 'bb', 'search') for end in ('', '-wal', '-shm', '-journal')))
+# A plugin's own database and SQLite's files beside it: Loops' holds its scripts' API keys.
+WINDOWS_PLUGIN_DATABASE = tuple(f'data.db{end}' for end in ('', '-wal', '-shm', '-journal'))
 WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'worktree-notes', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
                              'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
@@ -305,11 +307,12 @@ def windows_children(path):
 
 def windows_private_paths(folder):
     """A data folder's WINDOWS_PROTECTED_FILES and _FOLDERS, a Dev build's desktop profile (`desktop`,
-    run-electron-dev.mjs), plus those privateDataPaths() finds by name: each plugin's secrets and Pi home, added Claude
-    accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones too)."""
+    run-electron-dev.mjs), plus those privateDataPaths() finds by name: each plugin's secrets, database and Pi home, added
+    Claude accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones too)."""
     accounts = folder / 'plugins' / 'accounts'
     return [*(folder / name for name in (*WINDOWS_PROTECTED_FILES, *WINDOWS_PROTECTED_FOLDERS)), folder / 'desktop',
-            *(plugin / sub for plugin in windows_children(folder / 'plugins') for sub in ('secrets', 'bridge-data/pi-home')),
+            *(plugin / sub for plugin in windows_children(folder / 'plugins')
+              for sub in ('secrets', 'bridge-data/pi-home', *WINDOWS_PLUGIN_DATABASE)),
             *(profile / '.credentials.json' for profile in windows_children(accounts / 'profiles')),
             *(path for path in windows_children(accounts) if path.name.startswith('antigravity-')),
             *(path for path in windows_children(folder) if path.name.startswith('cloudroom-preview'))]
@@ -343,7 +346,9 @@ def windows_protect_data(data):
             with contextlib.suppress(OSError):  # One this helper can't make, Cloudroom can't make either.
                 (folder / name).mkdir(parents=True, exist_ok=True)
         accounts = folder / 'plugins' / 'accounts'
-        labels += [(folder, WINDOWS_NEW_FILES_HIDDEN, False, True),
+        # A plugin's folder too, once it has a database: SQLite makes the files beside it again.
+        databases = [path for path in windows_children(folder / 'plugins') if os.path.isfile(path / 'data.db')]
+        labels += [*((path, WINDOWS_NEW_FILES_HIDDEN, False, True) for path in (folder, *databases)),
                    *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
                                                                                  *windows_children(accounts / 'profiles'))),
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
@@ -2158,7 +2163,11 @@ def in_temp(path):
 # |, a trailing dot or space, device names such as NUL, CON.txt, or COM¹, a ..) and two spellings of one path, after
 # dropping . and empty parts, that differ only in case, which a Windows folder would merge into one. Exits 1 to refuse.
 WINDOWS_ARCHIVE_NAMES = r"""
-{ if ($0 ~ /[\\:*?"<>|]/) bad = 1
+{ # Git Bash tar escapes non-BMP characters even in UTF-8 (#5559). Ignore only complete four-byte UTF-8
+  # sequences (F0 90..BF, F1..F3 80..BF or F4 80..8F, then two continuation bytes) for this check.
+  check = $0
+  gsub(/(\\360\\2[2-7][0-7]|\\36[1-3]\\2[0-7][0-7]|\\364\\2[01][0-7])\\2[0-7][0-7]\\2[0-7][0-7]/, "", check)
+  if (check ~ /[\\:*?"<>|]/) bad = 1
   n = split($0, part, "/"); path = ""
   for (i = 1; i <= n; i++) {
     if (part[i] == "" || part[i] == ".") continue

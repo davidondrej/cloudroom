@@ -7,9 +7,16 @@
 //    still name another thread, project, plugin, file or secret. So every name it can send is in REVIEWED_REMOTE, with what checks it.
 //    Not covered: the /plugins routes (MACHINE_ALLOWED_PLUGIN_… in machine-access-guard.ts), the fields of an upload form, free-form
 //    data like pluginMetadata, and what the host answers to the server's own commands (host-rpc.response).
+// 5. Agents believe what Cloudroom itself writes in a prompt: its instructions envelope, who sent a message, and where
+//    data ends. Words from another agent, a person or a page that hold such a marker speak as Cloudroom. So app code that
+//    writes one is in REVIEWED_PROMPTS, with what keeps such words from writing it too.
+// 6. Every agent on this computer can read the data folder, except what its sandbox hides (docs/scopes/security.md, #2191).
+//    So each name app code makes there is hidden or in READABLE, and Read-only computer access hides the same places.
+// 7. An approval card shows all that Allow grants (docs/scopes/security.md). So code that builds one is in REVIEWED_CARDS.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { tsImport } from "tsx/esm/api";
@@ -59,6 +66,79 @@ const HARMLESS = /^[^"'`]*["'](?:git|gh)["']\s*,\s*\[?\s*(?:["']-C["']\s*,[^,]+,
 /** Without --ignore-submodules, these start a Git in each submodule, under that submodule's own config. */
 const GIT_COMPARE = /["'](?:status|diff(?:-index|-files)?)["']\s*,(?=[^;]{0,300}["'](?:--porcelain|--short|--name-only|--name-status|--numstat|--stat|--quiet|-z)\b)/g;
 const SKIPS_SUBMODULES = /--ignore-submodules|--cached|--no-index/;
+
+/** Files that build approval cards for an agent's asks: how many, and what each one shows. This file is public, so an open hole is described only in docs/scopes/security.md. */
+const REVIEWED_CARDS = {
+  "packages/domain/src/old-events.ts": [1, "a stored event from an old version, not a card"],
+  "packages/thread-view/src/messages.ts": [1, "a chat row, not a card"],
+  "packages/provider-bridge-acp/src/interactions.ts": [3, "the command, the folder or the tool's title, and the name of the agent's own session option. Two points open"],
+  "plugins/provider-claude-code/src/interactions.ts": [1, "the command, the file or the tool's input, and a label for the session grant"],
+  "plugins/provider-codex/src/interactive-requests.ts": [3, "the command. Two points open"],
+};
+const CARD = /\bkind:\s*["']approval["'](?:\s+as\s+const)?\s*[,}]/g;
+
+/** What app code makes in the data folder, or a plugin in its own, that agents may read, by reason. `*` is a part only a run
+ *  can tell, and "/" at the end means with all in it. A token, login, key or chat never belongs here: hide it. */
+const READABLE = {
+  "settings, marks, counts and caches: no secret and no chat": `client.json bb-imports.json session-imports.json telemetry-unsent.json cloudroom-*.json
+    cloudroom-activation.json cloudroom-agent-forks.json cloudroom-agent-hours-telemetry.json cloudroom-capability-cache.json
+    cloudroom-child-reports.json cloudroom-cloud-skills.json cloudroom-copy-logins.json cloudroom-disconnected-logins.json
+    cloudroom-install-tag.json cloudroom-mac-access.json cloudroom-mac-review.json cloudroom-plan-limits.json cloudroom-popups.json
+    cloudroom-prompts.json cloudroom-release-notes.json cloudroom-setup-snapshot.json cloudroom-skill-telemetry.json
+    cloudroom-skills-copied.json cloudroom-team-skills.json cloudroom-thread-state.json cloudroom-thread-sync.json
+    cloudroom-time-in-app.json cloudroom-token-telemetry.json`,
+  "one-line suggestions a model wrote from chats, never the chat": "cloudroom-prompt-suggestions.json cloudroom-skill-suggestions.json",
+  "hashes or names of logins and MCP servers, never the thing itself": "cloudroom-logins-copied.json cloudroom-main-mcp-servers.json cloudroom-sync",
+  "random IDs that open nothing": "host-id telemetry-id",
+  "running state and logs, which never hold a secret or a chat": `room-runtime.json running.json last-crash.json daemon.lock
+    host-daemon-port host-daemon-update-attempt.json update-attempt.json machine-proxy-url machine-suspended rust-helper unavailable
+    cloudroom-mac-helper-down.txt cloudroom-signed-out-by-website logs/ plugins/*/logs`,
+  "programs, plugins and skills": `bin browser-harness cua-driver/ home host-artifact.sha256 install-cache marketplaces/ npm/ plugin-host-artifacts/
+    plugins/cache/ plugins/npm/ plugins/skill-cleanup/ room-runtime-update-*.tgz skill-plugins skills skills-generated theme`,
+  "agents work in it, or their thread needs it": `AGENTS.md attachments/ automation-scripts/ checkouts/ environment-hooks/ personal-workspaces
+    provider-maintenance-workspace scripts shared-threads thread-storage/ workspaces/ worktrees`,
+  "its private parts are hidden one by one": "cloudroom-preview plugins plugins/*",
+  "STILL OPEN: a loop's script and webhook text while it runs, and loops waiting to move here from BB":
+    "run-tmp webhook-events/ import/ plugins/automations/import/",
+};
+/** Hidden from Local agents and macOS Read-only, STILL OPEN to Windows Read-only: #5385. */
+const OPEN_ON_WINDOWS = ".cloudroom-tmp";
+/** A path in a `...dataDir`, a secret file made in one, or a file with our name: what comes next is the path's parts. */
+const DATA_PATH = /\b(?:join|resolve)\(\s*[\w$.!?]*[dD]ataDir\s*,|\breadOrCreateSecretFile\((?=[^;]*?dataDir(?:,|: [\w$.]*[dD]ataDir\b))[^;]*?fileName:|(?=["`]cloudroom-[\w-]+\.json["`])/g;
+/** A name's value. Not a LEGACY_ one: an old place is not a new one. */
+const CONSTANT = /\bconst (?!LEGACY_)([A-Z][A-Z0-9_]*)\s*=\s*(?:join\()?((?:"[^"]*"|[A-Z][A-Z0-9_]*)(?:,\s*"[^"]*")*)\)?;/g;
+
+/** `"plugins", pluginId, DIR_NAME)` as `plugins/*` + `/its value`. */
+function dataPath(args, constants) {
+  const parts = [];
+  for (let more = true; more; ) {
+    const arg = /^\s*(?:"([^"]*)"|`([^`]*)`|([\w$.!?]+)(\()?)\s*(,)?/.exec(args);
+    if (!arg) break;
+    const [all, text, template, name, call, comma] = arg;
+    parts.push(text ?? template?.replace(/\$\{[^}]*\}/g, "*") ?? (Object.hasOwn(constants, name) ? dataPath(constants[name], constants) : "*"));
+    more = Boolean(comma) && !call;
+    args = args.slice(all.length);
+  }
+  return parts.join("/");
+}
+
+/** Files that write one of our prompt markers, or read it: how many, and why no outside words in it can write one. */
+const REVIEWED_PROMPTS = {
+  "apps/app/src/cloud/cloud-prompt-suggestion.ts": [1, "only reads the sender tag"],
+  "apps/app/src/lib/draft-edits.ts": [1, "the user's own edits"],
+  "apps/server/src/services/cloudroom/children.ts": [1, "the sender tag goes before words defuseInstructions() cleaned"],
+  "apps/server/src/services/cloudroom/delivery-notes.ts": [2, "our own words and numbers"],
+  "apps/server/src/services/threads/custom-instructions.ts": [1, "the user's own instructions"],
+  "packages/provider-bridge-acp/src/bridge/turn-runner.ts": [1, "our system prompt"],
+  "packages/templates/src/templates/agent-thread-message.md": [1, "thread-send.ts cleans the message"],
+  "plugins/automations/src/run.ts": [1, "fence() cleans its data"],
+  "plugins/director/src/logs.ts": [1, "only reads the sender tag"],
+  "plugins/organization/server.ts": [1, "the website cleans what it hands over, and this its own tag"],
+  "plugins/provider-pi/src/bridge/room-pi-extension.ts": [5, "finds and shortens the blocks Pi itself wrote"],
+  "plugins/shared-projects/server.ts": [1, "the website cleans what it hands over, and this its own tag"],
+};
+/** The envelope's end, a sender tag, or the end of a data block (`\n</some_tag>`, `\n</${tag}>`: HTML has no such tags). */
+const PROMPT_MARKER = /<\/cloudroom_custom_instructions>|\[message from thread:|(?:\\n|\n)<\/(?:\$\{\w+\}|[A-Za-z]+_\w+)>/g;
 
 /** What a remote host can name in each request it may make, and what keeps it to its own threads and projects. */
 const REVIEWED_REMOTE = {
@@ -164,8 +244,8 @@ for (const name of allFiles) {
 
 const sources = execFileSync("git", ["ls-files", "-co", "--exclude-standard", "apps", "packages", "plugins"], { cwd: GUI, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
   .split("\n")
-  .filter((file) => /\.(?:[cm]?[jt]sx?|py)$/.test(file) && !/(?:^|\/)(?:tests?|fixtures|scripts)\/|\.(?:test|stories)\.|\/test_/.test(file) && existsSync(join(GUI, file)));
-for (const file of new Set([...sources, ...Object.keys(REVIEWED_GIT)])) {
+  .filter((file) => /\.(?:[cm]?[jt]sx?|py)$|\/templates\/[^/]+\.md$/.test(file) && !/(?:^|\/)(?:tests?|__tests__|fixtures|scripts)\/|\.(?:test|stories)\.|\/test_/.test(file) && existsSync(join(GUI, file)));
+for (const file of new Set([...sources, ...Object.keys(REVIEWED_GIT), ...Object.keys(REVIEWED_PROMPTS)])) {
   const text = sources.includes(file) ? readFileSync(join(GUI, file), "utf8") : "";
   const after = (match, length) => text.slice(match.index, match.index + length);
   const lines = [
@@ -175,6 +255,9 @@ for (const file of new Set([...sources, ...Object.keys(REVIEWED_GIT)])) {
   const reviewed = REVIEWED_GIT[file]?.[0] ?? 0;
   if (lines.length !== reviewed)
     errors.push(`${file}: ${lines.length} unguarded Git or gh starts${lines.length ? ` (line ${lines.join(", ")})` : ""}, ${reviewed} reviewed. A project folder's own Git config can make them run a program: use runGit(), or gitSafetyArgs() with repoConfigSafety()'s env, and --ignore-submodules=dirty for a status or diff. If the folder's config can't matter there, update REVIEWED_GIT in this script with the reason.`);
+  const markers = [...text.replace(/^[ \t]*(?:\/\/|\/?\*).*$/gm, "").matchAll(PROMPT_MARKER)];
+  if (markers.length !== (REVIEWED_PROMPTS[file]?.[0] ?? 0))
+    errors.push(`${file}: ${markers.length} prompt markers only Cloudroom may write${markers.length ? ` (${markers.map(([marker]) => JSON.stringify(marker)).join(", ")})` : ""}, ${REVIEWED_PROMPTS[file]?.[0] ?? 0} reviewed. Words from another agent, a person or a page can hold one too, and then speak as Cloudroom: put them through defuseInstructions() from @cloudroom/domain first, and through defuse(tag, text) inside a data block. Then update REVIEWED_PROMPTS in this script with the reason.`);
 }
 
 const sent = {};
@@ -256,10 +339,89 @@ for (const request of new Set([...Object.keys(sent), ...Object.keys(REVIEWED_REM
     errors.push(`${request}: REVIEWED_REMOTE in this script lists what a remote host can send, and ${wrong.join(" and ")}. A remote host may reach only its own threads and projects: check each new name with a helper from ${ALLOWLIST}, or against the daemon session's hostId, and write down what checks it. A new ID that names nothing on another computer goes in INNER_ID instead.`);
 }
 
+// A home folder with one of everything the lists find by name, as on a Mac.
+const home = realpathSync(mkdtempSync(join(tmpdir(), "hide-lists-")));
+const data = join(home, ".gui-cloudroom");
+let hidden, others;
+try {
+  for (const dir of [".cloudroom-machines/any", ".bb/pi-bridge-sessions", ".config/cloudroom", "Library/Application Support/Cloudroom"])
+    mkdirSync(join(home, dir), { recursive: true });
+  for (const dir of ["any/secrets", "any/bridge-data/pi-home", "accounts/profiles/any", "accounts/antigravity-mac-cloud", "../cloudroom-preview"])
+    mkdirSync(join(data, "plugins", dir), { recursive: true });
+  for (const file of ["any/data.db", "accounts/antigravity-local-backup.json"])
+    writeFileSync(join(data, "plugins", file), "");
+  process.env.HOME = home;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { privateDataPaths } = await import("../packages/process-utils/src/plugin-process-paths.ts");
+  hidden = privateDataPaths(data).filter((path) => path.startsWith(`${home}/`));
+  const { macOS, windows } = JSON.parse(execFileSync("python3", ["-Bc", `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import client
+data = Path(sys.argv[2])
+print(json.dumps({"macOS": sum(client.hidden_folders(data), []), "windows": client.windows_private_paths(data)}, default=str))`,
+    join(GUI, "../core/src/preview"), data], { encoding: "utf8" }));
+  // The Rust helper can't run here, so its list only has to name each place, whole or as a folder and a name.
+  const rust = readFileSync(join(GUI, "../core/src/helper/jobs.rs"), "utf8");
+  const named = (name) => new RegExp(`[" ]${name.replace(/[.\\]/g, "\\$&")}[" ]`).test(rust);
+  others = {
+    "an agent another Mac runs on this computer": [privateDataPaths(join(home, ".cloudroom-machines/any")), "privateDataPaths() too"],
+    "a Read-only command on macOS": [macOS, "hidden_folders() in core/src/preview/client.py and core/src/helper/jobs.rs too"],
+    "a Read-only command on macOS (Rust helper)": [macOS.filter((place) => {
+      const name = relative(home, place);
+      return named(name) || (named(dirname(name)) && (basename(name) === "any" || named(basename(name))));
+    }), "hidden_folders() in core/src/helper/jobs.rs too"],
+    "a Read-only command on Windows": [windows, "core/src/preview/client.py too: WINDOWS_PROTECTED_FILES, WINDOWS_PROTECTED_FOLDERS or windows_private_paths()"],
+  };
+} finally {
+  rmSync(home, { recursive: true, force: true });
+}
+const inside = (path, folder) => `${path}/`.startsWith(`${folder}/`);
+for (const path of hidden)
+  for (const [who, [places, where]] of Object.entries(others)) {
+    // Outside the data folder, Windows takes macOS's list (windows_protect_data), and a machine install's own folder is its agents'.
+    if (!who.includes("macOS") && !inside(path, data)) continue;
+    if (places.some((place) => inside(path, place)) || (who.endsWith("Windows") && relative(data, path) === OPEN_ON_WINDOWS)) continue;
+    errors.push(`~/${relative(home, path)} is hidden from this app's Local agents, but ${who} can read it: hide it in ${where}.`);
+  }
+
+const readable = Object.values(READABLE).flatMap((names) => names.split(/\s+/));
+const code = sources.filter((file) => !file.endsWith(".py")).map((file) => ({ file, text: readFileSync(join(GUI, file), "utf8") }));
+const constantsIn = (text) => Object.fromEntries([...text.matchAll(CONSTANT)].map(([, name, value]) => [name, value]));
+const shared = Object.assign({}, ...code.map(({ text }) => constantsIn(text)));
+let dataPaths = 0;
+for (const { file, text } of code) {
+  const matches = [...text.matchAll(DATA_PATH)];
+  const constants = matches.length ? { ...shared, ...constantsIn(text) } : {};
+  for (const match of matches) {
+    const whole = dataPath(text.slice(match.index + match[0].length, match.index + match[0].length + 400), constants);
+    const path = match[0] ? whole : whole.split("/")[0]; // After a bare file name come another call's arguments.
+    if (path === "" || path.startsWith("*")) continue; // The caller names it.
+    dataPaths++;
+    // In a plugin's own folder, only what the list hides there counts.
+    const own = file.startsWith("plugins/") && /pluginDataDir|context\.dataDir/.test(match[0]);
+    const anyPlugin = path.replace(/^plugins\/[^/]+/, "plugins/any");
+    const isHidden = hidden.some((place) => own ? inside(place, join(data, "plugins")) && `${place}/`.includes(`/${path}/`)
+      : [path, anyPlugin].some((name) => inside(join(data, name.replaceAll("*", "any")), place)));
+    if (isHidden || readable.some((name) => name === path || (name.endsWith("/") && inside(path, name.slice(0, -1))))) continue;
+    errors.push(`${file}:${text.slice(0, match.index).split("\n").length}: "${path}" is new in Cloudroom's data folder, where every agent on this computer can read it. If a token, login, key or chat can ever be in it, hide it: PRIVATE_DATA_FILES or PRIVATE_DATA_DIRS in packages/process-utils/src/plugin-process-paths.ts, and core/src/preview/client.py for Windows. If not, add it to READABLE in this script.`);
+  }
+}
+for (const file of new Set([...sources, ...Object.keys(REVIEWED_CARDS)])) {
+  const cards = sources.includes(file) ? [...readFileSync(join(GUI, file), "utf8").matchAll(CARD)].length : 0;
+  const reviewed = REVIEWED_CARDS[file]?.[0] ?? 0;
+  if (cards !== reviewed)
+    errors.push(`${file}: builds ${cards} approval cards, ${reviewed} reviewed. Allow may grant only what the card shows: the full command, path, address or arguments, and for "Allow for session" a sessionGrantLabel with its exact scope. Offer only Allow once when the card can't show it. Then update REVIEWED_CARDS in this script with how it shows them.`);
+}
+
 if (errors.length > 0) {
-  for (const err of errors) console.error(err);
+  for (const err of new Set(errors)) console.error(err);
   process.exit(1);
 }
 console.log(`cloudroom boundary: ${allFiles.length} command-stack files verified (${MODULAR_FILES.length} guarded against host-internal imports, 0 leaks, all <= ${MAX_CODE_LINES} code lines)`);
 console.log(`git guard: ${sources.length} files checked, ${Object.keys(REVIEWED_GIT).length} with reviewed Git or gh starts`);
 console.log(`remote host guard: ${Object.keys(sent).length} requests that name something, all reviewed`);
+console.log(`prompt guard: ${Object.keys(REVIEWED_PROMPTS).length} files with reviewed prompt markers`);
+console.log(`hide lists: ${dataPaths} paths in the data folder checked, ${hidden.length} private places compared across ${Object.keys(others).length + 1} hide lists`);
+console.log(`card guard: ${Object.values(REVIEWED_CARDS).reduce((sum, [count]) => sum + count, 0)} approval cards reviewed in ${Object.keys(REVIEWED_CARDS).length} files`);

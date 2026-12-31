@@ -1,5 +1,5 @@
-import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { backup, DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -364,6 +364,7 @@ export async function fetchBundle(
   verifyParent?: { commonDir: string; allow: (parent: string) => Promise<boolean> },
 ): Promise<string | undefined> {
   const temporary = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-bundle-"));
+  let originTimedOut = false;
   try {
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
@@ -385,14 +386,23 @@ export async function fetchBundle(
     await fetch().catch(async () => {
       await repoConfigSafety(folder, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
         .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
-        .catch(() => {});
+        .catch((error: unknown) => {
+          const execError = error as ExecFileException | null;
+          originTimedOut = execError?.killed === true && execError.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        });
       await fetch().catch(async (error: unknown) => {
         const localOrigin = (await git(folder, ["remote", "get-url", "origin"]))?.trim() ?? "";
         const sameRepo = !code.origin || !localOrigin || remoteKey(code.origin) === remoteKey(localOrigin);
-        if (!code.full || !sameRepo) throw error;
+        if (!sameRepo) {
+          originTimedOut = false;
+          throw error;
+        }
+        if (!code.full) throw error;
         await writeFile(file, await code.full());
+        originTimedOut = false;
         await fetch();
       });
+      originTimedOut = false;
     });
     if (!inspect || !verifyParent) return undefined;
     const lineage = (await exec("git", [...gitSafetyArgs(), "-C", inspect, "rev-list", "--parents", "-n", "1", "FETCH_HEAD"], {
@@ -406,9 +416,11 @@ export async function fetchBundle(
     await fetchInto(folder, refspec);
     return parent;
   } catch (error) {
-    if (error instanceof ApiError) throw error;
+    if (error instanceof ApiError && !(originTimedOut && error.body.code === "cloud_file_too_large")) throw error;
     const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
-    throw new ApiError(409, errorCode, `The Cloud thread's code could not be copied to this ${computer}: ${reason || "git fetch failed"}`);
+    const timeoutNote = "git fetch origin timed out after 60 seconds. Run git fetch origin in the local repository, then try again.";
+    const detail = originTimedOut ? (reason ? `${timeoutNote} (${reason})` : timeoutNote) : (reason || "git fetch failed");
+    throw new ApiError(409, errorCode, `The Cloud thread's code could not be copied to this ${computer}: ${detail}`);
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
@@ -697,7 +709,7 @@ export async function saveCloudImages(deps: ImageDeps, threadId: string, texts: 
   if (failure !== undefined) throw failure;
 }
 
-export async function cloudFile(deps: AppDeps, threadId: string, path: string): Promise<Buffer> {
+export async function cloudFile(deps: AppDeps, threadId: string, path: string, opts?: { ifRange?: string }): Promise<Buffer> {
   if (!isAbsolute(path)) throw new ApiError(400, "invalid_path", "Cloud file paths must be absolute.");
   const requireThread = Boolean(getThread(deps.db, threadId));
   const dataDir = imageDataDir(deps);
@@ -705,6 +717,11 @@ export async function cloudFile(deps: AppDeps, threadId: string, path: string): 
   for (const file of savedCloudFiles(dataDir, threadId, path)) {
     saved = await readRegularFile(file, PREVIEW_MB * 1024 * 1024);
     if (saved) break;
+  }
+  // Follow-up Range requests with a matching strong ETag reuse the validated local copy without re-downloading from the VM.
+  if (saved && opts?.ifRange) {
+    const tag = `"${createHash("sha256").update(saved).digest("hex")}"`;
+    if (opts.ifRange.trim() === tag) return saved;
   }
   try {
     // Only a copy that can be shown spares a sleeping sandbox the wake.
@@ -1027,7 +1044,6 @@ async function copyChanges(root: string, real: string, archive: Buffer, aside: s
         if (!(await inside(own, target)))
           throw new ApiError(409, "teleport_unavailable", `The cloud file ${path} would land outside this project. The thread stays in Cloud.`);
       }
-      await mkdir(dirname(target), { recursive: true });
       await cp(incoming, target, { force: true, verbatimSymlinks: true });
     }
     return kept;
@@ -1053,8 +1069,9 @@ async function inside(root: string, path: string): Promise<boolean> {
   let folder = (await lstat(path).catch(() => null))?.isSymbolicLink() === false ? path : dirname(path);
   while (!(await lstat(folder).catch(() => null))) folder = dirname(folder);
   const real = await realpath(folder).catch(() => null);
+  const prefix = root.endsWith(sep) ? root : root + sep;
   // A symlink from an earlier teleport could still point into .git.
-  return !!real && (real === root || real.startsWith(root + sep)) && !inGit(real.slice(root.length));
+  return !!real && (real === root || real.startsWith(prefix)) && !inGit(real.slice(root.length));
 }
 
 async function dirtyPaths(root: string, base: string): Promise<Set<string> | null> {

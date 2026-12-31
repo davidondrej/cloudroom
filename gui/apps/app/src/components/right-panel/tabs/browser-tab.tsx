@@ -70,6 +70,7 @@ export {
   buildBrowserTabIdSet,
   selectActiveBrowserTab,
 };
+import { PageTools } from "./PageTools";
 import { PublishSite } from "./PublishSite";
 import {
   LAUNCHER_ROW_BASE_CLASS,
@@ -1077,6 +1078,14 @@ export function BrowserTabContent({
         />
       ) : null}
 
+      <PageTools
+        desktopBrowser={desktopBrowser}
+        isPageShown={isPageShown}
+        isFocused={canHandleBrowserCommands}
+        isControlled={control !== null}
+        tabId={tabId}
+        url={currentUrl}
+      />
       <div ref={viewportRef} className="relative min-h-0 flex-1">
         {hasLoadError ? (
           <BrowserPageLoadError

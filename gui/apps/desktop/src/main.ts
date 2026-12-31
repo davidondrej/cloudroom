@@ -3229,9 +3229,6 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
 }
 
 async function runDesktopApp(): Promise<void> {
-  // Chromium opens at most 6 connections to one address. Right after launch, calls that wait on our website filled all 6,
-  // and every click that needed data hung until one finished. The app's own server needs no such limit.
-  app.commandLine.appendSwitch("ignore-connections-limit", "127.0.0.1");
   // Must run before the first await: Electron reads feature switches once the main script's
   // synchronous part has finished.
   if (process.platform === "win32") {
@@ -3886,6 +3883,11 @@ async function runDesktopApp(): Promise<void> {
     sendDesktopInfoChanged();
   }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
+    pageToolsPreloadPath: join(
+      paths.appPath,
+      "dist",
+      "page-tools-preload.cjs",
+    ),
     sessionDataPath: app.getPath("sessionData"),
     isLiteMode: () => currentLiteMode,
     dispatchAppShortcut(target) {

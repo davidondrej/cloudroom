@@ -7,6 +7,8 @@ import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import {
+  matchesIfRange,
+  parseSingleByteRange,
   tryServeColocatedLocalFile,
   type LocalFileStreamOptions,
 } from "./local-file-stream.js";
@@ -99,9 +101,50 @@ export function setUntrustedFileHeaders(hdrs: Headers): Headers {
   return hdrs;
 }
 
+export function createByteRangeResponse(
+  bodyBytes: Uint8Array,
+  opts: {
+    etag?: string | undefined;
+    headers: Headers;
+    ifRange?: string | undefined;
+    lastModified?: string | undefined;
+    range?: string | undefined;
+  },
+): Response {
+  const { headers } = opts;
+  headers.set("accept-ranges", "bytes");
+  const size = bodyBytes.byteLength;
+  const range =
+    opts.range !== undefined &&
+    (opts.ifRange === undefined ||
+      matchesIfRange(opts.ifRange, opts.etag ?? "", opts.lastModified))
+      ? parseSingleByteRange(opts.range, size)
+      : null;
+  if (range === "unsatisfiable") {
+    headers.set("content-range", `bytes */${size}`);
+    return new Response(null, { headers, status: 416 });
+  }
+  if (range !== null) {
+    const slice = bodyBytes.subarray(range.start, range.end + 1);
+    headers.set("content-range", `bytes ${range.start}-${range.end}/${size}`);
+    headers.set("content-length", String(slice.byteLength));
+    return new Response(slice as unknown as BodyInit, { headers, status: 206 });
+  }
+  headers.set("content-length", String(size));
+  return new Response(bodyBytes as unknown as BodyInit, {
+    headers,
+    status: 200,
+  });
+}
+
 export function createDaemonFileContentResponse(
   payload: DaemonFileReadResult,
-  opts: { headers?: HeadersInit; ifNoneMatch?: string | undefined } = {},
+  opts: {
+    headers?: HeadersInit;
+    ifNoneMatch?: string | undefined;
+    ifRange?: string | undefined;
+    range?: string | undefined;
+  } = {},
 ): Response {
   const tag = `"${payload.sha256}"`;
   const hdrs = new Headers(opts.headers);
@@ -112,8 +155,12 @@ export function createDaemonFileContentResponse(
     hdrs.set("cache-control", "private, no-cache");
   }
   hdrs.set("etag", tag);
-  if (payload.modifiedAtMs !== undefined) {
-    hdrs.set("last-modified", new Date(payload.modifiedAtMs).toUTCString());
+  const lastModified =
+    payload.modifiedAtMs !== undefined
+      ? new Date(payload.modifiedAtMs).toUTCString()
+      : undefined;
+  if (lastModified !== undefined) {
+    hdrs.set("last-modified", lastModified);
   }
   setUntrustedFileHeaders(hdrs);
 
@@ -124,9 +171,14 @@ export function createDaemonFileContentResponse(
   }
 
   const encoding = payload.contentEncoding === "utf8" ? "utf8" : "base64";
-  const bodyBytes = Uint8Array.from(Buffer.from(payload.content, encoding));
-  hdrs.set("content-length", String(bodyBytes.byteLength));
-  return new Response(bodyBytes.buffer, { headers: hdrs, status: 200 });
+  const bodyBytes = Buffer.from(payload.content, encoding);
+  return createByteRangeResponse(bodyBytes, {
+    etag: tag,
+    headers: hdrs,
+    ifRange: opts.ifRange,
+    lastModified,
+    range: opts.range,
+  });
 }
 
 export function remapDaemonFileRouteError(caught: unknown): never {

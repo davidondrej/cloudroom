@@ -26,6 +26,8 @@ import { CloudroomClient, type SessionRecord } from "../../src/services/cloudroo
 import { CloudRuntime } from "../../src/services/cloudroom/runtime.js";
 import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
+import { teleportToLocal } from "../../src/services/cloudroom/teleport-local.js";
+import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
 import { readWrapped } from "../../src/services/system/wrapped.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
@@ -1351,6 +1353,30 @@ it.each<[string, string[]]>([["a Cloud loop's pick", ["SENTRY_TOKEN"]], ["a name
       await writeFile(join(harness.config.dataDir, "cloudroom.json"), JSON.stringify(saved), { mode: 0o600 });
       await expect(service.create({ ...start, requestId: "limited", originKind: null, cloudSecrets: "none" }, true)).rejects.toMatchObject({ body });
     }
+  } finally { service.stop(); await harness.cleanup(); }
+});
+
+it("/experiment locks a new thread in Cloud, and it can't be forked, moved or switched (docs/scopes/experiments.md)", async () => {
+  const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "parent@example.com" }, undefined, "http://127.0.0.1:9", "a".repeat(64));
+    const { host } = seedHostSession(harness.deps), { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const start = { projectId: project.id, providerId: "claude-code", origin: "app" as const, model: "test-model", reasoningLevel: "medium" as const, environment: { type: "project-default" as const }, startedOnBehalfOf: null, originKind: null };
+    const input = [{ type: "text" as const, text: "/experiment try SQLite", mentions: [] }];
+    // Even a `.env` list never brings the files. Its wake names its agent, whose login is the only one it gets.
+    const locked = await service.create({ ...start, input, executionTarget: "cloud", requestId: "locked", cloudSecrets: "exp:,.env" }, true);
+    expect(service.sandboxes.keySource(locked.id)).toEqual({ secrets: "exp:,.env", harness: "claude-code" });
+    expect(JSON.parse(command(harness.db, `first_${locked.id}`)!.input)).toMatchObject({ no_env: true, system_prompt: expect.stringContaining("This sandbox is an experiment") });
+    expect(locked.originPluginId).toBe("experiment");
+    // Typed in a thread meant for this computer, with a permission mode Cloud doesn't take.
+    const create = vi.spyOn(service, "create").mockResolvedValue(locked);
+    await createThreadFromRequest(harness.deps, { ...start, input, executionTarget: "local", permissionMode: "accept-edits" });
+    expect(create.mock.calls[0]![0]).toMatchObject({ executionTarget: "cloud", cloudSecrets: "exp:", permissionMode: undefined });
+    const refused = { body: { message: expect.stringContaining("An experiment stays in its own sandbox") } };
+    await expect(createThreadFromRequest(harness.deps, { ...start, input, originKind: "fork", sourceThreadId: locked.id })).rejects.toMatchObject(refused);
+    await expect(teleportToLocal(harness.deps, locked.id)).rejects.toMatchObject(refused);
+    await expect(service.switchHarness(locked, { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: null }, async () => () => {})).rejects.toMatchObject(refused);
+    await expect(service.moveProject(locked, project.id, async () => () => {})).rejects.toMatchObject(refused);
   } finally { service.stop(); await harness.cleanup(); }
 });
 

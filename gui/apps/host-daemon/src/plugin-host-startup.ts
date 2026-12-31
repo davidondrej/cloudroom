@@ -1,8 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
 import { Socket } from "node:net";
-import { join } from "node:path";
+import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -13,17 +12,17 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import type { HostWatcher } from "@cloudroom/host-watcher";
 import {
-  DATA_TEMP_DIR_NAME,
   createPluginProcessTempDir,
   nodeModeExecPath,
   sanitizeInheritedChildProcessEnv,
 } from "@cloudroom/process-utils";
 import { summarizeError } from "./error-utils.js";
+import { isFsErrorWithCode } from "./fs-errors.js";
 import type { HostDaemonLogger } from "./logger.js";
 import { isRetryableArtifactFetchError } from "./node-artifact-cache.js";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { WorkerWatchRegistry } from "./plugin-host-watch-batcher.js";
-import { safeRemoveInsideRoot } from "./safe-fs-remove.js";
+import { safeRemoveInsideRoot, safeRemoveSyncInsideRoot, type SafeRemoveOptions } from "./safe-fs-remove.js";
 
 export type PluginHostCallCommand = Extract<
   HostDaemonOnlineRpcCommand,
@@ -343,11 +342,21 @@ async function createWorkerTempDir(
     prefix: "room-host",
     dataDir,
   });
-  const realDataDir = await realpath(dataDir);
   return {
-    tempRootDir: join(realDataDir, DATA_TEMP_DIR_NAME),
+    tempRootDir: dirname(tempDir),
     tempDir,
   };
+}
+
+async function removeWorkerTempDir(paths: SafeRemoveOptions): Promise<void> {
+  try {
+    await safeRemoveInsideRoot(paths);
+  } catch (error) {
+    // The sync variant checks containment with Node's link walker instead of native realpath.
+    if (process.platform !== "win32" || !isFsErrorWithCode(error, "EISDIR") || error.syscall !== "realpath")
+      throw error;
+    safeRemoveSyncInsideRoot(paths);
+  }
 }
 
 function wireCloseAndCleanup(args: {
@@ -378,7 +387,7 @@ function wireCloseAndCleanup(args: {
   });
 
   const cleanedUp = closed.then(() =>
-    safeRemoveInsideRoot({
+    removeWorkerTempDir({
       rootDir: args.tempRootDir,
       targetPath: args.tempDir,
     }),
@@ -821,7 +830,7 @@ export async function bootWorkerAttempt(
   } = args;
   const { tempRootDir, tempDir } = await createWorkerTempDir(dataDir);
   if (!hooks.canContinueStartup()) {
-    await safeRemoveInsideRoot({ rootDir: tempRootDir, targetPath: tempDir });
+    await removeWorkerTempDir({ rootDir: tempRootDir, targetPath: tempDir });
     hooks.assertStartupActive();
   }
 
@@ -853,7 +862,7 @@ export async function bootWorkerAttempt(
       },
       "Failed to start host plugin worker",
     );
-    await safeRemoveInsideRoot({ rootDir: tempRootDir, targetPath: tempDir });
+    await removeWorkerTempDir({ rootDir: tempRootDir, targetPath: tempDir });
     throw error;
   }
 

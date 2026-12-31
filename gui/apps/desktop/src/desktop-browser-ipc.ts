@@ -30,6 +30,13 @@ export const ROOM_DESKTOP_BROWSER_SCOPED_OPEN_TAB_CHANNEL =
 export const ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL =
   "room-desktop:browser:snapshot";
 export const ROOM_DESKTOP_BROWSER_STILL_CHANNEL = "room-desktop:browser:still";
+export const ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL =
+  "room-desktop:browser:set-page-tools";
+export const ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL =
+  "room-desktop:browser:page-tools";
+/** Between the main process and the page itself, never the app window. */
+export const PAGE_TOOLS_STATE_CHANNEL = "room-page-tools:state";
+export const PAGE_TOOLS_EVENT_CHANNEL = "room-page-tools:event";
 export const ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL =
   "room-desktop:browser:find-in-page";
 export const ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL =

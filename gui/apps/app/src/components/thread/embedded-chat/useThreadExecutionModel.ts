@@ -258,6 +258,7 @@ export function useThreadExecutionModel({
           : undefined) ??
           defaultExecutionOptions?.reasoningLevel ??
           creation.reasoningLevel,
+        creation.selectedProviderInfo,
       ));
 
   const cloudProviderOptions = useMemo(

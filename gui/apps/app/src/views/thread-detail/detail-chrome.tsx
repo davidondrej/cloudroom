@@ -126,6 +126,7 @@ export function ThreadTimelinePane({ footer, ...surface }: ThreadTimelinePanePro
 export function ThreadDetailHeader({
   actionsMenu,
   childPillLabel,
+  isExperiment = false,
   isSecondaryPanelOpen,
   onClosePane,
   onToggleSecondaryPanel,
@@ -138,6 +139,7 @@ export function ThreadDetailHeader({
 }: {
   actionsMenu: ReactNode;
   childPillLabel: "child" | "side chat" | null;
+  isExperiment?: boolean;
   isSecondaryPanelOpen: boolean;
   onClosePane?: () => void;
   onToggleSecondaryPanel: () => void;
@@ -175,6 +177,7 @@ export function ThreadDetailHeader({
       className={pane.beginPaneDrag ? "z-[21]" : undefined}
       center={
         <>
+          {isExperiment && <Icon name="Beaker" aria-label="Experiment" className="cloud-icon-sidebar size-3.5 shrink-0" />}
           <div
             data-pane-header-focus-tab={isSplitHeader && pane.isFocused ? "" : undefined}
             className={cn(

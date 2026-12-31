@@ -267,6 +267,42 @@ fn status_counts_lines_and_names_every_kind_of_change() {
 }
 
 #[test]
+fn mass_deletions_skip_similarity_matching_but_keep_line_counts() {
+    let repo = Repo::new("mass-deletions");
+    for i in 0..500 {
+        repo.write(&format!("build/{i}"), "old\n");
+    }
+    repo.write("before", "a\nb\nc\nd\n");
+    repo.write("a.ts", "original\n");
+    repo.commit("build");
+    fs::remove_dir_all(repo.0.join("build")).unwrap();
+    repo.git(&["mv", "before", "after"]);
+    repo.write("after", "a\nb\nc\ne\n");
+    repo.git(&["add", "-u"]);
+    repo.write("a.ts", "original\nextra\n");
+
+    let tree = &repo.json(&["status"])["workingTree"];
+    assert_eq!(tree["files"].as_array().unwrap().len(), 503);
+    assert_eq!(tree["files"][0]["insertions"], 1);
+    assert_eq!(tree["lineStatsComplete"], true);
+    assert_eq!(tree["deletions"], 504);
+    assert_eq!(
+        repo.json(&["files", "uncommitted"])["files"][1]["statusLetter"],
+        "A"
+    );
+
+    repo.write("build/0", "old\n");
+    repo.git(&["add", "build/0"]);
+    let tree = &repo.json(&["status"])["workingTree"];
+    assert_eq!(tree["files"][1]["status"], "R");
+    assert_eq!(tree["deletions"], 500);
+    assert_eq!(
+        repo.json(&["files", "uncommitted"])["files"][1]["statusLetter"],
+        "R"
+    );
+}
+
+#[test]
 fn reads_never_change_the_repository() {
     let repo = Repo::new("read-only");
     repo.write("a.txt", "a\n");

@@ -353,6 +353,46 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "recovers an interrupted venv and reuses the finished install (#5364)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import hashlib, io, runpy, sys, zipfile",
+      "g = runpy.run_path(sys.argv[1])['main'].__globals__",
+      "g.update(lock=lambda: None, unlock=lambda held: None, patch=lambda pkg: None, caller_runtime=lambda env: None)",
+      "scripts = g['VENV'] / 'Scripts'; scripts.mkdir(parents=True)",
+      "(scripts / 'python.exe').touch()",
+      "z = io.BytesIO()",
+      "with zipfile.ZipFile(z, 'w') as archive: archive.writestr('uv.exe', '')",
+      "g['download'] = lambda url, path: path.write_bytes(z.getvalue())",
+      "g['UV_SHA256'] = hashlib.sha256(z.getvalue()).hexdigest()",
+      "def uv(args, **kw):",
+      "    if args[1] == 'venv':",
+      "        print('venv')",
+      "        cfg = g['VENV'] / 'pyvenv.cfg'",
+      "        if scripts.exists() and not cfg.is_file(): raise RuntimeError('uv refuses to clear a non-venv')",
+      "        scripts.mkdir(parents=True, exist_ok=True); cfg.touch(); (scripts / 'python.exe').touch()",
+      "    if args[1] == 'pip': (scripts / 'browser-harness.exe').touch()",
+      "g['subprocess'].run = uv",
+      "g['subprocess'].call = lambda argv, env: 0",
+      "for _ in range(2): print(g['main'](['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/), run.stderr).toEqual([
+      "venv",
+      "0",
+      "0",
+    ]);
+  },
+);
+
 it.runIf(anyPython && spawnSync(anyPython, ["-P", "-V"]).status === 0)(
   "runs browser commands when Windows blocks the console stub (#5717)",
   async () => {

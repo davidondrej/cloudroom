@@ -37,6 +37,13 @@ export function isLocalOnlyUrl(url: string): boolean {
 export const isCloudPreviewUrl = (url: string): boolean =>
   /^p\d+-[\da-f]{8}\.localhost$/u.test(parseUrl(url)?.hostname ?? "");
 
+/** A sandbox preview link the way the agent in that sandbox knows it: `http://localhost:5173/about`. */
+export const sandboxPreviewAddress = (url: string): string =>
+  url.replace(
+    /^https?:\/\/p(\d+)-[\da-f]{8}\.localhost(?::\d+)?/u,
+    "http://localhost:$1",
+  );
+
 /** Root addresses only: a site goes online whole, so a link to one page of it doesn't count. */
 const LOCAL_ROOT_LINK =
   /https?:\/\/(?:(?:[\w-]+\.)*localhost|127\.0\.0\.1):\d+(?!\d|\/[\w~@%-]|\/?[?#][\w/])/giu;

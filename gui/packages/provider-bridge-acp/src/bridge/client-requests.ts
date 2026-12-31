@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { ACP_FS_WRITE_METHOD } from "../bridge-protocol.js";
 import {
   buildAcpPermissionInteractionPayload,
+  findAcpSessionOption,
   resolveAcpPermissionDecision,
 } from "../interactions.js";
 import {
@@ -48,7 +49,7 @@ function pickPermissionOptionId(
     case "allow_once":
       return findOptionIdByKinds(options, ["allow_once", "allow_always"]);
     case "allow_for_session":
-      return findOptionIdByKinds(options, ["allow_always", "allow_once"]);
+      return findAcpSessionOption(options)?.optionId;
     case "deny":
       return findOptionIdByKinds(options, ["reject_once", "reject_always"]);
   }

@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, parse, sep } from "node:path";
 import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ApiError } from "../../src/errors.js";
@@ -27,6 +28,7 @@ import {
   codexLineage,
   conversationParser,
   download,
+  fetchBundle,
   localCommits,
   packChangesCommand,
   saveCloudImages,
@@ -40,6 +42,52 @@ import {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return { ...fs, realpath: async (path: string) => (await fs.realpath(path)).replace(/\/GI7F2A~1$/, "/.git") };
+});
+
+// Only this checkout's origin fetch times out. Git still checks and installs the actual bundles.
+const slowCheckout = join(tmpdir(), "teleport-fetch-");
+let originFetchError: Error = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+vi.mock("node:child_process", async (importOriginal) => {
+  const cp = await importOriginal<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  const exec = promisify(cp.execFile);
+  return { ...cp, execFile: Object.assign(cp.execFile.bind(null), {
+    [promisify.custom]: (file: string, args: string[], options: object) =>
+      file === "git" && args.includes("fetch") && args.at(-1) === "origin" && args.some(arg => arg.startsWith(slowCheckout))
+        ? Promise.reject(originFetchError)
+        : exec(file, args, options),
+  }) };
+});
+
+it("reports an origin fetch timeout only if the full Cloud bundle cannot recover", async () => {
+  const root = await mkdtemp(slowCheckout);
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args]);
+  try {
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "base");
+    git("commit", "-q", "--allow-empty", "-m", "change");
+    git("bundle", "create", "thin.bundle", "HEAD", "^HEAD~");
+    git("bundle", "create", "full.bundle", "HEAD");
+    git("init", "-q", "local");
+    const copy = (full?: () => Promise<Buffer>) => fetchBundle(join(root, "local"), "HEAD:refs/heads/copy",
+      { data: readFileSync(join(root, "thin.bundle")), origin: "", full }, "teleport_unavailable", root);
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+    await expect(copy(async () => { throw new Error("pack failed"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch origin timed out") },
+    });
+    // Windows kills timed-out processes without a POSIX signal; large repos can also hit the full-bundle size cap.
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: null, code: 1 });
+    await expect(copy(async () => { throw new ApiError(413, "cloud_file_too_large", "too big"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch origin timed out") },
+    });
+    originFetchError = Object.assign(new Error("maxBuffer"), { killed: true, signal: "SIGTERM", code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+    await expect(copy(async () => { throw new Error("pack failed"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch failed") },
+    });
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+    await copy(async () => readFileSync(join(root, "full.bundle")));
+    expect(git("-C", "local", "rev-parse", "copy")).toEqual(git("rev-parse", "HEAD"));
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it("Teleport to Local never overwrites Mac work and never writes into .git", async () => {
@@ -74,6 +122,37 @@ it("Teleport to Local never overwrites Mac work and never writes into .git", asy
     expect([read(".cloudroom/teleport/run/main.txt"), read(".cloudroom/teleport/run/wip.txt")]).toEqual(["cloud", "cloud"]);
     expect(existsSync(join(root, ".git/hooks/pre-commit"))).toBe(false);
   } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+it("Teleport to Local copies top-level and nested files at a drive root and keeps local edits", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-drive-"));
+  const root = join(temp, "local");
+  // Resolve the project as the volume root, but keep all writes in the temporary folder.
+  const realpath = vi.spyOn(fs, "realpath").mockResolvedValueOnce(parse(temp).root);
+  const makeDir = fs.mkdir;
+  const dirs = vi.spyOn(fs, "mkdir").mockImplementation(async (path, options) => {
+    if (path === root) throw Object.assign(new Error("Cannot mkdir a Windows drive root"), { code: "EPERM" });
+    return makeDir(path, options);
+  });
+  try {
+    mkdirSync(join(root, ".cloudroom"), { recursive: true });
+    mkdirSync(join(root, "docs"));
+    mkdirSync(join(temp, "docs"));
+    writeFileSync(join(temp, "docs/new.txt"), "cloud");
+    writeFileSync(join(temp, "README.md"), "cloud");
+    writeFileSync(join(temp, "edited.txt"), "cloud");
+    writeFileSync(join(root, "edited.txt"), "local");
+    const archive = execFileSync(tarCommand(), ["-czf", "-", "-C", temp, "docs/new.txt", "README.md", "edited.txt"]);
+    expect(await applyChanges(root, archive, "run", null, temp)).toEqual(["edited.txt"]);
+    expect(readFileSync(join(root, "README.md"), "utf8")).toBe("cloud");
+    expect(readFileSync(join(root, "docs/new.txt"), "utf8")).toBe("cloud");
+    expect(readFileSync(join(root, "edited.txt"), "utf8")).toBe("local");
+    expect(readFileSync(join(root, ".cloudroom/teleport/run/edited.txt"), "utf8")).toBe("cloud");
+  } finally {
+    dirs.mockRestore();
+    realpath.mockRestore();
     rmSync(temp, { recursive: true, force: true });
   }
 });

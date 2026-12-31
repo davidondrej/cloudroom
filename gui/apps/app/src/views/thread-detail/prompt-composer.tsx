@@ -483,7 +483,11 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
       ? { key: sentMessageEdit.operationId, addAttachment: addSentAttachment }
       : null,
   });
-  const { dismissInlineAttachmentFailures } = uploads;
+  const {
+    dismissInlineAttachmentFailures,
+    handleAttachBottomFiles,
+    handleAttachInlineFiles,
+  } = uploads;
   useLayoutEffect(() => {
     clearInlineUploadErrRef.current = () => dismissInlineAttachmentFailures();
   }, [dismissInlineAttachmentFailures]);
@@ -1177,9 +1181,10 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
       subscribeDraft: drafts.promptDraft.subscribe,
       setDraft: drafts.promptDraft.setDraft,
       focus: () => setBottomFocusNonce((n) => n + 1),
+      attachFiles: handleAttachBottomFiles,
       submit: (opts, sub) => programmaticSubmitRef.current(opts, sub),
     }),
-    [drafts.promptDraft, thread.id],
+    [drafts.promptDraft, handleAttachBottomFiles, thread.id],
   );
 
   const activeQueued = inlineEdit.inlineEditingQueuedMessage;
@@ -1209,8 +1214,15 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
       },
       isOpen: () => getCurrent() !== CLOSED_DRAFT,
       focus: () => setEditFocusNonce((n) => n + 1),
+      attachFiles: handleAttachInlineFiles,
     };
-  }, [activeQueued, inlineEdit, subscribeQueuedDraft, thread.id]);
+  }, [
+    activeQueued,
+    handleAttachInlineFiles,
+    inlineEdit,
+    subscribeQueuedDraft,
+    thread.id,
+  ]);
 
   usePublishPluginComposerHost(
     queuedPluginHost && activeQueued ? queuedPluginHost : normalPluginHost,

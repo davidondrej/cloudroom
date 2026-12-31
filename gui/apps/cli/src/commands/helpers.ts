@@ -10,6 +10,21 @@ export interface JsonOutputOptions {
   json?: boolean;
 }
 
+export const FREE_THREAD_LIMIT =
+  "You reached the Free plan's limit of 10 new Cloud threads. Upgrade or buy credits at cloudroom.dev/billing, or run on Local.";
+export const CLOUD_CREDIT_LIMIT =
+  "You're out of Cloud Credits. Upgrade or buy credits at cloudroom.dev/billing, or run on Local.";
+
+export function cloudStartWait(
+  status: { waiting?: string | null; launchCap?: boolean; usageLimit?: boolean } | null | undefined,
+): string | null {
+  const waiting = status?.waiting?.trim();
+  if (waiting) return waiting;
+  if (status && "launchCap" in status && status.launchCap === true) return FREE_THREAD_LIMIT;
+  if (status && "usageLimit" in status && status.usageLimit === true) return CLOUD_CREDIT_LIMIT;
+  return null;
+}
+
 const MAX_TEXT_BYTES = 1024 * 1024;
 
 export function outputJson(opts: JsonOutputOptions, payload: unknown): boolean {

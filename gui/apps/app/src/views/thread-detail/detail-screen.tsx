@@ -12,6 +12,7 @@ import { useNavigate } from "react-router";
 import {
   cloudGitEnvironmentId,
   defaultAppSettings,
+  EXPERIMENT_TAG,
   isMentionableHiddenThread,
   parkedEnvironmentMessage,
   resolveEnvironmentMergeBaseBranch,
@@ -1890,6 +1891,7 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
                                 ? "child"
                                 : null
                           }
+                          isExperiment={thread.originPluginId === EXPERIMENT_TAG}
                           isSecondaryPanelOpen={isPanelOpen}
                           onClosePane={pane.onRequestClose ?? undefined}
                           onToggleSecondaryPanel={toggleSecondaryPanel}

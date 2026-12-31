@@ -2059,7 +2059,7 @@ for line in sys.stdin:
         self.assertEqual([(m["model"], m["reasoning_levels"]) for m in harness["models"]],
                          [("gemini-4-hydrogen", ["low", "high"]), ("gemini-4-neon", ["low", "high"])])
 
-    def fake_agy(self):
+    def fake_agy(self, usage=()):
         """`agy acp`. The `offline` file counts the next chats opened without a model list, as when Google is unreachable."""
         home = self.root / "home"
         log = self.root / "agy-prompts.jsonl"
@@ -2077,6 +2077,7 @@ if fail.exists():
     sys.exit(1)
 fail.with_suffix(".pid").write_text(str(os.getpid()))
 sid = str(uuid.uuid4())
+usage = {usage!r}
 n = 0
 for line in sys.stdin:
     ask = json.loads(line)
@@ -2092,6 +2093,9 @@ for line in sys.stdin:
         n += 1
         text = "".join(p.get("text", "") for p in ask["params"]["prompt"] if p.get("type") == "text")
         open({str(log)!r}, "a").write(json.dumps({{"sid": sid, "text": text}}) + "\\n")
+        if n <= len(usage):
+            update = {{"sessionUpdate": "usage_update", "used": usage[n - 1], "size": 1_048_576}}
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": update}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"reply-{{n}}"}}}}}}}}), flush=True)
         result = {{"stopReason": "end_turn"}}
     else:
@@ -2100,6 +2104,19 @@ for line in sys.stdin:
 """)
         agy.chmod(0o755)
         return log, fail_next
+
+    def test_antigravity_sends_instructions_once_until_compaction(self):
+        log, _ = self.fake_agy(usage=(520_000, 519_000, 32_000))
+        self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "agy", "harness": "antigravity", "system_prompt": "Be terse."}, 202)
+        for key in ("first", "second", "third", "restored", "next", "compact", "after"):
+            path, body = ("compact", {}) if key == "compact" else ("prompts", {"text": key})
+            self.service.request("POST", f"/v1/sessions/cr_agy/{path}", {"request_id": key, **body}, 202)
+            self.wait(lambda: self.service.session("cr_agy")["receipts"][key]["state"] == "completed", key)
+        first, second, third, restored, following, compact, after = [json.loads(line)["text"] for line in log.read_text().splitlines()]
+        for prompt in (first, restored, after):
+            self.assertIn("[Cloudroom system prompt]\nBe terse.", prompt)
+        self.assertEqual([second, third, following, compact], ["second", "third", "next", "/compact"])
 
     def test_antigravity_waits_for_google_and_keeps_queued_messages(self):
         self.fake_agy()

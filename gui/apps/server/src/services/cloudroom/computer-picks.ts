@@ -118,7 +118,7 @@ export class ComputerPicks {
         const reach = await this.mac.sandboxReach(sandbox).catch(() => undefined);
         if (controller.signal.aborted) return;
         // Named Cloud environments, security scans, unconfirmed rows, and already-allowed sandboxes never show a card.
-        if (!reach || reach.environment || reach.allowMac || reach.keys?.some((key) => key.startsWith("scan:"))) {
+        if (!reach || reach.environment || reach.allowMac || reach.keys?.some((key) => /^(scan|exp):/.test(key))) {
           await deny();
           return;
         }
@@ -183,7 +183,7 @@ export class ComputerPicks {
         const reach = await this.mac.sandboxReach(sandbox, true).catch(() => undefined);
         if (controller.signal.aborted || !reach) return;
         // Named Cloud environments and security scans never show an unlock card.
-        if (reach.environment || reach.keys?.some((key) => key.startsWith("scan:"))) {
+        if (reach.environment || reach.keys?.some((key) => /^(scan|exp):/.test(key))) {
           await deny();
           return;
         }

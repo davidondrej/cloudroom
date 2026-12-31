@@ -24,6 +24,7 @@ import {
   isCloudThread,
   promptPayload,
   publicError,
+  refuseExperiment,
   requireNativeThread,
   trustedWebsite,
   type CloudMessageRequest,
@@ -230,7 +231,7 @@ class CloudroomService {
   async measureDisk(threadId: string) { await this.stream.measureDisk(threadId, await this.rt.threadClient(threadId, false), true); }
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
-  runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
+  runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal, wake?: boolean) { return this.rt.runInCheckout(threadId, script, stdin, signal, wake); }
   wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent?: boolean) { return this.rt.wakeAhead(threadId, trigger, warmAgent); }
   retryReconnect(threadId: string) {
     const sandbox = sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
@@ -290,8 +291,8 @@ class CloudroomService {
   restore(threadId: string, retry?: boolean) { return this.lifecycle.restore(threadId, retry); }
   restoredSince(threadId: string, at: number) { return this.rt.restoredSince(threadId, at); }
   sideChat(source: Thread, request: ForkThreadRequest) { return this.lifecycle.sideChat(source, request); }
-  switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void) { return this.lifecycle.switchHarness(thread, target, prepare, onStep); }
-  moveProject(thread: Thread, projectId: string, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { return this.lifecycle.moveProject(thread, projectId, prepare); }
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void) { if (target.providerId !== thread.providerId) refuseExperiment(thread); return this.lifecycle.switchHarness(thread, target, prepare, onStep); }
+  async moveProject(thread: Thread, projectId: string, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { refuseExperiment(thread); return this.lifecycle.moveProject(thread, projectId, prepare); }
 
   // Messaging, queue & controls
   create(request: CreateThreadRequest, awaitingCore?: boolean, fork?: { sourceThreadId: string; endSequence: number }) { return this.messaging.create(request, awaitingCore, fork); }

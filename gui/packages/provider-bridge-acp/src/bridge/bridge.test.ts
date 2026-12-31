@@ -3842,7 +3842,7 @@ describe("acp bridge", () => {
     },
   );
 
-  it("answers session-grant decisions with the allow_always option", async () => {
+  it("answers Allow for session with the agent's session option, never its Always allow", async () => {
     const { providerThreadId } = await startThread({
       permissionMode: "accept-edits",
       permissionEscalation: "ask",
@@ -3868,7 +3868,7 @@ describe("acp bridge", () => {
       }),
     );
     await waitForTurnCompleted();
-    expect(agentMessageTexts()).toContain("permission:always");
+    expect(agentMessageTexts()).toContain("permission:session");
   });
 
   it("performs client fs writes inside the workspace and reports them", async () => {

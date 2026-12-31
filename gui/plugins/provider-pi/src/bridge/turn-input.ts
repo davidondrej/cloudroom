@@ -45,10 +45,19 @@ function collectValidSkillSpans(
 
 function loadLocalImage(filePath: string): ImageContent | null {
   try {
+    const bytes = readFileSync(filePath);
+    const header = bytes.toString("latin1", 0, 12);
+    let mimeType = mimeTypeFromExtension(filePath);
+    if (header.startsWith("\x89PNG\r\n\x1a\n")) mimeType = "image/png";
+    else if (header.startsWith("\xff\xd8\xff")) mimeType = "image/jpeg";
+    else if (header.startsWith("GIF87a") || header.startsWith("GIF89a"))
+      mimeType = "image/gif";
+    else if (header.startsWith("RIFF") && header.slice(8) === "WEBP")
+      mimeType = "image/webp";
     return {
       type: "image",
-      data: readFileSync(filePath).toString("base64"),
-      mimeType: mimeTypeFromExtension(filePath),
+      data: bytes.toString("base64"),
+      mimeType,
     };
   } catch {
     return null;

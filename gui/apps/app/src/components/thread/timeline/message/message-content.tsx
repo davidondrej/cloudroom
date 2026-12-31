@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   boundedMarkdownPreview, boundedMarkdownTail, closeUnterminatedMarkdownCodeSpan, computeMutedPrefixLength,
-  splitMessageContextSegments, turnRequestLabel, USER_MESSAGE_CHAR_CAP, withoutLoopNote,
+  showPageElementsInline, splitMessageContextSegments, turnRequestLabel, USER_MESSAGE_CHAR_CAP, withoutLoopNote,
   type MessageContextBlockSegment, type MessageContextTextSegment, type PromptDraftAttachment,
 } from "@cloudroom/client-core";
 import type { PromptTextMention, ThreadOriginKind } from "@cloudroom/domain";
@@ -254,7 +254,8 @@ function UserMessageView({ props, attachmentItems, draftAttachments }: {
         ? { sourceKind: "system" as const, sourceName: "Cloudroom", sourceProjectId: null, sourceThreadId: null, sourceIsPluginSideChat: false, originKind: null }
         : null;
 
-  const contextParts = useMemo(() => (isGenerated ? null : groupContextParts(text)), [isGenerated, text]);
+  const shown = useMemo(() => showPageElementsInline(text, mentions), [mentions, text]);
+  const contextParts = useMemo(() => (isGenerated ? null : groupContextParts(shown.text)), [isGenerated, shown.text]);
 
   if (generated) {
     const body = generatedConversationBodySlice({ initiator, text });
@@ -299,7 +300,7 @@ function UserMessageView({ props, attachmentItems, draftAttachments }: {
                   ) : (
                     <CollapsibleUserText
                       key={`txt-${part.start}`}
-                      mentions={shiftMentionsToTextRange({ mentions, rangeStart: part.start, rangeEnd: part.end })}
+                      mentions={shiftMentionsToTextRange({ mentions: shown.mentions, rangeStart: part.start, rangeEnd: part.end })}
                       resolveMentionLink={resolveMentionLink} resolveSegmentLinkHref={resolveSegmentLinkHref} linkRouting={linkRouting} text={part.text}
                       mutePrefixLength={part.start === 0 && mutedLen > 0 ? Math.min(mutedLen, part.text.length) : undefined}
                     />
@@ -308,8 +309,8 @@ function UserMessageView({ props, attachmentItems, draftAttachments }: {
               </div>
             ) : trimmed ? (
               <CollapsibleUserText
-                mentions={mentions} resolveMentionLink={resolveMentionLink} resolveSegmentLinkHref={resolveSegmentLinkHref}
-                linkRouting={linkRouting} text={text} mutePrefixLength={mutedLen || undefined}
+                mentions={shown.mentions} resolveMentionLink={resolveMentionLink} resolveSegmentLinkHref={resolveSegmentLinkHref}
+                linkRouting={linkRouting} text={shown.text} mutePrefixLength={mutedLen || undefined}
               />
             ) : (
               <p className="text-muted-foreground">Sent attachments</p>

@@ -89,6 +89,10 @@ pub(super) fn images(
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
+            _ if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
+            _ if bytes.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+            _ if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => "image/gif",
+            _ if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => "image/webp",
             Some("png") => "image/png",
             Some("jpg" | "jpeg") => "image/jpeg",
             Some("gif") => "image/gif",

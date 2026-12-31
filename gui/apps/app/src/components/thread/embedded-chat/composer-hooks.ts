@@ -126,7 +126,7 @@ export function useDraftAttachmentUploads({
   target: UploadSink | null;
   offerStorage?: (file: File) => boolean;
 }) {
-  const uploadMutation = useUploadPromptAttachment();
+  const { mutateAsync: upload } = useUploadPromptAttachment();
   const sinkRef = useRef(target);
   sinkRef.current = target;
   const activeKey = target?.key ?? null;
@@ -174,7 +174,7 @@ export function useDraftAttachmentUploads({
             continue;
           }
           try {
-            const uploaded = await uploadMutation.mutateAsync({ projectId, file });
+            const uploaded = await upload({ projectId, file });
             if (sinkRef.current?.key === runKey) sinkRef.current.addAttachment(uploaded);
           } catch (error) {
             nextFailures.push({ name: file.name, reason: uploadErrorReason(error) });
@@ -192,7 +192,7 @@ export function useDraftAttachmentUploads({
         });
       }
     },
-    [offerStorage, projectId, uploadMutation],
+    [offerStorage, projectId, upload],
   );
 
   const same = state.key === activeKey;

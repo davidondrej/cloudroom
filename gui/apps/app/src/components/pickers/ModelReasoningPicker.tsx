@@ -994,6 +994,7 @@ export function ModelReasoningPicker({
                 ].find((candidate) => candidate.model === model) ??
                   previewSelection?.activeModel,
                 reasoningValue,
+                previewProvider,
               ),
             }
           : {}),
@@ -1031,6 +1032,7 @@ export function ModelReasoningPicker({
       lockModelSelection,
       lockedModels,
       modelValue,
+      previewProvider,
       previewQuery.data,
       previewSelection,
       previewSelectionBlocked,

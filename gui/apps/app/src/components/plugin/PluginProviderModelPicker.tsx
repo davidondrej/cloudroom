@@ -106,6 +106,7 @@ export function PluginProviderModelPicker({
       const nextReasoning = resolveModelReasoningLevel(
         catalogEntry,
         value.reasoningLevel ?? state.reasoningLevel,
+        state.selectedProviderInfo,
       );
       const nextTier = resolveTierForModel({
         supportsServiceTier: state.supportsServiceTier,

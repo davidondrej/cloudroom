@@ -253,6 +253,107 @@ export type RoomDesktopBrowserFindResult = z.infer<
   typeof roomDesktopBrowserFindResultSchema
 >;
 
+/** Where the page bar floats, and whether it is hidden. */
+export const roomDesktopPageBarSchema = z
+  .object({
+    /** From 0 (left, top) to 1 (right, bottom) of the space it can move in. */
+    x: z.number().min(0).max(1),
+    y: z.number().min(0).max(1),
+    /** Which shape sits there: the small hidden one, or the full bar. */
+    small: z.boolean(),
+    hidden: z.boolean(),
+  })
+  .strict();
+export type RoomDesktopPageBar = z.infer<typeof roomDesktopPageBarSchema>;
+
+/** What the page bar shows on the user's own site. */
+export const roomDesktopPageToolsStateSchema = z
+  .object({
+    bar: roomDesktopPageBarSchema,
+    /** The comments in the unsent message that belong to this page. */
+    pins: z
+      .array(
+        z
+          .object({ number: z.number().int().positive(), selector: z.string() })
+          .strict(),
+      )
+      .max(100),
+    /** The number of the next comment. Other pages have comments too. */
+    nextNumber: z.number().int().positive(),
+    /** Whether a picture of the drawing is in the unsent message. */
+    hasDrawing: z.boolean(),
+    /** Goes up with each undo in the message box, where the cursor is after a drawing. */
+    undos: z.number().int().nonnegative(),
+  })
+  .strict();
+export type RoomDesktopPageToolsState = z.infer<
+  typeof roomDesktopPageToolsStateSchema
+>;
+export const roomDesktopSetPageToolsRequestSchema = z
+  .object({
+    tabId: z.string().min(1),
+    /** Null takes the bar off the page. */
+    state: roomDesktopPageToolsStateSchema.nullable(),
+  })
+  .strict();
+export type RoomDesktopSetPageToolsRequest = z.infer<
+  typeof roomDesktopSetPageToolsRequestSchema
+>;
+
+const roomDesktopPageElementSchema = z
+  .object({
+    name: z.string().min(1).max(60),
+    selector: z.string().max(1000),
+    html: z.string().max(400),
+    text: z.string().max(200),
+    /** The React, Vue or Svelte component or file behind it. Empty when unknown. */
+    source: z.string().max(300),
+  })
+  .strict();
+export type RoomDesktopPageElement = z.infer<
+  typeof roomDesktopPageElementSchema
+>;
+
+/** What the user did with the page bar. It comes from the page's process, so every field has a limit. */
+export const roomDesktopPageToolsEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("bar"), bar: roomDesktopPageBarSchema }).strict(),
+  z
+    .object({
+      type: z.literal("comment"),
+      text: z.string().min(1).max(4000),
+      element: roomDesktopPageElementSchema,
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("tag"), element: roomDesktopPageElementSchema })
+    .strict(),
+  z
+    .object({
+      type: z.literal("drawing"),
+      /** The page load, scroll position and size it was drawn on. A new drawing on the same view replaces the picture. */
+      view: z.string().max(ROOM_DESKTOP_BROWSER_MAX_URL_LENGTH + 100),
+      isEmpty: z.boolean(),
+    })
+    .strict(),
+]);
+export type RoomDesktopPageToolsEvent = z.infer<
+  typeof roomDesktopPageToolsEventSchema
+>;
+export const roomDesktopPageToolsMessageSchema = z
+  .object({
+    tabId: z.string().min(1),
+    event: roomDesktopPageToolsEventSchema,
+    /** The page with the drawing on it, for a `drawing` that isn't empty. */
+    picture: z
+      .string()
+      .max(ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH)
+      .nullable(),
+  })
+  .strict();
+export type RoomDesktopPageToolsMessage = z.infer<
+  typeof roomDesktopPageToolsMessageSchema
+>;
+
 export type RoomDesktopBrowserStateHandler = (
   state: RoomDesktopBrowserState,
 ) => void;
@@ -323,6 +424,11 @@ export interface RoomDesktopBrowserApi {
   ): RoomDesktopBrowserUnsubscribe;
   /** The page on screen as a picture (a data URL), to show in its place under a card or dialog. Null when it isn't on screen. */
   captureStill?(tabId: string): Promise<string | null>;
+  /** Shows the bar to comment, draw and tag on a page, or takes it off. */
+  setPageTools?(request: RoomDesktopSetPageToolsRequest): void;
+  onPageTools?(
+    listener: (message: RoomDesktopPageToolsMessage) => void,
+  ): RoomDesktopBrowserUnsubscribe;
   findInPage?(request: RoomDesktopBrowserFindInPageRequest): void;
   stopFindInPage?(request: RoomDesktopBrowserStopFindInPageRequest): void;
   onFindResult?(

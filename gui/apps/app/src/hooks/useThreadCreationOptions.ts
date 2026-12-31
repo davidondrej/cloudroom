@@ -142,6 +142,7 @@ type ProviderModelReasoningSelectionSetter = (
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
+  selectedProviderInfo: ProviderInfo | undefined;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
   providers: readonly ProviderInfo[];
@@ -1218,7 +1219,7 @@ export function useThreadCreationOptions(
       const nextReasoningLevel =
         preferredReasoningLevel === undefined
           ? undefined
-          : resolveModelReasoningLevel(nextModel, reasoningLevel);
+          : resolveModelReasoningLevel(nextModel, reasoningLevel, selectedProviderInfo);
       if (usesStoredCreateSelections) {
         setCorePicked(piCoreOnly && value === piCoreModel);
         setCoreReasoning(undefined);
@@ -1257,6 +1258,7 @@ export function useThreadCreationOptions(
       piCoreOnly,
       preferredReasoningLevel,
       reasoningLevel,
+      selectedProviderInfo,
       markTouchedFields,
       rawServiceTier,
       setStoredProviderModelReasoning,
@@ -1370,6 +1372,7 @@ export function useThreadCreationOptions(
   return {
     executionOptionsRouting,
     selectedProviderId: effectiveProviderId,
+    selectedProviderInfo,
     setSelectedProviderId,
     setProviderModelReasoning,
     providers,

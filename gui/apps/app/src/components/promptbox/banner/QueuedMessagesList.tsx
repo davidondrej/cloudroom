@@ -84,13 +84,17 @@ import {
   computeMutedPrefixLength,
   countQueuedMessageAttachments,
   formatQueuedMessagePreview,
+  showPageElementsInline,
   splitMessageContextSegments,
   type MessageContextBlockSegment,
 } from "@cloudroom/client-core";
 import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
-import { MessageContextQuoteGlyph } from "@/components/thread/timeline/MessageContextChip";
+import {
+  messageContextHeading,
+  MessageContextLabel,
+} from "@/components/thread/timeline/MessageContextChip";
 import {
   PromptMentionPill,
   shiftMentionsToTextRange,
@@ -457,6 +461,10 @@ export function clampQueuedMessageDragTransform({
   };
 }
 
+function hasVisibleInput(message: ThreadQueuedMessage): boolean {
+  return message.content.some((part) => part.visibility !== "agent-only");
+}
+
 function visibleQueuedMessageTextChunks(
   input: readonly PromptInput[],
 ): Extract<PromptInput, { type: "text" }>[] {
@@ -545,7 +553,10 @@ function buildQueuedMessagePreviewSegments(
     segments.push({ kind: "text", preview: chunk });
   };
 
-  for (const chunk of visibleQueuedMessageTextChunks(input)) {
+  for (const sent of visibleQueuedMessageTextChunks(input)) {
+    const chunk = parseContextBlocks
+      ? showPageElementsInline(sent.text, sent.mentions)
+      : sent;
     // The row already says "From System", so its `[system]` tag is dropped.
     const rangeStart =
       initiator === "system" && !hasVisibleContent
@@ -601,12 +612,6 @@ function queuedContextChipClass(compact: boolean): string {
   );
 }
 
-function queuedContextHeading(messageNumber: number | null): string {
-  return messageNumber !== null
-    ? `message #${messageNumber}`
-    : "quoted context";
-}
-
 function QueuedMessageContextChip({
   compact,
   maxWidthClass,
@@ -616,8 +621,6 @@ function QueuedMessageContextChip({
   compact: boolean;
   maxWidthClass: string;
 }) {
-  const excerpt = text.replace(/\s+/gu, " ").trim();
-
   return (
     <HoverCard openDelay={250} closeDelay={80}>
       <HoverCardTrigger asChild>
@@ -626,13 +629,11 @@ function QueuedMessageContextChip({
           title=""
           className={cn(queuedContextChipClass(compact), maxWidthClass)}
         >
-          <MessageContextQuoteGlyph className={compact ? "size-2.5" : "size-3"} />
-          <span className="min-w-0 truncate italic">{excerpt}</span>
-          {messageNumber !== null ? (
-            <span className="shrink-0 text-muted-foreground">
-              #{messageNumber}
-            </span>
-          ) : null}
+          <MessageContextLabel
+            glyphClassName={compact ? "size-2.5" : "size-3"}
+            messageNumber={messageNumber}
+            text={text}
+          />
         </span>
       </HoverCardTrigger>
       <HoverCardContent
@@ -641,7 +642,7 @@ function QueuedMessageContextChip({
         className="w-[min(28rem,90vw)] p-3"
       >
         <div className="mb-1 text-[11px] text-muted-foreground">
-          Replying to {queuedContextHeading(messageNumber)}
+          {messageContextHeading({ messageNumber, text })}
         </div>
         <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">
           {text}
@@ -685,7 +686,7 @@ function QueuedMessageOverflowContextChip({
             }
           >
             <div className="mb-1 text-[11px] text-muted-foreground">
-              Replying to {queuedContextHeading(item.messageNumber)}
+              {messageContextHeading(item)}
             </div>
             <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">
               {item.text}
@@ -744,7 +745,7 @@ function QueuedMessagePreview({
     [queuedMessage.content, queuedMessage.initiator],
   );
 
-  if (queuedMessage.payload.kind === "retry") {
+  if (queuedMessage.payload.kind === "retry" || !hasVisibleInput(queuedMessage)) {
     return (
       <div className="min-w-0 flex-1 overflow-hidden text-foreground">
         <QueuedMessageFallbackTitle
@@ -1221,7 +1222,7 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
                     </TooltipContent>
                   </Tooltip>
                 ) : null}
-                {queuedMessage.editable ? (
+                {queuedMessage.editable && hasVisibleInput(queuedMessage) ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -1390,7 +1391,7 @@ export function QueuedMessagesPendingCard({
 export function QueuedMessagesList({
   attachedToComposer,
   reorderable = true,
-  queuedMessages,
+  queuedMessages: allMessages,
   resolveMentionLink,
   attachmentProjectId,
   sendAction,
@@ -1405,6 +1406,19 @@ export function QueuedMessagesList({
   onEdit,
   onDelete,
 }: QueuedMessagesListProps) {
+  // Keep the full order for drag neighbors. Only the head can resume an idle Cloud queue.
+  const [orderedMessages, setOrderedMessages] = useState(allMessages);
+  const queuedMessages = useMemo(
+    () =>
+      orderedMessages.filter(
+        (row, index) =>
+          (sendFirstOnly && index === 0) ||
+          row.pausedByStop ||
+          queuedMessageHasWaitLine(row) ||
+          hasVisibleInput(row),
+      ),
+    [orderedMessages, sendFirstOnly],
+  );
   const processingLabel =
     processingAction === "edit" ? "Editing…" : "Sending…";
   const sensors = useSensors(
@@ -1581,27 +1595,26 @@ export function QueuedMessagesList({
     };
   }, [getScrollElement, inlineEditorActive, measureInlineEditorMaxHeight]);
 
-  const [orderedMessages, setOrderedMessages] = useState(queuedMessages);
-  const orderKey = queuedMessages
+  const orderKey = allMessages
     .map(
       (queuedMessage) =>
-        `${queuedMessage.id}:${queuedMessage.updatedAt}`,
+        `${queuedMessage.id}:${queuedMessage.updatedAt}:${queuedMessage.pausedByStop}:${queuedMessage.sendAt}`,
     )
     .join("|");
   const [syncedOrderKey, setSyncedOrderKey] = useState(orderKey);
   if (orderKey !== syncedOrderKey) {
     setSyncedOrderKey(orderKey);
-    setOrderedMessages(queuedMessages);
+    setOrderedMessages(allMessages);
   }
 
   const sortingDisabled =
     !reorderable || actionDisabled || processingMessageId !== null || queuedMessages.length < 2;
   const sortableIds = useMemo(
     () =>
-      orderedMessages
+      queuedMessages
         .map((queuedMessage) => queuedMessage.id)
         .filter((id) => id !== inlineEditor?.queuedMessageId),
-    [inlineEditor, orderedMessages],
+    [inlineEditor, queuedMessages],
   );
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
@@ -1860,7 +1873,7 @@ export function QueuedMessagesList({
   const queueItems: ReactNode[] = [];
   let messageIndex = 0;
   let inlineEditorInserted = false;
-  for (const queuedMessage of orderedMessages) {
+  for (const queuedMessage of queuedMessages) {
     if (
       inlineEditor &&
       !inlineEditorInserted &&

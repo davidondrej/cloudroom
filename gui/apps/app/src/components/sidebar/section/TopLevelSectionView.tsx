@@ -58,7 +58,7 @@ const SECTION_HEADER_BASE_CLASS = cn(
 
 const DRAG_GRIP_CLASS = cn(
   SIDEBAR_HOVER_ACTIONS_CLASS,
-  "absolute right-full top-1/2 mr-0.5 inline-flex -translate-y-1/2 text-subtle-foreground pointer-coarse:hidden",
+  "absolute right-full top-1/2 mr-0.5 inline-flex -translate-y-1/2 text-subtle-foreground pointer-coarse:hidden!",
 );
 
 const TRAILING_BAR_CLASS = cn(
@@ -238,7 +238,7 @@ function SectionTrailingBar(props: {
             "inline-flex shrink-0 items-center",
             SIDEBAR_HOVER_ACTIONS_GAP_CLASS,
             !props.actionsAlwaysVisible && SIDEBAR_HOVER_ACTIONS_CLASS,
-            props.collapsed && "max-md:pointer-coarse:hidden",
+            props.collapsed && "max-md:pointer-coarse:hidden!",
           )}
         >
           {props.actions}

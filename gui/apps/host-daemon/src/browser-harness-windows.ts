@@ -291,6 +291,9 @@ def install():
                    UV_PYTHON_PREFERENCE="only-managed", UV_NO_CONFIG="1", UV_SYSTEM_CERTS="1")
         # No stdin: it holds the agent's script, which browser-harness reads next.
         uv = lambda *args: subprocess.run([str(tmp / UV_EXE), *args], env=env, stdin=subprocess.DEVNULL, check=True)
+        # uv --clear refuses a venv interrupted before pyvenv.cfg. Move it into this install's cleanup folder.
+        if VENV.is_dir() and not (VENV / "pyvenv.cfg").exists():
+            VENV.rename(tmp / "incomplete")
         uv("venv", "--quiet", "--clear", "--python", "3.12", str(VENV))
         (tmp / "requirements.txt").write_text(REQUIREMENTS + "\n")
         uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), "--require-hashes", "--only-binary",
