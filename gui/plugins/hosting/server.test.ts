@@ -20,6 +20,7 @@ describe("Hosting CLI capability metadata and fail-closed runtime", () => {
     expect(cli.commands?.map((command) => command.name)).toEqual([
       "capabilities",
       "describe",
+      "publication",
       "status",
       "list",
     ]);
@@ -31,6 +32,7 @@ describe("Hosting CLI capability metadata and fail-closed runtime", () => {
       capabilities: [
         { id: "hosting.capabilities", readOnly: true, scope: "plugin", availability: "available" },
         { id: "hosting.describe", readOnly: true, scope: "plugin", availability: "available" },
+        { id: "hosting.publication", readOnly: true, scope: "managed-project", availability: "blocked" },
         { id: "hosting.status", readOnly: true, scope: "managed-project", availability: "blocked" },
         { id: "hosting.list", readOnly: true, scope: "managed-project", availability: "blocked" },
       ],
@@ -42,7 +44,7 @@ describe("Hosting CLI capability metadata and fail-closed runtime", () => {
     });
   });
 
-  it.each(["status", "list"] as const)(
+  it.each(["publication", "status", "list"] as const)(
     "%s does not accept caller-provided context as a managed tenant grant",
     async (command) => {
       const cli = fixture();
@@ -55,11 +57,13 @@ describe("Hosting CLI capability metadata and fail-closed runtime", () => {
         plugin: { installed: true, enabled: true, registration: "running" },
         authorization: "unverified",
         providerConnection: "unverified",
+        paidEntitlement: "unverified",
         hostingRuntime: "blocked",
         error: { code: "managed_scope_unavailable" },
       });
       expect(receipt).not.toHaveProperty("sites");
       expect(receipt).not.toHaveProperty("hostname");
+      expect(receipt).not.toHaveProperty("publication");
       for (const context of [
         { projectId: "fictional-own-project", cwd: "/fictional/workspace" },
         { projectId: "fictional-foreign-project", threadId: "fictional-thread" },
@@ -73,6 +77,8 @@ describe("Hosting CLI capability metadata and fail-closed runtime", () => {
 
   it.each([
     { argv: ["deploy", "--json"] },
+    { argv: ["publication", "--site", "fictional-foreign-site", "--json"] },
+    { argv: ["publication", "--token", "not-a-credential", "--json"] },
     { argv: ["list", "--project", "fictional-foreign-project", "--json"] },
     { argv: ["status", "--workspace", "fictional-foreign-workspace", "--json"] },
     { argv: ["status", "fictional-site", "--json"] },

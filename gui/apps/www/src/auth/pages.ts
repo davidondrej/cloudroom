@@ -68,9 +68,10 @@ export function accountPages(): Record<string, string> {
       </form>`),
     "signup/index.html": accountPage("signup", "Create your bapX account", `
       <aside class="launch-notice" aria-label="Before you sign up">
-        <strong>Test accounts only until 1 January 2027 (IST)</strong>
-        <span>At launch, we’ll delete test accounts and their data. Wait until launch to create a permanent account. If you test now, save a copy of anything you want to keep.</span>
+        <strong>Public launch planned for 5 February 2027 (IST)</strong>
+        <span>Pre-launch test accounts are temporary. Save a copy of anything you want to keep; wait until launch to create a permanent account.</span>
       </aside>
+      <p class="account-help">Creating an account does not include hosting or start billing.</p>
       <form class="account-form" id="account-form" method="post" action="/api/auth/signup" hidden>
         <p class="account-help" id="password-help">Choose a password with at least 15 characters.</p>
         <label for="password">Password</label>
@@ -80,7 +81,7 @@ export function accountPages(): Record<string, string> {
         <button class="button button-primary" type="submit" disabled>Create account</button>
       </form>
       <form class="account-form" id="open-signup-request" method="post" action="/api/auth/signup/code/request" hidden>
-        <p class="account-help">Create a free bapX account without an invitation. Free is for local desktop use only.</p>
+        <p class="account-help">Verify your email address to create a bapX account.</p>
         <label for="signup-email">Email address</label>
         <input id="signup-email" name="email" type="email" autocomplete="email" autocapitalize="none" maxlength="254" required>
         <button class="button button-primary" type="submit" disabled>Request a code</button>
@@ -93,7 +94,7 @@ export function accountPages(): Record<string, string> {
         <input id="signup-password" name="password" type="password" autocomplete="new-password" aria-describedby="signup-password-help" maxlength="256" required>
         <label for="signup-confirm">Confirm password</label>
         <input id="signup-confirm" type="password" autocomplete="new-password" maxlength="256" required>
-        <button class="button button-primary" type="submit" disabled>Create free account</button>
+        <button class="button button-primary" type="submit" disabled>Create account</button>
         <p class="account-help" id="signup-retry-help">Wait at least one minute before requesting again. If you already have a code, use it. Another message may not be sent while a code is still valid, up to ten minutes.</p>
         <button class="button button-secondary" id="signup-resend-code" type="button" aria-describedby="signup-retry-help" disabled>Request a code again</button>
         <button class="button button-secondary" id="signup-change-email" type="button">Change email</button>

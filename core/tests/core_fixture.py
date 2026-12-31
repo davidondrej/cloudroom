@@ -68,6 +68,8 @@ def codex():
                 login_cancelled.set()
                 result = {'status': 'canceled'}
             elif method == "model/list":
+                if Path("count-model-list").exists():
+                    with Path("model-list-calls").open("a") as file: file.write("1\n")
                 # models-fail: `exit` crashes the probe, `reject` refuses the list (#819).
                 fail = Path("models-fail").read_text() if Path("models-fail").exists() else ""
                 if fail == "exit": os._exit(1)
@@ -149,6 +151,10 @@ def codex():
                     time.sleep(.05)
                     send(reply)
                     continue
+                if text == "unsure":
+                    # Its start's answer lacks the turn ID, so Core can't be sure it started, yet it runs (#1579).
+                    send({"id": message["id"], "result": {}})
+                    continue
                 if text != "reply-first":
                     send(reply)
                 if text == "hold-turn":
@@ -205,6 +211,11 @@ def codex():
                 if params.get("expectedTurnId") != turn:
                     send({"id": message["id"], "error": {"code": -32602, "message": "steer target is no longer active"}})
                     continue
+                if Path("steer-refuse").exists():
+                    send({"id": message["id"], "error": {"code": -32602, "message": "fixture refuses the steer"}})
+                    continue
+                if Path("steer-die").exists():
+                    os._exit(1)  # The agent dies with the steer unconfirmed.
                 if Path("steer-late").exists():
                     # The turn ends before the agent confirms the steer (#1579).
                     event("turn/completed", turn={"id": turn, "status": "completed"})
@@ -497,6 +508,48 @@ class ReplayTests(unittest.TestCase):
         (self.repo / 'models-fail').write_text('reject')
         self.assertEqual(start('reject')['error'], 'model catalog unavailable (agent sent an invalid model list)')
         self.assertNotIn('fixture model listing rejected', (self.root / 'service.log').read_text())
+
+    def test_capabilities_caches_models_and_failures_and_refreshes_on_login_change(self):
+        (self.repo / 'count-model-list').touch()
+        self.start()
+        calls = lambda: len((self.repo / 'model-list-calls').read_text().splitlines()) if (self.repo / 'model-list-calls').exists() else 0
+        codex_models = lambda: next(h for h in self.service.request('GET', '/v1/capabilities')['harnesses'] if h['id'] == 'codex')['models']
+
+        # ?models=false returns capability flags without probing model catalogs.
+        fast = self.service.request('GET', '/v1/capabilities?models=false')
+        self.assertEqual(calls(), 0)
+        self.assertNotIn('models', next(h for h in fast['harnesses'] if h['id'] == 'codex'))
+
+        # Consecutive /v1/capabilities calls hit the cache.
+        self.assertTrue(codex_models())
+        self.assertTrue(codex_models())
+        self.assertEqual(calls(), 1)
+
+        # Explicit login switch forces a fresh probe.
+        self.service.request('POST', '/v1/accounts/codex/switched', {})
+        self.assertTrue(codex_models())
+        self.assertEqual(calls(), 2)
+
+        # Writing the login file outside Core invalidates via fingerprint.
+        (Path(self.env['CLOUDROOM_CODEX_HOME']) / 'auth.json').write_text('{"tokens":{}}')
+        self.assertTrue(codex_models())
+        self.assertEqual(calls(), 3)
+
+        # Failures are cached for /v1/capabilities polling...
+        (self.repo / 'models-fail').write_text('reject')
+        self.service.request('POST', '/v1/accounts/codex/switched', {})
+        self.assertIsNone(codex_models())
+        self.assertIsNone(codex_models())
+        self.assertEqual(calls(), 4)
+
+        # ...but an interactive session start retries live and repopulates the cache.
+        (self.repo / 'models-fail').unlink()
+        self.assertIsNone(codex_models())
+        self.assertEqual(calls(), 4)
+        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 202)
+        self.assertEqual(calls(), 5)
+        self.assertTrue(codex_models())
+        self.assertEqual(calls(), 5)
 
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):
         total = (os.cpu_count() or 1) + 2
@@ -1213,6 +1266,48 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.status()["queue_paused"])
         self.assertEqual(self.status()["queue"], ["relay_report"])
 
+    def test_a_parent_tell_waits_after_either_stop_until_explicit_resume(self):
+        self.seed(); self.start(); self.ready()
+        session = "/v1/sessions/cr_seed"
+        audit = self.repo / (self.native + ".requests")
+        def sent():
+            return audit.read_text().splitlines() if audit.exists() else []
+
+        cases = [
+            ("parent", True, [("relay", "relay_stop")]),
+            ("user", False, [("stop", "196b79cf-ad81-45fc-8805-c7f50cbef4a0")]),
+            ("parent_then_user", False, [
+                ("relay", "relay_stop2"), ("stop", "458738e8-bd1d-4260-ab45-f8268b1fcfc3"),
+            ]),
+        ]
+        for name, agent_paused, stops in cases:
+            with self.subTest(case=name):
+                for route, key in stops:
+                    if route == "relay":
+                        self.service.request("POST", session + "/relay", {"request_id": key, "action": "stop"})
+                    else:
+                        self.service.request("POST", session + "/stop", {"request_id": key}, 202)
+                    self.wait(lambda: self.status()["receipts"][key]["state"] == "completed", "accepted Stop")
+                self.assertTrue(self.status()["queue_paused"])
+                self.assertEqual(self.status()["agent_paused"], agent_paused)
+                before = sent()
+                tell = f"relay_wait_{name}"
+                payload = {"request_id": tell, "action": "tell", "text": "hello"}
+                self.assertTrue(self.service.request("POST", session + "/relay", payload)["paused"])
+                self.assertTrue(self.service.request("POST", session + "/relay", payload)["repeat"])
+                paused = self.status()
+                self.assertTrue(paused["queue_paused"])
+                self.assertEqual(paused["queue"], [tell])
+                self.assertEqual(paused["receipts"][tell]["state"], "accepted")
+                self.assertNotIn(f"{tell}_wake", paused["receipts"])
+                self.assertEqual(sent(), before, "a tell executed before explicit Resume")
+
+                self.service.request("POST", session + "/resume", {"request_id": f"resume_{name}"}, 202)
+                self.wait(lambda: self.status()["receipts"][tell]["state"] == "completed", "user's Resume")
+                self.assertFalse(self.status()["queue_paused"])
+                self.assertEqual(self.status()["queue"], [])
+                self.assertEqual(sent(), before + [tell])
+
     def test_a_parent_tell_restarts_a_child_whose_agent_was_killed(self):
         # #1629: a child killed twice (signal 9) stays lost, and its parent's tell got 409, which the website calls busy.
         self.seed(); self.start(); self.ready()
@@ -1221,37 +1316,67 @@ class RecoveryTests(unittest.TestCase):
             while self.status()["state"] != "process_lost":
                 n = len(pids()); os.kill(pids()[-1], signal.SIGKILL)
                 self.wait(lambda: self.status()["state"] == "process_lost" or (len(pids()) > n and self.status()["state"] == "idle"), "lost or recovered")
-        relay = lambda key, text="hello", expected=200: self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": key, "action": "tell", "text": text}, expected)
+        relay = lambda key, text="hello", expected=200: self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": key, **(text if isinstance(text, dict) else {"action": "tell", "text": text})}, expected)
         # Kill the agent during a running turn. This recovery case needs no detached tool process.
         self.prompt("running", "hold-turn")
         self.wait(lambda: self.status()["state"] == "running", "running turn")
         relay("steered")
         self.wait(lambda: self.status()["receipts"]["steered_steer"]["state"] == "completed", "steered tell")
-        lose(); launched = len(pids())
+        lose()
         # Rows: (step, tell, its status, whether it restarts the agent).
         for step, key, text, expected, restarts in [
             (None, "steered", "hello", 200, False),
             (None, "sibling", "[message from thread:thr_other]\n\nhello", 409, False),
             (None, "parent_tell", "hello", 200, True),
             (None, "parent_tell", "hello", 200, False),  # A retry restarts nothing more.
+            # A child's report cannot restart its lost parent.
+            ("lose", "child_report", {"action": "report", "child": "thr_kid", "state": "completed", "reply": "done"}, 409, False),
             ("stop", "stopped", "hello", 409, False),
             ("archive", "archived", "hello", 409, False),
         ]:
-            if step == "stop":
-                self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "user_stop"}, 202)
-                self.wait(lambda: self.status()["queue_paused"], "stopped"); lose()
-            if step == "archive":
-                self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "user_resume"}, 202)
-                self.ready(); lose()
-                self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": "parent_archive", "action": "archive"})
-                self.wait(lambda: self.status()["archived"], "archived")
-            launched = len(pids())
-            relay(key, text, expected)
-            if restarts:
-                self.wait(lambda: self.status()["receipts"][key]["state"] == "completed", "tell after restart")
-            self.assertEqual(len(pids()), launched + restarts, key)
+            with self.subTest(relay=key):
+                if step == "lose":
+                    lose()
+                if step == "stop":
+                    # The report left it lost. Only an explicit Resume gets it
+                    # running again so we can exercise an accepted user Stop.
+                    self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "resume_after_report"}, 202)
+                    self.ready()
+                    self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "user_stop"}, 202)
+                    self.wait(lambda: self.status()["queue_paused"], "stopped"); lose()
+                if step == "archive":
+                    self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "user_resume"}, 202)
+                    self.ready(); lose()
+                    self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": "parent_archive", "action": "archive"})
+                    self.wait(lambda: self.status()["archived"], "archived")
+                launched = len(pids())
+                relay(key, text, expected)
+                if restarts:
+                    self.wait(lambda: self.status()["receipts"][key]["state"] == "completed", "tell after restart")
+                if expected == 409:
+                    refused = self.status()
+                    self.assertEqual(refused["state"], "process_lost")
+                    self.assertNotIn(key, refused["receipts"])
+                    self.assertNotIn(f"{key}_wake", refused["receipts"])
+                self.assertEqual(len(pids()), launched + restarts)
         self.assertEqual(self.status()["native_id"], self.native)
         self.assertEqual((self.repo / (self.native + ".requests")).read_text().splitlines(), ["running", "parent_tell"])
+
+    def test_a_relayed_report_whose_steer_died_with_the_agent_is_queued(self):
+        # A report steered into a turn whose agent then died was taken as delivered, so the parent never heard of it.
+        self.seed(); self.start(); self.ready()
+        # This test kills the fake agent with os._exit(), so start no detached writer.
+        self.prompt("running", "hold-turn")
+        self.wait(lambda: self.status()["state"] == "running", "running turn")
+        (self.repo / "steer-die").touch()
+        report = {"request_id": "n_kid", "action": "report", "child": "thr_kid", "state": "completed", "reply": "done"}
+        self.service.request("POST", "/v1/sessions/cr_seed/relay", report)
+        (self.repo / "steer-die").unlink()
+        receipts = lambda: self.status()["receipts"]
+        self.wait(lambda: receipts().get("n_kid", {}).get("state") == "completed", "queued report")
+        self.assertTrue(receipts()["n_kid_steer"]["state"].startswith("unknown"))
+        # A retry of the report adds nothing.
+        self.assertEqual(self.service.request("POST", "/v1/sessions/cr_seed/relay", report)["state"], "completed")
 
     def test_a_parent_tell_retries_a_child_whose_agent_never_started(self):
         # #2036: a child whose agent failed to start before any turn refused every tell, which the website called busy.
@@ -1334,7 +1459,9 @@ for line in sys.stdin:
         # other report, say from a session that replaced it after a restore, still updates it.
         self.seed([("receipt", {"request_id": "done", "command": "prompt", "input": {}, "state": "completed"}),
                    ("child_state", {"child": "thr_gone", "state": "archived", "late": ["n_late"]}),
-                   ("child_state", {"child": "thr_live", "state": "running"})])
+                   ("child_state", {"child": "thr_live", "state": "running"}),
+                   # A start the website hasn't named yet holds back only a child no session here knows.
+                   ("child_start", {"request_id": "unnamed", "body": {}})])
         # An earlier session of this thread, closed by a harness switch, still has a turn to report.
         for n, (kind, data) in enumerate([("receipt", {"request_id": "s", "command": "start", "input": {"parent_thread": "thr_up"}, "state": "completed"}),
                                           ("receipt", {"request_id": "old", "command": "prompt", "input": {}, "state": "completed"}),
@@ -1346,6 +1473,7 @@ for line in sys.stdin:
             report = {"request_id": request, "action": "report", "child": child, "state": "completed"}
             self.service.request("POST", "/v1/sessions/cr_seed/relay", report)
             self.assertEqual(self.status()["child_states"][child], known)
+        self.service.request("POST", "/v1/sessions/cr_seed/relay", {**report, "request_id": "n_new_kid", "child": "thr_new"}, 503)
         # As a child, its archive names the turns not reported yet: its own and an earlier session's.
         archived = self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": "bye", "action": "archive"})
         for late in ["notice_cr_seed_done", "notice_cr_old_old"]:
@@ -1370,6 +1498,19 @@ for line in sys.stdin:
         self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "again", "text": "hello"}, 202)
         self.wait(lambda: receipts().get("notice_cr_child_kid_again", {}).get("state") == "completed", "queued notice")
         self.assertNotIn("notice_cr_child_kid_again_steer", receipts())
+        # A running turn whose prompt Core marked unknown still takes the steer; no copy is queued meanwhile (#1579).
+        self.ready(); self.prompt("unsure", "unsure")
+        self.wait(lambda: self.status()["state"] == "running" and receipts()["unsure"]["state"] == "unknown", "unsure turn")
+        self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "doubt", "text": "hello"}, 202)
+        self.wait(lambda: receipts().get("notice_cr_child_kid_doubt_steer", {}).get("state") == "completed", "unsure steer")
+        time.sleep(.5)
+        self.assertNotIn("notice_cr_child_kid_doubt", receipts())
+        # A refused steer for a turn with a reply still queues it: the reply only repeats that steer's own.
+        (self.repo / "steer-refuse").touch()
+        self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "spoke", "text": "long"}, 202)
+        self.wait(lambda: receipts().get("notice_cr_child_kid_spoke_steer", {}).get("state") == "failed", "refused steer")
+        self.wait(lambda: "notice_cr_child_kid_spoke" in receipts(), "queued fallback")
+        (self.repo / "steer-refuse").unlink()
 
     def test_a_finished_shared_child_frees_its_agent_soon_and_keeps_its_whole_reply(self):
         # #339: idle children in the parent's sandbox kept their agent loaded for 30 minutes and ran it out of memory.

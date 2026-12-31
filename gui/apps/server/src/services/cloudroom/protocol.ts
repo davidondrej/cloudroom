@@ -53,7 +53,7 @@ bin() {
 cache=$(sed -n 's/.*"cache_dir":"\([^"]*\)".*/\1/p' /etc/cloudroom/storage.json 2>/dev/null)
 [ -n "$cache" ] && bin "$cache/npm/_cacache"
 for c in ~/.npm/_cacache ~/.cache/pip ~/.cache/uv ~/.cache/yarn ~/.cache/pnpm ~/.cache/go-build ~/.cache/node-gyp ~/.local/share/pnpm/store ~/.bun/install/cache; do bin "$c"; done
-for repo in /code/*/ /repos/*/; do
+for repo in /code/*/ /repos/*/ /repos/*/*/; do
   [ -e "$repo.git" ] || continue
   git -C "$repo" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null | while IFS= read -r -d '' path; do
     case "$path" in */) ;; *) continue ;; esac
@@ -84,6 +84,12 @@ export function configuredWebsite(): string {
 export function trustedWebsite(value: string): boolean {
   const url = asOrigin(value);
   return url !== null && (value === HOSTED_WEBSITE || isLoopback(url) || value === configuredWebsite());
+}
+
+/** Dev copies never auto-sync local skills, MCPs, or logins with production cloudroom.dev (like connect-relay.ts).
+ *  Sync still runs against a local dev website, or when CLOUDROOM_DEV_SYNC=1 is set explicitly. */
+export function devProdSyncBlocked(isDevelopment: boolean, website: string | null | undefined): boolean {
+  return isDevelopment && (website === HOSTED_WEBSITE || website === "https://cloudroom.dev") && process.env.CLOUDROOM_DEV_SYNC !== "1";
 }
 
 export const accountSchema = z.object({ id: z.string().uuid(), email: z.string().email() }).strict();

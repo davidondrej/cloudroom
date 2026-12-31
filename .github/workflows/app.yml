@@ -58,6 +58,7 @@ jobs:
           apps/server/test/threads/thread-runtime-config.test.ts
           apps/app/src/components/tools/detail-page-recipes.test.tsx
           apps/app/src/components/plugin/PluginSidebarFooterItems.test.tsx
+          apps/app/src/components/CloudQueue.test.tsx
           apps/app/src/views/LibraryView.test.tsx
           apps/app/src/components/secondary-panel/ThreadSecondaryPanelTabContent.markdown-images.test.tsx
           packages/plugin-sdk/src/internal/command-guard.test.ts
@@ -67,6 +68,15 @@ jobs:
         run: |
           pnpm exec turbo run typecheck --filter=bb-plugin-hosting --concurrency=2
           pnpm --filter bb-plugin-hosting run test
+      - name: Installed Hosting CLI fail-closed acceptance (disposable)
+        run: |
+          sudo unshare --net -- bash -euc '
+            ip link set dev lo up
+            test -z "$(ip route show default)"
+            test -z "$(ip -6 route show default)"
+            cd "$1"
+            exec runuser -u "$2" -- env -i PATH="$3" "$4" --import tsx "$5" "$6"
+          ' _ "$PWD" "$(id -un)" "$PATH" "$(command -v node)" "$PWD/tests/qa/scripts/hosting-metadata-cli.mjs" "$PWD/packages/bb-app"
       - name: Session file route checks
         run: pnpm exec vitest run --maxWorkers=2 apps/server/test/public/public-thread-data.test.ts -t 'thread storage|stale scoped session'
       - name: Workspace Automations navigation checks

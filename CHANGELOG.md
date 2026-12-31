@@ -3,7 +3,11 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
-- Add a first-party Hosting plugin for read-only CLI capability discovery. Managed site reads remain blocked until authoritative tenant authorization and the hosting adapter are verified.
+Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
+
+- Add a first-party Hosting plugin for read-only CLI capability discovery. Publication, managed site status and listing remain blocked until authoritative tenant authorization is connected; no hosting service is enabled by installation.
+
+- Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
 
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
 
@@ -11,9 +15,15 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 - Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
 
+- Guard automatic Core Git reads against programs configured by the checkout. Explicit commits still use the user's Git settings and hooks.
+
 - Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.
 
 - Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.
+
+- Document the paid-only Smart, Pro, and Max Cloud offer and separately list
+  live web capabilities, staging evidence, and pending signup, hosting,
+  billing, and mail features.
 
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 

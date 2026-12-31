@@ -276,17 +276,22 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
       { projectId: "proj_own", threadId: "thread_own" },
       { projectId: "proj_other", threadId: "thread_own", cwd: "/untrusted" },
     ]) {
-      const blocked = await (
-        await runCli(harness, "hosting", { argv: ["list", "--json"], ...context })
-      ).json() as { exitCode: number; stdout: string };
-      expect(blocked.exitCode).toBe(2);
-      expect(JSON.parse(blocked.stdout)).toMatchObject({
-        ok: false,
-        authorization: "unverified",
-        hostingRuntime: "blocked",
-        error: { code: "managed_scope_unavailable" },
-      });
-      expect(JSON.parse(blocked.stdout)).not.toHaveProperty("sites");
+      for (const command of ["publication", "status", "list"]) {
+        const blocked = await (
+          await runCli(harness, "hosting", { argv: [command, "--json"], ...context })
+        ).json() as { exitCode: number; stdout: string };
+        expect(blocked.exitCode).toBe(2);
+        const receipt = JSON.parse(blocked.stdout);
+        expect(receipt).toMatchObject({
+          ok: false,
+          authorization: "unverified",
+          paidEntitlement: "unverified",
+          hostingRuntime: "blocked",
+          error: { code: "managed_scope_unavailable" },
+        });
+        expect(receipt).not.toHaveProperty("sites");
+        expect(receipt).not.toHaveProperty("publication");
+      }
     }
 
     await harness.pluginService.setEnabled("hosting", false);

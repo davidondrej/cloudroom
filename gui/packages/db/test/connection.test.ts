@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -181,6 +181,52 @@ describe("createConnection", () => {
       } finally {
         rmSync(directory, { force: true, recursive: true });
       }
+    },
+  );
+});
+
+describe("bapX database rolling upgrade compatibility", () => {
+  it("keeps bb.db and preserves identity and writes when the old executable reopens it", () => {
+    const directory = mkdtempSync(join(tmpdir(), "bb-rollback-"));
+    // Simulate an upgrade from a persisted database with uncheckpointed WAL.
+    const original = join(directory, "bb.db");
+    const upgraded = join(directory, "fixture.db");
+    const a = createConnection(original);
+    try {
+      a.$client.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE records (id TEXT PRIMARY KEY); INSERT INTO records VALUES ('old-session')");
+      copyFileSync(original, upgraded);
+      copyFileSync(`${original}-wal`, `${upgraded}-wal`);
+      // Stop old executable and preserve the WAL copy at the canonical path.
+      a.$client.close();
+      copyFileSync(upgraded, original);
+      copyFileSync(`${upgraded}-wal`, `${original}-wal`);
+      const b = createConnection(original);
+      b.$client.exec("INSERT INTO records VALUES ('new-marker')");
+      b.$client.close();
+      const rolledBack = createConnection(original);
+      try {
+        expect(rolledBack.$client.prepare("SELECT id FROM records ORDER BY id").all())
+          .toEqual([{ id: "new-marker" }, { id: "old-session" }]);
+        expect(existsSync(join(directory, "cloudroom.db"))).toBe(false);
+      } finally { rolledBack.$client.close(); }
+    } finally {
+      if (a.$client.open) a.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["", "-wal", "-shm", "-journal", ".migrate.lock"])(
+    "rejects ambiguous alternate upstream files (%s) without touching them",
+    (suffix) => {
+      const directory = mkdtempSync(join(tmpdir(), "bb-ambiguous-"));
+      const original = join(directory, "bb.db");
+      const alternate = join(directory, `cloudroom.db${suffix}`);
+      try {
+        writeFileSync(alternate, "preserved bytes");
+        expect(() => createConnection(original)).toThrow(/reconcile.*offline/);
+        expect(existsSync(original)).toBe(false);
+        expect(readFileSync(alternate, "utf8")).toBe("preserved bytes");
+      } finally { rmSync(directory, { recursive: true, force: true }); }
     },
   );
 });

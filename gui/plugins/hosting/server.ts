@@ -23,6 +23,12 @@ const capabilities = [
     availability: "available",
   },
   {
+    id: "hosting.publication",
+    summary: "Read the selected publication only when an authoritative site grant is verified",
+    scope: "managed-project",
+    availability: "blocked",
+  },
+  {
     id: "hosting.status",
     summary: "Read scoped hosting runtime status when authorized",
     scope: "managed-project",
@@ -54,7 +60,7 @@ function jsonResult(value: unknown, exitCode = 0): PluginCliResult {
  * Fail closed for every tenant read until a Rust-owned service derives and
  * revalidates the grant. Never infer it from IDs or fetch raw provider state.
  */
-function blocked(command: "status" | "list", json: boolean): PluginCliResult {
+function blocked(command: "publication" | "status" | "list", json: boolean): PluginCliResult {
   const receipt = {
     ok: false,
     command: `hosting.${command}`,
@@ -64,6 +70,7 @@ function blocked(command: "status" | "list", json: boolean): PluginCliResult {
     plugin: { installed: true, enabled: true, registration: "running" },
     authorization: "unverified",
     providerConnection: "unverified",
+    paidEntitlement: "unverified",
     hostingRuntime: "blocked",
     error: {
       code: "managed_scope_unavailable",
@@ -114,6 +121,13 @@ export default function hostingPlugin(room: BbPluginApi): void {
             return options.json
               ? jsonResult({ ok: true, capability: entry })
               : { exitCode: 0, stdout: `${entry.id}: ${entry.summary}\nScope: ${entry.scope}; read-only; ${entry.availability}\n` };
+          },
+        }),
+        publication: cliCommand({
+          summary: "Report blocked publication access until a verified site grant is available",
+          options: { json: { type: "boolean", description: "Emit JSON" } },
+          run({ options }) {
+            return blocked("publication", options.json);
           },
         }),
         status: cliCommand({

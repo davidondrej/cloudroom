@@ -19,13 +19,11 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
-import { Link } from "react-router";
 import { ScopedInstructionRules } from "@/components/settings/ScopedInstructionRules";
 import {
   SettingsSection,
   SettingsWithControl,
 } from "@/components/ui/settings-section.js";
-import { getPluginDetailRoutePath } from "@/lib/route-paths";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -598,6 +596,7 @@ function PluginSettingsPageSkeleton() {
   );
 }
 
+/** Loads a plugin by id and shows its settings, with a skeleton while the list loads. */
 export function PluginSettingsPage({
   children,
   pluginId,
@@ -637,12 +636,19 @@ export function PluginSettingsPage({
   );
 }
 
-function PluginSettingsContent({
+/** An installed plugin's page: header and switch, its settings, then `detailSections`. */
+export function PluginSettingsContent({
   children,
   plugin,
+  headerActions,
+  detailSections,
 }: {
   children?: ReactNode;
   plugin: PluginListItem;
+  /** Drawn next to the on/off switch. */
+  headerActions?: ReactNode;
+  /** Release, capabilities and the rest, drawn under the settings. */
+  detailSections?: ReactNode;
 }) {
   const queryClient = useQueryClient();
   const { settingsSections } = usePluginSlots();
@@ -667,6 +673,7 @@ function PluginSettingsContent({
   const hasAvailableSettings =
     plugin.hasSettings ||
     settingsSections.some((section) => section.pluginId === plugin.id);
+  // The Accounts page is one list with no header or details (ADR 20261110-120732).
   if (
     plugin.id === ACCOUNTS_PLUGIN_ID &&
     plugin.enabled &&
@@ -686,6 +693,7 @@ function PluginSettingsContent({
             <PluginIcon
               pluginId={plugin.id}
               icon={plugin.icon}
+              compactIconUrl={plugin.compactIconUrl}
               className="size-full"
             />
           </div>
@@ -694,18 +702,27 @@ function PluginSettingsContent({
               {plugin.name ?? plugin.id}
             </h1>
             {plugin.description ? (
-              <p className="truncate text-xs text-subtle-foreground">
+              <p className="text-xs text-subtle-foreground">
                 {plugin.description}
               </p>
             ) : null}
           </div>
         </div>
-        <Switch
-          checked={enabled}
-          disabled={toggle.isPending}
-          onCheckedChange={(next) => toggle.mutate(next)}
-          aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
-        />
+        <div className="flex shrink-0 items-center gap-2">
+          {plugin.alwaysEnabled ? (
+            <span className="rounded-full bg-surface-recessed px-2.5 py-1 text-xs font-medium text-muted-foreground">
+              Built in · Always on
+            </span>
+          ) : (
+            <Switch
+              checked={enabled}
+              disabled={toggle.isPending}
+              onCheckedChange={(next) => toggle.mutate(next)}
+              aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
+            />
+          )}
+          {headerActions}
+        </div>
       </header>
       <ResourceDetailStack className="mt-6">
         {enabled && plugin.enabled ? (
@@ -729,25 +746,7 @@ function PluginSettingsContent({
           </ResourceDetailConfigurationSection>
         ) : null}
         {enabled && plugin.enabled ? children : null}
-        <ResourceDetailOverviewSection label="Plugin details">
-          <p className="max-w-none text-sm leading-relaxed text-muted-foreground">
-            Release, capabilities, and health live on{" "}
-            <Link
-              to={getPluginDetailRoutePath({
-                pluginId: plugin.id,
-                view: "installed",
-              })}
-              className="inline-flex items-center gap-0.5 rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              its plugin page
-              <Icon
-                name="ChevronRight"
-                className="size-3.5 no-underline"
-                aria-hidden
-              />
-            </Link>
-          </p>
-        </ResourceDetailOverviewSection>
+        {detailSections}
       </ResourceDetailStack>
     </div>
   );

@@ -107,6 +107,27 @@ export function recordPluginMarketplaceRefreshFailure(
   return getPluginMarketplace(db, name);
 }
 
+export interface PluginMarketplaceIconMetadata {
+  entryId: string;
+  contentType: string;
+  contentHash: string;
+}
+
+export function listPluginMarketplaceIconMetadata(
+  db: DbQueryConnection,
+  marketplaceName: string,
+): PluginMarketplaceIconMetadata[] {
+  return db
+    .select({
+      entryId: pluginMarketplaceIcons.entryId,
+      contentType: pluginMarketplaceIcons.contentType,
+      contentHash: pluginMarketplaceIcons.contentHash,
+    })
+    .from(pluginMarketplaceIcons)
+    .where(eq(pluginMarketplaceIcons.marketplaceName, marketplaceName))
+    .all();
+}
+
 export function listPluginMarketplaceIcons(
   db: DbQueryConnection,
   marketplaceName: string,

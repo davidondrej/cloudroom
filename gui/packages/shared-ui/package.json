@@ -139,6 +139,11 @@
       "types": "./src/components/ui/option-display.tsx",
       "default": "./src/components/ui/option-display.tsx"
     },
+    "./os-logo": {
+      "source": "./src/components/ui/os-logo.tsx",
+      "types": "./src/components/ui/os-logo.tsx",
+      "default": "./src/components/ui/os-logo.tsx"
+    },
     "./overlay-trigger": {
       "source": "./src/components/ui/overlay-trigger.ts",
       "types": "./src/components/ui/overlay-trigger.ts",

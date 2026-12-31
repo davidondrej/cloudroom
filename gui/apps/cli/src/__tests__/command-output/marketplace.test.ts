@@ -33,7 +33,7 @@ const official = {
 const bundled = {
   ...official,
   name: "bb-official",
-  displayName: "Cloudroom Official",
+  displayName: "Bundled with bapX",
   sourceKind: "path" as const,
   source: "/app/builtin-plugins",
   entryCount: 25,
