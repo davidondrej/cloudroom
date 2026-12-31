@@ -159,6 +159,7 @@ class ProvisionedHostWorkspace implements HostWorkspace {
         "--branch",
         "--untracked-files=normal",
         "--no-renames",
+        "--ignore-submodules=dirty",
       ]).catch(() => null),
     ]);
     if (porcelain !== null) return JSON.stringify({ headSha, porcelain });
