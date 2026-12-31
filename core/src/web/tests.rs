@@ -608,10 +608,21 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
     fs::write(dist.join("data.blob"), b"opaque asset").unwrap();
     fs::write(dist.parent().unwrap().join("source.txt"), "private").unwrap();
     stage(&users, &snapshot, &grant).unwrap();
-    SiteStore::open(&published)
+    let revision = SiteStore::open(&published)
         .unwrap()
         .publish(&snapshot, &grant)
         .unwrap();
+    // Model a legacy publication accepted before the static-runtime boundary.
+    // Synthetic source only, with no customer data or secrets.
+    const PHP_SOURCE: &str = "<?php echo 'synthetic-php-source';";
+    fs::write(
+        published
+            .join("sandbox-check/revisions")
+            .join(revision)
+            .join("legacy.PHP"),
+        PHP_SOURCE,
+    )
+    .unwrap();
     fs::remove_dir_all(&users).unwrap();
     fs::remove_dir_all(&snapshot).unwrap();
     assert!(site.enable_published(&fixture.0.join("data")).is_err());
@@ -668,6 +679,21 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
         "application/octet-stream"
     );
     assert_eq!(opaque.bytes().await.unwrap(), "opaque asset");
+    let legacy_php = request(Method::GET, PILOT, "/legacy.PHP")
+        .send()
+        .await
+        .unwrap();
+    let legacy_status = legacy_php.status();
+    assert_ne!(legacy_php.text().await.unwrap(), PHP_SOURCE);
+    assert_eq!(legacy_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        request(Method::HEAD, PILOT, "/legacy.PHP")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 
     for (method, path, target) in [
         (Method::GET, "/?next=https://outside.invalid/", "/account/"),
