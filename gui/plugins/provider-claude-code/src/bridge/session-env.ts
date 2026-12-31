@@ -44,7 +44,7 @@ export function buildSessionEnv(
   const merged: NodeJS.ProcessEnv = {
     ...withoutBridgeRuntimeEnv(process.env),
     ...envOverrides,
-    CLAUDE_CODE_ENTRYPOINT: "cli",
+    CLAUDE_CODE_ENTRYPOINT: "cloudroom",
   };
   // Keep direct WebFetch when provider subagents are disabled (#1489).
   if (!providerSubagentsEnabled) merged.CLAUDE_CODE_WEB_FETCH_AGENT ??= "0";

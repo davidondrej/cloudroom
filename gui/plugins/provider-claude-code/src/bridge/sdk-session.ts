@@ -677,7 +677,11 @@ export class SdkSession {
       includePartialMessages: true,
       settingSources: projectSettings ? ["user", "project", "local"] : ["user"],
       persistSession: true,
-      env,
+      // Keep Auto's existing entrypoint, including when leaving Plan for Auto.
+      // Custom labels can trigger a separate billed classifier request per tool call.
+      env: permissionOptions.permissionMode === "auto" || this.options.approvedPlanPermissionMode === "auto"
+        ? { ...env, CLAUDE_CODE_ENTRYPOINT: "cli" }
+        : env,
       stderr: onStderr,
       ...(this.options.mcpServers
         ? { mcpServers: this.options.mcpServers() }

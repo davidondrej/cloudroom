@@ -3744,7 +3744,7 @@ describe("bridge", () => {
       const queryOptions = getLatestQueryOptions();
       expect(queryOptions.env?.HOME).toBe("/Users/test-bb");
       expect(queryOptions.env?.CLAUDE_CODE_WEB_FETCH_AGENT).toBe("0");
-      expect(queryOptions.env?.CLAUDE_CODE_ENTRYPOINT).toBe("cli");
+      expect(queryOptions.env?.CLAUDE_CODE_ENTRYPOINT).toBe("cloudroom");
       expect(queryOptions.env?.CLAUDE_AGENT_SDK_CLIENT_APP).toBeUndefined();
       // Outside Full access a folder's own Claude settings (hooks, helpers, MCP servers) never load.
       expect(queryOptions.settingSources).toEqual(["user"]);
@@ -4152,6 +4152,7 @@ describe("bridge", () => {
       expect(queries[1]?.close).toHaveBeenCalledTimes(1);
       expect(getLatestQueryOptions()).toMatchObject({
         permissionMode: "auto",
+        env: expect.objectContaining({ CLAUDE_CODE_ENTRYPOINT: "cli" }),
         resume: providerThreadId,
         sandbox: {
           enabled: true,

@@ -80,6 +80,7 @@ async function claudeEnv(deps: AppDeps): Promise<NodeJS.ProcessEnv> {
   }
   delete env.CLAUDECODE;
   delete env.CLAUDE_AGENT_SDK_CLIENT_APP;
+  env.CLAUDE_CODE_ENTRYPOINT = "cloudroom";
   Object.assign(env, PROMPT_ONLY_ENV);
   const cli = process.env.ROOM_CLI;
   if (cli) env.PATH = `${dirname(cli)}${delimiter}${env.PATH ?? ""}`;

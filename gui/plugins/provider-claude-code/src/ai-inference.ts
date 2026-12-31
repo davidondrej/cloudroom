@@ -85,6 +85,7 @@ export function completeClaudeInference(
     const env = withoutBlankAccountEnv({
       ...withoutBridgeRuntimeEnv(process.env),
       ...input.env,
+      CLAUDE_CODE_ENTRYPOINT: "cloudroom",
     });
     delete env.CLAUDECODE;
     delete env.CLAUDE_AGENT_SDK_CLIENT_APP;
