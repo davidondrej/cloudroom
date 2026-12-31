@@ -284,8 +284,8 @@ async fn loopback_reconciles_current_test_subscription_instead_of_event_order() 
     canceled.subscription["status"] = json!("canceled");
     let mut unknown = paid();
     unknown.subscription["items"]["data"][0]["price"]["id"] = json!("price_unknown");
-    let mut expired = paid();
-    expired.subscription["items"]["data"][0]["current_period_end"] = json!(NOW);
+    // Keep the invoice line and subscription period aligned: expiry alone denies.
+    let expired = paid_for("cus_a", "sub_a", "price_a", NOW - 3600, NOW);
     let mut open = paid();
     open.subscription["latest_invoice"]["status"] = json!("open");
     for (id, kind, snapshot, expected, access) in [
@@ -524,6 +524,8 @@ fn previously_collected_subscription_allows_only_proven_credit_cover_for_renewal
         }),
         ("duplicate_credit", {
             let mut c = renewal();
+            // Two identical halves cover the invoice in total; only the duplicate ID denies.
+            c.credit_transactions[0]["amount"] = json!(25_000);
             c.credit_transactions.push(c.credit_transactions[0].clone());
             c
         }),
