@@ -5,6 +5,10 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Pin the private hosting provider contract to the reviewed Hestia 1.10.11 source and quota overlay; require independently verified runtime provenance, without enabling managed hosting or changing the production provider installation.
+
+- Harden Room fork snapshot handling while preserving ordinary edits and nested repository revisions; private production workflow acceptance is still pending.
+
 - Add a private read-only member-to-publication preflight that checks current member and selected workspace/site evidence; settled paid entitlement remains mandatory and access is not enabled.
 
 - Add an opt-in, loopback-only staging example for a bounded native hosting read. No production provider route or managed access is enabled.
