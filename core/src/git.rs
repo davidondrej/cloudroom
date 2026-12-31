@@ -839,6 +839,26 @@ impl Repo {
             })
     }
 
+    // Similarity matching can retain gigabytes of deleted files. Above the panel's file limit,
+    // pair only exact renames. diff-index checks both staged and unstaged deletions without reading blobs.
+    fn working_tree_renames(&self, old: &str) -> &'static str {
+        let deleted = [
+            "diff-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            "--no-renames",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            old,
+        ];
+        match self.records(&deleted, MAX_FILES) {
+            Ok((_, true)) => "-M100%",
+            _ => "-M",
+        }
+    }
+
     fn range(&self, target: &Target) -> Result<Range> {
         Ok(match target {
             Target::Uncommitted => Range {
@@ -1117,13 +1137,20 @@ fn status(
     max_bytes: u64,
 ) -> Result<Value> {
     let head = repo.head();
-    let default = repo.default_branch();
+    let (default, renames) = both_ways(
+        || repo.default_branch(),
+        || {
+            head.as_deref()
+                .map_or("-M", |old| repo.working_tree_renames(old))
+        },
+    );
     let base = base.or(default.as_deref().filter(|_| default_base));
     thread::scope(|scope| {
         let branch = scope.spawn(|| repo.line(&["symbolic-ref", "-q", "--short", "HEAD"]));
         let merge_base =
             base.map(|base| scope.spawn(|| merge_base_status(repo, base, head.as_deref())));
-        let (entries, files, complete) = working_tree(repo, head.as_deref(), max_files, max_bytes)?;
+        let (entries, files, complete) =
+            working_tree(repo, head.as_deref(), renames, max_files, max_bytes)?;
         let merge_base = merge_base.map_or(Ok(Value::Null), join)?;
         let branch = join(branch);
         let (added, removed) = totals(files.iter());
@@ -1168,6 +1195,7 @@ fn status(
 fn working_tree(
     repo: &Repo,
     head: Option<&str>,
+    renames: &str,
     max_files: usize,
     max_bytes: u64,
 ) -> Result<(Vec<Entry>, Vec<Counts>, bool)> {
@@ -1181,7 +1209,11 @@ fn working_tree(
         "--ignore-submodules=dirty",
         "--no-renames",
     ];
-    let entries = porcelain(&repo.out(&list[..5]).or_else(|_| repo.out(&list))?);
+    let mut args = list[..5].to_vec();
+    if renames != "-M" {
+        args.push(renames);
+    }
+    let entries = porcelain(&repo.out(&args).or_else(|_| repo.out(&list))?);
     let mut budget = max_bytes;
     let mut counted = Vec::new();
     for entry in entries.iter().filter(|entry| entry.code == "??") {
@@ -1220,7 +1252,7 @@ fn working_tree(
         repo.out(&args)
     };
     let (tracked, untracked) = both_ways(
-        || diff(repo, "-M", &[]).or_else(|_| diff(repo, "--no-renames", &[])),
+        || diff(repo, renames, &[]).or_else(|_| diff(repo, "--no-renames", &[])),
         || {
             if counted.is_empty() {
                 return Ok(Vec::new());
@@ -1429,10 +1461,14 @@ fn squashed(repo: &Repo, merge_base: &str, base: &str) -> bool {
 
 /// What changed in `range`, and the diff option it took: renames when Git can find them (a blobless clone may lack
 /// the old files), else without.
-fn changes(repo: &Repo, range: &Range) -> Result<(Vec<Change>, &'static str)> {
+fn changes(
+    repo: &Repo,
+    range: &Range,
+    renames: &'static str,
+) -> Result<(Vec<Change>, &'static str)> {
     let list = |renames| repo.out(&range.diff(&[renames, "--name-status", "-z"]));
-    match list("-M") {
-        Ok(out) => Ok((name_status(&out), "-M")),
+    match list(renames) {
+        Ok(out) => Ok((name_status(&out), renames)),
         Err(_) => Ok((name_status(&list("--no-renames")?), "--no-renames")),
     }
 }
@@ -1453,14 +1489,19 @@ fn untracked(repo: &Repo, limit: usize) -> Result<(Repo, HashSet<String>, Vec<St
 
 fn files(repo: &Repo, target: &Target, max_files: usize) -> Result<Value> {
     let range = repo.range(target)?;
-    let (repo, small, large, more) = if target.working_tree() {
-        untracked(repo, max_files.saturating_add(1))?
+    let (repo, small, large, more, renames) = if target.working_tree() {
+        let (files, renames) = both_ways(
+            || untracked(repo, max_files.saturating_add(1)),
+            || repo.working_tree_renames(&range.old),
+        );
+        let (marked, small, large, more) = files?;
+        (marked, small, large, more, renames)
     } else {
-        (repo.clone(), HashSet::new(), Vec::new(), false)
+        (repo.clone(), HashSet::new(), Vec::new(), false, "-M")
     };
     let (changes, counts) = both_ways(
-        || changes(&repo, &range),
-        || repo.out(&range.diff(&["-M", "--numstat", "-z"])),
+        || changes(&repo, &range, renames),
+        || repo.out(&range.diff(&[renames, "--numstat", "-z"])),
     );
     // Without counts (as in a blobless clone), the list still shows.
     let (changes, counts) = (
@@ -1523,15 +1564,17 @@ fn patch(repo: &Repo, target: &Target, paths: &[String], max_bytes: usize) -> Re
     if paths.is_empty() {
         return Ok(json!([]));
     }
-    let (repo, skipped) = if target.working_tree() {
+    let (repo, skipped, renames) = if target.working_tree() {
         let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
         args.extend(&paths);
-        let (small, large) = repo.readable(nul_list(&repo.out(&args)?));
-        (repo.with_untracked(&small)?, large)
+        let (files, renames) =
+            both_ways(|| repo.out(&args), || repo.working_tree_renames(&range.old));
+        let (small, large) = repo.readable(nul_list(&files?));
+        (repo.with_untracked(&small)?, large, renames)
     } else {
-        (repo.clone(), Vec::new())
+        (repo.clone(), Vec::new(), "-M")
     };
-    let (changes, renames) = changes(&repo, &range)?;
+    let (changes, renames) = changes(&repo, &range, renames)?;
     let renamed: HashMap<String, String> = changes
         .into_iter()
         .filter_map(|change| Some((change.path, change.previous?)))
@@ -1578,18 +1621,22 @@ fn diff(
     max_untracked: usize,
 ) -> Result<Value> {
     let range = repo.range(target)?;
-    let (repo, large, more) = if target.working_tree() {
-        let (marked, _, large, more) = untracked(repo, max_untracked)?;
-        (marked, large, more)
+    let (repo, large, more, renames) = if target.working_tree() {
+        let (files, renames) = both_ways(
+            || untracked(repo, max_untracked),
+            || repo.working_tree_renames(&range.old),
+        );
+        let (marked, _, large, more) = files?;
+        (marked, large, more, renames)
     } else {
-        (repo.clone(), Vec::new(), false)
+        (repo.clone(), Vec::new(), false, "-M")
     };
     let (patch, (list, counts)) = both_ways(
-        || repo.exec(&range.diff(&["-M"]), b"", max_bytes),
+        || repo.exec(&range.diff(&[renames]), b"", max_bytes),
         || {
             both_ways(
-                || repo.exec(&range.diff(&["-M", "--name-status"]), b"", max_list),
-                || repo.out(&range.diff(&["-M", "--numstat", "-z"])),
+                || repo.exec(&range.diff(&[renames, "--name-status"]), b"", max_list),
+                || repo.out(&range.diff(&[renames, "--numstat", "-z"])),
             )
         },
     );
