@@ -49,6 +49,7 @@ for (const path of ["bapx.in/api/auth/session", "bapx.in/api/admin/session", "ad
   routes.set(path, [401, "Sign in"]);
 }
 routes.set("docs.bapx.in/api/auth/session", [404, "Not found"]);
+routes.set("bapx.in/mcp", [401, "", { "Cache-Control": "no-store" }]);
 routes.set("bapx.in/admin/", [404, "Not found"]);
 routes.set("bapx.in/favicon.svg", [308, "", { Location: "/brand/favicon.svg" }]);
 for (const [path, name] of [
@@ -64,6 +65,10 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
   const server = createServer((request, response) => {
     const path = `${request.headers.host}${request.url}`;
     requested.add(path);
+    if (path === "bapx.in/mcp" && request.method !== "POST") {
+      response.writeHead(405).end();
+      return;
+    }
     if (path === `bapx.in${previewAsset}` && request.headers.origin !== "null") {
       response.writeHead(400).end("Expected preview iframe origin");
       return;
@@ -104,6 +109,8 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
     ["paid Pricing status missing", "bapx.in/pricing/", [200, "Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month"], /missing Coming soon/],
     ["Free Pricing exclusions missing", "www.bapx.in/pricing/", [200, "Solo, local only; ₹500/month; Coming soon"], /missing No hosted mailboxes, websites, or cloud agents/],
     ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, "Solo, local only; ₹700/month"], /missing ₹500\/month/],
+    ["anonymous MCP access", "bapx.in/mcp", [200, "Opened"], /expected HTTP 401, received 200/],
+    ["cacheable MCP denial", "bapx.in/mcp", [401, ""], /expected an empty, uncacheable response/],
     ["anonymous Admin access", "bapx.in/api/admin/session", [200, "Opened"], /expected HTTP 401, received 200/],
     ["escaping favicon redirect", "bapx.in/favicon.svg", [308, "", { Location: "https://docs.bapx.in/brand/favicon.svg" }], /expected a permanent redirect/],
     ["wrong favicon bytes", "admin.bapx.in/favicon.ico", [200, "changed"], /asset differs from favicon.ico/],

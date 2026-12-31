@@ -4,8 +4,10 @@
 
 Open [App](https://app.bapx.in/) and sign in on bapx.in. Use **Create account**
 to check availability: creating an account still requires an invitation from
-your operator. Signed-in members can use **Account** and **Help** in the
-header. Help searches the published guides and links to the relevant section.
+your operator. Keep invitation links private. Signed-in members can use
+**Account** and **Help** in the header. Help searches the published guides
+and links to the relevant section. Creating an identity or accepting a team
+invitation does not provision hosting or start billing.
 
 ## Inspect a hosted website
 
@@ -35,13 +37,16 @@ entry at `mail.bapx.in`. Provisioning and public send/receive are not live.
 
 ## Plans and availability
 
-These are **planned monthly allowances**, not services you can purchase
-today. Check the [pricing page](https://bapx.in/pricing/) for published
-amounts and the [release timeline](/release-notes/#pending) for availability.
+These are **planned monthly allowances** for paid hosting, not services
+you can purchase today. Smart is the entry plan. The previous local-only
+offering, a free hosted workspace and a free trial are not part of the
+Agency launch. Older [pricing](https://bapx.in/pricing/) and landing copy may
+still show the previous offer or launch date; no new launch date is
+confirmed. See the [release timeline](/release-notes/#pending) for
+availability. Checkout remains closed.
 
 | Plan | INR/month | Hosted sites | People, including owner | Shared workspace storage | Included business mailboxes |
 | --- | ---: | ---: | ---: | --- | --- |
-| Free | ₹0 | 0 | 1 | None (local files only) | None |
 | Smart | ₹500 | 1 | 3 | 5 GB | 1 × 1 GB |
 | Pro | ₹2,000 | 10 | 5 | 25 GB (20 GB + 5 GB bonus) | Pending |
 | Max | ₹5,000 | 25 | 10 | 62.5 GB (50 GB + 25% bonus) | 5 × 1 GB total |
@@ -55,14 +60,14 @@ is ₹100 per GB per month. An extra mailbox is ₹100 per month and includes it
 own login and 1 GB of mail storage. This does not quote a price to expand an
 existing mailbox. Rendering charges, where applicable, are separate.
 
-Free is solo and local-only. It does not include managed cloud storage,
-hosted sites or mail, managed cloud agents or automations, or team workspace
-access. Desktop and Android installers were not part of the web rollout.
-Public checkout, hosted mail, member publishing and custom domains are still
-pending. Stripe is planned for bapX subscriptions. Razorpay is separate: it is
-a customer-site payment plugin using the customer’s own merchant account,
-not the way to pay for bapX Cloud. This table does not promise agent hours, concurrent sessions, active
-Loops or bandwidth allowances.
+The plan table describes the intended Cloud/PWA product. Desktop and
+Android installers are not part of its launch. Public checkout, hosted
+mail, member publishing and custom domains are pending. The operator-only
+Stripe Test account and price check is a separate step from verifying paid
+checkout, subscription access and live INR collection. Razorpay is planned
+as a separate customer-site payment plugin using the customer’s own merchant
+account, not the way to pay for bapX Cloud. This table does not promise
+agent hours, concurrent sessions, active Loops or bandwidth allowances.
 
 ## Connect an agent
 
@@ -70,5 +75,7 @@ For a self-hosted coding session, follow the [Private Core setup](/private-core/
 To install portable skills and register callable tools in your own agent client,
 use the [project skills guide](/project-skills/). Bring your own authorized CLI
 subscription or API credentials. Your bapX account and the agent provider use
-separate credentials and entitlements. See the [release notes](/release-notes/)
+separate credentials and entitlements. Third-party providers may charge
+separately; upstream Cloudroom credit and GPU terms are not bapX
+entitlements. See the [release notes](/release-notes/)
 for hosted availability.

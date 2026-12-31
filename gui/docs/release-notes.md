@@ -9,14 +9,37 @@ Help are live. Creating a test account requires an invitation. Operators can
 inspect the pilot website and DNS records. Publishing and restoring a site
 from Git have been tested in staging.
 
-Free is local-only. The [planned Cloud subscriptions](https://bapx.in/pricing/)
-combine workspace storage and hosting. Customer publishing, custom domains,
-business mailboxes and paid checkout are pending. See [Cloud hosting help](/cloud-hosting/)
-for the monthly plan comparison and [Pending](#pending) for release status.
+The former local-only plan is not part of the planned Agency launch. The
+three paid plans combine workspace storage and hosting, starting with Smart
+(₹500/month). There is no free hosted workspace or trial. Upstream Cloudroom
+credit and GPU terms do not create bapX hosting or model entitlements.
+Earlier launch-date
+and plan copy is superseded by this direction; no new launch date is
+confirmed. Customer publishing, custom domains, business mailboxes and paid
+checkout are pending. See [Cloud hosting help](/cloud-hosting/) for the
+planned monthly allowances and [Pending](#pending) for release status.
 
 ## Verified web deployments
 
-These entries record when Hostinger verified each deployed image. The desktop version identifies the package source at that commit. Download availability is tracked under [Pending](#pending).
+These entries record verified Hostinger deployments and the checks on the live sites. The desktop version identifies the package source at that commit. Download availability is tracked under [Pending](#pending).
+
+### 23 December 2026, 21:29 UTC
+
+[MediaHub Client work](https://mediahub.bapx.in/#work) now shows a continuously moving client-logo strip. Desktop and mobile checks confirmed mouse hover and touch hold, case-study links, keyboard access, pause controls and reduced motion. Holding the pointer over a logo displays a click hint after half a second. The [bapX homepage](https://bapx.in/) now uses a split hero, makes the hosting, domain and mail cards fully clickable, and lets visitors expand and restore the [guided sample workspace](https://bapx.in/#enterprise-workspace). [Release and author verification](https://github.com/getwinharris/agency/pull/214#issuecomment-8009556199) · [Independent desktop and mobile verification](https://github.com/getwinharris/agency/pull/214#issuecomment-8009478355)
+
+- Desktop source version `0.1.0`
+- Web revision `c50029ec64a23016a6ec79a691b7559e9d0a7178`
+- Image `sha256:bcfd15414adffe13a899b8df9e08da52700daef61e1a9b366bad07ae5e3243d9`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/51438254267/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/51438254267/job/158957830936)
+
+### 23 December 2026, 20:01 UTC
+
+The [MediaHub client portfolio](https://mediahub.bapx.in/#work) now uses a responsive grid and a shared case-study layout. The [Saaga Surgical Centre case](https://mediahub.bapx.in/clients/dr-guhan-ramasamy/) introduces Dr. Guhan Ramasamy’s practice website, CRM, publishing and separate support and staff agents, with links to the practice’s social pages. The [NEBO](https://mediahub.bapx.in/clients/nebo-lifestyle-clinic/) and [Sri Panchami Spiritual](https://mediahub.bapx.in/clients/sri-panchami-spiritual/) cases explain their agent roles and Markdown publishing. MediaHub uses the supplied Saaga and AuraEdu artwork and transparent Sri Panchami and Happy Feet logos. [Release and author verification](https://github.com/getwinharris/agency/pull/212#issuecomment-8006907959) · [Independent desktop and mobile verification](https://github.com/getwinharris/agency/pull/212#issuecomment-8006896573)
+
+- Desktop source version `0.1.0`
+- Web revision `3eb18bb21d0139e9f1cbccedaa385e9dcf962769`
+- Image `sha256:d6dc1fb5372899496208ba0f8e4f1b68d207a8a745d73dafbcf8053a8351f025`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/51422052354/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/51422052354/job/158901453810)
 
 ### 10 December 2026, 18:55 UTC (11 December, 00:25 IST)
 
@@ -303,6 +326,10 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 
 ## Pending
 
+- **Read-only site connector.** The scoped apex POST route is deployed; anonymous requests are denied. A separately authorized disposable site's grant, client read and revoke still need end-to-end acceptance. No customer provisioning is implied. [Client guide](configuration.md#read-a-published-sites-revision-over-mcp) · [Issue #56](https://github.com/getwinharris/agency/issues/56) · [PR #188](https://github.com/getwinharris/agency/pull/188)
+
+- **Billing settings.** The operator-only Stripe Test account and INR price-check foundation is deployed. Actual Stripe Test account acceptance, checkout, webhook delivery, paid access and live collection remain unverified. Razorpay is planned as a separate customer-site plugin. [PR #202](https://github.com/getwinharris/agency/pull/202)
+
 - **Local project doctor.** The source CLI adds a read-only JSON diagnostic
   for the current Git checkout and its local project inventory. It does not
   diagnose managed projects or enable hosting, CRM or domain access.
@@ -322,9 +349,9 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 - **Ego browser skill.** The app skill catalog prefers the @ego integration for browser work. Packaged availability awaits platform release checks.
 - **bapX CLI.** The primary command is `bapx-cli`, with `room-cli` compatibility. The checkout CLI includes `repo skills list`, `read`, and `edit`. Packaged availability awaits platform release checks. [CLI branding #43](https://github.com/getwinharris/agency/issues/43)
 - **Managed workspace access.** The shared bapX account is the entry point for the planned hosted workflow. Authorized workspace grants, automatic desktop enrollment, and running and reconnecting to a real task still require production verification. [Workspace access #46](https://github.com/getwinharris/agency/issues/46) · [Hosted pairing #85](https://github.com/getwinharris/agency/issues/85)
-- **Desktop downloads and updates.** Apple Silicon, Windows x64, and Linux x64 have source packaging instructions and native CI build artifacts. Public downloads await platform release verification, signing where applicable, and publication in Agency Releases. [Package verification PR #64](https://github.com/getwinharris/agency/pull/64) · [Agency Releases](https://github.com/getwinharris/agency/releases)
-- **Apple Silicon beta.** The first planned beta uses package version `0.1.0` and the `v0.1.0` prerelease tag. The [release candidate procedure](../apps/desktop/README.md#build-an-apple-silicon-release-candidate) covers signed artifacts. Public Mac availability awaits signing, notarization, signup, installation, and real local integration tests. [Mac acceptance #60](https://github.com/getwinharris/agency/issues/60) · [Gatekeeper #88](https://github.com/getwinharris/agency/issues/88)
-- **Android and hosted agent runtimes.** A private Android build passed the emulator sign-in handoff test. No public APK has shipped. A paid user's hosted-agent run and Free access denial still require end-to-end verification. [Android PR #65](https://github.com/getwinharris/agency/pull/65) · [Plan access #50](https://github.com/getwinharris/agency/issues/50)
+- **Desktop downloads and updates.** Apple Silicon, Windows x64, and Linux x64 have source packaging instructions and native CI build artifacts. These are outside the Cloud/PWA commercial launch scope; public downloads remain unverified. [Package verification PR #64](https://github.com/getwinharris/agency/pull/64) · [Agency Releases](https://github.com/getwinharris/agency/releases)
+- **Apple Silicon beta.** Earlier packaging work used package version `0.1.0` and the `v0.1.0` prerelease tag. The [release candidate procedure](../apps/desktop/README.md#build-an-apple-silicon-release-candidate) covers signed artifacts. No public Mac release is promised; signing, notarization, signup, installation, and real local integration remain unverified. [Mac acceptance #60](https://github.com/getwinharris/agency/issues/60) · [Gatekeeper #88](https://github.com/getwinharris/agency/issues/88)
+- **Android and hosted agent runtimes.** A private Android build passed the emulator sign-in handoff test. No public APK has shipped. A paid user's hosted-agent run and denial to an unentitled account still require end-to-end verification. [Android PR #65](https://github.com/getwinharris/agency/pull/65) · [Plan access #50](https://github.com/getwinharris/agency/issues/50)
 - **Self-serve signup.** Public portal signup still needs an invitation. Email verification codes and business workspace setup are pending. An account will not grant paid Cloud access on its own. [Account work #85](https://github.com/getwinharris/agency/issues/85) · [Business membership #47](https://github.com/getwinharris/agency/issues/47)
 - **Cloud billing and usage.** Planned monthly tiers are Smart (₹500, 5 GB), Pro (₹2,000, 25 GB), and Max (₹5,000, 62.5 GB). The Pro mailbox allowance is pending. Additional shared storage is ₹100 per GB per month. Each extra mailbox has its own login and 1 GB for ₹100 per month. Billing, renewals, storage measurement and entitlement enforcement are not verified for self-service. Hosting is included in Cloud, not sold as a separate hosting subscription. Stripe-backed platform checkout is planned; Razorpay is separate for customer sites. [Plan coverage](cloud-hosting.md#plans-and-availability) · [Billing and entitlements #50](https://github.com/getwinharris/agency/issues/50)
 - **Customer app and website hosting.** An operator can inspect an approved release snapshot; restart and rollback passed in isolated CI. These do not enable customer publishing. Building or importing from GitHub, deploying, connecting a custom domain with HTTPS, and managing a live site are pending customer acceptance. [Hosted sites #45](https://github.com/getwinharris/agency/issues/45) · [Release inspection #132](https://github.com/getwinharris/agency/pull/132) · [Isolated rollback #75](https://github.com/getwinharris/agency/pull/75)

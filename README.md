@@ -5,11 +5,11 @@ Agency is the Cloudroom-derived source for the bapX web app, Docs, MediaHub
 and the operator tools inside Account.
 
 [bapX](https://bapx.in/) · [Documentation](https://docs.bapx.in/) ·
-[MediaHub](https://mediahub.bapx.in/) ·
+[MediaHub](https://mediahub.bapx.in/) · [Admin](https://admin.bapx.in/) ·
 [Agency releases](https://github.com/getwinharris/agency/releases)
 
 The [bapX release notes](gui/docs/release-notes.md) record verified web
-deployments and upcoming Cloud features.
+deployments, planned Cloud features and native download availability.
 
 The [architecture map](map.mmd) traces public routes, private runtime, and
 deployment boundaries. The [Agency project index](docs/project-index.json)
@@ -31,12 +31,14 @@ pages are live; account creation remains invitation-only. Signed-in members
 can open Account and search Help; operators additionally have Websites
 (published pilot status and link) and Domains (read-only bapX DNS inspection).
 
-[Pricing](https://bapx.in/pricing/) lists the planned monthly Smart (₹500),
-Pro (₹2,000) and Max (₹5,000) Cloud plans. Paid checkout is not open.
-Free is solo and local-only. One paid Cloud subscription is intended to
-include hosting; using your own agent subscription or keys does not grant
-bapX Cloud access. Native distribution is deferred until the web Cloud
-product is ready.
+The planned Agency hosting offer has three paid monthly plans: Smart (₹500),
+Pro (₹2,000) and Max (₹5,000). The former local-only plan and a free cloud
+trial are not part of this launch. Prior pricing or launch-date copy may
+still need reconciliation; no new launch date is confirmed and checkout
+remains closed. One paid Cloud subscription is intended to include hosting;
+creating an account or bringing your own agent subscription or keys does
+not provision Cloud access. Cloud/PWA is the product focus; native installer
+expansion is not part of the launch.
 
 See the [plan coverage and availability guide](https://docs.bapx.in/cloud-hosting/#plans-and-availability)
 for allowances and mailbox eligibility, and the

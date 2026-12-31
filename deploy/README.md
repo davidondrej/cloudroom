@@ -164,6 +164,40 @@ The helper uses the verified web image from the deployment record. The native `c
 
 Check the certificate, index, and representative asset at [sandbox-check.app.bapx.in](https://sandbox-check.app.bapx.in/). Check that traversal attempts, `/healthz`, and `/api/admin/session` return 404 there and that the Admin host still requires authentication. Verify that a different hostname receives no project content. Use the configured first-party hosts for release revision checks. Preserve the site release volume on deployment and keep its backups private.
 
+## Issue a read-only site connection
+
+An operator must first confirm that the recipient is authorized for the
+specific account, business, project, and site. Issue one credential per
+client. The service refuses mismatched bindings and legacy publications
+without a release-level ownership record. Republish an approved project
+through its ordinary release process if that record is missing.
+
+Identify the running container for the verified release’s `agency-web` service
+in the existing Compose project. Set `WEB_CONTAINER` to its container ID.
+In a private directory outside the checkout, run:
+
+```sh
+(
+  umask 077
+  set -C
+  docker exec -i "$WEB_CONTAINER" bapx-core site-connector issue CLIENT SLUG ACCOUNT BUSINESS PROJECT > connection.json
+)
+```
+
+The private receipt holds the one-time bearer value `accessToken`, the
+non-secret `connectionId`, and `expiresAt` in Unix seconds. Deliver the
+bearer through the recipient's approved secret store. Keep receipts out of
+Git, logs, and issue trackers. Each grant expires after 24 hours. Revoke a
+connection early with the ID from its receipt:
+
+```sh
+docker exec -i "$WEB_CONTAINER" bapx-core site-connector revoke CONNECTION_ID
+```
+
+Calls to `bapx_site_status` inspect the selected publication through the
+existing read-only release volume. The web data volume holds the protected
+grants. See the [client guide](../gui/docs/configuration.md#read-a-published-sites-revision-over-mcp).
+
 ## Agency checkout script inventory
 
 Compared with Cloudroom commit `501f5123cb8e25097040ffb164d4bfdd205f929f`,
@@ -246,3 +280,27 @@ bash deploy/app-sample/test.sh agency-app-sample:check "$sha"
 This is a local and PR CI fixture. The first-party Rust image and its release
 workflow remain independent of the sample. A public sample requires a
 separately reviewed deployment that meets the repository runtime policy.
+
+## Check the Stripe test environment
+
+In an isolated test deployment, mount an approved, owner-only JSON file read-only at
+`/run/secrets/bapx-stripe-test.json` for UID 10001. Keep the file outside the
+checkout and build context. The server reads it once at startup. Replace the file
+and restart the test service to rotate access. Revoke the old key in Stripe.
+Each restart clears the previous check. A missing or rejected file keeps the
+verification button disabled.
+
+Use the dedicated bapX sandbox. Set `account` to the expected Stripe account ID,
+`api_key` to a restricted Test key with read access to the account and prices,
+and `smart_price`, `pro_price`, `max_price` to three separate Stripe price IDs.
+Do not put live credentials or webhook signing secrets in this file.
+
+In the shared account window open Admin → Billing. Verify the test account and
+prices. The check reads the account and compares active, licensed, monthly INR
+prices against ₹500, ₹2,000 and ₹5,000 respectively. Requests are limited to
+one check per 30 seconds per process. Results are timestamps for the current
+process. A previous success does not establish current access after revocation.
+
+Checkout, webhook verification and subscription entitlements require separate
+acceptance in #198. Customer Razorpay credentials belong to a separate site
+integration. This check never creates a customer, subscription or payment.
