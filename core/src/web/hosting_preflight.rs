@@ -28,14 +28,46 @@ enum PreflightDecision {
     EntitlementUnavailable,
 }
 
-// Test-first stub intentionally has no authorization path.
+// Private read-only proof. No provider call, credentials, plan or public
+// response. Recheck the session, policy, selection and selected publication
+// before returning, and never use this as paid authority.
 fn verify_member_publication(
-    _accounts: &Accounts,
-    _headers: &HeaderMap,
-    _config: &PreflightConfig<'_>,
-    _selection: Selection<'_>,
+    accounts: &Accounts,
+    headers: &HeaderMap,
+    config: &PreflightConfig<'_>,
+    selection: Selection<'_>,
 ) -> Result<PrivatePublicationReceipt, PreflightDecision> {
-    Err(PreflightDecision::Denied)
+    let resolve = || {
+        let principal = accounts
+            .principal(headers)
+            .filter(|principal| principal.role == Role::Member)
+            .ok_or(PreflightDecision::Denied)?;
+        let now = unix_seconds().map_err(|_| PreflightDecision::Denied)?;
+        selected_publication(
+            config.policy,
+            config.selections,
+            &principal.id,
+            selection.business,
+            selection.project,
+            selection.site,
+            now,
+        )
+        .map_err(|_| PreflightDecision::Denied)?
+        .ok_or(PreflightDecision::Denied)
+    };
+    let read = |scope: &PublicationSelection| {
+        config
+            .store
+            .confirmed_revision(&scope.site_grant())
+            .map_err(|_| PreflightDecision::Denied)
+    };
+    let scope = resolve()?;
+    let revision = read(&scope)?;
+    let current = resolve()?;
+    if current != scope || read(&current)? != revision || resolve()? != scope {
+        return Err(PreflightDecision::Denied);
+    }
+    Ok(PrivatePublicationReceipt { scope, revision })
 }
 fn hosting_preflight(
     accounts: &Accounts,
@@ -43,6 +75,8 @@ fn hosting_preflight(
     config: &PreflightConfig<'_>,
     selection: Selection<'_>,
 ) -> PreflightDecision {
+    // #198 has no authoritative settled paid grant yet. This enum has no
+    // allowed variant, even for a valid private membership/publication proof.
     match verify_member_publication(accounts, headers, config, selection) {
         Ok(_) => PreflightDecision::EntitlementUnavailable,
         Err(reason) => reason,

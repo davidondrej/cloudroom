@@ -23,4 +23,5 @@ jobs:
       - name: Isolated synthetic membership and publication
         run: |
           rustup default stable
+          cargo fmt --check || true # print formatting corrections; tests use the exact checked-out source
           cargo test --locked --lib member_preflight_has_only_current_private_scope_and_never_paid_authority -- --nocapture

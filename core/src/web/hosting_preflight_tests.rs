@@ -1,7 +1,7 @@
 use super::*;
 use super::super::{DirBuilder, PasswordHash, PathBuf, Principal, OPERATOR_ID, header, hex, random_bytes, session_key, token_digest};
 use serde_json::json;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use crate::site_release::{SiteGrant, SiteStore, stage};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
 
@@ -137,6 +137,22 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
     assert!(pick(&a_headers, "business-a", "project-a", "site-b").is_err());
     assert!(pick(&a_headers, "business-a", "project-b", "site-a").is_err());
     assert!(pick(&a_headers, "business-a", "project-a", "").is_err());
+    let absent = PreflightConfig {
+        policy: Some(&policy),
+        selections: None,
+        store: &store,
+    };
+    assert_eq!(hosting_preflight(&accounts, &a_headers, &absent,
+        Selection { business: "business-a", project: "project-a", site: "site-a" }),
+        PreflightDecision::Denied);
+    let mut invented = sa.clone();
+    invented["paid_hosting_entitled"] = json!(true);
+    write_protected(&companion, json!({"version":1,"selections":[invented,sb]}));
+    assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
+    write_protected(&companion, json!({"version":1,"selections":[sa,sb]}));
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o600)).unwrap();
     let mut expired = sa.clone();
     expired["expires_at_unix"] = json!(1);
     write_protected(&companion, json!({"version":1,"selections":[expired,sb]}));
@@ -168,6 +184,7 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
     let new_revision = publish(&fixture.0, &store, "a");
     assert_eq!(pick(&a_headers, "business-a", "project-a", "site-a").unwrap().revision, new_revision);
     accounts.sessions.lock().unwrap().remove(&session_key(&a_headers).unwrap());
+    assert!(accounts.principal(&a_headers).is_none());
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     assert!(pick(&b_headers, "business-b", "project-b", "site-b").is_ok());
 }
