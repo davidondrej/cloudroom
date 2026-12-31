@@ -34,8 +34,9 @@ can open Account and search Help; operators additionally have Websites
 The planned Agency hosting offer has three paid monthly plans: Smart (₹500),
 Pro (₹2,000) and Max (₹5,000). The former local-only plan and a free hosted
 plan are not part of this launch. Public launch is planned for 5 February
-2027 (IST); older pricing cards may still need reconciliation, and checkout
-remains closed. Pre-launch test accounts are temporary: save a copy of
+2027 (IST); the live pricing cards still include the earlier Free Local offer
+([#208](https://github.com/getwinharris/agency/issues/208)). The planned paid-only
+hosting offer supersedes that card; checkout remains closed. Pre-launch test accounts are temporary: save a copy of
 anything you want to keep and wait until launch for a permanent account.
 One paid Cloud subscription is intended to include hosting;
 creating an account or bringing your own agent subscription or keys does

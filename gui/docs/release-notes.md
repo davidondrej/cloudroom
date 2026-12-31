@@ -326,7 +326,15 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 
 ## 31 December deployment checkpoints
 
-These records show successful normal Public web rollouts and the release coordinator's six-host exact-revision HTTPS checks, not complete feature acceptance. The digest is the published registry image in each workflow log; a fresh VPS last-good receipt was not accessible. The desktop source version in these commits is `0.1.0`; no native release is implied. Public checkout and customer hosting remain pending.
+These records show successful normal Public web rollouts and the release coordinator's six-host exact-revision HTTPS checks, not complete feature acceptance. Each digest is the published registry image in its workflow log. The #215 deployment job reports successful VPS verification; for the earlier checkpoints a fresh VPS last-good receipt was not independently accessible. The desktop source version in these commits is `0.1.0`; no native release is implied. Public checkout and customer hosting remain pending.
+
+### 31 December 2026, 16:40 UTC — PR #215
+
+The homepage, pricing and signup now show the planned public launch on 5 February 2027 (IST). Independent Chrome and HTTPS verification at approximately 16:41 UTC confirmed the same date, matching homepage metadata, temporary-account guidance with no automatic deletion promise, all six first-party hosts serving the exact revision, invitation-only signup and closed checkout. The public [signup availability endpoint](https://bapx.in/api/auth/signup/availability) returned HTTP 200 with `emailCodeSignup: false`. The earlier Free Local pricing card is still visible; removing it remains tracked by [#208](https://github.com/getwinharris/agency/issues/208). This notice does not activate a service or entitlement.
+
+- Web revision `23ff970a62a7ca9d782a3ad7040720602214f015`
+- Published registry image `sha256:1eb99e518e03ccf997c474494bf0323deaf82cda197d31087697428d3de71444`
+- [PR #215](https://github.com/getwinharris/agency/pull/215) · [Public web run, attempt 3](https://github.com/getwinharris/agency/actions/runs/52995566294/attempts/3) · [Release artifact](https://github.com/getwinharris/agency/actions/runs/52995566294/artifacts/18344533887) · [Successful VPS deployment](https://github.com/getwinharris/agency/actions/runs/52995566294/job/164108232602)
 
 ### 31 December 2026, 14:56 UTC — PR #188
 
@@ -381,7 +389,11 @@ An additional independent HTTPS check at about 15:45 UTC confirmed the six first
 
 ## Pending
 
-- **Launch notice.** [PR #215](https://github.com/getwinharris/agency/pull/215) merged with the planned 5 February 2027 (IST) date and temporary-account guidance. Verification of the [Public web rollout](https://github.com/getwinharris/agency/actions/runs/52995566294) is pending. The date itself does not enable public signup, checkout or deletion. The paid-only pricing-card cleanup remains separate.
+- **Paid-only plan copy.** The planned date and temporary-account notice are deployed in [PR #215](https://github.com/getwinharris/agency/pull/215). The live pricing still shows a Free Local card; the approved launch is paid-only and [#208](https://github.com/getwinharris/agency/issues/208) tracks reconciling that card. Public signup, checkout and hosting activation remain gated.
+
+- **Hosting control-panel dependency.** The offline Hestia source inventory is merged in the separate [control-panel repository](https://github.com/getwinharris/bapX-control-panel/pull/2) at `7ce6df1281e149b6c9e40fd60ef21e70b73c8fa8`. The exact PR source passed eight inventory tests, lint and documentation checks, plus the disposable BATS suites: [nginx](https://github.com/getwinharris/bapX-control-panel/actions/runs/52992717053/job/164079110291) 495 passed / 23 skipped, [nginx + Apache](https://github.com/getwinharris/bapX-control-panel/actions/runs/52992717053/job/164079110648) 493 passed / 25 skipped, zero failures in either suite. [Main Test](https://github.com/getwinharris/bapX-control-panel/actions/runs/52998539016) and [main Lint](https://github.com/getwinharris/bapX-control-panel/actions/runs/52998539053) also passed. This records source and disposable-container evidence only, not an Agency deployment or an installation on the existing VPS. The [upstream runtime candidate](https://github.com/getwinharris/bapX-control-panel/pull/1) and [local mail acceptance fixture](https://github.com/getwinharris/bapX-control-panel/pull/3) are still open. External support mail, hosted-site mailbox provisioning and customer hosting remain pending.
+
+- **Member business profile.** The private profile candidate [PR #193](https://github.com/getwinharris/agency/pull/193) passed exact [Core](https://github.com/getwinharris/agency/actions/runs/52997130419), [App](https://github.com/getwinharris/agency/actions/runs/52997130413), [Public web and sample](https://github.com/getwinharris/agency/actions/runs/52997130376) and [inventory](https://github.com/getwinharris/agency/actions/runs/52997130351) checks at `90fc325702fb6762bd3b58107605ad163d5373d5`. The synthetic regression prevents stale member data being re-shown or an obsolete revision submitted after session changes. Actual disposable browser acceptance and live deployment remain pending; account creation is still invitation-only.
 
 - **Unified Hosting CLI and upstream sync.** The Hosting plugin registration and metadata-only command candidate ([PR #216](https://github.com/getwinharris/agency/pull/216)) and staged Cloudroom upstream adaptation ([PR #170](https://github.com/getwinharris/agency/pull/170)) are open development work, not deployed capabilities. No Hestia provisioning or authenticated managed-workspace access is implied.
 
