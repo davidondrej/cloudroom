@@ -28,6 +28,7 @@ def codex():
     path.parent.mkdir(exist_ok=True)
     path.write_text('{"fixture":"start"}\n')
     children, turn, slow_exit, goal = {}, "", False, None
+    native_active = False
     login_cancelled = threading.Event()
 
     def finish_login(login_id):
@@ -53,6 +54,12 @@ def codex():
             if method == 'account/read':
                 mode = Path('auth-state').read_text() if Path('auth-state').exists() else 'ready'
                 email = Path('auth-email').read_text() if Path('auth-email').exists() else 'fixture@example.invalid'
+                if native_active and Path('native-auth-email').exists():
+                    email = Path('native-auth-email').read_text()
+                if native_active and Path('hold-native-read').exists():
+                    Path('native-read-started').touch()
+                    while not Path('release-native-read').exists():
+                        time.sleep(.01)
                 result = {'account': None if mode == 'missing' else {'type': 'chatgpt', 'email': email, 'planType': 'plus'}, 'requiresOpenaiAuth': True}
             elif method == 'account/rateLimits/read':
                 mode = Path('auth-state').read_text() if Path('auth-state').exists() else 'ready'
@@ -86,6 +93,7 @@ def codex():
                     {"model": "basic", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
                 ], "nextCursor": None}
             elif method == "thread/start":
+                native_active = True
                 if params["model"] == "start-fails":
                     send({"id": message["id"], "error": {"code": -32602, "message": "model start-fails is unavailable\nsign in again"}})
                     continue
@@ -94,6 +102,7 @@ def codex():
                 slow_exit = params["model"] == "slow-exit"
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
             elif method == "thread/resume":
+                native_active = True
                 if Path("hold-resume").exists():
                     Path("resume-ready").touch()
                     Path(params['threadId']+'.resume-ready').touch()
@@ -1198,6 +1207,43 @@ class RecoveryTests(unittest.TestCase):
         self.service.stop(crash=True); self.env["CLOUDROOM_PREVIOUS_EXIT"] = "137"; self.start(); self.ready()
         self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "cut child turn")
         self.assertNotIn("error", child()["receipts"]["task_kid"])
+
+    def assert_auth_unbound(self, first, queued, text):
+        self.wait(lambda: self.status()["receipts"][first]["state"] == "failed", "rejected provider login")
+        self.wait(lambda: self.status()["state"] == "idle" and not self.status().get("current_request"), "rejected turn settled")
+        state = self.status()
+        self.assertEqual((state["queue_paused"], state["queue"], self.turns()), (True, [queued], [text]))
+        self.assertFalse(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"],
+                         "unproved native account must not bind the rejected queue")
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertNotIn("native-only@example.invalid", json.dumps(state))
+        for record in self.state.glob("*.record"):
+            self.assertNotIn("native-only@example.invalid", record.read_text())
+        self.assertNotIn("native-only@example.invalid", (self.root / "service.log").read_text())
+
+    def test_rejected_codex_login_different_native_account_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        (self.repo / "native-auth-email").write_text("native-only@example.invalid")
+        self.prompt("mismatch", "delay mismatch")
+        self.wait(lambda: self.turns() == ["delay mismatch"], "native start")
+        self.prompt("mismatch_pending", "pending")
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("mismatch", "mismatch_pending", "delay mismatch")
+        (self.repo / "auth-state").write_text("ready")
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "mismatch_resume"}, 409)
+        self.assertEqual(self.turns(), ["delay mismatch"])
+
+    def test_rejected_codex_login_switch_during_turn_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("switching", "delay switching")
+        self.wait(lambda: self.turns() == ["delay switching"], "native start")
+        self.prompt("switch_pending", "pending")
+        (self.repo / "auth-email").write_text("other@example.invalid")
+        self.service.request("POST", "/v1/accounts/codex/switched", {})
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("switching", "switch_pending", "delay switching")
 
     def test_rejected_codex_login_holds_later_queued_work(self):
         self.seed(); self.start(); self.ready()
