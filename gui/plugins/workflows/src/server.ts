@@ -1,248 +1,155 @@
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerWorkflowCli } from "./cli.js";
-import { migrations } from "./data.js";
-import { toJsonValue } from "./json-value.js";
-import { createWorkflowService } from "./service.js";
 import {
-  DEFAULT_WORKFLOW_SETTINGS,
-  registerWorkflowSettings,
-} from "./settings.js";
-import type { JsonValue } from "./types.js";
-import { prepareWorkflowSource } from "./workflow-input.js";
-import { workflowUiRpcContract } from "./ui-contract.js";
-import { buildWorkflowRunView } from "./ui-view.js";
+  coerceJsonValue,
+  DEFAULT_SETTINGS,
+  SETTING_DESCRIPTORS,
+  workflowSettingsSchema,
+  workflowUiRpcContract,
+  type WorkflowSettings,
+} from "./contract.js";
+import { WorkflowEngine } from "./engine.js";
+import { WORKFLOW_MIGRATIONS, WorkflowStore } from "./store.js";
 
-const sourceInputFields = {
-  script: z
-    .string()
-    .min(1)
-    .describe(
-      "Self-contained workflow script. Must begin with `export const meta = { name, description, phases }` (pure literal, no computed values) followed by the script body using agent()/parallel()/pipeline()/phase().",
-    )
-    .optional(),
-  source: z
-    .string()
-    .min(1)
-    .describe("Alias for `script`. Do not provide both `source` and `script`.")
-    .optional(),
-  scriptPath: z
-    .string()
-    .min(1)
-    .describe(
-      "Path to a workflow script file on the origin environment's host. Relative paths start at the workspace root and all paths must remain inside that workspace.",
-    )
-    .optional(),
-  name: z
-    .string()
-    .min(1)
-    .describe(
-      "Name of a saved workflow from the current workspace's .bb/workflows/ directory. Resolves to a self-contained script.",
-    )
-    .optional(),
-} as const;
-const freeformJson = z.unknown();
-
-const runInputSchema = z
+const runToolSchema = z
   .object({
-    ...sourceInputFields,
-    args: freeformJson
-      .describe(
-        "Optional input value exposed to the script as the global `args`, verbatim. Pass arrays/objects as actual JSON values, NOT as a JSON-encoded string — a stringified list breaks `args.filter`/`args.map` in the script. Use for parameterized named workflows (e.g. a research question).",
-      )
-      .default(null),
-    resumeRunId: z
-      .string()
-      .min(1)
-      .nullable()
-      .describe(
-        "Run ID of a prior Cloudroom workflow to resume from. Calls in the causally safe, longest unchanged prefix return cached results; the first edited, new, or concurrent call and everything after it run live. The prior run must be terminal and from the same project and environment.",
-      )
-      .default(null),
-  })
-  .strict();
-const resultInputSchema = z
-  .object({
-    value: freeformJson.describe(
-      "The final value matching the requested JSON Schema.",
-    ),
+    script: z.string().min(1).optional(),
+    source: z.string().min(1).optional(),
+    scriptPath: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    args: z.unknown().default(null),
+    resumeRunId: z.string().min(1).nullable().default(null),
   })
   .strict();
 
-function jsonResult(value: unknown): PluginAgentToolResult {
-  return JSON.stringify(value, null, 2);
-}
+const resultToolSchema = z.object({ value: z.unknown() }).strict();
 
-function errorResult(error: string): PluginAgentToolResult {
-  return { content: [{ type: "text", text: error }], isError: true };
-}
+const toolErr = (msg: string): PluginAgentToolResult => ({ content: [{ type: "text", text: msg }], isError: true });
 
-export default async function plugin(room: BbPluginApi) {
-  const settings = registerWorkflowSettings(room);
-  const db = room.storage.database();
-  room.storage.migrate(db, migrations);
-  let initialSettings = DEFAULT_WORKFLOW_SETTINGS;
+export default async function registerWorkflowsPlugin(api: BbPluginApi) {
+  const settingsHandle = api.settings.define(SETTING_DESCRIPTORS);
+  const db = api.storage.database();
+  api.storage.migrate(db, [...WORKFLOW_MIGRATIONS]);
+
+  let initial: WorkflowSettings = DEFAULT_SETTINGS;
   try {
-    initialSettings = await settings.get();
-  } catch (error) {
-    room.status.needsConfiguration(
-      `Workflow settings are invalid; defaults are active until the settings are corrected: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const raw = await settingsHandle.get();
+    initial = workflowSettingsSchema.parse({ ...DEFAULT_SETTINGS, ...raw });
+  } catch (err) {
+    api.status.needsConfiguration(`Invalid workflow settings; using defaults: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const service = createWorkflowService(room, db, initialSettings);
-  settings.onChange(
-    (next) => service.updateSettings(next),
-    (error) =>
-      room.status.needsConfiguration(
-        `Workflow settings are invalid; the last valid values remain active: ${error.message}`,
-      ),
-  );
-  registerWorkflowCli(room, service);
 
-  function workflowForThread(threadId: string, runId: string | null) {
-    const run =
-      runId === null
-        ? service.inspectLatestForThread(threadId)
-        : service.inspect(runId);
-    if (run === null) return null;
-    if (run.originThreadId !== threadId) {
-      throw new Error("This workflow run is not available in this thread");
+  const store = new WorkflowStore(db);
+  const engine = new WorkflowEngine(api, store, initial);
+
+  settingsHandle.onChange((next) => {
+    const parsed = workflowSettingsSchema.safeParse({ ...DEFAULT_SETTINGS, ...next });
+    if (parsed.success) {
+      engine.updateSettings(parsed.data);
+    } else {
+      api.status.needsConfiguration(`Invalid workflow settings: ${parsed.error.message}`);
     }
-    return run;
-  }
+  });
 
-  room.rpc.register(workflowUiRpcContract, {
-    workflowActiveRuns({ threadId }) {
-      return {
-        runs: service
-          .inspectActiveForThread(threadId)
-          .map(buildWorkflowRunView),
-      };
-    },
-    workflowRunView({ threadId, runId }) {
-      const run = workflowForThread(threadId, runId);
-      return { run: run === null ? null : buildWorkflowRunView(run) };
-    },
+  registerWorkflowCli(api, engine);
+
+  const lookupForThread = (threadId: string, runId: string | null) => {
+    const row = runId ? engine.getRun(runId) : store.getLatestForOrigin(threadId);
+    if (!row) return null;
+    if (row.origin_thread_id !== threadId) {
+      throw new Error("This workflow run belongs to a different thread");
+    }
+    return engine.getRunView(row.id);
+  };
+
+  api.rpc.register(workflowUiRpcContract, {
+    workflowActiveRuns: ({ threadId }) => ({ runs: engine.listActiveViewsForThread(threadId) }),
+    workflowRunView: ({ threadId, runId }) => ({ run: lookupForThread(threadId, runId) }),
     async workflowStopRun({ threadId, runId }) {
-      const run = workflowForThread(threadId, runId);
-      if (run === null) throw new Error(`Unknown workflow run ${runId}`);
-      const stopped = await service.stop(run.id);
-      const latest = workflowForThread(threadId, run.id);
-      if (latest === null) throw new Error(`Unknown workflow run ${runId}`);
-      return { stopped, run: buildWorkflowRunView(latest) };
+      const view = lookupForThread(threadId, runId);
+      if (!view) throw new Error(`Unknown workflow run ${runId}`);
+      const { stopped } = await engine.stop(runId);
+      const updated = engine.getRunView(runId);
+      if (!updated) throw new Error(`Unknown workflow run ${runId}`);
+      return { stopped, run: updated };
     },
   });
 
-  room.agents.registerTool({
+  api.agents.registerTool({
     name: "bb_workflow_run",
-    presentation: {
-      label: { pending: "Starting workflow", completed: "Started workflow" },
-      icon: { glyph: "Workflow" },
-    },
     description:
-      "Execute a workflow script that orchestrates multiple subagents deterministically. Workflows run in the background — this tool returns immediately with a run ID and a `previewDirective`. After a successful call, emit that directive exactly once on its own line (not in a code fence) so Cloudroom renders live progress in chat. A completion notification is sent to the origin thread. Use `room-cli workflows status <run-id>` for a compact summary. For detailed history, redirect a bounded JSONL page from `room-cli workflows history <run-id> --cursor <call-index> --limit <1-100>` into `$ROOM_THREAD_STORAGE`, then inspect the file with normal filesystem tools.",
-    parameters: runInputSchema,
+      "Run a durable workflow script in the background. Returns runId and previewDirective; print previewDirective once on its own line so Cloudroom renders live progress.",
+    parameters: runToolSchema,
     async execute(input, ctx) {
       try {
-        const prepared = await prepareWorkflowSource(room, ctx, input);
-        const run = await service.start({
+        const resolved = await engine.resolveSource(input, ctx.threadId);
+        const run = await engine.start({
           projectId: ctx.projectId,
           originThreadId: ctx.threadId,
-          source: prepared.source,
-          args: toJsonValue(input.args, "args"),
+          source: resolved.source,
+          args: coerceJsonValue(input.args, "args"),
           resumedFromRunId: input.resumeRunId,
         });
-        const previewDirective = `::workflow-preview{run="${run.id}"}`;
-        return jsonResult({
-          runId: run.id,
-          status: run.status,
-          name: run.name,
-          previewDirective,
-        });
-      } catch (error) {
-        return errorResult(
-          error instanceof Error ? error.message : String(error),
+        return JSON.stringify(
+          { runId: run.id, status: run.status, name: run.name, previewDirective: `::workflow-preview{run="${run.id}"}` },
+          null,
+          2,
         );
+      } catch (err) {
+        return toolErr(err instanceof Error ? err.message : String(err));
       }
     },
   });
 
-  room.agents.registerTool({
+  api.agents.registerTool({
     name: "bb_workflow_result",
     presentation: {
-      label: {
-        pending: "Returning structured result",
-        completed: "Returned structured result",
-      },
+      label: { pending: "Returning structured result", completed: "Returned structured result" },
       icon: { glyph: "Workflow" },
       suppress: true,
     },
-    description:
-      'Use this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response with {"value": ...} to provide the structured output.',
-    parameters: resultInputSchema,
+    description: 'Submit the final structured output matching the required schema as {"value": ...}.',
+    parameters: resultToolSchema,
     async execute({ value }, ctx) {
-      let parsed: JsonValue;
       try {
-        parsed = toJsonValue(value, "value");
-      } catch (error) {
-        return errorResult(
-          error instanceof Error ? error.message : String(error),
-        );
+        const res = engine.submitStructuredResult(ctx.threadId, coerceJsonValue(value, "value"));
+        return res.ok ? JSON.stringify({ accepted: true }) : toolErr(res.error);
+      } catch (err) {
+        return toolErr(err instanceof Error ? err.message : String(err));
       }
-      const result = await service.submitStructuredResult(ctx.threadId, parsed);
-      if (result.ok) return jsonResult({ accepted: true });
-      return errorResult(result.error);
     },
   });
 
-  room.agents.configure((context) => {
-    const worker = service.agentConfiguration(context.thread.id);
-    if (worker !== null) {
+  api.agents.configure((ctx) => {
+    const worker = engine.agentConfigForThread(ctx.thread.id);
+    if (worker) {
       return {
-        tools:
-          worker.terminal || worker.resultParameters === null
-            ? []
-            : [
-                {
-                  name: "bb_workflow_result",
-                  parameters: worker.resultParameters,
-                },
-              ],
+        tools: worker.terminal || !worker.outputSchema ? [] : ["bb_workflow_result"],
         skills: [],
-        ...(worker.instructions === null
-          ? {}
-          : { instructions: worker.instructions }),
+        ...(worker.instructions ? { instructions: worker.instructions } : {}),
       };
     }
-    if (context.origin.pluginId === room.pluginId) {
+    if (ctx.origin.pluginId === api.pluginId) {
       return {
         tools: ["bb_workflow_result"],
         skills: [],
-        instructions:
-          "You are starting as a Cloudroom workflow worker. Follow the workflow prompt. Your final text IS the return value, not a human-facing message. If the prompt requests structured output, call bb_workflow_result exactly once at the end of your response.",
+        instructions: "You are a Cloudroom workflow worker. Follow the prompt; call bb_workflow_result once if structured output is requested.",
       };
     }
     return {
       tools: ["bb_workflow_run"],
       skills: ["workflows"],
       instructions:
-        "When bb_workflow_run succeeds, copy its previewDirective into your response exactly once as a standalone line. Do not wrap it in backticks or a code fence, and do not invent or edit the run ID. The directive renders live workflow progress in Cloudroom chat. `room-cli workflows status <run-id>` returns a compact summary. For detailed history, redirect `room-cli workflows history <run-id> --cursor <call-index> --limit <1-100>` into a file under `$ROOM_THREAD_STORAGE`, then inspect that JSONL file with normal filesystem tools. Use each page record's `nextCursor` to continue.",
+        "After bb_workflow_run succeeds, emit its previewDirective once on its own line. Use `room-cli workflows status <run-id>` and `room-cli workflows history <run-id>` to inspect runs.",
     };
   });
 
-  room.events.on("thread.idle", ({ thread, lastAssistantText }) => {
-    service.onThreadIdle(thread.id, lastAssistantText, thread);
-  });
-  room.events.on("thread.failed", ({ thread, error }) => {
-    service.onThreadFailed(thread.id, error);
-  });
-  room.events.on("thread.deleted", ({ thread }) => {
-    service.onThreadDeleted(thread.id);
-  });
+  api.events.on("thread.idle", ({ thread, lastAssistantText }) => engine.onThreadIdle(thread.id, lastAssistantText ?? null));
+  api.events.on("thread.failed", ({ thread, error }) => engine.onThreadFailed(thread.id, error ?? "Worker thread failed"));
+  api.events.on("thread.deleted", ({ thread }) => engine.onThreadDeleted(thread.id));
 
-  room.background.service("workflow-worker", {
-    start(signal) {
-      return service.runWorker(signal);
-    },
+  api.background.service("workflow-worker", {
+    start: (signal) => engine.runWorkerLoop(signal),
   });
 }

@@ -3,6 +3,7 @@ import {
   execFile,
   spawn,
 } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,148 @@ const CLAUDE_NATIVE_RELEASES_URL =
 const CLAUDE_MINIMUM_SUPPORTED_VERSION = "2.1.280";
 const CLAUDE_RENEWS_MESSAGE =
   "Claude renews its sign-in on its next reply. Usage shows after that.";
+const CLAUDE_THROTTLED_MESSAGE =
+  "Anthropic temporarily throttled this usage check. This does not mean your Claude limit is exhausted. Try again later.";
+const USAGE_THROTTLE_MIN_MS = 15_000;
+const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
+const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
+
+const usageThrottleSchema = z.object({
+  tokenHash: z.string().min(1),
+  until: z.number().finite(),
+  streak: z.number().int().positive(),
+});
+type UsageThrottleState = z.infer<typeof usageThrottleSchema>;
+
+const cliVersionCacheSchema = z.object({
+  command: z.string().min(1),
+  mtimeMs: z.number().finite(),
+  version: z.string().min(1),
+});
+
+let cachedUserAgent: {
+  command: string;
+  mtimeMs: number | undefined;
+  value: string;
+} | null = null;
+
+function uidSuffix(): string {
+  const uid = process.getuid?.();
+  return uid === undefined ? "" : `-${uid}`;
+}
+
+function throttleFilePath(tokenHash: string): string {
+  return path.join(
+    os.tmpdir(),
+    `cloudroom-claude-usage-throttle${uidSuffix()}-${tokenHash.slice(0, 16)}.json`,
+  );
+}
+
+function cliVersionCachePath(): string {
+  return path.join(
+    os.tmpdir(),
+    `cloudroom-claude-cli-version${uidSuffix()}.json`,
+  );
+}
+
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+async function readUsageThrottle(
+  tokenHash: string,
+): Promise<UsageThrottleState | null> {
+  try {
+    const raw = await fs.readFile(throttleFilePath(tokenHash), "utf8");
+    const parsed = usageThrottleSchema.safeParse(JSON.parse(raw));
+    if (parsed.success && parsed.data.tokenHash === tokenHash) {
+      return parsed.data;
+    }
+  } catch {}
+  return null;
+}
+
+async function writeUsageThrottle(next: UsageThrottleState): Promise<void> {
+  const target = throttleFilePath(next.tokenHash);
+  const payload = JSON.stringify(next);
+  try {
+    if (typeof fs.rename === "function") {
+      const tmp = `${target}.${randomUUID()}.tmp`;
+      try {
+        await fs.writeFile?.(tmp, payload, { mode: 0o600 });
+        await fs.rename(tmp, target);
+      } catch {
+        await fs.unlink?.(tmp).catch(() => {});
+      }
+    } else {
+      await fs.writeFile?.(target, payload, { mode: 0o600 });
+    }
+  } catch {}
+}
+
+async function clearUsageThrottle(tokenHash: string): Promise<void> {
+  try {
+    await fs.unlink?.(throttleFilePath(tokenHash));
+  } catch {}
+}
+
+function formatClaudeUserAgent(version: string | null): string {
+  return `claude-cli/${version ?? CLAUDE_MINIMUM_SUPPORTED_VERSION} (external, cli)`;
+}
+
+async function claudeUserAgent(command: string): Promise<string> {
+  const mtimeMs = (await fs.stat?.(command).catch(() => null))?.mtimeMs;
+  if (
+    cachedUserAgent?.command === command &&
+    cachedUserAgent.mtimeMs === mtimeMs
+  ) {
+    return cachedUserAgent.value;
+  }
+  if (mtimeMs !== undefined) {
+    try {
+      const raw = await fs.readFile(cliVersionCachePath(), "utf8");
+      const parsed = cliVersionCacheSchema.safeParse(JSON.parse(raw));
+      if (
+        parsed.success &&
+        parsed.data.command === command &&
+        parsed.data.mtimeMs === mtimeMs
+      ) {
+        const value = formatClaudeUserAgent(parsed.data.version);
+        cachedUserAgent = { command, mtimeMs, value };
+        return value;
+      }
+    } catch {}
+  }
+  const version = await readCliVersion(command).catch(() => null);
+  const value = formatClaudeUserAgent(version);
+  if (version !== null) {
+    cachedUserAgent = { command, mtimeMs, value };
+    if (mtimeMs !== undefined) {
+      await fs
+        .writeFile?.(
+          cliVersionCachePath(),
+          JSON.stringify({ command, mtimeMs, version }),
+          { mode: 0o600 },
+        )
+        .catch(() => {});
+    }
+  }
+  return value;
+}
+
+function parseRetryAfterMs(
+  header: string | null | undefined,
+  now = Date.now(),
+): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds)
+    ? seconds * 1_000
+    : Date.parse(value) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.min(USAGE_THROTTLE_MAX_MS, Math.max(USAGE_THROTTLE_MIN_MS, ms));
+}
 // bin/claude.exe is Claude Code's own 500-byte placeholder until its
 // postinstall (install.cjs) puts the native binary there. npm 12 skips install
 // scripts it wasn't told to allow, so `npm install -g` can leave it (#1074).
@@ -781,7 +924,8 @@ function normalizeUsage(
 
 export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
   const command = claudeExecutable();
-  if ((await resolveClaudePath(command)) === null) {
+  const resolvedCommand = await resolveClaudePath(command);
+  if (resolvedCommand === null) {
     return { supported: true, usage: { status: "not_installed" } };
   }
   const [credentials, account] = await Promise.all([
@@ -805,7 +949,17 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
     usage: { status: "error", message: CLAUDE_RENEWS_MESSAGE, ...known },
   };
   if (login === "renewable") return renewing;
+  const throttled: ProviderUsageResult = {
+    supported: true,
+    usage: { status: "error", message: CLAUDE_THROTTLED_MESSAGE, ...known },
+  };
+  const tokenHash = hashToken(credentials.accessToken);
+  const currentThrottle = await readUsageThrottle(tokenHash);
+  if (currentThrottle !== null && Date.now() < currentThrottle.until) {
+    return throttled;
+  }
   try {
+    const userAgent = await claudeUserAgent(resolvedCommand);
     const response = await fetchWithProxyFallback((init) =>
       fetch(CLAUDE_USAGE_URL, {
         ...init,
@@ -814,7 +968,7 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
           Accept: "application/json",
           "Content-Type": "application/json",
           "anthropic-beta": "oauth-2025-04-20",
-          "User-Agent": "claude-code/2.1.0",
+          "User-Agent": userAgent,
         },
         signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
       }),
@@ -822,18 +976,33 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
     // Claude Code answers a 401 by renewing, so only a login it can't renew is expired.
     if (response.status === 401)
       return canRenew(credentials) ? renewing : expired;
+    if (response.status === 429) {
+      const streak = (currentThrottle?.streak ?? 0) + 1;
+      const retryAfterMs =
+        parseRetryAfterMs(response.headers?.get?.("retry-after")) ??
+        Math.min(
+          USAGE_THROTTLE_BASE_MS * 2 ** (streak - 1),
+          USAGE_THROTTLE_MAX_MS,
+        );
+      await writeUsageThrottle({
+        tokenHash,
+        until: Date.now() + retryAfterMs,
+        streak,
+      });
+      return throttled;
+    }
     if (!response.ok) {
       return {
         supported: true,
         usage: {
           status: "error",
-          message:
-            response.status === 429
-              ? "Anthropic temporarily throttled this usage check. This does not mean your Claude limit is exhausted. Try again later."
-              : `Claude usage request failed (HTTP ${response.status}).`,
+          message: `Claude usage request failed (HTTP ${response.status}).`,
           ...known,
         },
       };
+    }
+    if (currentThrottle !== null) {
+      await clearUsageThrottle(tokenHash);
     }
     return {
       supported: true,
@@ -861,4 +1030,7 @@ export const __testing = {
   claudeInstallation,
   claudeUpdatePlan,
   normalizeUsage,
+  resetUsageThrottle: (_clearDisk = true) => {
+    cachedUserAgent = null;
+  },
 };

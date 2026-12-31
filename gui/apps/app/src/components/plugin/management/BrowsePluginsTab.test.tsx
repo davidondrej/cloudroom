@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { MemoryRouter, useLocation } from "react-router";
 import type {
@@ -106,14 +112,12 @@ function renderBrowse({
   data,
   plugins = [],
   initialEntry = "/plugins",
-  selectedPluginId = null,
   onInstall = vi.fn(),
   onOpenPlugin = vi.fn(),
 }: {
   data: PluginCatalogSearchData;
   plugins?: InstalledPlugin[];
   initialEntry?: string;
-  selectedPluginId?: string | null;
   onInstall?: Mock<(initial: AddPluginInitial) => void>;
   onOpenPlugin?: Mock<(pluginId: string, trigger: HTMLButtonElement) => void>;
 }) {
@@ -123,7 +127,6 @@ function renderBrowse({
     <MemoryRouter initialEntries={[initialEntry]}>
       <BrowsePluginsTab
         actions={null}
-        selectedPluginId={selectedPluginId}
         onInstall={onInstall}
         onOpenPlugin={onOpenPlugin}
       />
@@ -217,11 +220,22 @@ describe("BrowsePluginsTab", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
       target: { value: "durable" },
     });
-    expect(screen.getByTestId("location-search").textContent).toBe(
-      "?query=durable",
-    );
     expect(screen.getByText("Memory")).toBeTruthy();
     expect(screen.queryByText("Security")).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?query=durable",
+      );
+    });
+
+    // A filter click before the search reaches the URL keeps both.
+    fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
+      target: { value: "secur" },
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Installed" }));
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?query=secur&view=installed",
+    );
   });
 
   it("uses the shared error state and retries the catalog", async () => {
@@ -247,7 +261,6 @@ describe("BrowsePluginsTab", () => {
       <MemoryRouter>
         <BrowsePluginsTab
           actions={null}
-          selectedPluginId={null}
           onInstall={() => undefined}
           onOpenPlugin={() => undefined}
         />
@@ -266,7 +279,6 @@ describe("BrowsePluginsTab", () => {
   it("installs from the row and opens details from anywhere on it", async () => {
     const { onInstall, onOpenPlugin } = renderBrowse({
       data: { entries: [MEMORY_ENTRY], collections: [] },
-      selectedPluginId: "memory",
     });
 
     fireEvent.click(
@@ -286,8 +298,12 @@ describe("BrowsePluginsTab", () => {
     expect(onOpenPlugin).not.toHaveBeenCalled();
 
     const open = screen.getByRole("button", { name: "Open Memory details" });
-    expect(open.getAttribute("aria-current")).toBe("true");
     fireEvent.click(screen.getByText("Durable memory for agents."));
-    expect(onOpenPlugin).toHaveBeenCalledWith("memory", open);
+    expect(onOpenPlugin).toHaveBeenCalledWith(
+      "memory",
+      open,
+      "bb-official",
+      "",
+    );
   });
 });

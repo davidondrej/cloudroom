@@ -66,3 +66,31 @@ vendor provenance and checksum where available, then use a disposable supported
 host for platform, version, auth and benign task canary checks. Keep the old
 known-good pin and rollback path until a reviewed rollout has been verified.
 Do not use this audit to feed the existing opt-in host provider auto-installer.
+
+## Cloudroom sync preflight
+
+Fetch the two refs in an isolated checkout, then run:
+
+```sh
+git fetch --no-tags origin main
+git fetch --no-tags upstream main
+node gui/apps/cli/scripts/repository-upstream-preflight.mjs origin/main upstream/main
+```
+
+Use the existing integration PR from #147. The command reports pinned commit
+IDs, divergence, conflicts, overlapping paths, and bapX surfaces touched by
+upstream. It does not fetch refs, switch branches, edit the working tree,
+update refs, or push. Git can write temporary merge objects and may hydrate
+missing blobs in a partial clone. Exit 0 means Git
+could merge the trees, 1 means conflicts, and 2 means the check could not run.
+Clean text merges are not approval: check touched bapX surfaces, especially
+report routing, consent, account boundaries, package identity and deploy inputs.
+
+On a busy sync, reconcile current Agency main into the reviewed candidate
+first. Take upstream release commits in order, with focused regression tests
+at each stage, and keep genuine merge ancestry rather than squashing the
+integration. Preserve bapX-specific implementation behind small explicit
+interfaces; never use a blanket ours/theirs driver. Record each intentionally
+deferred upstream change and its later acceptance test. Resolve GitHub
+reporting changes as one coherent UI, RPC and test set rather than accepting
+individual conflicting files blindly.

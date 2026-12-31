@@ -18,8 +18,11 @@ VM credentials without stopping remote agents or erasing local history.
 The SDK equivalents are `sdk.cloudroom.signIn`, `.status`, `.cancel`, and `.logout`.
 `room-cli cloud env list|set|unset`, `cloud repo add|remove`, and `cloud setup set`
 manage the API keys, repos, and setup script every new cloud sandbox gets; values
-come from stdin. `room-cli cloud auto-delete [days|never]` shows or sets how long
-unused cloud threads are kept.
+come from stdin. `room-cli cloud commit-email [email|private]` shows or sets the email
+cloud agents commit with; `private` is the GitHub account's private address, the default.
+`room-cli cloud auto-delete [days|never]` shows or sets how long
+unused cloud threads are kept. `room-cli cloud thread-access [off|read|full]` shows or
+sets whether Cloud agents may read or message the user's other threads.
 Existing cloud threads keep their account, core URL, and project bindings.
 Every computer signed in to the same Cloudroom account shows its Cloud threads: they
 follow the website's list, open in a project with the same ID, GitHub repo, or name,
@@ -91,6 +94,7 @@ room-cli machine reconcile <id-or-name> Reconcile compute with core’s recorded
 room-cli machine suspend <id-or-name> Suspend a provider-managed machine
 room-cli machine resume <id-or-name> Resume a machine (already active is a no-op)
 room-cli machine retry-cleanup <id-or-name> Retry failed teardown now
+room-cli machine forget <id-or-name> [--yes] Remove an offline machine whose cleanup failed; its files stay on it
 room-cli machine remove <id-or-name> [--yes] Revoke and remove a machine
 room-cli machine provider-cli status <machine>
 room-cli machine provider-cli install <machine> <provider-id>

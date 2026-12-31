@@ -19,6 +19,8 @@ export type CloudroomThreadStatus = { model: string; reasoning: string; error?: 
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };
+/** `room-cli usage`'s website answer (web/lib/data.ts usageAnswer). Null plan: billing is off; null credits: still counting. */
+export type CloudroomUsage = { plan: string | null; credits?: number | null; credits_limit?: number; extra_credits?: number; text?: string; history?: unknown };
 
 export interface CloudroomStatus {
   storage?: CloudroomStorage | null;
@@ -63,7 +65,7 @@ export interface CloudroomStatus {
   plan?: string | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
-  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
+  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
    *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
@@ -110,7 +112,7 @@ export interface CloudroomGithubAccount {
 export interface CloudEnvironment {
   variables: { name: string; hint: string }[];
   setup: string;
-  /** `owner/name` GitHub repos every sandbox clones into /repos/<name>. */
+  /** `owner/name` GitHub repos every sandbox clones into /repos/<owner>/<name>. */
   repos: string[];
   /** MCP servers copied from this Mac into every sandbox, by name. */
   mcp: string[];
@@ -128,6 +130,8 @@ export interface CloudEnvironment {
   login?: string;
   /** How many Cloud loops picked each API key (ADR 0342); keys no loop picked are missing. */
   loops?: Record<string, number>;
+  /** The email cloud agents commit with; empty means the GitHub account's private noreply address. */
+  commitEmail: string;
 }
 
 /** A repo that is not a Cloudroom project yet: a Git folder on this Mac, or a GitHub repo. */
@@ -142,6 +146,7 @@ export type CloudEnvironmentChange =
   | { action: "set"; variables: Record<string, string> }
   | { action: "remove"; name: string }
   | { action: "setup"; setup: string }
+  | { action: "commitEmail"; email: string }
   | { action: "addRepo"; repo: string }
   | { action: "removeRepo"; repo: string }
   | { action: "githubRepos" };
@@ -150,6 +155,8 @@ export type AutoDeleteDays = 30 | 90 | 180 | 365 | null;
 export type AutoDeleteLimit = { name: string; days: number; label: string };
 /** The setting, the days unused threads really stay, the plan limit that caps them, and the plan that allows longer. Null from older websites. */
 export type AutoDeleteSetting = { days: AutoDeleteDays; kept: number | null; plan: AutoDeleteLimit | null; upgrade: AutoDeleteLimit | null };
+/** What Cloud agents may do with the user's other threads, outside their own thread tree (ADR 0286). */
+export type ThreadAccessLevel = "off" | "read" | "full";
 
 /** The user's own VPS for Cloud threads (ADR 0319). `health` is live, null while the VPS is offline; `busy` names what
  *  is over its limit, when new threads would go to Cloud instead. `critical`: memory or disk so full that its threads
@@ -256,13 +263,13 @@ export type CloudAutomationResponse = { automations?: CloudAutomation[]; automat
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };
 
-/** A skill on this Mac. `cloud` means every new cloud thread gets it. */
+/** A skill on this Mac. `cloud` is the stored selection, not evidence that it was copied. */
 export interface CloudSkill {
   name: string;
   description: string;
   cloud: boolean;
 }
-/** `auto`: skills added to this Mac later go to the cloud too. `issue`: why the last upload failed.
+/** `auto`: new local skills are selected automatically. `issue`: why the last upload failed.
  *  `leftOut`: dependency and cache folders the last good upload left out, as `skill/folder`. `copiedAt`: when it happened (ms). */
 export interface CloudSkills {
   auto: boolean;
@@ -271,6 +278,10 @@ export interface CloudSkills {
   /** Missing from older servers' answers. */
   leftOut?: string[];
   copiedAt?: number | null;
+  /** This server saves choices locally only. An older server may automatically copy data. */
+  localOnly?: true;
+  /** True in dev builds signed into production cloudroom.dev, where skill sync is turned off. */
+  devBlocked?: boolean;
 }
 export type CloudSkillsChange = { names: string[]; cloud: boolean } | { auto: boolean };
 /** An MCP server on this Mac (Claude Code or Codex). `macOnly`: it runs a program or uses a path only this Mac has.
@@ -392,13 +403,15 @@ export interface CloudroomArea {
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
   inference(): Promise<unknown>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
+  threadAccess(signal?: AbortSignal): Promise<{ level: ThreadAccessLevel }>;
+  setThreadAccess(level: ThreadAccessLevel): Promise<{ level: ThreadAccessLevel }>;
   /** Names of API keys and tokens set in this Mac's login shell, never their values. */
   macVariables(signal?: AbortSignal): Promise<{ names: string[] }>;
   /** Copies the named variables from this Mac's login shell into the Cloud environment. */
   importMacVariables(names: string[], revision?: string): Promise<CloudEnvironment>;
   /** This Mac's skills and which of them new cloud threads get. */
   cloudSkills(signal?: AbortSignal): Promise<CloudSkills>;
-  /** Adds or removes skills, or sets whether new skills go to the cloud. Uploads in the background. */
+  /** Saves skill selections or whether to select new skills automatically. Current servers do not upload. */
   setCloudSkills(change: CloudSkillsChange): Promise<CloudSkills>;
   /** CLIs on this Mac that the setup script can install in every cloud sandbox. */
   macClis(signal?: AbortSignal): Promise<{ clis: MacCli[] }>;
@@ -417,6 +430,8 @@ export interface CloudroomArea {
    *  say why its start or messages aren't going through yet (older apps send neither); `waiting` is the website's
    *  words while its sandbox's server restarts or is full. */
   threadStatus(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadStatus | null>;
+  /** `room-cli usage`: the account's Cloud Credits and, with a view (days, threads, or a thread ID), the last 7 days' `text`. */
+  usage(view?: string): Promise<CloudroomUsage>;
   /** One website read per thread a minute at most (the app server caches it). */
   threadCredits(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadCredits>;
   retryStart(threadId: string): Promise<void>;
@@ -572,10 +587,13 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     gpu: (input) => transport.readJson(request("/gpu", input)),
     inference: () => transport.readJson(request("/inference", {})),
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
+    threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,
+    setThreadAccess: (level) => transport.readJson(request("/thread-access", { level })) as Promise<{ level: ThreadAccessLevel }>,
     macVariables: (signal) => transport.readJson(request("/environment/mac", undefined, signal)) as Promise<{ names: string[] }>,
     importMacVariables: (names, revision) => environment("/environment/mac", { names }, undefined, revision),
     cloudSkills: (signal) => transport.readJson(request("/skills", undefined, signal)) as Promise<CloudSkills>,
-    setCloudSkills: (change) => transport.readJson(request("/skills", change)) as Promise<CloudSkills>,
+    // Older servers reject the extra field instead of triggering a copy if a stale view tries to save.
+    setCloudSkills: (change) => transport.readJson(request("/skills", { ...change, localOnly: true })) as Promise<CloudSkills>,
     macClis: (signal) => transport.readJson(request("/clis", undefined, signal)) as Promise<{ clis: MacCli[] }>,
     macMcpServers: (signal) => transport.readJson(request("/mcp", undefined, signal)) as Promise<{ servers: MacMcpServer[] }>,
     setCloudMcp: (change) => transport.readJson(request("/mcp", change)) as Promise<CloudEnvironment>,
@@ -583,6 +601,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     runOnVm: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/vm/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }>,
     logout: () => transport.readVoid(request("/logout", {})),
     threadStatus: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal })) as Promise<CloudroomThreadStatus | null>,
+    usage: (view) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/account/usage${view ? `?view=${encodeURIComponent(view)}` : ""}`)) as Promise<CloudroomUsage>,
     threadCredits: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/credits`, { signal })) as Promise<CloudroomThreadCredits>,
     threadWorkspace: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/workspace`, { signal })) as Promise<CloudroomThreadWorkspace | null>,
     teleport: (threadId, action = "start", choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...choice }) })) as Promise<TeleportProgress>,

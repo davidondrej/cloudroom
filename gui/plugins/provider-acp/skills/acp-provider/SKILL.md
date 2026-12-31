@@ -23,6 +23,6 @@ ACP agents may reject unlisted model IDs. OpenCode requires models in its own
 configuration; Cloudroom discovers them there. OpenCode agents are session modes, not
 models selectable through Cloudroom's model field.
 
-OpenCode ACP supports the core `room-cli thread compact` command; Cursor ACP does not
+OpenCode and Antigravity ACP support the core `room-cli thread compact` command; Cursor ACP does not
 expose compatible compaction. Check the actual agent's capabilities before
 attempting provider-specific recovery.

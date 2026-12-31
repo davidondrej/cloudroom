@@ -211,6 +211,9 @@ processes keep their current environment.
   app. The same page reports Private Core readiness separately; it does not
   activate bapX Agent Cloud, which is coming soon. For a private Core,
   install your tools and configure its agent environment on your own host.
+  Legacy Cloudroom skill selections are saved on this computer only. Both
+  background copying and copying after a settings change are paused; native
+  skills and the separate Private Core sync below are unchanged.
 - Phone access while your Mac is off.
 - One isolated sandbox per thread. Here, every thread shares one machine, so use it for one trusted user.
 

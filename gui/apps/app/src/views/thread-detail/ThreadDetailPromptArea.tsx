@@ -108,6 +108,7 @@ import {
 import { CLOUD_PRIMARY_LABEL } from "@/lib/bapx/environment-label";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
 import { useCloudThreadWake } from "@/hooks/useCloudThreadWake";
+import { useOptionalPaneContext } from "./PaneContext";
 import { useLatestRef } from "@/hooks/useLatestRef";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
@@ -395,7 +396,7 @@ async function runWhileFollowUpShortcutSending(
 }
 
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
-import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, cloudroomRequestId, cloudroomRequestEntry, clearCloudroomRequestId, cloudReasoningLevels, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness } from "@/hooks/queries/cloudroom-queries";
+import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, createCloudroomRequestId, clearCloudroomRequestId, cloudReasoningLevels, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness } from "@/hooks/queries/cloudroom-queries";
 import { reasoningLevelSchema, reconcileReasoningLevel } from "@cloudroom/domain";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 import { useCopyCommand } from "@/hooks/useCopyCommand";
@@ -445,6 +446,7 @@ export function ThreadDetailPromptArea({
   composerFocusRequestNonce,
   thread,
 }: ThreadDetailPromptAreaProps) {
+  const isPaneVisible = !(useOptionalPaneContext()?.isHidden ?? false);
   const isCloud = thread.executionTarget === "cloud";
   // Background commands show as bubbles in the chat; this card keeps only background agents.
   const backgroundAgents = useMemo(
@@ -458,7 +460,7 @@ export function ThreadDetailPromptArea({
   const transferredChild = Boolean(thread.teleport?.phase === "complete" && thread.teleport.owner !== thread.id);
   const remoteMac = viewingOtherMac();
   const macLostAt = useSyncExternalStore(onMacConnectionChange, otherMacLostAt, () => null);
-  const cloudState = useCloudroomThread(thread.id, isCloud);
+  const cloudState = useCloudroomThread(thread.id, isCloud && isPaneVisible);
   const onVps = isCloud && cloudState.data?.vps === true;
   const cloudPlace = onVps ? "VPS" : CLOUD_PRIMARY_LABEL;
   const teleport = useTeleportThread(thread.id);
@@ -477,7 +479,7 @@ export function ThreadDetailPromptArea({
   useEffect(() => { if (teleport.error) openTeleportLogin(teleport.error, thread.providerId); }, [teleport.error, thread.providerId]);
   const cloudWorkspace = useCloudroomThreadWorkspace(
     thread.id,
-    isCloud && Boolean(cloudState.data?.sessionId),
+    isCloud && isPaneVisible && Boolean(cloudState.data?.sessionId),
   );
   const cloudCheckout = useMemo(() => {
     // Hide the chip until the branch is known; after a failed refresh keep the last one, marked stale.
@@ -509,10 +511,14 @@ export function ThreadDetailPromptArea({
   });
   // The model or agent being switched to: shown and sent at once while the switch finishes in the background.
   // Read from the shared mutation cache, so a reopened thread still sees a switch started before.
-  const pendingSwitch = useMutationState({
+  const pendingSwitchEntry = useMutationState({
     filters: { mutationKey: ["thread-update", thread.id], exact: true, status: "pending" },
-    select: (mutation) => mutation.state.variables as UpdateThreadRequest | undefined,
-  }).filter((variables) => typeof variables?.model === "string").at(-1);
+    select: (mutation) => ({
+      variables: mutation.state.variables as UpdateThreadRequest | undefined,
+      submittedAt: mutation.state.submittedAt,
+    }),
+  }).filter((entry) => typeof entry.variables?.model === "string").at(-1);
+  const pendingSwitch = pendingSwitchEntry?.variables;
   const saveReasoning = useUpdateThread({
     threadId: thread.id,
     errorMessage: "Failed to save thread execution settings.",
@@ -520,7 +526,15 @@ export function ThreadDetailPromptArea({
   });
   const isExecutionUpdatePending =
     useIsMutating({ mutationKey: ["thread-update", thread.id] }) > 0;
-  const cloudReasoning = pendingSwitch?.reasoningLevel ?? (setCloudReasoning.isPending ? setCloudReasoning.variables : undefined) ?? cloudState.data?.reasoning ?? "medium";
+  const isHarnessSwitchPending =
+    pendingSwitch?.providerId !== undefined &&
+    pendingSwitch.providerId !== thread.providerId;
+  const pendingCloudReasoning = setCloudReasoning.isPending ? setCloudReasoning.variables : undefined;
+  const cloudReasoning =
+    pendingCloudReasoning !== undefined &&
+    (setCloudReasoning.submittedAt ?? 0) >= (pendingSwitchEntry?.submittedAt ?? 0)
+      ? pendingCloudReasoning
+      : (pendingSwitch?.reasoningLevel ?? pendingCloudReasoning ?? cloudState.data?.reasoning ?? "medium");
   const cloudModel = pendingSwitch?.model ?? cloudState.data?.model;
   const retryCloudStart = useRetryCloudStart(thread.id);
   const defaultExecutionOptionsQuery = useThreadDefaultExecutionOptions(
@@ -926,6 +940,8 @@ export function ThreadDetailPromptArea({
     sendMessage.isPending ||
     createQueuedMessage.isPending ||
     isFollowUpShortcutSending;
+  // Sends clear the draft synchronously and serialize per thread, so waiting on a switch never locks the composer.
+  const isComposerSubmitting = moving || isFollowUpShortcutSending;
   const handleStopThread = useCallback(() => {
     stopThread.mutate(thread.id);
   }, [stopThread, thread.id]);
@@ -1004,7 +1020,7 @@ export function ThreadDetailPromptArea({
   const hasPromptDraftInput = currentPromptDraftInput.length > 0;
   const canSubmitModifierShortcut = canSubmitFollowUpShortcut({
     hasPromptDraftInput,
-    isFollowUpSubmitting,
+    isFollowUpSubmitting: isComposerSubmitting,
     isQueueMutationPending,
     queuedMessageCount: queuedMessages.length,
     runtimeDisplayStatus,
@@ -1097,22 +1113,27 @@ export function ThreadDetailPromptArea({
       mode: steer && thread.status === "active" ? "steer-if-active" as const : "queue-if-active" as const,
     };
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
-    let pinned: ReturnType<typeof cloudroomRequestEntry>;
+    draftEdits.commit();
+    let pinned: { key: string; value: string } | undefined;
+    let releaseRequestId: (() => void) | undefined;
     try {
-      const requestId = await cloudroomRequestId(thread.id, request);
-      pinned = cloudroomRequestEntry(thread.id);
+      const { requestId, entry, release } = await createCloudroomRequestId(thread.id, request);
+      pinned = entry;
+      releaseRequestId = release;
       await sendMessage.mutateAsync({
         ...request, requestId,
         ...(remoteMac && canRecoverCloudSend(submittedInput) ? { recoverCloudDelivery: true } : {}),
       });
       clearCloudroomRequestId(thread.id, requestId);
-      draftEdits.commit();
       return true;
     } catch (error) {
+      draftEdits.rollback();
       // Unless surely refused, it waits as a failed message that keeps its request ID: never resent on its own.
       promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error), request: pinned });
       showMutationErrorToast({ error, fallbackMessage: "Cloud message was not confirmed", lifecycleOperation: "send_message" });
       return false;
+    } finally {
+      releaseRequestId?.();
     }
   }, [remoteMac, cloudFastSupported, cloudModel, cloudReasoning, movingToLocal, promptDraft, sendMessage, serviceTier, thread.id, thread.status]);
 
@@ -1134,6 +1155,7 @@ export function ThreadDetailPromptArea({
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
 
+    let committedDraftEdits = false;
     try {
       if (isQueuingMessage) {
         const request = buildCreateQueuedFollowUpRequest({
@@ -1142,8 +1164,9 @@ export function ThreadDetailPromptArea({
           execution: followUpExecutionSelection,
         });
         if (request) {
-          await createQueuedMessage.mutateAsync(request);
           draftEdits.commit();
+          committedDraftEdits = true;
+          await createQueuedMessage.mutateAsync(request);
         }
       } else {
         const request = buildAutoFollowUpRequest({
@@ -1152,12 +1175,14 @@ export function ThreadDetailPromptArea({
           execution: followUpExecutionSelection,
         });
         if (request) {
-          await sendMessage.mutateAsync(request);
           draftEdits.commit();
+          committedDraftEdits = true;
+          await sendMessage.mutateAsync(request);
         }
       }
       return true;
     } catch (nextError) {
+      if (committedDraftEdits) draftEdits.rollback();
       promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(nextError) });
       showMutationErrorToast({
         error: nextError,
@@ -1277,11 +1302,12 @@ export function ThreadDetailPromptArea({
     });
     if (!request) return;
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
+    draftEdits.commit();
     dismissBottomAttachmentFailures();
     try {
       await createQueuedMessage.mutateAsync({ ...request, hardQueue: true });
-      draftEdits.commit();
     } catch (nextError) {
+      draftEdits.rollback();
       promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(nextError) });
       showMutationErrorToast({
         error: nextError,
@@ -1324,6 +1350,7 @@ export function ThreadDetailPromptArea({
       }
       const clearedSubmittedDraft =
         promptDraft.clearIfCurrentMatches(submittedDraft);
+      draftEdits.commit();
       dismissBottomAttachmentFailures();
       try {
         await sendMessage.mutateAsync({
@@ -1333,8 +1360,8 @@ export function ThreadDetailPromptArea({
             : { sendAt: submitOptions.sendAt }),
           ...(pluginSubmission === undefined ? {} : { pluginSubmission }),
         });
-        draftEdits.commit();
       } catch (scheduleError) {
+        draftEdits.rollback();
         if (clearedSubmittedDraft) {
           promptDraft.restoreFailedSend(submittedDraft, { cleared: true, refused: isDefiniteRejection(scheduleError) });
         }
@@ -1366,9 +1393,7 @@ export function ThreadDetailPromptArea({
       return;
     }
     if (isCloud && currentPromptDraftInput.length > 0) {
-      await runWhileFollowUpShortcutSending(setIsFollowUpShortcutSending, async () => {
-        await sendCloudDraft(true);
-      });
+      await sendCloudDraft(true);
       return;
     }
 
@@ -1387,14 +1412,15 @@ export function ThreadDetailPromptArea({
 
     if (shortcutRequest.kind === "draft") {
       const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
+      draftEdits.commit();
       dismissBottomAttachmentFailures();
       await runWhileFollowUpShortcutSending(
         setIsFollowUpShortcutSending,
         async () => {
           try {
             await sendMessage.mutateAsync(shortcutRequest.request);
-            draftEdits.commit();
           } catch (nextError) {
+            draftEdits.rollback();
             promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(nextError) });
             showMutationErrorToast({
               error: nextError,
@@ -1512,7 +1538,7 @@ export function ThreadDetailPromptArea({
   const handleInlineComposerSubmit = useCallback(() => {
     void handleSaveInlineQueuedMessage();
   }, [handleSaveInlineQueuedMessage]);
-  const wakeCloudThread = useCloudThreadWake(thread.id, isCloud, Boolean(cloudState.data?.waiting));
+  const wakeCloudThread = useCloudThreadWake(thread.id, isCloud && isPaneVisible, Boolean(cloudState.data?.waiting));
   const setBottomComposerText = promptDraft.setTextAndMentions;
   const handleBottomComposerMessageChange = useCallback<FollowUpComposerProps["onChangeMessage"]>(
     (text, mentions) => {
@@ -1524,7 +1550,8 @@ export function ThreadDetailPromptArea({
 
   const promptSuggestion = usePromptSuggestion(
     thread.id,
-    runtimeDisplayStatus === "idle" &&
+    isPaneVisible &&
+      runtimeDisplayStatus === "idle" &&
       !isStopRequested &&
       currentPromptDraft.text.trim() === "",
     thread.updatedAt,
@@ -1550,7 +1577,7 @@ export function ThreadDetailPromptArea({
         onSelectEntry: promptDraft.setDraft,
         resetKey: thread.id,
       },
-      isFollowUpSubmitting: isFollowUpSubmitting || moving,
+      isFollowUpSubmitting: isComposerSubmitting,
       message: currentPromptDraft.text,
       mentionRanges: currentPromptDraft.mentions,
       onChangeMessage: handleBottomComposerMessageChange,
@@ -1579,7 +1606,7 @@ export function ThreadDetailPromptArea({
       handleBottomComposerMessageChange,
       handleBottomComposerModifierSubmit,
       handleBottomComposerSubmit,
-      isFollowUpSubmitting,
+      isComposerSubmitting,
       moving,
       promptHistoryDrafts,
       promptPlaceholder,
@@ -1689,7 +1716,7 @@ export function ThreadDetailPromptArea({
   ]);
   const bottomExecutionConfig = useMemo(
     () => ({
-      disabled: isExecutionUpdatePending,
+      disabled: isHarnessSwitchPending,
       providerRouting:
         thread.environmentId === null
           ? executionOptionsRouting
@@ -1742,7 +1769,7 @@ export function ThreadDetailPromptArea({
       providerOptions,
       followUpReasoningLevel,
       reasoningOptions,
-      isExecutionUpdatePending,
+      isHarnessSwitchPending,
       handleReasoningChange,
       pendingSwitch?.providerId,
       selectedModel,
@@ -2280,8 +2307,6 @@ export function ThreadDetailPromptArea({
             sendDisabled={
               submitMode.kind === "blocked" ||
               runtimeDisplayStatus === "waiting-for-host" ||
-              isFollowUpSubmitting ||
-              isExecutionUpdatePending ||
               isQueueMutationPending ||
               moving
             }
@@ -2310,8 +2335,6 @@ export function ThreadDetailPromptArea({
       handleToggleBannerSection,
       handleUnarchiveCurrentThread,
       environmentGoneStatus,
-      isFollowUpSubmitting,
-      isExecutionUpdatePending,
       isUnarchiveCurrentThreadPending,
       isQueueMutationPending,
       moving,
@@ -2357,10 +2380,13 @@ export function ThreadDetailPromptArea({
       />
     );
   }, [activePendingInteraction, shouldHideComposer, thread.id]);
-  // A chat-card request (a GPU) shows at the end of the chat (ThreadDetailView) and leaves the composer in place.
+  // A chat-card request (GPU, browser control setup) shows at the end of the chat (ThreadDetailView) and leaves the composer in place.
   const pendingInteractionInChat =
     activePendingInteraction?.origin?.kind === "plugin" &&
-    isChatCardPluginInteraction(activePendingInteraction.origin.pluginId);
+    isChatCardPluginInteraction(
+      activePendingInteraction.origin.pluginId,
+      activePendingInteraction.origin.rendererId,
+    );
   const pendingInteractionStack = useMemo(
     () => (
       <>

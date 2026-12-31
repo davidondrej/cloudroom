@@ -1018,7 +1018,7 @@ the server, so no client older than this field is served.
 **Kept experimental (2026-08-22).** a sunset member: its only consumer is the ACP plugin's reader of the deprecated `customAcpAgents` array, and it is deleted with that window (`LEGACY_CUSTOM_AGENTS_REMOVED_IN`). A bare data-directory path does not stabilize.
 
 **What it does.** The server's data directory — the one holding `config.json`,
-`bb.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
+`cloudroom.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
 server derives its data dir from its repo root and instance id
 (`~/.bb-dev/<instance>`), so the ACP plugin's own `~/.bb` fallback made a dev
 server read the production `config.json` while the server read another one.
@@ -1161,8 +1161,8 @@ dist-tag and `doctor` parsing) beside them.
 2. **`compareVersions` uses `semver` precedence.** Numeric prerelease
    identifiers compare numerically, text identifiers use ASCII order, and
    build metadata does not affect precedence. Invalid inputs throw
-   `TypeError`. The comparison subpath is bundled into the SDK and plugins;
-   no consumer dependency is required. Confirm the throwing contract before
+   `TypeError`. Our semver port (`@cloudroom/domain/semver`) is bundled into
+   the SDK and plugins; no consumer dependency is required. Confirm the throwing contract before
    stabilization.
 3. **The npm helpers assume a global install.** `probeNpmGlobalPackage` and
    `npmGlobalInstallSource` model one layout (npm's global prefix); pnpm,
@@ -3058,8 +3058,8 @@ default. Explicit branch inputs still pass to the concrete provider.
 ## Experimental host SDK machine operations
 
 New host methods are experimental_create, experimental_getEnrollmentCommand,
-experimental_listProviders, experimental_suspend, experimental_resume and
-experimental_retryCleanup. There are no unprefixed aliases. Creation returns a
+experimental_listProviders, experimental_suspend, experimental_resume,
+experimental_retryCleanup and experimental_forget. There are no unprefixed aliases. Creation returns a
 reserved host immediately when `wait: false`; otherwise it polls that host until
 active. The enrollment-command method exists for the manual setup UI and CLI and
 returns a credential only while that host is creating.

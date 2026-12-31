@@ -1,13 +1,28 @@
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import Database from "better-sqlite3";
+import { execFile } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   createConnection,
+  migrateLegacyDatabaseFile,
   SQLITE_BUSY_TIMEOUT_MS,
   SQLITE_CACHE_SIZE_KIB,
   SQLITE_MMAP_SIZE_BYTES,
+  type LegacyDatabaseMigrationLogger,
   type SlowDbQueryLogger,
   type SlowDbQueryLogFields,
 } from "../src/connection.js";
@@ -183,4 +198,291 @@ describe("createConnection", () => {
       }
     },
   );
+});
+
+class CapturingMigrationLogger implements LegacyDatabaseMigrationLogger {
+  readonly infos: string[] = [];
+  readonly warns: string[] = [];
+
+  info(_fields: Record<string, unknown>, message: string): void {
+    this.infos.push(message);
+  }
+
+  warn(_fields: Record<string, unknown>, message: string): void {
+    this.warns.push(message);
+  }
+}
+
+describe("migrateLegacyDatabaseFile", () => {
+  it("checkpoints unmerged WAL frames and atomically renames bb.db to cloudroom.db", () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-dst-"));
+    const sourceDbPath = join(sourceDir, "bb.db");
+    const legacyPath = join(targetDir, "bb.db");
+    const targetPath = join(targetDir, "cloudroom.db");
+    const logger = new CapturingMigrationLogger();
+
+    try {
+      const source = new Database(sourceDbPath);
+      try {
+        source.pragma("journal_mode = WAL");
+        source.pragma("wal_autocheckpoint = 0");
+        source.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+        source.exec("INSERT INTO items (id, name) VALUES (1, 'from-wal')");
+        // Copy while uncheckpointed frames sit only in bb.db-wal (crash snapshot).
+        for (const suffix of ["", "-wal", "-shm"]) {
+          if (existsSync(`${sourceDbPath}${suffix}`)) {
+            copyFileSync(`${sourceDbPath}${suffix}`, `${legacyPath}${suffix}`);
+          }
+        }
+      } finally {
+        source.close();
+      }
+
+      expect(statSync(`${legacyPath}-wal`).size).toBeGreaterThan(0);
+
+      const resolved = migrateLegacyDatabaseFile({
+        legacyPath,
+        logger,
+        targetPath,
+      });
+
+      expect(resolved).toBe(targetPath);
+      expect(existsSync(targetPath)).toBe(true);
+      expect(existsSync(legacyPath)).toBe(false);
+      expect(existsSync(`${legacyPath}-wal`)).toBe(false);
+      expect(existsSync(`${legacyPath}-shm`)).toBe(false);
+      expect(logger.warns).toHaveLength(0);
+
+      const migrated = createConnection(targetPath);
+      try {
+        const rows = migrated.$client
+          .prepare("SELECT id, name FROM items")
+          .all() as Array<{ id: number; name: string }>;
+        expect(rows).toEqual([{ id: 1, name: "from-wal" }]);
+      } finally {
+        migrated.$client.close();
+      }
+    } finally {
+      rmSync(sourceDir, { force: true, recursive: true });
+      rmSync(targetDir, { force: true, recursive: true });
+    }
+  });
+
+  it("defers rename when an external connection holds bb.db open, then migrates once released", () => {
+    const directory = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-lock-"));
+    const legacyPath = join(directory, "bb.db");
+    const targetPath = join(directory, "cloudroom.db");
+    const logger = new CapturingMigrationLogger();
+
+    try {
+      const writer = new Database(legacyPath);
+      writer.pragma("journal_mode = WAL");
+      writer.pragma("wal_autocheckpoint = 0");
+      writer.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+      writer.exec("INSERT INTO items (id, name) VALUES (1, 'locked-row')");
+
+      const reader = new Database(legacyPath);
+      reader.exec("BEGIN");
+      reader.prepare("SELECT * FROM items").all();
+      writer.close();
+
+      try {
+        const deferred = migrateLegacyDatabaseFile({
+          legacyPath,
+          logger,
+          targetPath,
+        });
+        expect(deferred).toBe(legacyPath);
+        expect(existsSync(targetPath)).toBe(false);
+        expect(existsSync(legacyPath)).toBe(true);
+        expect(logger.warns.length).toBeGreaterThan(0);
+      } finally {
+        reader.exec("COMMIT");
+        reader.close();
+      }
+
+      const migratedPath = migrateLegacyDatabaseFile({
+        legacyPath,
+        logger,
+        targetPath,
+      });
+      expect(migratedPath).toBe(targetPath);
+      expect(existsSync(targetPath)).toBe(true);
+      expect(existsSync(legacyPath)).toBe(false);
+
+      const migrated = createConnection(targetPath);
+      try {
+        const rows = migrated.$client
+          .prepare("SELECT id, name FROM items")
+          .all() as Array<{ id: number; name: string }>;
+        expect(rows).toEqual([{ id: 1, name: "locked-row" }]);
+      } finally {
+        migrated.$client.close();
+      }
+    } finally {
+      rmSync(directory, { force: true, recursive: true });
+    }
+  });
+
+  it("never overwrites an existing cloudroom.db when a leftover bb.db is also present", () => {
+    const directory = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-both-"));
+    const legacyPath = join(directory, "bb.db");
+    const targetPath = join(directory, "cloudroom.db");
+    const logger = new CapturingMigrationLogger();
+
+    try {
+      const legacy = new Database(legacyPath);
+      legacy.exec("CREATE TABLE marker (source TEXT)");
+      legacy.exec("INSERT INTO marker (source) VALUES ('legacy')");
+      legacy.close();
+
+      const target = new Database(targetPath);
+      target.exec("CREATE TABLE marker (source TEXT)");
+      target.exec("INSERT INTO marker (source) VALUES ('target')");
+      target.close();
+
+      const resolved = migrateLegacyDatabaseFile({
+        legacyPath,
+        logger,
+        targetPath,
+      });
+
+      expect(resolved).toBe(targetPath);
+      expect(logger.warns).toHaveLength(1);
+
+      const reopened = createConnection(targetPath);
+      try {
+        const row = reopened.$client
+          .prepare("SELECT source FROM marker")
+          .get() as { source: string };
+        expect(row.source).toBe("target");
+      } finally {
+        reopened.$client.close();
+      }
+    } finally {
+      rmSync(directory, { force: true, recursive: true });
+    }
+  });
+
+  it("replaces a 0-byte cloudroom.db placeholder with legacy bb.db", () => {
+    const directory = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-empty-"));
+    const legacyPath = join(directory, "bb.db");
+    const targetPath = join(directory, "cloudroom.db");
+    const logger = new CapturingMigrationLogger();
+
+    try {
+      const legacy = new Database(legacyPath);
+      legacy.pragma("journal_mode = WAL");
+      legacy.exec("CREATE TABLE items (name TEXT)");
+      legacy.exec("INSERT INTO items (name) VALUES ('real-data')");
+      legacy.close();
+      writeFileSync(targetPath, "");
+
+      const resolved = migrateLegacyDatabaseFile({
+        legacyPath,
+        logger,
+        targetPath,
+      });
+
+      expect(resolved).toBe(targetPath);
+      expect(existsSync(legacyPath)).toBe(false);
+
+      const migrated = createConnection(targetPath);
+      try {
+        const row = migrated.$client
+          .prepare("SELECT name FROM items")
+          .get() as { name: string };
+        expect(row.name).toBe("real-data");
+      } finally {
+        migrated.$client.close();
+      }
+    } finally {
+      rmSync(directory, { force: true, recursive: true });
+    }
+  });
+
+  it("handles concurrent startups without overwriting cloudroom.db or recreating bb.db", async () => {
+    const execFileAsync = promisify(execFile);
+    const rootDir = mkdtempSync(join(tmpdir(), "cloudroom-db-mig-race-"));
+    const connectionModulePath = fileURLToPath(
+      new URL("../src/connection.ts", import.meta.url),
+    );
+    const rounds = 10;
+    const dirs: string[] = [];
+
+    try {
+      for (let index = 0; index < rounds; index++) {
+        const dir = join(rootDir, `run-${index}`);
+        mkdirSync(dir, { recursive: true });
+        const legacyPath = join(dir, "bb.db");
+        const targetPath = join(dir, "cloudroom.db");
+        const seeded = createConnection(legacyPath);
+        seeded.$client.exec("CREATE TABLE items (value TEXT)");
+        seeded.$client.exec(`INSERT INTO items (value) VALUES ('row-${index}')`);
+        seeded.$client.close();
+        // Half the rounds also plant a 0-byte cloudroom.db placeholder.
+        if (index % 2 === 1) {
+          writeFileSync(targetPath, "");
+        }
+        dirs.push(dir);
+      }
+
+      const workerScript = `
+        import { join } from "node:path";
+        import { createConnection, migrateLegacyDatabaseFile } from ${JSON.stringify(connectionModulePath)};
+        const dirs = JSON.parse(process.argv[1]);
+        const results = [];
+        for (const dir of dirs) {
+          const legacyPath = join(dir, "bb.db");
+          const targetPath = join(dir, "cloudroom.db");
+          const resolved = migrateLegacyDatabaseFile({ legacyPath, targetPath });
+          const db = createConnection(resolved);
+          const row = db.$client.prepare("SELECT value FROM items").get();
+          db.$client.close();
+          results.push({ resolved, value: row?.value ?? null });
+        }
+        process.stdout.write(JSON.stringify(results));
+      `;
+
+      const runChild = () =>
+        execFileAsync(process.execPath, [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          workerScript,
+          JSON.stringify(dirs),
+        ]);
+
+      const [first, second] = await Promise.all([runChild(), runChild()]);
+      const firstResults = JSON.parse(first.stdout) as Array<{
+        resolved: string;
+        value: string | null;
+      }>;
+      const secondResults = JSON.parse(second.stdout) as Array<{
+        resolved: string;
+        value: string | null;
+      }>;
+
+      for (let index = 0; index < rounds; index++) {
+        const dir = dirs[index]!;
+        const legacyPath = join(dir, "bb.db");
+        const targetPath = join(dir, "cloudroom.db");
+        expect(firstResults[index]).toEqual({
+          resolved: targetPath,
+          value: `row-${index}`,
+        });
+        expect(secondResults[index]).toEqual({
+          resolved: targetPath,
+          value: `row-${index}`,
+        });
+        expect(existsSync(targetPath)).toBe(true);
+        expect(existsSync(legacyPath)).toBe(false);
+        expect(existsSync(`${targetPath}.migrate.lock`)).toBe(false);
+      }
+    } finally {
+      rmSync(rootDir, { force: true, recursive: true });
+    }
+  });
 });

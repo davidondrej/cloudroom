@@ -18,6 +18,7 @@ import {
   threadHasProviderSession,
   events,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
+  listStoredTurnRejectedRowsByClientRequestIds,
   type ClaimedQueuedThreadMessageRow,
   type DbConnection,
   type DbQueryConnection,
@@ -25,8 +26,11 @@ import {
   type QueuedThreadMessageEligibility,
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
-import { and, eq, sql } from "drizzle-orm";
-import { queuedMessageSystemNoticeSchema } from "@cloudroom/domain";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import {
+  queuedMessageSystemNoticeSchema,
+  type QueuedMessageSystemNotice,
+} from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
   QueuedMessageWaitingOn,
@@ -42,6 +46,7 @@ import type {
   AppDeps,
   LoggedPendingInteractionWorkSessionDeps,
 } from "../../types.js";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import {
   isCommandTimeoutError,
@@ -62,6 +67,7 @@ import {
   deliverQueuedParentNotice,
   isChildInteractionSettled,
 } from "./child-thread-notifications.js";
+import { isUndoneQueuedOwnershipNotice } from "./thread-ownership.js";
 import {
   createQueuedMessageClaimLostError,
   createQueuedMessageNotDeliveredError,
@@ -70,7 +76,10 @@ import {
   QUEUED_MESSAGE_CLAIM_LOST_CODE,
   settleQueueRowDispatched,
 } from "./queue-waits.js";
-import { recordQueuedMessageDrainFailure } from "./queue-drain-failure.js";
+import {
+  recordQueuedMessageDrainFailure,
+  tellSendersOfArchivedThreadQueue,
+} from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
 import {
   captureUserMessageSentTelemetry,
@@ -437,22 +446,27 @@ async function sendClaimedQueuedMessage(
 
 /**
  * Drops a claimed child needs-attention notice whose interaction settled
- * while it waited, so the automatic drain doesn't wake the parent for nothing.
+ * while it waited, or an ownership notice whose change was undone (#2281), so
+ * the automatic drain doesn't wake the parent for nothing.
  * The caller moves on to the next row itself, which keeps the order (#2452).
  */
 function dropSettledChildNotice(
   deps: LoggedPendingInteractionWorkSessionDeps,
   claimed: ClaimedQueuedThreadMessageRow,
 ): boolean {
-  let interactionId: string | undefined;
+  let notice: QueuedMessageSystemNotice;
   try {
-    interactionId = queuedMessageSystemNoticeSchema.parse(
+    notice = queuedMessageSystemNoticeSchema.parse(
       JSON.parse(claimed.systemNotice ?? "null"),
-    ).interactionId;
+    );
   } catch {
     return false; // Ordinary rows and unreadable notices go the usual way.
   }
-  if (!isChildInteractionSettled(deps.db, interactionId)) return false;
+  if (
+    !isChildInteractionSettled(deps.db, notice.interactionId) &&
+    !isUndoneQueuedOwnershipNotice(claimed, notice)
+  )
+    return false;
   const dropped = deps.db.transaction(
     (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
     { behavior: "immediate" },
@@ -698,9 +712,11 @@ export async function sendQueuedMessageNow(
       threadId: args.threadId,
     });
   } catch (error) {
-    // The drain may have delivered it first; the sender must not resend (#1954).
-    if (wasQueuedMessageDrainAccepted(deps.db, args)) {
-      return { delivery: "sent" };
+    // The drain may have dispatched it first; the sender must not resend (#1954).
+    const drained = drainedQueuedMessageStatus(deps.db, args);
+    if (drained === "sent") return { delivery: "sent" };
+    if (drained === "awaiting" && error instanceof ApiError && error.status === 404) {
+      throw queuedMessageAwaitingAcknowledgementError();
     }
     throw error;
   }
@@ -717,17 +733,24 @@ export async function sendQueuedMessageNow(
 }
 
 /**
- * The drain sent this row on this thread, and the provider accepted it.
- * Forks copy acceptances without a provider thread, so those never count.
+ * What became of a row the drain consumed on this thread: "sent" once the
+ * provider accepted it, "awaiting" while its request is surely still pending
+ * (#2816), else null as before. A start's failure is not tied to its request,
+ * and a timeout settles none, so pending ends at any later thread error or
+ * Stop, or after the command timeout. Forks copy only accepted requests, without a
+ * provider thread, so a copy is neither.
  */
-export function wasQueuedMessageDrainAccepted(
+export function drainedQueuedMessageStatus(
   db: DbConnection,
   args: { queuedMessageId: string; threadId: string },
-): boolean {
-  if (getQueuedThreadMessage(db, args.queuedMessageId) !== null) return false;
-  const requestIds = db
+): "sent" | "awaiting" | null {
+  if (getQueuedThreadMessage(db, args.queuedMessageId) !== null) return null;
+  const requests = db
     .select({
+      createdAt: events.createdAt,
       id: sql<ClientTurnRequestId>`json_extract(${events.data}, '$.requestId')`,
+      sequence: events.sequence,
+      target: sql<string | null>`json_extract(${events.data}, '$.target.kind')`,
     })
     .from(events)
     .where(
@@ -737,13 +760,45 @@ export function wasQueuedMessageDrainAccepted(
         sql`json_extract(${events.data}, '$.queuedMessageId') = ${args.queuedMessageId}`,
       ),
     )
-    .all()
-    .map((row) => row.id);
-  return listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
+    .all();
+  const query = (clientRequestIds: ClientTurnRequestId[]) => ({
     threadId: args.threadId,
-    clientRequestIds: requestIds,
+    clientRequestIds,
     afterSequence: 0,
-  }).some((row) => row.providerThreadId !== null);
+  });
+  const accepted = (ids: ClientTurnRequestId[]) =>
+    listStoredTurnInputAcceptedRowsByClientRequestIds(db, query(ids));
+  if (accepted(requests.map((row) => row.id)).some((row) => row.providerThreadId !== null)) {
+    return "sent";
+  }
+  const cutoff = Date.now() - COMMAND_TIMEOUT_MS;
+  const pending = requests.some(
+    (row) =>
+      row.target !== "thread-start" &&
+      row.createdAt > cutoff &&
+      accepted([row.id]).length === 0 &&
+      listStoredTurnRejectedRowsByClientRequestIds(db, query([row.id])).length === 0 &&
+      db
+        .select({ id: events.id })
+        .from(events)
+        .where(
+          and(
+            eq(events.threadId, args.threadId),
+            inArray(events.type, ["system/error", "system/thread/interrupted"]),
+            gt(events.sequence, row.sequence),
+          ),
+        )
+        .get() === undefined,
+  );
+  return pending ? "awaiting" : null;
+}
+
+export function queuedMessageAwaitingAcknowledgementError(): ApiError {
+  return new ApiError(
+    409,
+    "queued_message_awaiting_acknowledgement",
+    "Queued message was sent and is waiting for the agent to confirm it. Don't send it again.",
+  );
 }
 
 export async function sendNextQueuedMessageIfPresent(
@@ -792,6 +847,7 @@ export async function sendNextQueuedMessageIfPresent(
   } catch (error) {
     releaseClaim(deps, nextQueuedMessage);
     const currentThread = getThread(deps.db, args.threadId);
+    if (currentThread?.archivedAt) tellSendersOfArchivedThreadQueue(deps, currentThread);
     if (
       !isQueuedMessageAutoSendCandidate(currentThread) ||
       isQueuedMessageClaimLostError(error) ||

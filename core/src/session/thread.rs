@@ -6,7 +6,9 @@
 //! `thread fork` asks the app the same way to fork this thread into a new Cloud thread; without an answer there is no
 //! fork. Only the user forks to their Mac, from the app.
 //! `spawn --top-level` asks the website to start a top-level thread instead, with no link back (ADR 0267).
-use super::{Manager, SessionState, relay};
+#[cfg(test)]
+use super::SessionState;
+use super::{Manager, TellOrigin, relay};
 use crate::preview::Peer;
 use axum::{
     Json, Router,
@@ -35,21 +37,20 @@ room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|dev
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread wait --children
-room-cli thread output CHILD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
-room-cli thread log CHILD_ID
-room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] TEXT|--message-file PATH
+room-cli thread output THREAD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
+room-cli thread log THREAD_ID
+room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] [--request-id ID] TEXT|--message-file PATH
 room-cli thread stop CHILD_ID
 room-cli thread archive CHILD_ID...
 Flags go in any order.";
-const ABOUT: &str = "Shows, renames, pins, archives, moves, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one.";
+const ABOUT: &str = "Shows, renames, pins, archives, moves, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one. `search`, `output`, `log` and `tell` also reach the user's other threads, Local and Cloud, when Settings > Cloud > Thread access allows it. `tell` to a child you stopped starts it again; one the user stopped waits for the user. `tell` prints a request_id: to send the same message again after an unclear answer, rerun the exact command with --request-id ID, and it is delivered once.";
 /// `room-cli thread` commands only the app on the user's computer has.
-const LOCAL_ONLY: [&str; 26] = [
+const LOCAL_ONLY: [&str; 25] = [
     "count",
     "context",
     "open",
     "pane",
     "section",
-    "search",
     "history",
     "read",
     "unread",
@@ -75,7 +76,7 @@ const LOCAL_ONLY: [&str; 26] = [
 /// access, so both Mac commands need `--write`, as in helper/jobs.rs.
 fn mark_note(verb: &str) -> String {
     format!(
-        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a thread's messages: room-cli thread log CHILD_ID for your child threads, room-cli team read THREAD_ID for a teammate's, or room-cli mac run --write '~/.local/bin/room-cli thread log THREAD_ID' for another thread of the user's. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
+        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a child thread's messages, use bapx-cli thread log CHILD_ID. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
     )
 }
 /// `thread compact`'s follow-up unless `--then` or `--no-then`. The Local CLI sends the same.
@@ -96,9 +97,13 @@ const OTHER_NOTES: [&str; 3] = [
     "Could not confirm its running turn got it. It may have, so don't send it again: it could arrive twice.",
     "Queued. It isn't your subagent, so Cloudroom won't tell you when it finishes.",
 ];
+/// A message sent again under its request ID (`tell --request-id`, or the website's own retry). `repeat` marks it,
+/// so the website keeps this note (web/lib/mobile.ts).
+const REPEAT_NOTE: &str =
+    "Not sent again: this request ID's message was already taken. The state is that message's.";
 const PAUSED_NOTE: &str = "Queued, paused by a Stop. It sends when that thread is resumed.";
 const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
-const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't tell, stop or read it. It shows in the user's sidebar within a minute.";
+const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `room-cli thread log ID` and message it with `room-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
 /// How long `spawn --top-level` keeps retrying a start the website could not finish (say, a slow wake).
 const LAUNCH_RETRY: Duration = Duration::from_secs(240);
 /// How long a spawn waits for the website to name a child it starts in a sandbox of its own. It stays under Claude
@@ -209,6 +214,9 @@ pub struct ForkBody {
 pub struct ChildAnswer {
     thread: Option<String>,
     error: Option<String>,
+    /// A thread request's answer (ADR 0286): a Local thread's chat, a message's receipt, or matching titles.
+    #[serde(default)]
+    output: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +246,9 @@ pub struct Tell {
     /// `--mode queue`: wait for a running turn to end instead of joining it.
     #[serde(default)]
     mode: Option<String>,
+    /// `--request-id`: the ID an earlier tell printed, so the same message sent again is delivered once.
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 fn valid(title: &str) -> bool {
@@ -913,7 +924,8 @@ async fn answer_child(
             "Unknown or expired child request",
         )),
         Some(Outcome::Waiting(reply)) => {
-            let result = match input.thread {
+            let output = input.output.map(|output| output.to_string());
+            let result = match output.or(input.thread) {
                 Some(thread) => {
                     children.insert(slot, Outcome::Started(thread.clone(), Instant::now()));
                     Ok(thread)
@@ -972,11 +984,14 @@ async fn working(
         .filter_map(|child| Some(child["id"].as_str()?.to_owned()))
         .collect();
     let local = m.local.lock().unwrap();
-    let own = local.sessions.get(&parent).map(|s| s.child_states.iter());
+    let session = local.sessions.get(&parent);
+    // Its own parent is never its child: older Cores noted it as one after `tell --parent`.
+    let up = session.and_then(|s| s.parent_thread());
     working.extend(
-        own.into_iter()
-            .flatten()
-            .filter(|(_, state)| matches!(state.as_str(), "starting" | "running"))
+        (session.into_iter().flat_map(|s| &s.child_states))
+            .filter(|(child, state)| {
+                matches!(state.as_str(), "starting" | "running") && up != Some(child.as_str())
+            })
             .map(|(child, _)| child.clone()),
     );
     Ok(Json(json!({"working":working})))
@@ -1014,6 +1029,9 @@ async fn output(
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread output")?;
     if id.starts_with("thr_") {
+        if !authorized_child(&m, &parent, &id).await {
+            return Err(fail(StatusCode::NOT_FOUND, "Child thread not found."));
+        }
         // A child in its own sandbox: its saved chat, through the website, which checks this thread started it (ADR 0256).
         let Some(api) = &m.history.api else {
             return Ok(Json(
@@ -1029,7 +1047,8 @@ async fn output(
         }
         let all = if query.all { "1" } else { "0" };
         let failed = start_error(&m, &parent, &id);
-        return match api.get("chat", &[("thread", &id), ("all", all)]).await {
+        let read = api.get("chat", &[("thread", &id), ("all", all)]).await;
+        return match read {
             // The website may not know a child that just started yet, or has no chat of it yet (#317).
             Err(super::history::ApiError::Status(404, _))
                 if starting(&m, &parent, true).contains(&id) =>
@@ -1086,6 +1105,7 @@ async fn tell(
             "Use a message of 1-262144 bytes",
         ));
     }
+    let key = tell_key(input.request_id)?;
     let to_parent = id == "parent";
     let queue = input.mode.as_deref() == Some("queue");
     let id = if to_parent {
@@ -1108,8 +1128,14 @@ async fn tell(
         super::children::local_parent(&m.local.lock().unwrap(), &sender, &id).unwrap_or(id)
     };
     if relay::thread_id(&id) || id == "parent" {
+        if !to_parent && !authorized_child(&m, &sender, &id).await {
+            return Err(fail(StatusCode::NOT_FOUND, "Child thread not found."));
+        }
         let text = Some(input.text.as_str());
-        return relay::command(&m, &sender, &id, "tell", text, to_parent, queue).await;
+        let relayed = format!("{key}{}", if queue { relay::QUEUE } else { "" });
+        return relay::command(&m, &sender, &id, "tell", text, to_parent, Some(&relayed))
+            .await
+            .map_err(|failure| resend(failure, &key));
     }
     let under = m.tell_target(&sender, &id).map_err(session_failure)?;
     let text = if under {
@@ -1122,18 +1148,80 @@ async fn tell(
     if under {
         prompt["from_parent"] = json!(true);
     }
-    let request =
-        random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
+    let request = format!("tell_{key}");
     if under {
-        revive(&m, &id, &request, Some(&sender));
+        let _ = m.revive_for_tell(&id, &request, TellOrigin::Local(&sender));
     }
     let told = if to_parent {
         "your parent thread"
     } else {
         "that thread"
     };
-    (deliver(&m, &id, &request, prompt, under, Some(&sender), queue).await)
-        .map_err(|failure| not_running(failure, told))
+    let mut answer = (deliver(&m, &id, &request, prompt, under, Some(&sender), queue).await)
+        .map_err(|failure| resend(not_running(failure, told), &key))?;
+    answer["request_id"] = json!(key);
+    Ok(answer)
+}
+
+/// Limit commands to a recorded child or something the existing scoped child list
+/// confirms for this caller. The list recovers children of earlier sessions; an
+/// unavailable listing never opens the generic cross-thread/local relay.
+async fn authorized_child(m: &Manager, caller: &str, id: &str) -> bool {
+    {
+        let local = m.local.lock().unwrap();
+        if local
+            .sessions
+            .get(caller)
+            .is_some_and(|s| s.child_states.contains_key(id))
+        {
+            return true;
+        }
+    }
+    let mut listing = json!({"children":[]});
+    relay::own_children(m, caller, true, &mut listing, Duration::from_secs(5)).await;
+    in_scoped_child_list(&listing, id)
+}
+
+fn in_scoped_child_list(listing: &Value, id: &str) -> bool {
+    relay::thread_id(id)
+        && listing["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|child| {
+                child["threadId"].as_str() == Some(id) && child["sandbox"].as_str() == Some("own")
+            })
+}
+
+/// A tell's request ID: the sender's (`--request-id`, one an earlier tell printed) or a new one. Short and without
+/// underscores: the relay adds its own `relay_`, `_queue` and `_steer` to it, within the 58 bytes a Core takes.
+fn tell_key(key: Option<String>) -> Result<String, Failure> {
+    let key = match key {
+        Some(key) => key,
+        None => random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?,
+    };
+    if key.is_empty()
+        || key.len() > 40
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "--request-id takes the request_id an earlier tell printed: 1-40 letters, digits or hyphens",
+        ));
+    }
+    Ok(key)
+}
+
+/// A tell that failed where it may still arrive, or may go through later (a 429 or 5xx), says how to send it again
+/// without a second copy (F#6799, F#5502). A refusal stays as it is, so nobody retries it in vain.
+fn resend((status, Json(mut body)): Failure, key: &str) -> Failure {
+    let unsure = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+    if let Some(error) = body["error"].as_str().filter(|_| unsure) {
+        body["error"] = json!(format!(
+            "{error} To send it again safely, rerun this exact command with --request-id {key}: a message with the same ID is delivered once."
+        ));
+    }
+    (status, Json(body))
 }
 
 /// A tell to a thread here whose agent isn't running (lost, say, in a Core restart, and not started again) says so,
@@ -1149,26 +1237,13 @@ fn not_running(failure: Failure, told: &str) -> Failure {
     fail(StatusCode::CONFLICT, &error)
 }
 
-/// A tell from a thread that started this one first restarts its lost agent (a crash after its one automatic
-/// recovery) from its saved chat, as the app's message does (#154, #1629), or starts again one whose start failed
-/// before it existed (#2036). Never one stopped (its queue paused) or archived, and never for a tell already steered
-/// or queued. `resume` checks that no agent runs, the chat is intact or none was started, and, with `sender`, the
-/// tell's own ancestry, in the step that accepts it; a refusal leaves the tell refused as before.
-pub(super) fn revive(m: &Arc<Manager>, id: &str, request: &str, sender: Option<&str>) {
-    let local = m.local.lock().unwrap();
-    let lost = (local.sessions.get(id)).is_some_and(|s| {
-        (s.state == SessionState::ProcessLost || s.failed_start().is_some())
-            && !s.archived
-            && !s.queue_paused
-    });
-    drop(local);
-    let sent = [request.to_owned(), format!("{request}_steer")]
-        .iter()
-        .any(|r| m.receipt(id, r).is_some());
-    if lost && !sent {
-        let wake = format!("{request}_wake");
-        let _ = m.command_from(id, wake, "resume", json!({}), false, sender);
-    }
+/// A `thread stop` from the thread above, in this sandbox; one relayed from another sandbox has `relay_`. The user's
+/// stops (the app, the phone) have UUIDs.
+const PARENT_STOP: &str = "parent_stop_";
+
+/// Whether a stop came from a thread above, not the user.
+pub(super) fn agent_stop(request: &str) -> bool {
+    request.starts_with(PARENT_STOP) || request.starts_with("relay_")
 }
 
 pub(super) const NO_PARENT: &str = "This thread has no parent that `thread tell --parent` can reach. If another thread started it, Cloudroom passes it your reply when this turn ends.";
@@ -1193,11 +1268,17 @@ pub(super) async fn deliver(
     let notes = if child { CHILD_NOTES } else { OTHER_NOTES };
     let steer_id = format!("{request}_steer");
     if let Some(done) = m.receipt(id, request) {
-        return Ok(Json(json!({"id":id,"state":done.state})));
+        return Ok(Json(
+            json!({"id":id,"state":done.state,"note":REPEAT_NOTE,"repeat":true}),
+        ));
     }
-    // A steer that failed falls back to the queue, even on a retry.
+    // A steer that failed falls back to the queue, even on a retry; `queue` queues it whatever its steer did.
     let steered = match m.receipt(id, &steer_id) {
-        Some(s) if s.state != "failed" => return Ok(Json(json!({"id":id,"state":s.state}))),
+        Some(s) if s.state != "failed" && !queue => {
+            return Ok(Json(
+                json!({"id":id,"state":s.state,"note":REPEAT_NOTE,"repeat":true}),
+            ));
+        }
         Some(_) => None,
         None if queue => None,
         None => steer(m, id, &steer_id, input.clone(), sender).await,
@@ -1298,12 +1379,12 @@ async fn stop_child(
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread stop")?;
     if relay::thread_id(&id) {
-        return relay::command(&m, &parent, &id, "stop", None, false, false).await;
+        return relay::command(&m, &parent, &id, "stop", None, false, None).await;
     }
     m.own_child(&parent, &id).map_err(session_failure)?;
     let key = || random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()));
     let receipt = m
-        .command(&id, key()?, "stop", json!({}))
+        .command(&id, format!("{PARENT_STOP}{}", key()?), "stop", json!({}))
         .map_err(session_failure)?;
     if m.stop_sleeps(&id) {
         let _ = m.command(&id, key()?, "sleep", json!({"end_jobs":true}));
@@ -1319,7 +1400,7 @@ async fn archive_child(
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread archive")?;
     if relay::thread_id(&id) {
-        return relay::command(&m, &parent, &id, "archive", None, false, false).await;
+        return relay::command(&m, &parent, &id, "archive", None, false, None).await;
     }
     m.own_child(&parent, &id).map_err(session_failure)?;
     // A child that already ended has nothing to stop. Stop it first, so it starts no new children.
@@ -1709,7 +1790,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             // empty list read as "the project has no open threads".
             if let Some(word) = unknown_word(rest, &[], &["--include-archived"]) {
                 eprintln!(
-                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt."
+                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt and `room-cli loop runs ID`."
                 );
                 return Ok(2);
             }
@@ -1842,7 +1923,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                         return Ok(1);
                     }
                     eprintln!(
-                        "{} is not a child thread of this thread. See room-cli thread list.",
+                        "{} is not a child thread of this thread. See room-cli thread list; to read another of the user's threads: room-cli thread log THREAD_ID.",
                         ids[0]
                     );
                     return Ok(1);
@@ -1895,14 +1976,15 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             Ok(_) => {
                 eprintln!(
-                    "Name a child: room-cli thread {command} CHILD_ID. Your own chat is already in your context."
+                    "Name a thread: room-cli thread {command} THREAD_ID. Your own chat is already in your context."
                 );
                 return Ok(2);
             }
             Err(code) => return Ok(code),
         },
         "tell" => {
-            let Ok(ids) = own(&["--prompt", "--message-file", "--mode"], &["--parent"]) else {
+            let values = ["--prompt", "--message-file", "--mode", "--request-id"];
+            let Ok(ids) = own(&values, &["--parent"]) else {
                 return Ok(2);
             };
             // The Local CLI's modes and their long names (#1517). Steer and auto are what Core always did, so only
@@ -1933,11 +2015,15 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 _ => return usage(),
             };
             let path = format!("/children/{id}/messages");
-            let body = if queue {
+            let mut body = if queue {
                 json!({"text":text,"mode":"queue"})
             } else {
                 json!({"text":text})
             };
+            // The ID an earlier tell printed: the same message sent again is delivered once.
+            if let Some(key) = flag(rest, "--request-id") {
+                body["request_id"] = json!(key);
+            }
             call("POST", &path, Some(body)).await?
         }
         "update" => {
@@ -2048,10 +2134,179 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        first_key, mark_note, mark_waited, mention, missing_value, not_running, plain, resumed,
-        session_id,
+        first_key, in_scoped_child_list, mark_note, mark_waited, mention, missing_value,
+        not_running, plain, resumed, session_id,
     };
     use serde_json::json;
+
+    struct RevivalFixture(std::path::PathBuf);
+
+    impl Drop for RevivalFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn revival_fixture(name: &str) -> (RevivalFixture, std::sync::Arc<super::Manager>) {
+        use super::{Manager, SessionState};
+        use crate::{config::Config, runtime::Kind};
+        use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
+
+        let fixture = RevivalFixture(
+            std::env::temp_dir().join(format!("cloudroom-revive-{name}-{}", std::process::id(),)),
+        );
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.0)
+            .unwrap();
+        let m = Manager::open(Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: fixture.0.clone(),
+            repository: fixture.0.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: fixture.0.clone(),
+            default_harness: Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(1),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        })
+        .unwrap();
+        {
+            let mut local = m.local.lock().unwrap();
+            for (id, parent) in [
+                ("parent", None),
+                ("unrelated", None),
+                ("local-child", Some("parent")),
+                ("relayed-child", Some("parent")),
+            ] {
+                let start = json!({
+                    "request_id": "start",
+                    "command": "start",
+                    "state": "completed",
+                    "input": {"parent_session": parent}
+                });
+                local.append(id, "receipt", start, None).unwrap();
+                let idle = json!({"state":SessionState::Idle});
+                local.append(id, "state", idle, None).unwrap();
+            }
+        }
+
+        (fixture, m)
+    }
+
+    #[tokio::test]
+    async fn a_new_user_stop_dominates_an_in_flight_parent_tell() {
+        use super::{SessionState, TellOrigin};
+
+        let (_fixture, m) = revival_fixture("stop");
+        for (id, origin) in [
+            ("local-child", TellOrigin::Local("parent")),
+            ("relayed-child", TellOrigin::Relayed),
+        ] {
+            m.command(id, "parent_stop_first".into(), "stop", json!({}))
+                .unwrap();
+            {
+                let local = m.local.lock().unwrap();
+                assert!(local.sessions[id].queue_paused);
+                assert!(local.sessions[id].agent_paused);
+            }
+            // Imported code could see a parent-owned pause before the user Stop.
+            // Force that exact acceptance order without sleeps or a running agent.
+            m.command(
+                id,
+                "196b79cf-ad81-45fc-8805-c7f50cbef4a0".into(),
+                "stop",
+                json!({}),
+            )
+            .unwrap();
+            let wake = m.revive_for_tell(id, "tell_example", origin);
+            assert!(wake.is_err(), "{id} accepted a stale wake");
+            assert!(m.receipt(id, "tell_example_wake").is_none());
+            {
+                let local = m.local.lock().unwrap();
+                assert!(local.sessions[id].queue_paused);
+                assert!(!local.sessions[id].agent_paused);
+                assert_eq!(local.sessions[id].state, SessionState::Idle);
+            }
+            m.command(id, "explicit-resume".into(), "resume", json!({}))
+                .unwrap();
+            assert!(!m.local.lock().unwrap().sessions[id].queue_paused);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_authorized_undelivered_tells_reach_lost_child_preflight() {
+        use super::{SessionState, TellOrigin};
+        use crate::session::{Error, children::NOT_IN_TREE};
+
+        let (_fixture, m) = revival_fixture("preflight");
+        let id = "local-child";
+        {
+            let mut local = m.local.lock().unwrap();
+            local
+                .append(
+                    id,
+                    "state",
+                    json!({"state":SessionState::ProcessLost}),
+                    None,
+                )
+                .unwrap();
+        }
+        for caller in ["", "unrelated"] {
+            assert!(matches!(
+                m.revive_for_tell(id, "outside", TellOrigin::Local(caller)),
+                Err(Error::Conflict(NOT_IN_TREE))
+            ));
+            assert!(m.receipt(id, "outside_wake").is_none());
+        }
+        // Both allowed tell origins still reach the existing preflight, which fails
+        // safely without starting anything: the fixture has no native chat or harness.
+        for origin in [TellOrigin::Local("parent"), TellOrigin::Relayed] {
+            assert!(matches!(
+                m.revive_for_tell(id, "fresh", origin),
+                Err(Error::Conflict(
+                    "saved conversation is unavailable; inspect session recovery before retrying"
+                ))
+            ));
+            assert!(m.receipt(id, "fresh_wake").is_none());
+        }
+        let previous = json!({
+            "request_id": "delivered",
+            "command": "prompt",
+            "state": "completed",
+            "input": {"text":"fixture only"}
+        });
+        m.local
+            .lock()
+            .unwrap()
+            .append(id, "receipt", previous, None)
+            .unwrap();
+        assert!(matches!(
+            m.revive_for_tell(id, "delivered", TellOrigin::Relayed),
+            Err(Error::Conflict("tell already has a delivery receipt"))
+        ));
+        assert!(m.receipt(id, "delivered_wake").is_none());
+    }
+
+    #[test]
+    fn child_list_accepts_scoped_history_and_rejects_other_targets() {
+        let listing = json!({"children":[
+            {"threadId":"thr_same_history","sandbox":"own"},
+            {"threadId":"thr_not_own","sandbox":"shared"}
+        ]});
+        assert!(in_scoped_child_list(&listing, "thr_same_history"));
+        assert!(!in_scoped_child_list(&listing, "thr_foreign"));
+        assert!(!in_scoped_child_list(&listing, "thr_not_own"));
+        assert!(!in_scoped_child_list(
+            &json!({"note":"unavailable"}),
+            "thr_same_history"
+        ));
+    }
 
     // #2047: a failed child whose saved chat says running keeps its error, since that chat may be the failed turn
     // not saved yet; it only adds what the chat says.

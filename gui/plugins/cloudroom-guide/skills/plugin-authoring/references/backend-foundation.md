@@ -119,7 +119,7 @@ effective values.
 
 ### bb.storage
 
-- `bb.storage.kv` — namespaced JSON key-value rows in bb.db:
+- `bb.storage.kv` — namespaced JSON key-value rows in cloudroom.db:
   `get<T>(key)`, `set(key, value)`, `delete(key)`, `list(prefix?)`. Values
   are capped at **256KB each** — kv is for cursors, links, and small state;
   caches and datasets go in the plugin database.

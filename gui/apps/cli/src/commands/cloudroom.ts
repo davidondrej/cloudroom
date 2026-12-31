@@ -280,6 +280,27 @@ export function registerFeedbackCommand(program: Command, getUrl: () => string, 
     }));
 }
 
+/** `room-cli usage` on this computer, the same as in Cloud threads (core/src/session/report.rs): the plan's Cloud Credits,
+ *  and with a view the last 7 UTC days, written by the website. */
+export function registerUsageCommand(program: Command, getUrl: () => string): void {
+  program.command("usage [threadId]").description("Show the account's Cloud Credits; with a thread ID, that thread and its subagents hour by hour, last 7 days")
+    .option("--days", "Credits per UTC day and by category, last 7 days")
+    .option("--threads", "Credits per thread, last 7 days (--json lists every thread)")
+    .option("--json", "Print JSON")
+    .action(action(async (threadId: string | undefined, options: JsonOutputOptions & { days?: boolean; threads?: boolean }) => {
+      const views = [options.days ? "days" : "", options.threads ? "threads" : "", threadId ?? ""].filter(Boolean);
+      if (views.length > 1) throw new Error("Use one of --days, --threads, or a thread ID.");
+      const usage = await createCliRoomSdk(getUrl()).cloudroom.usage(views[0]);
+      if (outputJson(options, usage)) return;
+      const { plan, credits, credits_limit: limit, extra_credits: extra = 0 } = usage;
+      console.log(!plan || limit === undefined ? "This account's Cloud Credits aren't metered."
+        : credits == null ? `Cloud Credits (${plan} plan) are being counted. Try again in a few minutes.`
+        : `Cloud Credits (${plan} plan): ${Math.round(credits)} of ${Math.round(limit)} used in the last 30 days (${Math.round(limit > 0 ? credits / limit * 100 : 100)}%), ${Math.round(extra)} extra credits left. Cloud sandboxes stop when none are left.`);
+      if (usage.text) console.log(`\n${usage.text}`);
+      else if (!views.length) console.log("History: room-cli usage --days, --threads, or THREAD_ID.");
+    }));
+}
+
 export function registerCloudCommands(program: Command, getUrl: () => string): void {
   const group = program.command("cloud").description("Connect this app to your Cloudroom account and VM");
   group.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
@@ -369,11 +390,12 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   };
   const env = group.command("env").description("API keys every cloud thread gets as environment variables");
   env.command("list").description("Show key names (values stay hidden), GitHub repos, and the setup script").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
-    const { variables, repos, setup } = await createCliRoomSdk(getUrl()).cloudroom.environment();
-    if (outputJson(options, { variables, repos, setup })) return;
+    const { variables, repos, setup, commitEmail } = await createCliRoomSdk(getUrl()).cloudroom.environment();
+    if (outputJson(options, { variables, repos, setup, commitEmail })) return;
     console.log(`API keys:${variables.map(({ name, hint }) => `\n  ${name}${hint ? `  …${hint}` : ""}`).join("") || " none"}`);
     console.log(`GitHub repos:${repos.map((repo) => `\n  ${repo}`).join("") || " none"}`);
     console.log(`Setup script:${setup ? `\n${setup.replace(/^/gm, "  ")}` : " none"}`);
+    console.log(`Commit email: ${commitEmail || "your private GitHub address"}`);
   }));
   env.command("set <name>").description("Read the value from stdin, never a command argument").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
     // Core keeps a Cloud Claude login over an app's key; only the commands Claude runs get the key (#1340).
@@ -385,7 +407,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   }));
   const repo = group.command("repo").description("GitHub repos cloned into every cloud sandbox, next to the project");
   repo.command("add <owner/name>").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
-    await change({ action: "addRepo", repo: name }, options, `Added ${name}. New cloud sandboxes clone it into /repos.`);
+    await change({ action: "addRepo", repo: name }, options, `Added ${name}. New cloud sandboxes clone it into /repos/<owner>/<repo>.`);
   }));
   repo.command("remove <owner/name>").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
     await change({ action: "removeRepo", repo: name }, options, `Removed ${name}.`);
@@ -394,6 +416,15 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   setup.command("set").description("Read the script from stdin; empty input clears it").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     const script = await piped("setup script");
     await change({ action: "setup", setup: script }, options, script.trim() ? "Saved. New cloud sandboxes run it once." : "Setup script cleared.");
+  }));
+  group.command("commit-email [email]").description("Show or set the email cloud agents commit with; \"private\" goes back to your private GitHub address").option("--json", "Print JSON").action(action(async (email: string | undefined, options: JsonOutputOptions) => {
+    if (email === undefined) {
+      const { commitEmail } = await createCliRoomSdk(getUrl()).cloudroom.environment();
+      if (!outputJson(options, { commitEmail })) console.log(commitEmail || "Your private GitHub address.");
+      return;
+    }
+    const own = email.trim() === "private" ? "" : email.trim();
+    await change({ action: "commitEmail", email: own }, options, own ? `Saved. Cloud agents commit as ${own}.` : "Cloud agents commit with your private GitHub address.");
   }));
   group.command("auto-delete [days]").description("Show or set how long unused cloud threads are kept: 30, 90, 180, 365, or never (as long as your plan allows)").option("--json", "Print JSON").action(action(async (days: string | undefined, options: JsonOutputOptions) => {
     const sdk = createCliRoomSdk(getUrl()).cloudroom;

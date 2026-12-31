@@ -40,6 +40,8 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 {{#if cloud}}
 - Cloud threads: extra repos are in `/repos` (may still be cloning).
 - Cloud threads: new threads can't see this sandbox's files.
+- Cloud threads: read another of the user's threads with `room-cli thread log ID`.
+- Find one by title with `room-cli thread search WORDS`.
 - Commit work worth keeping. Save lasting skills in the repo or with `room-cli mac push`.
 {{#if vps}}
 - VPS threads: if `/etc/cloudroom/vps` exists, this Cloud thread runs on the user's own VPS, next to their other agents. Before heavy work (big builds, full test suites, several subagents), check the load with `uptime` and `free -m`. If the server is busy or other agents are working in the same repo, suggest the user run it as a normal Cloud thread instead.
@@ -49,6 +51,7 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 - Write the tag, not the name, and never in backticks.
 - Never build thread URLs.
 - For real-browser work, read the `ego-browser` skill and prefer the @ego integration.
+- In the user's browser, open a new tab in the existing window, not a new window or instance, unless asked.
 {{#if local}}
 {{#if mac}}
 - To control desktop apps, read the `computer-use` skill.

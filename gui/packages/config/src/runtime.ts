@@ -83,7 +83,8 @@ const ROOM_DEV_DATA_ROOT_DIR = ".gui-cloudroom-dev";
 export const ROOM_PROD_SERVER_PORT = 39886;
 export const ROOM_PROD_HOST_DAEMON_PORT = 39887;
 export const ROOM_LOOPBACK_HOST = "127.0.0.1";
-const ROOM_SQLITE_DATABASE_FILE_NAME = "bb.db";
+export const ROOM_SQLITE_DATABASE_FILE_NAME = "cloudroom.db";
+export const LEGACY_SQLITE_DATABASE_FILE_NAME = "bb.db";
 
 const DEV_HASH_LENGTH = 12;
 const DEV_PORT_BUCKETS = 8_000;

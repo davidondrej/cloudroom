@@ -27,17 +27,66 @@ pub const SKILL: &str = include_str!("cloud-secrets/SKILL.md");
 const USAGE: &str =
     "room-cli secret request NAME... --write-env PATH [--purpose TEXT] [--describe NAME TEXT]...";
 const VALUE_LIMIT: usize = 16 * 1024;
+/// How long a request may wait for any app to receive its form before it fails instead of waiting silently (#915).
+const UNSEEN: std::time::Duration = std::time::Duration::from_secs(90);
 type Values = BTreeMap<String, String>;
 
 struct Pending {
     session: String,
     names: Vec<String>,
     reply: oneshot::Sender<Answer>,
+    sent: Option<oneshot::Sender<()>>,
 }
 #[derive(Default)]
 pub struct Secrets {
     pending: Mutex<HashMap<String, Pending>>,
     next: AtomicU64,
+    /// Open record streams per session that can show a form, such as a desktop still catching up.
+    streams: Mutex<HashMap<String, usize>>,
+}
+/// Counts one open form-capable stream of a session while it lives.
+pub(crate) struct Stream(Arc<Manager>, String);
+impl Stream {
+    pub(crate) fn open(manager: Arc<Manager>, session: String) -> Self {
+        *manager
+            .secrets
+            .streams
+            .lock()
+            .unwrap()
+            .entry(session.clone())
+            .or_default() += 1;
+        Self(manager, session)
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut streams = self.0.secrets.streams.lock().unwrap();
+        if let Some(count) = streams.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                streams.remove(&self.1);
+            }
+        }
+    }
+}
+impl Secrets {
+    /// A record stream sent this `secret_request` record to an app, so a form can show and the request keeps waiting.
+    pub(crate) fn sent(&self, id: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(sent) = pending.get_mut(id).and_then(|p| p.sent.take()) {
+            let _ = sent.send(());
+        }
+    }
+}
+
+impl Secrets {
+    pub(crate) fn has_pending(&self, session: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .any(|pending| pending.session == session)
+    }
 }
 
 #[derive(Deserialize)]
@@ -168,6 +217,7 @@ async fn ask(
         m.secrets.next.fetch_add(1, Ordering::Relaxed)
     );
     let (reply, answer) = oneshot::channel();
+    let (sent, seen) = oneshot::channel();
     let names = request.names;
     m.secrets.pending.lock().unwrap().insert(
         id.clone(),
@@ -175,6 +225,7 @@ async fn ask(
             session: session.clone(),
             names: names.clone(),
             reply,
+            sent: Some(sent),
         },
     );
     let _open = Open {
@@ -193,7 +244,23 @@ async fn ask(
             format!("Could not record the secret request: {error}"),
         )
     })?;
-    match answer.await {
+    // Once an app has the record, or one that can show it is still catching up, wait as long as the user needs, as
+    // before. No app at all must not wait silently.
+    let unseen = async {
+        let streams = || m.secrets.streams.lock().unwrap().contains_key(&session);
+        if tokio::time::timeout(UNSEEN, seen).await.is_err() && !streams() {
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    let answer = tokio::select! {
+        answer = answer => answer,
+        () = unseen => return Err(Failure(
+            StatusCode::CONFLICT,
+            "No Cloudroom app received the secure form. Ask the user to open this thread in the Cloudroom app, then run the command again when they are ready".into(),
+        )),
+    };
+    match answer {
         Ok(Answer {
             values: Some(values),
             ..
@@ -261,6 +328,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     let names = request.names;
     check_file(&read(&path)?, &names)?;
     let body = json!({"names":names,"descriptions":request.descriptions,"purpose":request.purpose,"path":path});
+    eprintln!("Waiting for the user to fill the secure form in this thread in the Cloudroom app.");
     let answer = crate::mac::request(crate::mac::SOCKET, "POST", "/secrets", Some(body)).await?;
     let values: Values = serde_json::from_value(answer["values"].clone())?;
     if values.len() != names.len() || !names.iter().all(|n| values.contains_key(n)) {

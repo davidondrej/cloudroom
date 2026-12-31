@@ -19,19 +19,20 @@ export class RuntimeBackgroundWorkState {
     return (this.openTaskIdsByThreadId.get(threadId)?.size ?? 0) > 0;
   }
 
-  observe(event: ThreadEvent): void {
+  /** True when this event ended the thread's last open job. */
+  observe(event: ThreadEvent): boolean {
     if (event.type === "item/started" || event.type === "item/completed") {
       if (
         event.item.type === "backgroundTask" ||
         event.item.type === "delegation"
       ) {
-        this.setTaskOpen({
+        return this.setTaskOpen({
           isOpen: event.item.status === "pending",
           taskId: event.item.id,
           threadId: event.threadId,
         });
       }
-      return;
+      return false;
     }
 
     if (
@@ -40,35 +41,34 @@ export class RuntimeBackgroundWorkState {
       event.type === "item/delegation/progress" ||
       event.type === "item/delegation/completed"
     ) {
-      this.setTaskOpen({
+      return this.setTaskOpen({
         isOpen: event.item.status === "pending",
         taskId: event.item.id,
         threadId: event.threadId,
       });
     }
+    return false;
   }
 
   private setTaskOpen(args: {
     isOpen: boolean;
     taskId: string;
     threadId: string;
-  }): void {
+  }): boolean {
     const openTaskIds = this.openTaskIdsByThreadId.get(args.threadId);
     if (!args.isOpen) {
-      if (!openTaskIds) {
-        return;
+      if (!openTaskIds?.delete(args.taskId) || openTaskIds.size > 0) {
+        return false;
       }
-      openTaskIds.delete(args.taskId);
-      if (openTaskIds.size === 0) {
-        this.openTaskIdsByThreadId.delete(args.threadId);
-      }
-      return;
+      this.openTaskIdsByThreadId.delete(args.threadId);
+      return true;
     }
 
     if (openTaskIds) {
       openTaskIds.add(args.taskId);
-      return;
+      return false;
     }
     this.openTaskIdsByThreadId.set(args.threadId, new Set([args.taskId]));
+    return false;
   }
 }

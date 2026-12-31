@@ -2,6 +2,55 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 176
+
+Pick the computer that runs it (2026-11-29)
+
+### Changes
+
+- With two or more computers online, the chat asks which one should run a Cloud agent's command.
+- Cloud commits now use your private GitHub email by default, with a Commit email setting for a work address.
+- Antigravity threads can compact their chat, and the Cloud context meter now updates live for Antigravity and other ACP agents.
+- Five built-in plugins were rebuilt, plugin search is faster, and animations stay smooth when the window is not focused.
+- Security fixes.
+
+## 175
+
+Scan first, then steer (2026-11-28)
+
+### Changes
+
+- The Director now starts by scanning your threads, shows its progress as a checklist, and signs each message with its name and icon.
+- The Director compacts its own context once it is half full, and you can change that point in its settings.
+- Long chats no longer show blank gaps, and a new button jumps back to your last prompt when you scroll up.
+- Switching models in Cloud threads is instant and never blocks sending, and computer use asks once per thread and opens new tabs instead of new windows.
+- Security fixes.
+
+## 174
+
+The Director learns from any chat (2026-11-28)
+
+### Changes
+
+- The Director now learns from yes, no, and corrections you give in plain chat, and explains how it works the first time you open it.
+- Director settings got simpler: a clear on/off switch, pings as often as every minute, up to 5 threads per ping, a warning when its model is too weak, and a window that fits any zoom.
+- Each plugin now has one page in Settings, and paused loops get a Fix button that hands the error to an agent.
+- Fewer freezes: a server stall every 30 seconds and a burst of Cloud reconnects that locked up the app are fixed, and thread switching is smoother.
+- Cloud subagents can message their parent thread on your computer, and the cloud icon is electric lime again.
+- Old Claude Code threads keep working: their sessions are now kept for 10 years instead of 30 days.
+
+## 173
+
+Speed, Speed, Speed. (2026-11-27)
+
+### Changes
+
+- Switching threads is near-instant: recent threads stay open, the sidebar no longer redraws on every switch, and shortcuts like Cmd+E load their thread ahead of time.
+- The / and @ menus open right away and stay smooth while you type.
+- The running spinner turns smoothly, and the Working... icon now mixes each agent's logo with Cloudroom's grid.
+- Cloud threads keep showing as running through brief connection drops.
+- Claude usage bars survive restarts, and the Director row stays visible while you scroll the sidebar.
+
 ## 172
 
 A new home for Scans (2026-11-27)

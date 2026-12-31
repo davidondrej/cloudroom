@@ -158,7 +158,8 @@ const SHRUNK_KEY = "cloudroom.planCard.shrunkUntil", SHRUNK_LOW_KEY = "cloudroom
 const SHRINK_MS = 72 * 3_600_000;
 
 export function PlanCard() {
-  const account = useCloudroomAccount().data, usage = account?.planUsage ?? null;
+  const account = useCloudroomAccount().data;
+  const usage = account?.account && account.signedOut !== true && account.selfHosted !== true ? account.planUsage ?? null : null;
   const calmShrink = useHiddenUntil(SHRUNK_KEY), lowShrink = useHiddenUntil(SHRUNK_LOW_KEY);
   const used = usage?.credits ?? null, limit = usage?.creditsLimit ?? 0;
   const free = usage?.plan === "free";
@@ -170,9 +171,9 @@ export function PlanCard() {
   const low = extra === 0 && share(used, limit) >= 0.8, shrunk = low ? lowShrink : calmShrink;
   if (shrunk.hidden) return <PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={shrunk.show} />;
   return (
-    <section aria-label="Free plan" className="rounded-lg border border-border bg-surface-raised-solid p-3">
+    <section aria-label="Cloudroom Free plan" className="rounded-lg border border-border bg-surface-raised-solid p-3">
       <p className="flex items-center justify-between text-xs text-muted-foreground">
-        Free plan
+        Cloudroom Free
         <Tooltip>
           <TooltipTrigger asChild>
             <button type="button" aria-label="Shrink for 3 days" className="-m-1 rounded p-1 text-muted-foreground/60 hover:text-foreground" onClick={() => { shrunk.hideFor(SHRINK_MS); if (low) calmShrink.hideFor(SHRINK_MS); }}>
@@ -183,13 +184,13 @@ export function PlanCard() {
         </Tooltip>
       </p>
       <div className="mt-2">
-        <p className="mb-1.5 text-sm text-foreground"><span className={cn("font-semibold", low && "text-warning")}>{Math.floor(planLeft + extra).toLocaleString("en-US")}</span> Cloud Credits left</p>
+        <p className="mb-1.5 text-sm text-foreground"><span className={cn("font-semibold", low && "text-warning")}>{Math.floor(planLeft + extra).toLocaleString("en-US")}</span> Cloudroom credits left</p>
         {extra > 0
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
           : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${share(planLeft, limit) * 100}%` }} /></div>}
       </div>
       <div className="mt-3 flex justify-end">
-        <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
+        <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Cloudroom billing<Icon name="ArrowRight" aria-hidden /></Button>
       </div>
     </section>
   );
@@ -203,14 +204,14 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
   const name = plan.charAt(0).toUpperCase() + plan.slice(1);
   const planLeft = Math.max(0, limit - used), onExtra = planLeft === 0 && extra > 0, out = used >= limit && extra <= 0;
   const left = planLeft + Math.max(0, extra), calm = plan === "free" && (extra > 0 || share(used, limit) < 0.8);
-  const label = <>{name} · <span className={cn("font-semibold tabular-nums", extra > 0 || calm ? "text-foreground" : out ? "text-destructive" : "text-warning-text")}>{Math.floor(left).toLocaleString("en-US")}</span> {onExtra ? "extra credits left" : "credits left"}</>;
+  const label = <>Cloudroom {name} · <span className={cn("font-semibold tabular-nums", extra > 0 || calm ? "text-foreground" : out ? "text-destructive" : "text-warning-text")}>{Math.floor(left).toLocaleString("en-US")}</span> {onExtra ? "extra credits left" : "credits left"}</>;
   return (
     <div className="w-full px-2 pb-1">
       <p className="flex items-center justify-between gap-2 text-xs">
         {onExpand
           ? <button type="button" title="Show the full card" className="flex min-w-0 items-center gap-1 truncate text-muted-foreground hover:text-foreground" onClick={onExpand}>{label}<Icon name="ChevronUp" className="size-3 shrink-0" aria-hidden /></button>
           : <span className="min-w-0 truncate text-muted-foreground">{label}</span>}
-        <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>
+        <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")} aria-label="Open Cloudroom billing">{plan === "free" ? "Upgrade" : "+ buy more"}</button>
       </p>
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />

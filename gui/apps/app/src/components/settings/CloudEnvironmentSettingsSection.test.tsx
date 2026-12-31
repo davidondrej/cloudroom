@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CloudEnvironment } from "@cloudroom/sdk/browser";
+import type { CloudEnvironment, CloudSkills } from "@cloudroom/sdk/browser";
 import { CloudEnvironmentSettingsSection } from "./CloudEnvironmentSettingsSection";
 
 const mocks = vi.hoisted(() => {
@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => {
     githubAccount: vi.fn(),
     gitlabConnection: vi.fn(),
     cloudSkills: vi.fn(),
+    setCloudSkills: vi.fn(),
     macMcpServers: vi.fn(),
     macVariables: vi.fn(),
     importMacVariables: vi.fn(),
@@ -75,6 +76,7 @@ const environment: CloudEnvironment = {
   setup: "# safe fixture",
   mcp: [],
   repoSync: [],
+  commitEmail: "",
 };
 function response(value: unknown) {
   return new Response(JSON.stringify(value));
@@ -272,6 +274,82 @@ it("removes vendor controls if refreshing a previously validated account fails",
     screen.queryByRole("heading", { name: "Cloudroom account environment" }),
   ).toBeNull();
   expect(screen.queryByRole("button", { name: "Save script" })).toBeNull();
+});
+
+it("ignores obsolete ownership and keeps a late legacy skill response in its verified account cache", async () => {
+  const client = buildClient();
+  const skillsA = ["cloudroom-cloud-skills", accountA.id];
+  const skillsB = ["cloudroom-cloud-skills", accountB.id];
+  const skill = (name: string, cloud = false): CloudSkills => ({
+    auto: false, issue: null, localOnly: true, skills: [{ name, cloud, description: "Local fixture skill" }],
+  });
+  const aOriginal = skill("account-a-skill");
+  const aUpdated = skill("account-a-skill", true);
+  const b = skill("account-b-skill");
+  let snapshot = vendor(accountA);
+  mocks.connection.mockImplementation(async () => response(snapshot));
+  // An older service may still include retired fields. They must neither hide
+  // the legacy controls nor start a claim.
+  mocks.cloudroom.cloudSkills
+    .mockResolvedValueOnce({ ...aOriginal, owner: { id: "retired", name: "Retired computer" }, computerId: "local" })
+    .mockResolvedValue(b);
+  let finish!: (value: CloudSkills) => void;
+  mocks.cloudroom.setCloudSkills.mockReturnValue(new Promise<CloudSkills>((resolve) => { finish = resolve; }));
+  show(client);
+
+  const aButton = await screen.findByRole("button", { name: "account-a-skill" });
+  expect(screen.queryByText(/Retired computer/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Use this computer" })).toBeNull();
+  expect(screen.getByText("Cloud skill copying is paused. Choices are saved only on this computer.")).toBeTruthy();
+  fireEvent.click(aButton);
+  await waitFor(() => expect(mocks.cloudroom.setCloudSkills).toHaveBeenCalledExactlyOnceWith({
+    names: ["account-a-skill"], cloud: true,
+  }));
+
+  snapshot = vendor(accountB);
+  await act(async () => { await client.invalidateQueries({ queryKey: ["cloudroom-connection"] }); });
+  expect(await screen.findByRole("button", { name: "account-b-skill" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "account-a-skill" })).toBeNull();
+
+  await act(async () => { finish(aUpdated); });
+  await waitFor(() => expect(client.getQueryData(skillsA)).toEqual(aUpdated));
+  expect(client.getQueryData(skillsB)).toEqual(b);
+  expect(client.getQueryData(["cloudroom-cloud-skills"])).toBeUndefined();
+  expect(client.getQueryData(["cloudroom-environment", accountB.id, revisionB])).toEqual(environment);
+  expect(client.getQueryData(["cloudroom-environment"])).toBeUndefined();
+  expect(screen.queryByRole("button", { name: "account-a-skill" })).toBeNull();
+  expect(screen.getByRole("button", { name: "account-b-skill" }).getAttribute("aria-pressed")).toBe("false");
+});
+
+it("keeps legacy skill controls disabled when dev sync targets production", async () => {
+  mocks.connection.mockResolvedValue(response(vendor()));
+  mocks.cloudroom.cloudSkills.mockResolvedValue({
+    auto: false, issue: null, localOnly: true, devBlocked: true,
+    skills: [{ name: "blocked-fixture-skill", cloud: false, description: "Fixture" }],
+  } satisfies CloudSkills);
+  show();
+
+  const skillButton = await screen.findByRole("button", { name: "blocked-fixture-skill" }) as HTMLButtonElement;
+  expect(skillButton.disabled).toBe(true);
+  expect(screen.getByRole("switch", { name: "Select new local skills automatically" }).getAttribute("disabled")).not.toBeNull();
+  expect(screen.getByText(/Dev build: Cloudroom production sync is blocked/)).toBeTruthy();
+  fireEvent.click(skillButton);
+  expect(mocks.cloudroom.setCloudSkills).not.toHaveBeenCalled();
+});
+
+it("does not send skill edits to an older server that may still upload on save", async () => {
+  mocks.connection.mockResolvedValue(response(vendor()));
+  mocks.cloudroom.cloudSkills.mockResolvedValue({
+    auto: true, issue: null,
+    skills: [{ name: "older-server-skill", cloud: true, description: "Fixture" }],
+  } satisfies CloudSkills);
+  show();
+
+  const skillButton = await screen.findByRole("button", { name: "older-server-skill" }) as HTMLButtonElement;
+  expect(skillButton.disabled).toBe(true);
+  expect(screen.getByText(/choices are read-only until it is updated/)).toBeTruthy();
+  fireEvent.click(skillButton);
+  expect(mocks.cloudroom.setCloudSkills).not.toHaveBeenCalled();
 });
 
 it("does not open account settings without a current session revision", async () => {

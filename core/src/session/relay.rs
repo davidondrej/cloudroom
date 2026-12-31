@@ -3,12 +3,12 @@
 //! own records, wakes the other sandbox and calls its `/relay`. This Core keeps each turn report until the website
 //! takes it, and stays awake for it.
 use super::{
-    Local, Manager, Session, SessionState,
-    children::{NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, untold},
+    Local, Manager, Session, SessionState, TellOrigin,
+    children::{NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, steered, untold},
     history::ApiError,
     thread::{
         Failure, NO_PARENT, archive_under, compact_note, deliver, fail, random_key, record, retire,
-        revive, session_failure, start_error, starting, website_failure,
+        session_failure, start_error, starting, website_failure,
     },
 };
 use axum::{
@@ -49,16 +49,18 @@ const PARENT_BUSY: &str = "The other thread's Cloudroom is busy or updating. Try
 const DISK_FULL: &str = "Not delivered: the other thread's cloud disk is full or can't be measured, so its work is paused. The user can free space there with Clear caches & builds.";
 fn unconfirmed(why: &str) -> String {
     format!(
-        "Could not confirm your parent got it ({why}). It may have, so sending it again may deliver it twice."
+        "Could not confirm your parent got it ({why}). It may have, so sending it again without its request ID may deliver it twice."
     )
 }
-/// The website's answer for a thread that moved to the Mac (web/lib/mobile.ts, `threadCore`).
-const MOVED: &str = "This thread moved to the Mac.";
-const PARENT_MOVED: &str = "Not delivered: your parent moved to the user's Mac, and Cloud children can't message a Local parent yet. The app can still forward your completed-turn reply to your current Local parent while it is open.";
+/// The website's answer to a tell for this thread's parent when it runs on the user's computer: moved there, or never
+/// in Cloud (web/lib/mobile.ts, `subagent`).
+#[cfg(test)]
+const PARENT_ON_COMPUTER: &str = "Not delivered: your parent runs on the user's computer, which this message can't reach. It still gets your reply when this turn ends.";
+
 const STARTING: &str = "This child is still starting in its own sandbox.";
 /// A relayed `tell --mode queue` ends its request ID with this: the website passes on only the ID and text, and an
 /// older Core ignores it and steers, as before (#1517).
-const QUEUE: &str = "_queue";
+pub(super) const QUEUE: &str = "_queue";
 /// `thread archive` when the website only queued it (web/lib/mobile.ts `relayKept`), which tries for about two minutes
 /// and then tries to tell this thread if it failed. A parent that moved to the Mac meanwhile never hears.
 fn archive_queued(id: &str) -> String {
@@ -202,7 +204,7 @@ pub(super) async fn command(
     action: &str,
     text: Option<&str>,
     to_parent: bool,
-    queue: bool,
+    key: Option<&str>,
 ) -> Result<Json<Value>, Failure> {
     // A caller sharing another thread's sandbox has no link of its own on the website: its children in sandboxes of
     // their own are linked to this sandbox's thread (ADR 20261104-015709), so commands for them go through the
@@ -237,8 +239,15 @@ pub(super) async fn command(
             if other { MAYBE_NOTE } else { APP_NOTE },
         );
     };
-    let key = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
-    let request = format!("relay_{key}{}", if queue { QUEUE } else { "" });
+    // A tell's own ID (`tell --request-id`), with `QUEUE` at its end for `--mode queue`: the same one again is the
+    // same request, which its Core takes once.
+    let request = match key {
+        Some(key) => format!("relay_{key}"),
+        None => format!(
+            "relay_{}",
+            random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?
+        ),
+    };
     let body = json!({"action":action,"thread":id,"text":text,"request_id":request,"label":other,"parent":to_parent});
     let failed = start_error(m, caller, id).filter(|_| action != "archive");
     let mut answer = match api.post_waking("relay", &body).await {
@@ -278,31 +287,24 @@ pub(super) async fn command(
         Err(ApiError::Status(404, _)) if id == "parent" => {
             return Err(fail(StatusCode::CONFLICT, NO_PARENT));
         }
-        Err(ApiError::Status(503, ref message)) if id == "parent" && message == DISK_FULL => {
+        Err(ApiError::Status(503, ref message)) if up && message == DISK_FULL => {
             return Err(fail(
                 StatusCode::CONFLICT,
                 "Not delivered: your parent's cloud disk is full or can't be measured, so its work is paused. The user can free space in your parent's thread with Clear caches & builds; send it again after that.",
             ));
         }
-        // The parent may have it already, and a resend gets a new request ID, so never ask for one. Only the
-        // website's own "parent busy" 503 means the parent refused it.
+        // The parent may have it already: only a resend under this request ID is safe (thread.rs `resend`). Only
+        // the website's own "parent busy" 503 means the parent refused it.
         Err(ApiError::Status(status, ref message))
-            if id == "parent" && status >= 500 && !(status == 503 && message == PARENT_BUSY) =>
+            if up && status >= 500 && !(status == 503 && message == PARENT_BUSY) =>
         {
             return Err(fail(
                 StatusCode::BAD_GATEWAY,
                 &unconfirmed(&format!("HTTP {status}")),
             ));
         }
-        Err(ApiError::Network(_)) if id == "parent" => {
+        Err(ApiError::Network(_)) if up => {
             return Err(fail(StatusCode::BAD_GATEWAY, &unconfirmed("network error")));
-        }
-        // Its parent moved to the Mac (#1015): the website refuses that closed Cloud session and never wakes it, and
-        // nothing here reaches a Local parent yet. The same 410, in words the agent can act on.
-        Err(ApiError::Status(410, message))
-            if action == "tell" && up && !other && message == MOVED =>
-        {
-            return Err(fail(StatusCode::GONE, PARENT_MOVED));
         }
         answer => answer.map_err(|error| website_failure(error, "reach the child"))?,
     };
@@ -311,7 +313,10 @@ pub(super) async fn command(
         "stop" => "stopped",
         _ => "archived",
     };
-    if !other && id != "parent" {
+    // Only its own subagent reports back, so only that counts as a child at work: never its parent, nor another
+    // thread the website says isn't under it (`own`).
+    let own = answer.as_object_mut().and_then(|a| a.remove("own")) != Some(json!(false));
+    if !other && !up && own {
         // An archive its child's Core took names the reports it may still send (#1000); a queued one names none.
         let late = answer["late"].take();
         note_child(m, caller, id, state, &late);
@@ -321,6 +326,9 @@ pub(super) async fn command(
         answer["note"] = json!(archive_queued(id));
     }
     answer["id"] = json!(id);
+    if let Some(key) = key {
+        answer["request_id"] = json!(key.strip_suffix(QUEUE).unwrap_or(key));
+    }
     Ok(Json(answer))
 }
 
@@ -448,8 +456,15 @@ async fn receive(
     };
     let owner = from.as_deref().and_then(|child| starter(&m, child));
     // A report from a child no session here has named yet, while a start is still unnamed, may be that start's:
-    // it waits, so it can't land on the wrong session.
-    if input.action == "report" && owner.is_none() && unnamed_start(&m.local.lock().unwrap()) {
+    // it waits, so it can't land on the wrong session. One a session here already knows never waits.
+    let unnamed = |local: &Local| {
+        let knows = |s: &Session| {
+            let known = |c: &String| s.started.contains(c) || s.child_states.contains_key(c);
+            from.as_ref().is_some_and(known)
+        };
+        unnamed_start(local) && !local.sessions.values().any(knows)
+    };
+    if input.action == "report" && owner.is_none() && unnamed(&m.local.lock().unwrap()) {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "This child's start isn't recorded yet. Retry shortly.",
@@ -552,12 +567,24 @@ async fn receive(
         let refused = super::Error::Conflict("storage unsafe; new execution is blocked");
         return Err(session_failure(refused));
     }
+    let report = input.action == "report";
+    // Only the existing server-authorized parent tell can ask to recover a lost
+    // child. Child reports and child-to-parent messages cannot restart it.
     if input.action == "tell" && from.is_none() {
-        revive(&m, &id, &request, None);
+        let _ = m.revive_for_tell(&id, &request, TellOrigin::Relayed);
     }
-    let answer = deliver(&m, &id, &request, prompt, true, None, queue).await?;
-    // A steer not yet confirmed may still fail; the sender retries, and a failed steer is then queued instead.
+    let answer = deliver(&m, &id, &request, prompt.clone(), true, None, queue).await?;
     let steering = m.receipt(&id, &format!("{request}_steer"));
+    // A report follows the rule for a child in this sandbox (children.rs `steered`): a steer that did not reach the
+    // agent and no longer can falls back to the queue, so the parent always hears of the turn.
+    let lost = |s: &super::Receipt| {
+        let local = m.local.lock().unwrap();
+        local.sessions.get(&id).is_some_and(|p| !steered(p, s))
+    };
+    if report && m.receipt(&id, &request).is_none() && steering.as_ref().is_some_and(lost) {
+        return deliver(&m, &id, &request, prompt, true, None, true).await;
+    }
+    // A steer not yet confirmed may still fail; the sender retries, and a failed steer is then queued instead.
     if m.receipt(&id, &request).is_none() && steering.is_some_and(|s| s.state == "accepted") {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -821,6 +848,34 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
     })
 }
 
+/// Next live turn state (`working`, `waiting`, `error`, `idle`) to report to the website for the primary session.
+/// Only reports real transitions and skips initial `idle` before any prompt has run so new sandboxes stay silent.
+fn next_turn_state(
+    local: &Local,
+    secrets: &crate::secrets::Secrets,
+) -> Option<(String, &'static str)> {
+    local.sessions.values().find_map(|s| {
+        if s.archived || s.parent_session.is_some() || s.close_request.is_some() {
+            return None;
+        }
+        let waiting_continue = local
+            .sessions
+            .values()
+            .any(|o| o.continuing.as_deref() == Some(&s.session_id));
+        if waiting_continue {
+            return None;
+        }
+        let state = s.live_turn_state(secrets.has_pending(&s.session_id));
+        if s.reported_turn_state == Some(state) {
+            return None;
+        }
+        if s.reported_turn_state.is_none() && state == "idle" && !s.has_dispatched {
+            return None;
+        }
+        Some((s.session_id.clone(), state))
+    })
+}
+
 /// Child starts the website hasn't finished, by session, request ID and the request to repeat. An archived thread's
 /// stay unstarted.
 fn pending_starts(local: &Local) -> Vec<(String, String, Value)> {
@@ -1074,7 +1129,44 @@ impl Manager {
         tokio::spawn(async move {
             let mut wait = Duration::from_secs(5);
             while !manager.is_stopping() {
-                let due = next_thread_report(&manager.local.lock().unwrap());
+                let (due, turn_due) = {
+                    let local = manager.local.lock().unwrap();
+                    let due = next_thread_report(&local);
+                    let turn = if due.is_none() {
+                        next_turn_state(&local, &manager.secrets)
+                    } else {
+                        None
+                    };
+                    (due, turn)
+                };
+                if let Some((session, turn_state)) = turn_due {
+                    let now = crate::observability::now_ms();
+                    let body = json!({
+                        "request_id": format!("turn_{now}_{turn_state}"),
+                        "session": session,
+                        "wake": manager.wake_id(),
+                        "turn_state": turn_state,
+                        "at": now,
+                    });
+                    let done = match api.post("thread", &body).await {
+                        Ok(_) | Err(ApiError::Status(400 | 403 | 404 | 409 | 410, _)) => {
+                            if let Some(s) =
+                                manager.local.lock().unwrap().sessions.get_mut(&session)
+                            {
+                                s.reported_turn_state = Some(turn_state);
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    if done {
+                        wait = Duration::from_secs(5);
+                        continue;
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(300));
+                    continue;
+                }
                 let Some((session, report)) = due else {
                     if changed.changed().await.is_err() {
                         return;
@@ -1218,6 +1310,74 @@ mod tests {
             settle_starts(&local, "a", Duration::from_secs(60)),
         );
         assert!(quick.await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tell for a parent on the user's computer (#247, #1015) waits in the sandbox thread's own records for the app.
+    /// A local parent tell is refused and never journals an action for the app.
+    #[tokio::test]
+    async fn a_tell_for_a_parent_on_the_users_computer_does_not_queue() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let gone = || async { (StatusCode::GONE, Json(json!({"error":PARENT_ON_COMPUTER}))) };
+        tokio::spawn(
+            async move { axum::serve(site, Router::new().route("/relay", post(gone))).await },
+        );
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-parent-tell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = Manager::open(config).unwrap();
+        for (id, input) in [
+            ("own", json!({})),
+            ("kid", json!({"parent_session":"own"})),
+            ("side", json!({"fork":{"session":"own"}})),
+        ] {
+            let start =
+                json!({"request_id":"s","command":"start","state":"completed","input":input});
+            m.local
+                .lock()
+                .unwrap()
+                .append(id, "receipt", start, None)
+                .unwrap();
+        }
+        let told = |id: &'static str| {
+            let m = m.clone();
+            async move {
+                let records = m.records(id, 0).await.unwrap().into_iter();
+                records
+                    .filter(|r| r.kind == "parent_tell")
+                    .map(|r| r.data)
+                    .collect::<Vec<_>>()
+            }
+        };
+        for id in ["own", "kid", "side"] {
+            let refused = command(&m, id, "parent", "tell", Some("halfway"), true, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.0, refused.1.0["error"].as_str()),
+                (StatusCode::GONE, Some(PARENT_ON_COMPUTER)),
+                "{id}"
+            );
+            assert!(told(id).await.is_empty(), "{id}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

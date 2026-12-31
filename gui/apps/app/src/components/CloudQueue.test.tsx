@@ -1,0 +1,53 @@
+// @vitest-environment jsdom
+
+import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { PlanCard } from "./CloudQueue.js";
+
+const mocks = vi.hoisted(() => ({
+  useCloudroomAccount: vi.fn(),
+  useHiddenUntil: vi.fn(),
+}));
+vi.mock("@/hooks/queries/cloudroom-queries", () => ({
+  useCloudroomAccount: mocks.useCloudroomAccount,
+}));
+vi.mock("@/lib/popups", () => ({
+  useHiddenUntil: mocks.useHiddenUntil,
+  usePopup: vi.fn(),
+  useCreditsCohort: vi.fn(),
+}));
+vi.mock("@/lib/upgrade-prompt", () => ({
+  openUpgrade: vi.fn(),
+  useUpgradePromptViewed: vi.fn(),
+}));
+
+const usage = { plan: "free", credits: 90, creditsLimit: 100 };
+const linked = { account: { id: "fixture" }, planUsage: usage };
+afterEach(cleanup);
+
+function show(account: unknown, hidden = false) {
+  mocks.useCloudroomAccount.mockReturnValue({ data: account });
+  mocks.useHiddenUntil.mockReturnValue({ hidden, show: vi.fn(), hideFor: vi.fn() });
+  render(<TooltipProvider><PlanCard /></TooltipProvider>);
+}
+
+it("labels linked-account expanded credits and billing as Cloudroom", () => {
+  show(linked);
+  expect(screen.getByRole("region", { name: "Cloudroom Free plan" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Cloudroom billing" })).toBeTruthy();
+});
+
+it("keeps Cloudroom identity in the compact credit meter", () => {
+  show(linked, true);
+  expect(screen.getByRole("button", { name: /Cloudroom Free/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open Cloudroom billing" })).toBeTruthy();
+});
+
+it.each([{ account: null }, { signedOut: true }, { selfHosted: true }])(
+  "does not present Cloudroom credits on an unrelated connection: %j",
+  (overrides) => {
+    show({ ...linked, ...overrides });
+    expect(screen.queryByText(/Cloudroom Free/)).toBeNull();
+  },
+);

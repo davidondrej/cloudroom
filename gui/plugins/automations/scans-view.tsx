@@ -164,6 +164,7 @@ export function ScansView() {
         <ScanDoor
           {...workflow}
           dim={noChats}
+          note={WORKFLOW_NOTE}
           title={workflow.running ? <>Reading your<br />{chats ? `${fmt(chats)} chats…` : "chats…"}</> : <>See how you<br />actually work.</>}
           body={
             workflow.running
@@ -179,6 +180,7 @@ export function ScansView() {
           {...cyber}
           title={cyber.running ? <>Finding what's<br />exposed…</> : <>Find what's<br />exposed.</>}
           body={cyber.running ? runningBody : "Checks this computer and your repos for known CVEs and leaked keys. Gives you 2 loops."}
+          note={cyberNote(free)}
         />
       </div>
       <p className="mt-3 text-center text-xs text-muted-foreground/70">
@@ -188,10 +190,15 @@ export function ScansView() {
   );
 }
 
-function ScanDoor({ kind, title, body, cta, running, disabled, dim, onClick }: {
+// What leaves the computer, shown before the click (user report, 2026-11-28): the readers are Cloud threads.
+export const WORKFLOW_NOTE = "Reads your chats in the cloud.";
+export const cyberNote = (free: boolean) => `Clones up to ${free ? 3 : 8} repos to the cloud.`;
+
+function ScanDoor({ kind, title, body, note, cta, running, disabled, dim, onClick }: {
   kind: ScanKind;
   title: ReactNode;
   body: string;
+  note: string;
   cta: string;
   running: boolean;
   disabled: boolean;
@@ -239,9 +246,15 @@ function ScanDoor({ kind, title, body, cta, running, disabled, dim, onClick }: {
         <span className="mt-2 block text-[46px] leading-[1.05] font-extrabold tracking-[-0.045em]">{title}</span>
         <span className="mt-3 block max-w-[290px] text-[15px] leading-snug text-[#F5F0E1]/55">{body}</span>
       </span>
-      <span className={cn("absolute bottom-7 left-7 flex h-11 items-center gap-2 rounded-[7px] bg-[#BFFF00] px-5 text-[15px] font-semibold text-[#0a0a0a]", dim && "opacity-50")}>
-        {cta}
-        <Icon name="ArrowRight" className="size-4" aria-hidden />
+      <span className="absolute right-7 bottom-7 left-7 flex flex-wrap items-center gap-x-4 gap-y-2">
+        <span className={cn("flex h-11 shrink-0 items-center gap-2 rounded-[7px] bg-[#BFFF00] px-5 text-[15px] font-semibold text-[#0a0a0a]", dim && "opacity-50")}>
+          {cta}
+          <Icon name="ArrowRight" className="size-4" aria-hidden />
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5 text-[12px] leading-snug text-[#F5F0E1]/55">
+          <Icon name="Cloud" className="size-3.5 shrink-0" aria-hidden />
+          {note}
+        </span>
       </span>
     </button>
   );

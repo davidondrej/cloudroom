@@ -1,18 +1,13 @@
-Edit a file in Cloudroom instead of only reading it. It applies to every place where Cloudroom opens a file: chat links, the file search, and `room-cli thread open`. The editor is Monaco, the editor from VS Code.
+Edit code and text files directly inside Cloudroom with Monaco instead of read-only preview.
 
-## What you get
+## Features
 
-- Edit and save with Cmd+S, or Ctrl+S on Linux and Windows. If the file changed on disk since you opened it, the save stops and offers Reload or Overwrite.
-- Find in file with Cmd+F or Ctrl+F, multiple cursors, block selection, bracket matching, and code folding.
-- Syntax highlighting for about 86 common file types.
-- A file tree that you toggle from the file bar. Filter by path, expand directories, and open another file. Right-click a row to copy its absolute path, relative path, or filename.
-- Command palette actions for fold, unfold, sort selected lines, and copy the path of the current file.
-- Colors that follow your Cloudroom theme, including light and dark switches and custom palettes.
+- Save with Cmd+S (Ctrl+S on Linux/Windows) and conflict detection (Reload or Overwrite) when a file changes on disk.
+- Find in file (Cmd+F / Ctrl+F), multi-cursor editing, bracket matching, code folding, and syntax highlighting for ~86 file extensions.
+- Collapsible, filterable, resizable file tree with right-click path copy actions.
+- Command palette actions for fold levels, unfold, sorting selected lines, and copying the current file's path.
+- Automatic theme matching across light, dark, and custom Cloudroom themes.
 
-## How it works
+## Limits
 
-The plugin claims common code, configuration, and text extensions. Binary files such as images and PDFs stay with Cloudroom's own preview. Files larger than 8 MB open in the read-only preview.
-
-To change the opener for one file type, go to Settings and open File openers. Right-click a file link for a one-off Open with choice.
-
-There is no language server. Go-to-definition, find references, and type checking are not available.
+Binary files, files over 8 MB, and Cloud thread files fall back to Cloudroom's built-in preview.

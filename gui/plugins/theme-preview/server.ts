@@ -4,7 +4,10 @@ import { resolve } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-const swatchSchema = z
+const FONT_SANS = '"Inter Variable", Inter, sans-serif';
+const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+
+const paletteSwatchSchema = z
   .object({
     canvas: z.string().nullable(),
     sidebar: z.string().nullable(),
@@ -17,31 +20,85 @@ const swatchSchema = z
   })
   .strict();
 
-const themeSchema = z
+const themeItemSchema = z
   .object({
     id: z.string(),
     name: z.string(),
-    light: swatchSchema.nullable(),
-    dark: swatchSchema.nullable(),
+    light: paletteSwatchSchema.nullable(),
+    dark: paletteSwatchSchema.nullable(),
   })
   .strict();
 
-const catalogSchema = z
+const themeCatalogSchema = z
   .object({
     activeThemeId: z.string().nullable(),
-    themes: z.array(themeSchema),
+    themes: z.array(themeItemSchema),
     revision: z.number().int().nonnegative(),
   })
   .strict();
 
+export type PaletteSwatch = z.infer<typeof paletteSwatchSchema>;
+export type ThemeCatalogPayload = z.infer<typeof themeCatalogSchema>;
+
 export const rpcContract = defineRpcContract({
-  themeCatalog: { input: z.object({}).strict(), output: catalogSchema },
-  setTheme: { input: z.object({ themeId: z.string().min(1) }).strict(), output: catalogSchema },
+  themeCatalog: { input: z.object({}).strict(), output: themeCatalogSchema },
+  setTheme: { input: z.object({ themeId: z.string().min(1) }).strict(), output: themeCatalogSchema },
 });
 
-export type ThemeSwatch = z.infer<typeof swatchSchema>;
+const mkSwatch = (canvas: string, fg: string, primary: string, accent: string, mixPct: string): PaletteSwatch => ({
+  canvas,
+  sidebar: `color-mix(in oklch, ${fg} ${mixPct}, ${canvas})`,
+  card: canvas,
+  primary,
+  accent,
+  foreground: fg,
+  fontSans: FONT_SANS,
+  fontMono: FONT_MONO,
+});
 
-const SWATCH_TOKENS: ReadonlyArray<[keyof ThemeSwatch, readonly string[]]> = [
+export const CORE_THEMES: readonly { id: string; name: string; light: PaletteSwatch; dark: PaletteSwatch }[] = [
+  {
+    id: "default",
+    name: "Default",
+    light: mkSwatch("oklch(1 0 0)", "oklch(0.3211 0 0)", "oklch(0.27 0 0)", "oklch(0.55 0.1 250)", "2.2%"),
+    dark: mkSwatch("oklch(0.195 0 0)", "oklch(0.81 0 0)", "oklch(0.82 0 0)", "oklch(0.72 0.09 250)", "4.3%"),
+  },
+  {
+    id: "nord",
+    name: "Nord",
+    light: mkSwatch("#eceff4", "#2e3440", "#5e81ac", "#5e81ac", "2.2%"),
+    dark: mkSwatch("#2e3440", "#d8dee9", "#88c0d0", "#88c0d0", "4.3%"),
+  },
+  {
+    id: "dracula",
+    name: "Dracula",
+    light: mkSwatch("#f8f8f2", "#282a36", "#7d5bbe", "#1f6f8b", "2.2%"),
+    dark: mkSwatch("#282a36", "#f8f8f2", "#bd93f9", "#8be9fd", "4.3%"),
+  },
+  {
+    id: "solarized",
+    name: "Solarized",
+    light: mkSwatch("#fdf6e3", "#073642", "#268bd2", "#268bd2", "2.2%"),
+    dark: mkSwatch("#002b36", "#93a1a1", "#268bd2", "#2aa198", "4.3%"),
+  },
+  {
+    id: "gruvbox",
+    name: "Gruvbox",
+    light: mkSwatch("#fbf1c7", "#3c3836", "#076678", "#076678", "2.2%"),
+    dark: mkSwatch("#282828", "#ebdbb2", "#83a598", "#83a598", "4.3%"),
+  },
+  {
+    id: "catppuccin",
+    name: "Catppuccin",
+    light: mkSwatch("#eff1f5", "#4c4f69", "#8839ef", "#1e66f5", "2.2%"),
+    dark: mkSwatch("#1e1e2e", "#cdd6f4", "#cba6f7", "#89b4fa", "4.3%"),
+  },
+];
+
+const CORE_MAP = new Map(CORE_THEMES.map((t) => [t.id, t] as const));
+const DEFAULT_SWATCHES = CORE_MAP.get("default")!;
+
+const SWATCH_KEYS: readonly [keyof PaletteSwatch, readonly string[]][] = [
   ["canvas", ["canvas", "background"]],
   ["sidebar", ["sidebar"]],
   ["card", ["card"]],
@@ -52,581 +109,314 @@ const SWATCH_TOKENS: ReadonlyArray<[keyof ThemeSwatch, readonly string[]]> = [
   ["fontMono", ["font-mono"]],
 ];
 
-/**
- * Which mode a top-level block contributes to, including declarations shared
- * by both modes through `:root`. Element-scoped blocks (for
- * example `.dark .fixed.bg-sidebar`) are skipped: their values are true, but
- * they describe one surface rather than the palette a chip should advertise.
- */
-export function classifySelector(selector: string): "shared" | "light" | "dark" | null {
-  const parts = selector
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  if (parts.length === 0) return null;
-  let sawShared = false;
-  let sawLight = false;
-  let sawDark = false;
-  for (const part of parts) {
-    if (/\s/.test(part.replace(/:not\([^)]*\)/g, ""))) return null; // descendant selector
-    if (part === ":root") sawShared = true;
-    else if (part === ".light" || part === ".light:not(.dark)" || part === ":root:not(.dark)" || part === "html:not(.dark)") sawLight = true;
-    else if (part === ".dark" || part === ":root.dark" || part === "html.dark") sawDark = true;
+const LIGHT_SEL = new Set([".light", ".light:not(.dark)", ":root:not(.dark)", "html:not(.dark)"]);
+const DARK_SEL = new Set([".dark", ":root.dark", "html.dark"]);
+
+export function matchSelectorScope(selector: string): "both" | "light" | "dark" | null {
+  const items = selector.split(",").map((s) => s.trim()).filter(Boolean);
+  if (items.length === 0) return null;
+  let both = false;
+  let light = false;
+  let dark = false;
+  for (const item of items) {
+    if (/\s/.test(item.replace(/:not\([^)]*\)/g, ""))) return null;
+    if (item === ":root") both = true;
+    else if (LIGHT_SEL.has(item)) light = true;
+    else if (DARK_SEL.has(item)) dark = true;
     else return null;
   }
-  // `:root` still matches when the root carries `.dark`; in a selector list
-  // such as `:root, .light` it therefore establishes shared defaults that a
-  // later dark block may override.
-  if (sawShared) return "shared";
-  if (sawDark && !sawLight) return "dark";
-  if (sawLight && !sawDark) return "light";
+  if (both) return "both";
+  if (dark && !light) return "dark";
+  if (light && !dark) return "light";
   return null;
 }
 
-/**
- * Pull the palette a theme advertises out of its CSS. Later declarations win,
- * which is how the cascade resolves them, so a variant's override block beats
- * the base it was built on.
- */
-export function parseThemeSwatches(css: string): { light: ThemeSwatch | null; dark: ThemeSwatch | null } {
-  const declarations: { light: Map<string, string>; dark: Map<string, string> } = {
-    light: new Map(),
-    dark: new Map(),
-  };
-  // Comments first: a block comment that mentions a selector would otherwise be
-  // captured as part of the next selector and disqualify the whole block.
-  const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const blocks = source.matchAll(/([^{}]+)\{([^{}]*)\}/g);
-  for (const block of blocks) {
-    const mode = classifySelector(block[1]);
-    if (!mode) continue;
-    for (const declaration of block[2].matchAll(/--([a-zA-Z0-9-]+)\s*:\s*([^;]+);/g)) {
-      if (mode === "shared") {
-        declarations.light.set(declaration[1], declaration[2].trim());
-        declarations.dark.set(declaration[1], declaration[2].trim());
+function expandVar(token: string, env: Map<string, string>, visited = new Set<string>()): string | null {
+  if (visited.has(token)) return null;
+  const raw = env.get(token);
+  if (raw === undefined) return null;
+  const nextVisited = new Set(visited).add(token);
+  let cur = raw;
+  for (let i = 0; i < 16 && cur.includes("var("); i++) {
+    const prev = cur;
+    cur = cur.replace(
+      /var\(\s*--([a-zA-Z0-9-]+)(?:\s*,\s*([^()]*))?\s*\)/g,
+      (full, ref: string, fb: string | undefined) => expandVar(ref, env, nextVisited) ?? fb?.trim() ?? full,
+    );
+    if (cur === prev) break;
+  }
+  return cur.includes("var(") ? null : cur;
+}
+
+export function extractSwatchesFromCss(css: string): { light: PaletteSwatch; dark: PaletteSwatch } {
+  const vars = { light: new Map<string, string>(), dark: new Map<string, string>() };
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  for (const [, sel, body] of stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const scope = matchSelectorScope(sel);
+    if (!scope) continue;
+    for (const [, name, val] of body.matchAll(/--([a-zA-Z0-9-]+)\s*:\s*([^;]+);/g)) {
+      const trimmed = val.trim();
+      if (scope === "both") {
+        vars.light.set(name, trimmed);
+        vars.dark.set(name, trimmed);
       } else {
-        declarations[mode].set(declaration[1], declaration[2].trim());
+        vars[scope].set(name, trimmed);
       }
     }
   }
 
-  const resolveToken = (name: string, tokens: Map<string, string>, seen = new Set<string>()): string | null => {
-    if (seen.has(name)) return null;
-    const value = tokens.get(name);
-    if (value === undefined) return null;
-    const nextSeen = new Set(seen).add(name);
-    let resolved = value;
-    for (let depth = 0; depth < 16 && resolved.includes("var("); depth += 1) {
-      const before = resolved;
-      resolved = resolved.replace(
-        /var\(\s*--([a-zA-Z0-9-]+)(?:\s*,\s*([^()]*))?\s*\)/g,
-        (whole, referenced: string, fallback: string | undefined) =>
-          resolveToken(referenced, tokens, nextSeen) ?? fallback?.trim() ?? whole,
-      );
-      if (resolved === before) break;
+  const finish = (mode: "light" | "dark"): PaletteSwatch => {
+    const base = DEFAULT_SWATCHES[mode];
+    const merged = new Map<string, string>();
+    for (const [field, names] of SWATCH_KEYS) {
+      for (const n of names) merged.set(n, base[field] ?? "");
     }
-    return resolved.includes("var(") ? null : resolved;
+    for (const [k, v] of vars[mode]) merged.set(k, v);
+    const out = {} as PaletteSwatch;
+    for (const [field, names] of SWATCH_KEYS) {
+      const pick = names.find((n) => vars[mode].has(n)) ?? names[0]!;
+      out[field] = expandVar(pick, merged) ?? base[field];
+    }
+    return out;
   };
 
-  const build = (source: Map<string, string>, mode: "light" | "dark"): ThemeSwatch => {
-    const base = BUILTIN_SWATCHES.default[mode];
-    const tokens = new Map<string, string>();
-    for (const [key, candidates] of SWATCH_TOKENS) {
-      for (const candidate of candidates) tokens.set(candidate, base[key] ?? "");
-    }
-    for (const [name, value] of source) tokens.set(name, value);
-    const swatch = {} as ThemeSwatch;
-    for (const [key, candidates] of SWATCH_TOKENS) {
-      const token = candidates.find((candidate) => source.has(candidate)) ?? candidates[0];
-      swatch[key] = resolveToken(token, tokens) ?? base[key];
-    }
-    return swatch;
-  };
-  return { light: build(declarations.light, "light"), dark: build(declarations.dark, "dark") };
+  return { light: finish("light"), dark: finish("dark") };
 }
 
-function customThemeCssCandidates(dir: string, id: string): string[] {
-  return [resolve(dir, id, "theme.css"), resolve(dir, `${id}.css`)];
-}
+const PLUGIN_THEME_RE = /^plugin:([^:]+):(.+)$/;
 
-async function readCustomThemeCss(directory: string, id: string, signal?: AbortSignal): Promise<string | null> {
-  for (const candidate of customThemeCssCandidates(directory, id)) {
-    try {
-      return await readFile(candidate, { encoding: "utf8", signal });
-    } catch {
-      signal?.throwIfAborted();
-      // try the next layout
-    }
-  }
-  return null;
-}
-
-/**
- * bb's bundled palettes, with swatches extracted from bb's own source
- * (apps/app/src/components/ui/theme.css and lib/themes/*.ts at bb@c942421a4):
- * each builtin's overrides overlaid on the base theme, var() references
- * inlined. color-mix() strings are kept verbatim — the browser resolves them.
- */
-export const BUILTIN_THEMES: ReadonlyArray<{ id: string; name: string }> = [
-  { id: "default", name: "Default" },
-  { id: "nord", name: "Nord" },
-  { id: "dracula", name: "Dracula" },
-  { id: "solarized", name: "Solarized" },
-  { id: "gruvbox", name: "Gruvbox" },
-  { id: "catppuccin", name: "Catppuccin" },
-];
-
-export const BUILTIN_SWATCHES: Record<string, { light: ThemeSwatch; dark: ThemeSwatch }> = {
-  "default": {
-    "light": {
-      "canvas": "oklch(1 0 0)",
-      "sidebar": "color-mix(in oklch, oklch(0.3211 0 0) 2.2%, oklch(1 0 0))",
-      "card": "oklch(1 0 0)",
-      "primary": "oklch(0.27 0 0)",
-      "accent": "oklch(0.55 0.1 250)",
-      "foreground": "oklch(0.3211 0 0)",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "oklch(0.195 0 0)",
-      "sidebar": "color-mix(in oklch, oklch(0.81 0 0) 4.3%, oklch(0.195 0 0))",
-      "card": "oklch(0.195 0 0)",
-      "primary": "oklch(0.82 0 0)",
-      "accent": "oklch(0.72 0.09 250)",
-      "foreground": "oklch(0.81 0 0)",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  },
-  "nord": {
-    "light": {
-      "canvas": "#eceff4",
-      "sidebar": "color-mix(in oklch, #2e3440 2.2%, #eceff4)",
-      "card": "#eceff4",
-      "primary": "#5e81ac",
-      "accent": "#5e81ac",
-      "foreground": "#2e3440",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "#2e3440",
-      "sidebar": "color-mix(in oklch, #d8dee9 4.3%, #2e3440)",
-      "card": "#2e3440",
-      "primary": "#88c0d0",
-      "accent": "#88c0d0",
-      "foreground": "#d8dee9",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  },
-  "dracula": {
-    "light": {
-      "canvas": "#f8f8f2",
-      "sidebar": "color-mix(in oklch, #282a36 2.2%, #f8f8f2)",
-      "card": "#f8f8f2",
-      "primary": "#7d5bbe",
-      "accent": "#1f6f8b",
-      "foreground": "#282a36",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "#282a36",
-      "sidebar": "color-mix(in oklch, #f8f8f2 4.3%, #282a36)",
-      "card": "#282a36",
-      "primary": "#bd93f9",
-      "accent": "#8be9fd",
-      "foreground": "#f8f8f2",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  },
-  "solarized": {
-    "light": {
-      "canvas": "#fdf6e3",
-      "sidebar": "color-mix(in oklch, #073642 2.2%, #fdf6e3)",
-      "card": "#fdf6e3",
-      "primary": "#268bd2",
-      "accent": "#268bd2",
-      "foreground": "#073642",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "#002b36",
-      "sidebar": "color-mix(in oklch, #93a1a1 4.3%, #002b36)",
-      "card": "#002b36",
-      "primary": "#268bd2",
-      "accent": "#2aa198",
-      "foreground": "#93a1a1",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  },
-  "gruvbox": {
-    "light": {
-      "canvas": "#fbf1c7",
-      "sidebar": "color-mix(in oklch, #3c3836 2.2%, #fbf1c7)",
-      "card": "#fbf1c7",
-      "primary": "#076678",
-      "accent": "#076678",
-      "foreground": "#3c3836",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "#282828",
-      "sidebar": "color-mix(in oklch, #ebdbb2 4.3%, #282828)",
-      "card": "#282828",
-      "primary": "#83a598",
-      "accent": "#83a598",
-      "foreground": "#ebdbb2",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  },
-  "catppuccin": {
-    "light": {
-      "canvas": "#eff1f5",
-      "sidebar": "color-mix(in oklch, #4c4f69 2.2%, #eff1f5)",
-      "card": "#eff1f5",
-      "primary": "#8839ef",
-      "accent": "#1e66f5",
-      "foreground": "#4c4f69",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    },
-    "dark": {
-      "canvas": "#1e1e2e",
-      "sidebar": "color-mix(in oklch, #cdd6f4 4.3%, #1e1e2e)",
-      "card": "#1e1e2e",
-      "primary": "#cba6f7",
-      "accent": "#89b4fa",
-      "foreground": "#cdd6f4",
-      "fontSans": "\"Inter Variable\", Inter, sans-serif",
-      "fontMono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    }
-  }
-};
-
-/** Flatten `sdk.theme.catalog()` into a selectable list with palette previews. */
-export async function buildCatalog(
-  result: unknown,
-  readCss: (id: string) => Promise<string | null>,
-): Promise<z.infer<typeof catalogSchema>> {
-  const c = (result ?? {}) as Record<string, unknown>;
-  const active = c.active as Record<string, unknown> | undefined;
-  const activeThemeId = typeof active?.themeId === "string" ? active.themeId : null;
-
-  const entries: Array<{ id: string; name: string }> = [];
-  for (const id of Array.isArray(c.custom) ? c.custom : []) {
-    if (typeof id === "string") entries.push({ id, name: id });
-  }
-  for (const plugin of Array.isArray(c.plugins) ? c.plugins : []) {
-    const entry = plugin as Record<string, unknown>;
-    if (typeof entry.id === "string") {
-      entries.push({ id: entry.id, name: typeof entry.name === "string" ? entry.name : entry.id });
-    }
-  }
-  for (const builtin of BUILTIN_THEMES) {
-    if (!entries.some((entry) => entry.id === builtin.id)) entries.push(builtin);
-  }
-  // Anything active but unknown (a newer builtin, say) still has to be listed.
-  if (activeThemeId && !entries.some((entry) => entry.id === activeThemeId)) {
-    entries.unshift({ id: activeThemeId, name: activeThemeId });
-  }
-
-  const themes = await Promise.all(
-    entries.map(async (entry) => {
-      const css = await readCss(entry.id);
-      const swatches = css ? parseThemeSwatches(css) : (BUILTIN_SWATCHES[entry.id] ?? { light: null, dark: null });
-      return { ...entry, light: swatches.light, dark: swatches.dark };
-    }),
-  );
-  return { activeThemeId, themes, revision: 0 };
-}
-
-/**
- * A plugin theme id is `plugin:<pluginId>:<themeId>`; its CSS lives in the
- * plugin's install dir at the path the manifest's `bb.themes[]` entry names.
- */
-const PLUGIN_THEME_ID_PATTERN = /^plugin:([^:]+):(.+)$/;
-
-async function pluginThemeCssPath(rootDir: string, localId: string, signal?: AbortSignal): Promise<string | null> {
-  const manifest = JSON.parse(await readFile(resolve(rootDir, "package.json"), { encoding: "utf8", signal })) as {
-    bb?: { themes?: Array<{ id?: string; css?: string }> };
-  };
-  const entry = manifest.bb?.themes?.find((theme) => theme.id === localId);
-  return entry?.css ? resolve(rootDir, entry.css) : null;
-}
-
-async function readPluginThemeCss(
-  room: BbPluginApi,
+async function resolveThemeFile(
   themeId: string,
-  rootDirs: Map<string, string>,
+  customDir: string | null,
+  pluginDirs: Map<string, string>,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const m = PLUGIN_THEME_ID_PATTERN.exec(themeId);
-  if (!m) return null;
-  const [, pluginId, localId] = m;
-  const rootDir = rootDirs.get(pluginId);
-  if (!rootDir) return null;
-  try {
-    const cssPath = await pluginThemeCssPath(rootDir, localId, signal);
-    return cssPath ? await readFile(cssPath, { encoding: "utf8", signal }) : null;
-  } catch (error) {
-    signal?.throwIfAborted();
-    room.log.warn(`theme-preview: could not read ${themeId}: ${String(error)}`);
-    return null;
-  }
-}
-
-async function activeThemePath(
-  themeId: string,
-  dir: string | null,
-  rootDirs: Map<string, string>,
-  signal?: AbortSignal,
-) {
-  const pluginMatch = PLUGIN_THEME_ID_PATTERN.exec(themeId);
-  if (pluginMatch) {
-    const rootDir = rootDirs.get(pluginMatch[1]);
-    if (!rootDir) return null;
+  const pm = PLUGIN_THEME_RE.exec(themeId);
+  if (pm) {
+    const dir = pluginDirs.get(pm[1]!);
+    if (!dir) return null;
     try {
-      return await pluginThemeCssPath(rootDir, pluginMatch[2], signal);
+      const pkg = JSON.parse(await readFile(resolve(dir, "package.json"), { encoding: "utf8", signal })) as {
+        bb?: { themes?: Array<{ id?: string; css?: string }> };
+      };
+      const match = pkg.bb?.themes?.find((t) => t.id === pm[2]);
+      return match?.css ? resolve(dir, match.css) : null;
     } catch {
       signal?.throwIfAborted();
       return null;
     }
   }
-  if (!dir) return null;
-  for (const candidate of customThemeCssCandidates(dir, themeId)) {
+  if (!customDir) return null;
+  for (const p of [resolve(customDir, themeId, "theme.css"), resolve(customDir, `${themeId}.css`)]) {
     try {
+      await stat(p);
       signal?.throwIfAborted();
-      await stat(candidate);
-      signal?.throwIfAborted();
-      return candidate;
+      return p;
     } catch {
       signal?.throwIfAborted();
-      // try the next layout
     }
   }
   return null;
 }
 
-/**
- * Catalog and selection share one coordinator so an older poll cannot undo a
- * newer picker action. File stamps are keyed by path: changing the active
- * theme is not itself mistaken for editing the previous theme's stylesheet.
- */
-export function createCatalogLoader(room: BbPluginApi) {
-  const slowWarningMs = 5_000;
-  const catalogOperationTimeoutMs = 15_000;
-  const stamps = new Map<string, string>();
+export async function assembleCatalog(
+  rawCatalog: unknown,
+  loadCss: (id: string) => Promise<string | null>,
+): Promise<ThemeCatalogPayload> {
+  const data = (rawCatalog ?? {}) as Record<string, unknown>;
+  const active = data.active as Record<string, unknown> | undefined;
+  const activeThemeId = typeof active?.themeId === "string" ? active.themeId : null;
+
+  const list: Array<{ id: string; name: string }> = [];
+  const seen = new Set<string>();
+  const push = (id: string, name: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    list.push({ id, name });
+  };
+
+  if (Array.isArray(data.custom)) {
+    for (const id of data.custom) if (typeof id === "string") push(id, id);
+  }
+  if (Array.isArray(data.plugins)) {
+    for (const item of data.plugins) {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id === "string") push(rec.id, typeof rec.name === "string" ? rec.name : rec.id);
+    }
+  }
+  for (const core of CORE_THEMES) push(core.id, core.name);
+  if (activeThemeId && !seen.has(activeThemeId)) list.unshift({ id: activeThemeId, name: activeThemeId });
+
+  const themes = await Promise.all(
+    list.map(async (item) => {
+      const css = await loadCss(item.id);
+      if (css) return { ...item, ...extractSwatchesFromCss(css) };
+      const builtin = CORE_MAP.get(item.id);
+      return { ...item, light: builtin?.light ?? null, dark: builtin?.dark ?? null };
+    }),
+  );
+
+  return { activeThemeId, themes, revision: 0 };
+}
+
+export function createThemeCoordinator(api: BbPluginApi) {
+  const TIMEOUT_MS = 15_000;
+  const SLOW_MS = 5_000;
+  const fileStamps = new Map<string, string>();
   let revision = 0;
-  let selectionGeneration = 0;
-  let selectionQueue: Promise<void> = Promise.resolve();
-  let latestCatalog: z.infer<typeof catalogSchema> | null = null;
-  let catalogInFlight: {
-    generation: number;
-    promise: Promise<z.infer<typeof catalogSchema>>;
-  } | null = null;
+  let epoch = 0;
+  let applyChain: Promise<void> = Promise.resolve();
+  let snapshot: ThemeCatalogPayload | null = null;
+  let pendingLoad: { epoch: number; promise: Promise<ThemeCatalogPayload> } | null = null;
 
-  const warnIfSlow = async <T>(label: string, operation: () => Promise<T>): Promise<T> => {
-    const warning = setTimeout(() => {
-      room.log.warn(`theme-preview: ${label} still pending after ${slowWarningMs}ms`);
-    }, slowWarningMs);
+  async function timed<T>(name: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const ac = new AbortController();
+    const slowTimer = setTimeout(() => api.log.warn(`theme-preview: ${name} taking over ${SLOW_MS}ms`), SLOW_MS);
+    const killTimer = setTimeout(() => ac.abort(new Error(`theme-preview: ${name} timed out`)), TIMEOUT_MS);
     try {
-      return await operation();
+      return await Promise.race([
+        fn(ac.signal),
+        new Promise<never>((_, reject) => ac.signal.addEventListener("abort", () => reject(ac.signal.reason), { once: true })),
+      ]);
     } finally {
-      clearTimeout(warning);
+      clearTimeout(slowTimer);
+      clearTimeout(killTimer);
     }
-  };
+  }
 
-  const observeCatalogOperation = async <T>(
-    label: string,
-    operation: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> => {
-    const controller = new AbortController();
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_resolve, reject) => {
-      timeout = setTimeout(() => {
-        const error = new Error(`theme-preview: ${label} timed out after ${catalogOperationTimeoutMs}ms`);
-        controller.abort(error);
-        reject(error);
-      }, catalogOperationTimeoutMs);
-    });
-    try {
-      return await warnIfSlow(label, () => Promise.race([operation(controller.signal), deadline]));
-    } finally {
-      if (timeout) clearTimeout(timeout);
-    }
-  };
-
-  const loadCatalog = async (selectionAtStart: number) => {
-    const raw = (await observeCatalogOperation("theme catalog", (signal) => room.sdk.theme.catalog({ signal }))) as {
-      dir?: unknown;
-    };
+  async function fetchFresh(startEpoch: number): Promise<ThemeCatalogPayload> {
+    const raw = (await timed("catalog", (signal) => api.sdk.theme.catalog({ signal }))) as { dir?: unknown };
     const dir = typeof raw?.dir === "string" ? raw.dir : null;
-    const rootDirs = new Map<string, string>();
+
+    const pluginDirs = new Map<string, string>();
     try {
-      const listed = (await observeCatalogOperation("plugin list", (signal) => room.sdk.plugins.list({ signal }))) as {
+      const listed = (await timed("plugins", (signal) => api.sdk.plugins.list({ signal }))) as {
         plugins?: Array<{ id?: string; rootDir?: string }>;
       };
-      for (const entry of listed.plugins ?? []) {
-        if (typeof entry.id === "string" && typeof entry.rootDir === "string") rootDirs.set(entry.id, entry.rootDir);
+      for (const p of listed.plugins ?? []) {
+        if (typeof p.id === "string" && typeof p.rootDir === "string") pluginDirs.set(p.id, p.rootDir);
       }
-    } catch (error) {
-      room.log.warn(`theme-preview: plugin list unavailable: ${String(error)}`);
+    } catch (err) {
+      api.log.warn(`theme-preview: plugin scan failed: ${String(err)}`);
     }
-    const built = await observeCatalogOperation("catalog enrichment", (signal) =>
-      buildCatalog(raw, async (id) =>
-        id.startsWith("plugin:")
-          ? readPluginThemeCss(room, id, rootDirs, signal)
-          : dir
-            ? readCustomThemeCss(dir, id, signal)
-            : null,
-      ),
+
+    const built = await timed("swatches", (signal) =>
+      assembleCatalog(raw, async (id) => {
+        const cssPath = await resolveThemeFile(id, dir, pluginDirs, signal);
+        if (!cssPath) return null;
+        try {
+          return await readFile(cssPath, { encoding: "utf8", signal });
+        } catch {
+          signal.throwIfAborted();
+          return null;
+        }
+      }),
     );
 
     if (built.activeThemeId) {
-      const path = await observeCatalogOperation("active theme lookup", (signal) =>
-        activeThemePath(built.activeThemeId!, dir, rootDirs, signal),
-      );
-      if (path) {
+      const file = await timed("active-path", (signal) => resolveThemeFile(built.activeThemeId!, dir, pluginDirs, signal));
+      if (file) {
         try {
-          const info = await observeCatalogOperation("active theme stat", async (signal) => {
-            const result = await stat(path);
-            signal.throwIfAborted();
-            return result;
-          });
-          const stamp = `${path}:${info.mtimeMs}:${info.size}`;
-          const previousStamp = stamps.get(path);
-          stamps.set(path, stamp);
-          if (previousStamp !== undefined && stamp !== previousStamp) {
-            // Everything above can await. Confirm that neither this panel nor
-            // another bb surface selected a different theme in the meantime.
-            const current = (await observeCatalogOperation("active theme confirmation", (signal) =>
-              room.sdk.theme.catalog({ signal }),
-            )) as { active?: { themeId?: unknown } };
-            const currentThemeId = typeof current.active?.themeId === "string" ? current.active.themeId : null;
-            if (selectionGeneration === selectionAtStart && currentThemeId === built.activeThemeId) {
-              await warnIfSlow(`theme re-apply (${built.activeThemeId})`, () => room.sdk.theme.set(built.activeThemeId!));
+          const st = await stat(file);
+          const nextStamp = `${file}:${st.mtimeMs}:${st.size}`;
+          const prevStamp = fileStamps.get(file);
+          fileStamps.set(file, nextStamp);
+          if (prevStamp !== undefined && prevStamp !== nextStamp) {
+            const check = (await timed("confirm", (signal) => api.sdk.theme.catalog({ signal }))) as {
+              active?: { themeId?: unknown };
+            };
+            if (epoch === startEpoch && check.active?.themeId === built.activeThemeId) {
+              await api.sdk.theme.set(built.activeThemeId);
               revision += 1;
-              room.log.info(`theme-preview: ${built.activeThemeId} changed on disk — re-applied (rev ${revision})`);
+              api.log.info(`theme-preview: reloaded ${built.activeThemeId} (rev ${revision})`);
             }
           }
-        } catch (error) {
-          room.log.warn(`theme-preview: could not stat ${path}: ${String(error)}`);
+        } catch (err) {
+          api.log.warn(`theme-preview: stat failed for ${file}: ${String(err)}`);
         }
       }
     }
-    const next = { ...built, revision };
-    if (selectionGeneration === selectionAtStart) latestCatalog = next;
-    return next;
-  };
 
-  const catalog = () => {
-    const generation = selectionGeneration;
-    if (catalogInFlight?.generation === generation) return catalogInFlight.promise;
+    const result = { ...built, revision };
+    if (epoch === startEpoch) snapshot = result;
+    return result;
+  }
 
-    const promise = loadCatalog(generation).finally(() => {
-      if (catalogInFlight?.promise === promise) catalogInFlight = null;
+  const getCatalog = (): Promise<ThemeCatalogPayload> => {
+    const current = epoch;
+    if (pendingLoad?.epoch === current) return pendingLoad.promise;
+    const promise = fetchFresh(current).finally(() => {
+      if (pendingLoad?.promise === promise) pendingLoad = null;
     });
-    catalogInFlight = { generation, promise };
+    pendingLoad = { epoch: current, promise };
     return promise;
   };
 
-  const setTheme = async (themeId: string) => {
-    selectionGeneration += 1;
-    const generation = selectionGeneration;
-    // Theme application is global and not cancellable. Preserve click order
-    // so a slower earlier apply cannot land after the user's newer choice.
-    const apply = selectionQueue.then(async () => {
-      await warnIfSlow(`theme apply (${themeId})`, () => room.sdk.theme.set(themeId));
+  const selectTheme = async (themeId: string): Promise<ThemeCatalogPayload> => {
+    epoch += 1;
+    const myEpoch = epoch;
+    const next = applyChain.then(async () => {
+      await api.sdk.theme.set(themeId);
     });
-    selectionQueue = apply.catch(() => undefined);
-    await apply;
+    applyChain = next.catch(() => undefined);
+    await next;
 
-    // The picker already has the enriched catalog it selected from. Confirm
-    // the global mutation from that snapshot so a slow CSS/plugin scan cannot
-    // make a successful selection look stuck. The next watcher signal or poll
-    // refreshes enrichment independently.
-    const base = latestCatalog ?? await catalog();
-    const selected = { ...base, activeThemeId: themeId };
-    if (selectionGeneration === generation) latestCatalog = selected;
-    return selected;
+    const base = snapshot ?? (await getCatalog());
+    const updated = { ...base, activeThemeId: themeId };
+    if (epoch === myEpoch) snapshot = updated;
+    return updated;
   };
 
-  return { catalog, setTheme };
+  return { getCatalog, selectTheme };
 }
 
-export default async function plugin(room: BbPluginApi) {
-  // Live-reload support. bb reads a custom theme's CSS from disk on demand and
-  // never watches the file, so an agent editing `<dataDir>/theme/<id>/theme.css`
-  // in one split leaves every open window painted with the previous version.
-  // The background watcher below handles custom-theme edits immediately. Each
-  // catalog poll also stats the active custom or plugin theme as a fallback;
-  // when it has changed we re-set the same palette, which makes bb re-read the
-  // CSS and push it to every client.
-  const catalogLoader = createCatalogLoader(room);
-  const catalog = catalogLoader.catalog;
+export default async function registerThemePreview(api: BbPluginApi) {
+  const coordinator = createThemeCoordinator(api);
 
-  // Instant path. Watch the custom-theme directory (new themes, edits) and push
-  // a signal to every open panel; the panel refetches on the signal, so a new
-  // theme shows up in the dropdown and an edited one repaints within the
-  // watcher's latency instead of the next poll. The poll stays as a slow
-  // fallback for filesystems where watching is unreliable.
-  room.background.service("theme-watch", {
+  api.background.service("theme-watch", {
     async start(signal) {
-      let watcher: FSWatcher | null = null;
-      let timer: ReturnType<typeof setTimeout> | null = null;
+      let fsWatcher: FSWatcher | null = null;
+      let debounce: ReturnType<typeof setTimeout> | null = null;
       try {
-        const raw = (await room.sdk.theme.catalog({ signal })) as { dir?: unknown };
-        if (signal.aborted) return;
-        const dir = typeof raw?.dir === "string" ? raw.dir : null;
-        if (!dir) return;
-        const onChange = () => {
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(async () => {
+        const raw = (await api.sdk.theme.catalog({ signal })) as { dir?: unknown };
+        if (signal.aborted || typeof raw?.dir !== "string") return;
+
+        const schedule = () => {
+          if (debounce) clearTimeout(debounce);
+          debounce = setTimeout(async () => {
             try {
-              const next = await catalog(); // re-applies the active theme if its file changed
-              room.realtime.publish("theme-preview:changed", { revision: next.revision, at: Date.now() });
-            } catch (error) {
-              room.log.warn(`theme-preview: watch refresh failed: ${String(error)}`);
+              const updated = await coordinator.getCatalog();
+              api.realtime.publish("theme-preview:changed", { revision: updated.revision, at: Date.now() });
+            } catch (err) {
+              api.log.warn(`theme-preview: live refresh failed: ${String(err)}`);
             }
           }, 120);
         };
+
         try {
-          watcher = watch(dir, { recursive: true }, onChange);
-          watcher.on("error", (error) => room.log.warn(`theme-preview: watcher error: ${String(error)}`));
-          room.log.info(`theme-preview: watching ${dir}`);
-        } catch (error) {
-          room.log.warn(`theme-preview: cannot watch ${dir}: ${String(error)}`);
+          fsWatcher = watch(raw.dir, { recursive: true }, schedule);
+          fsWatcher.on("error", (err) => api.log.warn(`theme-preview: watcher error: ${String(err)}`));
+        } catch (err) {
+          api.log.warn(`theme-preview: watch unavailable for ${raw.dir}: ${String(err)}`);
           return;
         }
-        await new Promise<void>((resolve) => {
-          if (signal.aborted) resolve();
-          else signal.addEventListener("abort", () => resolve(), { once: true });
+
+        await new Promise<void>((done) => {
+          if (signal.aborted) done();
+          else signal.addEventListener("abort", () => done(), { once: true });
         });
-      } catch (error) {
-        if (!signal.aborted) throw error;
+      } catch (err) {
+        if (!signal.aborted) throw err;
       } finally {
-        if (timer) clearTimeout(timer);
-        watcher?.close();
+        if (debounce) clearTimeout(debounce);
+        fsWatcher?.close();
       }
     },
   });
 
-  room.rpc.register(rpcContract, {
-    async themeCatalog() {
-      return catalog();
-    },
-    async setTheme({ themeId }) {
-      return catalogLoader.setTheme(themeId);
-    },
+  api.rpc.register(rpcContract, {
+    themeCatalog: () => coordinator.getCatalog(),
+    setTheme: ({ themeId }) => coordinator.selectTheme(themeId),
   });
-
-  room.log.info("theme-preview ready");
 }

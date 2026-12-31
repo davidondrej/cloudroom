@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -27,9 +27,134 @@ import { readReset, SignInAgainError, type Secret } from "./tokens.js";
 const YEAR_MS = 365 * 24 * 60 * 60_000;
 const LIMITS = "anthropic-ratelimit-unified";
 const windows = process.platform === "win32";
+const USAGE_THROTTLE_MIN_MS = 15_000;
+const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
+const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
+const FALLBACK_CLAUDE_VERSION = "2.1.280";
 
 // The same lookup as Harness detection, so every install it finds (~/.npm-global/bin, #1686) works here too.
 const claudeBinary = () => findCliExecutable("claude");
+
+const cliVersionCacheSchema = z.object({
+  command: z.string().min(1),
+  mtimeMs: z.number().finite(),
+  version: z.string().min(1),
+});
+const usageThrottleSchema = z.object({
+  tokenHash: z.string().min(1),
+  until: z.number().finite(),
+  streak: z.number().int().positive(),
+});
+type UsageThrottleState = z.infer<typeof usageThrottleSchema>;
+
+export class ClaudeThrottledError extends Error {}
+
+let cachedClaudeUserAgent: {
+  binary: string;
+  mtimeMs: number | undefined;
+  value: string;
+} | null = null;
+
+function uidSuffix(): string {
+  const uid = process.getuid?.();
+  return uid === undefined ? "" : `-${uid}`;
+}
+
+function cliVersionCachePath(): string {
+  return path.join(os.tmpdir(), `cloudroom-claude-cli-version${uidSuffix()}.json`);
+}
+
+function throttleFilePath(tokenHash: string): string {
+  return path.join(
+    os.tmpdir(),
+    `cloudroom-claude-usage-throttle${uidSuffix()}-${tokenHash.slice(0, 16)}.json`,
+  );
+}
+
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function formatClaudeUserAgent(version: string | null): string {
+  return `claude-cli/${version ?? FALLBACK_CLAUDE_VERSION} (external, cli)`;
+}
+
+async function readUsageThrottle(tokenHash: string): Promise<UsageThrottleState | null> {
+  try {
+    const raw = await fs.readFile(throttleFilePath(tokenHash), "utf8");
+    const parsed = usageThrottleSchema.safeParse(JSON.parse(raw));
+    if (parsed.success && parsed.data.tokenHash === tokenHash) return parsed.data;
+  } catch {}
+  return null;
+}
+
+async function writeUsageThrottle(next: UsageThrottleState): Promise<void> {
+  const target = throttleFilePath(next.tokenHash);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(next), { mode: 0o600 });
+    await fs.rename(tmp, target);
+  } catch {
+    await fs.unlink(tmp).catch(() => {});
+  }
+}
+
+async function clearUsageThrottle(tokenHash: string): Promise<void> {
+  await fs.unlink(throttleFilePath(tokenHash)).catch(() => {});
+}
+
+async function claudeUserAgent(): Promise<string> {
+  const binary = claudeBinary();
+  if (!binary) return formatClaudeUserAgent(null);
+  const mtimeMs = (await fs.stat(binary).catch(() => null))?.mtimeMs;
+  if (
+    cachedClaudeUserAgent?.binary === binary &&
+    cachedClaudeUserAgent.mtimeMs === mtimeMs
+  ) {
+    return cachedClaudeUserAgent.value;
+  }
+  if (mtimeMs !== undefined) {
+    try {
+      const raw = await fs.readFile(cliVersionCachePath(), "utf8");
+      const parsed = cliVersionCacheSchema.safeParse(JSON.parse(raw));
+      if (
+        parsed.success &&
+        parsed.data.command === binary &&
+        parsed.data.mtimeMs === mtimeMs
+      ) {
+        const value = formatClaudeUserAgent(parsed.data.version);
+        cachedClaudeUserAgent = { binary, mtimeMs, value };
+        return value;
+      }
+    } catch {}
+  }
+  const version = await execClaude(binary, ["--version"])
+    .then(({ stdout }) => /\b(\d+\.\d+\.\d+)\b/.exec(stdout)?.[1] ?? null)
+    .catch(() => null);
+  const value = formatClaudeUserAgent(version);
+  if (version) {
+    cachedClaudeUserAgent = { binary, mtimeMs, value };
+    if (mtimeMs !== undefined) {
+      await fs
+        .writeFile(
+          cliVersionCachePath(),
+          JSON.stringify({ command: binary, mtimeMs, version }),
+          { mode: 0o600 },
+        )
+        .catch(() => {});
+    }
+  }
+  return value;
+}
+
+function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.min(USAGE_THROTTLE_MAX_MS, Math.max(USAGE_THROTTLE_MIN_MS, ms));
+}
 
 // A stray token or API key would win over the account's own login. No profile means the Mac's own login.
 export function profileEnv(profile?: string): NodeJS.ProcessEnv {
@@ -328,19 +453,36 @@ export async function profileUsage(profile?: string): Promise<ClaudeUsage | null
   const token = await profileToken(profile);
   if (token === false) return { windows: [], credits: null, loginEnded: true };
   if (!token) return null;
+  const tokenHash = hashToken(token);
+  const throttled = await readUsageThrottle(tokenHash);
+  if (throttled && Date.now() < throttled.until) {
+    throw new ClaudeThrottledError("Claude usage failed (HTTP 429).");
+  }
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/json",
       "anthropic-beta": "oauth-2025-04-20",
-      "user-agent": "claude-code/2.1.0",
+      "user-agent": await claudeUserAgent(),
     },
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
     await response.body?.cancel();
     if (response.status === 401 || response.status === 403) return null;
+    if (response.status === 429) {
+      const now = Date.now();
+      const streak = (throttled?.streak ?? 0) + 1;
+      const retryAfterMs =
+        parseRetryAfterMs(response.headers?.get?.("retry-after"), now) ??
+        Math.min(USAGE_THROTTLE_BASE_MS * 2 ** (streak - 1), USAGE_THROTTLE_MAX_MS);
+      await writeUsageThrottle({ tokenHash, until: now + retryAfterMs, streak });
+      throw new ClaudeThrottledError("Claude usage failed (HTTP 429).");
+    }
     throw new Error(`Claude usage failed (HTTP ${response.status}).`);
+  }
+  if (throttled !== null) {
+    await clearUsageThrottle(tokenHash);
   }
   const usage = usageSchema.parse(await response.json());
   const hasWindows = "five_hour" in usage || "seven_day" in usage || Array.isArray(usage.limits);
@@ -444,7 +586,7 @@ export async function profilePlan(
       authorization: `Bearer ${token}`,
       accept: "application/json",
       "anthropic-beta": "oauth-2025-04-20",
-      "user-agent": "claude-code/2.1.0",
+      "user-agent": await claudeUserAgent(),
     },
     signal: AbortSignal.timeout(15_000),
   });
@@ -478,9 +620,17 @@ export async function claudeUsage(
   previous?: ClaudeUsage,
 ): Promise<ClaudeUsage> {
   const full: ClaudeUsage | null = profile
-    ? await profileUsage(profile).catch(() =>
-        previous ? { windows: previous.windows, credits: previous.credits, unconfirmed: true as const } : null,
-      )
+    ? await profileUsage(profile).catch((error) => {
+        if (previous) {
+          return {
+            windows: previous.windows,
+            credits: previous.credits,
+            unconfirmed: true as const,
+          };
+        }
+        if (error instanceof ClaudeThrottledError) throw error;
+        return null;
+      })
     : null;
   if (full && !full.loginEnded) return full;
   const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -550,14 +700,39 @@ export async function claudeUsage(
 
 export type MacClaude = { email: string; org: string | null };
 
+let macAccountCache: {
+  file: string;
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  value: MacClaude | null;
+} | null = null;
+
 /** The Mac's own Claude login: null when signed out, undefined when Claude is mid-write and the file can't be read. */
 export async function localClaudeAccount(): Promise<
   MacClaude | null | undefined
 > {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json");
+  let stat: { ino: number; mtimeMs: number; size: number };
+  try {
+    stat = await fs.stat(file);
+  } catch {
+    macAccountCache = null;
+    return null;
+  }
+  if (
+    macAccountCache &&
+    macAccountCache.file === file &&
+    macAccountCache.ino === stat.ino &&
+    macAccountCache.mtimeMs === stat.mtimeMs &&
+    macAccountCache.size === stat.size
+  )
+    return macAccountCache.value;
   let text: string;
   try {
-    text = await fs.readFile(path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json"), "utf8");
+    text = await fs.readFile(file, "utf8");
   } catch {
+    macAccountCache = null;
     return null;
   }
   try {
@@ -569,12 +744,20 @@ export async function localClaudeAccount(): Promise<
         }),
       })
       .safeParse(JSON.parse(text));
-    return login.success
+    const value = login.success
       ? {
           email: login.data.oauthAccount.emailAddress,
           org: login.data.oauthAccount.organizationUuid ?? null,
         }
       : null;
+    macAccountCache = {
+      file,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      value,
+    };
+    return value;
   } catch {
     return undefined;
   }

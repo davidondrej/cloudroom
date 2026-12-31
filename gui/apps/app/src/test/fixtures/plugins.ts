@@ -56,6 +56,7 @@ export function makePluginListItem(
     rootDir: "/plugins/plugin-test",
     version: "0.1.0",
     enabled: true,
+    alwaysEnabled: false,
     status: "running",
     statusDetail: null,
     description: null,
@@ -71,6 +72,7 @@ export function makePluginListItem(
     catalogMarketplaceName: null,
     publisherLabel: null,
     sourceDisplay: "path · /plugins/plugin-test",
+    changedAt: 0,
     updateState: {
       outcome: null,
       detail: null,
@@ -110,6 +112,7 @@ export function makeInstalledPlugin(
     sourceDisplay: "path · /plugins/plugin-test",
     updateState: {},
     enabled: true,
+    alwaysEnabled: false,
     description: null,
     name: "Test plugin",
     screenshots: [],

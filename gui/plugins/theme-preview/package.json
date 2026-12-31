@@ -1,16 +1,11 @@
 {
   "name": "bb-plugin-theme-preview",
-  "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Preview and validate Cloudroom themes across representative app screens, components, overlays, style tokens, and contrast checks.",
+  "description": "Preview and validate Cloudroom themes across mock app screens, components, overlays, and WCAG contrast checks.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.6"
+    "bb": ">=0.0"
   },
   "bb": {
     "name": "Theme Preview",
@@ -25,7 +20,8 @@
     ]
   },
   "keywords": [
-    "bb-plugin"
+    "cloudroom-plugin",
+    "themes"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",

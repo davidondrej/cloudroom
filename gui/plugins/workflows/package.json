@@ -1,13 +1,9 @@
 {
   "name": "bb-plugin-workflows",
-  "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Run durable, provider-independent agent workflows.",
+  "description": "Run durable, provider-independent agent workflows in Cloudroom.",
   "engines": {
     "bb": ">=0.0"
   },
@@ -24,7 +20,8 @@
     ]
   },
   "keywords": [
-    "bb-plugin"
+    "cloudroom-plugin",
+    "workflows"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",

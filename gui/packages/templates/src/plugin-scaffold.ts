@@ -11,13 +11,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import semverCompare from "semver/functions/compare.js";
-import minVersion from "semver/ranges/min-version.js";
 import {
   derivePluginId,
   PLUGIN_SDK_NPM_VERSION,
   PLUGIN_SDK_VERSION,
 } from "@cloudroom/domain";
+import { compare as semverCompare, minVersion } from "@cloudroom/domain/semver";
 import { loadPluginSdkDeclarations } from "./plugin-sdk-dts.js";
 import {
   PLUGIN_SHIMMED_TYPE_DEPENDENCIES,
@@ -873,7 +872,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const { showDone } = await settings.get();
 
-  // Namespaced key-value storage in bb.db (JSON values, up to 256KB each).
+  // Namespaced key-value storage in cloudroom.db (JSON values, up to 256KB each).
   // For bigger or relational data use bb.storage.database().
   async function readTodos(): Promise<Todo[]> {
     return (await bb.storage.kv.get<Todo[]>("todos")) ?? [];
@@ -1305,7 +1304,7 @@ Add \`--json\` to any command when the output drives code.
 
 ## Rules
 
-- Change the list only through \`room-cli ${id}\`. Do not edit bb.db or the plugin's
+- Change the list only through \`room-cli ${id}\`. Do not edit cloudroom.db or the plugin's
   storage directly.
 - A non-zero exit with "No todo with id" means the id is stale: run
   \`room-cli ${id} list\` again.

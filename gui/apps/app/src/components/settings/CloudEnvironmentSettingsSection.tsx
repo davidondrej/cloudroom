@@ -18,7 +18,7 @@ import { formatRelativeTime } from "@/lib/relative-time";
 import { MAC_MCP_KEY, useMcpSignIn } from "@/components/CloudMcpSignIn";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
-import { getPluginConfigurationRoutePath, getPluginDetailRoutePath } from "@/lib/route-paths";
+import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
 import { Link } from "react-router";
 
 const ENVIRONMENT_KEY = ["cloudroom-environment"];
@@ -127,6 +127,7 @@ function CloudroomAccountEnvironment({ accountId, revision }: { accountId: strin
           <VariablesCard environment={data} revision={revision} busy={update.isPending} onChange={(change) => update.mutateAsync(change)} onImported={saved} />
           <ReposCard accountId={accountId} revision={revision} repos={data.repos} busy={update.isPending} onChange={(change) => update.mutateAsync(change)} />
           <SetupScriptCard setup={data.setup} keys={data.variables.map((variable) => variable.name)} onSave={(setup) => update.mutateAsync({ action: "setup", setup })} />
+          <CommitEmailCard email={data.commitEmail} onSave={(email) => update.mutateAsync({ action: "commitEmail", email })} />
         </>
       )}
       {update.error && (
@@ -349,14 +350,14 @@ function GithubCard({ accountId, synced }: { accountId: string; synced: number }
   );
 }
 
-/** Where RepoSync is found: its tab when the plugin is on, else its plugin page to turn it on (docs/scopes/repo-sync.md). */
+/** Links to RepoSync's page in Settings, where it is set up or turned on (docs/scopes/repo-sync.md). */
 function RepoSyncLine({ synced }: { synced: number }) {
   const plugins = usePluginList({ enabled: true });
   const on = plugins.data?.plugins.some((plugin) => plugin.id === "repo-sync" && plugin.enabled) ?? false;
   return (
     <div className="flex items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2 text-xs text-subtle-foreground">
       <span>{synced ? <><span className="text-foreground">RepoSync</span> pushes {synced} {synced === 1 ? "repo" : "repos"} to GitHub automatically</> : "Push cloud work to GitHub automatically with RepoSync"}</span>
-      <Link to={on ? getPluginConfigurationRoutePath({ pluginId: "repo-sync" }) : getPluginDetailRoutePath({ pluginId: "repo-sync" })} className="shrink-0 text-foreground underline-offset-2 hover:underline">
+      <Link to={getPluginConfigurationRoutePath({ pluginId: "repo-sync" })} className="shrink-0 text-foreground underline-offset-2 hover:underline">
         {on ? "Open RepoSync" : "Turn on"}
       </Link>
     </div>
@@ -512,17 +513,19 @@ function SkillsCard({ accountId }: { accountId: string }) {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const here = useThisComputer();
-  // Refreshes, so skills added on this Mac and background upload problems show up.
+  // Refreshes when the local catalog or settings change.
   const skillsKey = [...SKILLS_KEY, accountId];
   const skills = useQuery({ queryKey: skillsKey, queryFn: ({ signal }) => sdk.cloudroom.cloudSkills(signal), refetchInterval: 15_000, retry: false });
   const change = useMutation({
     mutationFn: (change: CloudSkillsChange) => sdk.cloudroom.setCloudSkills(change),
-    onSuccess: (data) => queryClient.setQueryData(skillsKey, data),
+    onSuccess: (next) => queryClient.setQueryData(skillsKey, next),
   });
   const data = skills.data;
   const all = data?.skills ?? [];
-  // An older server's answer, still in the phone app's offline cache, has neither field.
   const leftOut = data?.leftOut ?? [];
+  const devBlocked = data?.devBlocked === true;
+  // An older server may upload on save. Do not call it without the local-only contract.
+  const readOnly = devBlocked || data?.localOnly !== true;
   const query = search.trim().toLowerCase();
   const shown = query ? all.filter((skill) => skill.name.includes(query) || skill.description.toLowerCase().includes(query)) : all;
   const set = (cloud: boolean) => {
@@ -533,7 +536,7 @@ function SkillsCard({ accountId }: { accountId: string }) {
     <Card
       icon="Brain"
       title="Skills"
-      description="Click a skill to add it to or remove it from every new cloud thread."
+      description="Choose skills on this computer. These choices do not update your Cloudroom threads."
       action={
         all.length > 0 && (
           <div className="relative w-56 shrink-0">
@@ -553,54 +556,67 @@ function SkillsCard({ accountId }: { accountId: string }) {
         <p role={skills.isError ? "alert" : "status"} className="border-t border-border px-4 py-3 text-xs text-subtle-foreground">
           {skills.isError ? errorText(skills.error) : `Looking for skills on ${here}…`}
         </p>
-      ) : !all.length ? (
-        <p className="border-t border-border px-4 py-3 text-xs text-subtle-foreground">
-          No skills on {here} yet. Add them to <code>~/.agents/skills</code>.
-        </p>
       ) : (
         <>
-          <div className="max-h-52 overflow-y-auto border-t border-border">
-            <div className="flex flex-wrap gap-1.5 px-4 pt-3">
-              {shown.map((skill) => (
-                <button
-                  key={skill.name}
-                  type="button"
-                  title={skill.description || undefined}
-                  aria-pressed={skill.cloud}
-                  disabled={change.isPending}
-                  onClick={() => change.mutate({ names: [skill.name], cloud: !skill.cloud })}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-xs transition-colors disabled:cursor-wait ${
-                    skill.cloud
-                      ? "border-primary/40 bg-primary/15 text-primary-text hover:bg-primary/25"
-                      : "border-dashed border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
-                  }`}
-                >
-                  <Icon name={skill.cloud ? "Check" : "Plus"} className="size-3" />
-                  {skill.name}
-                </button>
-              ))}
-              {!shown.length && <p className="py-1 text-xs text-subtle-foreground">No skills match “{search}”.</p>}
-            </div>
-            {/* Fades the cut-off row while there is more to scroll; at the end it is just bottom padding. */}
-            <div className="pointer-events-none sticky bottom-0 h-3 bg-gradient-to-t from-card to-transparent" />
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2">
-            <label className="flex items-center gap-2 text-xs text-subtle-foreground">
-              <Switch checked={data.auto} disabled={change.isPending} onCheckedChange={(auto) => change.mutate({ auto })} />
-              New skills go to the cloud automatically
-            </label>
-            <div className="flex items-center gap-1">
-              <span className="mr-1 text-xs text-subtle-foreground">
-                {all.filter((skill) => skill.cloud).length} of {all.length} in cloud
-              </span>
-              <Button size="sm" variant="ghost" className="text-subtle-foreground" disabled={change.isPending || shown.every((skill) => skill.cloud)} onClick={() => set(true)}>
-                Select all
-              </Button>
-              <Button size="sm" variant="ghost" className="text-subtle-foreground" disabled={change.isPending || shown.every((skill) => !skill.cloud)} onClick={() => set(false)}>
-                Clear
-              </Button>
-            </div>
-          </div>
+          <p role="status" className="border-t border-border bg-surface-recessed/60 px-4 py-2.5 text-xs text-subtle-foreground">
+            {devBlocked
+              ? "Dev build: Cloudroom production sync is blocked and these settings are read-only."
+              : data.localOnly !== true
+                ? "This server may copy skills when saving, so choices are read-only until it is updated."
+                : "Cloud skill copying is paused. Choices are saved only on this computer."}
+          </p>
+          {!all.length ? (
+            <p className="border-t border-border px-4 py-3 text-xs text-subtle-foreground">
+              No skills on {here} yet. Add them to <code>~/.agents/skills</code>.
+            </p>
+          ) : (
+            <>
+              <div className="max-h-52 overflow-y-auto border-t border-border">
+                <div className="flex flex-wrap gap-1.5 px-4 pt-3">
+                  {shown.map((skill) => (
+                    <button
+                      key={skill.name}
+                      type="button"
+                      title={skill.description || undefined}
+                      aria-pressed={skill.cloud}
+                      disabled={change.isPending || readOnly}
+                      onClick={() => change.mutate({ names: [skill.name], cloud: !skill.cloud })}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-xs transition-colors ${
+                        readOnly ? "disabled:cursor-not-allowed disabled:opacity-60" : "disabled:cursor-wait"
+                      } ${
+                        skill.cloud
+                          ? "border-primary/40 bg-primary/15 text-primary-text hover:bg-primary/25"
+                          : "border-dashed border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                      }`}
+                    >
+                      <Icon name={skill.cloud ? "Check" : "Plus"} className="size-3" />
+                      {skill.name}
+                    </button>
+                  ))}
+                  {!shown.length && <p className="py-1 text-xs text-subtle-foreground">No skills match “{search}”.</p>}
+                </div>
+                {/* Fades the cut-off row while there is more to scroll; at the end it is just bottom padding. */}
+                <div className="pointer-events-none sticky bottom-0 h-3 bg-gradient-to-t from-card to-transparent" />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2">
+                <label className="flex items-center gap-2 text-xs text-subtle-foreground">
+                  <Switch checked={data.auto} disabled={change.isPending || readOnly} onCheckedChange={(auto) => change.mutate({ auto })} />
+                  Select new local skills automatically
+                </label>
+                <div className="flex items-center gap-1">
+                  <span className="mr-1 text-xs text-subtle-foreground">
+                    {all.filter((skill) => skill.cloud).length} of {all.length} selected
+                  </span>
+                  <Button size="sm" variant="ghost" className="text-subtle-foreground" disabled={change.isPending || readOnly || shown.every((skill) => skill.cloud)} onClick={() => set(true)}>
+                    Select all
+                  </Button>
+                  <Button size="sm" variant="ghost" className="text-subtle-foreground" disabled={change.isPending || readOnly || shown.every((skill) => !skill.cloud)} onClick={() => set(false)}>
+                    Clear
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
         </>
       )}
       {(change.error || data?.issue) && (
@@ -609,7 +625,7 @@ function SkillsCard({ accountId }: { accountId: string }) {
         </p>
       )}
       {/* When the cloud's copy is from, so a failing upload shows how stale Cloud threads' skills are (#214). */}
-      {data && (data.copiedAt != null || leftOut.length > 0) && (
+      {data && !devBlocked && (data.copiedAt != null || leftOut.length > 0) && (
         <p className="border-t border-border px-4 py-2 text-xs text-subtle-foreground">
           {data.copiedAt != null &&
             `Last copied to the cloud: ${formatRelativeTime({ timestamp: data.copiedAt, now: skills.dataUpdatedAt })}. `}
@@ -823,7 +839,7 @@ function ReposCard({ accountId, revision, repos, busy, onChange }: { accountId: 
       </div>
       <div className="flex items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2 text-xs text-subtle-foreground">
         <span>
-          {repos.length ? <><span className="text-foreground">{repos.length} GitHub {repos.length === 1 ? "repo" : "repos"}</span> clone into <code>/repos</code> in every cloud sandbox</> : <>Picked repos clone into <code>/repos</code> in every cloud sandbox</>}
+          {repos.length ? <><span className="text-foreground">{repos.length} GitHub {repos.length === 1 ? "repo" : "repos"}</span> clone into <code>{"/repos/<owner>/<repo>"}</code> in every cloud sandbox</> : <>Picked repos clone into <code>{"/repos/<owner>/<repo>"}</code> in every cloud sandbox</>}
         </span>
         {available.length > 0 && <span>Most recently pushed first</span>}
       </div>
@@ -907,6 +923,30 @@ function SetupScriptCard({ setup, keys, onSave }: { setup: string; keys: string[
           </Button>
         </div>
       </div>
+    </Card>
+  );
+}
+
+/** The email cloud agents put on commits. Empty means the GitHub account's private noreply address. */
+function CommitEmailCard({ email, onSave }: { email: string; onSave: (email: string) => Promise<unknown> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const value = draft ?? email;
+  const dirty = draft !== null && draft.trim() !== email;
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    if (!dirty || saving) return;
+    setSaving(true);
+    void onSave(value.trim()).then(() => setDraft(null), () => {}).finally(() => setSaving(false));
+  };
+  return (
+    <Card icon="Mail" title="Commit email" description="The email on commits your cloud agents make. Leave it empty to use your private GitHub address, which keeps your own email out of public repos.">
+      <form onSubmit={save} className="flex items-center gap-2 border-t border-border p-3">
+        <Input type="email" className={`h-8 flex-1 text-xs ${DIM_PLACEHOLDER}`} placeholder="Your private GitHub address" aria-label="Commit email" autoComplete="off" spellCheck={false} value={value} onChange={(event) => setDraft(event.target.value)} />
+        <Button type="submit" size="sm" disabled={!dirty || saving}>
+          {saving ? "Saving…" : dirty ? "Save" : "Saved"}
+        </Button>
+      </form>
     </Card>
   );
 }

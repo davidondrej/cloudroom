@@ -33,6 +33,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
+import { accessRefusal, chatAnswer, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -46,6 +47,8 @@ export interface ChildrenHooks {
 /** Coordinates Cloud subagents, child adoption, parent labels, agent forks, and child turn reports. */
 export class CloudChildren {
   private readonly heldStarts = new Set<string>();
+  private readonly threadRequests = new Set<string>();
+  private readonly told = new Map<string, unknown>();
   private delivering?: Promise<void>;
 
   constructor(private readonly rt: CloudRuntime, private readonly hooks: ChildrenHooks) {}
@@ -439,10 +442,10 @@ export class CloudChildren {
 
   /** Saves a message from a parent or child thread and delivers it. Saving the same ID again does nothing. Unlike
    *  a user's message it never resumes a thread the user stopped: like Core's own notices, it waits in the queue. */
-  private queuePrompt(threadId: string, id: string, text: string): boolean {
+  private queuePrompt(threadId: string, id: string, text: string, sender?: string): boolean {
     const thread = this.rt.host.getThread(threadId);
     if (!thread || thread.archivedAt || thread.deletedAt || command(this.rt.host.db, id)) return false;
-    try { this.hooks.enqueue(threadId, id, "prompt", { text }); }
+    try { this.hooks.enqueue(threadId, id, "prompt", { text, ...(sender ? { sender_thread_id: sender } : {}) }); }
     catch (error) { this.rt.host.warn("A message between parent and child threads was not saved", error, { threadId }); return false; }
     if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, threadId, id))) this.rt.notify(threadId, ["client/turn/requested"]);
     void this.hooks.deliver(threadId).catch(() => {});
@@ -460,7 +463,9 @@ export class CloudChildren {
     if (record.kind === "child_command") {
       const input = z.object({ id: z.string(), action: z.enum(["tell", "stop", "archive"]), text: z.string().min(1).optional() }).parse(record.data);
       const child = this.rt.host.getThread(input.id);
-      if (!child || child.parentThreadId !== parentThread.id || this.reportedParent(child)?.id !== parentThread.id) return;
+      if (!child || child.parentThreadId !== parentThread.id || this.reportedParent(child)?.id !== parentThread.id) {
+        return;
+      }
       if (input.action === "archive") this.rt.host.hooks.archiveRequest?.(child.id);
       else if (input.action === "tell" && input.text) this.queuePrompt(child.id, once("tell"), input.text);
       else if (input.action === "stop" && !command(this.rt.host.db, once("stop"))) {
@@ -570,13 +575,85 @@ export class CloudChildren {
     return this.rt.updateRecords(AGENT_FORKS, z.string(), (forks) => ({ ...forks, [requestId]: threadId }));
   }
 
+  /** A Cloud agent reads, messages or searches threads only this computer holds: Local ones, and subagents sharing
+   *  their parent's sandbox (ADR 0286). Only live requests of this account count. The computer holding the thread
+   *  answers; home answers a search, and a thread no computer holds after a moment. */
+  async threadRequest(parent: Binding, client: CloudroomClient, record: SessionRecord): Promise<void> {
+    const deadline = (record.timestamp_ms ?? Date.now()) + THREAD_REQUEST_MS - 3_000;
+    const live = async () => !this.rt.stopped && Date.now() < deadline && !await this.rt.otherAccountThread(binding(this.rt.host.db, parent.threadId) ?? parent);
+    const parsed = threadRequestSchema.safeParse(record.data);
+    const key = `${parent.threadId}:${parsed.data?.id}`;
+    if (!parsed.success || this.threadRequests.has(key) || !await live()) return;
+    const request = parsed.data, home = this.rt.isHome(parent.threadId);
+    const held = request.action === "search" ? null : await this.servable(request.thread);
+    // A search adds this computer's Local threads wherever the thread was started; a thread no computer holds gets
+    // its answer from home.
+    if (!held && !home && request.action !== "search") return;
+    if (this.threadRequests.size > 1000) this.threadRequests.clear();
+    this.threadRequests.add(key);
+    if (!held && request.action !== "search") await new Promise((resolve) => setTimeout(resolve, 3_000));
+    let answer: { output: unknown } | { error: string };
+    try {
+      const refusal = await this.outsideRefusal(parent, request.action, held);
+      if (refusal) throw new ApiError(403, "thread_access", refusal);
+      // A slow check can outlast Core's wait: nothing is read or sent for a request it gave up on.
+      if (!await live()) return;
+      if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
+      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID.");
+      else if (request.action === "read") { const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES); answer = { output: chatAnswer(held, messages, cut, request.all) }; }
+      else {
+        // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
+        const sent = `${parent.threadId}:${request.key ?? request.id}`;
+        const output = this.told.get(sent) ?? await this.tellOther(parent.threadId, held, request.text, `tell_${createHash("sha256").update(sent).digest("hex").slice(0, 40)}`);
+        if (this.told.size > 1000) this.told.clear();
+        this.told.set(sent, output);
+        answer = { output };
+      }
+    } catch (error) { answer = { error: publicError(error) }; }
+    if (await live()) await this.answerChild(client, parent, request.id, answer);
+  }
+
+  /** Why `caller` may not reach `target` (or search) through this computer, or null (`accessRefusal`): the account's
+   *  level and the key list of the sandbox it runs in, read together; a failed check is unconfirmed. A thread in the
+   *  caller's own sandbox, such as its shared child or sibling, is never outside: it has the same Core and keys. */
+  private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
+    const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
+    if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
+    // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell there
+    // always works; a read still needs every key, since that parent may hold them (ADR 0342).
+    const up = this.rt.host.getThread(caller.threadId)?.parentThreadId;
+    const tree = Boolean(up && target && (target.id === up || target.parentThreadId === up));
+    if (tree && action === "tell") return null;
+    const [setting, keys] = await Promise.all([tree ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }), this.rt.keyList(caller.threadId, caller).catch(() => undefined)]);
+    return accessRefusal(threadAccessSettingSchema.parse(setting).level, action, keys);
+  }
+
+  /** A thread only this computer serves (ADR 0286): a Local one, or a subagent sharing its parent's sandbox under the
+   *  signed-in account. The website answers for every other Cloud thread, so one it doesn't know is never read here:
+   *  it may be another account's, or deleted. */
+  private async servable(threadId: string): Promise<Thread | null> {
+    const target = this.rt.host.getThread(threadId);
+    if (!target || target.deletedAt || target.visibility === "hidden") return null;
+    if (target.executionTarget !== "cloud") return target;
+    const saved = binding(this.rt.host.db, target.id);
+    return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
+  }
+
+  private async tellOther(sender: string, target: Thread, text: string, id: string) {
+    if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
+    let state = "queued";
+    if (target.executionTarget === "local") state = await this.rt.host.tellLocal(target, text, sender);
+    else this.queuePrompt(target.id, id, `[message from thread:${sender}]\n\n${text}`, sender);
+    return { id: target.id, state, note: `Sent. It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
+  }
+
   /** True when Core confirmed the child. A refusal is final; a network error is retried briefly. */
-  private async answerChild(client: CloudroomClient, parent: Binding, id: string, answer: { thread: string } | { error: string }): Promise<boolean> {
+  private async answerChild(client: CloudroomClient, parent: Binding, id: string, answer: { thread: string } | { error: string } | { output: unknown }): Promise<boolean> {
     for (let tries = 1; ; tries++) {
-      try { await client.answerChild(parent.sessionId!, id, answer); return "thread" in answer; }
+      try { await client.answerChild(parent.sessionId!, id, answer); return !("error" in answer); }
       catch (error) {
         if ((error instanceof CloudroomError && (error.status === 404 || error.status === 409)) || tries === 3) {
-          this.rt.host.warn(id.startsWith("fork_") ? "Core did not take a Cloud fork's answer" : "Core did not take a Cloud child's start", error, { threadId: parent.threadId });
+          this.rt.host.warn(id.startsWith("fork_") ? "Core did not take a Cloud fork's answer" : id.startsWith("thread_") ? "Core did not take a thread request's answer" : "Core did not take a Cloud child's start", error, { threadId: parent.threadId });
           return false;
         }
         await new Promise((resolve) => setTimeout(resolve, tries * 1000));

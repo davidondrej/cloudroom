@@ -1,546 +1,255 @@
-import type {
-  BbPluginApi,
-  PluginCliContext,
-  PluginCliResult,
-} from "@get-bb/plugin-sdk";
-import type { JsonValue } from "./types.js";
-import type {
-  WorkflowCallInspection,
-  WorkflowQueueStatus,
-  WorkflowRunInspectionPage,
-  WorkflowService,
-} from "./service.js";
-import type { SupersededCallRow, WorkflowRunRow } from "./data.js";
-import type { WorkflowSourceInput } from "./source-resolution.js";
-import { parseStoredWorkflowSettings } from "./settings.js";
-import { utf8Prefix } from "./utf8.js";
-import { prepareWorkflowSource } from "./workflow-input.js";
+import type { BbPluginApi, PluginCliContext, PluginCliResult } from "@get-bb/plugin-sdk";
+import { coerceJsonValue, truncateUtf8 } from "./contract.js";
+import type { WorkflowEngine } from "./engine.js";
+import type { RunRow } from "./store.js";
 
-const STATUS_INLINE_RESULT_MAX_BYTES = 8 * 1024;
-const STATUS_DISPLAY_TEXT_MAX_BYTES = 1_024;
-const STATUS_ERROR_MAX_BYTES = 4 * 1_024;
-const LIST_DISPLAY_TEXT_MAX_BYTES = 128;
-const LIST_ERROR_MAX_BYTES = 256;
-const DEFAULT_HISTORY_LIMIT = 10;
-const MAX_HISTORY_LIMIT = 100;
-const MAX_LIST_LIMIT = 50;
+const HELP = [
+  "Usage:",
+  "  room-cli workflows validate [--script CODE | --file PATH | --name NAME]",
+  "  room-cli workflows run [--script CODE | --file PATH | --name NAME] [--args JSON] [--resume RUN_ID]",
+  "  room-cli workflows status <run-id>",
+  "  room-cli workflows history <run-id> [--cursor N] [--limit 1-100]",
+  "  room-cli workflows list [--limit 1-50]",
+  "  room-cli workflows stop <run-id>",
+].join("\n");
 
-function success(value: unknown): PluginCliResult {
-  return { exitCode: 0, stdout: `${JSON.stringify(value)}\n` };
+const ok = (payload: unknown): PluginCliResult => ({ exitCode: 0, stdout: `${JSON.stringify(payload)}\n` });
+const fail = (msg: string): PluginCliResult => ({ exitCode: 1, stderr: `${msg}\n` });
+
+function parseFlags(argv: readonly string[], allowed: readonly string[]) {
+  const valid = new Set(allowed);
+  const opts = new Map<string, string>();
+  const pos: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (!tok.startsWith("--")) {
+      pos.push(tok);
+      continue;
+    }
+    if (!valid.has(tok)) throw new Error(`Unknown flag ${tok}`);
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) throw new Error(`${tok} requires a value`);
+    opts.set(tok, val);
+    i += 1;
+  }
+  return { opts, pos };
 }
 
-function jsonLines(records: readonly unknown[]): PluginCliResult {
-  return {
-    exitCode: 0,
-    stdout: `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
-  };
+function requireProject(ctx: PluginCliContext): string {
+  if (!ctx.projectId) {
+    throw new Error("Run this command inside a Cloudroom project context");
+  }
+  return ctx.projectId;
 }
 
-function failure(message: string): PluginCliResult {
-  return { exitCode: 1, stderr: `${message}\n` };
-}
-
-function requireContext(ctx: PluginCliContext): {
-  projectId: string;
-  threadId: string;
-} {
-  if (ctx.projectId === undefined || ctx.threadId === undefined) {
-    throw new Error("This command must run inside a BB project thread");
+function requireThread(ctx: PluginCliContext): { projectId: string; threadId: string } {
+  if (!ctx.projectId || !ctx.threadId) {
+    throw new Error("Run this command inside a Cloudroom project thread");
   }
   return { projectId: ctx.projectId, threadId: ctx.threadId };
 }
 
-interface ParsedArguments {
-  options: ReadonlyMap<string, string>;
-  positionals: readonly string[];
-}
-
-function parseArguments(
-  argv: readonly string[],
-  allowedOptions: readonly string[],
-  positionalDescription: string | null = null,
-): ParsedArguments {
-  const allowed = new Set(allowedOptions);
-  const options = new Map<string, string>();
-  const positionals: string[] = [];
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index]!;
-    if (!argument.startsWith("--")) {
-      positionals.push(argument);
-      continue;
-    }
-    if (!allowed.has(argument)) {
-      throw new Error(`Unknown option ${argument}`);
-    }
-    if (options.has(argument)) {
-      throw new Error(`${argument} may be provided only once`);
-    }
-    const value = argv[index + 1];
-    if (value === undefined || value.startsWith("--")) {
-      throw new Error(`${argument} requires a value`);
-    }
-    options.set(argument, value);
-    index += 1;
-  }
-  if (positionalDescription === null && positionals.length > 0) {
-    throw new Error(`Unexpected positional argument ${positionals[0]}`);
-  }
-  if (positionalDescription !== null && positionals.length !== 1) {
-    throw new Error(
-      positionals.length === 0
-        ? `${positionalDescription} requires a run ID`
-        : `${positionalDescription} accepts exactly one run ID`,
-    );
-  }
-  return { options, positionals };
-}
-
-function sourceInput(
-  options: ReadonlyMap<string, string>,
-  cwd: string | undefined,
-): WorkflowSourceInput {
-  return {
-    script: options.get("--script"),
-    source: options.get("--source"),
-    scriptPath: options.get("--file"),
-    scriptPathBase: cwd,
-    name: options.get("--name"),
-  };
-}
-
-function parseJsonOption(value: string | undefined): JsonValue {
-  if (value === undefined) return null;
+function parseJsonSafe(raw: string | null): unknown {
+  if (raw === null) return null;
   try {
-    return JSON.parse(value) as JsonValue;
-  } catch (error) {
-    throw new Error(
-      `--args must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    return JSON.parse(raw);
+  } catch {
+    return raw;
   }
 }
 
-function parseIntegerOption(
-  options: ReadonlyMap<string, string>,
-  name: string,
-  defaultValue: number,
-  minimum: number,
-  maximum: number,
-): number {
-  const raw = options.get(name);
-  if (raw !== undefined && !/^(0|[1-9]\d*)$/.test(raw)) {
-    throw new Error(`${name} must be an integer from ${minimum} to ${maximum}`);
+function ownedRun(engine: WorkflowEngine, runId: string, projectId: string): RunRow {
+  const run = engine.getRun(runId);
+  if (!run || run.project_id !== projectId) {
+    throw new Error(`Unknown workflow run ${runId}`);
   }
-  const value = raw === undefined ? defaultValue : Number(raw);
-  if (!Number.isInteger(value) || value < minimum || value > maximum) {
-    throw new Error(`${name} must be an integer from ${minimum} to ${maximum}`);
-  }
-  return value;
+  return run;
 }
 
-function parseStoredJson(value: string, description: string): JsonValue {
-  try {
-    return JSON.parse(value) as JsonValue;
-  } catch (error) {
-    throw new Error(
-      `Persisted ${description} is invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-function boundedText(
-  value: string | null,
-  maximumBytes: number,
-): {
-  value: string | null;
-  truncated: boolean;
-} {
-  return value === null || Buffer.byteLength(value, "utf8") <= maximumBytes
-    ? { value, truncated: false }
-    : { value: `${utf8Prefix(value, maximumBytes - 3)}…`, truncated: true };
-}
-
-function inlineRunResult(run: WorkflowRunRow): {
-  available: boolean;
-  omitted: boolean;
-  value: JsonValue;
-} {
-  if (run.resultJson === null) {
-    return { available: false, omitted: false, value: null };
-  }
-  if (
-    new TextEncoder().encode(run.resultJson).byteLength >
-    STATUS_INLINE_RESULT_MAX_BYTES
-  ) {
-    return { available: true, omitted: true, value: null };
-  }
-  return {
-    available: true,
-    omitted: false,
-    value: parseStoredJson(run.resultJson, "workflow result"),
-  };
-}
-
-function statusSummary(
-  page: WorkflowRunInspectionPage,
-  queue: WorkflowQueueStatus | null,
-) {
-  const { run, callCounts } = page;
-  const result = inlineRunResult(run);
-  const name = boundedText(run.name, STATUS_DISPLAY_TEXT_MAX_BYTES);
-  const phase = boundedText(run.phase, STATUS_DISPLAY_TEXT_MAX_BYTES);
-  const originProvider = boundedText(
-    run.originProvider,
-    STATUS_DISPLAY_TEXT_MAX_BYTES,
-  );
-  const originModel = boundedText(
-    run.originModel,
-    STATUS_DISPLAY_TEXT_MAX_BYTES,
-  );
-  const originReasoningLevel = boundedText(
-    run.originReasoningLevel,
-    STATUS_DISPLAY_TEXT_MAX_BYTES,
-  );
-  const originPermissionMode = boundedText(
-    run.originPermissionMode,
-    STATUS_DISPLAY_TEXT_MAX_BYTES,
-  );
-  const error = boundedText(run.error, STATUS_ERROR_MAX_BYTES);
-  const notificationError = boundedText(
-    run.notificationError,
-    STATUS_ERROR_MAX_BYTES,
-  );
-  return {
-    id: run.id,
-    projectId: run.projectId,
-    originThreadId: run.originThreadId,
-    environmentId: run.environmentId,
-    originProvider: originProvider.value,
-    originProviderTruncated: originProvider.truncated,
-    originModel: originModel.value,
-    originModelTruncated: originModel.truncated,
-    originReasoningLevel: originReasoningLevel.value,
-    originReasoningLevelTruncated: originReasoningLevel.truncated,
-    originPermissionMode: originPermissionMode.value,
-    originPermissionModeTruncated: originPermissionMode.truncated,
-    name: name.value,
-    nameTruncated: name.truncated,
-    sourceHash: run.sourceHash,
-    sourceBytes: new TextEncoder().encode(run.source).byteLength,
-    settings: parseStoredWorkflowSettings(
-      parseStoredJson(run.settingsJson, "workflow settings"),
-    ),
-    status: run.status,
-    queue,
-    phase: phase.value,
-    phaseTruncated: phase.truncated,
-    resumedFromRunId: run.resumedFromRunId,
-    result: result.value,
-    resultAvailable: result.available,
-    resultOmitted: result.omitted,
-    error: error.value,
-    errorTruncated: error.truncated,
-    calls: callCounts,
-    notification: {
-      outcome: run.notificationOutcome,
-      attemptCount: run.notificationAttemptCount,
-      nextAttemptAt: run.notificationNextAttemptAt,
-      error: notificationError.value,
-      errorTruncated: notificationError.truncated,
-    },
-    createdAt: run.createdAt,
-    startedAt: run.startedAt,
-    finishedAt: run.finishedAt,
-    history: {
-      format: "jsonl",
-      pageUsage: `room-cli workflows history ${run.id} --cursor 0 --limit ${DEFAULT_HISTORY_LIMIT}`,
-      fileUsage: `mkdir -p "$ROOM_THREAD_STORAGE/workflows" && room-cli workflows history ${run.id} --cursor 0 --limit ${DEFAULT_HISTORY_LIMIT} > "$ROOM_THREAD_STORAGE/workflows/${run.id}.jsonl"`,
-    },
-  };
-}
-
-function listRunSummary(run: WorkflowRunRow) {
-  const name = boundedText(run.name, LIST_DISPLAY_TEXT_MAX_BYTES);
-  const phase = boundedText(run.phase, LIST_DISPLAY_TEXT_MAX_BYTES);
-  const error = boundedText(run.error, LIST_ERROR_MAX_BYTES);
-  return {
-    id: run.id,
-    originThreadId: run.originThreadId,
-    environmentId: run.environmentId,
-    name: name.value,
-    nameTruncated: name.truncated,
-    status: run.status,
-    phase: phase.value,
-    phaseTruncated: phase.truncated,
-    resumedFromRunId: run.resumedFromRunId,
-    resultAvailable: run.resultJson !== null,
-    error: error.value,
-    errorTruncated: error.truncated,
-    notificationOutcome: run.notificationOutcome,
-    createdAt: run.createdAt,
-    startedAt: run.startedAt,
-    finishedAt: run.finishedAt,
-  };
-}
-
-function runLogRecord(run: WorkflowRunRow, exportedAt: number) {
-  const { argsJson, settingsJson, resultJson, ...fields } = run;
-  return {
-    type: "run",
-    logVersion: 1,
-    exportedAt,
-    ...fields,
-    args: parseStoredJson(argsJson, "workflow args"),
-    settings: parseStoredWorkflowSettings(
-      parseStoredJson(settingsJson, "workflow settings"),
-    ),
-    resultAvailable: resultJson !== null,
-    result:
-      resultJson === null
-        ? null
-        : parseStoredJson(resultJson, "workflow result"),
-  };
-}
-
-function runReferenceLogRecord(run: WorkflowRunRow, exportedAt: number) {
-  return {
-    type: "run-reference",
-    logVersion: 1,
-    exportedAt,
-    id: run.id,
-    name: run.name,
-    status: run.status,
-    phase: run.phase,
-  };
-}
-
-function callLogRecord(call: WorkflowCallInspection, exportedAt: number) {
-  const { optionsJson, resultJson, ...fields } = call;
-  void optionsJson;
-  return {
-    type: "call",
-    logVersion: 1,
-    exportedAt,
-    ...fields,
-    superseded: false,
-    label: call.options.title,
-    phase: call.options.phase,
-    resultAvailable: resultJson !== null,
-    result:
-      resultJson === null
-        ? null
-        : parseStoredJson(resultJson, "workflow call result"),
-  };
-}
-
-function supersededCallLogRecord(
-  attempt: SupersededCallRow,
-  exportedAt: number,
-) {
-  const error = boundedText(attempt.error, STATUS_ERROR_MAX_BYTES);
-  return {
-    type: "call",
-    logVersion: 1,
-    exportedAt,
-    ...attempt,
-    superseded: true,
-    error: error.value,
-    errorTruncated: error.truncated,
-  };
-}
-
-export function registerWorkflowCli(
-  room: BbPluginApi,
-  service: WorkflowService,
-): void {
-  room.cli.register({
+export function registerWorkflowCli(api: BbPluginApi, engine: WorkflowEngine): void {
+  api.cli.register({
     name: "workflows",
-    summary: "Run and inspect durable Cloudroom workflows",
+    summary: "Validate, run, inspect, and stop durable workflows",
     commands: [
-      {
-        name: "run",
-        summary: "Start a workflow and return immediately",
-        usage:
-          "room-cli workflows run (--script '<javascript>'|--file <path>|--name <name>) [--args '<json>'] [--resume <run-id>]",
-      },
-      {
-        name: "validate",
-        summary: "Validate workflow source and literal model selections",
-        usage:
-          "room-cli workflows validate (--script '<javascript>'|--file <path>|--name <name>)",
-      },
-      {
-        name: "status",
-        summary: "Show a compact workflow run summary",
-        usage: "room-cli workflows status <run-id>",
-      },
-      {
-        name: "history",
-        summary: "Read one JSONL page of workflow run and call history",
-        usage:
-          "room-cli workflows history <run-id> [--cursor <call-index>] [--limit <1-100>]",
-      },
-      {
-        name: "list",
-        summary: "List recent project workflow runs",
-        usage: "room-cli workflows list [--limit <1-50>]",
-      },
-      {
-        name: "stop",
-        summary: "Cancel a workflow run",
-        usage: "room-cli workflows stop <run-id>",
-      },
+      { name: "validate", summary: "Validate a workflow script", usage: "room-cli workflows validate [--script|--file|--name]" },
+      { name: "run", summary: "Start a workflow run", usage: "room-cli workflows run [--script|--file|--name] [--args JSON] [--resume ID]" },
+      { name: "status", summary: "Compact summary of a workflow run", usage: "room-cli workflows status <run-id>" },
+      { name: "history", summary: "Paginated JSONL history of agent calls", usage: "room-cli workflows history <run-id> [--cursor N] [--limit N]" },
+      { name: "list", summary: "List recent workflow runs", usage: "room-cli workflows list [--limit N]" },
+      { name: "stop", summary: "Cancel an active workflow run", usage: "room-cli workflows stop <run-id>" },
     ],
     async run(argv, ctx) {
+      const [sub, ...rest] = argv;
+      if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+        return { exitCode: 0, stdout: `${HELP}\n` };
+      }
+
       try {
-        const command = argv[0];
-        if (command === "run") {
-          const { options } = parseArguments(argv.slice(1), [
-            "--script",
-            "--source",
-            "--file",
-            "--name",
-            "--args",
-            "--resume",
-          ]);
-          const context = requireContext(ctx);
-          const prepared = await prepareWorkflowSource(
-            room,
-            context,
-            sourceInput(options, ctx.cwd),
+        if (sub === "validate") {
+          const { opts } = parseFlags(rest, ["--script", "--source", "--file", "--name"]);
+          const { threadId } = requireThread(ctx);
+          const resolved = await engine.resolveSource(
+            { script: opts.get("--script"), source: opts.get("--source"), scriptPath: opts.get("--file"), scriptPathBase: ctx.cwd, name: opts.get("--name") },
+            threadId,
           );
-          const run = await service.start({
-            projectId: context.projectId,
-            originThreadId: context.threadId,
-            source: prepared.source,
-            args: parseJsonOption(options.get("--args")),
-            resumedFromRunId: options.get("--resume") ?? null,
-          });
-          return success({ runId: run.id, name: run.name, status: run.status });
+          return ok(engine.validate(resolved.source));
         }
-        if (command === "validate") {
-          const { options } = parseArguments(argv.slice(1), [
-            "--script",
-            "--source",
-            "--file",
-            "--name",
-          ]);
-          const context = requireContext(ctx);
-          const prepared = await prepareWorkflowSource(
-            room,
-            context,
-            sourceInput(options, ctx.cwd),
+
+        if (sub === "run") {
+          const { opts } = parseFlags(rest, ["--script", "--source", "--file", "--name", "--args", "--resume"]);
+          const { projectId, threadId } = requireThread(ctx);
+          const resolved = await engine.resolveSource(
+            { script: opts.get("--script"), source: opts.get("--source"), scriptPath: opts.get("--file"), scriptPathBase: ctx.cwd, name: opts.get("--name") },
+            threadId,
           );
-          return success({
-            ...prepared.validation,
-            origin: prepared.origin,
+          const parsedArgs = opts.has("--args") ? coerceJsonValue(JSON.parse(opts.get("--args")!), "--args") : null;
+          const run = await engine.start({
+            projectId,
+            originThreadId: threadId,
+            source: resolved.source,
+            args: parsedArgs,
+            resumedFromRunId: opts.get("--resume") ?? null,
           });
+          return ok({ runId: run.id, status: run.status, name: run.name, previewDirective: `::workflow-preview{run="${run.id}"}` });
         }
-        if (command === "status") {
-          const { positionals } = parseArguments(argv.slice(1), [], "status");
-          const context = requireContext(ctx);
-          const runId = positionals[0]!;
-          const page = service.inspectPage(runId, -1, 1);
-          if (page === null || page.run.projectId !== context.projectId) {
-            throw new Error(`Unknown workflow run ${runId}`);
-          }
-          return success({
-            ...statusSummary(page, service.queueStatus(page.run)),
-            workers: service.runningWorkers(runId),
+
+        if (sub === "status") {
+          const { pos } = parseFlags(rest, []);
+          const projectId = requireProject(ctx);
+          const runId = pos[0];
+          if (!runId) return fail("status requires a run ID");
+          const run = ownedRun(engine, runId, projectId);
+          const calls = engine.listCalls(runId);
+          return ok({
+            id: run.id,
+            runId: run.id,
+            name: run.name,
+            status: run.status,
+            phase: run.phase,
+            callsTotal: calls.length,
+            callsSucceeded: calls.filter((c) => c.status === "succeeded").length,
+            callsCached: calls.filter((c) => c.replayed_from_call_id !== null).length,
+            result: run.result_json ? truncateUtf8(run.result_json, 8 * 1024) : null,
+            error: run.error ? truncateUtf8(run.error, 4 * 1024) : null,
+            createdAt: run.created_at,
+            startedAt: run.started_at,
+            finishedAt: run.finished_at,
           });
         }
-        if (command === "history") {
-          const { options, positionals } = parseArguments(
-            argv.slice(1),
-            ["--cursor", "--limit"],
-            "history",
-          );
-          const runId = positionals[0]!;
-          const cursor = parseIntegerOption(
-            options,
-            "--cursor",
-            0,
-            0,
-            Number.MAX_SAFE_INTEGER,
-          );
-          const limit = parseIntegerOption(
-            options,
-            "--limit",
-            DEFAULT_HISTORY_LIMIT,
-            1,
-            MAX_HISTORY_LIMIT,
-          );
-          const context = requireContext(ctx);
-          const page = service.inspectPage(runId, cursor - 1, limit + 1);
-          if (page === null || page.run.projectId !== context.projectId) {
-            throw new Error(`Unknown workflow run ${runId}`);
-          }
+
+        if (sub === "history") {
+          const { opts, pos } = parseFlags(rest, ["--cursor", "--limit"]);
+          const projectId = requireProject(ctx);
+          const runId = pos[0];
+          if (!runId) return fail("history requires a run ID");
+          const run = ownedRun(engine, runId, projectId);
+          const cursor = Math.max(0, Number.parseInt(opts.get("--cursor") ?? "0", 10) || 0);
+          const limit = Math.min(100, Math.max(1, Number.parseInt(opts.get("--limit") ?? "10", 10) || 10));
+          const totalCalls = engine.countCalls(runId);
+          const page = engine.listCallsPage(runId, cursor, limit + 1);
+          const hasMore = page.length > limit;
+          const slice = hasMore ? page.slice(0, limit) : page;
+          const nextCursor = hasMore ? slice[slice.length - 1]!.call_index + 1 : null;
           const exportedAt = Date.now();
-          const calls = page.calls.slice(0, limit);
-          const hasMore = page.calls.length > limit;
-          const nextCursor = hasMore ? calls.at(-1)!.callIndex + 1 : null;
-          // A restarted call's earlier attempts come right before it (#2196).
-          const attempts =
-            calls.length === 0
-              ? []
-              : service.supersededCalls(
-                  runId,
-                  calls[0]!.callIndex,
-                  calls.at(-1)!.callIndex,
-                );
-          const callRecords = calls.flatMap((call) => [
-            ...attempts
-              .filter((attempt) => attempt.callIndex === call.callIndex)
-              .map((attempt) => supersededCallLogRecord(attempt, exportedAt)),
-            callLogRecord(call, exportedAt),
-          ]);
-          return jsonLines([
+
+          const runHeader =
             cursor === 0
-              ? runLogRecord(page.run, exportedAt)
-              : runReferenceLogRecord(page.run, exportedAt),
-            ...callRecords,
-            {
-              type: "page",
-              logVersion: 1,
-              runId,
-              cursor,
-              limit,
-              returned: callRecords.length,
-              totalCalls: page.callCounts.total,
-              hasMore,
-              nextCursor,
-              exportedAt,
-            },
-          ]);
+              ? {
+                  type: "run",
+                  logVersion: 1,
+                  exportedAt,
+                  id: run.id,
+                  projectId: run.project_id,
+                  originThreadId: run.origin_thread_id,
+                  environmentId: run.environment_id,
+                  name: run.name,
+                  status: run.status,
+                  phase: run.phase,
+                  args: parseJsonSafe(run.args_json),
+                  settings: parseJsonSafe(run.settings_json),
+                  resultAvailable: run.result_json !== null,
+                  result: parseJsonSafe(run.result_json),
+                  error: run.error,
+                  createdAt: run.created_at,
+                  startedAt: run.started_at,
+                  finishedAt: run.finished_at,
+                }
+              : {
+                  type: "run_ref",
+                  logVersion: 1,
+                  exportedAt,
+                  id: run.id,
+                  name: run.name,
+                  status: run.status,
+                };
+
+          const callRecords = slice.map((c) => ({
+            type: "call",
+            logVersion: 1,
+            id: c.id,
+            runId: c.run_id,
+            index: c.call_index,
+            status: c.status,
+            provider: c.resolved_provider,
+            model: c.resolved_model,
+            reasoningLevel: c.resolved_reasoning_level,
+            permissionMode: c.resolved_permission_mode,
+            cached: c.replayed_from_call_id !== null,
+            childThreadId: c.child_thread_id,
+            prompt: c.prompt,
+            result: parseJsonSafe(c.result_json),
+            error: c.error,
+            createdAt: c.created_at,
+            startedAt: c.started_at,
+            finishedAt: c.finished_at,
+          }));
+
+          const pageFooter = {
+            type: "page",
+            logVersion: 1,
+            runId,
+            cursor,
+            limit,
+            returned: callRecords.length,
+            totalCalls,
+            hasMore,
+            nextCursor,
+            exportedAt,
+          };
+
+          const records = [runHeader, ...callRecords, pageFooter];
+          return { exitCode: 0, stdout: `${records.map((r) => JSON.stringify(r)).join("\n")}\n` };
         }
-        if (command === "list") {
-          const { options } = parseArguments(argv.slice(1), ["--limit"]);
-          const limit = parseIntegerOption(
-            options,
-            "--limit",
-            20,
-            1,
-            MAX_LIST_LIMIT,
-          );
-          const context = requireContext(ctx);
-          return success(
-            service.list(context.projectId, limit).map(listRunSummary),
-          );
+
+        if (sub === "list") {
+          const { opts } = parseFlags(rest, ["--limit"]);
+          const projectId = requireProject(ctx);
+          const limit = Math.min(50, Math.max(1, Number.parseInt(opts.get("--limit") ?? "20", 10) || 20));
+          const runs = engine.listRuns(projectId, limit).map((r) => ({
+            id: r.id,
+            runId: r.id,
+            name: r.name,
+            status: r.status,
+            phase: r.phase,
+            createdAt: r.created_at,
+            finishedAt: r.finished_at,
+          }));
+          return ok(runs);
         }
-        if (command === "stop") {
-          const { positionals } = parseArguments(argv.slice(1), [], "stop");
-          const context = requireContext(ctx);
-          const runId = positionals[0]!;
-          const run = service.get(runId);
-          if (run === null || run.projectId !== context.projectId) {
-            throw new Error(`Unknown workflow run ${runId}`);
-          }
-          return success({ runId, stopped: await service.stop(runId) });
+
+        if (sub === "stop") {
+          const { pos } = parseFlags(rest, []);
+          const projectId = requireProject(ctx);
+          const runId = pos[0];
+          if (!runId) return fail("stop requires a run ID");
+          ownedRun(engine, runId, projectId);
+          const res = await engine.stop(runId);
+          return ok({ runId, stopped: res.stopped, status: res.run?.status ?? null });
         }
-        return failure(
-          "Usage: room-cli workflows <run|validate|status|history|list|stop> [options]",
-        );
-      } catch (error) {
-        return failure(error instanceof Error ? error.message : String(error));
+
+        return fail(`Unknown subcommand "${sub}".\n${HELP}`);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
       }
     },
   });

@@ -1,12 +1,15 @@
-## Shipping a theme in a plugin
+# Plugin-provided themes
 
-A plugin can contribute themes via its manifest instead of the theme dir:
+Plugins can ship themes via `package.json`:
 
 ```json
-"bb": { "themes": [{ "id": "mine", "name": "Mine", "css": "./themes/mine.css" }] }
+{
+  "bb": {
+    "themes": [
+      { "id": "ocean", "name": "Ocean", "css": "./themes/ocean.css" }
+    ]
+  }
+}
 ```
 
-bb lists it as `plugin:<pluginId>:mine`. Theme Preview resolves the CSS through
-the manifest, so chips and live reload work the same way. Install with
-`room-cli plugin install path:<dir> --yes` (the user approves it in the Cloudroom app; the
-command waits for their click), reload with `room-cli plugin reload <pluginId>` after CSS edits.
+Cloudroom registers plugin themes under `plugin:<pluginId>:<themeId>`.

@@ -273,6 +273,9 @@ describe("acpProviderDeclaration", () => {
     expect(
       byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
     ).toBe(true);
+    expect(
+      byId.get("acp-antigravity")?.capabilities.supportsManualCompaction,
+    ).toBe(true);
     expect(byId.get("acp-cursor")?.capabilities.supportsManualCompaction).toBe(
       false,
     );

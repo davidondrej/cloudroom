@@ -56,6 +56,7 @@ import {
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
 import { useAppThemePreview } from "@/hooks/useAppThemePreview";
 import { useBrandMark } from "@/hooks/useBrandMark";
+import { useSlowBackgroundAnimations } from "@/hooks/useSlowBackgroundAnimations";
 import {
   useCloudIconStyle,
   type CloudIconStyle,
@@ -86,7 +87,6 @@ import {
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import { PluginDetailPaneView } from "@/views/ToolsView";
 import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
-import { PluginSettingsPage } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import { FileOpenersSettingsSection } from "@/components/settings/FileOpenersSettingsSection";
 import { VoiceInputSettingsSection } from "@/components/settings/VoiceInputSettingsSection";
@@ -132,7 +132,6 @@ import { useRewriteLocalhostLinksPreference } from "@/lib/localhost-link-rewrite
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
 import {
   SETTINGS_ROUTE_PATH,
-  getPluginDetailRoutePath,
   getRootComposeRoutePath,
 } from "@/lib/route-paths";
 import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
@@ -551,6 +550,23 @@ function BrandMarkSetting() {
         checked={showBrandMark}
         onCheckedChange={setShowBrandMark}
         aria-label="Show bapX Agents name"
+      />
+    </SettingsWithControl>
+  );
+}
+
+function SlowBackgroundAnimationsSetting() {
+  const [slowBackgroundAnimations, setSlowBackgroundAnimations] =
+    useSlowBackgroundAnimations();
+  return (
+    <SettingsWithControl
+      label="Slow animations when unfocused"
+      description="Save CPU on slower devices by throttling spinners and pausing decorative animations when Cloudroom is not in focus."
+    >
+      <Switch
+        checked={slowBackgroundAnimations}
+        onCheckedChange={setSlowBackgroundAnimations}
+        aria-label="Slow animations when unfocused"
       />
     </SettingsWithControl>
   );
@@ -1011,6 +1027,7 @@ export function AppearanceSettingsSection({
         />
         <CloudIconSetting />
         <SplitDimmingSetting />
+        <SlowBackgroundAnimationsSetting />
         <SidebarFooterSettings />
         <SettingsWithControl
           label="Question cards"
@@ -1325,27 +1342,54 @@ export function ExperimentsSettingsSection({
 
 const SETTINGS_CONTENT_ID = "settings-content";
 
+/** An installed plugin's one page: switch, settings, release and capabilities. */
+function SettingsPluginPage({
+  pluginId,
+  inFlow,
+}: {
+  pluginId: string;
+  /** Flows inside a Settings tab instead of scrolling on its own. */
+  inFlow?: boolean;
+}) {
+  const systemConfigQuery = useSystemConfig();
+  const updateGeneralSettingsMutation = useUpdateGeneralSettings();
+  return (
+    <PluginDetailPaneView
+      key={pluginId}
+      pluginId={pluginId}
+      inFlow={inFlow}
+      settings={
+        <ProviderTurnDisplaySection
+          disabled={
+            systemConfigQuery.data === undefined ||
+            updateGeneralSettingsMutation.isPending
+          }
+          generalSettings={
+            systemConfigQuery.data?.generalSettings ?? defaultAppSettings
+          }
+          onGeneralSettingsChange={(next) =>
+            updateGeneralSettingsMutation.mutateAsync(next)
+          }
+          pluginId={pluginId}
+        />
+      }
+    />
+  );
+}
+
 export function SettingsPluginsContent() {
   const location = useLocation();
-  const navigate = useNavigate();
-  const pluginId = matchPath(SETTINGS_PLUGIN_ROUTE_PATH, location.pathname)
-    ?.params.pluginId;
-  if (pluginId) {
-    return <PluginDetailPaneView key={pluginId} pluginId={pluginId} />;
-  }
-  const pluginAuthorKey = new URLSearchParams(location.search).get("author");
+  const pluginId =
+    matchPath(SETTINGS_PLUGIN_ROUTE_PATH, location.pathname)?.params.pluginId ??
+    null;
   return (
-    <div className="flex min-h-0 flex-1 flex-col pt-4 md:pt-5">
+    <div className="flex min-h-0 flex-1 flex-col">
       <PluginsOverview
-        mode={pluginAuthorKey === null ? "installed" : "browse"}
-        onOpenPlugin={(nextPluginId) =>
-          navigate(
-            getPluginDetailRoutePath({
-              pluginId: nextPluginId,
-              view: "installed",
-            }),
-          )
-        }
+        mode="installed"
+        selectedPluginId={pluginId}
+        renderDetail={(shownPluginId) => (
+          <SettingsPluginPage pluginId={shownPluginId} />
+        )}
       />
     </div>
   );
@@ -1412,21 +1456,7 @@ export function SettingsView() {
 
   let content: ReactNode = null;
   if (activePluginId !== null) {
-    content = (
-      <PluginSettingsPage pluginId={activePluginId}>
-        <ProviderTurnDisplaySection
-          disabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
-          generalSettings={generalSettings}
-          onGeneralSettingsChange={(next) =>
-            updateGeneralSettingsMutation.mutateAsync(next)
-          }
-          pluginId={activePluginId}
-        />
-      </PluginSettingsPage>
-    );
+    content = <SettingsPluginPage pluginId={activePluginId} inFlow />;
   } else if (activeSection === "defaults") {
     content = <DefaultsSettingsSection />;
   } else if (activeSection === "cloud-environment") {
