@@ -152,7 +152,7 @@ async function switchThenResend(
         : await historySeed(
             deps,
             thread,
-            `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
+            `[bapX] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
             thread.projectId,
             history,
           );

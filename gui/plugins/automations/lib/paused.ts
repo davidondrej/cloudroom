@@ -46,7 +46,7 @@ export function buildFixLoopPrompt(loop: {
     `Fix my paused ${where} loop "${name}" (${loop.id}).`,
     `Error: ${reason}`,
     "",
-    "Inspect the loop and its latest failed run with `room-cli loop`.",
+    "Inspect the loop and its latest failed run with `bapx-cli loop`.",
     "If the fix is obvious, apply it.",
     "Verify it works.",
     "Resume the loop.",

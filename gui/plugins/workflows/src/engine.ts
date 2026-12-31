@@ -402,8 +402,8 @@ export class WorkflowEngine {
         terminal: false,
         outputSchema: worker.outputSchema,
         instructions: worker.outputSchema
-          ? `You are a Cloudroom workflow worker. Return your final structured output by calling bb_workflow_result once with {"value": ...} matching this JSON Schema:\n${JSON.stringify(worker.outputSchema, null, 2)}`
-          : "You are a Cloudroom workflow worker. Follow the prompt precisely; your final assistant reply is the return value.",
+          ? `You are a bapX workflow worker. Return your final structured output by calling bb_workflow_result once with {"value": ...} matching this JSON Schema:\n${JSON.stringify(worker.outputSchema, null, 2)}`
+          : "You are a bapX workflow worker. Follow the prompt precisely; your final assistant reply is the return value.",
       };
     }
     const row = this.#store.getCallByThread(threadId);

@@ -569,10 +569,10 @@ export function registerTaskMentions(api: BbPluginApi, store: TasksDb): void {
         `## Task details\n\n- Status: ${humanizeToken(task.status)}\n- Priority: ${humanizeToken(task.priority)}\n- Labels: ${labels.length ? labels.map((l) => l.name).join(", ") : "None"}\n- Due: ${task.dueDate ?? "None"}\n- Project: ${project.name}`,
         `## Description\n\n${task.description.trim() || "No description provided."}`,
         `## Sub-tasks\n\n${subtasks.length ? subtasks.map((s) => `- ${s.key} · ${s.title} — ${humanizeToken(s.status)}`).join("\n") : "None."}`,
-        `## Attachments\n\n${attachments.length ? attachments.map((a) => `- ${a.id} · ${a.fileName}\n  Fetch with: room-cli tasks attachment get ${a.id} --out <path>`).join("\n") : "None."}`,
+        `## Attachments\n\n${attachments.length ? attachments.map((a) => `- ${a.id} · ${a.fileName}\n  Fetch with: bapx-cli tasks attachment get ${a.id} --out <path>`).join("\n") : "None."}`,
         `## Last 5 comments\n\n${comments.length ? comments.map((c) => `### ${c.authorName} · ${humanizeToken(c.kind)} · ${c.createdAt}\n\n${c.body}`).join("\n\n") : "None."}`,
         `## Attached threads\n\n${threads.length ? threads.map((t) => `- ${t.threadId} · ${t.title} · ${humanizeToken(t.liveStatus)}`).join("\n") : "None."}`,
-        `## Action contract\n\nUse \`room-cli tasks\`. If you start working on it, run \`room-cli tasks attach ${task.key}\` first, post updates with \`room-cli tasks comment ${task.key} --body ...\`, and update status with \`room-cli tasks update ${task.key} --status ...\`.`,
+        `## Action contract\n\nUse \`bapx-cli tasks\`. If you start working on it, run \`bapx-cli tasks attach ${task.key}\` first, post updates with \`bapx-cli tasks comment ${task.key} --body ...\`, and update status with \`bapx-cli tasks update ${task.key} --status ...\`.`,
       ].join("\n\n");
 
       return { context: `${context}\n` };

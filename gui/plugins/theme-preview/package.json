@@ -3,13 +3,13 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Preview and validate Cloudroom themes across mock app screens, components, overlays, and WCAG contrast checks.",
+  "description": "Preview and validate bapX themes across mock app screens, components, overlays, and WCAG contrast checks.",
   "engines": {
     "bb": ">=0.0"
   },
   "bb": {
     "name": "Theme Preview",
-    "description": "Preview and validate Cloudroom themes across representative app screens, components, overlays, style tokens, and contrast checks.",
+    "description": "Preview and validate bapX themes across representative app screens, components, overlays, style tokens, and contrast checks.",
     "branding": {
       "icon": "Palette"
     },

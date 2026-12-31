@@ -1,4 +1,4 @@
-Inspect and validate Cloudroom themes on live preview screens with real WCAG contrast checks.
+Inspect and validate bapX themes on live preview screens with real WCAG contrast checks.
 
 ## Features
 

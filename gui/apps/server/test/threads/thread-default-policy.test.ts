@@ -719,7 +719,7 @@ describe("resolveCreateThreadEnvironment", () => {
           body: { code: "environment_provider_rejected" },
         });
 
-        // Another host with no registered source points to `room-cli project source add`.
+        // Another host with no registered source points to `bapx-cli project source add`.
         const missingSource = await resolveCreateThreadEnvironment(
           harness.deps,
           {
@@ -740,7 +740,7 @@ describe("resolveCreateThreadEnvironment", () => {
         ).rejects.toMatchObject({
           status: 409,
           message: expect.stringContaining(
-            `room-cli project source add ${project.id} --machine ${unregisteredHost.id} --path <path>`,
+            `bapx-cli project source add ${project.id} --machine ${unregisteredHost.id} --path <path>`,
           ),
         });
       });

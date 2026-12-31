@@ -243,7 +243,7 @@ export async function executeAgentRun(
       prompt: withEvents(
         fallbackNote(args.automation, args.execution, agent) +
           args.execution.prompt +
-          memoryText(notes, `room-cli loop runs ${args.automation.id} --project ${args.automation.projectId}`) +
+          memoryText(notes, `bapx-cli loop runs ${args.automation.id} --project ${args.automation.projectId}`) +
           ask,
         args.events,
       ),

@@ -564,7 +564,7 @@ describe("PluginDetail official catalog lifecycle", () => {
     fireEvent.pointerMove(uninstall);
     expect(
       await screen.findAllByText(
-        "Included with Cloudroom; disable this plugin instead.",
+        "Included with bapX; disable this plugin instead.",
       ),
     ).not.toHaveLength(0);
   });
@@ -1151,7 +1151,7 @@ describe("plugin removal confirmation", () => {
 
     expect(
       await screen.findByRole("heading", {
-        name: "Remove plugin from Cloudroom?",
+        name: "Remove plugin from bapX?",
       }),
     ).toBeTruthy();
     const description = screen.getByText(/Remove "github" from Cloudroom/);

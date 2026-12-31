@@ -561,7 +561,7 @@ function SlowBackgroundAnimationsSetting() {
   return (
     <SettingsWithControl
       label="Slow animations when unfocused"
-      description="Save CPU on slower devices by throttling spinners and pausing decorative animations when Cloudroom is not in focus."
+      description="Save CPU on slower devices by throttling spinners and pausing decorative animations when bapX is not in focus."
     >
       <Switch
         checked={slowBackgroundAnimations}

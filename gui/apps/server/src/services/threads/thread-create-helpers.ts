@@ -84,7 +84,7 @@ export function requireSourceForHost(
     throw new ApiError(
       409,
       "invalid_request",
-      `No project source configured for this host. Add one with \`room-cli project source add ${projectId} --machine ${hostId} --path <path>\`.`,
+      `No project source configured for this host. Add one with \`bapx-cli project source add ${projectId} --machine ${hostId} --path <path>\`.`,
     );
   }
   return source;

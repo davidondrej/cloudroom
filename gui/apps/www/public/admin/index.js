@@ -24,6 +24,7 @@ let sessionVersion = 0;
 let overviewRequest = 0;
 let websiteRequest = 0;
 let dnsRequest = 0;
+let billingRequest = 0;
 
 function notice(id, message, error = false) {
   const element = byId(id);
@@ -77,6 +78,11 @@ function clearWorkspace() {
   if (unifiedAdmin) {
     byId("websites").hidden = true;
     byId("domains").hidden = true;
+    byId("billing").hidden = true;
+    byId("billing-settings").hidden = true;
+    notice("billing-status", "");
+    byId("billing-test").textContent = "";
+    byId("billing-checked").textContent = "";
     byId("dns-name").replaceChildren();
     byId("dns-type").replaceChildren();
     byId("dns-records").replaceChildren();
@@ -140,7 +146,7 @@ function showWorkspace(username) {
 function openView(next) {
   view = next;
   if (!operator) return;
-  for (const name of ["inbox", "copy", "invitations", ...(unifiedAdmin ? ["websites", "domains"] : [])]) {
+  for (const name of ["inbox", "copy", "invitations", ...(unifiedAdmin ? ["websites", "domains", "billing"] : [])]) {
     byId(name).hidden = view !== name;
     const button = byId(`nav-${name}`);
     if (view === name) button.setAttribute("aria-current", "page");
@@ -154,10 +160,46 @@ function openView(next) {
     void loadCopy();
   } else if (view === "websites") {
     void loadWebsites();
+  } else if (view === "billing") {
+    void loadBilling();
   } else if (view === "domains") {
     void loadDnsRecords();
   } else if (view === "invitations") {
     void loadAccountOverview();
+  }
+}
+
+async function loadBilling(verify = false) {
+  const version = sessionVersion;
+  const sequence = ++billingRequest;
+  const current = () => version === sessionVersion && sequence === billingRequest && view === "billing";
+  const states = {
+    missing: "Test credentials have not been configured.",
+    invalid: "Test configuration rejected. Check the private server configuration.",
+    unchecked: "Test configuration loaded. Verification pending.",
+    verified: "Account and monthly prices verified at the last check.",
+    failed: "Verification failed. Check account access and price settings."
+  };
+  byId("billing-settings").hidden = true;
+  byId("reload-billing").disabled = true;
+  notice("billing-status", verify ? "Verifying Stripe test prices…" : "Reading billing status…");
+  try {
+    const data = await request("billing", verify ? {} : undefined, "admin", current);
+    if (!current()) return;
+    if (!Object.hasOwn(states, data.test) || data.live !== false || data.checkout !== false) {
+      throw new Error("Unexpected billing status. Refresh to try again.");
+    }
+    byId("billing-test").textContent = states[data.test];
+    byId("billing-checked").textContent = data.lastCheck
+      ? "Last check: " + new Date(data.lastCheck * 1000).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST"
+      : "No checks since startup.";
+    byId("verify-billing").disabled = ["missing", "invalid"].includes(data.test);
+    byId("billing-settings").hidden = false;
+    notice("billing-status", "");
+  } catch (error) {
+    if (current()) notice("billing-status", error.message, true);
+  } finally {
+    if (current()) byId("reload-billing").disabled = false;
   }
 }
 
@@ -463,6 +505,9 @@ async function loadCopy() {
 }
 
 if (unifiedAdmin) {
+  byId("nav-billing").addEventListener("click", () => openView("billing"));
+  byId("reload-billing").addEventListener("click", () => loadBilling());
+  byId("verify-billing").addEventListener("click", () => loadBilling(true));
   byId("nav-domains").addEventListener("click", () => openView("domains"));
   for (const id of ["dns-name", "dns-type"]) byId(id).addEventListener("change", loadDnsRecords);
   byId("check-dns").addEventListener("click", loadDnsRecords);

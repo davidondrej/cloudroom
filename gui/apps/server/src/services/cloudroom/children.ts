@@ -415,7 +415,7 @@ export class CloudChildren {
     const text = status === "refused" || status === "blocked"
       ? `[Cloudroom] Child thread ${name} has not started: ${cause} ${status === "refused" ? "It starts by itself once that clears, so don't spawn a replacement. If it can't wait, ask" : "That may not change soon, so ask"} the user to archive it, then spawn it again with --shared-sandbox.`
       : status === "completed"
-        ? `[Cloudroom] Child thread ${name} completed:\n\n${reply ? reply.length > 4000 ? `${reply.slice(0, 4000)}\n\n[... reply truncated. Read all of it with \`room-cli thread output ${child.id}\` ...]` : reply : "No final output was recorded."}`
+        ? `[Cloudroom] Child thread ${name} completed:\n\n${reply ? reply.length > 4000 ? `${reply.slice(0, 4000)}\n\n[... reply truncated. Read all of it with \`bapx-cli thread output ${child.id}\` ...]` : reply : "No final output was recorded."}`
         : status === "interrupted"
           ? `[Cloudroom] Child thread ${name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask.`
           : `[Cloudroom] Child thread ${name} failed or its outcome is uncertain.${cause ? ` Cause: ${cause.trim().replace(/\.$/, "")}.` : ""} ${status === "not_started" ? "It did not start." : "Its turn did not finish; resend the task if it still matters."}`;
@@ -644,7 +644,7 @@ export class CloudChildren {
     let state = "queued";
     if (target.executionTarget === "local") state = await this.rt.host.tellLocal(target, text, sender);
     else this.queuePrompt(target.id, id, `[message from thread:${sender}]\n\n${text}`, sender);
-    return { id: target.id, state, note: `Sent. It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
+    return { id: target.id, state, note: `Sent. It isn't your subagent, so it won't report back: read its reply with \`bapx-cli thread output ${target.id}\`.` };
   }
 
   /** True when Core confirmed the child. A refusal is final; a network error is retried briefly. */

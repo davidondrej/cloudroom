@@ -3,6 +3,13 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
+- Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
+
+- Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
+
+- Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.
+
+- Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
 
 - Guard automatic Core Git reads against programs configured by the checkout. Explicit commits still use the user's Git settings and hooks.
 
@@ -14,6 +21,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
 
+- Check plugin SDK compatibility version increases on App pull requests.
+
 - Add operator DNS record inspection for supported bapX names in the signed-in Domains panel.
 
 - Open the published hosting pilot from the signed-in operator’s Websites panel.
@@ -23,6 +32,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 - Show the static hosting pilot’s assigned hostname and selected publication in the signed-in operator’s Websites panel.
 
 - Update planned Smart, Pro and Max monthly Cloud pricing and mailbox allowances. Paid checkout remains pending.
+
+- Add an operator-issued, revocable site connection for reading one project’s selected publication with an MCP client.
 
 - Rehearse email-code signup through an isolated loopback SMTP catcher. Public signup still requires an invitation.
 

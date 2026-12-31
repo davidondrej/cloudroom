@@ -3,13 +3,13 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Edit text and code files directly inside Cloudroom with Monaco.",
+  "description": "Edit text and code files directly inside bapX with Monaco.",
   "engines": {
     "bb": ">=0.0"
   },
   "bb": {
     "name": "File Editor",
-    "description": "Edit files in Cloudroom with the Monaco editor instead of the read-only preview.",
+    "description": "Edit files in bapX with the Monaco editor instead of the read-only preview.",
     "branding": {
       "icon": "Code"
     },

@@ -79,7 +79,7 @@ export default async function registerWorkflowsPlugin(api: BbPluginApi) {
   api.agents.registerTool({
     name: "bb_workflow_run",
     description:
-      "Run a durable workflow script in the background. Returns runId and previewDirective; print previewDirective once on its own line so Cloudroom renders live progress.",
+      "Run a durable workflow script in the background. Returns runId and previewDirective; print previewDirective once on its own line so bapX renders live progress.",
     parameters: runToolSchema,
     async execute(input, ctx) {
       try {
@@ -134,14 +134,14 @@ export default async function registerWorkflowsPlugin(api: BbPluginApi) {
       return {
         tools: ["bb_workflow_result"],
         skills: [],
-        instructions: "You are a Cloudroom workflow worker. Follow the prompt; call bb_workflow_result once if structured output is requested.",
+        instructions: "You are a bapX workflow worker. Follow the prompt; call bb_workflow_result once if structured output is requested.",
       };
     }
     return {
       tools: ["bb_workflow_run"],
       skills: ["workflows"],
       instructions:
-        "After bb_workflow_run succeeds, emit its previewDirective once on its own line. Use `room-cli workflows status <run-id>` and `room-cli workflows history <run-id>` to inspect runs.",
+        "After bb_workflow_run succeeds, emit its previewDirective once on its own line. Use `bapx-cli workflows status <run-id>` and `bapx-cli workflows history <run-id>` to inspect runs.",
     };
   });
 

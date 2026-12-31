@@ -580,7 +580,7 @@ function releaseSession(session: CodexBridgeSession): Promise<void> {
   endShownExecs(
     session,
     "stopped",
-    "Cloudroom ended this Codex session, which stopped the command.",
+    "bapX ended this Codex session, which stopped the command.",
   );
   if (sessionsByRoomThreadId.get(session.bbThreadId) === session) {
     sessionsByRoomThreadId.delete(session.bbThreadId);

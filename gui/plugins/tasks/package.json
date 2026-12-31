@@ -1,7 +1,7 @@
 {
   "name": "bb-plugin-tasks",
   "version": "0.2.0",
-  "description": "Plan and track work in Cloudroom, delegate tasks to agent threads, and keep task context synced.",
+  "description": "Plan and track work in bapX, delegate tasks to agent threads, and keep task context synced.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -19,7 +19,7 @@
   },
   "bb": {
     "name": "Tasks",
-    "description": "Plan and track work in Cloudroom, delegate tasks to agent threads, and keep task context synced.",
+    "description": "Plan and track work in bapX, delegate tasks to agent threads, and keep task context synced.",
     "branding": {
       "icon": "ListTodo"
     },

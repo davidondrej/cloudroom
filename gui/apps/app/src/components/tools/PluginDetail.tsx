@@ -278,9 +278,9 @@ export function PluginDetail({
       disabled: pending || plugin.provenance === "builtin",
       disabledReason:
         plugin.alwaysEnabled
-          ? "Built into Cloudroom; always on."
+          ? "Built into bapX; always on."
           : plugin.provenance === "builtin"
-            ? "Included with Cloudroom; disable this plugin instead."
+            ? "Included with bapX; disable this plugin instead."
             : undefined,
       onSelect: () => onDelete(plugin),
     },

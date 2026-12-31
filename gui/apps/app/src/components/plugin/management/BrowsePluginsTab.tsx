@@ -768,7 +768,7 @@ function BuiltInPluginsSection({
   const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
   return (
     <section
-      aria-label="Built into Cloudroom"
+      aria-label="Built into bapX"
       className="@container border-t border-border/60 pt-4"
     >
       <button
@@ -783,7 +783,7 @@ function BuiltInPluginsSection({
             className={cn("size-3.5 transition-transform", open && "rotate-90")}
             aria-hidden
           />
-          Built into Cloudroom
+          Built into bapX
           <span className="font-normal text-subtle-foreground">
             {rows.length}
           </span>

@@ -192,9 +192,9 @@ async function tellSenderOfFailedQueuedMessage(
             text:
               ` failed and was not sent: ${args.failureReason}\n` +
               `It stays in that thread's queue as ${id}. Inspect it with ` +
-              `\`room-cli thread queue list ${recipient.id}\`, then retry ` +
-              `with \`room-cli thread queue send ${recipient.id} ${id}\` or ` +
-              `remove it with \`room-cli thread queue delete ${recipient.id} ${id}\`.`,
+              `\`bapx-cli thread queue list ${recipient.id}\`, then retry ` +
+              `with \`bapx-cli thread queue send ${recipient.id} ${id}\` or ` +
+              `remove it with \`bapx-cli thread queue delete ${recipient.id} ${id}\`.`,
           },
         ],
       }),
@@ -261,7 +261,7 @@ export function tellSendersOfArchivedThreadQueue(
               text:
                 ` was archived, so your queued messages there were not sent: ${ids.join(", ")}. ` +
                 `They stay in its queue and send only if it is unarchived. ` +
-                `Inspect with \`room-cli thread queue list ${recipient.id}\`.`,
+                `Inspect with \`bapx-cli thread queue list ${recipient.id}\`.`,
             },
           ],
         }),

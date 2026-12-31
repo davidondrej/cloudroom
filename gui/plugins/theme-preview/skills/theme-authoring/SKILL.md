@@ -1,17 +1,17 @@
 ---
 name: theme-authoring
-description: "Create or edit Cloudroom color themes and validate them live in the Theme Preview panel."
+description: "Create or edit bapX color themes and validate them live in the Theme Preview panel."
 ---
 
-# Authoring a Cloudroom theme
+# Authoring a bapX theme
 
-A Cloudroom theme is a single CSS file defining custom properties.
+A bapX theme is a single CSS file defining custom properties.
 
 ## Where custom themes live
 
 ```sh
-room-cli theme dir
-room-cli theme list
+bapx-cli theme dir
+bapx-cli theme list
 ```
 
 Place each custom theme at `<theme-dir>/<id>/theme.css` (lowercase letters, digits, and dashes).

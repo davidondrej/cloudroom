@@ -5,12 +5,12 @@ import type { RunRow } from "./store.js";
 
 const HELP = [
   "Usage:",
-  "  room-cli workflows validate [--script CODE | --file PATH | --name NAME]",
-  "  room-cli workflows run [--script CODE | --file PATH | --name NAME] [--args JSON] [--resume RUN_ID]",
-  "  room-cli workflows status <run-id>",
-  "  room-cli workflows history <run-id> [--cursor N] [--limit 1-100]",
-  "  room-cli workflows list [--limit 1-50]",
-  "  room-cli workflows stop <run-id>",
+  "  bapx-cli workflows validate [--script CODE | --file PATH | --name NAME]",
+  "  bapx-cli workflows run [--script CODE | --file PATH | --name NAME] [--args JSON] [--resume RUN_ID]",
+  "  bapx-cli workflows status <run-id>",
+  "  bapx-cli workflows history <run-id> [--cursor N] [--limit 1-100]",
+  "  bapx-cli workflows list [--limit 1-50]",
+  "  bapx-cli workflows stop <run-id>",
 ].join("\n");
 
 const ok = (payload: unknown): PluginCliResult => ({ exitCode: 0, stdout: `${JSON.stringify(payload)}\n` });
@@ -37,14 +37,14 @@ function parseFlags(argv: readonly string[], allowed: readonly string[]) {
 
 function requireProject(ctx: PluginCliContext): string {
   if (!ctx.projectId) {
-    throw new Error("Run this command inside a Cloudroom project context");
+    throw new Error("Run this command inside a bapX project context");
   }
   return ctx.projectId;
 }
 
 function requireThread(ctx: PluginCliContext): { projectId: string; threadId: string } {
   if (!ctx.projectId || !ctx.threadId) {
-    throw new Error("Run this command inside a Cloudroom project thread");
+    throw new Error("Run this command inside a bapX project thread");
   }
   return { projectId: ctx.projectId, threadId: ctx.threadId };
 }
@@ -71,12 +71,12 @@ export function registerWorkflowCli(api: BbPluginApi, engine: WorkflowEngine): v
     name: "workflows",
     summary: "Validate, run, inspect, and stop durable workflows",
     commands: [
-      { name: "validate", summary: "Validate a workflow script", usage: "room-cli workflows validate [--script|--file|--name]" },
-      { name: "run", summary: "Start a workflow run", usage: "room-cli workflows run [--script|--file|--name] [--args JSON] [--resume ID]" },
-      { name: "status", summary: "Compact summary of a workflow run", usage: "room-cli workflows status <run-id>" },
-      { name: "history", summary: "Paginated JSONL history of agent calls", usage: "room-cli workflows history <run-id> [--cursor N] [--limit N]" },
-      { name: "list", summary: "List recent workflow runs", usage: "room-cli workflows list [--limit N]" },
-      { name: "stop", summary: "Cancel an active workflow run", usage: "room-cli workflows stop <run-id>" },
+      { name: "validate", summary: "Validate a workflow script", usage: "bapx-cli workflows validate [--script|--file|--name]" },
+      { name: "run", summary: "Start a workflow run", usage: "bapx-cli workflows run [--script|--file|--name] [--args JSON] [--resume ID]" },
+      { name: "status", summary: "Compact summary of a workflow run", usage: "bapx-cli workflows status <run-id>" },
+      { name: "history", summary: "Paginated JSONL history of agent calls", usage: "bapx-cli workflows history <run-id> [--cursor N] [--limit N]" },
+      { name: "list", summary: "List recent workflow runs", usage: "bapx-cli workflows list [--limit N]" },
+      { name: "stop", summary: "Cancel an active workflow run", usage: "bapx-cli workflows stop <run-id>" },
     ],
     async run(argv, ctx) {
       const [sub, ...rest] = argv;

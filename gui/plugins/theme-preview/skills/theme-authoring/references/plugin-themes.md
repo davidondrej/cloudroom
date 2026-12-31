@@ -12,4 +12,4 @@ Plugins can ship themes via `package.json`:
 }
 ```
 
-Cloudroom registers plugin themes under `plugin:<pluginId>:<themeId>`.
+bapX registers plugin themes under `plugin:<pluginId>:<themeId>`.

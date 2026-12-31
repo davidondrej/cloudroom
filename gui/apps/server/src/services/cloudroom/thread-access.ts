@@ -33,8 +33,8 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   if (level === "read" && action === "tell") return "The user allows reading other threads, not messaging them (Settings > Cloud > Thread access).";
   if (keys === null) return null;
   return keys
-    ? "This sandbox has only the API keys picked for its Cloud loop, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and `room-cli thread tell --parent` still work. If the loop needs other threads, the user can give it all secrets in its Secrets row. That applies from its next run."
-    : "Cloudroom couldn't confirm this sandbox's API keys, so it didn't reach the other thread. Try again.";
+    ? "This sandbox has only the API keys picked for its Cloud loop, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and `bapx-cli thread tell --parent` still work. If the loop needs other threads, the user can give it all secrets in its Secrets row. That applies from its next run."
+    : "bapX couldn't confirm this sandbox's API keys, so it didn't reach the other thread. Try again.";
 }
 
 export function chatAnswer(target: Thread, messages: { role: string; text: string }[], cut: boolean, all: boolean) {

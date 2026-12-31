@@ -7,10 +7,10 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 - No model turn when nothing has stopped.
 - A learning mode. For its first 50 turns the Director asks before it acts, and it remembers each correction you give it. A meter shows how far along it is. Lessons are saved with your Cloudroom account, so they follow you to every computer.
 - Settings for the interval, max threads per ping, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, which projects it watches, and its icon and color.
-- The same settings from the terminal: `room-cli director`, `room-cli director set <setting> <value>`.
+- The same settings from the terminal: `bapx-cli director`, `bapx-cli director set <setting> <value>`.
 
 ## How it works
 
-At each ping, plain code lists your stopped threads and picks up to your configured limit: failed threads first, then the most recent. The Director reads each thread with `room-cli` and either sends it a short message, retries its failed turn, or leaves it and says why in its own thread. It never answers permission prompts or forms, and it leaves real decisions to you.
+At each ping, plain code lists your stopped threads and picks up to your configured limit: failed threads first, then the most recent. The Director reads each thread with `bapx-cli` and either sends it a short message, retries its failed turn, or leaves it and says why in its own thread. It never answers permission prompts or forms, and it leaves real decisions to you.
 
 The Director runs on this computer, so pings stop while it sleeps.

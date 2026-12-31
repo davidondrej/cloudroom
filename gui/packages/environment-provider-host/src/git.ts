@@ -432,7 +432,7 @@ export async function repoConfigSafety(
       if (!nameable) {
         throw new WorkspaceError(
           "untrusted_git_config",
-          `Cloudroom runs no Git in ${cwd}: Git config sets ${key}, a hook Cloudroom can't turn off. Rename the hook or remove it.`,
+          `bapX runs no Git in ${cwd}: Git config sets ${key}, a hook bapX can't turn off. Rename the hook or remove it.`,
         );
       }
       hooks.add(`hook.${hook[1]}.enabled=false`);
@@ -456,7 +456,7 @@ export async function repoConfigSafety(
       // No setting can name it.
       throw new WorkspaceError(
         "untrusted_git_config",
-        `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
+        `bapX runs no Git in ${cwd}: its own Git config sets ${key}, a program bapX can't turn off. Remove it from the repository's config.`,
       );
     } else {
       group.off = true;

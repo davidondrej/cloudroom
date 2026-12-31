@@ -710,7 +710,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     },
   });
 
-  // Every setting is also a `room-cli director set` away, so agents and scripts can configure it.
+  // Every setting is also a `bapx-cli director set` away, so agents and scripts can configure it.
   const onOff = (value: string) => ({ on: true, off: false })[value];
   const orDefault = (value: string, fallback: string) => (value === "default" ? fallback : value);
   const parseCompact = (value: string): Partial<Config> => {
@@ -742,16 +742,16 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     prompt: (value) => ({ prompt: orDefault(value, DEFAULT_PING) }),
   };
   const USAGE = `Usage:
-  room-cli director [status] [--json]          Show the settings and the last ping
-  room-cli director set <setting> <value>      Change one setting
-  room-cli director ping                       Ping now
-  room-cli director scan                       Scan recent threads and propose learnings
-  room-cli director open                       Print the Director's thread ID, starting it if needed
-  room-cli director new                        Archive its thread; the next ping starts a new one
-  room-cli director lessons [--json]           Show what it learned from you
-  room-cli director learn approve|skip [--thread <id>]   Answer its proposal (the Director runs these for you)
-  room-cli director learn correct --thread <id> --scope thread|project|general --words <your words> [--meaning <its reading>]
-  room-cli director learn forget <lesson-id>   Delete one lesson
+  bapx-cli director [status] [--json]          Show the settings and the last ping
+  bapx-cli director set <setting> <value>      Change one setting
+  bapx-cli director ping                       Ping now
+  bapx-cli director scan                       Scan recent threads and propose learnings
+  bapx-cli director open                       Print the Director's thread ID, starting it if needed
+  bapx-cli director new                        Archive its thread; the next ping starts a new one
+  bapx-cli director lessons [--json]           Show what it learned from you
+  bapx-cli director learn approve|skip [--thread <id>]   Answer its proposal (the Director runs these for you)
+  bapx-cli director learn correct --thread <id> --scope thread|project|general --words <your words> [--meaning <its reading>]
+  bapx-cli director learn forget <lesson-id>   Delete one lesson
 Settings:
   ping on|off · minutes 1-1440 · threads 1-20 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
   projects all|<id,id> · loops on|off · learning on|off · compact on|off|30-95 · icon <name or emoji> · color <CSS color|default>
@@ -761,15 +761,15 @@ Settings:
     name: "director",
     summary: "Configure and run the Director",
     commands: [
-      { name: "status", summary: "Show the settings and the last ping", usage: "room-cli director [status] [--json]" },
-      { name: "set", summary: "Change one setting", usage: "room-cli director set <setting> <value>" },
-      { name: "ping", summary: "Ping now", usage: "room-cli director ping" },
-      { name: "scan", summary: "Scan recent threads and propose learnings", usage: "room-cli director scan" },
-      { name: "scan-propose", summary: "Save a draft scan checklist card (used by the Director)", usage: "room-cli director scan-propose --items <json>" },
-      { name: "open", summary: "Print the Director's thread ID, starting it if needed", usage: "room-cli director open" },
-      { name: "new", summary: "Archive the Director's thread", usage: "room-cli director new" },
-      { name: "lessons", summary: "Show what the Director learned from you", usage: "room-cli director lessons [--json]" },
-      { name: "learn", summary: "Answer a proposal, save a correction, or forget a lesson", usage: "room-cli director learn approve|correct|skip|forget" },
+      { name: "status", summary: "Show the settings and the last ping", usage: "bapx-cli director [status] [--json]" },
+      { name: "set", summary: "Change one setting", usage: "bapx-cli director set <setting> <value>" },
+      { name: "ping", summary: "Ping now", usage: "bapx-cli director ping" },
+      { name: "scan", summary: "Scan recent threads and propose learnings", usage: "bapx-cli director scan" },
+      { name: "scan-propose", summary: "Save a draft scan checklist card (used by the Director)", usage: "bapx-cli director scan-propose --items <json>" },
+      { name: "open", summary: "Print the Director's thread ID, starting it if needed", usage: "bapx-cli director open" },
+      { name: "new", summary: "Archive the Director's thread", usage: "bapx-cli director new" },
+      { name: "lessons", summary: "Show what the Director learned from you", usage: "bapx-cli director lessons [--json]" },
+      { name: "learn", summary: "Answer a proposal, save a correction, or forget a lesson", usage: "bapx-cli director learn approve|correct|skip|forget" },
     ],
     async run(argv, context) {
       const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json");

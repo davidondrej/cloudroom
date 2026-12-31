@@ -48,12 +48,12 @@ export function lessonsText(lessons: readonly Lesson[]): string {
   return `\n\nWhat I taught you earlier, in my exact words. These are precedents, not permission: check that each one still fits this case.\n${lines.join("\n")}`;
 }
 
-const CORRECT = '`room-cli director learn correct --thread <id> --scope thread|project|general --words "<my exact words>" --meaning "<what you take from them, in one sentence>"`. `--thread` is the thread it is about. Use the smallest scope that fits; when unsure, thread';
+const CORRECT = '`bapx-cli director learn correct --thread <id> --scope thread|project|general --words "<my exact words>" --meaning "<what you take from them, in one sentence>"`. `--thread` is the thread it is about. Use the smallest scope that fits; when unsure, thread';
 
 const ANSWERS = `When I answer:
-- I approve: do it, then run \`room-cli director learn approve --thread <id>\` with the thread your proposal was about.
+- I approve: do it, then run \`bapx-cli director learn approve --thread <id>\` with the thread your proposal was about.
 - I correct you: do what I said instead, then run ${CORRECT}.
-- I say skip: run \`room-cli director learn skip\`.`;
+- I say skip: run \`bapx-cli director learn skip\`.`;
 
 /** Learning mode: the Director proposes and waits, then records the user's answer. */
 export const askFirst = (turn: number, goal: number) =>
@@ -61,7 +61,7 @@ export const askFirst = (turn: number, goal: number) =>
 ${ANSWERS}`;
 
 /** Added to the Director's instructions while it learns, so plain chat is the same dry run as a ping. */
-export const LEARNING_MODE = `\n\nLearning mode is on until the meter is full ("taught" in \`room-cli director status\`). It is a dry run, in plain chat too: before you message, retry or change another thread, say what you would do and why, then stop and wait for my answer. Every answer teaches you something, so record it.
+export const LEARNING_MODE = `\n\nLearning mode is on until the meter is full ("taught" in \`bapx-cli director status\`). It is a dry run, in plain chat too: before you message, retry or change another thread, say what you would do and why, then stop and wait for my answer. Every answer teaches you something, so record it.
 Aim for variety over easy approvals.
 Pick threads your lessons do not cover yet.
 Seek unfamiliar or borderline cases.

@@ -36,6 +36,17 @@ services:
       traefik.http.routers.agency-app.priority: "500"
       traefik.http.routers.agency-app.middlewares: agency-app-headers
       traefik.http.routers.agency-app.rule: Host(`app.bapx.in`)
+      traefik.http.routers.agency-site-connector.entrypoints: websecure
+      traefik.http.routers.agency-site-connector.tls: "true"
+      traefik.http.routers.agency-site-connector.tls.certresolver: letsencrypt
+      traefik.http.routers.agency-site-connector.service: agency-web
+      traefik.http.routers.agency-site-connector.priority: "510"
+      traefik.http.routers.agency-site-connector.rule: >-
+        Host(`bapx.in`) && Path(`/mcp`) && Method(`POST`)
+      traefik.http.routers.agency-site-connector.middlewares: agency-connector-rate,agency-public
+      traefik.http.middlewares.agency-connector-rate.ratelimit.average: "60"
+      traefik.http.middlewares.agency-connector-rate.ratelimit.period: 1m
+      traefik.http.middlewares.agency-connector-rate.ratelimit.burst: "12"
       traefik.http.routers.agency-account.entrypoints: websecure
       traefik.http.routers.agency-account.tls: "true"
       traefik.http.routers.agency-account.tls.certresolver: letsencrypt

@@ -75,6 +75,11 @@ it.skipIf(process.platform !== "linux")("Teleport removes its archive when the p
     const run = client.runOnVm.bind(client);
     let calls = 0;
     client.runOnVm = async (...args) => {
+      if (calls === 0) {
+        // Keep the pre-existing archive path compatible; only the new list uses bapX.
+        expect(args[0].command).toMatch(/\.cache\/cloudroom\/teleport-local-[a-f0-9-]+\.tgz/u);
+        expect(args[0].command).toMatch(/\.cache\/cloudroom\/bapx-teleport-local-[a-f0-9-]+\.list/u);
+      }
       const result = await run(...args);
       if (calls++ === 0) {
         expect(result.code).toBe(0);

@@ -39,7 +39,7 @@ export function buildDelegationPrompt(input: {
   const parts: string[] = [
     `# ${input.task.key} · ${input.task.title}`,
     `## Description\n\n${input.task.description.trim() || "No description provided."}`,
-    `## Project context\n\n- Name: ${input.project.name}\n- Linked Cloudroom project: ${input.project.linkedBbProjectId ?? "Not linked"}`,
+    `## Project context\n\n- Name: ${input.project.name}\n- Linked bapX project: ${input.project.linkedBbProjectId ?? "Not linked"}`,
     `## Sub-tasks\n\n${
       input.subtasks.length
         ? input.subtasks.map((s) => `- ${s.key} · ${s.title} (${s.status})`).join("\n")
@@ -48,7 +48,7 @@ export function buildDelegationPrompt(input: {
     `## Attachments\n\n${
       input.attachments.length
         ? input.attachments
-            .map((a) => `- ${a.fileName} · ${a.id}\n  Fetch with: room-cli tasks attachment get ${a.id} --out <path>`)
+            .map((a) => `- ${a.fileName} · ${a.id}\n  Fetch with: bapx-cli tasks attachment get ${a.id} --out <path>`)
             .join("\n")
         : "None."
     }`,
@@ -57,7 +57,7 @@ export function buildDelegationPrompt(input: {
         ? input.recentComments.map((c) => `### ${c.authorName} · ${c.kind} · ${c.createdAt}\n\n${c.body}`).join("\n\n")
         : "None."
     }`,
-    `## Report-back contract\n\nYou are working on task ${input.task.key}. Use \`room-cli tasks\`: post milestone comments (\`room-cli tasks comment ${input.task.key} --body ...\`), attach artifacts, and update status when done (\`room-cli tasks update ${input.task.key} --status in_review\`) or explain blockers. This thread is already attached to the task.`,
+    `## Report-back contract\n\nYou are working on task ${input.task.key}. Use \`bapx-cli tasks\`: post milestone comments (\`bapx-cli tasks comment ${input.task.key} --body ...\`), attach artifacts, and update status when done (\`bapx-cli tasks update ${input.task.key} --status in_review\`) or explain blockers. This thread is already attached to the task.`,
   ];
 
   if (input.presetInstructions.trim()) {
@@ -73,7 +73,7 @@ async function resolveSpawnEnvironment(api: BbPluginApi, preset: Preset): Promis
   if (preset.environmentKind === "project-default") return { type: "project-default" };
   const hostId = preset.machineId ?? (await api.sdk.system.config()).primaryHostId;
   if (!hostId) {
-    throw new Error("Could not create a worktree because Cloudroom has no default machine");
+    throw new Error("Could not create a worktree because bapX has no default machine");
   }
   return {
     type: "host",
@@ -100,7 +100,7 @@ export async function notifyLatestAgent(
     if (isHiddenSideChat(thread)) return 0;
     const text =
       `New comment on task ${task.key} from ${input.authorName}: ${input.body}\n\n` +
-      `Treat this as updated context for your work on this task; reply via \`room-cli tasks comment ${task.key}\` when relevant.`;
+      `Treat this as updated context for your work on this task; reply via \`bapx-cli tasks comment ${task.key}\` when relevant.`;
     await api.sdk.threads.send({
       threadId: latest.threadId,
       mode: "steer-if-active",
@@ -128,7 +128,7 @@ export function createDelegationHandlers(
       const project = store.getProject(task.projectId);
       if (!project) throw new Error(`Project not found: ${task.projectId}`);
       if (!project.linkedBbProjectId) {
-        throw new Error(`Task project "${project.name}" is not linked to a Cloudroom project`);
+        throw new Error(`Task project "${project.name}" is not linked to a bapX project`);
       }
       const preset = store.getPreset(input.presetId);
       if (!preset) throw new Error(`Preset not found: ${input.presetId}`);

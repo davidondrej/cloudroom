@@ -50,7 +50,7 @@ const cleanMessage = (raw: string): string =>
   raw
     .replace(/<context\b[^>]*>[\s\S]*?<\/context>\s*-*\s*/gi, "")
     .replace(/\[Attached file:[^\]]*\]/gi, "")
-    .replace(/\[Cloudroom[^\]]*\][\s\S]*$/i, "")
+    .replace(/\[(?:Cloudroom|bapX)[^\]]*\][\s\S]*$/i, "")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -175,7 +175,7 @@ For each habit, prepare:
 - observation: 1 short first-person sentence of what you noticed (e.g. "I noticed you never use dev branches, staging, or pull requests.")
 
 Run ONE command to save the draft card (single-line JSON, max ${MAX_SCAN_LESSONS} items):
-\`room-cli director scan-propose --items '<JSON array>'\`
+\`bapx-cli director scan-propose --items '<JSON array>'\`
 
 That command prints a \`::director-scan{id="..."}\` line.
 Then reply:

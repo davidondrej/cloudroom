@@ -35,11 +35,11 @@ function localOrigin(value) {
   return url.origin;
 }
 
-function get(origin, host, path, headers = {}) {
+function webRequest(origin, host, path, headers = {}, method = "GET") {
   const send = origin ? httpRequest : httpsRequest;
   const url = new URL(path, origin ?? `https://${host}`);
   return new Promise((resolve, reject) => {
-    const request = send(url, { headers: { ...headers, Host: host }, signal: AbortSignal.timeout(6000) }, async (response) => {
+    const request = send(url, { method, headers: { ...headers, Host: host }, signal: AbortSignal.timeout(6000) }, async (response) => {
       try {
         const chunks = [];
         for await (const chunk of response) chunks.push(chunk);
@@ -64,7 +64,7 @@ async function health(origin, host, revision) {
   let response;
   for (let attempt = 0; ; attempt++) {
     try {
-      response = await get(origin, host, path);
+      response = await webRequest(origin, host, path);
       if (!origin || attempt === 10 || ![408, 429, 500, 502, 503, 504].includes(response.status)) break;
     } catch (error) {
       if (!origin || attempt === 10 || !["ECONNREFUSED", "ECONNRESET"].includes(error.code)) throw error;
@@ -96,7 +96,7 @@ async function verifyWeb(origin, revision) {
     return response.body;
   };
   const page = async (host, path, markers, status) =>
-    checkPage(await get(origin, host, path), host, path, markers, status);
+    checkPage(await webRequest(origin, host, path), host, path, markers, status);
   const asset = async (host, path, name) => {
     const actual = await page(host, path);
     const expected = await readFile(new URL(`../../www/public/brand/${name}`, import.meta.url));
@@ -106,7 +106,7 @@ async function verifyWeb(origin, revision) {
   for (const host of webHealthHosts) await health(origin, host, revision);
   const appHost = "app.bapx.in";
   const appPath = "/?next=https://example.invalid/";
-  const appRedirect = await get(origin, appHost, appPath);
+  const appRedirect = await webRequest(origin, appHost, appPath);
   requireStatus(appRedirect, appHost, appPath, 307);
   if (appRedirect.headers.location !== "https://bapx.in/account/") {
     throw new Error(`${appHost}${appPath}: expected redirect to the bapX account.`);
@@ -129,7 +129,7 @@ async function verifyWeb(origin, revision) {
     await page(host, "/download/", ["Open bapX on the web", 'content="0;url=https://app.bapx.in/"']);
   }
   const apex = "bapx.in";
-  const preview = await get(origin, apex, previewPath);
+  const preview = await webRequest(origin, apex, previewPath);
   checkPage(preview, apex, previewPath, ["./ephemeral-storage.js"]);
   if (!preview.headers["content-security-policy"]?.includes("sandbox allow-scripts; connect-src 'none'")) {
     throw new Error(`${apex}${previewPath}: missing preview sandbox policy.`);
@@ -137,7 +137,7 @@ async function verifyWeb(origin, revision) {
   if (preview.headers["x-frame-options"]?.toUpperCase() !== "SAMEORIGIN") {
     throw new Error(`${apex}${previewPath}: expected SAMEORIGIN frame protection.`);
   }
-  const bundledPreview = await get(origin, apex, previewAsset, { Origin: "null" });
+  const bundledPreview = await webRequest(origin, apex, previewAsset, { Origin: "null" });
   requireStatus(bundledPreview, apex, previewAsset, 200);
   if (!bundledPreview.body.length) throw new Error(`${apex}${previewAsset}: empty preview asset.`);
   if (bundledPreview.headers["access-control-allow-origin"] !== "*") {
@@ -163,8 +163,14 @@ async function verifyWeb(origin, revision) {
   for (const path of ["/api/auth/session", "/api/admin/session"]) await page("bapx.in", path, [], 401);
   await page("docs.bapx.in", "/api/auth/session", [], 404);
   await page("bapx.in", "/admin/", [], 404);
+  const connector = await webRequest(origin, "bapx.in", "/mcp", {}, "POST");
+  requireStatus(connector, "bapx.in", "/mcp", 401);
+  if (connector.headers["cache-control"] !== "no-store" || connector.body.length !== 0) {
+    throw new Error("bapx.in/mcp: expected an empty, uncacheable response for a missing credential.");
+  }
 
-  const alias = await get(origin, "bapx.in", "/favicon.svg");
+
+  const alias = await webRequest(origin, "bapx.in", "/favicon.svg");
   const target = new URL("/brand/favicon.svg", "https://bapx.in");
   if (alias.status !== 308 || !alias.headers.location
       || new URL(alias.headers.location, "https://bapx.in/favicon.svg").href !== target.href) {

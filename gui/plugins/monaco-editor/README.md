@@ -1,6 +1,6 @@
-# Cloudroom File Editor (Monaco)
+# bapX File Editor (Monaco)
 
-Built-in plugin that replaces Cloudroom's read-only file preview with an editable Monaco editor for local text and code files.
+Built-in plugin that replaces bapX's read-only file preview with an editable Monaco editor for local text and code files.
 
 ## Checks
 

@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Run durable, provider-independent agent workflows in Cloudroom.",
+  "description": "Run durable, provider-independent agent workflows in bapX.",
   "engines": {
     "bb": ">=0.0"
   },

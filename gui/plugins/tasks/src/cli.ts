@@ -212,7 +212,7 @@ async function readWorkspaceFile(api: BbPluginApi, scope: FileScope, filePath: s
 }
 
 const ROOT_HELP = [
-  "Usage: room-cli tasks <command> [options]",
+  "Usage: bapx-cli tasks <command> [options]",
   "",
   "Commands:",
   "  status                         Show plugin status",
@@ -267,14 +267,14 @@ export function registerTasksCli(
 
   const resolveDefaultProject = (ctx: PluginCliContext, required: boolean): Project | undefined => {
     if (!ctx.projectId) {
-      if (required) throw new CliInputError("Pass --project or run inside a linked Cloudroom project");
+      if (required) throw new CliInputError("Pass --project or run inside a linked bapX project");
       return undefined;
     }
     const matches = store.listProjects().filter((p) => p.linkedBbProjectId === ctx.projectId);
     if (matches.length === 1) return matches[0]!;
     if (matches.length === 0) {
       if (!required) return undefined;
-      throw new CliInputError(`No Tasks project is linked to Cloudroom project ${ctx.projectId}; pass --project`);
+      throw new CliInputError(`No Tasks project is linked to bapX project ${ctx.projectId}; pass --project`);
     }
     throw new CliInputError(`Multiple Tasks projects are linked to ${ctx.projectId}; pass --project explicitly`);
   };
@@ -307,24 +307,24 @@ export function registerTasksCli(
 
   api.cli.register({
     name: "tasks",
-    summary: "Manage Cloudroom Tasks projects, tasks, comments, attachments, and agent delegation",
+    summary: "Manage bapX Tasks projects, tasks, comments, attachments, and agent delegation",
     commands: [
-      { name: "status", summary: "Show Tasks plugin status", usage: "room-cli tasks status [--json]" },
-      { name: "project", summary: "Manage task projects", usage: "room-cli tasks project create|list|show|update" },
-      { name: "folder", summary: "Manage project folders", usage: "room-cli tasks folder create|list|update|delete" },
-      { name: "create", summary: "Create a task", usage: "room-cli tasks create --title <title> [--project P]" },
-      { name: "list", summary: "List tasks", usage: "room-cli tasks list [--project P] [--status S] [--json]" },
-      { name: "show", summary: "Show task detail", usage: "room-cli tasks show <key-or-id> [--json]" },
-      { name: "update", summary: "Update a task", usage: "room-cli tasks update <key-or-id> [--status S] [--priority P]" },
-      { name: "comment", summary: "Comment on a task", usage: "room-cli tasks comment <key-or-id> --body <text> [--notify]" },
-      { name: "label", summary: "Manage project labels", usage: "room-cli tasks label create|list|delete" },
-      { name: "attachment", summary: "Manage attachments", usage: "room-cli tasks attachment add|get|list|remove" },
-      { name: "preset", summary: "Manage execution presets", usage: "room-cli tasks preset list|show|create|update|delete" },
-      { name: "dispatch", summary: "Dispatch task to an agent", usage: "room-cli tasks dispatch <key> --preset <name>" },
-      { name: "attach", summary: "Attach thread to task", usage: "room-cli tasks attach <key> [--thread ID]" },
-      { name: "detach", summary: "Detach thread from task", usage: "room-cli tasks detach <key> [--thread ID]" },
-      { name: "threads", summary: "List task threads", usage: "room-cli tasks threads <key> [--json]" },
-      { name: "seed-demo", summary: "Seed demo data", usage: "room-cli tasks seed-demo --yes" },
+      { name: "status", summary: "Show Tasks plugin status", usage: "bapx-cli tasks status [--json]" },
+      { name: "project", summary: "Manage task projects", usage: "bapx-cli tasks project create|list|show|update" },
+      { name: "folder", summary: "Manage project folders", usage: "bapx-cli tasks folder create|list|update|delete" },
+      { name: "create", summary: "Create a task", usage: "bapx-cli tasks create --title <title> [--project P]" },
+      { name: "list", summary: "List tasks", usage: "bapx-cli tasks list [--project P] [--status S] [--json]" },
+      { name: "show", summary: "Show task detail", usage: "bapx-cli tasks show <key-or-id> [--json]" },
+      { name: "update", summary: "Update a task", usage: "bapx-cli tasks update <key-or-id> [--status S] [--priority P]" },
+      { name: "comment", summary: "Comment on a task", usage: "bapx-cli tasks comment <key-or-id> --body <text> [--notify]" },
+      { name: "label", summary: "Manage project labels", usage: "bapx-cli tasks label create|list|delete" },
+      { name: "attachment", summary: "Manage attachments", usage: "bapx-cli tasks attachment add|get|list|remove" },
+      { name: "preset", summary: "Manage execution presets", usage: "bapx-cli tasks preset list|show|create|update|delete" },
+      { name: "dispatch", summary: "Dispatch task to an agent", usage: "bapx-cli tasks dispatch <key> --preset <name>" },
+      { name: "attach", summary: "Attach thread to task", usage: "bapx-cli tasks attach <key> [--thread ID]" },
+      { name: "detach", summary: "Detach thread from task", usage: "bapx-cli tasks detach <key> [--thread ID]" },
+      { name: "threads", summary: "List task threads", usage: "bapx-cli tasks threads <key> [--json]" },
+      { name: "seed-demo", summary: "Seed demo data", usage: "bapx-cli tasks seed-demo --yes" },
     ],
     async run(argv, ctx): Promise<PluginCliResult> {
       const [cmd, ...rest] = argv;
@@ -423,7 +423,7 @@ export function registerTasksCli(
                     `${project.prefix} · ${project.name}`,
                     `ID: ${project.id}`,
                     `Color: ${project.color}`,
-                    `Linked Cloudroom project: ${project.linkedBbProjectId ?? "None"}`,
+                    `Linked bapX project: ${project.linkedBbProjectId ?? "None"}`,
                     `Tasks: ${taskCount}`,
                     `Labels: ${labels.map((l) => l.name).join(", ") || "None"}`,
                   ].join("\n"),
