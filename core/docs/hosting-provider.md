@@ -47,3 +47,46 @@ Synthetic tests use a disposable publication store, fictional tenants and a
 mock transport (no network). Actual installation, credentials, Hestia API
 integration, tenant entitlement, production testing and customer enablement
 remain separate acceptance gates.
+
+## Isolated native HTTPS probe
+
+The separately enabled feature `hosting-read-staging` runs the same native
+command and response parser against a disposable Hestia API, without
+constructing a fake Agency member entitlement or exposing an API route:
+
+```sh
+cargo run --locked --features hosting-read-staging --example hosting-read-staging -- \
+  127.0.0.1:8083 hestia.local.test /private-fixture/ca.pem /private-fixture/proof.json
+```
+
+The endpoint must be loopback, the TLS name must be `localhost` or a
+fictional `.test` name, the target domain must be `.test`, and the peer
+certificate must validate against the explicit private CA (no system
+roots, proxy, redirect or TLS verification bypass). The proof file must be
+owned by the executing account and mode-private in an owner-private
+directory outside a Git checkout. It is created exclusively by the
+isolated Hestia fixture provisioner after inspecting the native key
+owner, actual ROOT_USER, named permission profile and exact command
+allowlist. It is not supplied by an Agency user or an agent.
+
+Provisioner proof fields (JSON): `sourceRevision` (exact reviewed pin),
+`nativeOwner`, `nativeRootUser`, `nativeCommands` (only
+`v-list-web-domain`), `accessKey`, `secretKey`, and `hostname` (the
+disposable `.test` site). Do not commit or print the credential file.
+The fixture must independently verify with the native Hestia API that
+the key succeeds only for its owned domain; another panel owner and a
+domain from a different tenant must fail, as must a command outside the
+profile. Revoke the disposable key and clean the isolated fixture after
+the check. Native root keys are prohibited; the proof is a trusted
+fixture record, not a remote attestation from Hestia.
+
+The transport posts exactly one form-encoded command to `/api/`,
+validates private TLS, and caps connection time and response bytes.
+It rejects an unbound owner/domain before sending anything and never logs
+raw responses or credentials. The successful probe prints only
+normalized native status and the exact source pin; it deliberately does
+not report a selected Agency publication, paid entitlement or verified
+customer HTTPS. The actual installed Hestia fixture and canonical
+Agency member/business/site/plan grant remain independent gates. The
+production build does not include this example or connect it to an
+existing API/CLI route.

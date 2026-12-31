@@ -10,10 +10,16 @@ publish = false
 # Explicitly opt in to the separate loopback staging example. Production
 # serve-web never constructs the sender even if this feature is built.
 signup-smtp-staging = ["dep:lettre"]
+# Isolated loopback-only Hestia read probe, not an Agency API feature.
+hosting-read-staging = []
 
 [[example]]
 name = "signup-smtp-staging"
 required-features = ["signup-smtp-staging"]
+
+[[example]]
+name = "hosting-read-staging"
+required-features = ["hosting-read-staging"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -18,6 +18,9 @@ use std::{
 pub const HESTIA_SOURCE_PIN: &str = "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0";
 pub const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
 
+#[cfg(any(test, feature = "hosting-read-staging"))]
+pub mod staging;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadError {
