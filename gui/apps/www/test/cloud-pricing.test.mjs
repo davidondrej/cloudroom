@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { publicPages } from "../src/pages.ts";
+import { accountPages } from "../src/auth/pages.ts";
 
 test("planned Cloud cards publish monthly allowances and separate mailbox storage", () => {
   const pricing = publicPages()["pricing/index.html"];
@@ -38,4 +39,21 @@ test("web launch links and plan preview replace native installer promotion", () 
   assert.match(pricing, /Hosted-site email is planned for eligible sites on verified domains/);
   assert.match(pages["download/index.html"], /content="0;url=https:\/\/app\.bapx\.in\//);
   assert.doesNotMatch(pages["download/index.html"], /Choose your platform|\.dmg|\.apk|Download pending/i);
+});
+
+test("homepage, pricing and signup publish the same planned launch date", () => {
+  const home = readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8");
+  const pricing = publicPages()["pricing/index.html"];
+  const signup = accountPages()["signup/index.html"];
+  const date = "5 February 2027 (IST)";
+  for (const html of [home, pricing, signup]) {
+    assert.ok(html.includes(date), "launch notice must use the approved date");
+    assert.doesNotMatch(html, /1 January 2027|delete test accounts|test accounts and their data will be deleted/i);
+  }
+  assert.match(home, /<meta name="description"[^>]*5 February 2027 \(IST\)/);
+  assert.match(home, /<meta property="og:description"[^>]*5 February 2027 \(IST\)/);
+  assert.match(home, /test accounts are temporary/i);
+  assert.match(signup, /test accounts are temporary/i);
+  assert.match(pricing, /checkout is closed/);
+  assert.match(signup, /id="open-signup-request"[^>]*hidden/);
 });
