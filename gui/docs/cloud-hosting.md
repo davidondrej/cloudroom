@@ -9,6 +9,14 @@ your operator. Keep invitation links private. Signed-in members can use
 and links to the relevant section. Creating an identity or accepting a team
 invitation does not provision hosting or start billing.
 
+The private member business profile is pending exact live verification.
+When available in the account window, enter an organization name (up to 100
+characters) and a business description (up to 240). Both are private to the
+member's account and can be edited later. If identity or saving cannot be
+confirmed, use **Retry loading profile** before another edit. After a
+conflicting save, compare any previous draft with the freshly loaded profile;
+restoring a draft does not save it.
+
 ## Inspect a hosted website
 
 Sign in as an operator and choose **Admin → Websites** in your account window.

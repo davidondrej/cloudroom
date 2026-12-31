@@ -33,6 +33,22 @@ the [production release procedure](../README.md#record-a-verified-release)
 for Traefik, DNS, TLS and live rollout evidence, and keep the legacy Admin
 entry available until its separate cutover criteria are met.
 
+## Focused profile browser acceptance on the hosted runner
+
+Pull-request Public web builds can reuse the same disposable image and
+network/HTTPS/proof fixtures with preinstalled Chrome and ChromeDriver. This
+mode requires a non-root runner user invoking the harness via sudo; Chrome is
+started as that user in a disposable profile, not with its sandbox disabled.
+No browser package is downloaded. The normal Ego Admin journey remains the
+default and retains all its assertions. Profile-only mode covers the actual
+invitation flow, guest/operator denial, private member data, delayed save and
+session-response recovery, expected revision, old polling/focus and
+cross-account isolation at 1440 × 1000 and 390 × 844.
+
+This fixture is PR-only. It does not enable signup, billing, publish a web
+image or contact the production service. It is not evidence of public
+deployment, DNS, SMTP, or live checkout.
+
 ## Staging evidence
 
 Both viewports passed against source
