@@ -63,9 +63,28 @@ const MOVE_GRACE: Duration = Duration::from_secs(60);
 const CHECK_IN: Duration = Duration::from_secs(90);
 const UNAVAILABLE: &str =
     "Mac unavailable: the paired Mac is offline, asleep, or has Mac access turned off.";
-const NOT_RESPONDING: &str = "Mac not responding: the paired Mac is connected but did not pick up this command in time. It may be asleep, very busy, or on a slow connection.";
-/// For `mac status`, which sends no command: the helper is connected, but the last command or check went unanswered.
-const STALE: &str = "Mac not responding: the paired Mac is connected but didn't answer in time. It may be asleep, very busy, or on a slow connection.";
+/// The helper is connected, but `missed` in time: a command (`mac run`), or the last command or check (`mac status`).
+fn not_responding(os: Option<&str>, missed: &str) -> String {
+    let (title, noun) = titled(os);
+    format!(
+        "{title} not responding: the paired {noun} is connected but {missed} in time. It may be asleep, very busy, or on a slow connection."
+    )
+}
+/// What texts call a computer running `os`: Windows and Linux computers aren't Macs (#4371), as in "Computer access".
+fn noun(os: Option<&str>) -> &'static str {
+    if matches!(os, Some("windows" | "linux")) {
+        "computer"
+    } else {
+        "Mac"
+    }
+}
+/// `noun` at the start of a text, and in it.
+fn titled(os: Option<&str>) -> (&'static str, &'static str) {
+    match noun(os) {
+        "Mac" => ("Mac", "Mac"),
+        noun => ("Computer", noun),
+    }
+}
 /// The Mac's helper process restarted while running this command, so its result never arrives (#569).
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
@@ -207,6 +226,8 @@ struct DeviceState {
     /// True when this helper uses standby SSE: only an open non-stale stream counts as online (no 90 s ghost window).
     standby: bool,
     stream: Option<StreamConn>,
+    /// When its current stream missed a command and was asked to reconnect. Ends with that stream or a confirmed command.
+    missed: Option<Instant>,
 }
 
 pub struct Mac {
@@ -375,6 +396,7 @@ impl Mac {
                 streamed: false,
                 standby,
                 stream: None,
+                missed: None,
             });
         entry.computer = computer;
         while devices.len() > 32 {
@@ -503,6 +525,33 @@ impl Mac {
                 _ = tokio::time::sleep_until(deadline.into()) => {},
             }
         }
+    }
+    /// This exact stream, still connected, didn't confirm a command in time. A helper that still reads its stream but
+    /// takes no jobs from it stays so for days, so a paired one is asked to open a fresh one: `pair` makes it pair and
+    /// reconnect at once (#4371). Only a missed command does this: a slow answer to a check never moves a stream.
+    fn missed(&self, device: &str, generation: u64) {
+        if let Some(d) = self.devices.lock().unwrap().get_mut(device)
+            && let Some(s) = d.stream.as_ref().filter(|s| s.generation == generation)
+            && s.paired
+            && s.ping
+        {
+            let _ = (s.events).try_send(Ok(Event::default().event("pair").data("{}")));
+            // Only a stream that will be replaced: a mark nothing ends would keep `mac status` offline (#4371).
+            d.missed = Some(Instant::now());
+        }
+        self.unanswered(device, generation);
+    }
+    /// Why `mac status` doesn't say connected though `device` answers checks: it didn't pick up the last command (#4371).
+    /// Only a text: the next command is tried as ever.
+    fn missed_why(&self, device: &str) -> Option<String> {
+        let devices = self.devices.lock().unwrap();
+        let d = devices.get(device)?;
+        let at = d.missed?;
+        let (title, noun) = titled(d.os.as_deref());
+        Some(format!(
+            "{title} not responding: the paired {noun} answers, but didn't pick up the last command {} ago. The next `room-cli mac run` tries again on a fresh connection.",
+            ago(at)
+        ))
     }
     /// This exact stream left a job or probe unanswered: a paired one goes stale, a standby one is dropped.
     fn unanswered(&self, device: &str, generation: u64) {
@@ -676,16 +725,17 @@ impl Mac {
             d.stream
                 .as_ref()
                 .filter(|s| s.paired)
-                .map(|s| (s.stale, d.answered))
+                .map(|s| (s.stale, d.answered, d.os.clone()))
         });
         match paired_state {
-            Some((true, answered)) => {
+            Some((true, answered, os)) => {
                 let last = answered.map_or(String::new(), |at| {
                     format!(" It last answered {} ago.", ago(at))
                 });
-                return ("stale", format!("{STALE}{last}"));
+                let stale = not_responding(os.as_deref(), "didn't answer");
+                return ("stale", format!("{stale}{last}"));
             }
-            Some((false, _)) => return ("reconnected", RECONNECTED.into()),
+            Some((false, ..)) => return ("reconnected", RECONNECTED.into()),
             None => {}
         }
         self.why_not_connected(own, true)
@@ -925,8 +975,9 @@ async fn stream(
                 d.stream = None;
             }
         }
+        // A fresh stream ends the mark of one that missed a command, so `mac status` says connected again (#4371).
         if let Some(d) = devices.get_mut(&device) {
-            (d.ever_paired, d.streamed) = (true, true);
+            (d.ever_paired, d.streamed, d.missed) = (true, true, None);
             d.stream = Some(conn(true));
         }
     });
@@ -953,7 +1004,7 @@ async fn stream(
             ));
         }
         if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&device) {
-            (d.stream, d.streamed) = (Some(conn(false)), true);
+            (d.stream, d.streamed, d.missed) = (Some(conn(false)), true, None);
         }
     }
     // A restarted helper, paired or not, can't report what its old process ran.
@@ -1009,6 +1060,7 @@ async fn report(
     if output.iter().any(|hex| unhex(hex).is_none()) {
         return Err(conflict("Invalid Mac job report"));
     }
+    let taken = !job.acked;
     match (input.state.as_str(), input.offset) {
         ("running", None) => job.acked = true,
         ("part", Some(offset)) => {
@@ -1040,6 +1092,10 @@ async fn report(
         _ => return Err(conflict("Invalid Mac job report")),
     }
     drop(jobs);
+    // It took a command from its stream: `mac status` no longer says it didn't.
+    if taken && let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device) {
+        d.missed = None;
+    }
     m.mac.touch();
     Ok(Json(json!({"accepted":true})))
 }
@@ -1165,8 +1221,14 @@ fn current(m: &Manager) -> Option<String> {
 }
 /// Names the Mac that runs this sandbox's commands, so agents and users see when the pairing moves (#608).
 fn naming(m: &Manager, message: String) -> String {
-    match current(m).and_then(|d| pick::name(m, &d)) {
-        Some(name) => format!("{message} This sandbox uses the Mac \"{name}\"."),
+    let Some(device) = current(m) else {
+        return message;
+    };
+    match pick::name(m, &device) {
+        Some(name) => {
+            let noun = noun(m.mac.os_of(&device).as_deref());
+            format!("{message} This sandbox uses the {noun} \"{name}\".")
+        }
         None => message,
     }
 }
@@ -1217,6 +1279,7 @@ async fn dispatch_job(
     let Some((generation, device, boot, fetch, events)) = attach(m, until).await else {
         return Err(kept_off_or(m, started, || refused(m, started)).await);
     };
+    let os = mac.os_of(&device);
     let id = mac.job_id();
     {
         let mut jobs = mac.jobs.lock().unwrap();
@@ -1287,7 +1350,11 @@ async fn dispatch_job(
                 return Ok((result, Some(job.device.clone())));
             }
             if !job.acked && (!connected || Instant::now() >= deadline) {
-                mac.unanswered(&job.device, generation);
+                if connected {
+                    mac.missed(&job.device, generation);
+                } else {
+                    mac.unanswered(&job.device, generation);
+                }
                 jobs.remove(&id);
                 Some(connected)
             } else if !connected {
@@ -1310,7 +1377,8 @@ async fn dispatch_job(
                 }
                 mac.check.store(true, Ordering::Relaxed);
                 record_refusal(m, "not_responding", started);
-                Failure(away::AWAY, naming(m, NOT_RESPONDING.into()))
+                let missed = not_responding(os.as_deref(), "did not pick up this command");
+                Failure(away::AWAY, naming(m, missed))
             })
             .await);
         }
@@ -1430,13 +1498,19 @@ async fn local_status(
         let away = match pick::kept(&m, peer).await {
             Err(away) => away,
             Ok(wait) => {
-                let connected = match attach(&m, mac.until(Instant::now(), wait)).await {
-                    Some((_, device, ..)) => mac.probe(&device, ACK).await,
+                let device = attach(&m, mac.until(Instant::now(), wait)).await;
+                let device = device.map(|(_, device, ..)| device);
+                let connected = match &device {
+                    Some(device) => mac.probe(device, ACK).await,
                     None => false,
                 };
                 *name.lock().unwrap() = current(&m).and_then(|d| pick::name(&m, &d));
                 if connected {
-                    return Ok(());
+                    // An answer to a check, after a command it didn't pick up: say so, and don't wait (#4371).
+                    return match device.and_then(|device| mac.missed_why(&device)) {
+                        Some(why) => Err(Failure(StatusCode::CONFLICT, naming(&m, why))),
+                        None => Ok(()),
+                    };
                 }
                 unreachable(&m).1
             }
@@ -2516,7 +2590,8 @@ mod tests {
         m.previews
             .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
             .unwrap();
-        m.mac.record_seen(&a, None, None, None, false);
+        m.mac
+            .record_seen(&a, None, Some("PC"), Some("linux"), false);
         let (events, mut jobs) = mpsc::channel(1);
         events.try_send(Ok(Event::default().event("ping"))).unwrap();
         let stream = StreamConn {
@@ -2541,13 +2616,131 @@ mod tests {
         let refused = tokio::time::timeout(Duration::from_secs(30), job)
             .await
             .expect("hung");
-        assert!(refused.unwrap_err().1.contains(NOT_RESPONDING));
+        let refused = refused.unwrap_err().1;
+        // #4371: a Linux or Windows computer isn't a Mac.
+        let missed = not_responding(Some("linux"), "did not pick up this command");
+        assert!(refused.starts_with("Computer not responding: the paired computer is connected"));
+        assert!(refused.contains(&missed) && refused.contains("the computer \"PC\""));
         // The job never reached the helper, so it can't run later.
         assert!(
             jobs.try_recv().is_ok()
                 && jobs.try_recv().is_err()
                 && m.mac.jobs.lock().unwrap().is_empty()
         );
+        // #4371: a helper that reads its stream but took no command from it is asked to open a fresh one. A slow answer
+        // to a check (the picker's, or `mac status`'s) only makes it stale, as before.
+        let (events, mut got) = mpsc::channel(4);
+        let stream = StreamConn {
+            generation: 1,
+            boot: None,
+            fetch: true,
+            ping: true,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        };
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream);
+        m.mac.unanswered(&a, 1);
+        let stale = m.mac.devices.lock().unwrap()[&a]
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.stale);
+        assert!(got.try_recv().is_err() && stale);
+        m.mac.missed(&a, 1);
+        assert!(format!("{:?}", got.try_recv().unwrap()).contains("event: pair"));
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_says_a_computer_that_answers_checks_missed_the_last_command() {
+        // #4371: a Windows PC answered every ping, so `mac status` said connected while every `mac run` failed.
+        use super::*;
+        let config = pick_config();
+        let m = Manager::open(config.clone()).unwrap();
+        *m.mac.since.lock().unwrap() = Instant::now() - FRESH;
+        let (a, key) = ("a".repeat(32), format!("ssh-ed25519 {}", "A".repeat(68)));
+        m.previews
+            .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
+            .unwrap();
+        m.mac
+            .record_seen(&a, None, Some("PC"), Some("windows"), true);
+        let (events, mut got) = mpsc::channel(8);
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(StreamConn {
+            generation: m.mac.next.fetch_add(1, Ordering::Relaxed),
+            boot: None,
+            fetch: true,
+            ping: true,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        });
+        // It answers every ping, but takes commands only once `takes` is set.
+        let (helper, takes, pairs) = (
+            m.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (taking, paired) = (takes.clone(), pairs.clone());
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = got.recv().await {
+                let event = format!("{event:?}");
+                let mut answers = vec![("ping".to_owned(), "pong")];
+                if event.contains("event: pair") {
+                    paired.fetch_add(1, Ordering::Relaxed);
+                } else if event.contains("event: job") && taking.load(Ordering::Relaxed) {
+                    answers.extend(
+                        helper
+                            .mac
+                            .jobs
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .map(|id| (id.clone(), "done")),
+                    );
+                }
+                for (id, state) in answers {
+                    let input = Json(
+                        serde_json::from_value(json!({"device":"a".repeat(32),"state":state}))
+                            .unwrap(),
+                    );
+                    let _ = report(State(helper.clone()), RoutePath(id), input).await;
+                }
+            }
+        });
+        assert_eq!(status(&m).await["connected"], true);
+        assert!(ran(&m).await.is_err());
+        // A missed command asks it to reconnect; its answered checks don't make `mac status` say connected.
+        let quiet = status(&m).await;
+        let reason = quiet["reason"].as_str().unwrap();
+        assert_eq!(
+            (&quiet["connected"], pairs.load(Ordering::Relaxed)),
+            (&json!(false), 1)
+        );
+        assert!(reason.starts_with("Computer not responding: the paired computer answers, but didn't pick up the last command"));
+        assert!(
+            reason.contains("tries again on a fresh connection")
+                && reason.contains("the computer \"PC\"")
+        );
+        // It's only a text: the next command is still sent, and once one is taken, status says connected.
+        takes.store(true, Ordering::Relaxed);
+        assert_eq!(ran(&m).await.unwrap(), a);
+        assert_eq!(status(&m).await["connected"], true);
+        // The mark ends with the stream that missed: a fresh one clears it, and a miss on an old one never sets it.
+        m.mac.missed(&a, 0);
+        assert!(m.mac.missed_why(&a).is_some());
+        let fresh = serde_json::from_value(json!({"device":a,"standby":true})).unwrap();
+        let fresh = super::stream(State(m.clone()), Query(fresh), Default::default()).await;
+        m.mac.missed(&a, 0);
+        assert!(fresh.is_ok() && m.mac.missed_why(&a).is_none());
+        // One that can't be asked to reconnect (no `ping`) gets none: nothing would end it.
+        let old = serde_json::from_value(json!({"device":a})).unwrap();
+        let old = super::stream(State(m.clone()), Query(old), Default::default()).await;
+        let at = (m.mac.devices.lock().unwrap().get(&a))
+            .and_then(|d| Some(d.stream.as_ref()?.generation));
+        m.mac.missed(&a, at.unwrap());
+        assert!(old.is_ok() && m.mac.missed_why(&a).is_none());
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 

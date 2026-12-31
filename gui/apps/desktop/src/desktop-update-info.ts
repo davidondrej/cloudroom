@@ -40,6 +40,7 @@ export function mergeDesktopUpdateInfo(
   return {
     ...baseInfo,
     autoUpdateEnabled: args.autoInfo?.autoUpdateEnabled ?? false,
+    downloadProgress: args.autoInfo?.downloadProgress,
     ...(nativeDownloadState === undefined
       ? {}
       : { downloadState: nativeDownloadState }),

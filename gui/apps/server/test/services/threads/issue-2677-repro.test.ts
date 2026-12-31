@@ -234,6 +234,36 @@ describe("child outcome reconciliation", () => {
     });
   });
 
+  it("delivers both quick replies from one child in order, ignoring a replay (#4972)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "quick-replies");
+      const post = familyPoster(harness, fixture, "quick-replies");
+      for (const turn of ["first", "second", "second"]) {
+        const text = turn === "first" ? "first reply" : "second reply " + "x".repeat(4_000);
+        const response = await post(
+          fixture.child.id,
+          turn,
+          { type: "turn/started" },
+          { type: "item/completed", item: { type: "agentMessage", id: turn, text } },
+          { type: "turn/completed", status: "completed" },
+        );
+        expect(response.status).toBe(200);
+      }
+      const { command } = await waitForQueuedCommand(
+        harness,
+        ({ command }) => command.type === "turn.submit" && command.threadId === fixture.parent.id,
+        4_000,
+      );
+      if (command.type !== "turn.submit") throw new Error("Expected a turn submission");
+      const input = JSON.stringify(command.input);
+      expect(input.match(/(?:first|second) reply/g)).toEqual([
+        "first reply",
+        "second reply",
+      ]);
+      expect(input).toContain("[... output truncated ...]");
+    });
+  });
+
   it("keeps one outcome when the same child is queued twice", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedFamily(harness, "duplicate");

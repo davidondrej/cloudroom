@@ -140,12 +140,10 @@ pub(crate) fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
-/// A model ID's family, version and 1M flag: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra`
-/// (no version). A Claude ID's date is not part of its version.
-fn family(id: &str) -> Option<(&str, Vec<u32>, bool)> {
-    let (name, wide) = id
-        .strip_suffix("[1m]")
-        .map_or((id, false), |name| (name, true));
+/// A model ID's family and version: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra` (no
+/// version). A Claude ID's date is not part of its version.
+fn family(id: &str) -> Option<(&str, Vec<u32>)> {
+    let name = id.strip_suffix("[1m]").unwrap_or(id);
     let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
     let version = |parts: &[&str]| {
         let numbers = parts
@@ -159,32 +157,35 @@ fn family(id: &str) -> Option<(&str, Vec<u32>, bool)> {
             .filter(|v| !v.is_empty())
     };
     match name.split('-').collect::<Vec<_>>()[..] {
-        [family] if word(family) => Some((family, Vec::new(), wide)),
-        ["gpt" | "gemini", number, family] if word(family) => {
-            Some((family, version(&[number])?, wide))
-        }
-        ["claude", family, ref numbers @ ..] if word(family) => {
-            Some((family, version(numbers)?, wide))
-        }
+        [family] if word(family) => Some((family, Vec::new())),
+        // Google's new name for Hydrogen, so newer than any version of it.
+        ["gemini", "helium"] => Some(("hydrogen", vec![u32::MAX])),
+        ["gpt" | "gemini", number, family] if word(family) => Some((family, version(&[number])?)),
+        ["claude", family, ref numbers @ ..] if word(family) => Some((family, version(numbers)?)),
         _ => None,
     }
 }
 
-/// What a family name (`astra`) or a loop's followed pick runs (ADR 20261214-222358), as the app's `followModel`: a
-/// bare family is the newest of it the catalog lists; a version moves only up, to a newer one in the same context
-/// size, because catalogs leave out models that still run. None when nothing newer is listed.
+/// Every Fable, every Mythos, and every Claude since 5.5 has 1M context, with or without `[1m]` in its name.
+fn million_context(id: &str) -> bool {
+    let since = |(name, version)| matches!(name, "fable" | "mythos") || version >= vec![5, 5];
+    id.ends_with("[1m]") || (id.starts_with("claude-") && family(id).is_some_and(since))
+}
+
+/// What a family name (`astra`) or a loop's followed pick runs (ADR 20261214-222358), as the app's `followModel`
+/// (gui/packages/domain/src/latest-models.ts): a bare family is the newest of it the catalog lists; a version moves only
+/// up, and never out of 1M context, because catalogs leave out models that still run. None when nothing newer is listed.
 pub fn follow_model(models: &[Model], model: &str) -> Option<String> {
-    let (name, current, wide) = family(model)?;
-    let listed = models.iter().filter_map(|entry| {
-        let (other, version, size) = family(&entry.model)?;
-        let fits = size == wide || (current.is_empty() && !wide);
-        (other == name && fits && version > current && !entry.hidden).then_some((
-            version,
-            size,
-            &entry.model,
-        ))
+    let (name, current) = family(model)?;
+    let newer = models.iter().filter_map(|entry| {
+        let (other, version) = family(&entry.model)?;
+        let fits = !model.ends_with("[1m]") || million_context(&entry.model);
+        (other == name && fits && version > current && !entry.hidden)
+            .then_some((version, &entry.model))
     });
-    listed.max().map(|(.., id)| id.clone())
+    // Of twins, the first listed: `max_by` keeps the last.
+    let newest = newer.rev().max_by(|(a, _), (b, _)| a.cmp(b));
+    newest.map(|(_, id)| id.clone())
 }
 
 /// Effort levels the catalog allows for `model`, or `None` when the model is not offered.
@@ -613,7 +614,7 @@ pub struct Handle {
     context_file: Option<PathBuf>,
     reasoning: Option<String>,
     baseline: Arc<Mutex<Option<String>>>,
-    /// The model Claude runs now: its launch model, then each one a prompt switched it to (`set_model`).
+    /// The model the process runs now, including Claude's session-wide fallbacks.
     live_model: Arc<Mutex<String>>,
     /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applied to Claude via `apply_flag_settings`, to clear/log only changes.
     auto_compact_window: Arc<Mutex<Option<u64>>>,
@@ -750,6 +751,7 @@ impl Handle {
             _ => None,
         };
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
+        let mut claude_model = None;
         let (command, adapter, session_file, context_file): (_, Box<dyn Adapter>, _, _) = match kind
         {
             Kind::Claude => {
@@ -763,12 +765,9 @@ impl Handle {
                     probe,
                 )?;
                 let saved = resume.as_ref().filter(|_| fork.is_none());
-                (
-                    command,
-                    Box::new(claude::Protocol::new(&profile, id, saved, file_identity)?),
-                    None,
-                    None,
-                )
+                let protocol = claude::Protocol::new(&profile, id, saved, file_identity)?;
+                claude_model = Some(protocol.live_model.clone());
+                (command, Box::new(protocol), None, None)
             }
             Kind::Codex => (
                 if command_guard_enabled {
@@ -931,7 +930,8 @@ impl Handle {
             };
         }
         let (process, events) = process::Process::spawn(config, command, adapter)?;
-        let live_model = Arc::new(Mutex::new(profile.model.clone()));
+        let live_model =
+            claude_model.unwrap_or_else(|| Arc::new(Mutex::new(profile.model.clone())));
         Ok((
             Self {
                 process,
@@ -1810,42 +1810,26 @@ fn plan_limit_error(provider: &str, resets: Option<u64>, said: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_followed_model_moves_only_up_to_a_visible_one() {
-        // Real lists (2026-12-14), plus a hidden newer Astra: a catalog leaves out models that still run (ADR
-        // 20261214-222358), and Codex hides ones it doesn't offer in pickers.
-        let list = |ids: &[&str]| -> Vec<super::Model> {
-            let model = |id: &&str| super::Model {
-                model: (*id).into(),
-                hidden: *id == "gpt-6.4-astra",
-                ..Default::default()
-            };
-            ids.iter().map(model).collect()
+    fn a_followed_model_passes_the_cases_it_shares_with_the_app() {
+        let model = |id: &str, hidden| super::Model {
+            model: id.into(),
+            hidden,
+            ..Default::default()
         };
-        let claude = list(&[
-            "claude-opus-5-5[1m]",
-            "claude-opus-4-8[1m]",
-            "claude-sonnet-5",
-            "claude-opus-4-8",
-        ]);
-        let codex = list(&[
-            "gpt-6.4-astra",
-            "gpt-6.3-astra",
-            "gpt-6.2-astra",
-            "gpt-reserve",
-            "gpt-6-astra",
-        ]);
-        let follow = |models: &[super::Model], id| super::follow_model(models, id);
-        assert_eq!(follow(&claude, "claude-opus-5-5"), None);
-        assert_eq!(follow(&claude, "claude-sonnet-5-5"), None);
-        let opus = Some("claude-opus-5-5[1m]".to_owned());
-        assert_eq!(follow(&claude, "claude-opus-4-8[1m]"), opus);
-        assert_eq!(
-            follow(&codex, "gpt-6-astra").as_deref(),
-            Some("gpt-6.3-astra")
-        );
-        assert_eq!(follow(&codex, "astra").as_deref(), Some("gpt-6.3-astra"));
-        assert_eq!(follow(&codex, "gpt-6.3-astra"), None);
-        assert_eq!(follow(&codex, "gpt-reserve"), None);
+        let shared = include_str!("../../../gui/packages/domain/test/follow-model.json");
+        let shared: serde_json::Value = serde_json::from_str(shared).unwrap();
+        for case in shared["cases"].as_array().unwrap() {
+            let [list, saved, runs] = [0, 1, 2].map(|i| case[i].as_str().unwrap());
+            let listed = shared["lists"][list].as_array().unwrap().iter();
+            let listed: Vec<_> = listed
+                .map(|id| model(id.as_str().unwrap(), false))
+                .collect();
+            let followed = super::follow_model(&listed, saved);
+            assert_eq!(followed.as_deref().unwrap_or(saved), runs, "{case}");
+        }
+        // Codex hides models it doesn't offer in pickers.
+        let hidden = [model("gpt-6.4-astra", true)];
+        assert_eq!(super::follow_model(&hidden, "astra"), None);
     }
 
     #[test]

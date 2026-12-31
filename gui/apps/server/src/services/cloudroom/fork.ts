@@ -66,7 +66,7 @@ function bundleHead(data: Buffer, ref: string): string | undefined {
   return undefined;
 }
 /** Untracked dependencies and caches a Git source leaves out, so a repo without a .gitignore fits the copy (#604). */
-export const UNPACKED = ["node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", ".cache", "target"];
+export const UNPACKED = ["node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", ".pnpm-store", ".cache", "target"];
 const skippedNames = () => [...SKIPPED, ".cloudroom"].map((name) => `-name ${quote(name)}`).join(" -o ");
 /** `applyForkCode`'s exit code when the folder lacks history the bundle needs. */
 const MISSING_HISTORY = 3;

@@ -10,6 +10,7 @@ import { macClis } from "../../src/services/cloudroom/clis.js";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
+import { cloudroomSystemPrompt } from "../../src/services/threads/custom-instructions.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
 import { CloudChildren } from "../../src/services/cloudroom/children.js";
 import { CloudDelivery } from "../../src/services/cloudroom/delivery.js";
@@ -2306,7 +2307,7 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     expect(starts).toHaveLength(1);
     expect(starts[0]!.workspace).toBeTruthy();
     // The rebuilt prompt is a sandbox's, with its virtual desktop (#3106).
-    expect(starts[0]!.system_prompt).toContain("`cloud-computer-use`: 3D in a browser, or desktop apps");
+    expect(starts[0]!.system_prompt).toContain(cloudroomSystemPrompt(harness.db, "cloud"));
     expect(prompts[0]!.session).toBe(saved.sessionId);
     expect(prompts[0]!.text).toContain("Continue after prune");
     await waitFor(() => labelSwitches.some((l) => l.thread === thread.id && l.session === saved.sessionId), "website label switched to new session");

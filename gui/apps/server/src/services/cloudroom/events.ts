@@ -7,8 +7,8 @@ import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransac
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
-import { cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, isCloudroomNote, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { announceCloudTurnFailed, cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
+import { CHILD_NOTICE, DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, isCloudroomNote, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
@@ -100,8 +100,6 @@ function lastStartedTurn(db: DbQueryConnection, threadId: string): string | null
 function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): string | null {
   return turnStarted(db, threadId, turnId) ? turnId : lastStartedTurn(db, threadId);
 }
-
-const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
 
 /** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
 function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
@@ -608,7 +606,8 @@ export function projectRecords(
           turn: request ? cloudTurnFailure(db, threadId, roomRequestId(request), harness) : undefined,
         } : undefined;
         const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, failure, record.timestamp_ms);
-        if (entered && status === "error") turnedError = true;
+        // A turn that fails on a live agent leaves the thread idle, one record after the receipt that says it failed.
+        if (entered && (status === "error" || (status === "idle" && saved.turnId && command(tx, saved.turnId)?.state === "failed"))) turnedError = true;
         if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
           cloudPlanLimit = true;
         }
@@ -861,6 +860,8 @@ export function projectRecords(
   }
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
     emitPluginTurnFailed(threadId);
+  } else if ((turnedError || receiptErrors.length > 0) && !cloudTurnsElsewhere.has(threadId) && !showingEarlier.has(threadId)) {
+    announceCloudTurnFailed(threadId);
   }
   const captureReceiptFailure = !turnedError && !cloudTurnsElsewhere.has(threadId);
   for (const receiptError of receiptErrors) {

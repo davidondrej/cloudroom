@@ -31,7 +31,6 @@ export interface MarkdownRelativeLocalFileLinkRouting {
 }
 
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/u;
-const FILE_URL_WINDOWS_DRIVE_RE = /^\/[A-Za-z]:\//u;
 const HASH_LINE_RE = /#L([0-9]+)(?:C[0-9]+)?(?:-L?([0-9]+)(?:C[0-9]+)?)?$/u;
 const COLON_LINE_RE = /:([0-9]+)(?:-([0-9]+)|:[0-9]+)?$/u;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
@@ -189,8 +188,10 @@ function extractFileUrlHref(href: string): string | null {
     if (url.host.length > 0 || url.search.length > 0) {
       return null;
     }
-    const pathname = FILE_URL_WINDOWS_DRIVE_RE.test(url.pathname)
-      ? url.pathname.slice(1)
+    // Markdown percent-encodes backslashes before the URL parser sees them.
+    const drivePath = url.pathname.slice(1).replace(/%5c/giu, "/");
+    const pathname = isWindowsDriveLocalFilePath(drivePath)
+      ? drivePath
       : url.pathname;
     return `${pathname}${url.hash}`;
   } catch {

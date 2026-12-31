@@ -1048,13 +1048,8 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         }),
       ),
     unpin: async ({ threadId }) => transport.readJson(th()[":id"].unpin.$post({ param: { id: threadId } })),
-    update: async ({ threadId, title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, serviceTier, visibility, resend }) =>
-      transport.readJson(
-        th()[":id"].$patch({
-          param: { id: threadId },
-          json: { title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, serviceTier, visibility, resend },
-        }),
-      ),
+    update: async ({ threadId, ...changes }) =>
+      transport.readJson(th()[":id"].$patch({ param: { id: threadId }, json: changes })),
     async wait(input) {
       const { pollIntervalMs, target, timeoutMs } = parseWaitOptions(input);
       const deadline = Date.now() + timeoutMs;

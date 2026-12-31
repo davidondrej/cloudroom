@@ -1752,7 +1752,7 @@ export class SandboxDirectory {
   setLeaderboardVisibility(isPublic: boolean): Promise<unknown> {
     return this.call({ action: "visibility", public: isPublic }, "leaderboard");
   }
-  popups(body: Record<string, string>, headers?: Record<string, string>): Promise<unknown> {
+  popups(body: Record<string, unknown>, headers?: Record<string, string>): Promise<unknown> {
     return this.call(body, "popups", undefined, undefined, undefined, headers);
   }
 
@@ -1762,7 +1762,7 @@ export class SandboxDirectory {
   }
 
   /** Monthly Wrapped: uploads the 2:1 X-card PNG and returns its public share URL (docs/scopes/wrapped.md). */
-  async wrappedShare(input: { month: string; image: string; ref?: string | null }): Promise<string> {
+  async wrappedShare(input: { month: string; image: string; slide?: number | undefined; ref?: string | null }): Promise<string> {
     return z.object({ url: z.string().url() }).parse(await this.call({ action: "share", ...input }, "wrapped")).url;
   }
 
@@ -2264,6 +2264,13 @@ export class SandboxDirectory {
     // Limit cleared or plan changed (bought credits or upgraded): refresh credits now instead of waiting up to 10 minutes.
     if (usageChanged && this.usage) { this.usage = { ...this.usage, next: 0 }; this.planUsage(true); }
     return value.sandboxes;
+  }
+
+  /** Whether Cloudroom Agent may answer a failed first message: our off switch, asked right then. Business accounts and
+   *  empty credits get no, and so does an app that is signed out or can't reach the website in time. */
+  async firstMessageFallback(): Promise<boolean> {
+    const mode = await this.call({ action: "mode" }, undefined, undefined, Date.now() + 5_000).catch(() => null);
+    return z.object({ first_message_fallback: z.literal(true) }).safeParse(mode).success;
   }
 
   private queue: CloudQueue | null = null;
@@ -3055,9 +3062,10 @@ export class SandboxDirectory {
       if ((isSettingsRead || isSettingsWrite) && this.automationsGen === gen) this.automationsSettings = { at: Date.now(), value };
       // The website starts the run at once, so its thread shows within seconds, not at the next check.
       if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
-      if (mutates) this.invalidateAutomations();
       return value;
     } finally {
+      // Also after an error: a Resume that failed again changed the loop before it answered.
+      if (mutates) this.invalidateAutomations();
       if (this.automationsListInFlight === run) this.automationsListInFlight = null;
       if (this.automationsSettingsInFlight === run) this.automationsSettingsInFlight = null;
     }

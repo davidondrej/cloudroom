@@ -1194,8 +1194,12 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
                     | SessionState::Running
                     | SessionState::Interrupting
             );
-        (!waiting && s.parent_session.is_none() && !(archive && (active || others())))
-            .then(|| (s.session_id.clone(), report.clone()))
+        // The website can stop this sandbox as soon as it receives the archive.
+        let parent_pending = || s.parent_thread().is_some() && owed(s).next().is_some();
+        (!waiting
+            && s.parent_session.is_none()
+            && !(archive && (active || others() || parent_pending())))
+        .then(|| (s.session_id.clone(), report.clone()))
     })
 }
 
@@ -2796,6 +2800,36 @@ mod tests {
         assert!(is_protected_prompt(&session, "first"));
         assert!(is_protected_prompt(&session, "handoff"));
         assert!(!is_queued_follow_up(&session, "running"));
+    }
+
+    #[test]
+    fn self_archive_waits_for_the_turn_report_only_with_a_remote_parent() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-archive-report-{}", std::process::id()));
+        for parent in [None, Some("thr_p")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut local = Local::open(&dir).unwrap();
+            let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":parent}});
+            let turn = json!({"request_id":"p","command":"prompt","state":"completed","input":{}});
+            let running = json!({"state":"running","request_id":"p"});
+            let archive = json!({"archived":true,"self":true,"wake":"w"});
+            local.append("main", "receipt", start, None).unwrap();
+            local.append("main", "state", running, None).unwrap();
+            local.append("main", "archive", archive, None).unwrap();
+            local.append("main", "receipt", turn, None).unwrap();
+            local
+                .append("main", "state", json!({"state":"idle"}), None)
+                .unwrap();
+            if parent.is_some() {
+                assert!(next_thread_report(&local).is_none());
+                let (_, turn, _, _) = next_report(&local, 0).unwrap();
+                local
+                    .append("main", "parent_report", json!({"request_id":turn}), None)
+                    .unwrap();
+            }
+            assert_eq!(next_thread_report(&local).unwrap().1["kind"], "archived");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

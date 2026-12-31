@@ -486,7 +486,9 @@ export type {
 
 export {
   contextSnapshotSchema,
+  hasMillionContext as experimental_hasMillionContext,
   normalizeClaudeRateLimitInfo as experimental_normalizeClaudeRateLimitInfo,
+  withVersions as experimental_withVersions,
   type ContextSnapshot,
   type ContextCategory,
   type ContextEntry,

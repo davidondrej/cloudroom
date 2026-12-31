@@ -32,7 +32,6 @@ const SYNCED_ATOMS = {
   collapseChildThreads: createSyncedPreferenceAtom(
     "sidebar.collapseChildThreads",
   ),
-  showSubagentBar: createSyncedPreferenceAtom("appearance.showSubagentBar"),
   expandedThreads: createSyncedPreferenceAtom("sidebar.expandedThreads"),
   collapsedSections: createSyncedPreferenceAtom("sidebar.collapsedSections"),
   sectionOrder: createSyncedPreferenceAtom("sidebar.sectionOrder"),
@@ -60,7 +59,6 @@ const SYNCED_ATOMS = {
 export const collapsedProjectIdsAtom = SYNCED_ATOMS.collapsedProjects;
 export const collapsedThreadIdsAtom = SYNCED_ATOMS.collapsedThreads;
 export const collapseChildThreadsAtom = SYNCED_ATOMS.collapseChildThreads;
-export const showSubagentBarAtom = SYNCED_ATOMS.showSubagentBar;
 export const expandedThreadIdsAtom = SYNCED_ATOMS.expandedThreads;
 export const collapsedSidebarSectionIdsAtom = SYNCED_ATOMS.collapsedSections;
 export const sidebarSectionOrderAtom = SYNCED_ATOMS.sectionOrder;

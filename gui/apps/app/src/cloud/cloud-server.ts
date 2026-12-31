@@ -6,6 +6,8 @@ import {
   NEVER_STOP_DEFAULT_MODEL,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  childReportMentions,
+  isCloudroomNote,
   type AvailableModel,
   type PromptInput,
   type ProviderInfo,
@@ -542,9 +544,18 @@ class CloudThread {
       (item) => Date.now() - item.at < OUTBOX_MS,
     );
     return [
-      ...[...this.events.waiting].map(([id, item]) =>
-        this.row(id, item.content, item.at),
-      ),
+      ...[...this.events.waiting].map(([id, item]) => {
+        const row = this.row(id, item.content, item.at);
+        if (!isCloudroomNote(id, item.text)) return row;
+        const waits = !this.events.queuePaused && item.waitUntil > Date.now();
+        return {
+          ...row,
+          initiator: "system",
+          content: [{ type: "text" as const, text: item.text, mentions: childReportMentions(item.text) }],
+          sendAt: waits ? item.waitUntil : null,
+          waitingOn: waits ? { kind: "time" } : null,
+        };
+      }),
       ...this.outbox
         .filter((item) => !this.known(item.requestId))
         .map((item) => this.row(item.requestId, item.content, item.at)),

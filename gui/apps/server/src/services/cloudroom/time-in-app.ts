@@ -6,9 +6,10 @@ import { getAppSettings } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
 
 // Minutes the user actively spends in Cloudroom: an app window reports each focused minute with recent input.
-// Local days feed the Time in Cloudroom plugin's heatmap. Finished UTC days ride along with the next day's
-// active-day ping to the website (0056) when usage telemetry is on, so counting adds no website calls.
-type Deps = Pick<AppDeps, "config"> & Partial<Pick<AppDeps, "db">>;
+// Local days feed the Time in Cloudroom plugin's heatmap. When usage telemetry is on, `app_time` sends the UTC day's total
+// so far with the other usage events. Finished UTC days also ride along with the next day's active-day ping to the
+// website (0056), but that never comes from someone who leaves.
+type Deps = Pick<AppDeps, "config"> & Partial<Pick<AppDeps, "db" | "telemetry">>;
 const file = (deps: Deps) => join(deps.config.dataDir, "cloudroom-time-in-app.json");
 const localDay = (at: Date) => at.toLocaleDateString("en-CA");
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
@@ -93,7 +94,8 @@ export async function noteActiveMinute(deps: Deps): Promise<void> {
   const shareMinutes = deps.config.telemetryAllowed !== false && (deps.db ? getAppSettings(deps.db).telemetryEnabled : true);
   if (shareMinutes) {
     const utc = utcDay(now);
-    state.unsent[utc] = Math.min(1440, (state.unsent[utc] ?? 0) + 1);
+    const minutes = state.unsent[utc] = Math.min(1440, (state.unsent[utc] ?? 0) + 1);
+    if (minutes === 1 || minutes % 5 === 0) deps.telemetry?.capture({ name: "app_time", properties: { day: utc, minutes } });
   }
   await save(deps, state);
 }

@@ -430,6 +430,64 @@ async fn internal_claude_probes_skip_user_hooks_but_sessions_keep_them() {
 }
 
 #[tokio::test]
+async fn claude_restores_the_picked_model_only_after_a_session_fallback() {
+    let (dir, mut config) = fixture();
+    let binary = dir.0.join("claude");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+log = open("commands", "w", buffering=1)
+for frame in map(json.loads, sys.stdin):
+    if frame["type"] == "control_request":
+        request = frame["request"]
+        if request["subtype"] == "set_model":
+            print(request["model"], file=log)
+        send(type="control_response", response=dict(request_id=frame["request_id"], subtype="success"))
+    else:
+        send(type="command_lifecycle", command_uuid=frame["uuid"], state="queued")
+        scope = frame["message"]["content"][0]["text"]
+        print(scope, file=log)
+        if scope in ("local", "session"):
+            send(type="system", subtype="model_refusal_fallback", scope=scope, fallback_model="claude-opus-4-8")
+        send(type="result", user_message_uuid=frame["uuid"], subtype="success", is_error=False)
+"#;
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let model = "claude-opus-5-6";
+    config.harnesses.insert(
+        runtime::Kind::Claude,
+        cloudroom::config::HarnessConfig {
+            binary,
+            home: dir.0.join(".claude"),
+            model: model.into(),
+            provider: None,
+        },
+    );
+    let (handle, mut events) =
+        runtime::Handle::spawn(&config, runtime::Kind::Claude, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for text in ["local", "session", "next"] {
+            let input = serde_json::json!({"text": text, "model": model});
+            handle.send_prompt(text, &input).await.unwrap();
+            while !matches!(
+                events.recv().await.unwrap(),
+                runtime::Event::Finished { .. }
+            ) {}
+        }
+        handle.request_shutdown();
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    let commands = fs::read_to_string(dir.0.join("commands")).unwrap();
+    assert_eq!(
+        commands.lines().collect::<Vec<_>>(),
+        ["local", "session", model, "next"]
+    );
+}
+
+#[tokio::test]
 async fn unresponsive_harness_is_not_reported_as_cleanly_closed() {
     let (_dir, config) = fixture();
     let (handle, mut events) = runtime::Handle::spawn(&config, runtime::Kind::Codex, None).unwrap();
@@ -915,11 +973,26 @@ for (const command of [
   // Harmless prefixes first, under both names of the Mac command (`local` is the new one), and inside its quote.
   ...["mac", "local"].flatMap(name => ["", "timeout 60 "].flatMap(before => ["'rm -rf ~'", "--cwd /tmp 'rm -rf ~'", "--cwd ~/code --write 'env A=1 rm -rf ~'", "--cwd \"/a b\" -- 'sudo -u root rm -rf /'", "-- rm -rf /", "rm -rf /", "\"bash -c 'nice -n 5 rm -rf ~'\""].map(rest => `${before}room-cli ${name} run ${rest}`))),
   "timeout 60 rm -rf ~", "env A=1 rm -rf ~", "A=1 rm -rf ~", "nohup time nice -n 5 rm -rf ~", "sudo timeout 5 rm -rf /", "sudo -u root rm -rf /", "bash -c 'rm -rf ~'",
+  // #302: a call with a shell that reads text keeps the raw command: heredocs and pipes it reads, -c and eval strings
+  // however written, a script run by path or `source`, and backticks. So does what follows `EOF)` or a comment.
+  "bash <<'EOF'\nrm -rf /\nEOF", "bash<<'EOF'\nrm -rf ~\nEOF", "cat <<'EOF' | sudo sh\nrm -rf ~\nEOF", "ssh host <<'EOF'\nrm -rf ~\nEOF", "bash -c 'cd /tmp; rm -rf ~'", "eval 'cd /; rm -rf ~'",
+  "bash -ce 'cd /; rm -rf ~'", "bash -c \\\n'cd /; rm -rf ~'", "trap 'cd /; rm -rf ~' EXIT", "echo 'cd /; rm -rf ~' > x.sh; source x.sh",
+  "cat <<EOF\n$(rm -rf ~)\nEOF", "echo \"`rm -rf ~`\"; echo 'a; rm -rf ~'", "cat > x.sh <<'EOF'\nrm -rf ~\nEOF\nchmod +x x.sh && ./x.sh", "x=$(cat <<'EOF'\nhi\nEOF)\nrm -rf ~", "ls # don't\nrm -rf ~\necho 'x'",
+  "echo 'cd /tmp; rm -rf ~' | bash", "echo 'cd /; rm -rf ~' > x.sh && sh x.sh",
+  "echo foo\\ #; rm -rf ~", "echo \\$'foo\\' ; rm -rf ~ # '", "cat <<'EO\\F'\nEO\\F\nrm -rf ~\nEOF", "cat <<\"EO'F\"\nEO'F\nrm -rf ~\nEOF",
+  "if \"$SHELL\" -c 'a; rm -rf ~'; then :; fi", "while \"bash\" -c 'a; rm -rf ~'; do break; done", "! \"$SHELL\" -c 'a; rm -rf ~'", "echo 'cd /; rm -rf ~' > x.sh && { ./x.sh; }",
 ]) {
   if (checkCommand(command) === null) throw new Error(`Allowed dangerous command: ${command}`);
 }
+if (!checkCommand("sudo rm -rf /").includes('It matched "sudo rm -rf /".')) throw new Error("The reason names no match");
 for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true",
   "timeout 60 rm -rf ./build", "room-cli local run --cwd ~/code 'rm -rf ./dist'", "bash -c 'rm -rf node_modules'", "rm -rf ~/code/app/dist", "git commit -m \"timeout 60 rm -rf ~\"", "rg \"bash -c 'rm -rf ~'\" docs",
+  // #302: text no shell runs: a quoted heredoc written to a file or read by Python, quoted patterns and messages, and a
+  // match that only exists once quotes are blanked. Many heredocs, quotes and written files stay fast.
+  "cat > notes.md <<'EOF'\nrm -rf /\nmkfs.ext4 /dev/sda\nEOF", "python3 - <<'PY'\nrm = n / 2 * 3\nPY", "cat <<'SH'\nrm -rf ~\nSH", "grep -rnE 'mkfs|mke2fs -F|rm -rf /' docs/",
+  "grep -c 'rm -rf /' docs/notes.md", "grep -rnE 'rm -rf /|bash -c' docs/", "gh pr create --body 'Guard tweaks; rm -rf ~ is now caught'", "rm -f 'draft; see ~'",
+  "git commit -m \"$(cat <<'EOF'\nDon't; rm -rf ~ (dd of=/dev/sda)\nEOF\n)\"", "room-cli thread tell thr_x \"rm -f a; cp -a b c\"", "echo 'cd /; rm -rf ~' > notes.txt", ("cat > f <<'EOF'\n" + "rm -rf /\n".repeat(50) + "EOF\n").repeat(500),
+  "echo 'a; b' \"c | d\" > out.txt && tee x.sh <<'EOF'\nrm = 1\nEOF\n".repeat(5000), "room-cli x ".repeat(20000), "A=1 # comment\n".repeat(2000) + "true", "echo foo\\\\ #; rm -rf ~", "echo '{\"a\": \"/x/y\"}; rm -rf ~'",
   ..."A=1 |timeout 1 |sudo -u sudo -u |bash -c '|room-cli mac run --cwd x |\n".split("|").map(piece => piece.repeat(20000) + "true"), "cat <<'EOF'\n" + "timeout 60 rm -rf ./build\n".repeat(8000) + "EOF"]) {
   const started = performance.now();
   if (checkCommand(command) !== null) throw new Error(`Blocked safe command: ${command}`);

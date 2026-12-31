@@ -23,10 +23,12 @@ import type {
 } from "../model/timeline-contracts.js";
 import { useNoInternet } from "../OfflineRow.js";
 import { TimelineReasoningExpansionProvider, TimelineStatusIndicator } from "../primitives/status-widgets.js";
+import { SlowAgentOffer } from "../SlowAgentOffer.js";
 import { TimelineWorkingIndicator } from "../primitives/working-indicator.js";
 import { useAutoLoadOlderRows } from "../scroll/auto-load-older.js";
 import { ThreadTimelineRows } from "../ThreadTimelineRows.js";
 import { UnsentVoiceMessages } from "../UnsentVoiceMessages.js";
+import { WaitingReport } from "../WaitingReport.js";
 import { WaitingWakes } from "../WaitingWakes.js";
 import type { TimelineTitleActionResolver } from "../work/row-chrome.js";
 
@@ -50,6 +52,8 @@ export interface ThreadTimelineSurfaceProps {
   leadingContent?: ReactNode;
   /** Shown right after the last message, like a card the agent posted. */
   trailingContent?: ReactNode;
+  /** Always the last line of the chat, also below "Working...". */
+  lastLine?: ReactNode;
   /** `trailingContent` asks to allow computer use, so the step that waits for the answer stays hidden. */
   computerUseWaits?: boolean;
   onForkMessage?: ThreadTimelineForkMessageHandler;
@@ -226,7 +230,10 @@ export function ThreadTimelineSurface(props: ThreadTimelineSurfaceProps) {
         {!isThreadTimelinePending && !timelineError ? trailingContent : null}
         {!isThreadTimelinePending ? <UnsentVoiceMessages threadId={threadId} /> : null}
         {!isThreadTimelinePending && (threadRuntimeDisplayStatus === "idle" || threadRuntimeDisplayStatus === "error") ? (
-          <WaitingWakes threadId={threadId} />
+          <>
+            <WaitingWakes threadId={threadId} />
+            <WaitingReport threadId={threadId} />
+          </>
         ) : null}
         {/* Plugins draw one quiet line under the last message here (the Director's "can handle this"). */}
         <div className="contents" data-thread-timeline-end-slot={threadId} />
@@ -245,6 +252,8 @@ export function ThreadTimelineSurface(props: ThreadTimelineSurfaceProps) {
             startedAt={workingSince}
           />
         </HeightTransition>
+        {showOngoingIndicator && !activeThinking ? <SlowAgentOffer threadId={threadId} rows={timelineRows} /> : null}
+        {!isThreadTimelinePending && !timelineError ? props.lastLine : null}
       </ConversationTimeline>
     </TimelineReasoningExpansionProvider>
   );

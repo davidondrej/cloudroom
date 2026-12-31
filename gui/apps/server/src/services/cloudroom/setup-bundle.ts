@@ -45,7 +45,7 @@ const PORTABLE_UI_PREFS: readonly UiPreferenceKey[] = [
   "sidebar.navigationProvider", "sidebar.threadListProvider", "threadNaming.model", "threadNaming.rules",
   "threadNaming.renameSensitivity", "threadPurpose.enabled", "threadPurpose.showInSidebar", "threadPurpose.model",
   "threadPurpose.reasoningEffort", "promptSuggestions.enabled", "promptSuggestions.model", "promptSuggestions.prompt", "skillSuggestions.enabled", "reviewOffers.enabled",
-  "projectNudge.enabled", "projectNudge.confidence", "search.smart", "appearance.showSubagentBar",
+  "projectNudge.enabled", "projectNudge.confidence", "search.smart",
   "defaults.startingMachine", "defaults.showUltraEfforts",
 ];
 const PORTABLE_UI_PREF_SET = new Set<string>(PORTABLE_UI_PREFS);

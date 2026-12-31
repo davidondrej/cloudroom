@@ -866,7 +866,6 @@ function QueuedMessageWaitLine({
   const now = useSecondTick();
   const label = describeQueuedMessageWait({
     failureReason: queuedMessage.failureReason,
-    fromSystem: queuedMessage.initiator === "system",
     now,
     payload: queuedMessage.payload,
     pluginDisplayName,

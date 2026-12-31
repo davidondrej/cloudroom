@@ -1,25 +1,38 @@
-import {
-  chmod,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
+import {
+  BROWSER_HARNESS_VERSION,
+  NON_BROWSER_COMMANDS,
+  REMOTE_DEBUGGING_HINT,
+  renderPosixSharedPatches,
+  UV_VERSION,
+  writeFileAtomically,
+  type CloudroomHintEntry,
+} from "./browser-harness-patches.js";
 import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
+
+const POSIX_HINTS: readonly CloudroomHintEntry[] = [
+  [
+    ["Operation not permitted", "DevToolsActivePort"],
+    "macOS blocked reading a browser profile folder. Run 'room-cli computer-use setup --browser' so the user can turn on Full Disk Access (System Settings > Privacy & Security > Full Disk Access) and remote debugging, then quit and reopen Cloudroom.",
+  ],
+  [["chrome://inspect/#remote-debugging"], REMOTE_DEBUGGING_HINT],
+  [
+    ["chrome-not-running"],
+    "No Chromium-based browser is running. Ask the user to open their browser (Chrome, Brave, Edge, Arc, Dia, or Comet), then retry.",
+  ],
+];
 
 // browser-harness for Local threads (ADR 0190). Agents run `browser-harness` exactly as upstream
 // documents. The first run installs a pinned copy into Cloudroom's data folder; every run drives the
-// user's own browser with telemetry and update checks off. Kept free of backslashes and of `${`, but for the one that
-// adds the hashed lock, so the template literal is the script verbatim.
+// user's own browser with telemetry and update checks off.
 const SHIM = `#!/bin/sh
 # Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
 set -e
-version=0.1.16
-uv_version=0.13.4
+version=${BROWSER_HARNESS_VERSION}
+uv_version=${UV_VERSION}
 home=$(cd "$(dirname "$0")/.." && pwd)/browser-harness
 venv="$home/$version"
 [ -n "$BROWSER_USE_OFFLINE" ] || BROWSER_USE_OFFLINE=1
@@ -147,28 +160,7 @@ fi
 if grep -qs '^PROFILES = profile_dirs()$' "$py"; then
   sed 's|^PROFILES = profile_dirs()$|PROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))|' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
-# 0.1.16 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
-# user's active tab or window (#1962 in Cloud; browser-harness #882). Turn on focus emulation on each active session
-# and toggle it in _switch() when moving between tabs, without raising the window. Swapped in by rename.
-if [ -f "$py" ] && ! grep -qsF 'Cloudroom (focus emulation)' "$py"; then
-  "$venv/bin/python" -I - "$py" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-enable_old = '            *(send(f"{d}.enable") for d in ("Page", "DOM", "Runtime", "Network")),'
-enable_new = '''            # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
-            # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
-            *(send(f"{d}.enable") for d in ("Page", "DOM", "Network")),
-            send("Emulation.setFocusEmulationEnabled", {"enabled": True}),'''
-net_old = '                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))'
-net_new = '''                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))
-                await _silent(asyncio.wait_for(self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": verb == "enable"}, session_id=sid), timeout=2))'''
-if src.count(enable_old) == 1 and src.count(net_old) == 1:
-    tmp = f"{path}.tmp{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(src.replace(enable_old, enable_new, 1).replace(net_old, net_new, 1))
-    os.replace(tmp, path)
-PY
-fi
+${renderPosixSharedPatches("py", "daemon.py")}
 # 0.1.16 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
 # or probing ports 9222/9223 (browser-harness #867). Skip locked folders, keep probing fallbacks, and re-raise the
 # saved PermissionError only if nothing connected and the preferred browser or every browser was locked, so the
@@ -246,228 +238,11 @@ run="$venv/lib/python3.12/site-packages/browser_harness/run.py"
 if grep -qs 'exec(code, globals())' "$run"; then
   sed 's|exec(code, globals())|snippet = __import__("types").ModuleType("browser_harness_snippet"); snippet.__dict__.update(globals(), __name__=snippet.__name__); sys.modules[snippet.__name__] = snippet; exec(code, snippet.__dict__)|' "$run" > "$run.$$" 2>/dev/null && mv -f "$run.$$" "$run" 2>/dev/null || rm -f "$run.$$"
 fi
-# press_key sends a printable key's text as a separate char event, so a page that cancels the keydown (a "?"
-# shortcut that opens a search box) still got the character. Put the text on keyDown, as Puppeteer does, so Chromium
-# drops it when the page cancels. Changes nothing unless both lines match; swapped in by rename like run.py.
 helpers="$venv/lib/python3.12/site-packages/browser_harness/helpers.py"
-if grep -qs 'type="char", text=text' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path).read()
-down = '**({} if printable_char or not text else {"text": text})'
-char = '''    if printable_char:
-        cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
-'''
-if src.count(down) == 1 and src.count(char) == 1:
-    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(down, '**({"text": text} if text else {})').replace(char, ""))
-    os.replace(path + ".tmp%d" % os.getpid(), path)
-PY
-fi
-# A JS dialog freezes its tab (beforeunload blocks Page.navigate; any dialog blocks Runtime.evaluate), so calls only timed out
-# (#1233). Name the dialog when the daemon saw one open on this tab; any other timeout is unchanged. Swapped in by rename.
-if ! grep -qsF 'Cloudroom (#1233)' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path).read()
-ret = '''    return _send(
-        {"method": method, "params": params, "session_id": session_id},
-        response_timeout=_response_timeout,
-    ).get("result", {})
-'''
-named = '''    try:
-        return _send(
-            {"method": method, "params": params, "session_id": session_id},
-            response_timeout=_response_timeout,
-        ).get("result", {})
-    except _IPCResponseTimeout as e:
-        # Cloudroom (#1233): a JS dialog blocks this tab; say so instead of a bare timeout. Each ask, connect included,
-        # gets 1 s; a missing or empty id on either side is no match.
-        def ask(req):
-            c, token = ipc.connect(NAME, timeout=1)
-            try:
-                return ipc.request(c, token, {**req, "owner": OWNER})
-            finally:
-                c.close()
-        try:
-            d = {} if session_id else ask({"meta": "pending_dialog"}).get("dialog") or {}
-            frame = d.get("frameId")
-            hit = bool(frame) and frame == ask({"meta": "current_tab"}).get("targetId")
-        except Exception:
-            hit = False
-        if hit:
-            raise _IPCResponseTimeout(f"{e}: a {d.get('type')} dialog is open on this tab and blocks it; answer it with cdp('Page.handleJavaScriptDialog', accept=True) (accept=False stays)") from None
-        raise
-'''
-if src.count(ret) == 1:
-    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(ret, named))
-    os.replace(path + ".tmp%d" % os.getpid(), path)
-PY
-fi
-# A <select> menu clicked open in a background Mac browser stalled every later mouse event into these timeouts (#3763).
-# A mouse timeout with no dialog now names that case and select_option. It sends nothing more. Swapped in by rename.
-if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (#3763 timeout)' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path).read()
-old = '''(accept=False stays)") from None
-        raise
-'''
-new = '''(accept=False stays)") from None
-        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
-        # take the one-time tab-closed warning meant for the next command.
-        if method == "Input.dispatchMouseEvent":
-            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
-        raise
-'''
-if src.count(old) == 1:
-    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(old, new))
-    os.replace(path + ".tmp%d" % os.getpid(), path)
-PY
-fi
-# 0.1.16 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
-# which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
-if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-old = '''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
-    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
-new = '''    # Cloudroom (click approach): short curved mouseMoved trail + brief press dwell so clicks aren't zero-motion.
-    _rng = __import__("random")
-    _prev = globals().get("_cloudroom_last_mouse")
-    _sx, _sy = _prev if _prev else (max(1.0, x + _rng.uniform(-140, 140)), max(1.0, y + _rng.uniform(-90, 90)))
-    _cx = (_sx + x) / 2 + _rng.uniform(-25, 25)
-    _cy = (_sy + y) / 2 + _rng.uniform(-25, 25)
-    for _i in range(1, 6):
-        _t = _i / 5
-        _u = 1 - _t
-        _mx = max(0.0, round(_u * _u * _sx + 2 * _u * _t * _cx + _t * _t * x, 1)) if _i < 5 else x
-        _my = max(0.0, round(_u * _u * _sy + 2 * _u * _t * _cy + _t * _t * y, 1)) if _i < 5 else y
-        cdp("Input.dispatchMouseEvent", type="mouseMoved", x=_mx, y=_my)
-        time.sleep(_rng.uniform(0.004, 0.010))
-    globals()["_cloudroom_last_mouse"] = (x, y)
-    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
-    time.sleep(_rng.uniform(0.035, 0.065))
-    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
-if src.count(old) == 1:
-    tmp = f"{path}.tmp{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
-    os.replace(tmp, path)
-PY
-fi
-# 0.1.16 has no helper for a native <select>, so agents clicked it open and chose with keys. In a background Mac browser
-# that menu ignored the keys and stalled every later mouse event into 5 s timeouts (#3763). select_option chooses through
-# the DOM and never opens the menu. Swapped in by rename; skips itself once a release has its own.
-if [ -f "$helpers" ] && ! grep -qsF 'def select_option(' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-anchor = '_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}'
-helper = '''def select_option(target, value):
-    """Choose a <select> option by value, else by its visible text, and fire input and change as a user's choice does,
-    without opening the native menu: in a background Mac browser it ignored keys and stalled mouse input (#3763).
-    target is a CSS selector or a backendNodeId, as in upload_file. A multiple select adds the option."""
-    if isinstance(target, str):
-        nid = cdp("DOM.querySelector", nodeId=cdp("DOM.getDocument")["root"]["nodeId"], selector=target)["nodeId"]
-        if not nid: raise RuntimeError(f"no element for {target}")
-        node = {"nodeId": nid}
-    else:
-        node = {"backendNodeId": target}
-    fn = ("function(v){if(this.localName!=='select')return 'not a <select>: '+this.nodeName;if(this.matches(':disabled'))return 'the <select> is disabled';"
-          "const all=[...this.options],ok=all.filter(o=>!o.matches(':disabled')),o=ok.find(o=>o.value===v)||ok.find(o=>o.label.trim()===v.trim());"
-          "if(!o)return 'no enabled option has value or text '+JSON.stringify(v)+'; options (value = text): '+JSON.stringify(all.slice(0,30).map(o=>o.value+' = '+o.label));"
-          "if(!o.selected){o.selected=true;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}}")
-    err = _runtime_value(cdp("Runtime.callFunctionOn", objectId=cdp("DOM.resolveNode", **node)["object"]["objectId"],
-                             functionDeclaration=fn, arguments=[{"value": str(value)}], returnByValue=True), fn)
-    if err: raise RuntimeError(f"select_option: {err}")
+${renderPosixSharedPatches("helpers", "helpers.py")}
 
-
-'''
-if src.count(anchor) == 1:
-    tmp = f"{path}.tmp{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(src.replace(anchor, helper + anchor, 1))
-    os.replace(tmp, path)
-PY
-fi
-
-# Add a fixed Cloudroom hint when a startup failure matches a known cause (such as macOS TCC blocking
-# DevToolsActivePort or remote debugging being off). Log text is never shown, so nothing in it can leak.
-# Runs once and swaps the file in by rename; skips itself once a release changes these lines.
 admin="$venv/lib/python3.12/site-packages/browser_harness/admin.py"
-if [ -f "$admin" ] && ! grep -qsF '_CLOUDROOM_HINTS' "$admin"; then
-  "$venv/bin/python" - "$admin" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-lines = open(path, encoding="utf-8").read().splitlines()
-helpers = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
-_CLOUDROOM_HINTS = (
-    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Run 'room-cli computer-use setup --browser' so the user can turn on Full Disk Access (System Settings > Privacy & Security > Full Disk Access) and remote debugging, then quit and reopen Cloudroom."),
-    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open their browser (Chrome, Brave, Edge, Arc, Dia, or Comet), then retry."),
-)
-
-
-def _cloudroom_log_state(name):
-    try:
-        st = ipc.log_path(name or NAME).stat()
-        return st.st_size, st.st_mtime_ns
-    except OSError:
-        return 0, None
-
-
-def _cloudroom_hint(name, before):
-    """Fixed hint for a known failure in the log bytes written since before, else ""."""
-    try:
-        size, mtime = before
-        log = ipc.log_path(name or NAME)
-        st = log.stat()
-        if (st.st_size, st.st_mtime_ns) == (size, mtime):
-            return ""
-        # The daemon truncates its log when it starts: a log that did not grow was rewritten.
-        start = size if st.st_size > size else 0
-        with open(log, "rb") as f:
-            f.seek(max(start, st.st_size - 65536))
-            data = f.read(65536)
-        for markers, hint in _CLOUDROOM_HINTS:
-            if all(m in data for m in markers):
-                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
-                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
-                return ". " + hint
-    except Exception:
-        pass
-    return ""
-'''
-nl = chr(10)
-spawn = "                p = subprocess.Popen("
-early = '        raise RuntimeError(msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")'
-final = '    raise RuntimeError(f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")'
-anchors = ("def ensure_daemon(wait=None, name=None, env=None):", spawn, early, final)
-if all(lines.count(a) == 1 for a in anchors):
-    out = []
-    for line in lines:
-        if line == anchors[0]:
-            out.append(helpers)
-        elif line == spawn:
-            out.append("                cloudroom_log = _cloudroom_log_state(name)")
-        elif line == early:
-            line = '        raise RuntimeError((msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}") + _cloudroom_hint(name, locals().get("cloudroom_log")))'
-        elif line == final:
-            line = line[:-1] + ' + _cloudroom_hint(name, locals().get("cloudroom_log")))'
-        out.append(line)
-    tmp = f"{path}.{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(nl.join(out) + nl)
-    os.replace(tmp, path)
-PY
-fi
-if [ -f "$admin" ] && grep -qsF '_CLOUDROOM_HINTS' "$admin" && ! grep -qsF 'ROOM_CLOUD_MAC_RUN' "$admin"; then
-  "$venv/bin/python" -c 'import os,sys;p=sys.argv[1];s=open(p,encoding="utf-8").read();o="                return \". \" + hint";n="                if os.environ.get(\"ROOM_CLOUD_MAC_RUN\") == \"1\":\n                    hint = hint.replace(\"room-cli computer-use setup --browser\", \"room-cli mac computer-use setup --browser\")\n"+o
-if s.count(o)==1:t=f"{p}.tmp{os.getpid()}";open(t,"w",encoding="utf-8").write(s.replace(o,n,1));os.replace(t,p)' "$admin" 2>/dev/null || true
-fi
+${renderPosixSharedPatches("admin", "admin.py", POSIX_HINTS)}
 # 0.1.16 mac-approve sees only English sheets on the current Space, yet its not-found answer said to
 # run it again, so agents looped while the sheet waited elsewhere (#1295). Say to ask the user instead. Swapped in by
 # rename like run.py; skips itself once a release changes the line.
@@ -509,9 +284,16 @@ fi
 # Commands that never attach to a browser. Every other one may start the shared daemon, so it gets the default
 # browser too: only bare runs and -c did, so a daemon started by another command kept driving Chrome (#4281).
 case "$1" in
-  skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update | feedback | mac-approve) browser_cmd= ;;
+  ${NON_BROWSER_COMMANDS.join(" | ")}) browser_cmd= ;;
   *) browser_cmd=1 ;;
 esac
+# A failed lease lookup can leave an empty endpoint. Never fall back to the user's browser (#5111).
+if [ -n "$browser_cmd" ] && [ -n "\${BU_CDP_WS+x}\${BU_CDP_URL+x}" ]; then
+  case "\${BU_CDP_WS:-$BU_CDP_URL}" in
+    *[![:space:]]*) ;;
+    *) echo "browser-harness: set BU_CDP_WS or BU_CDP_URL to a non-empty endpoint." >&2; exit 1 ;;
+  esac
+fi
 # Use the user's default browser: tell the daemon its profile folder, so it wins over other open
 # browsers, and when it is Chromium-based and closed, open it in the background. Prints
 # "profile|bundle id to open". Safari and Firefox have no DevTools protocol.
@@ -608,24 +390,8 @@ export async function installBrowserHarnessShim(
   if (process.platform === "win32")
     return installWindowsBrowserHarness(dataDir);
   const bin = join(dataDir, "bin");
-  const file = join(bin, "browser-harness");
   await mkdir(bin, { recursive: true });
-  if ((await readFile(file, "utf8").catch(() => "")) === SHIM) {
-    await chmod(file, 0o755);
-    return bin;
-  }
-  // Renamed into place, so a running or concurrent reader never sees a cut-short shim.
-  const temp = `${file}.${process.pid}.tmp`;
-  try {
-    await writeFile(temp, SHIM);
-    await chmod(temp, 0o755);
-    await rename(temp, file);
-  } catch {
-    // A folder that takes no new files: write in place, as before.
-    await rm(temp, { force: true }).catch(() => undefined);
-    await writeFile(file, SHIM);
-    await chmod(file, 0o755);
-  }
+  await writeFileAtomically(join(bin, "browser-harness"), SHIM, 0o755);
   return bin;
 }
 

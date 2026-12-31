@@ -209,7 +209,12 @@ export async function applyThreadExecutionPatch(
           ? { reasoningLevel: payload.reasoningLevel }
           : {}),
       },
-      { agentSwitch, neverStop, resend: payload.resend === true },
+      {
+        agentSwitch,
+        neverStop,
+        permissionMode: payload.permissionMode,
+        resend: payload.resend === true,
+      },
     );
   }
 

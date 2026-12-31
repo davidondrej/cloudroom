@@ -14,6 +14,8 @@ export const DESKTOP_SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Most Macs on one account, and remote hosts on one Mac. Past these, a new one is refused. */
 export const MACS_PER_ACCOUNT = 100;
 const MACHINES_PER_MAC = 20;
+/** Most link names one Mac or remote host keeps. Past this, its oldest unused one goes. */
+const NAMES_PER_SERVER = 200;
 
 /**
  * Most sessions and codes of each kind one owner keeps (2026-11-07). Sessions last up to a year, so without these one
@@ -98,6 +100,12 @@ export interface ActiveSession {
   macName: string | null;
 }
 
+/** What a readable link opens: a port of a Mac or of its remote host. */
+export interface NamedShare {
+  server: Server;
+  port: string;
+}
+
 interface Cached<T> {
   value: T;
   expires: number;
@@ -105,6 +113,7 @@ interface Cached<T> {
 
 const servers = new Map<string, Cached<Server | null>>();
 const credentials = new Map<string, Cached<Server | null>>();
+const shareNames = new Map<string, Cached<NamedShare | null>>();
 const seenWrites = new Map<string, number>();
 const sessionSeenWrites = new Map<string, number>();
 
@@ -132,7 +141,7 @@ async function cached<T>(
 let drops = 0;
 
 /** Forgets a Mac or host whose row just changed (revoked, signed out, new key). */
-function drop(map: Map<string, Cached<Server | null>>, key: string): void {
+function drop<T>(map: Map<string, Cached<T>>, key: string): void {
   drops += 1;
   map.delete(key);
 }
@@ -596,6 +605,63 @@ export async function markServerSeen(
 /** In an insert by a Mac: only while the key it asked with is still current. A key retired while its request waited
  *  (password reset, #1920) makes nothing. Binds the Mac's ID and key hash. */
 const KEY_CURRENT = "EXISTS (SELECT 1 FROM server WHERE id = ? AND credential_hash = ?)";
+
+/** What a readable link opens now. Null for a name nobody has, or whose port shows another app. */
+export async function shareByName(db: D1Database, name: string, fresh = false): Promise<NamedShare | null> {
+  const share = await cached(
+    shareNames,
+    name,
+    SERVER_CACHE_MS,
+    async () => {
+      const row = await db
+        .prepare(
+          "SELECT server.*, share_name.port AS share_port FROM share_name JOIN server ON server.id = share_name.server_id WHERE share_name.name = ? AND share_name.port IS NOT NULL AND server.kind IS NULL",
+        )
+        .bind(name)
+        .first<ServerRow & { share_port: string }>();
+      return row ? { server: toServer(row)!, port: row.share_port } : null;
+    },
+    fresh,
+  );
+  // A free name can be taken at any moment, so a miss is never kept.
+  if (share === null) shareNames.delete(name);
+  return share;
+}
+
+/** Points the first of `names` that is free, or this host's already, at its port. Null when others have them all. The
+ *  port's last name stops opening it, since another app runs there now. */
+export async function claimShareName(
+  db: D1Database,
+  mac: Server,
+  host: Server,
+  port: string,
+  names: string[],
+): Promise<string | null> {
+  const claimed = "EXISTS (SELECT 1 FROM share_name WHERE name = ? AND server_id = ? AND port = ?)";
+  for (const name of names) {
+    const mine = [name, host.id, port];
+    const [taken, parked] = await db.batch<{ name: string }>([
+      db
+        .prepare(
+          `INSERT INTO share_name (name, server_id, port, created_at) SELECT ?, ?, ?, ? WHERE ${KEY_CURRENT}
+           ON CONFLICT (name) DO UPDATE SET port = excluded.port WHERE share_name.server_id = excluded.server_id`,
+        )
+        .bind(...mine, Date.now(), mac.id, mac.credentialHash),
+      db
+        .prepare(`UPDATE share_name SET port = NULL WHERE server_id = ? AND port = ? AND name <> ? AND ${claimed} RETURNING name`)
+        .bind(host.id, port, name, ...mine),
+      db
+        .prepare(
+          `DELETE FROM share_name WHERE name IN (SELECT name FROM share_name WHERE server_id = ? AND name <> ? ORDER BY port IS NULL, created_at DESC LIMIT -1 OFFSET ?) AND ${claimed}`,
+        )
+        .bind(host.id, name, NAMES_PER_SERVER - 1, ...mine),
+    ]);
+    if (taken!.meta.changes !== 1) continue;
+    for (const changed of [name, ...parked!.results.map((row) => row.name)]) drop(shareNames, changed);
+    return name;
+  }
+  return null;
+}
 
 export async function createShareCode(
   db: D1Database,

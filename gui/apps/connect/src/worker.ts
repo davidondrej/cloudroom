@@ -1,3 +1,4 @@
+import { MAX_SHARE_NAMES, isShareName } from "@cloudroom/domain/share-name";
 import { serveWithCache } from "./cache.js";
 import { OFFLINE_HEADER, messagePage, offlinePage, phoneSignInPage, reconnectingPage } from "./pages.js";
 import {
@@ -31,6 +32,7 @@ import {
   beginRevokeAllSessions,
   beginRevokeMacSessions,
   beginRevokeSession,
+  claimShareName,
   sessionByToken,
   completeRevokeSessions,
   createAppCode,
@@ -69,6 +71,7 @@ import {
   sessionLookup,
   sessionWithServerLookup,
   setServerName,
+  shareByName,
   sha256Hex,
   tunnelKey,
   type Server,
@@ -1054,6 +1057,7 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     }
     if (url.pathname === "/api/machines") return addMachine(request, env, server);
     if (url.pathname === "/api/machines/revoke") return removeMachine(request, env, server);
+    if (url.pathname === "/api/share-names") return nameShare(request, env, server);
     if (url.pathname === "/api/phone-sessions/revoke") {
       return signOutPhones(env, server.userId);
     }
@@ -1071,6 +1075,75 @@ function sessionToken(request: Request): string | null {
 
 function serverOrigin(server: Server, target: string | null, env: Env): string {
   return `https://${server.handle}${target === null ? "" : `--${target}`}.${env.BASE_DOMAIN}`;
+}
+
+const nameOrigin = (name: string, env: Env) => `https://${name}.${env.BASE_DOMAIN}`;
+
+/** Gives a shared port of a Mac, or of its remote host, a readable link. */
+async function nameShare(request: Request, env: Env, mac: Server): Promise<Response> {
+  const { port, machine, names } = await readJson(request);
+  if (
+    !PORT.test(String(port)) || Number(port) > 65535 ||
+    !Array.isArray(names) || names.length === 0 || names.length > MAX_SHARE_NAMES || !names.every(isShareName)
+  ) {
+    return json({ error: "Invalid name." }, 400);
+  }
+  const host =
+    machine === undefined ? mac
+    : typeof machine === "string" && HANDLE.test(machine) ? await serverByHandle(env.DB, machine, true)
+    : null;
+  if (!host || (host.id !== mac.id && host.ownerServerId !== mac.id)) return json({ error: "Unknown host." }, 404);
+  return json({ name: await claimShareName(env.DB, mac, host, String(port), names) });
+}
+
+/**
+ * A readable link, `<name>.cloudroom.run`: past the sign-in, the same as its port's own address. Anyone can guess a name,
+ * so until a visitor signs in to its account, every name answers the same, taken or not, and never tells its Mac's
+ * address: with that, one link seen on a screen would match all of a person's others.
+ */
+async function namedShare(request: Request, url: URL, env: Env, ctx: ExecutionContext, name: string, trace: Trace): Promise<Response> {
+  if (url.pathname === "/__pair") {
+    const share = await shareByName(env.DB, name, true);
+    const token = share && (await redeemShareCode(env.DB, url.searchParams.get("code") ?? "", share.server, share.port));
+    if (!token) return messagePage("Link expired", "Open the link again.", 400);
+    return redirect(returnUrl(nameOrigin(name, env), url.searchParams.get("return")), sessionCookie(token));
+  }
+  if (url.pathname.startsWith("/__")) return text("Not found\n", 404);
+  const token = sessionToken(request);
+  trace.stage = "session lookup";
+  const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
+  if (lookup.status === "active") {
+    const { serverId, target } = lookup.session;
+    // Read again before asking for a new sign-in: the name may have just moved to the port this sign-in is for.
+    for (const fresh of [false, true]) {
+      const share = await shareByName(env.DB, name, fresh);
+      if (share?.server.id !== serverId || share.port !== target) continue;
+      trace.stage = "mac";
+      // The Mac knows the port only by its own address, and lets the app accept requests that come from there.
+      const own = request.headers.get("origin") === nameOrigin(name, env) ? withOrigin(request, serverOrigin(share.server, target, env)) : request;
+      return forward(own, env, ctx, share.server, target);
+    }
+  }
+  let denied = text("Sign in required\n", 401);
+  if (request.method === "GET" && wantsHtml(request)) {
+    const next = new URL(`https://${APP_HANDLE}.${env.BASE_DOMAIN}/__share`);
+    next.searchParams.set("name", name);
+    next.searchParams.set("return", url.pathname + url.search);
+    denied = redirect(next.toString());
+  }
+  return lookup.status === "revoked" ? withRevokedSession(denied) : denied;
+}
+
+/** The one-time ticket for a readable link, only for the account that has the name. */
+async function nameTicket(env: Env, name: string, userId: string, url: URL, token: string): Promise<Response | null> {
+  const share = isShareName(name) ? await shareByName(env.DB, name, true) : null;
+  if (!share || share.server.userId !== userId) return null;
+  const code = await createShareCode(env.DB, share.server.id, share.port, userId, token);
+  if (code === null) return text("Sign in required\n", 401);
+  const next = new URL(`${nameOrigin(name, env)}/__pair`);
+  next.searchParams.set("code", code);
+  next.searchParams.set("return", url.searchParams.get("return") ?? "/");
+  return redirect(next.toString());
 }
 
 /** Sends a phone to the app to get a one-time ticket for a shared port, on the Mac or one of its remote hosts. */
@@ -1643,8 +1716,9 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   const picked = lookup.status === "active" && session?.userId && session.target === null ? lookup.server : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
-    if (url.pathname === "/__share" && HANDLE.test(mac)) {
-      if (url.searchParams.get("signin") !== "1") {
+    const named = isShareName(url.searchParams.get("name"));
+    if (url.pathname === "/__share" && (named || HANDLE.test(mac))) {
+      if (!named && url.searchParams.get("signin") !== "1") {
         const hop = redirect(`https://${mac}.${env.BASE_DOMAIN}/__share${url.search}`);
         return sessionRevoked ? withRevokedSession(hop) : hop;
       }
@@ -1680,10 +1754,13 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   // Sign out in the app: ends this phone's session only.
   if (request.method === "POST" && url.pathname === "/__signout") return signOutHere(request, url, env, session.userId, session);
   if (url.pathname === "/__share") {
-    const handle = url.searchParams.get("mac") ?? "";
+    const name = url.searchParams.get("name");
+    const ticket = name === null ? null : await nameTicket(env, name, session.userId, url, token);
+    if (ticket) return ticket;
+    const handle = name === null ? (url.searchParams.get("mac") ?? "") : "";
     const mac = HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
     if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps || mac.cloud) {
-      // Unknown and other accounts' handles get the same page, so it never confirms a handle exists (#1679).
+      // Unknown and other accounts' handles and names get the same page, so it never confirms one exists (#1679).
       // Signing out of the website keeps this relay session, so a private window is the way in.
       if (mac?.userId === session.userId || !wantsHtml(request)) return text("Not found\n", 404);
       return messagePage(
@@ -1746,6 +1823,8 @@ function route(request: Request, env: Env, ctx: ExecutionContext, trace: Trace):
   const guard = (response: Response) => guardFromOtherAddresses(request, response);
   if (host === env.BASE_DOMAIN) return apex(request, url, env, ctx).then(guard);
   if (host === `${APP_HANDLE}.${env.BASE_DOMAIN}`) return phoneApp(request, url, env, ctx).then(guard);
+  const label = host.endsWith(`.${env.BASE_DOMAIN}`) ? host.slice(0, -env.BASE_DOMAIN.length - 1) : "";
+  if (isShareName(label)) return namedShare(request, url, env, ctx, label, trace);
   const parsed = parseVisitorHost(host, env.BASE_DOMAIN);
   if (!parsed) return Promise.resolve(text("Not found\n", 404));
   const response = visitor(request, url, env, ctx, parsed, trace);

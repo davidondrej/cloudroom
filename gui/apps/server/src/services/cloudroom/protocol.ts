@@ -370,14 +370,19 @@ export function assertCloudSwitchModel(harness: string, model: string): asserts 
   assertCloudPiModel(harness, model);
 }
 
+/** Whether a model runs on the user's own computer or network: a known local server, or one their Pi setup points there. */
+export function isLocalModel(model: string): boolean {
+  // Most agents name one `ollama/<id>`, Hermes `ollama:<id>`.
+  if (isLocalProviderId(model)) return true;
+  const slash = model.indexOf("/");
+  if (slash <= 0) return false;
+  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  return createPiLocalModelChecker(join(piHome, "models.json"))(model.slice(0, slash), model.slice(slash + 1));
+}
+
 export function assertCloudPiModel(harness: CloudProvider, model: string): void {
   if (!isPi(harness)) return;
-  const slash = model.indexOf("/");
-  if (slash <= 0) return;
-  const provider = model.slice(0, slash);
-  const modelId = model.slice(slash + 1);
-  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
-  if (isLocalProviderId(provider) || createPiLocalModelChecker(join(piHome, "models.json"))(provider, modelId)) {
+  if (isLocalModel(model)) {
     throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
   }
 }
@@ -757,7 +762,8 @@ export async function waitQuietSession(db: DbQueryConnection, client: CloudroomC
     signal.throwIfAborted();
     const session = await client.session(saved.sessionId!, signal);
     const caughtUp = (binding(db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
-    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => c.command !== "model");
+    // A model pick or this app's own title job needs no agent.
+    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => !["model", "title"].includes(c.command));
     if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
     if (caughtUp) return session;
     const remaining = deadline - Date.now();

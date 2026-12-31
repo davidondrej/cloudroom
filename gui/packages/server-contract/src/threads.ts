@@ -568,6 +568,8 @@ export const updateThreadRequestSchema = z
     visibility: threadVisibilitySchema.optional(),
     /** After a harness switch, the new agent continues right away. */
     resend: flag.optional(),
+    /** The user's click gives an agent that only runs with full access just that, on a thread with less. */
+    permissionMode: z.literal("full").optional(),
     /** Opts in from the limit card, or swaps models in the bridge popover. */
     neverStop: neverStopSwitchInputSchema.optional(),
   })

@@ -13,6 +13,7 @@ const MISSING_CODE =
 const isMissingCode = (message: string) =>
   MISSING_CODE.test(message) || MISMATCHED_CODE.test(message);
 const CHUNK_RELOAD_KEY = "cloudroom:chunk-reload";
+const AUTO_RELOAD_DELAY_MS = 600;
 
 // On a mismatch the phone's service worker (public/sw.js) would serve the same saved module again on every load, so
 // its saved code goes first: the app's files, plugin bundles and saved page. Not saved answers or the Mac marker.
@@ -58,7 +59,7 @@ export function reloadForMissingCode(message = ""): void {
   } catch {
     return; // No storage (private mode): no limit, so no auto-reload.
   }
-  reloadFresh(message);
+  window.setTimeout(() => reloadFresh(message), AUTO_RELOAD_DELAY_MS);
 }
 
 interface AppErrorBoundaryProps {
@@ -95,7 +96,10 @@ export class AppErrorBoundary extends Component<
     }
     if (isMissingCode(error.message)) {
       return (
-        <div className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
+        <div
+          data-app-error-boundary="true"
+          className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground"
+        >
           <div className="w-full max-w-md rounded-lg border border-border bg-card p-6">
             <h1 className="text-base font-medium">
               Couldn&apos;t load this screen
@@ -136,7 +140,10 @@ export class AppErrorBoundary extends Component<
         )
       : crashFixPrompt(error.message);
     return (
-      <div className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
+      <div
+        data-app-error-boundary="true"
+        className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground"
+      >
         <div className="w-full max-w-md rounded-lg border border-border bg-card p-6">
           <h1 className="text-base font-medium">
             Cloudroom hit an error and stopped

@@ -851,10 +851,11 @@ impl Adapter for Protocol {
                 if !text.is_empty() {
                     s.last_text = text;
                 }
-                self.error = (v["message"]["stopReason"] == "error")
-                    .then(|| v["message"]["errorMessage"].as_str())
-                    .flatten()
-                    .map(str::to_owned);
+                self.error = match v["message"]["stopReason"].as_str() {
+                    Some("error") => v["message"]["errorMessage"].as_str().map(str::to_owned),
+                    Some("length") => Some("The model hit its output token limit.".into()),
+                    _ => None,
+                };
                 if v["message"]["stopReason"] == "error"
                     && v["message"]["errorMessage"]
                         .as_str()

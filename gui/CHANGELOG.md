@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 231
+
+See your subagents work in chat (2026-12-31)
+
+### Changes
+
+- One line under the last message shows which subagents are still working, and a click opens each one.
+- New threads, loops, and model pickers move to the newest version of your model by themselves.
+- If a new agent can't answer your first message, Cloudroom Agent on DeepSeek takes over in the same chat.
+- App updates download only what changed, and show the percentage, the speed, and what's left.
+- Every slide of your 2026 Wrapped has a new look, and you can copy or share each one.
+- Turn off a paused loop right from its card, and Resume tells you if it worked.
+- Your localhost site shows the agent's changes by itself in the app's browser, and your tabs open again after a restart.
+- Security fixes.
+
 ## 230
 
 Draw and comment on your site (2026-12-31)

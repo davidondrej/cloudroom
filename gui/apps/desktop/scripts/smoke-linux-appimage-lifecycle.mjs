@@ -611,6 +611,40 @@ async function smokeLinuxAppImageLifecycle() {
       retryErrors: false,
     });
 
+    await waitFor({
+      describe: "the packaged desktop window to mount the real UI",
+      predicate: async () => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          await Promise.race([childClosed, sleep(outputFlushTimeoutMs)]);
+          throw new Error(
+            `AppImage exited before the UI mounted: code=${String(
+              child.exitCode,
+            )} signal=${String(child.signalCode)}.\n${formatProcessOutput({
+              stdout,
+              stderr,
+            })}`,
+          );
+        }
+        const desktopLog = await readFile(
+          join(dataDir, "logs", "desktop.log"),
+          "utf8",
+        ).catch(() => "");
+        const combined = `${desktopLog}\n${stderr.join("")}`;
+        if (combined.includes("[desktop] local window rendered error boundary")) {
+          throw new Error(
+            `Packaged UI rendered AppErrorBoundary during startup.\n${desktopLog}\n${formatProcessOutput({ stdout, stderr })}`,
+          );
+        }
+        if (combined.includes("[desktop] local window failed to load after")) {
+          throw new Error(
+            `Packaged UI failed to load after retries.\n${desktopLog}\n${formatProcessOutput({ stdout, stderr })}`,
+          );
+        }
+        return combined.includes("[desktop] local window ready");
+      },
+      retryErrors: false,
+    });
+
     const guiProcess = await readProcess(child.pid);
     const runtimeProcess = await readProcess(runtime.pid);
     if (guiProcess === null || runtimeProcess === null) {

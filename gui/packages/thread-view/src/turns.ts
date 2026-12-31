@@ -823,6 +823,28 @@ function dropErrorEchoes(
   return drop(rows);
 }
 
+/** A failed first message shows only the row saying who took over, not the failed agent's own rows. */
+function hideFirstFailures(rows: TimelineRow[]): TimelineRow[] {
+  const shown: TimelineRow[] = [];
+  // Where the answer to the user's last message starts. Unset: an older page holds that message.
+  let answer: number | undefined;
+  for (const row of rows) {
+    if (
+      answer !== undefined &&
+      row.kind === "system" &&
+      row.systemKind === "operation" &&
+      row.operationKind !== "parent-change" &&
+      row.firstFailure
+    ) {
+      const failed = shown.splice(answer);
+      shown.push(...failed.filter((r) => r.kind === "system" && r.status === "completed"));
+    }
+    shown.push(row);
+    if (row.kind === "conversation" && row.role === "user") answer = shown.length;
+  }
+  return shown;
+}
+
 function markPlanLimitSwitches(
   rows: TimelineRow[],
   events: readonly ThreadEventWithMeta[],
@@ -900,7 +922,7 @@ function markPlanLimitSwitches(
     const neverStop = neverStopBridgeSchema.safeParse(
       event.metadata?.neverStop,
     ).data;
-    if (neverStop?.kind === "return") continue;
+    if (neverStop?.kind === "return" || neverStop?.firstFailure) continue;
     let before: TimelineRow | undefined;
     for (const r of flat) {
       if (r.sourceSeqEnd >= meta.seq) continue;
@@ -1342,5 +1364,7 @@ export function assembleTimelineRows(
   }
 
   const converted = convertPlanLimitReplies(ordered);
-  return markPlanLimitSwitches(converted, args.events, args.preserveTurns);
+  return hideFirstFailures(
+    markPlanLimitSwitches(converted, args.events, args.preserveTurns),
+  );
 }

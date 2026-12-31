@@ -1771,6 +1771,11 @@ export function ModelReasoningPicker({
                             (Boolean(activeModelSwitchDisabledReason) &&
                               !isSelected);
                           const newUntil = modelNewUntil(option);
+                          const badge = option.value === FLASH_1214
+                            ? "BEST"
+                            : newUntil !== null && badgeNow < newUntil
+                              ? "NEW"
+                              : null;
                           return (
                             <Fragment key={option.value}>
                               <MenuRowButton
@@ -1785,7 +1790,7 @@ export function ModelReasoningPicker({
                                 emphasizeLabel={cloudroom}
                                 qualifier={option.routeProviderId}
                                 parameterCount={uncensored ? undefined : option.parameterCount}
-                                isNew={newUntil !== null && badgeNow < newUntil}
+                                badge={badge}
                                 modelInfo={
                                   cloudroom && option.modelInfo?.zeroDataRetention !== false
                                     ? undefined
@@ -2020,7 +2025,7 @@ function MenuRowButton({
   label,
   lab,
   emphasizeLabel = false,
-  isNew = false,
+  badge,
   qualifier,
   parameterCount,
   modelInfo,
@@ -2038,7 +2043,7 @@ function MenuRowButton({
   /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
   lab?: string;
   emphasizeLabel?: boolean;
-  isNew?: boolean;
+  badge: "BEST" | "NEW" | null;
   qualifier?: string;
   parameterCount?: string;
   modelInfo?: ModelInfo;
@@ -2125,7 +2130,7 @@ function MenuRowButton({
               {lab}
             </span>
           ) : null}
-          {tag && !(isNew && isCompactViewport) ? (
+          {tag && !(badge && isCompactViewport) ? (
             // A box of its own, so Streamer mode doesn't read the name and the tag as one word.
             <span className="ml-1.5 inline-block text-subtle-foreground">{tag}</span>
           ) : null}
@@ -2135,9 +2140,16 @@ function MenuRowButton({
             <span className="ml-1.5 inline-block text-subtle-foreground">{qualifier}</span>
           ) : null}
         </span>
-        {isNew ? (
-          <span className="shrink-0 rounded bg-success/15 px-1.5 text-[9px] font-bold leading-[15px] tracking-wide text-success">
-            NEW
+        {badge ? (
+          <span
+            className={cn(
+              "shrink-0 rounded px-1.5 text-[9px] font-bold leading-[15px] tracking-wide",
+              badge === "BEST"
+                ? "bg-[#4e9eff]/17 text-blue-700 dark:text-[#80bcff]"
+                : "bg-success/15 text-success",
+            )}
+          >
+            {badge}
           </span>
         ) : null}
       </span>

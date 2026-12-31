@@ -107,6 +107,8 @@ class DesktopAutoUpdaterAdapterStub implements DesktopAutoUpdaterAdapter {
     }
   }
 
+  onDownloadProgress(): void {}
+
   onError(handler: DesktopAutoUpdateErrorHandler): void {
     this.errorHandlers.add(handler);
   }

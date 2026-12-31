@@ -427,7 +427,7 @@ export async function retryFailedTurn(
   args: RetryFailedTurnArgs,
 ): Promise<RetryTurnResponse> {
   const { request, thread } = args;
-  if (request.reason === "Rate limited" && isNeverStopInFlight(thread.id)) {
+  if (isNeverStopInFlight(thread.id)) {
     throw new ApiError(
       409,
       "never_stop_bridging",

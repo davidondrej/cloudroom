@@ -66,6 +66,7 @@ function helpText(): string {
     "  room-cli connect phone               Show how to set up Cloudroom on your phone",
     "  room-cli connect sign-out-phones     Sign out every phone and browser",
     "  room-cli connect expose <port> [--host <name-or-id>]    Share a port from the thread's host",
+    "      [--name <words-with-dashes>]                        Pick the link's name yourself, like todo-list-app",
     "  room-cli connect unexpose <port> [--host <name-or-id>]  Stop sharing a port on that host",
     "  room-cli connect shares [--host <name-or-id>]           List shares for the thread's host",
     "",
@@ -138,7 +139,7 @@ export function registerConnectCli(args: {
       {
         name: "expose",
         summary: "Share an HTTP port from an enrolled host",
-        usage: "room-cli connect expose <port> [--host <name-or-id>] [--json]",
+        usage: "room-cli connect expose <port> [--name <words-with-dashes>] [--host <name-or-id>] [--json]",
       },
       {
         name: "unexpose",
@@ -193,11 +194,11 @@ export function registerConnectCli(args: {
             return {
               exitCode: 1,
               stderr:
-                "Usage: room-cli connect expose <port> [--host <name-or-id>] [--json]\n",
+                "Usage: room-cli connect expose <port> [--name <words-with-dashes>] [--host <name-or-id>] [--json]\n",
             };
           }
           const parsed = parseFlags(argv.slice(2));
-          validateFlags(parsed, { boolean: ["json"], value: ["host"] });
+          validateFlags(parsed, { boolean: ["json"], value: ["host", "name"] });
           const current = status();
           if (!current.enabled) {
             return {
@@ -215,6 +216,7 @@ export function registerConnectCli(args: {
           const listing = await tunnel.expose(
             parseSharePort(portArg),
             targetHost,
+            stringFlag(parsed, "name")?.trim().toLowerCase(),
           );
           if (parsed.flags.has("json")) {
             return { exitCode: 0, stdout: asJson(listing) };

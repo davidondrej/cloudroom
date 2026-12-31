@@ -131,12 +131,13 @@ export function resolveBrowserAddressInput(rawInput: string): string | null {
   return `https://www.google.com/search?q=${encodeURIComponent(typed)}`;
 }
 
+/** Plain HTTP is only a risk when the page comes over a network, so not on localhost. */
 export function getBrowserUrlSecurity(
   url: string,
 ): "none" | "secure" | "insecure" {
   const protocol = parseUrl(url)?.protocol;
   if (protocol === "https:") return "secure";
-  return protocol === "http:" ? "insecure" : "none";
+  return protocol === "http:" && !isLocalOnlyUrl(url) ? "insecure" : "none";
 }
 
 export const getBrowserUrlHost = (url: string): string =>

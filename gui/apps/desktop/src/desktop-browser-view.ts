@@ -19,6 +19,7 @@ import {
   type WebPreferences,
 } from "electron";
 import {
+  ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH,
   ROOM_DESKTOP_BROWSER_MAX_TITLE_LENGTH,
   ROOM_DESKTOP_BROWSER_MAX_URL_LENGTH,
   clampRoomDesktopBrowserViewBounds,
@@ -48,6 +49,7 @@ import { SAVED_BROWSER_PROFILE_PREFIX } from "@cloudroom/host-daemon-contract";
 import type { DesktopBrowserShortcut } from "./desktop-browser-shortcuts.js";
 import {
   PAGE_TOOLS_EVENT_CHANNEL,
+  PAGE_TOOLS_REFRESH_CHANNEL,
   PAGE_TOOLS_STATE_CHANNEL,
   ROOM_DESKTOP_BROWSER_FIND_RESULT_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_TAB_CHANNEL,
@@ -60,6 +62,7 @@ import {
 import {
   evaluatePopupRate,
   isAllowedBrowserUrl,
+  isLoopbackHostname,
 } from "./desktop-browser-policy.js";
 
 const POPUP_RATE_WINDOW_MS = 10_000;
@@ -96,15 +99,6 @@ function clampPopupDimension(
     return fallback;
   }
   return Math.min(max, Math.max(min, Math.round(value)));
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return (
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname === "[::1]" ||
-    /^127(?:\.\d{1,3}){3}$/.test(hostname)
-  );
 }
 
 function isAllowedPopupNavigationUrl(url: string): boolean {
@@ -329,6 +323,7 @@ export interface DesktopBrowserViewManager {
   goBack(args: HostScopedTabArgs): void;
   goForward(args: HostScopedTabArgs): void;
   reload(args: HostScopedTabArgs): void;
+  refreshIfChanged(args: HostScopedTabArgs): void;
   stop(args: HostScopedTabArgs): void;
   setBounds(
     args: HostScopedRequestArgs<RoomDesktopBrowserSetBoundsRequest>,
@@ -729,12 +724,24 @@ export function createDesktopBrowserViewManager(
   }
 
   /** A tab that went to another site keeps the bar off it until the app says so. */
-  function sendPageTools({ pageTools, webContents }: BrowserViewEntry): void {
+  function sendPageTools({
+    pageTools,
+    visible,
+    webContents,
+  }: BrowserViewEntry): void {
     const isItsSite = pageTools?.origin === webOrigin(webContents.getURL());
     webContents.send(
       PAGE_TOOLS_STATE_CHANNEL,
       pageTools && isItsSite ? pageTools.state : null,
+      visible,
     );
+  }
+
+  function loadAgain({ webContents }: BrowserViewEntry): void {
+    // A normal reload guesses how long a file stays fresh. While you build a site, that shows old CSS.
+    if (isLoopbackHostname(URL.parse(webContents.getURL())?.hostname ?? ""))
+      webContents.reloadIgnoringCache();
+    else webContents.reload();
   }
 
   function wirePageTools(
@@ -746,6 +753,7 @@ export function createDesktopBrowserViewManager(
     webContents.on("dom-ready", () => {
       if (entry.pageTools !== null) sendPageTools(entry);
     });
+    webContents.ipc.on(PAGE_TOOLS_REFRESH_CHANNEL, () => loadAgain(entry));
     webContents.ipc.handle(
       PAGE_TOOLS_EVENT_CHANNEL,
       async ({ senderFrame }, payload: unknown) => {
@@ -765,6 +773,9 @@ export function createDesktopBrowserViewManager(
           const image = await webContents.capturePage();
           if (image.isEmpty()) return;
           picture = jpegDataUrl(image, STILL_JPEG_QUALITY);
+          // A page full of photos on a 5K screen.
+          if (picture.length > ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH)
+            picture = jpegDataUrl(image, RESIZE_SNAPSHOT_JPEG_QUALITY);
         }
         send(hostWindow, ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL, {
           tabId,
@@ -1064,6 +1075,8 @@ export function createDesktopBrowserViewManager(
         ...hardenedWebPreferences(tabPartition),
         ...(pageToolsPreloadPath ? { preload: pageToolsPreloadPath } : {}),
         backgroundThrottling: args.profile.kind === "personal",
+        // A page that loads again by itself must not take the keyboard from the message box.
+        focusOnNavigation: false,
       },
     });
     const entry: BrowserViewEntry = {
@@ -1294,6 +1307,16 @@ export function createDesktopBrowserViewManager(
     }, 0);
   }
 
+  /** The user goes somewhere: a stopped page gets a new try, and the page gets the keyboard. */
+  function prepareUserLoad(
+    entry: BrowserViewEntry,
+    hostWindow: DesktopBrowserHostWindow,
+  ): void {
+    resetEntryRendererRecovery(entry);
+    applyEntryVisibility(entry, hostWindow);
+    if (entry.visible) focusEntryWithoutNotifying(entry);
+  }
+
   function setEntryVisibility(
     {
       hostWindow,
@@ -1307,6 +1330,7 @@ export function createDesktopBrowserViewManager(
       const wasVisible = entry.visible;
       if (request.visible) entry.hiddenSweeps = 0;
       entry.visible = request.visible;
+      if (entry.pageTools && wasVisible !== entry.visible) sendPageTools(entry);
       applyEntryVisibility(entry, hostWindow);
       scheduleEntryRendererRecovery(entry, hostWindow, request.tabId);
       if (
@@ -1484,16 +1508,14 @@ export function createDesktopBrowserViewManager(
     },
     navigate({ hostWindow, request }) {
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
-        resetEntryRendererRecovery(entry);
-        applyEntryVisibility(entry, hostWindow);
+        prepareUserLoad(entry, hostWindow);
         loadIfNeeded(entry, request.url);
       });
     },
     goBack({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
         if (entry.webContents.navigationHistory.canGoBack()) {
-          resetEntryRendererRecovery(entry);
-          applyEntryVisibility(entry, hostWindow);
+          prepareUserLoad(entry, hostWindow);
           entry.webContents.navigationHistory.goBack();
         }
       });
@@ -1501,18 +1523,33 @@ export function createDesktopBrowserViewManager(
     goForward({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
         if (entry.webContents.navigationHistory.canGoForward()) {
-          resetEntryRendererRecovery(entry);
-          applyEntryVisibility(entry, hostWindow);
+          prepareUserLoad(entry, hostWindow);
           entry.webContents.navigationHistory.goForward();
         }
       });
     },
     reload({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
-        resetEntryRendererRecovery(entry);
-        entry.webContents.reload();
-        applyEntryVisibility(entry, hostWindow);
+        prepareUserLoad(entry, hostWindow);
+        loadAgain(entry);
       });
+    },
+    refreshIfChanged({ hostWindow, tabId }) {
+      const entry = entries.get(browserViewKey(hostWindow, tabId));
+      if (!entry || entry.webContents.isDestroyed()) return;
+      const { webContents, lastErrorText, rendererRecoveryState } = entry;
+      if (lastErrorText === null) webContents.send(PAGE_TOOLS_REFRESH_CHANNEL);
+      else if (rendererRecoveryState === "healthy") {
+        // Nothing answered there. Once something does, it shows.
+        const url = webContents.getURL();
+        webContents.session.fetch(url).then(
+          () => {
+            if (!webContents.isDestroyed() && webContents.getURL() === url)
+              loadAgain(entry);
+          },
+          () => undefined,
+        );
+      }
     },
     stop({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {

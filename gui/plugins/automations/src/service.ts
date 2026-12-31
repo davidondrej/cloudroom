@@ -2,6 +2,7 @@ import { personalProjectAllowsEnvironment } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
+  AUTOMATION_MAX_CONSECUTIVE_FAILURES,
   closeAutomationRun,
   countWaitingWakes,
   createAutomation,
@@ -129,10 +130,11 @@ export interface AutomationService {
     wake?: boolean;
   }): Promise<{ ok: true }>;
   pause(input: { projectId: string; automationId: string }): AutomationResponse;
+  /** A loop its failures or a sign-in paused runs at once. Rejects with why when it failed again within 10 seconds. */
   resume(input: {
     projectId: string;
     automationId: string;
-  }): AutomationResponse;
+  }): Promise<AutomationResponse>;
   run(input: RunAutomationInput): Promise<AutomationRunRpcResponse>;
   /** Runs a batch of webhook events. True once a run has taken them; false while it must wait or try again. */
   runWebhook(input: {
@@ -168,6 +170,7 @@ const MIN_LOCAL_NEXT_MS = 60_000;
 const MAX_LOCAL_PACING_MS = 30 * 24 * 60 * 60_000;
 const MIN_LOCAL_BACKOFF_MAX_MS = 15 * 60_000;
 const LOCAL_BACKOFF_AFTER = 3;
+const RESUME_WAIT_MS = 10_000;
 
 function validateLoopControls(
   trigger: ResolvedCreateAutomationInput["trigger"],
@@ -1220,9 +1223,13 @@ export function createAutomationService(args: {
       return withMyTimeMark(db, toAutomationResponse(updated));
     },
 
-    resume(input) {
+    async resume(input) {
       const current = requireProjectAutomation(db, input);
       const canonical = requireCanonicalAutomationForWrite(current, "resume");
+      // One try per agent, now: a failure pauses it again at once, not after three more.
+      const failing = current.pauseReason === "failures" || current.pauseReason === "sign_in";
+      const agents = (canonical.execution.mode === "agent" && canonical.execution.agents?.length) || 1;
+      const runsNow = failing && canonical.trigger.triggerType !== "webhook";
       const { trigger } = canonical;
       const now = Date.now();
       validateTrigger(trigger, now);
@@ -1242,16 +1249,24 @@ export function createAutomationService(args: {
         projectId: input.projectId,
         automationId: current.id,
         enabled: true,
-        nextRunAt: computeNextRunAt(trigger, now),
+        nextRunAt: runsNow ? now : computeNextRunAt(trigger, now),
         pauseReason: null,
         pauseMeta: null,
         retryAt: null,
         lastError: null,
-        resetConsecutiveFailures: true,
+        consecutiveFailures: failing ? Math.max(0, AUTOMATION_MAX_CONSECUTIVE_FAILURES - agents) : 0,
       });
       if (!updated) throw new Error("Loop not found");
       onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
+      for (const end = Date.now() + RESUME_WAIT_MS; runsNow && Date.now() < end; ) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const row = db.open ? getAutomation(db, current.id) : null;
+        if (row?.pauseReason === "failures" || row?.pauseReason === "sign_in")
+          throw new Error(`“${row.name}” failed again and stays paused: ${row.lastError}`);
+        // Its run ended well, or the loop changed meanwhile.
+        if (!row?.enabled || row.consecutiveFailures === 0) break;
+      }
       return withMyTimeMark(db, toAutomationResponse(updated));
     },
 

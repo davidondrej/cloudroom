@@ -55,7 +55,7 @@ import { PERSONAL_PROJECT_ID } from "./lib/format-schedule";
 import { loopsChanged, PausedLoopsLabel, useCloudLoginFixed, usePlanLoopsChanged } from "./paused-notice";
 import { ScanCard } from "./scan-card";
 import { MY_TIME } from "./src/limits.js";
-import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
+import { buildFixLoopPrompt, failurePause, fixTitle } from "./lib/paused.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
   newCopySettings,
@@ -414,9 +414,11 @@ function useMutations() {
     | "automations_delete";
   const call = useCallback(
     async (method: MutationMethod, route: DetailRoute) => {
-      const result = await rpc.call(method, route);
-      if (method !== "automations_run") loopsChanged();
-      return result;
+      try {
+        return await rpc.call(method, route);
+      } finally {
+        if (method !== "automations_run") loopsChanged();
+      }
     },
     [rpc],
   );
@@ -745,7 +747,7 @@ function OverviewView({
           projectId,
           executionTarget: "local",
           environment: { type: "project-default" },
-          title: `Fix: ${target.name}`,
+          title: fixTitle(target.name),
           prompt: buildFixLoopPrompt(target),
         })
         .then(
@@ -770,7 +772,7 @@ function OverviewView({
       try {
         await mutations[method](route);
       } catch (rpcError: unknown) {
-        toast.error(`Failed to ${method} loop: ${errorText(rpcError)}`);
+        toast.error(enabled ? errorText(rpcError) : `Failed to pause loop: ${errorText(rpcError)}`);
       }
     },
     [mutations],
@@ -998,7 +1000,7 @@ function LocalLoopDialog({
           );
       },
       (rpcError: unknown) =>
-        toast.error(`Failed to ${method} loop: ${errorText(rpcError)}`),
+        toast.error(method === "resume" ? errorText(rpcError) : `Failed to ${method} loop: ${errorText(rpcError)}`),
     );
 
   const save = async (changes: LoopDialogChanges) => {
@@ -1142,7 +1144,7 @@ function LocalLoopDialog({
         }}
         priority={priority}
         onPriorityChange={onPriorityChange}
-        onEnabledChange={(enabled) => void runAction(enabled ? "resume" : "pause")}
+        onEnabledChange={async (enabled) => void (await runAction(enabled ? "resume" : "pause"))}
         onRun={() => void runAction("run")}
         {...(loop.paused
           ? {

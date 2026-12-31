@@ -180,6 +180,18 @@ it("judges a slow command by its own turn's words, never by older ones", async (
   expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "python main.py", said: "Training the classifier." }]]);
 });
 
+it("skips GPU offers on shared-sandbox threads whose Core runs under the parent thread", async () => {
+  const { threadId, turn, run, asked, sandboxes } = await slowThread();
+  app.db.update(cloudroomThreads).set({ coreUrl: "sandbox:thr_parent" }).where(eq(cloudroomThreads.threadId, threadId)).run();
+  turn();
+  const job = run("blender -b film.blend -a");
+  const gpuSpy = vi.spyOn(sandboxes, "gpu");
+  expect(await gpuOffer(app.deps, job)).toBeNull();
+  expect(asked).not.toHaveBeenCalled();
+  await expect(acceptGpuOffer(app.deps, job)).rejects.toThrow("This GPU offer is no longer available.");
+  expect(gpuSpy).not.toHaveBeenCalled();
+});
+
 it("offers a GPU for inference in the sandbox but skips the same job on the user's computer", async () => {
   const { turn, run, end, asked } = await slowThread();
   turn();

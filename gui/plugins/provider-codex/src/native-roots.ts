@@ -30,7 +30,6 @@ export interface ResolveCodexNativeRootsArgs {
   env: Readonly<Record<string, string | undefined>>;
 }
 
-const MANIFEST_SEGMENTS = [".codex-plugin", "plugin.json"] as const;
 const PLUGIN_SECTION_RE =
   /^\s*\[plugins\.(?:"((?:\\.|[^"\\])*)"|([^\]\s]+))\]\s*(?:#.*)?$/u;
 const ANY_SECTION_RE = /^\s*\[/u;
@@ -95,11 +94,22 @@ async function listSortedSubdirs(dirPath: string): Promise<string[]> {
   }
 }
 
+async function findManifestPath(pluginRoot: string): Promise<string | null> {
+  for (const dir of [".codex-plugin", ".claude-plugin"]) {
+    const file = path.join(pluginRoot, dir, "plugin.json");
+    try {
+      return (await fs.lstat(file)).isFile() ? file : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+  }
+  return null;
+}
+
 async function readManifestFile(pluginRoot: string) {
-  const manifestPath = path.join(pluginRoot, ...MANIFEST_SEGMENTS);
+  const manifestPath = await findManifestPath(pluginRoot);
+  if (!manifestPath) return null;
   try {
-    const info = await fs.lstat(manifestPath);
-    if (!info.isFile()) return null;
     const raw = await fs.readFile(manifestPath, "utf8");
     const parsed = manifestSchema.safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data : null;
@@ -117,10 +127,8 @@ async function pickNewestCachedVersion(
 
   for (const versionName of versionDirs) {
     const candidateRoot = path.join(pluginCacheDir, versionName);
-    const manifestPath = path.join(candidateRoot, ...MANIFEST_SEGMENTS);
+    if (!(await findManifestPath(candidateRoot))) continue;
     try {
-      const manifestStat = await fs.lstat(manifestPath);
-      if (!manifestStat.isFile()) continue;
       const rootStat = await fs.stat(candidateRoot);
       if (rootStat.mtimeMs > bestMtime) {
         bestMtime = rootStat.mtimeMs;

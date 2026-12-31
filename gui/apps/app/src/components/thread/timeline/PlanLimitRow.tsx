@@ -8,7 +8,11 @@ import {
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
-import type { TimelineNonOperationSystemRow } from "@cloudroom/server-contract";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
+import type {
+  TimelineFirstFailure,
+  TimelineNonOperationSystemRow,
+} from "@cloudroom/server-contract";
 import { ANTIGRAVITY_QUOTA_USED_UP } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -259,6 +263,7 @@ export function PlanLimitRow({
         id: threadId,
         providerId: agent.providerId,
         model: agent.model,
+        permissionMode: agent.permissionMode,
         ...(isCloud ? { reasoningLevel: agent.reasoningLevel } : {}),
         resend: true,
         ...(isBridge
@@ -563,7 +568,7 @@ export function PlanLimitRow({
   const uncensoredButton = uncensoredAgent ? (
     <SplitButton
       logo={uncensoredAgent}
-      label="Continue with Uncensored"
+      label={`Continue with ${uncensoredAgent.name}`}
       variant={refusal ? "default" : "outline"}
       disabled={checkingUncensored}
       onClick={() => void continueWithUncensored(uncensoredAgent)}
@@ -1044,6 +1049,63 @@ export function NeverStopReturnRow({
         </span>
       </span>
       <span className="h-px flex-1 bg-border/60" aria-hidden />
+    </div>
+  );
+}
+
+const FIRST_FAILURES: Record<TimelineFirstFailure["kind"], { reason: string; fix?: string }> = {
+  signed_out: { reason: "isn't signed in", fix: "Connect" },
+  missing: { reason: "isn't installed", fix: "Install" },
+  limit: { reason: "hit its plan limit" },
+  failed: { reason: "couldn't answer" },
+};
+
+/** The first message to an agent failed, so DeepSeek took over: one quiet line, with the way to fix that agent. */
+export function FirstFailureRow({
+  failure,
+  detail,
+  className,
+}: {
+  failure: TimelineFirstFailure;
+  detail: string | null;
+  className?: string;
+}) {
+  const agent = useAgentOf()(failure.provider);
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const { reason, fix } = FIRST_FAILURES[failure.kind];
+  return (
+    <div className={cn("py-1 text-sm text-muted-foreground", className)}>
+      <p className="flex flex-wrap items-center gap-x-1.5">
+        <LogoIcon logo={agent} className="size-3.5" />
+        <span>
+          {agent.name} {reason}, so{" "}
+          <strong className="font-medium text-foreground">
+            {cloudroomModelLabel(failure.model).replace(/ 1214$/u, "")}
+          </strong>{" "}
+          took over
+        </span>
+        {fix || detail ? (
+          <>
+            <span aria-hidden>·</span>
+            <button
+              type="button"
+              aria-expanded={fix ? undefined : open}
+              onClick={() =>
+                fix
+                  ? void navigate(getSettingsRoutePath("providers"))
+                  : setOpen(!open)
+              }
+              className="cursor-pointer text-foreground underline-offset-2 hover:underline"
+            >
+              {fix ? `${fix} ${agent.name}` : "Details"}
+            </button>
+          </>
+        ) : null}
+      </p>
+      {open ? (
+        <p className="whitespace-pre-wrap pl-5 pt-1 font-mono text-xs">{detail}</p>
+      ) : null}
     </div>
   );
 }

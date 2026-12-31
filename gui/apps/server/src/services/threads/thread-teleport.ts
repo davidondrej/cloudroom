@@ -18,6 +18,7 @@ import type { AppDeps } from "../../types.js";
 import { CloudroomError } from "../cloudroom/client.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { macAccess } from "../cloudroom/previews.js";
+import { noAnswer } from "../cloudroom/protocol.js";
 import { binding, teleportProgress } from "../cloudroom/store.js";
 import { assertTeleportAllowed, teleports } from "../cloudroom/teleport.js";
 import {
@@ -125,7 +126,7 @@ function launchTeleportToLocal(deps: AppDeps, threadId: string): void {
         thread,
         THREAD_TELEPORT_LOCAL_OPERATION,
         "failed",
-        `Teleport to Local failed. ${error instanceof ApiError || error instanceof CloudroomError ? error.message : "Try again, or check the app logs."}`,
+        `Teleport to Local failed. ${error instanceof ApiError || (error instanceof CloudroomError && !noAnswer(error)) ? error.message : "Try again, or check the app logs."}`,
       );
     }
   });

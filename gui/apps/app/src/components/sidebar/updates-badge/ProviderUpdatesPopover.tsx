@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
 import type { ProviderInfo } from "@cloudroom/domain";
+import { installPercent } from "@cloudroom/domain/install-progress";
 import type { ProviderCliKey } from "@cloudroom/host-daemon-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -19,7 +20,12 @@ import {
   hasProviderCliAction,
   useProviderCliInstallRunner,
 } from "@/components/provider-cli/provider-cli-install";
-import { providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
+import {
+  providerCliJobKey,
+  type ProviderCliRunningJob,
+} from "@/components/provider-cli/provider-cli-install-store";
+import { useSecondTick } from "@/hooks/useSecondTick";
+import { formatElapsed } from "@/lib/display/download";
 import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   formatReadableList,
@@ -29,6 +35,7 @@ import {
   UPDATE_BADGE_CHIP_CLASS,
   type ProviderUpdateRowItem,
 } from "./shared";
+import { UpdateProgressBar } from "./update-download";
 
 interface ProviderUpdatesPopoverProps {
   entries: readonly ProviderUpdateRowItem[];
@@ -69,6 +76,34 @@ function summarizeProviderAriaLabel(
   return clauses.join("; ");
 }
 
+// Harness updaters report no progress, so the percent is an estimate from the time, like a first install.
+function RunningPercent({ startedAt }: ProviderCliRunningJob) {
+  return (
+    <span className="text-sm font-medium tabular-nums">
+      ~{installPercent(startedAt, useSecondTick())}%
+    </span>
+  );
+}
+
+function RunningBar({
+  label,
+  job: { action, startedAt },
+}: {
+  label: string;
+  job: ProviderCliRunningJob;
+}) {
+  const now = useSecondTick();
+  return (
+    <UpdateProgressBar
+      label={label}
+      percent={installPercent(startedAt, now)}
+      status={action === "install" ? "Installing…" : "Updating…"}
+      detail={formatElapsed(now - startedAt)}
+      tickMs={1_000}
+    />
+  );
+}
+
 export function ProviderUpdatesPopover({
   entries,
   uniqueProviders,
@@ -77,8 +112,14 @@ export function ProviderUpdatesPopover({
 }: ProviderUpdatesPopoverProps) {
   const navigate = useNavigate();
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const { busyJobKeys, failuresByJobKey, startInstall } =
-    useProviderCliInstallRunner();
+  const {
+    busyJobKeys,
+    failuresByJobKey,
+    queuedJobKeys,
+    runningJob,
+    runningJobKey,
+    startInstall,
+  } = useProviderCliInstallRunner();
 
   const isEntryBusy = (item: ProviderUpdateRowItem) =>
     busyJobKeys.has(providerCliJobKey(item.hostId, item.issue.provider));
@@ -162,6 +203,8 @@ export function ProviderUpdatesPopover({
             const jobKey = providerCliJobKey(item.hostId, issue.provider);
             const broken = isBrokenCliInstall(issue);
             const busy = isEntryBusy(item);
+            const running = runningJobKey === jobKey ? runningJob : null;
+            const queued = queuedJobKeys.has(jobKey);
             const failed =
               issue.status.autoUpdateState === "failed" ||
               failuresByJobKey.get(jobKey)?.issueFingerprint ===
@@ -171,61 +214,75 @@ export function ProviderUpdatesPopover({
               <li
                 key={jobKey}
                 data-testid="sidebar-provider-update-row"
-                className="flex items-center gap-2.5 rounded-md px-2 py-2"
+                className="flex flex-col gap-1 rounded-md px-2 py-2"
               >
-                <ProviderGlyph
-                  providerId={issue.provider}
-                  providers={providers}
-                  className="size-4"
-                />
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-sm">
-                    {issue.status.displayName}
-                    {hasMultipleHosts ? (
-                      <span className="text-muted-foreground">
-                        {" "}
-                        · {item.hostName}
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="truncate text-2xs text-muted-foreground">
-                    {broken
-                      ? "Install is broken"
-                      : (issue.status.currentVersion ?? "unknown")}
-                    {!broken && issue.status.latestVersion !== null ? (
-                      <>
-                        <span className="px-1">→</span>
-                        <span className="font-semibold text-version-upgrade">
-                          {issue.status.latestVersion}
-                        </span>
-                      </>
-                    ) : null}
-                  </span>
-                </span>
-                {busy ? (
-                  <Icon
-                    name="Loading"
-                    aria-label={`Updating ${issue.status.displayName}`}
-                    className="size-4 animate-spin text-muted-foreground"
+                <div className="flex items-center gap-2.5">
+                  <ProviderGlyph
+                    providerId={issue.provider}
+                    providers={providers}
+                    className="size-4"
                   />
-                ) : hasProviderCliAction(issue) ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-6 px-2 text-xs"
-                    onClick={() => runSingleUpdate(item)}
-                  >
-                    {failed
-                      ? "Retry"
-                      : broken
-                        ? "Reinstall"
-                        : issue.action.label}
-                  </Button>
-                ) : (
-                  <span className="text-2xs text-muted-foreground">
-                    Update manually
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-sm">
+                      {issue.status.displayName}
+                      {hasMultipleHosts ? (
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · {item.hostName}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="truncate text-2xs text-muted-foreground">
+                      {broken
+                        ? "Install is broken"
+                        : (issue.status.currentVersion ?? "unknown")}
+                      {!broken && issue.status.latestVersion !== null ? (
+                        <>
+                          <span className="px-1">→</span>
+                          <span className="font-semibold text-version-upgrade">
+                            {issue.status.latestVersion}
+                          </span>
+                        </>
+                      ) : null}
+                    </span>
                   </span>
-                )}
+                  {running ? (
+                    <RunningPercent {...running} />
+                  ) : queued ? (
+                    <span className="text-2xs text-muted-foreground">
+                      Queued
+                    </span>
+                  ) : busy ? (
+                    <Icon
+                      name="Loading"
+                      aria-label={`Updating ${issue.status.displayName}`}
+                      className="size-4 animate-spin text-muted-foreground"
+                    />
+                  ) : hasProviderCliAction(issue) ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => runSingleUpdate(item)}
+                    >
+                      {failed
+                        ? "Retry"
+                        : broken
+                          ? "Reinstall"
+                          : issue.action.label}
+                    </Button>
+                  ) : (
+                    <span className="text-2xs text-muted-foreground">
+                      Update manually
+                    </span>
+                  )}
+                </div>
+                {running ? (
+                  <RunningBar
+                    label={`${issue.status.displayName} update`}
+                    job={running}
+                  />
+                ) : null}
               </li>
             );
           })}

@@ -15,7 +15,7 @@ import {
   updateCodeFenceState,
   type CodeFenceState,
 } from "./message-context.js";
-import { parsePageNote, type PageNote } from "./page-notes.js";
+import { PAGE_TAG, parsePageNote, type PageNote } from "./page-notes.js";
 
 /** A list where one bad entry is dropped instead of losing the whole draft. */
 const tolerantList = <T>(item: z.ZodType<T>) =>
@@ -378,7 +378,7 @@ export function showPageElementsInline(
     const word = `@${note.name}`;
     const resource = {
       kind: "plugin" as const,
-      pluginId: "page-tools",
+      pluginId: PAGE_TAG,
       icon: "Cursor",
       itemId: note.selector || note.name,
       label: note.name,

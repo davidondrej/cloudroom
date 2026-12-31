@@ -935,7 +935,7 @@ export function setAutomationEnabled(
     pauseReason?: AutomationPauseReason | null;
     pauseMeta?: string | null;
     retryAt?: number | null;
-    resetConsecutiveFailures?: boolean;
+    consecutiveFailures?: number;
   },
 ): AutomationRow | null {
   stmt(
@@ -947,10 +947,7 @@ export function setAutomationEnabled(
        pause_meta = @pauseMeta,
        retry_at = @retryAt,
        last_error = CASE WHEN @hasLastError THEN @lastError ELSE last_error END,
-       consecutive_failures = CASE
-         WHEN @resetConsecutiveFailures = 1 THEN 0
-         ELSE consecutive_failures
-       END,
+       consecutive_failures = COALESCE(@consecutiveFailures, consecutive_failures),
        updated_at = @now
      WHERE id = @automationId AND project_id = @projectId`,
   ).run({
@@ -963,7 +960,7 @@ export function setAutomationEnabled(
     retryAt: args.retryAt ?? null,
     hasLastError: args.lastError === undefined ? 0 : 1,
     lastError: args.lastError ?? null,
-    resetConsecutiveFailures: boolToInt(args.resetConsecutiveFailures ?? false),
+    consecutiveFailures: args.consecutiveFailures ?? null,
     now: Date.now(),
   });
   return getAutomationForProject(db, args);

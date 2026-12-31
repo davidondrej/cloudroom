@@ -332,6 +332,11 @@ export function ThreadTableOfContents({
       jumpRef.current.busy = true;
       setJumpingId(id);
       try {
+        for (let f = 0; !node && f < JUMP_FRAMES; f += 1) {
+          await nextFrame();
+          if (!jumpRef.current.alive) return;
+          node = findRowDom(getScroller(), id);
+        }
         for (let step = 0; !node && jumpRef.current.hasOlder && step < MAX_JUMP_PAGES; step += 1) {
           try {
             await Promise.resolve(jumpRef.current.loadOlder());

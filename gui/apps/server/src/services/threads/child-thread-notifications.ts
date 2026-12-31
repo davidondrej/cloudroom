@@ -72,13 +72,15 @@ import {
 } from "./queued-message-dispatch.js";
 import { waitForHeldTurnFailures } from "../plugins/plugin-thread-events.js";
 import { isParentNotifiableChildThread } from "./thread-parent.js";
-import { failureHold } from "./turn-failed.js";
+import { failureHold, loadFailedTurn } from "./turn-failed.js";
 
 export type ChildThreadNotificationSource = ParentSystemThreadMentionSource;
 
 export interface ChildThreadTurnNotificationBatchItem {
   activeBackgroundCommandCount?: number;
   activeWorkflowCount: number;
+  /** Display only. Repeat detection still compares the last turn's own reply. */
+  batchedOutput?: string;
   childThread: ChildThreadNotificationSource;
   /**
    * Its failure, reported at `failureSequence`, continued on another account;
@@ -95,6 +97,8 @@ export interface ChildThreadTurnNotificationBatchItem {
   /** Messages the stop ended the child before it read (#2137). */
   undeliveredMessageCount?: number;
   turnId?: string;
+  /** Failed turn that triggered Antigravity media recovery; drop if its retry starts before flush. */
+  mediaRecoveryTurnRequestId?: string;
   /** The automatic retry already queued for a failed child (#1365). */
   queuedRetry?: { sendAt: number | null };
   /** A failed login holds messages from other threads (#2019). */
@@ -136,6 +140,7 @@ interface BuildChildThreadNeedsAttentionInputArgs {
 
 interface QueueChildThreadTurnNotificationArgs {
   childThread: ChildThreadNotificationSource;
+  mediaRecovery?: { result: Promise<boolean>; turnRequestId: string } | undefined;
   parentThreadId: string;
   /** Why the child failed, when the caller already knows (feedback #390). */
   failureReason?: string | null;
@@ -219,7 +224,7 @@ const deliveringChildReports = new Set<string>();
 /** In-flight child report flushes and deliveries per parent thread, so Hard Queue waits until they land. */
 const deliveringChildReportsByParent = new Map<string, number>();
 
-function trackParentChildReportDelivery(parentThreadId: string): () => void {
+export function trackParentChildReportDelivery(parentThreadId: string): () => void {
   deliveringChildReportsByParent.set(
     parentThreadId,
     (deliveringChildReportsByParent.get(parentThreadId) ?? 0) + 1,
@@ -252,6 +257,8 @@ export function hasHeldChildThreadReport(childId: string, parentId: string): boo
 /** Follows the child's subject: "It" or its ID (#2255). */
 const formatChildThreadContinued = (failure: "this" | "its") =>
   `has since continued on another account, so ${failure} failure is not final. Don't start a replacement; it will report again when it finishes.`;
+const formatChildThreadRunningAgain = (failure: "this" | "its") =>
+  `is running again, so ${failure} failure is not final. Don't start a replacement; it will report again when it finishes.`;
 const CHILD_THREAD_CONTINUED_LINE =
   " continued on another account after its reported failure, so that failure is not final.";
 const CHILD_THREAD_CONTINUED_GUIDANCE =
@@ -409,7 +416,7 @@ function buildSingleChildThreadTurnStatusSegments(
         { kind: "mention", mention: line.mention },
         {
           kind: "text",
-          text: ` completed${formatChildThreadRunningWorkClause(line.item)}:\n\n${formatChildThreadCompletionOutputExcerpt(line.item.terminalOutput)}${guidance}`,
+          text: ` completed${formatChildThreadRunningWorkClause(line.item)}:\n\n${formatChildThreadCompletionOutputExcerpt(line.item.batchedOutput ?? line.item.terminalOutput)}${guidance}`,
         },
       ];
     }
@@ -717,10 +724,14 @@ async function flushChildThreadTurnNotificationBatch(
         ),
       );
       const ids = items.flatMap(
-        ({ childThread: { id }, continued, turnStatus }) =>
+        ({ childThread: { id }, continued, mediaRecoveryTurnRequestId, turnStatus }) =>
           turnStatus === "failed" &&
           !continued &&
-          hasContinuedOnAnotherAccount(running, id, sequence(id))
+          (hasContinuedOnAnotherAccount(running, id, sequence(id)) ||
+            (mediaRecoveryTurnRequestId !== undefined &&
+              (getThread(deps.db, id)?.status !== "error" ||
+                loadFailedTurn(deps.db, id)?.request.requestId !==
+                  mediaRecoveryTurnRequestId)))
             ? [id]
             : [],
       );
@@ -805,7 +816,7 @@ async function flushChildThreadTurnNotificationBatch(
       batch.items,
     ).filter((item) => {
       const tell =
-        item.continued || retriedChildThreadTurnItems.has(item)
+        item.continued || item.batchedOutput || retriedChildThreadTurnItems.has(item)
           ? null
           : findChildTell(deps.db, parentThreadId, item);
       const status = tell && toldTurnStatus(deps.db, parentThreadId, tell);
@@ -951,7 +962,6 @@ function findRunnableQueuedRetry(db: DbConnection, threadId: string) {
         eq(queuedThreadMessages.threadId, threadId),
         eq(queuedThreadMessages.payloadKind, "retry"),
         isNull(queuedThreadMessages.failureReason),
-        isNull(queuedThreadMessages.claimedAt),
         isNull(threads.archivedAt),
         isNull(threads.deletedAt),
       ),
@@ -987,7 +997,7 @@ function readRunningChildThreads(
     .where(
       and(
         inArray(threads.id, threadIds),
-        inArray(threads.status, ["starting", "active"]),
+        inArray(threads.status, ["pending", "starting", "active"]),
         isNull(threads.archivedAt),
         isNull(threads.deletedAt),
       ),
@@ -1135,6 +1145,14 @@ function scheduleChildThreadTurnNotificationBatchFlush(
  * A daemon that lost the reply to its event post sends the same batch again,
  * and the server stores and applies the turn's end each time (#1671).
  */
+export function hasReportedChildThreadTurnEnd(
+  childThreadId: string,
+  turnId: string,
+  turnStatus: ThreadEventTurnStatus,
+): boolean {
+  return reportedChildThreadTurnEnds.get(childThreadId) === `${turnId}:${turnStatus}`;
+}
+
 function isReplayedChildThreadTurnEnd(
   args: QueueChildThreadTurnNotificationArgs,
 ): boolean {
@@ -1590,7 +1608,6 @@ function queueChildThreadTurnNotificationBatchItem(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: QueueChildThreadTurnNotificationArgs,
 ): void {
-  if (isReplayedChildThreadTurnEnd(args)) return;
   dropHeldChildThreadReport(args.childThread.id); // This turn is newer.
   const item: ChildThreadTurnNotificationBatchItem = {
     ...getChildThreadRunningTaskCounts(deps, args),
@@ -1598,6 +1615,9 @@ function queueChildThreadTurnNotificationBatchItem(
     failureReason: getChildThreadFailureReason(deps, args),
     ...(args.cloud ? {} : { local: true as const }),
     ...(args.edits === undefined ? {} : { edits: args.edits }),
+    ...(args.mediaRecovery === undefined
+      ? {}
+      : { mediaRecoveryTurnRequestId: args.mediaRecovery.turnRequestId }),
     ...(args.turnId === undefined ? {} : { turnId: args.turnId }),
     terminalOutput: getChildThreadCompletionOutput(deps, args),
     turnStatus: args.turnStatus,
@@ -1731,6 +1751,26 @@ function addChildThreadTurnNotificationBatchItem(
     if (existingIndex === -1) {
       existingBatch.items.push(item);
     } else {
+      const previous = existingBatch.items[existingIndex]!;
+      if (
+        previous.turnStatus === "completed" &&
+        item.turnStatus === "completed" &&
+        previous.turnId && item.turnId &&
+        previous.turnId !== item.turnId &&
+        !retriedChildThreadTurnItems.has(previous)
+      ) {
+        const earlier = previous.batchedOutput ?? previous.terminalOutput?.trim();
+        if (earlier && words(previous.terminalOutput) !== words(item.terminalOutput)) {
+          // Split the excerpt evenly, letting either reply use space the other doesn't need.
+          const separator = "\n\nNext turn:\n\n";
+          const available = CHILD_THREAD_TERMINAL_OUTPUT_EXCERPT_CHAR_LIMIT - separator.length;
+          const next = formatChildThreadCompletionOutputExcerpt(item.terminalOutput);
+          const earlierLimit = Math.max(Math.floor(available / 2), available - next.length);
+          item.batchedOutput = truncateChildThreadOutput(earlier, earlierLimit) + separator + next;
+        } else if (previous.batchedOutput) {
+          item.batchedOutput = previous.batchedOutput;
+        }
+      }
       existingBatch.items[existingIndex] = item;
     }
     clearTimeout(existingBatch.timer);
@@ -1766,8 +1806,42 @@ export async function queueChildThreadTurnNotificationBestEffort(
   args: QueueChildThreadTurnNotificationArgs,
 ): Promise<void> {
   try {
-    if (isQuietChildThread(deps, args)) return;
+    if (isQuietChildThread(deps, args) || isReplayedChildThreadTurnEnd(args)) return;
+    if (args.mediaRecovery) {
+      // Claim the turn before waiting so a replay cannot report it and Hard Queue stays held.
+      const finish = trackParentChildReportDelivery(args.parentThreadId);
+      let recovered = false;
+      try {
+        recovered = await args.mediaRecovery.result;
+      } finally {
+        finish();
+      }
+      const child = recovered ? null : getThread(deps.db, args.childThread.id);
+      if (
+        recovered ||
+        child?.status !== "error" ||
+        child.archivedAt !== null ||
+        child.deletedAt !== null ||
+        child.parentThreadId !== args.parentThreadId ||
+        isQuietChildThread(deps, args) ||
+        loadFailedTurn(deps.db, child.id)?.request.requestId !== args.mediaRecovery.turnRequestId
+      ) {
+        if (!hasPendingChildThreadNotifications(args.parentThreadId)) {
+          requestQueuedMessageDispatch(deps, {
+            kind: "thread-ready",
+            threadId: args.parentThreadId,
+          });
+        }
+        return;
+      }
+    }
     queueChildThreadTurnNotificationBatchItem(deps, args);
+    if (args.mediaRecovery && !hasPendingChildThreadNotifications(args.parentThreadId)) {
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: args.parentThreadId,
+      });
+    }
   } catch (error) {
     deps.logger.error(
       {
@@ -1864,11 +1938,12 @@ export function withChildReportAge(
 ): {
   input: PromptInput[];
   continued: [string, number][];
+  retrying: [string, number][];
   failed: [string, number][];
 } {
   const last = input.at(-1);
   if (report === undefined || last?.type !== "text")
-    return { input, continued: [], failed: [] };
+    return { input, continued: [], retrying: [], failed: [] };
   const children = Object.entries(report.sequences);
   const newer = children.flatMap(([threadId, sequence]) =>
     (getLatestThreadOutputEventRow(db, { threadId })?.sequence ?? 0) > sequence
@@ -1894,24 +1969,38 @@ export function withChildReportAge(
   const continued = failed.filter(([threadId, sequence]) =>
     hasContinuedOnAnotherAccount(running, threadId, sequence),
   );
+  const retrying = failed.filter(
+    ([threadId]) =>
+      running.has(threadId) && !continued.some(([id]) => id === threadId),
+  );
   const body = last.text
     .replace(CHILD_THREAD_NOTICE_AGE_LINE, "")
     .replace(CHILD_THREAD_QUEUED_RETRY_LINE, (retryLine, subject, threadId) =>
       findRunnableQueuedRetry(db, threadId)
         ? retryLine
-        : subject === "this turn" && !continued.some(([id]) => id === threadId)
+        : subject === "this turn" &&
+            !continued.some(([id]) => id === threadId) &&
+            !retrying.some(([id]) => id === threadId)
           ? `\n\n${CHILD_THREAD_INSPECTION_GUIDANCE}`
           : "",
     );
-  const lines = continued.map(([threadId]) =>
-    children.length === 1
-      ? `It ${formatChildThreadContinued("this")}`
-      : `${threadId} ${formatChildThreadContinued("its")}`,
-  );
+  const lines = [
+    ...continued.map(([threadId]) =>
+      children.length === 1
+        ? `It ${formatChildThreadContinued("this")}`
+        : `${threadId} ${formatChildThreadContinued("its")}`,
+    ),
+    ...retrying.map(([threadId]) =>
+      children.length === 1
+        ? `It ${formatChildThreadRunningAgain("this")}`
+        : `${threadId} ${formatChildThreadRunningAgain("its")}`,
+    ),
+  ];
   const text = [body, ...lines, ...(line ? [line] : [])].join("\n\n");
   return {
     input: [...input.slice(0, -1), { ...last, text }],
     continued,
+    retrying,
     failed,
   };
 }
@@ -1940,7 +2029,7 @@ export async function deliverQueuedParentNotice(
     let advise = true;
     let { parentThread } = args;
     for (let attempt = 1; ; attempt += 1) {
-      const { input, continued, failed } = withChildReportAge(
+      const { input, continued, retrying, failed } = withChildReportAge(
         deps.db,
         args.input,
         args.childReport,
@@ -1953,11 +2042,19 @@ export async function deliverQueuedParentNotice(
           deps.db,
           failed.map(([id]) => id),
         );
-        changed = failed.some(
-          ([id, sequence]) =>
+        changed = failed.some(([id, sequence]) => {
+          const isContinued = hasContinuedOnAnotherAccount(
+            running,
+            id,
+            sequence,
+          );
+          const isRetrying = running.has(id) && !isContinued;
+          return (
             continued.some(([continuedId]) => continuedId === id) !==
-            hasContinuedOnAnotherAccount(running, id, sequence),
-        );
+              isContinued ||
+            retrying.some(([retryingId]) => retryingId === id) !== isRetrying
+          );
+        });
         return !changed;
       };
       try {
@@ -1965,7 +2062,7 @@ export async function deliverQueuedParentNotice(
           ...args,
           input,
           parentThread,
-          ...(continued.length > 0
+          ...(continued.length > 0 || retrying.length > 0
             ? { stillCurrent: check }
             : { stillAccurate: check }),
         });

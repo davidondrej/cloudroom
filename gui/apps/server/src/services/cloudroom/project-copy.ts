@@ -46,7 +46,7 @@ const MAX_FILE = 50 * 1024 * 1024;
 const MAX_TOTAL = 1024 * 1024 * 1024;
 // About 10-20 seconds on a home connection.
 const SMALL_PROJECT = 50 * 1024 * 1024;
-export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
+export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".pnpm-store", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
 // Running copies, by copy key, with their thread.
 const copying = new Map<string, string>();
 export const FAILURE_NOTE = ".cloudroom/project-copy-failed.txt";
@@ -604,11 +604,11 @@ export function localFiles(root: string, scope: "all" | "changed" | "env", limit
 }
 
 async function listFiles(root: string, scope: "all" | "changed" | "env", limit: number): Promise<string[]> {
-  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
+  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard", "--exclude=.pnpm-store/"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
   // and relative to it like `ls-files` (#626).
   const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative", "--ignore-submodules=dirty"]) ?? "";
-  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
+  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", ":(exclude,glob)**/.pnpm-store/**"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
   const place = listed === null ? null : (await git(root, ["rev-parse", "--show-prefix"]))?.trim() ?? null;

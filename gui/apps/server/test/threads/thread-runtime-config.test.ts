@@ -25,6 +25,7 @@ import type { DiscoveredSkill } from "@cloudroom/host-daemon-contract";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import { readSkillTreeManifest } from "../../src/services/skills/injected-skills.js";
 import type { PluginAgentToolContribution } from "../../src/services/plugins/plugin-service.js";
+import { cloudroomSystemPrompt } from "../../src/services/threads/custom-instructions.js";
 import { resolveThreadRuntimeCommandConfig } from "../../src/services/threads/thread-runtime-config.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import {
@@ -1406,7 +1407,7 @@ describe("thread runtime config", () => {
       expect(runtimeConfig.instructions).not.toContain("bb status");
       expect(runtimeConfig.instructions).not.toContain("bb guide");
       expect(runtimeConfig.instructions).toContain(
-        "You are working inside Cloudroom",
+        cloudroomSystemPrompt(harness.db, "local"),
       );
       expect(runtimeConfig.instructions).toContain(
         "update_environment_directory",

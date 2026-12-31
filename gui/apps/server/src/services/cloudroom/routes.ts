@@ -16,6 +16,7 @@ import { connectPage, type ConnectLink } from "@cloudroom/domain/connect-page";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
+import { linkName, linkNameSchema } from "./link-name.js";
 import { publishable, publishSchema, publishState, startPublish } from "./publish-site.js";
 import { movableFile, saveAttachmentsState, savePathSchema, saveState, startSave, startSaveAttachments } from "./save-file.js";
 import { sendStoredFilePart, startStoredFile } from "./stored-files.js";
@@ -388,7 +389,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/wrapped/share", async (context) => {
-    const input = z.object({ month: wrappedMonth, image: z.string().min(100).max(2_100_000), ref: z.string().max(256).nullable().optional() }).strict().parse(await context.req.json());
+    const input = z.object({ month: wrappedMonth, image: z.string().min(100).max(2_100_000), slide: z.number().int().min(1).max(4).optional(), ref: z.string().max(256).nullable().optional() }).strict().parse(await context.req.json());
     return context.json({ url: await cloudroom(deps).sandboxes.wrappedShare(input) });
   });
   // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
@@ -1308,6 +1309,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     await promptSuggestionEvent(deps, input.threadId, input.action);
     return context.json({ ok: true });
   });
+  app.post("/api/v1/cloudroom/account/link-name", async context => context.json(await linkName(deps, linkNameSchema.parse(await context.req.json()), plugins)));
   app.post("/api/v1/cloudroom/account/skill-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
     return context.json({ suggestion: await skillSuggestion(deps, threadId) });

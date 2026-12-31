@@ -3,6 +3,7 @@ import type {
   PluginHosts,
   PluginKvStorage,
   PluginLogger,
+  RoomPluginApi,
 } from "@cloudroom/plugin-sdk";
 import {
   ShareHostNotFoundError,
@@ -14,9 +15,12 @@ import {
   deriveConnectBaseUrl,
   type ConnectCredential,
 } from "@cloudroom/connect-client";
+import { MAX_SHARE_NAMES, isShareName } from "@cloudroom/domain/share-name";
 import type { ShareListing } from "./types.js";
 
 export const SHARES_KV_KEY = "shares";
+// Apart from the shares, so an older app that reads those still can.
+const SHARE_NAMES_KV_KEY = "share-names";
 
 const persistedShareSchema = z
   .object({
@@ -32,6 +36,19 @@ interface RestoredShare {
   port: number;
   createdAt: number;
 }
+
+/** An app's readable name, like `vertical-ai-canvas`. It outlives the share, so the app gets the same link next time. */
+const appNameSchema = z.object({
+  /** The relay address it belongs to: this computer's or its remote host's. Another account's can't use it. */
+  label: z.string().min(1),
+  name: z.string().refine(isShareName),
+  /** The port it opens. Null once another app has that port. */
+  port: z.number().int().min(1).max(65535).nullable(),
+  app: z.object({ folder: z.string().nullable(), title: z.string() }),
+});
+type AppName = z.infer<typeof appNameSchema>;
+/** As many as the relay keeps per host. */
+const MAX_APP_NAMES = 200;
 
 export interface ShareRemoval {
   removed: boolean;
@@ -77,6 +94,15 @@ export function machineSharePublicUrl(
   return `${connectPublicProtocol(identity.baseDomain)}//${identity.label}--${port}.${identity.baseDomain}`;
 }
 
+/** `names` best first, then the best one with a number, for when others have them all. Never one of our own apps'. */
+function nameOffers(names: string[], ours: Set<string>): string[] {
+  const [best] = names;
+  const numbers = [2, 3, 4, 5, 6, 7, 8, 9, ...[0, 0, 0].map(() => 10 + Math.floor(Math.random() * 990))];
+  return [...names, ...(best ? numbers.map((number) => `${best}-${number}`) : [])]
+    .filter((name) => !ours.has(name))
+    .slice(0, MAX_SHARE_NAMES);
+}
+
 export function shareLoopbackOrigin(port: number): string {
   return `http://127.0.0.1:${port}`;
 }
@@ -97,6 +123,13 @@ interface ShareRegistryOptions {
   hostResolver: ShareHostResolver;
   getLoopbackBaseUrl: () => string;
   getCredential: () => ConnectCredential | null;
+  /** Readable links. Without it, every port keeps its own address, `<id>--<port>`. */
+  naming?: {
+    /** What the app behind a port may be called. */
+    suggest: RoomPluginApi["sdk"]["cloudroom"]["linkName"];
+    /** Takes the first free name for a port on the relay. Null when others have them all. */
+    claim: (input: { port: number; machine?: string; names: string[] }) => Promise<string | null>;
+  };
   log: Pick<PluginLogger, "warn">;
   onChange?: () => void;
 }
@@ -140,6 +173,10 @@ function errorMessage(error: unknown): string {
 
 export class ShareRegistry {
   private shares = new Map<string, RestoredShare>();
+  /** The last one named is the last one here. */
+  private names: AppName[] = [];
+  /** Names are given one at a time, so two apps never get the same one. */
+  private naming: Promise<unknown> = Promise.resolve();
   private loaded = false;
   private loading: Promise<void> | null = null;
   private serverHostId: string | null = null;
@@ -161,6 +198,8 @@ export class ShareRegistry {
   }
 
   private async loadOnce(): Promise<void> {
+    const names = z.array(z.unknown()).catch([]).parse(await this.options.kv.get<unknown>(SHARE_NAMES_KV_KEY));
+    this.names = names.flatMap((entry) => appNameSchema.safeParse(entry).data ?? []);
     const raw = await this.options.kv.get<unknown>(SHARES_KV_KEY);
     const next = new Map<string, RestoredShare>();
     if (raw === undefined) {
@@ -293,6 +332,52 @@ export class ShareRegistry {
     this.updateSnapshot(listing, false);
     this.options.onChange?.();
     return listing;
+  }
+
+  /** Gives a shared port its readable link, or `wanted`. Without one it keeps the link it has, unless `wanted` was asked for. */
+  async name(port: number, host: ShareHost, wanted?: string): Promise<ShareListing> {
+    if (wanted !== undefined && !isShareName(wanted)) {
+      throw new SharePortError(`"${wanted}" can't be a link's name. Use 2 or more words with dashes, like todo-list-app.`);
+    }
+    const run = this.naming.then(() => this.nameNow(port, host, wanted));
+    this.naming = run.catch(() => {});
+    const failure = await run.then(() => null, (error: unknown) => errorMessage(error));
+    const share = this.shares.get(shareKey(host.id, port));
+    if (!share) throw new SharePortError(`Port ${port} is no longer shared.`);
+    const listing = await this.resolveListing(share, host);
+    this.updateSnapshot(listing, false);
+    this.options.onChange?.();
+    if (failure === null) return listing;
+    if (wanted !== undefined) throw new SharePortError(`${failure} The link is still ${listing.url}`);
+    this.options.log.warn(`port ${port} keeps the link it has: ${failure}`);
+    return listing;
+  }
+
+  private async nameNow(port: number, host: ShareHost, wanted: string | undefined): Promise<void> {
+    const { naming } = this.options;
+    const key = shareKey(host.id, port);
+    const share = this.shares.get(key);
+    const label = (await this.address(host, port))?.label;
+    if (!naming || share === undefined || label === undefined) return;
+    const ours = this.names.filter((entry) => entry.label === label);
+    const { app, keep, names } = await naming.suggest({
+      hostId: host.id,
+      port,
+      named: ours.map(({ name, port, app }) => ({ name, port, app })),
+      pick: wanted === undefined,
+    });
+    const taken = new Set(ours.map((entry) => entry.name));
+    const offers = wanted !== undefined ? [wanted] : keep !== null ? [keep] : nameOffers(names, taken);
+    if (offers.length === 0) return;
+    const name = await naming.claim({ port, ...(host.isServer ? {} : { machine: label }), names: offers });
+    // Meanwhile the share may have ended, or this computer moved to another account.
+    if (this.shares.get(key) !== share || (await this.address(host, port))?.label !== label) return;
+    const last = ours.find((entry) => entry.name === (name ?? keep));
+    // The port shows one app, so the name it had waits for its own app. A name that others took meanwhile is gone.
+    const rest = this.names.filter((entry) => entry !== last).map((entry) => (name !== null && entry.label === label && entry.port === port ? { ...entry, port: null } : entry));
+    this.names = name === null ? rest : [...rest, { label, name, port, app: app ?? last?.app ?? { folder: null, title: "" } }].slice(-MAX_APP_NAMES);
+    await this.options.kv.set(SHARE_NAMES_KV_KEY, this.names);
+    if (name === null && wanted !== undefined) throw new SharePortError(`The name ${wanted} is taken.`);
   }
 
   async remove(port: number, hostSelector: string): Promise<ShareRemoval> {
@@ -482,10 +567,23 @@ export class ShareRegistry {
   }
 
   private async urlFor(host: ShareHost, port: number): Promise<string> {
-    if (host.isServer) return this.serverUrl(port);
+    const address = await this.address(host, port);
+    if (address === null) return `http://127.0.0.1:${port}`;
+    const named = this.names.find((entry) => entry.label === address.label && entry.port === port);
+    if (!named) return address.url;
+    const url = new URL(address.url);
+    return `${url.protocol}//${named.name}.${url.host.slice(url.host.indexOf(".") + 1)}`;
+  }
+
+  /** A host's address on the relay, and a port's own link there, `<id>--<port>`. Null before this computer has one. */
+  private async address(host: ShareHost, port: number): Promise<{ label: string; url: string } | null> {
+    if (host.isServer) {
+      const credential = this.options.getCredential();
+      return credential && { label: credential.handle, url: sharePublicUrl(credential, port) };
+    }
     try {
       const identity = await this.options.hosts.ensureSharedPortTunnel(host.id);
-      return machineSharePublicUrl(identity, port);
+      return { label: identity.label, url: machineSharePublicUrl(identity, port) };
     } catch (error) {
       const prefix = `Cannot share port ${port} from host "${host.name}" (${host.id})`;
       const code = sharedPortErrorCode(error);
@@ -501,13 +599,6 @@ export class ShareRegistry {
       }
       throw new SharePortError(`${prefix}: ${errorMessage(error)}`);
     }
-  }
-
-  private serverUrl(port: number): string {
-    const credential = this.options.getCredential();
-    return credential
-      ? sharePublicUrl(credential, port)
-      : `http://127.0.0.1:${port}`;
   }
 
   private machineHostIds(): string[] {

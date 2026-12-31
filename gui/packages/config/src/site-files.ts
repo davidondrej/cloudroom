@@ -91,17 +91,18 @@ export async function listSiteFiles(root: string, folder = ".", only?: readonly 
   return files;
 }
 
-/** A listed file opened for its upload: still the file listed, reached the same way, or an error. */
-async function openListedFile(file: ListedFile): Promise<UploadSource> {
+/** A listed file opened for its upload: still the file listed, reached the same way, or an error. Its size must match
+ *  too, as an upload's link is signed for it, unless `anySize`: then it has the size it has now (a log that grew). */
+export async function openListedFile(file: ListedFile, anySize = false): Promise<UploadSource> {
   const changed = () => new Error(`${file.rel} changed after it was listed, so it was not uploaded`);
   const { handle, info } = await openSiteFile(file.full).catch((error: unknown) => {
     throw leftOut(error) ? changed() : error;
   });
-  if (info.dev !== file.dev || info.ino !== file.ino || info.size !== BigInt(file.size)) {
+  if (info.dev !== file.dev || info.ino !== file.ino || (!anySize && info.size !== BigInt(file.size))) {
     await handle.close();
     throw changed();
   }
-  return { handle, size: file.size, name: basename(file.full) };
+  return { handle, size: Number(info.size), name: basename(file.full) };
 }
 
 /** A file a person named (`room-cli storage put`), opened once and followed as named, as any command does. Its size
@@ -129,17 +130,62 @@ export async function openThreadFile(root: string, path: string): Promise<(Uploa
   return opened && { handle: opened.handle, size: Number(opened.info.size), name: basename(full), changedAt: Number(opened.info.mtimeMs) };
 }
 
-/** `size` bytes of an open file from byte `start`, read by position. A file stream would close the handle when a failed
- *  try destroys it, even with `autoClose: false`, and the next try needs it. */
-async function* bytesOf(handle: FileHandle, start: number, size: number, name: string, onSent?: (bytes: number) => void) {
+/** `size` bytes of an open file from byte `start`, read by position, or `shorter` as the error. A file stream would close
+ *  the handle when a failed try destroys it, even with `autoClose: false`, and the next try needs it. */
+async function* bytesOf(handle: FileHandle, start: number, size: number, shorter: string, onSent?: (bytes: number) => void) {
   for (let at = 0; at < size; ) {
     const want = Math.min(65_536, size - at);
     const { bytesRead, buffer } = await handle.read(Buffer.allocUnsafe(want), 0, want, start + at);
-    if (bytesRead === 0) throw new Error(`${name} changed while it was uploading`);
+    if (bytesRead === 0) throw new Error(shorter);
     at += bytesRead;
     yield buffer.subarray(0, bytesRead);
     onSent?.(at);
   }
+}
+
+/** A ustar header, like project-copy.ts's. The PAX header before it holds the real name, long or not ASCII. */
+function tarHeader(name: string, type: "0" | "x", size: number, mode: number, mtime: number): Buffer {
+  const header = Buffer.alloc(512);
+  const octal = (value: number, at: number, length: number) => header.write(`${value.toString(8).padStart(length - 1, "0")}\0`, at, length, "latin1");
+  header.write(name, 0, 100, "latin1");
+  octal(mode, 100, 8);
+  octal(0, 108, 8);
+  octal(0, 116, 8);
+  octal(size, 124, 12);
+  octal(mtime, 136, 12);
+  header.write(`        ${type}`, 148, 9, "latin1");
+  header.write("ustar\u000000", 257, 8, "latin1");
+  octal(header.reduce((sum, byte) => sum + byte, 0), 148, 7);
+  return header;
+}
+const tarPadding = (size: number) => Buffer.alloc(-size & 511);
+
+/** A PAX record starts with its own length, digits included. */
+function paxRecord(key: string, value: string): string {
+  const size = Buffer.byteLength(` ${key}=${value}\n`), length = size + String(size).length;
+  return `${length + (String(length).length > String(size).length ? 1 : 0)} ${key}=${value}\n`;
+}
+
+/** Listed files as one tar, for a full-stack deploy's source bundle. Each is read from one checked handle, as an upload
+ *  is, so a file swapped for a link or given a second name after the listing fails the pack instead of packing what the
+ *  link leads to. A running app may still write its files: each goes at the size it has when opened, so a growing log
+ *  packs that much, as GNU tar does, but one that gets shorter while it is read fails, where tar padded it with zeros. */
+export async function* tarListedFiles(files: readonly ListedFile[]): AsyncGenerator<Buffer> {
+  for (const file of files) {
+    const { handle, size } = await openListedFile(file, true);
+    try {
+      if (size > 0o77777777777) throw new Error(`${file.rel} is over 8 GB, too big to deploy.`);
+      const { mode, mtimeMs } = await handle.stat();
+      const pax = Buffer.from(paxRecord("path", file.rel));
+      yield Buffer.concat([tarHeader("PaxHeader", "x", pax.length, 0o644, 0), pax, tarPadding(pax.length)]);
+      yield tarHeader(file.rel, "0", size, mode & 0o777, Math.max(0, Math.floor(mtimeMs / 1000)));
+      yield* bytesOf(handle, 0, size, `${file.rel} got shorter while it was packed. Deploy again.`);
+      if (size % 512) yield tarPadding(size);
+    } finally {
+      await handle.close();
+    }
+  }
+  yield Buffer.alloc(1024);
 }
 
 /** Streams an opened file, or one part of it, to R2, so a big video never sits in memory: exactly the size its link was
@@ -154,7 +200,7 @@ export async function uploadToR2(url: string, source: UploadSource, contentType:
     });
     upload.on("timeout", () => upload.destroy(new Error("stalled for a minute")));
     upload.on("error", reject); // pipeline stops listening once the file is sent, before R2 answers.
-    pipeline(Readable.from(bytesOf(handle, start, size, name, onSent)), upload).catch(reject);
+    pipeline(Readable.from(bytesOf(handle, start, size, `${name} changed while it was uploading`, onSent)), upload).catch(reject);
   }).catch((error: unknown) => String(error));
   if (failure && retries > 0) return uploadToR2(url, source, contentType, onSent, part, retries - 1);
   if (failure) throw new Error(`Upload failed for ${name} (${failure})`);

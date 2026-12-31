@@ -36,7 +36,10 @@ import {
   useAppCommandShortcut,
 } from "@/components/commands/AppCommandProvider";
 import { PluginBrowserToolbarActions } from "@/components/plugin/PluginBrowserToolbarActions";
-import type { BrowserFixedPanelTab } from "@/components/right-panel/store/tab-model";
+import {
+  isUserBrowserTab,
+  type BrowserFixedPanelTab,
+} from "@/components/right-panel/store/tab-model";
 import type { UpdateBrowserTabArgs } from "@/components/right-panel/store/use-panel-tabs";
 import {
   useIsBrowserDimmingModalOpen,
@@ -721,7 +724,10 @@ export function BrowserTabContent({
       prevState = next;
       setState(next);
       setCurrentUrl(next.url);
-      onUpdateRef.current({ tabId, url: next.url, title: next.title });
+      // Empty until a page starts to arrive. The saved address stays, or a restart would lose it.
+      if (next.url) {
+        onUpdateRef.current({ tabId, url: next.url, title: next.title });
+      }
       if (!next.isLoading && next.url.length > 0) {
         recordVisitRef.current({ url: next.url, title: next.title });
       }
@@ -1084,6 +1090,7 @@ export function BrowserTabContent({
         isFocused={canHandleBrowserCommands}
         isControlled={control !== null}
         tabId={tabId}
+        threadId={threadId}
         url={currentUrl}
       />
       <div ref={viewportRef} className="relative min-h-0 flex-1">
@@ -1152,7 +1159,11 @@ export function BrowserTabDeck({
   );
 
   const activeTab = selectActiveBrowserTab(browserTabs, activeBrowserTabId);
-  const target = activeTab?.desktopTarget;
+  // An agent's tab ends with the app run it was opened in. The user's own just opens again.
+  const target =
+    activeTab && !isUserBrowserTab(activeTab)
+      ? activeTab.desktopTarget
+      : undefined;
   const [verifiedTarget, setVerifiedTarget] =
     useState<RoomDesktopBrowserTarget | null>(null);
 

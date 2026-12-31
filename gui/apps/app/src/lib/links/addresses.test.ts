@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { resolveBrowserAddressInput } from "./addresses";
+import { getBrowserUrlSecurity, resolveBrowserAddressInput } from "./addresses";
 
 it.each([
   ["example.com/docs", "https://example.com/docs"],
@@ -29,4 +29,15 @@ it.each([
   expect(resolveBrowserAddressInput(typed)).toBe(
     `https://www.google.com/search?q=${encodeURIComponent(typed)}`,
   );
+});
+
+it.each([
+  ["http://localhost:4931/", "none"],
+  ["http://127.0.0.1:4931/", "none"],
+  ["http://p4931-ab12cd34.localhost:4931/", "none"],
+  ["http://192.168.1.4/", "insecure"],
+  ["http://localhost.example.com/", "insecure"],
+  ["https://example.com/", "secure"],
+])("rates the connection of %s as %s", (url, security) => {
+  expect(getBrowserUrlSecurity(url)).toBe(security);
 });

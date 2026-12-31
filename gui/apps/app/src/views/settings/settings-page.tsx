@@ -45,7 +45,6 @@ import {
   CollapseSubagentsSetting,
   LoopMarkSetting,
   SidebarArchivedSetting,
-  SubagentBarSetting,
 } from "@/components/settings/CollapseSubagentsSetting";
 import { ConnectorsSettingsSection } from "@/components/settings/ConnectorsSettingsSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
@@ -262,7 +261,6 @@ export function AppearanceSettingsSection(props: {
         <SidebarNavigationSetting />
         <AutoLiftActiveProjectsSetting />
         <CollapseSubagentsSetting />
-        <SubagentBarSetting />
         <SidebarArchivedSetting />
         <HarnessIconsSetting />
         <CodeRendererSettings />
@@ -642,7 +640,7 @@ export function PrivacySettingsSection({
             <div className="mt-2 space-y-2 pl-4.5 leading-relaxed [overflow-wrap:anywhere]">
               <p>
                 <strong className="font-medium text-foreground">Usage.</strong>{" "}
-                When sharing is on, Cloudroom counts threads, messages, tokens, and feature use. Reports include your agent and public model, clicks on offers, the stars you give Cloudroom, and short, letters-only settings searches that find no matches. The iOS and Android apps also report one open a day, and with each Cloud message whether your computer was on. If you use the Director, they include its settings changes and whether you replied to or skipped its messages, never the text. Custom model names are hidden.
+                When sharing is on, Cloudroom counts threads, messages, tokens, feature use, and the minutes you actively use the app. Reports include your agent and public model, which agents are connected or signed out, whether prompt suggestions appear and get used, clicks on offers, the stars you give Cloudroom, and short, letters-only settings searches that find no matches. The iOS and Android apps also report one open a day, and with each Cloud message whether your computer was on. If you use the Director, they include its settings changes and whether you replied to or skipped its messages, never the text. Custom model names are hidden.
               </p>
               <p>
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}

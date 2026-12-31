@@ -261,6 +261,36 @@ describe("thread-scoped browser CDP", () => {
     expect(commands).toEqual([{ tabId: "a", method: "Runtime.evaluate" }]);
   });
 
+  it("lets Playwright attach to the default context without changing native downloads", async () => {
+    const { bridge, scopeA, nativeCommands } = await openBridge();
+    const client = await connect(
+      bridge.grant(scopeA, Date.now() + 60_000).endpoint,
+    );
+    await client.call("Target.setAutoAttach", {
+      autoAttach: true,
+      flatten: true,
+      waitForDebuggerOnStart: true,
+    });
+    const downloads = await client.call("Browser.setDownloadBehavior", {
+      behavior: "allowAndName",
+      downloadPath: "/tmp/playwright",
+      eventsEnabled: true,
+    });
+    expect.soft(downloads).toHaveProperty("result");
+    expect(nativeCommands).toEqual([]);
+    expect(client.messages).toContainEqual(
+      expect.objectContaining({
+        method: "Target.attachedToTarget",
+        params: expect.objectContaining({
+          targetInfo: expect.objectContaining({
+            type: "page",
+            browserContextId: expect.stringMatching(/.+/),
+          }),
+        }),
+      }),
+    );
+  });
+
   it("supports Puppeteer tab-to-page auto-attach and honors target filters", async () => {
     const { bridge, scopeA } = await openBridge();
     const client = await connect(

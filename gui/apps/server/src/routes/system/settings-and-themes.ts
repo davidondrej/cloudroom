@@ -307,6 +307,8 @@ export function registerSystemSettingsAndThemeRoutes(
         incoming.commandGuardEnabled ?? before.commandGuardEnabled,
       customProviderOrder:
         incoming.customProviderOrder ?? before.customProviderOrder,
+      firstMessageFallback:
+        incoming.firstMessageFallback ?? before.firstMessageFallback,
       hiddenProviderIds: incoming.hiddenProviderIds ?? before.hiddenProviderIds,
       liteMode: incoming.liteMode ?? before.liteMode,
       macCommandReviewEnabled:

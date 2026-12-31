@@ -231,6 +231,25 @@ describe("resolveCodexNativeRoots", () => {
     ]);
   });
 
+  it("uses an enabled plugin's Claude manifest only when its Codex manifest is missing", async () => {
+    const root = cachedPluginRoot("market", "demo", "1.0.0");
+    await writeFileEnsuringDir(
+      path.join(codexHome, "config.toml"),
+      '[plugins."demo@market"]\nenabled = true\n',
+    );
+    await writeFileEnsuringDir(
+      path.join(root, ".claude-plugin", "plugin.json"),
+      JSON.stringify({ name: "compatible" }),
+    );
+    await mkdir(path.join(root, "skills"), { recursive: true });
+
+    const prefixes = async () =>
+      (await resolveSkills()).slice(2).map((skill) => skill.namePrefix);
+    expect(await prefixes()).toEqual(["compatible:"]);
+    await writePluginManifest(root, { name: "native" });
+    expect(await prefixes()).toEqual(["native:"]);
+  });
+
   it("names a plugin after its cache directory when the manifest has no name", async () => {
     const pluginRoot = cachedPluginRoot("market", "dir-named", "2.0.0");
     await writePluginManifest(pluginRoot, {});

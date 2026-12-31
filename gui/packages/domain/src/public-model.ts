@@ -1,4 +1,5 @@
-import { MODEL_LEVELS, newestModel } from "./model-levels.js";
+import { newestModel } from "./latest-models.js";
+import { MODEL_LEVELS } from "./model-levels.js";
 
 const PUBLIC_MODEL_VENDORS = new Set([
   "openrouter", "anthropic", "openai", "google", "google-ai", "google-vertex", "google-gemini-cli",
@@ -59,10 +60,7 @@ export function isPublicModel(raw: string): boolean {
 export function isKnownModel(model: string): boolean {
   if (/[/:]/u.test(model) || model === "acp-default") return true;
   if (!model.startsWith("claude-")) return isPublicModel(model);
-  const id = model.replace(/(?:-fast|\[1m\])$/u, "").replace(/(\d)\.(\d)/u, "$1-$2");
-  return MODEL_LEVELS.some(
-    ({ claude, claudeModel }) =>
-      newestModel([id], claude) !== null &&
-      newestModel([claudeModel, id], claude) === claudeModel,
-  );
+  const id = model.replace(/(?:-fast|\[1m\])+$/u, "").replace(/(\d)\.(\d)/u, "$1-$2");
+  return MODEL_LEVELS.some(({ claude, claudeModel }) =>
+    newestModel([id], claude) !== null && newestModel([claudeModel, id], claude) === claudeModel);
 }

@@ -81,6 +81,7 @@ import { hostedPages, localPages } from "@/lib/links/addresses";
 import { resolveRouteHref } from "@/lib/links/routes";
 import { RouteAnchor } from "./app-route-anchor.js";
 import { CopyButton } from "./copy-button.js";
+import { GifTimeline } from "./gif-timeline.js";
 import { ImageLightbox, getWrappedImageIndex } from "./image-lightbox.js";
 import { InlineImageGalleryContext } from "./inline-image-gallery-context.js";
 import {
@@ -1687,7 +1688,9 @@ function MarkdownRenderedImage({
   const imageUrl = typeof src === "string" ? src : "";
   const cloudImage = useCloudImageRetry(imageUrl);
   const cachedDims = imageUrl ? getImageDimensions(imageUrl) : null;
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<{ url: string; at: number } | null>(
+    null,
+  );
   if (!imageUrl) return null;
 
   if (cloudImage.waitingForWake) {
@@ -1703,13 +1706,17 @@ function MarkdownRenderedImage({
   }
 
   const activeUrl = cloudImage.src;
-  const decoded = loadedUrl === activeUrl;
+  const decoded = loaded?.url === activeUrl;
   const loading = !decoded && cachedDims === null;
   const reserveCached =
     !decoded &&
     cachedDims !== null &&
     imageAttributes.width === undefined &&
     imageAttributes.height === undefined;
+  const markDone = () => {
+    const at = performance.now();
+    setLoaded((last) => (last?.url === activeUrl ? last : { url: activeUrl, at }));
+  };
   const markLoaded = (element: HTMLImageElement | null) => {
     if (element && element.naturalWidth > 0 && element.naturalHeight > 0) {
       rememberImageDimensions(
@@ -1719,7 +1726,7 @@ function MarkdownRenderedImage({
       );
     }
     cloudImage.onLoad();
-    setLoadedUrl(activeUrl);
+    markDone();
   };
   const img = (
     <img
@@ -1742,7 +1749,7 @@ function MarkdownRenderedImage({
       onLoad={(event) => markLoaded(event.currentTarget)}
       onError={() => {
         cloudImage.onError();
-        setLoadedUrl(activeUrl);
+        markDone();
       }}
       src={activeUrl}
       alt={typeof alt === "string" ? alt : "Image"}
@@ -1775,7 +1782,20 @@ function MarkdownRenderedImage({
     />
   );
 
-  if (!loading) return img;
+  if (!loading) {
+    // In the chat, a GIF can be jumped around in.
+    return openGallery ? (
+      <GifTimeline
+        className="my-2 block w-fit max-w-full [&>img]:my-0"
+        loadedAt={loaded?.at}
+        src={activeUrl}
+      >
+        {img}
+      </GifTimeline>
+    ) : (
+      img
+    );
+  }
   return (
     <span
       className="relative my-2 block h-44 w-80 max-w-full animate-pulse rounded-md bg-muted"

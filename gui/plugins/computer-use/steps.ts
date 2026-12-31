@@ -33,7 +33,7 @@ const ONE_WINDOW =
  * of its element_token, whatever app that is. That could reach an app we never checked, even Cloudroom, so everything
  * stays on the call's pid: a step that names none gets it, with the window it would otherwise inherit, and whatever
  * names a window gets that pid too, because Cua needs them to match. Returns why the call is refused, or null.
- * Read against batch_tools.rs in Cua 0.87.0. Read it again on each driver update.
+ * Read against batch_tools.rs in Cua 0.88.0. Read it again on each driver update.
  */
 export function holdToApp(call: Args): string | null {
   // The end read needs a window too: Cua refuses the whole call without one.
@@ -78,6 +78,9 @@ const replySchema = z.object({
   hint: z.string().optional(),
 });
 
+/** How Cua (since 0.88) reports a refused or failed call, or a read's missing screenshot. */
+export const refusalSchema = z.object({ refusal: z.object({ message: z.string() }) });
+
 // By the phase a step stopped in. Any other phase comes before its action.
 const FAILED: Record<string, string> = { action: "FAILED (it may still have acted)" };
 
@@ -91,6 +94,8 @@ export function stepsReply(stdout: string): string {
     const window = observation?.state;
     // The end read's screenshot sits in its window.
     const shot = screenshot_file ?? (typeof window?.screenshot_file === "string" ? window.screenshot_file : undefined);
+    // Since Cua 0.88 a read whose screenshot failed still answers with its tree.
+    const noShot = refusalSchema.safeParse(window?.screenshot_error);
     return `${[
       ...steps.map(
         ({ index, tool, ok, phase = "", message = "" }) =>
@@ -101,6 +106,7 @@ export function stepsReply(stdout: string): string {
         ? `window_id=${window.window_id} pid=${window.pid} title=${JSON.stringify(window.window_title)}. element_token for row [N] = ${window.snapshot_id}:N`
         : `No window to read: ${observation?.message}`,
       shot && `screenshot_file: ${shot}`,
+      noShot.success && `No screenshot: ${noShot.data.refusal.message}`,
       hint && `hint: ${hint}`,
       window?.tree_markdown ?? window?.tree_diff,
     ]

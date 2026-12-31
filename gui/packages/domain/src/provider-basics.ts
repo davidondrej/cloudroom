@@ -1,4 +1,4 @@
-import { RETIRED_AUTO_MODEL } from "./model-levels.js";
+import { RETIRED_AUTO_MODEL } from "./latest-models.js";
 import type { ProviderModelCatalogScope } from "./providers.js";
 
 /** These CLIs resolve the requested model on launch, so a spare sandbox's catalog is only a picker hint. */

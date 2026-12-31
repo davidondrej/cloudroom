@@ -34,9 +34,13 @@ export const ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL =
   "room-desktop:browser:set-page-tools";
 export const ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL =
   "room-desktop:browser:page-tools";
+export const ROOM_DESKTOP_BROWSER_REFRESH_IF_CHANGED_CHANNEL =
+  "room-desktop:browser:refresh-if-changed";
 /** Between the main process and the page itself, never the app window. */
 export const PAGE_TOOLS_STATE_CHANNEL = "room-page-tools:state";
 export const PAGE_TOOLS_EVENT_CHANNEL = "room-page-tools:event";
+/** To the page: see if you are outdated. Back: load me again. */
+export const PAGE_TOOLS_REFRESH_CHANNEL = "room-page-tools:refresh";
 export const ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL =
   "room-desktop:browser:find-in-page";
 export const ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL =

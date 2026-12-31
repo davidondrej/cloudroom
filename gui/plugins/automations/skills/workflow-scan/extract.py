@@ -11,7 +11,7 @@ Reads local agent chats (Claude Code, Codex, Pi, OpenCode, Hermes), keeps only t
   extract.py reduce OUT [--top 25]                       -> counts the tags in OUT/reports/*.txt, prints a compact digest
   extract.py cleanup OUT                                 -> deletes OUT, only a folder `index` made, with no symlinks
 """
-import glob, hashlib, io, json, locale, os, re, shutil, sqlite3, sys, time
+import glob, hashlib, io, json, locale, os, re, shutil, sys, time
 from collections import Counter, defaultdict
 
 H = os.path.expanduser("~")
@@ -264,6 +264,7 @@ def opencode(cutoff):
     path = f"{H}/.local/share/opencode/opencode.db"
     if not os.path.exists(path):
         return
+    import sqlite3
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     tables = {n for (n,) in db.execute("select name from sqlite_master where type = 'table'")}
     load = lambda data: json.loads(data or "{}") or {}
@@ -311,6 +312,7 @@ def hermes(cutoff):
     path = os.path.join(hermes_home, "state.db")
     if not os.path.exists(path):
         return
+    import sqlite3
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     cols = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
     opt = lambda c: f"s.{c}" if c in cols else "NULL"

@@ -1,4 +1,4 @@
-import { followModel } from "@cloudroom/domain/model-levels";
+import { followModel } from "@cloudroom/domain/latest-models";
 import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
 import { MY_TIME } from "./src/limits.js";
 import type { AutomationReadResult, ReasoningLevel, ServiceTier } from "./src/rpc-types.js";

@@ -504,13 +504,13 @@ export class CloudLifecycle {
   /** ADR 0211: a new Core session in the old session's folder. A thread whose agent never started (a side chat, or a
    *  failed first start, say on a missing login) switches right in SQLite; there is no session to move yet.
    *  Returns true when the switch already restarted the thread's failed first prompt on the new agent. */
-  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean; record?: boolean; isCancelled?: () => boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     const initial = command(this.rt.host.db, `first_${thread.id}`);
     // A fork's start copies its source's session, so it keeps that agent.
     if (saved && !saved.sessionId && (initial?.command === "side_chat" || (initial?.command === "prompt" && initial.state === "failed" && !cloudForkOf(initial.input)))) {
       onStep?.("validate");
-      return this.switchUnstarted(thread, saved, initial, target);
+      return this.switchUnstarted(thread, saved, initial, target, target.record ? await prepare(false) : undefined);
     }
     await this.restartSession(thread, { ...target, refusal: "Agents started by another agent keep their agent." }, prepare, (tx, started) => {
       this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
@@ -522,7 +522,7 @@ export class CloudLifecycle {
     return false;
   }
 
-  private async switchUnstarted(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }): Promise<boolean> {
+  private async switchUnstarted(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; isCancelled?: () => boolean }, record?: (tx: DbTransaction) => void): Promise<boolean> {
     const entry = this.rt.state(thread.id);
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     // A sent first message is starting the agent; switching now could bind the old agent's session to the new one.
@@ -539,9 +539,9 @@ export class CloudLifecycle {
       const remote = known ? resolveSwitchTarget(known, target.providerId, target.model, target.reasoningLevel, current, Boolean(sandbox)) : null;
       const reasoning = remote?.reasoning ?? target.reasoningLevel ?? current;
       this.rt.host.db.transaction((tx) => {
-        // A retry (say, after a sign-in) may have sent the first message again while this switch waited.
-        if (binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
-        this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
+        // A retry (say, after a sign-in) may have sent the first message again while this switch waited, or a Stop ended it.
+        if (target.isCancelled?.() || binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
+        this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId }); record?.(tx);
         // A new start ID, so a start already sent for the old agent can't be mistaken for this one.
         saveBinding(tx, thread.id, { model: target.model, reasoning, error: null, startRequestId: randomUUID() });
         // Waiting messages (a failed start's prompt) take the new agent's effort and tier, not the old one's.

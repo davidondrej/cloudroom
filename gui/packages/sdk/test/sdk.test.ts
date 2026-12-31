@@ -1507,10 +1507,12 @@ describe("@cloudroom/sdk", () => {
       providerId: "claude-code",
       model: "claude-opus-5-5[1m]",
       idleSessionOnly: true,
+      permissionMode: "full",
+      neverStop: { keepBridge: true },
     });
 
     expect(queue.requests[0]).toEqual({
-      bodyText: JSON.stringify({ sectionId: "sec_123", providerId: "claude-code", model: "claude-opus-5-5[1m]", idleSessionOnly: true }),
+      bodyText: JSON.stringify({ sectionId: "sec_123", providerId: "claude-code", model: "claude-opus-5-5[1m]", idleSessionOnly: true, permissionMode: "full", neverStop: { keepBridge: true } }),
       method: "PATCH",
       url: "http://bb.test/api/v1/threads/thr_section",
     });

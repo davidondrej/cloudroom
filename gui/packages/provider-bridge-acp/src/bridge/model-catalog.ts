@@ -1,6 +1,7 @@
 import {
   ACP_AGENT_MANAGED_REASONING_EFFORT,
   reasoningLevelValues,
+  versionsOf,
   type AvailableModel,
   type ReasoningLevel,
   type ServiceTier,
@@ -586,24 +587,21 @@ export function buildAgentModelCatalog(
   };
 }
 
+/** Primary models lead the picker, the rest sit under "More". `claude-opus-*` is the newest Opus on the list. */
 export function splitPrimaryModels(
   catalogModels: readonly AvailableModel[],
   primaryModels: readonly string[],
 ): { models: AvailableModel[]; selectedOnlyModels: AvailableModel[] } {
-  const byId = new Map(catalogModels.map((m) => [m.id, m]));
-  const picked: AvailableModel[] = [];
-  for (const id of primaryModels) {
-    const found = byId.get(id);
-    if (found) {
-      picked.push(found);
-    }
-  }
+  const picked = primaryModels.flatMap((id) =>
+    id.includes("*")
+      ? versionsOf(id, catalogModels).slice(0, 1)
+      : catalogModels.filter((model) => model.id === id),
+  );
   if (picked.length === 0) {
     return { models: [...catalogModels], selectedOnlyModels: [] };
   }
-  const primarySet = new Set(primaryModels);
   const secondary = catalogModels
-    .filter((m) => !primarySet.has(m.id))
+    .filter((m) => !picked.includes(m))
     .map((m) => (m.isDefault ? { ...m, isDefault: false } : m));
   return {
     models: ensureOneDefault(picked),

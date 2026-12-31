@@ -26,11 +26,17 @@ host, and the command resolves the thread's host automatically.
    thread (or with the same `--host`) so the share is cleaned up. Use
    `room-cli connect shares [--host <name-or-id>]` to inspect that host's shares.
 
-Server-host shares use `https://<server-label>--<port>.<base-domain>` through
-the server tunnel. Other enrolled hosts use
-`https://<machine-label>--<port>.<base-domain>` through their daemon. If a
-machine was not enrolled through Connect, expose fails with instructions to
+If a machine was not enrolled through Connect, expose fails with instructions to
 remove and re-add it under Settings > Machines.
+
+## Link names
+
+- The link says what it opens, like `https://todo-list-app.cloudroom.run`.
+- The name comes from the page's title and folder.
+- Start the server first, so there is a page to name.
+- The app keeps its name, on another port or after a restart.
+- To pick a name yourself, add `--name todo-list-app`. Use 2 or more words with dashes.
+- The port's own address, `https://<label>--<port>.<base-domain>`, works too.
 
 ## Apps that build absolute URLs
 

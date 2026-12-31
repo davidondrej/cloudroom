@@ -639,7 +639,10 @@ pub(super) fn unavailable(m: &Manager, device: &str) -> Failure {
     let saved = || Some(m.previews.awaitable()?.1);
     let name = name(m, device).or_else(saved).map_or_else(
         || " This sandbox uses the computer the user picked for this thread.".to_owned(),
-        |name| format!(" This sandbox uses the Mac \"{name}\"."),
+        |name| {
+            let noun = super::noun(m.mac.os_of(device).as_deref());
+            format!(" This sandbox uses the {noun} \"{name}\".")
+        },
     );
     // Online but kept off the pairing by the Mac sending prompts or one with a preview open: not offline.
     if m.mac.online(device) {

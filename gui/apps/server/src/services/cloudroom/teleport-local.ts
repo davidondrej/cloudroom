@@ -759,8 +759,8 @@ async function localEnvironment(deps: AppDeps, thread: Thread) {
     .map((source) => source.path!);
   const left = previous ? getEnvironment(deps.db, previous) : null;
   const candidates = [
-    // The worktree this thread left is deleted soon. The project's own folder can be a worktree too (#5093).
-    left?.isWorktree ? null : left,
+    // Not a worktree this thread left (deleted soon) or its old project's folder. The project's own can be a worktree (#5093).
+    left && !left.isWorktree && left.projectId === thread.projectId ? left : null,
     ...folders.map((path) => findProjectEnvironmentByHostPath(deps.db, thread.projectId, hostId, path)),
   ];
   const environment = candidates.find((candidate) => candidate && candidate.hostId === hostId && candidate.path && existsSync(candidate.path));

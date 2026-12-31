@@ -29,7 +29,7 @@ import { failureIssue } from "./thread-access.js";
 import type { CreditRefundNotice } from "./sandboxes.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
-import { cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
+import { announceCloudTurnFailed, cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { pruneThreadEventHistory } from "../system/event-pruning.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import { reserveRepeatedMessageSend } from "../threads/repeated-message-guard.js";
@@ -545,6 +545,8 @@ export class CloudHostBridge {
   }
 
   emitThreadCreated(thread: Thread): void { emitPluginThreadCreated(thread); }
+
+  announceTurnFailed(threadId: string): void { announceCloudTurnFailed(threadId); }
 
   markTurnElsewhere(threadId: string, elsewhere: boolean): void {
     if (elsewhere) cloudTurnsElsewhere.add(threadId);

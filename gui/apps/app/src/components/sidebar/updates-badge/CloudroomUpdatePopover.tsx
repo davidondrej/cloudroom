@@ -42,6 +42,7 @@ import {
   restoreFocusOnlyForKeyboard,
   UPDATE_BADGE_CHIP_CLASS,
 } from "./shared";
+import { UpdateProgressBar, useUpdateDownload } from "./update-download";
 
 interface CloudroomUpdatePopoverProps {
   desktopApi: ReturnType<typeof getRoomDesktopInfo>;
@@ -173,6 +174,15 @@ export function CloudroomUpdatePopover({
   const restarting = relaunching || hostUpdate?.restarting === true;
   const isDownloading = desktopInfo?.downloadState === "downloading";
   const downloadFailed = desktopInfo?.downloadState === "failed";
+  const download = useUpdateDownload(
+    isDownloading && !canRestart ? desktopInfo.downloadProgress : undefined,
+  );
+  // Stays at 100% once ready, so the pill keeps its width and the open popup doesn't move.
+  const chipPercent = download
+    ? Math.floor(download.percent)
+    : canRelaunchDesktop && !isDownloading
+      ? 100
+      : null;
   const canSelfDownload =
     desktopInfo?.autoUpdateEnabled === true &&
     desktopApi !== null &&
@@ -309,6 +319,13 @@ export function CloudroomUpdatePopover({
         </Button>
       );
     }
+    if (download) {
+      return (
+        <span className="text-sm font-medium tabular-nums">
+          {Math.floor(download.percent)}%
+        </span>
+      );
+    }
     if (isDownloading) {
       return (
         <Icon
@@ -383,6 +400,11 @@ export function CloudroomUpdatePopover({
                 )}
               />
               Cloudroom
+              {chipPercent !== null ? (
+                <span className="w-8 text-right text-muted-foreground tabular-nums">
+                  {chipPercent}%
+                </span>
+              ) : null}
             </button>
           </PopoverTrigger>
         </TooltipTrigger>
@@ -430,7 +452,15 @@ export function CloudroomUpdatePopover({
                 </span>
                 {renderPrimaryAction()}
               </div>
-              {note !== null ? (
+              {download ? (
+                <UpdateProgressBar
+                  label="Cloudroom update download"
+                  percent={download.percent}
+                  status={download.status}
+                  detail={download.left}
+                  tickMs={100}
+                />
+              ) : note !== null ? (
                 <p className="pl-6.5 text-2xs text-muted-foreground">{note}</p>
               ) : null}
             </li>

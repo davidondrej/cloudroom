@@ -207,6 +207,7 @@ import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { CloudStatusNotices } from "./CloudStatusNotices";
 import { useOptionalPaneContext } from "./PaneContext";
 import type { SendMessageMutationLike } from "./threadDetailMutationTypes";
+import { canEditWithQueueAndBackground } from "./useSentMessageEdit";
 
 const COMPOSER_ID = "thread-detail-follow-up-composer";
 const EMPTY_QUEUE: readonly ThreadQueuedMessage[] = [];
@@ -540,6 +541,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
     dismissInlineQueuedMessageEditor:
       inlineEdit.dismissInlineQueuedMessageEditor,
     activeComposerDraftInput: drafts.activeComposerDraftInput,
+    stopMutate: stopThread.mutate,
   });
 
   const runtimeStatus = thread.runtime.displayStatus;
@@ -1054,7 +1056,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
       const queuing = shouldQueueFollowUpMessage(runtimeStatus);
       try {
         if (isCloud) {
-          await sendMessage.mutateAsync({
+          const sendPromise = sendMessage.mutateAsync({
             id: thread.id,
             input,
             model: exec.cloudModel!,
@@ -1063,6 +1065,16 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
             mode: "queue-if-active",
             requestId: crypto.randomUUID(),
           });
+          const tracked = trackThreadSend(
+            thread.id,
+            sendPromise,
+            stopThread.mutate,
+          );
+          if (queuing) {
+            await trackThreadQueueWrite(thread.id, tracked);
+          } else {
+            await tracked;
+          }
         } else if (queuing) {
           const req = stripStaleReasoning(
             buildCreateQueuedFollowUpRequest({
@@ -1071,7 +1083,12 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
               execution: followUpSelection,
             }),
           );
-          if (req) await createQueuedMessage.mutateAsync(req);
+          if (req) {
+            await trackThreadQueueWrite(
+              thread.id,
+              createQueuedMessage.mutateAsync(req),
+            );
+          }
         } else {
           const req = stripStaleReasoning(
             buildAutoFollowUpRequest({
@@ -1080,7 +1097,13 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
               execution: followUpSelection,
             }),
           );
-          if (req) await sendMessage.mutateAsync(req);
+          if (req) {
+            await trackThreadSend(
+              thread.id,
+              sendMessage.mutateAsync(req),
+              stopThread.mutate,
+            );
+          }
         }
       } catch (error) {
         showMutationErrorToast({
@@ -1102,6 +1125,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
       movingToLocal,
       runtimeStatus,
       sendMessage,
+      stopThread.mutate,
       stripStaleReasoning,
       thread.id,
     ],
@@ -1423,10 +1447,14 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
     !exec.isExecutionUpdatePending &&
     !isQueuePending &&
     !sentMessageEdit.isSubmitting &&
-    queuedMessages.length === 0 &&
-    activeBackgroundAgentCount === 0 &&
-    activeWorkflows.length === 0 &&
-    activeBackgroundCommands.length === 0;
+    canEditWithQueueAndBackground({
+      isCloud,
+      providerId: thread.providerId,
+      queuedMessages: queuedQuery.data ?? EMPTY_QUEUE,
+      activeBackgroundAgentCount,
+      activeWorkflowCount: activeWorkflows.length,
+      activeBackgroundCommandCount: activeBackgroundCommands.length,
+    });
 
   const sentPluginHost = useMemo<PluginComposerHost | null>(() => {
     if (!sentMessageEdit) return null;
@@ -1857,8 +1885,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
   );
 
   // One card slot above the input (ADR 20261111-222457): keep in one tree position so CSS moves it without remounting.
-  const cardsOnInput =
-    (isCloud || queuedMessageCount === 0) && queuedMessages.length === 0 && !queuedPending;
+  const cardsOnInput = queuedMessages.length === 0 && !queuedPending;
   const remoteDisconnected =
     remoteMac &&
     (macLostAt !== null ||

@@ -3182,6 +3182,18 @@ it("a Cloud loop update refuses --target-thread instead of claiming it moved (#2
   expect(automations).not.toHaveBeenCalled();
 });
 
+it("loop run says when it turned a paused Cloud loop back on (#5656)", async () => {
+  const id = "abcd1234-0000-4000-8000-000000000001";
+  const loop = { id, name: "Daily check", thread_id: "proj_test", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 1 };
+  const automations = vi.fn()
+    .mockResolvedValueOnce({ automation: { ...loop, resumed: true } })
+    .mockResolvedValueOnce({ automation: { ...loop, resumed: false } });
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({ bb: { sdk: { cloudroom: { automations } } as never, cli: { register: (r) => void (cli = r) } }, service: {} as never });
+  expect((await cli!.run(["run", id], {})).stdout).toContain("Cloud loop resumed and will run within a minute");
+  expect((await cli!.run(["run", id], {})).stdout).toContain("Cloud loop will run within a minute");
+});
+
 it("Cloud loop CLI keeps IDs after boolean flags and resolves unique 8+ char short IDs (#392)", async () => {
   const fullA = "abcd1234-0000-4000-8000-000000000001";
   const fullB = "abcd1234-0000-4000-8000-000000000002";
@@ -3489,6 +3501,10 @@ it("loop list shows the Local loops when the Cloud lookup stalls, before Connect
     stderr:
       "Cloud loops unavailable: the Cloud loop lookup took over 20 seconds\n",
   });
+  // Scripts must never mistake the same Local-only result for a complete list (#5594).
+  const json = await list("--json");
+  expect(json.exitCode).toBe(1);
+  expect(JSON.parse(json.stdout!)).toMatchObject({ error: { code: "cloud_loops_unavailable" } });
   // A page stays strict: an empty page would look like the end of the list.
   expect(await list("--limit", "5")).toMatchObject({
     exitCode: 1,
@@ -3670,6 +3686,7 @@ it("loop list --active leaves out finished loops, Local and Cloud, before paging
   expect(cloudCalls).toBe(1);
   // A finished Cloud loop's thread isn't looked up, so its failed lookup can't fail an active page.
   lookupDown = true;
+  expect((await cli!.run([...list, "--json"], {})).exitCode).toBe(1);
   expect(await names(...list, ...page)).toEqual(["cloud on"]);
   expect(await names("list", "--cloud", "--active")).toEqual([
     "cloud on",
@@ -4124,7 +4141,7 @@ describe("automation CLI --script-file", () => {
         typeof argv === "string" ? argv.split(" ") : argv,
         threadId ? { threadId } : {},
       );
-    const refused = "so it can't make, change, run or turn on this loop";
+    const refused = "so it can't make, change, run, pause, resume or delete this loop";
     try {
       // Auto gets an Auto loop; Manual gets one only when it asks, since it waits for approvals.
       const auto = JSON.parse((await run(agent, "thr_auto")).stdout!);
@@ -4145,7 +4162,7 @@ describe("automation CLI --script-file", () => {
       expect(full.execution.permissionMode).toBe("full");
       const scripted = JSON.parse((await run(script, "thr_env")).stdout!);
       for (const id of [full.id, scripted.id]) {
-        for (const command of ["run", "resume", "update --name x"]) {
+        for (const command of ["run", "pause", "resume", "update --name x", "delete --yes"]) {
           const [verb, ...rest] = command.split(" ");
           const argv = `${verb} ${id} --project proj_test ${rest.join(" ")}`;
           expect((await run(argv.trim(), "thr_manual")).stderr).toContain(
@@ -4158,6 +4175,40 @@ describe("automation CLI --script-file", () => {
         (await run(`${own} --permission-mode full`, "thr_manual")).stderr,
       ).toContain(refused);
       expect((await run(`${own} --name y`, "thr_manual")).exitCode).toBe(0);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("an Auto thread can pause and delete its own Local loop but not broader loops (#5096)", async () => {
+    const t = await setup();
+    const auto = { threadId: "thr_auto" };
+    const project = ["--project", "proj_test"];
+    const create = ["create", ...project, "--name", "a", "--in", "30m"];
+    try {
+      const script = idFrom((await t.cli.run([...create, "--script", "echo hi"], {})).stdout);
+      const agent = [...create, "--prompt", "hi", "--provider", "codex", "--model", "gpt-5"];
+      const full = idFrom((await t.cli.run(agent, {})).stdout);
+      const own = idFrom((await t.cli.run(agent, auto)).stdout);
+      for (const [id, reason] of [
+        [script, "its script would run outside this thread's sandbox"],
+        [full, "it runs in Full Access"],
+      ] as const) {
+        const paused = await t.cli.run(["pause", id, ...project], auto);
+        expect(paused.exitCode).toBe(1);
+        expect(paused.stderr).toContain(reason);
+        expect(getAutomation(t.db, id)?.enabled).toBe(true);
+        const deleted = await t.cli.run(["delete", id, ...project, "--yes"], auto);
+        expect(deleted.exitCode).toBe(1);
+        expect(deleted.stderr).toContain(reason);
+        expect(getAutomation(t.db, id)?.enabled).toBe(true);
+      }
+      expect((await t.cli.run(["pause", own, ...project], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)?.enabled).toBe(false);
+      expect((await t.cli.run(["resume", own, ...project], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)?.enabled).toBe(true);
+      expect((await t.cli.run(["delete", own, ...project, "--yes"], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)).toBeNull();
     } finally {
       await t.cleanup();
     }
@@ -5139,6 +5190,7 @@ describe("loop fallback", () => {
       // Signed out, the app falls back to the same preset.
       cloudroom: { automations: async () => settings ?? Promise.reject(new Error("signed out")), snippets: async () => null },
       system: {
+        executionOptions: async () => ({ models: [{ model: "gpt-6.3-astra", isDefault: true }] }),
         // Usage that can't be read counts as free.
         usageLimits: async ({ providerId }: { providerId: string }) => ({
           [providerId]: providerId === "acp-antigravity"
@@ -5205,6 +5257,10 @@ describe("loop fallback", () => {
     };
     expect([await run(), await run(), moves]).toEqual(["codex", "codex", ["acp-antigravity", "codex"]]);
     expect(texts[1]).toContain("this run is on Codex · gpt-6-luna instead of this loop's own Claude Code · claude-opus-5-5[1m], because Claude Code is at its plan limit");
+    // Healing the fallback model must still bring this thread back to Claude after the reset (#5091).
+    await run("model unavailable: model_rejected");
+    expect([await run(), thread.model]).toEqual(["codex", "gpt-6.3-astra"]);
+    expect(texts.at(-1)).toContain("instead of this loop's own Claude Code");
     // Usage is read again after its one-minute cache.
     vi.useFakeTimers({ toFake: ["Date"] });
     onTestFinished(() => void vi.useRealTimers());
@@ -7123,6 +7179,25 @@ describe("workflow scan cleanup (#3076)", () => {
       .toEqual(["copied", "current", "legacy", "standalone"]);
   });
 
+  it("indexes JSONL chats when Windows blocks SQLite and reports only databases present (#5066)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "room-5066-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const sessions = join(dir, ".pi/agent/sessions");
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(sessions, "chat.jsonl"), JSON.stringify({
+      type: "message", message: { role: "user", content: "Review the latest release notes" },
+    }));
+    await writeFile(join(dir, "_sqlite3.py"), 'raise ImportError("DLL load failed")');
+    await writeFile(join(dir, "state.db"), "");
+    const extract = join(import.meta.dirname, "../skills/workflow-scan/extract.py");
+    const result = spawnSync("python3", ["-B", extract, "index", join(dir, "scan")], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, HERMES_HOME: dir, PYTHONPATH: dir },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).by_agent).toEqual({ pi: 1, "hermes error: ImportError": 1 });
+  });
+
   it("reads OpenCode 2's session_v2 tables and each session OpenCode 1 left behind once (#4323)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-4323-"));
     onTestFinished(async () => {
@@ -7211,6 +7286,22 @@ describe("buildFixLoopPrompt", () => {
       }),
     ).toContain('Fix my paused Cloud loop "Daily digest" (11111111-1111-4111-8111-111111111111).');
   });
+});
+
+it("keeps reading startup items after a non-dictionary plist (#5100)", () => {
+  const script = [
+    "import collect, io, json, plistlib",
+    "files = {'a.plist': plistlib.dumps([]), 'b.plist': plistlib.dumps({'ProgramArguments': ['Demo']}, fmt=plistlib.FMT_BINARY)}",
+    "collect.glob.glob = lambda pattern: list(files) if 'LaunchDaemons' in pattern else []",
+    "collect.open = lambda path, mode: io.BytesIO(files[path])",
+    "print(json.dumps(collect.startup_items()))",
+  ].join("\n");
+  const out = spawnSync("python3", ["-B", "-c", script], {
+    cwd: join(import.meta.dirname, "../skills/cyber-scan"),
+    encoding: "utf8",
+  });
+  expect(out.status, out.stderr).toBe(0);
+  expect(JSON.parse(out.stdout)).toEqual(["a.plist -> unreadable", "b.plist -> Demo"]);
 });
 
 describe("cyber scan repo discovery (#2762)", () => {

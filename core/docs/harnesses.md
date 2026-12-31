@@ -112,7 +112,12 @@ guard error allows the command.
 
 Rules cover root/home deletion, disk wipes, hosted repository deletion, and fork
 bombs, including the quoted command in `room-cli mac run '…'`. Blocks return a
-named reason to the agent. This is regex-based accident prevention, not a
+named reason and the text that matched. Comments, quoted text and quoted heredoc
+bodies (`<<'EOF'`) never match (#302), unless the call has a shell that could run
+them: a word like `bash`, `ssh`, `eval` or `mac run` outside quotes, a script run
+by path or `source`, or backticks. Then the rules read the raw command, as before.
+Text is only blanked, and a rule must match the raw command too, so nothing new is
+blocked. This is regex-based accident prevention, not a
 sandbox or protection against arbitrary scripts and tools.
 Codex hooks were verified with 0.155.1; Pi uses the version above. Core Codex
 startup also requires the system Node runtime already used by Pi. Missing Node

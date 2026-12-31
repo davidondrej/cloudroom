@@ -201,7 +201,7 @@ export type RoomDesktopBrowserScopedOpenTabRequest = z.infer<
   typeof roomDesktopBrowserScopedOpenTabRequestSchema
 >;
 
-const ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH = 8_388_608;
+export const ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH = 8_388_608;
 
 export const roomDesktopBrowserSnapshotSchema = z
   .object({
@@ -406,6 +406,8 @@ export interface RoomDesktopBrowserApi {
   goBack(tabId: string): void;
   goForward(tabId: string): void;
   reload(tabId: string): void;
+  /** Loads the user's own site again if its server has something newer. */
+  refreshIfChanged?(tabId: string): void;
   stop(tabId: string): void;
   focus?(tabId: string): void;
   setBounds(request: RoomDesktopBrowserSetBoundsRequest): void;

@@ -1763,7 +1763,28 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           failed: row.status === "error",
           stoppedAt: row.latestAttentionAt,
         }));
-        const intro = await welcomeText(live?.id ?? null);
+        let target = live;
+        let welcomeThreadId = target?.id ?? null;
+        const willFallback = () =>
+          config.environment === "auto" &&
+          (target !== null ? target.executionTarget === "cloud" && !(cloudAvailable(status) && cloudSchemaReady) : Boolean(remoteSnapshot?.threadId));
+        if (state.fallbackThreadId !== null && state.fallbackThreadId === welcomed && willFallback()) {
+          if (target === null && remoteSnapshot?.threadId && cloudAvailable(status)) {
+            const missing = remoteSnapshot.threadId;
+            const remote = await pushToCloud({ recoverThreadId: missing });
+            if (remote?.threadId === null && state.threadId === missing) await setState({ threadId: null });
+            target = await director();
+            welcomeThreadId = target?.id ?? null;
+          }
+          const fallbackId = state.fallbackThreadId;
+          if (fallbackId !== null && fallbackId === welcomed && willFallback()) {
+            const fallback = await room.sdk.threads.get({ threadId: fallbackId }).catch(() => null);
+            if (fallback !== null && fallback.archivedAt === null && fallback.deletedAt === null && fallback.executionTarget !== "cloud") {
+              welcomeThreadId = fallback.id;
+            }
+          }
+        }
+        const intro = await welcomeText(welcomeThreadId);
         // Turned on outside the tour (settings, CLI): its first message is still the scan, not a ping.
         const scanned = intro === null ? null : await firstScan();
         if (scanned !== null) {
@@ -1771,6 +1792,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           return done("sent", "Scanning your recent threads", {}, cloudMode, false, guardSnapshot);
         }
         let built: ReturnType<typeof buildPing> | null = null;
+        const welcomedBeforePing = welcomed;
         const sent = await say((destId, hadError) => {
           built = buildPing({
             threadId: destId,
@@ -1790,9 +1812,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             prev: hadError ? null : state.synced,
             forceDeep: rescan,
           });
-          return (intro === null ? "" : intro + WELCOME_THEN) + built.text;
+          return (intro === null || destId === welcomedBeforePing ? "" : intro + WELCOME_THEN) + built.text;
         });
-        if (intro !== null) await markWelcomed(sent);
+        if (intro !== null && sent !== welcomedBeforePing) await markWelcomed(sent);
         const res: ReturnType<typeof buildPing> = built!;
         const singleTarget = res.listedIds.length === 1 ? targets.find((t) => t.row.id === res.listedIds[0]) ?? null : null;
         const subject = !teaching

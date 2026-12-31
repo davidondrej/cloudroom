@@ -95,8 +95,11 @@ export class ConnectTunnel {
     this.publish();
   }
 
-  async expose(port: number, host: ShareHost): Promise<ShareListing> {
-    const listing = await this.options.shares.add(port, host);
+  /** The link works at once at the port's own address, and gets its readable name a few seconds later. */
+  async expose(port: number, host: ShareHost, name?: string): Promise<ShareListing> {
+    await this.options.shares.add(port, host);
+    this.publish();
+    const listing = await this.options.shares.name(port, host, name);
     this.publish();
     return listing;
   }

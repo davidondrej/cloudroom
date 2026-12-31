@@ -9,6 +9,7 @@ import type { Hono } from "hono";
 import type { AppDeps } from "../types.js";
 import { ApiError } from "../errors.js";
 import {
+  ASK_USER_QUESTION_PLUGIN_ID,
   ASK_USER_QUESTION_TOOL_NAME,
   isMachineAllowedPluginAgentTool,
   requireCallerMachineHostId,
@@ -85,13 +86,24 @@ async function isPluginAgentToolEnabledForThread(
 function streamToolCallResponse(
   result: Promise<ToolCallResponse>,
   abortController: AbortController,
+  pluginId: string,
 ): Response {
+  const question = pluginId === ASK_USER_QUESTION_PLUGIN_ID;
+  let keepalive: ReturnType<typeof setInterval> | undefined;
   const body = new ReadableStream<Uint8Array>({
     cancel() {
+      clearInterval(keepalive);
       abortController.abort();
     },
     start(controller) {
-      void result.then(
+      // The question waits 10 minutes. JSON whitespace keeps undici's 5-minute body timeout from dismissing it.
+      if (question) {
+        keepalive = setInterval(
+          () => controller.enqueue(textEncoder.encode("\n")),
+          60_000,
+        );
+      }
+      const sent = result.then(
         (response) => {
           try {
             controller.enqueue(textEncoder.encode(JSON.stringify(response)));
@@ -102,10 +114,15 @@ function streamToolCallResponse(
         },
         (error) => controller.error(error),
       );
+      void sent.finally(() => clearInterval(keepalive));
     },
   });
   return new Response(body, {
-    headers: { "content-type": "application/json; charset=UTF-8" },
+    headers: {
+      "content-type": "application/json; charset=UTF-8",
+      // Compression would buffer the keepalives.
+      ...(question ? { "cache-control": "no-transform" } : {}),
+    },
   });
 }
 
@@ -230,6 +247,7 @@ export function registerInternalToolCallRoutes(app: Hono, deps: AppDeps): void {
             },
           }),
           controller,
+          pluginTool.pluginId,
         );
       }
 

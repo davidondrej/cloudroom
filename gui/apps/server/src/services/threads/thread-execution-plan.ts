@@ -93,7 +93,7 @@ export function resolveExistingThreadPermissionMode(
   deps: Pick<AppDeps, "db" | "providerRegistry"> &
     Partial<Pick<AppDeps, "historyStore">>,
   threadId: string,
-  options?: { providerId?: string },
+  options?: { providerId?: string; requested?: PermissionMode | undefined },
 ): PermissionMode {
   const thread = getThread(deps.db, threadId);
   if (!thread) {
@@ -144,6 +144,7 @@ export function resolveExistingThreadPermissionMode(
       {
         ...policy,
         lastExecutionPermissionMode,
+        requestedPermissionMode: options?.requested,
         thread: effectiveThread,
       },
     ),

@@ -128,6 +128,14 @@ export type TimelineParentChangeSystemRow = z.infer<
 export type TimelineParentChange =
   TimelineParentChangeSystemRow["parentChange"];
 
+/** The first message to `provider` failed, so `model` took over. */
+const firstFailureSchema = z.object({
+  provider: text,
+  model: text,
+  kind: z.enum(["signed_out", "missing", "limit", "failed"]),
+});
+export type TimelineFirstFailure = z.infer<typeof firstFailureSchema>;
+
 export const timelineSystemRowSchema = z.union([
   z.object({
     ...systemBase,
@@ -187,6 +195,7 @@ export const timelineSystemRowSchema = z.union([
       neverStopReturn: z
         .object({ fromProvider: text, toProvider: text, toModel: textOrNull })
         .optional(),
+      firstFailure: firstFailureSchema.optional(),
       /** Automatic credit refund for broken compute or spot GPU reclaim. */
       creditRefund: creditRefundSchema.optional(),
       completedAt,

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 import uuid
+from xml.etree import ElementTree
 
 spec = importlib.util.spec_from_file_location('preview', Path(__file__).parents[1] / 'src/preview/client.py')
 preview = importlib.util.module_from_spec(spec)
@@ -508,6 +509,11 @@ class WindowsPathTests(unittest.TestCase):
             copied = push('👑.txt')
             self.assertEqual(copied.returncode, 0, copied.stderr)
             self.assertTrue((target / '👑.txt').is_file())
+
+    def test_windows_helper_runs_at_normal_priority_without_elevation(self):
+        task = ElementTree.fromstring(preview.windows_task_xml(Path('preview')))
+        self.assertEqual(task.findtext('{*}Settings/{*}Priority', '7'), '5')
+        self.assertEqual(task.findtext('{*}Principals/{*}Principal/{*}RunLevel'), 'LeastPrivilege')
 
     def test_windows_preview_tools_run_without_a_console(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(preview, 'WINDOWS', True), \

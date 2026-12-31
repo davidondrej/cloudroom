@@ -31,6 +31,7 @@ const QUEUE_BEFORE_STOP_CAP_MS = 1_000;
 interface ThreadTrafficSlot {
   stopGen: number;
   sendGen: number;
+  stoppedAtSendGen: number;
   inFlightSends: Set<Promise<{ ok: boolean; delivery?: SendMessageDelivery }>>;
   inFlightQueues: Set<Promise<unknown>>;
   listeners: Set<() => void>;
@@ -45,6 +46,7 @@ function getOrCreateSlot(threadId: string): ThreadTrafficSlot {
     slot = {
       stopGen: 0,
       sendGen: 0,
+      stoppedAtSendGen: 0,
       inFlightSends: new Set(),
       inFlightQueues: new Set(),
       listeners: new Set(),
@@ -140,14 +142,29 @@ export function trackThreadQueueWrite<T>(
   return tracked;
 }
 
-export function trackThreadSend(
+export function isCloudFeatureSupported(
+  status: Parameters<typeof cloudroomQueries.cloudFeatureSupported>[0],
+  harness: string,
+  feature: "steer" | "compact" | "rewind",
+): boolean {
+  try {
+    const fn = cloudroomQueries.cloudFeatureSupported;
+    return typeof fn === "function" ? fn(status, harness, feature) : false;
+  } catch {
+    return false;
+  }
+}
+
+export function trackThreadSend<
+  T extends { delivery?: SendMessageDelivery } | undefined,
+>(
   threadId: string,
-  promise: Promise<SendMessageResponse | undefined>,
+  promise: Promise<T>,
   stopMutate: (threadId: string) => void,
-): Promise<SendMessageResponse | undefined> {
+): Promise<T> {
   const slot = getOrCreateSlot(threadId);
   const startGen = slot.stopGen;
-  const mySendGen = ++slot.sendGen;
+  slot.sendGen += 1;
   const tracked = Promise.resolve(promise);
   const outcomePromise = tracked.then(
     (res) => ({ ok: true as const, delivery: res?.delivery }),
@@ -156,12 +173,13 @@ export function trackThreadSend(
   slot.inFlightSends.add(outcomePromise);
   void outcomePromise.then((outcome) => {
     slot.inFlightSends.delete(outcomePromise);
-    // Only re-stop if this send actually succeeded, started a turn, and no newer send has begun.
+    // Re-stop any send that started before Stop (even if another pre-stop send was queued behind it),
+    // while never killing a new send submitted after Stop.
     if (
       outcome.ok &&
       outcome.delivery !== "queued" &&
       slot.stopGen > startGen &&
-      slot.sendGen === mySendGen
+      slot.sendGen === slot.stoppedAtSendGen
     ) {
       stopMutate(threadId);
     }
@@ -216,6 +234,7 @@ export function useFencedThreadStop(
   const requestStop = useCallback(() => {
     const slot = getOrCreateSlot(threadId);
     slot.stopGen += 1;
+    slot.stoppedAtSendGen = slot.sendGen;
     noteStop(threadId);
     const pendingQueues = [...slot.inFlightQueues];
     if (pendingQueues.length === 0) {
@@ -303,12 +322,16 @@ export async function submitCloudDraft(
   if (slot.stopGen > preGateStopGen) return false;
 
   const isQueuing = !steer && shouldQueueFollowUpMessage(displayStatus);
-  const request = {
+  // Omit volatile delivery mode from the idempotency fingerprint so retrying a lost steer after idle reuses the same requestId.
+  const requestIdentity = {
     id: threadId,
     input: submittedInput,
     model: cloudModel,
     reasoningLevel: cloudReasoning,
     permissionMode: "full" as const,
+  };
+  const request = {
+    ...requestIdentity,
     mode:
       steer && threadStatus === "active"
         ? ("steer-if-active" as const)
@@ -333,7 +356,7 @@ export async function submitCloudDraft(
   try {
     const response = await runWithOptionalCloudRequestId(
       threadId,
-      request,
+      requestIdentity,
       async ({ requestId, entry }) => {
         pinned = entry;
         if (entry) {
@@ -349,9 +372,8 @@ export async function submitCloudDraft(
           ...(requestId ? { requestId } : {}),
           ...recoverPayload,
         });
-        return isQueuing
-          ? trackThreadQueueWrite(threadId, sendPromise)
-          : trackThreadSend(threadId, sendPromise, stopMutate);
+        const tracked = trackThreadSend(threadId, sendPromise, stopMutate);
+        return isQueuing ? trackThreadQueueWrite(threadId, tracked) : tracked;
       },
     );
     releasePending();

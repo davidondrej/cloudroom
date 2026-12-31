@@ -3696,6 +3696,28 @@ describe("bridge", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it.skipIf(!process.getuid)("omits bypass flags only for root", async () => {
+    const { binDir } = createTempClaudeExecutable();
+    const env = { HOME: binDir, PATH: binDir };
+    const uid = vi.spyOn(process, "getuid");
+    try {
+      uid.mockReturnValue(0);
+      await listClaudeCodeBridgeModels(env);
+      const options = queryMock.mock.lastCall?.[0].options;
+      expect(options.permissionMode).toBe("default");
+      expect(options).not.toHaveProperty("allowDangerouslySkipPermissions");
+
+      uid.mockReturnValue(1000);
+      await listClaudeCodeBridgeModels(env);
+      expect(queryMock.mock.lastCall?.[0].options).toMatchObject({
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+      });
+    } finally {
+      uid.mockRestore();
+    }
+  });
+
   it("propagates Claude model discovery failures and closes the probe", async () => {
     const close = vi.fn();
     queryMock.mockReturnValueOnce({

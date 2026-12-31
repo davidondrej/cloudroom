@@ -141,7 +141,9 @@ export function enqueueThreadSend<T>(
   queryClient: QueryClient,
   threadId: string,
   task: (updated: SettledExecutionUpdate) => Promise<T>,
+  options?: { cancelOnStop?: boolean },
 ): Promise<T> {
+  const cancelOnStop = options?.cancelOnStop ?? true;
   // Capture the active switch and Stop timestamp at submit time so queued sends also abort on failure or Stop.
   const submitTime = Date.now();
   const submitted = ++sendOrder;
@@ -167,7 +169,7 @@ export function enqueueThreadSend<T>(
         }
         await waitForThreadExecutionSave(queryClient, threadId);
       }
-      if ((threadStops.get(threadId) ?? 0) > submitted)
+      if (cancelOnStop && (threadStops.get(threadId) ?? 0) > submitted)
         throw new Error("Not sent: you stopped the agent.");
       return task(
         latestExecutionUpdateForWait(

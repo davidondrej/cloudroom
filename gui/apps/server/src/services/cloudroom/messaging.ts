@@ -680,6 +680,8 @@ export class CloudMessaging {
     void this.children.noticeCloudParent(threadId, "not_started", "start", message).catch((error: unknown) => this.rt.host.warn("A child report could not be sent", error, { threadId }));
     // A Local parent hears it too, say a Codex usage limit (#2513).
     this.children.tellLocalParent(threadId, "failed", "start", message);
+    // Only the agent's own refusal: a sandbox or folder that failed would fail any agent.
+    if (step === "start") this.rt.host.announceTurnFailed(threadId);
   }
 
   progress(threadId: string, steps: StartStep[], block?: "completed" | "failed"): void {

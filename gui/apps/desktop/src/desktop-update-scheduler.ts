@@ -33,6 +33,7 @@ function areDesktopInfoValuesEqual(
 ): boolean {
   return (
     left.lastCheckedAt === right.lastCheckedAt &&
+    left.downloadProgress === right.downloadProgress &&
     left.downloadState === right.downloadState &&
     left.installFailed === right.installFailed &&
     left.latestVersion === right.latestVersion &&

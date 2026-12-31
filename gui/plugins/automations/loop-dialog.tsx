@@ -29,7 +29,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { failurePause, type FailurePause } from "./lib/paused.js";
-import { loginOf } from "./paused-notice.js";
+import { loginOf, useFixThread } from "./paused-notice.js";
 import {
   Select,
   SelectContent,
@@ -264,7 +264,7 @@ export type LoopDialogLoop = {
   /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
   ifChanged?: string | true | null;
   backoff?: { maxMs: number; streak: number } | null;
-  /** Its own failures paused it (not turned off by hand). */
+  /** Its own failures paused it, or a plan limit holds it (not turned off by hand). */
   paused?: FailurePause | null;
   /** Why a due Local loop hasn't started yet (#4321). */
   waiting?: string;
@@ -687,7 +687,7 @@ export function LoopDialog({
   context: LoopDialogContext;
   priority: Priority;
   onPriorityChange: (priority: Priority) => void;
-  onEnabledChange: (enabled: boolean) => void;
+  onEnabledChange: (enabled: boolean) => void | Promise<void>;
   onRun: () => void;
   onFix?: () => void;
   fixing?: boolean;
@@ -738,6 +738,9 @@ export function LoopDialog({
     loop.fallback === undefined
       ? undefined
       : fallbackAgents.find((each) => each.provider !== loop.agent?.providerId);
+  // A paused loop's Resume waits for its first run, to say whether it worked.
+  const [trying, setTrying] = useState(false);
+  const fix = useFixThread(loop.name);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [savingAgent, setSavingAgent] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
@@ -968,11 +971,15 @@ export function LoopDialog({
             <Switch
               size="default"
               checked={loop.enabled}
+              disabled={trying}
               aria-label={`${loop.enabled ? "Pause" : "Resume"} ${loop.name}`}
-              onCheckedChange={onEnabledChange}
+              onCheckedChange={(enabled) => {
+                setTrying(enabled && Boolean(loop.paused));
+                void Promise.resolve(onEnabledChange(enabled)).finally(() => setTrying(false));
+              }}
             />
             <span className="text-sm text-foreground">
-              {loop.enabled ? "Active" : loop.paused ? "Paused" : "Off"}
+              {trying ? "Trying…" : loop.paused ? "Paused" : loop.enabled ? "Active" : "Off"}
             </span>
             <span className="flex-1" />
             <DropdownMenu>
@@ -1367,9 +1374,9 @@ export function LoopDialog({
                   type="button"
                   className={loop.webhook ? "w-full" : "flex-1"}
                   disabled={fixing}
-                  onClick={onFix}
+                  onClick={fix ? fix.open : onFix}
                 >
-                  {fixing ? "Starting…" : "Fix"}
+                  {fix ? fix.label : fixing ? "Starting…" : "Fix"}
                 </Button>
               ) : null}
               {loop.webhook ? null : (

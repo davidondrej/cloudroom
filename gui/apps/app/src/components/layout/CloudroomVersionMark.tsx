@@ -58,7 +58,7 @@ export function CompactHeaderVersionMark() {
     <div
       className={cn(
         CHROME_ROW_CLASS,
-        "pointer-events-none fixed inset-x-0 top-[env(safe-area-inset-top)] z-10 justify-center select-none text-[10px] leading-none text-muted-foreground/60",
+        "pointer-events-none fixed inset-x-0 top-[env(safe-area-inset-top)] mt-[var(--room-update-banner-height,0px)] z-10 justify-center select-none text-[10px] leading-none text-muted-foreground/60",
       )}
     >
       {version}

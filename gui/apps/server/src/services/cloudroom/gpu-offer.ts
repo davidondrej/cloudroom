@@ -8,7 +8,9 @@ import { appendSystemErrorEvent } from "../threads/thread-events.js";
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { cloudroom, isCloudThread } from "./commands.js";
 import { publicError } from "./protocol.js";
+import { sandboxThread } from "./sandboxes.js";
 import { gpuJobOf, lastSlowRun, type Item } from "./slow-jobs.js";
+import { binding } from "./store.js";
 
 // "Faster on a GPU" next to a slow command in a Cloud thread (docs/scopes/gpus.md, "Slow jobs offer a GPU"). The app asks
 // once a command has run 30 seconds, and `early`, after 2, for one that took minutes before (GpuOffer.tsx). The free checks
@@ -29,10 +31,12 @@ type Offer = z.infer<typeof offerSchema>;
 /** Each command is checked once, whatever windows show it. Null: no offer, or already clicked. */
 const offers = new Map<string, Promise<Offer | null>>();
 const keyOf = (item: Item) => `${item.threadId}:${item.itemId}`;
+/** Only a thread with its own Cloud sandbox authenticates Core under its own thread ID (shared-sandbox children use their parent's). */
+const ownSandbox = (deps: AppDeps, threadId: string) => sandboxThread(binding(deps.db, threadId)?.coreUrl ?? "") === threadId;
 
 export async function gpuOffer(deps: AppDeps, { early, ...item }: Item & { early?: boolean }): Promise<Pick<Offer, "label" | "title" | "note"> | null> {
   const thread = getThread(deps.db, item.threadId);
-  if (!thread || !isCloudThread(thread) || !(await onPaidPlan(deps))) return null;
+  if (!thread || !isCloudThread(thread) || !ownSandbox(deps, item.threadId) || !(await onPaidPlan(deps))) return null;
   // An early check has its own slot, so its no leaves the 30-second check open.
   const key = keyOf(item), slot = early ? `${key}:early` : key, found = offers.get(key) ?? offers.get(slot) ?? check(deps, item, early);
   if (offers.size > 1_000) offers.clear();
@@ -63,6 +67,7 @@ async function check(deps: AppDeps, item: Item, early?: boolean): Promise<Offer 
 /** The click: shows the approval card, or starts at once when the thread's approved budget covers it. */
 export async function acceptGpuOffer(deps: AppDeps, item: Item): Promise<void> {
   const { threadId } = item, key = keyOf(item);
+  if (!ownSandbox(deps, threadId)) throw new ApiError(409, "gpu_offer", "This GPU offer is no longer available.");
   const offer = await offers.get(key);
   if (!offer) throw new ApiError(409, "gpu_offer", "This GPU offer is no longer available.");
   // Gone in every window from the click on, and back if it fails.

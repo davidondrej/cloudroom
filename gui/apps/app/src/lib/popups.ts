@@ -13,7 +13,7 @@ export type Strike = { at: number; label: string; detail: string; step?: string 
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
 /** A warning a teammate wrote by hand after reviewing the account (docs/scopes/banning-policy.md). */
 export type ManualWarning = { id: string; items: { message: string; reason: string }[] };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; manualWarning?: ManualWarning | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; answer: string | null }[] };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; manualWarning?: ManualWarning | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null; corner?: { card: string; key: string; at: number; answer: string | null }[] };
 /** The card after an update: this account's own fixes, then what is new. Three rows in all. */
 export type ReleaseNotes = { version: string; fixed: string[]; lines: string[] };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };

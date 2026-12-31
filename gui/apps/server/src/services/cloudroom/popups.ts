@@ -8,6 +8,7 @@ import type { AppDeps } from "../../types.js";
 import { noteKnowsRoomCli } from "../system/agent-starts.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
+import { callEnglishQualified } from "./call-english.js";
 import { cloudroom, importedThreadIds } from "./commands.js";
 import { releaseNotesDue, releasesSchema, type Releases } from "./release-notes.js";
 import { promptCount } from "./star-prompt.js";
@@ -49,10 +50,12 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // longer: the Partner card is back after 14 days, and the ticket would never get a turn.
 // `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
 // `gift` says free credits landed. The website opens its showing when it adds them, and it stays until closed.
+// `checkout` is "Finish getting Super", once per plan. The website opens its showing with its first email about it.
 // `rating` is the pill above the chat input that asks for stars, once (docs/scopes/marketing.md#rating-pill-david-2026-12-26).
 const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
   invite: {},
   gift: {},
+  checkout: {},
   call: { everyDays: 3 },
   checklist: {},
   wrapped: {},
@@ -363,7 +366,8 @@ let ticket: { key: string; at: number; value: CallTicket | null } | null = null;
 
 /** The call ticket at the top right (docs/scopes/calls.md#the-ticket-in-the-app), or null when this account is owed
  *  none. The website decides eligibility (`callEligible` in planUsage) and gives the link; asked at most once an hour
- *  so ineligible Free accounts cost the website nothing. */
+ *  so ineligible Free accounts cost the website nothing. Before rendering, a cached Jev 1.16 check verifies the user
+ *  prompts primarily in clear English (ADR 20261231-203205); failing accounts return null so the corner spot stays free. */
 export async function callTicket(deps: AppDeps): Promise<CallTicket | null> {
   const sandboxes = cloudroom(deps).sandboxes, account = await sandboxes.account(), plan = sandboxes.currentPlan();
   const eligible = sandboxes.planUsage(false)?.callEligible ?? (Boolean(plan) && plan !== "free");
@@ -372,6 +376,10 @@ export async function callTicket(deps: AppDeps): Promise<CallTicket | null> {
     const parsed = ticketSchema.safeParse(await sandboxes.popups({ call: "ticket" }).catch(() => null));
     ticket = { key: account.userId, at: Date.now(), value: parsed.success ? parsed.data.ticket : null };
   }
+  if (!ticket.value) return null;
+  const state = await popupState(deps);
+  if (!state || !cornerMay(state.corner, "call", ticket.value.again ? "again" : "first")) return null;
+  if (!(await callEnglishQualified(deps, account.userId))) return null;
   return ticket.value;
 }
 

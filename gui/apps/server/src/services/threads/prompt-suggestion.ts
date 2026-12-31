@@ -22,6 +22,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import type { AppDeps } from "../../types.js";
+import { AiServiceCallError } from "../ai/ai-service-call.js";
 import {
   INFERENCE_POLICY,
   inferenceCompleteWithFallback,
@@ -30,6 +31,7 @@ import { claudeAuthStatus } from "../cloudroom/claude-token.js";
 import { providerLoginEnv } from "../hosts/host-environment.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import type { PluginService } from "../plugins/plugin-service.js";
+import type { TelemetryEvent } from "../system/telemetry.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { getLastThreadOutput, threadOutputText } from "./thread-data.js";
 import { clip, signedInHarnesses } from "./thread-purpose.js";
@@ -72,8 +74,10 @@ const providerAccountsSchema = z.array(
 );
 
 type ModelPair = { primary: string; fallback: string };
-type CacheEntry = { dataDir: string; promptHash: string; seq: number; value: Promise<string | null> };
-type DiskEntry = { seq: number; suggestion: string | null };
+/** `reason`: why nothing shows (docs/scopes/prompt-suggestions.md#telemetry). Unset when the user moved on first. */
+type Answer = { suggestion: string | null; reason?: string };
+type CacheEntry = { dataDir: string; promptHash: string; seq: number; model: string; value: Promise<Answer> };
+type DiskEntry = Answer & { seq: number };
 type DiskCache = {
   dataDir: string;
   promptHash: string;
@@ -208,10 +212,10 @@ async function ensureDiskCache(dataDir: string, promptHash: string): Promise<Dis
   return current;
 }
 
-function saveDiskEntry(state: DiskCache, promptHash: string, threadId: string, seq: number, suggestion: string | null): void {
+function saveDiskEntry(state: DiskCache, promptHash: string, threadId: string, entry: DiskEntry): void {
   if (state.promptHash !== promptHash || diskCache !== state) return;
   delete state.entries[threadId];
-  state.entries[threadId] = { seq, suggestion };
+  state.entries[threadId] = entry;
   const keys = Object.keys(state.entries);
   if (keys.length > MAX_CACHED_THREADS) delete state.entries[keys[0]!];
   if (state.saveTimer) return;
@@ -257,7 +261,7 @@ function getCachedPromise(
   promptHash: string,
   seq: number,
   signal: AbortSignal | undefined,
-): Promise<string | null> | null {
+): Promise<Answer> | null {
   const cached = cache.get(threadId);
   if (!cached || cached.dataDir !== dataDir || cached.promptHash !== promptHash || cached.seq !== seq) return null;
   if (activeRun?.threadId === threadId && activeRun.seq === seq && activeRun.promptHash === promptHash) {
@@ -268,7 +272,7 @@ function getCachedPromise(
 }
 
 export async function promptSuggestion(
-  deps: CommandResultSideEffectsDeps,
+  deps: AppDeps,
   threadId: string,
   signal?: AbortSignal,
   plugins?: PluginService,
@@ -286,22 +290,40 @@ export async function promptSuggestion(
     preferences["promptSuggestions.model"].value,
     plugins,
   );
-  if (!models || signal?.aborted) return null;
+  if (signal?.aborted) return null;
+  const provider = thread.providerId;
+  if (!models) {
+    report(deps, "no_login", { action: "none", provider, reason: "no_login" });
+    return null;
+  }
 
   const { seq, turnId } = turn;
-  const dataDir = deps.config.dataDir;
   const instructions = preferences["promptSuggestions.prompt"].value;
+  const { suggestion, reason } = await answerTurn(deps, { threadId, seq, turnId, instructions, models }, signal);
+  if (reason && !signal?.aborted) {
+    report(deps, `${threadId}:${seq}:none`, { action: "none", provider, model: modelId(models), reason });
+  }
+  return suggestion;
+}
+
+async function answerTurn(
+  deps: CommandResultSideEffectsDeps,
+  { threadId, seq, turnId, instructions, models }: { threadId: string; seq: number; turnId: string; instructions: string; models: ModelPair },
+  signal: AbortSignal | undefined,
+): Promise<Answer> {
+  const dataDir = deps.config.dataDir;
+  const model = modelId(models);
   const promptHash = hashPrompt(`${instructions}\0${models.primary}`);
 
   const memoryHit = getCachedPromise(threadId, dataDir, promptHash, seq, signal);
   if (memoryHit) return memoryHit;
 
   const disk = await ensureDiskCache(dataDir, promptHash);
-  if (signal?.aborted) return null;
+  if (signal?.aborted) return { suggestion: null };
   const persisted = disk.entries[threadId];
   if (persisted?.seq === seq) {
-    setMemoryCache(threadId, { dataDir, promptHash, seq, value: Promise.resolve(persisted.suggestion) });
-    return persisted.suggestion;
+    setMemoryCache(threadId, { dataDir, promptHash, seq, model, value: Promise.resolve(persisted) });
+    return persisted;
   }
 
   const afterLoadHit = getCachedPromise(threadId, dataDir, promptHash, seq, signal);
@@ -319,27 +341,29 @@ export async function promptSuggestion(
 
   let entry: CacheEntry;
   const value = suggest(deps, threadId, turnId, instructions, models, controller.signal)
-    .then((suggestion) => {
+    .then((answer): Answer => {
       if (controller.signal.aborted) {
         if (cache.get(threadId) === entry) cache.delete(threadId);
-        return null;
+        return { suggestion: null };
       }
-      saveDiskEntry(disk, promptHash, threadId, seq, suggestion);
-      return suggestion;
+      saveDiskEntry(disk, promptHash, threadId, { seq, ...answer });
+      return answer;
     })
-    .catch((error: unknown) => {
-      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+    .catch((error: unknown): Answer => {
+      const cancelled = controller.signal.aborted;
+      if (cancelled || (error instanceof Error && error.name === "AbortError")) {
         if (cache.get(threadId) === entry) cache.delete(threadId);
-        return null;
+        // Nobody cancelled it, so the time budget ran out.
+        return cancelled ? { suggestion: null } : { suggestion: null, reason: "timeout" };
       }
       deps.logger.debug({ error, threadId }, "Prompt suggestion failed");
-      return null;
+      return { suggestion: null, reason: error instanceof AiServiceCallError ? error.code : "failed" };
     })
     .finally(() => {
       if (activeRun === run) activeRun = null;
     });
 
-  entry = { dataDir, promptHash, seq, value };
+  entry = { dataDir, promptHash, seq, model, value };
   setMemoryCache(threadId, entry);
   return value.finally(detach);
 }
@@ -368,16 +392,24 @@ export async function promptSuggestionEvent(
 ): Promise<void> {
   const cached = cache.get(threadId);
   const thread = getThread(deps.db, threadId);
-  if (!cached || !thread || !(await cached.value)) return;
-  const key = `${threadId}:${cached.seq}:${action}`;
+  if (!cached || !thread || !(await cached.value).suggestion) return;
+  report(deps, `${threadId}:${cached.seq}:${action}`, { action, provider: thread.providerId, model: cached.model });
+}
+
+/** Sends each key once per app run. */
+function report(
+  deps: Pick<AppDeps, "telemetry">,
+  key: string,
+  properties: Extract<TelemetryEvent, { name: "prompt_suggestion" }>["properties"],
+): void {
   if (reported.has(key)) return;
   reported.add(key);
   if (reported.size > 1_000) reported.delete(reported.values().next().value!);
-  deps.telemetry.capture({
-    name: "prompt_suggestion",
-    properties: { action, provider: thread.providerId },
-  });
+  deps.telemetry.capture({ name: "prompt_suggestion", properties });
 }
+
+/** The model asked first, without its service, like `claude-sonnet-5-6`. */
+const modelId = ({ primary }: ModelPair) => primary.slice(primary.indexOf("/") + 1);
 
 async function suggest(
   deps: CommandResultSideEffectsDeps,
@@ -386,11 +418,11 @@ async function suggest(
   instructions: string,
   models: ModelPair,
   signal: AbortSignal,
-): Promise<string | null> {
-  if (signal.aborted) return null;
+): Promise<Answer> {
+  if (signal.aborted) return { suggestion: null };
   const messages = userMessages(deps.db, threadId).slice(0, RECENT_MESSAGES);
   const reply = getLastThreadOutput(deps.db, threadId, turnId);
-  if (!messages[0] || !reply) return null;
+  if (!messages[0] || !reply) return { suggestion: null, reason: "no_text" };
   const budgetSignal = AbortSignal.any([
     signal,
     AbortSignal.timeout(INFERENCE_POLICY.promptSuggestion.timeoutMs),
@@ -419,8 +451,10 @@ async function suggest(
     signal: budgetSignal,
     timeoutMs: INFERENCE_POLICY.promptSuggestion.timeoutMs,
   });
-  const text = result ? cleanSuggestion(result.suggestion) : null;
-  return text && !repeats(text, messages[0].text) ? text : null;
+  if (!result) return { suggestion: null, reason: "failed" };
+  if (!result.suggestion.trim()) return { suggestion: null, reason: "silent" };
+  const text = cleanSuggestion(result.suggestion);
+  return text && !repeats(text, messages[0].text) ? { suggestion: text } : { suggestion: null, reason: "filtered" };
 }
 
 const words = (text: string) =>
@@ -557,7 +591,7 @@ export function cleanSuggestion(raw: string): string | null {
     .trim()
     .replace(/^["'`“”‘’]+|["'`“”‘’]+$/gu, "");
   if (!text || text.length > MAX_SUGGESTION_LENGTH) return null;
-  if (text.split(" ").length > 12) return null;
+  if (text.split(" ").length > 14) return null;
   if (/[.!?]\s+\S/u.test(text)) return null;
   if (
     /^(let me|i'll|i will|i've|here's|here is|sure|great|thanks|thank you|looks good|perfect|awesome|nice|want me to|would you like|should i|shall i|do you want me to)\b/iu.test(

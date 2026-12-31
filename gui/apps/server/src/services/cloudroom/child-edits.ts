@@ -257,15 +257,26 @@ export async function takeEdits(deps: AppDeps, childId: string): Promise<string>
 
     const mergeBase = stripped?.base ?? edits.base, mergeNewest = stripped?.newest ?? edits.newest;
     const undo = "git restore --source=$commit --worktree -- :/", git_ = 'GIT_INDEX_FILE="$index" git';
+    const backup = `${edits.ref}-backup-${Date.now()}`;
     const [saved = "", ...clashes] = await run(
-      ...snapshotScript(`${edits.ref}-backup-${Date.now()}`, true, UNPACKED,
+      ...snapshotScript(backup, true, UNPACKED,
         `${git_} ls-files -v | LC_ALL=C sed -n 's/^[a-z] //p' > "$paths" && ${git_} update-index --no-assume-unchanged --stdin < "$paths" && ${git_} update-index --remove --stdin < "$paths" || exit 1`),
       // Git opens a submodule here to merge it, and would fetch its missing commits with the submodule's own config.
       `git ls-tree -r "$commit" > "$paths" && ! grep -q '^160000 ' "$paths" || export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none`,
       // Disable directory rename detection so a parent directory rename cannot redirect a non-ignored child file onto a local ignored path.
       `env "GITHEAD_$commit=yours" GITHEAD_${mergeNewest}=subagent ${git_} -c merge.directoryRenames=false merge-recursive ${mergeBase} -- "$commit" ${mergeNewest} >/dev/null 2>"$err"; [ $? -le 1 ] || { cat "$err" >&2; echo "If any file changed, bring yours back: ${undo}" >&2; exit 1; }`,
       `printf '%s\\0' "${undo}"; ${git_} diff --name-only -z --diff-filter=U --ignore-submodules=dirty`,
-    );
+    ).catch(async (error: unknown) => {
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (!(cause instanceof Error && "code" in cause && cause.code === 1)) throw error;
+      deps.logger.warn({ childId, err: error }, "Failed to take a subagent's edits");
+      // Only a completed backup has a ref. The merge may already have changed files.
+      const commit = await sha(repo.top, backup);
+      const check = "Run git status --untracked-files=all and check the server log for the Git error.";
+      throw new ApiError(409, "edits_unavailable", commit
+        ? `Git could not merge the edits. ${check} If any file changed, bring yours back: ${undo.replace("$commit", commit)}`
+        : `Git could not back up the local folder. ${check}`);
+    });
     if (edits.start && !(await sha(repo.top, `${edits.ref}-base`))) await git(repo.top, ["update-ref", `${edits.ref}-base`, edits.start]);
     await git(repo.top, ["update-ref", `${edits.ref}-taken`, edits.newest]);
     return [

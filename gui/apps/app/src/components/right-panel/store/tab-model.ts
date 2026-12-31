@@ -328,6 +328,10 @@ export function createBrowserFixedPanelTab(args: {
   };
 }
 
+/** The user opened it, not an agent: agents' tabs have an ID with dashes. */
+export const isUserBrowserTab = ({ id }: BrowserFixedPanelTab): boolean =>
+  /^browser:[\da-f]{32}:/u.test(id);
+
 export function createTerminalFixedPanelTab(args: {
   target?: TerminalCreateTarget;
   terminalId: string;

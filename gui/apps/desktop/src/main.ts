@@ -300,8 +300,10 @@ import {
   ensurePackagedUserShellPath,
 } from "./desktop-shell-path.js";
 import {
+  guardLocalWindowLoad,
   reloadWhenRendererGone,
   resolveDesktopReloadShortcut,
+  type LocalLoadGuardHandle,
 } from "./desktop-reload-shortcut.js";
 import {
   createRendererAutoRefresh,
@@ -522,6 +524,11 @@ const localServerGate = createLocalServerGate({
 let roomAppLoaded = false;
 let startupRetryUrl: string | null = null;
 let startupRetryPending = false;
+const windowLoadGuards = new WeakMap<BrowserWindow, LocalLoadGuardHandle>();
+const windowLoadRetries = new WeakMap<
+  WebContents,
+  { errorUrl: string; retryUrl: string }
+>();
 let stoppingForQuit = false;
 let quitting = false;
 // Set once an update install starts, until it fails without exiting.
@@ -1457,8 +1464,11 @@ function deliverOpenLink(url: string): void {
 
 function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
   const webContentsId = browserWindow.webContents.id;
-  (browserWindow as BrowserWindow).webContents.on("did-navigate", () => {
+  (browserWindow as BrowserWindow).webContents.on("did-navigate", (_event, url) => {
     activeVoiceWebContentsIds.delete(webContentsId);
+    if (windowLoadRetries.get(browserWindow.webContents as WebContents)?.errorUrl !== url) {
+      windowLoadRetries.delete(browserWindow.webContents as WebContents);
+    }
   });
   (browserWindow as BrowserWindow).webContents.on("render-process-gone", () => {
     activeVoiceWebContentsIds.delete(webContentsId);
@@ -2057,6 +2067,11 @@ async function openServerDaemonLogs(): Promise<void> {
 async function loadWindowUrl(args: LoadWindowUrlArgs): Promise<void> {
   startupRetryUrl = null;
   currentWindowUrl = args.url;
+  for (const browserWindow of BrowserWindow.getAllWindows()) {
+    if (!browserWindow.isDestroyed()) {
+      windowLoadRetries.delete(browserWindow.webContents);
+    }
+  }
   if (desktopWindowFactory === null) {
     return;
   }
@@ -2263,6 +2278,56 @@ async function loadStartupError(args: LoadStartupErrorArgs): Promise<void> {
   await loading;
 }
 
+function isLocalAppWindowUrl(url: string): boolean {
+  const target = serverTargetStore?.getTarget();
+  if (target?.kind === "custom") return false;
+  if (target?.kind === "connect" && computerFallback === null) return false;
+  try {
+    const expected = new URL(
+      resolveDesktopWindowUrl({
+        env: process.env,
+        serverUrl: currentRuntime?.serverUrl ?? builtinServerUrl,
+      }),
+    );
+    const candidate = new URL(url);
+    return (
+      (candidate.protocol === "http:" || candidate.protocol === "https:") &&
+      candidate.origin === expected.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function showWindowLoadError(
+  browserWindow: BrowserWindow,
+  args: { details: string; retryUrl: string },
+): Promise<void> {
+  if (browserWindow.isDestroyed() || quitting) return;
+  const url = createLocalViewUrl({
+    viewModel: {
+      details: `${args.details} Logs are under ${formatLogDirectory()}/.`,
+      kind: "error",
+      logText: "",
+      retryable: true,
+      title: "Could not load Cloudroom",
+    },
+  });
+  windowLoadRetries.set(browserWindow.webContents, {
+    errorUrl: url,
+    retryUrl: args.retryUrl,
+  });
+  await browserWindow.loadURL(url).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      !message.includes("ERR_ABORTED") &&
+      !message.includes("ERR_BLOCKED_BY_CLIENT")
+    ) {
+      desktopLogger.warn(`[desktop] could not show load error view: ${message}`);
+    }
+  });
+}
+
 async function loadRoomApp(serverUrl: string): Promise<void> {
   // After a reply failed its server proof, the app loads nothing from the port until a check passes.
   if (localServerGate.blocked && !(await recheckLocalServer())) {
@@ -2274,7 +2339,25 @@ async function loadRoomApp(serverUrl: string): Promise<void> {
     currentRuntime?.serverUrl ?? builtinServerUrl,
     serverUrl,
   );
-  await loadWindowUrl({ url: serverUrl });
+  try {
+    await loadWindowUrl({ url: serverUrl });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    desktopLogger.warn(`[desktop] local app load failed: ${message}`);
+    const anyRecovering = BrowserWindow.getAllWindows().some(
+      (win) =>
+        !win.isDestroyed() && windowLoadGuards.get(win)?.isRecovering() === true,
+    );
+    if (!anyRecovering && !localServerGate.blocked && !quitting) {
+      await loadStartupError({
+        details: `Cloudroom could not load its interface (${message}). Click Try again to reload.`,
+        logs: "",
+        retryable: true,
+        title: "Could not load Cloudroom",
+      });
+    }
+    return;
+  }
   if (shouldOpenDevTools()) {
     desktopWindowFactory?.openDevTools();
   }
@@ -2422,6 +2505,8 @@ async function installDownloadedUpdate(unattended = false): Promise<void> {
   }
   // Before anything stops: a newer download may have deleted the staged installer.
   if (!desktopAutoUpdateService.installerReady()) {
+    // The top bar stays hidden until the update is ready again, so download it now, not at the next check.
+    void desktopAutoUpdateService.checkForUpdates();
     return;
   }
   const appImagePath = process.env.APPIMAGE?.trim() ?? "";
@@ -2723,9 +2808,31 @@ function registerDesktopUpdateIpc(): void {
   ipcMain.on(STARTUP_RETRY_CHANNEL, (event, ...payload: unknown[]) => {
     if (
       payload.length !== 0 ||
-      startupRetryUrl === null ||
       !applicationWindowWebContentsIds.has(event.sender.id) ||
-      event.senderFrame !== event.sender.mainFrame ||
+      event.senderFrame !== event.sender.mainFrame
+    ) {
+      return;
+    }
+    const windowRetry = windowLoadRetries.get(event.sender);
+    if (
+      windowRetry !== undefined &&
+      event.senderFrame?.url === windowRetry.errorUrl
+    ) {
+      windowLoadRetries.delete(event.sender);
+      const browserWindow = resolveApplicationWindow(event.sender);
+      if (browserWindow === null || browserWindow.isDestroyed()) return;
+      if (currentRuntime === null) {
+        startupRetryUrl = windowRetry.errorUrl;
+        void retryStartup();
+        return;
+      }
+      desktopBrowserViewManager?.prepareWindowReload(browserWindow);
+      windowLoadGuards.get(browserWindow)?.reset();
+      void browserWindow.loadURL(windowRetry.retryUrl).catch(() => undefined);
+      return;
+    }
+    if (
+      startupRetryUrl === null ||
       event.senderFrame?.url !== startupRetryUrl
     ) {
       return;
@@ -3229,6 +3336,8 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
 }
 
 async function runDesktopApp(): Promise<void> {
+  // Never add Chromium's `ignore-connections-limit` switch for 127.0.0.1: on macOS it overflows the
+  // 128-slot listen backlog during startup and strands windows blank (see docs/incidents/2026-12-31-v229-macos-blank-white-startup-window.md).
   // Must run before the first await: Electron reads feature switches once the main script's
   // synchronous part has finished.
   if (process.platform === "win32") {
@@ -4085,6 +4194,20 @@ async function runDesktopApp(): Promise<void> {
         beforeReload: () =>
           desktopBrowserViewManager?.prepareWindowReload(window),
       });
+      windowLoadGuards.set(
+        window,
+        guardLocalWindowLoad(window, {
+          beforeReload: () =>
+            desktopBrowserViewManager?.prepareWindowReload(window),
+          checkBlank: app.isPackaged,
+          isBackendReady: () =>
+            currentRuntime !== null && !localServerGate.blocked,
+          isLocalUrl: isLocalAppWindowUrl,
+          isQuitting: () => quitting || isSessionEnding(),
+          log: writeDesktopLog,
+          showError: (args) => showWindowLoadError(window, args),
+        }),
+      );
       rendererAutoRefresh?.watch(window);
       return window;
     },
@@ -4093,6 +4216,8 @@ async function runDesktopApp(): Promise<void> {
   serverUrlDialogPreloadPath = resolvedServerUrlDialogPreloadPath;
   existingServerDialogPreloadPath = resolvedExistingServerDialogPreloadPath;
   desktopWindowFactory = createDesktopWindowFactory({
+    backgroundColor: () =>
+      nativeTheme.shouldUseDarkColors ? "#101010" : "#f4f4f4",
     browserWindowCreator,
     createWindowStateKey() {
       return `window-${randomUUID()}`;

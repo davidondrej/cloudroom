@@ -171,6 +171,12 @@ def codex():
                     send(reply)
                 if text == "hold-turn":
                     continue
+                if text == "local-tool":
+                    call = {"threadId": native, "turnId": turn, "callId": "call", "tool": "video_review_submit", "arguments": {}}
+                    send({"id": 0, "method": "item/tool/call", "params": call})
+                    tool = json.loads(next(sys.stdin))
+                    send({"id": 1, "method": "item/tool/requestUserInput", "params": {"threadId": native, "turnId": turn}})
+                    Path("tool-replies").write_text(json.dumps([tool, json.loads(next(sys.stdin))]))
                 if text == "hold":
                     job = f"from pathlib import Path; import time\nfor n in range(300):\n Path('{native}.ticks').write_text(str(n)); time.sleep(.1)\n"
                     child = subprocess.Popen([sys.executable, "-c", job], start_new_session=True,
@@ -1720,6 +1726,15 @@ for line in sys.stdin:
         self.service.stop(); self.start(); self.ready()
         time.sleep(.5)
         self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
+
+    def test_resumed_codex_gets_a_tool_failure_for_a_local_plugin(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("first", "local-tool")
+        self.wait(lambda: self.status()["receipts"]["first"]["state"] == "completed", "tool turn")
+        tool, question = json.loads((self.repo / "tool-replies").read_text())
+        self.assertEqual(question["error"]["code"], -32601)
+        self.assertEqual(tool, {"id": 0, "result": {"success": False, "contentItems": [
+            {"type": "inputText", "text": "Local plugin tools are unavailable in Cloud threads."}]}})
 
     def test_codex_goal_turns_are_tracked_paused_by_stop_and_resumed_by_the_user(self):
         self.seed(); self.start(); self.ready()

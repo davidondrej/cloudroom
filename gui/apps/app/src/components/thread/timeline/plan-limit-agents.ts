@@ -52,6 +52,8 @@ export interface PlanLimitAgent extends PlanLimitModel {
   tint: CSSProperties | undefined;
   /** Every model of this agent, for its own menu. */
   models: PlanLimitModel[];
+  /** Set when a click also gives it more access than the thread has. */
+  permissionMode?: "full";
 }
 
 /** The id of the timeline's last row, when a plan limit stopped that turn. */
@@ -364,6 +366,12 @@ export function usePlanLimitAgents(
     ) ??
     null;
   const canSwitchAgent = !macIsOff();
+  // Our own agents run with full access only, so on a thread with less, the button says it gives them that.
+  const permissionMode = isCloud ? null : (local.data?.permissionMode ?? null);
+  const withAccess = (agent: PlanLimitAgent | undefined): PlanLimitAgent | null =>
+    agent && permissionMode !== null && permissionMode !== "full"
+      ? { ...agent, name: `${agent.name} (full access)`, modelLabel: `${agent.modelLabel}, full access`, permissionMode: "full" }
+      : (agent ?? null);
   return {
     thread,
     environmentId,
@@ -379,13 +387,13 @@ export function usePlanLimitAgents(
     selfResetsAt: resetOf(providerId, currentModel),
     selfLimit,
     reasoningLevel: currentReasoning ?? null,
-    permissionMode: isCloud ? null : (local.data?.permissionMode ?? null),
+    permissionMode,
     agents: canSwitchAgent ? planAgents : [],
     /** Cloudroom Agent, once the thread's own model is known: the switch keeps its reasoning level. */
-    cloudroomAgent: canSwitchAgent && currentModelLoaded ? (own ?? null) : null,
+    cloudroomAgent: canSwitchAgent && currentModelLoaded ? withAccess(own) : null,
     /** Uncensored harness, shown as its own split button on refusals and plan limits. */
     uncensoredAgent:
-      canSwitchAgent && currentModelLoaded ? (uncensored ?? null) : null,
+      canSwitchAgent && currentModelLoaded ? withAccess(uncensored) : null,
     /** Its plugin is on, but the agent is not installed on this computer yet: the card installs it first. */
     cloudroomAgentMissing:
       canSwitchAgent &&

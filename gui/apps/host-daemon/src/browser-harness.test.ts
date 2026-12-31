@@ -400,6 +400,37 @@ it.skipIf(!supported)(
   },
 );
 
+it.skipIf(!supported)("rejects an empty CDP endpoint before using the shared browser (#5111)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+  roots.push(root);
+  const bin = (await installBrowserHarnessShim(root)) ?? "";
+  const venv = join(root, "browser-harness", "0.1.16");
+  mkdirSync(join(venv, "bin"), { recursive: true });
+  writeFileSync(join(venv, ".ready"), "");
+  for (const cmd of ["osascript", "xdg-settings"])
+    writeFileSync(join(bin, cmd), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(
+    join(venv, "bin", "browser-harness"),
+    '#!/bin/sh\necho "${BU_NAME:-shared}"\n',
+    { mode: 0o755 },
+  );
+  const run = (env: NodeJS.ProcessEnv) =>
+    spawnSync(join(bin, "browser-harness"), ["-c", "list_tabs()"], {
+      encoding: "utf8",
+      env: { HOME: root, PATH: `${bin}:${process.env.PATH}`, ROOM_THREAD_ID: "thr_1", ...env },
+    });
+
+  expect(run({}).stdout).toBe("shared\n");
+  expect(run({ BU_CDP_WS: "", BU_CDP_URL: "http://127.0.0.1:9333" }).stdout).toMatch(/^thr_1-/);
+  for (const env of [{ BU_CDP_WS: "" }, { BU_CDP_URL: "" }, { BU_CDP_WS: " \t" }]) {
+    const result = run(env);
+    expect(result.stdout).toBe("");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("BU_CDP_WS");
+  }
+});
+
 // #1335: a lease's ws:// endpoint in BU_CDP_URL made browser-harness poll /json/version for 30 s and fail.
 it.skipIf(!supported).each([
   ["ws://127.0.0.1:1/cdp/a", "", "ws://127.0.0.1:1/cdp/a|"],

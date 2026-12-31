@@ -305,40 +305,31 @@ it("lets approved threads read the clipboard without Accessibility", async () =>
     expect((await fake.harness.runCli(read, { threadId })).exitCode).toBe(0);
 });
 
-// Cua Driver exact_result for #1506 / #1625: focused under a helper, or verified while off-Space.
-const unverified = {
-  status: "partial",
-  code: "bring_to_front_exact_window_unverified",
+// bring_to_front in Cua 0.88.0 (wire/activate.rs) for #1506 / #1625: focused under a helper, or verified while off-Space.
+const verified = {
+  status: "activated",
+  activated: true,
+  path: "cocoa",
+  request_accepted: true,
   pid: 42,
   window_id: 7,
-  activated: false,
-  process_activated: true,
-  exact_window_effect: {
-    verified: false,
-    focused: true,
-    front_in_process_on_display: false,
-    target_visible_ordinary: true,
-  },
-  observed: {
-    frontmost_pid: 42,
-    front_process_matches_target: true,
-    focused_window_id: 7,
-    process_front_window_on_display: 9,
-  },
+  previous_window_id: 3,
+  front_window_id: 7,
+  unminimized: false,
+  exact_window_effect: { verified: true },
 };
-const verified = {
-  ...unverified,
-  status: "activated",
-  code: "bring_to_front_exact_window_verified",
-  activated: true,
-  exact_window_effect: {
-    ...unverified.exact_window_effect,
-    verified: true,
-    front_in_process_on_display: true,
-    frontmost_ordinary: true,
-    unobstructed: true,
-  },
-  observed: { ...unverified.observed, process_front_window_on_display: 7 },
+const notInFront = "foreground_unavailable: window 7 of pid 42 did not come to the front.";
+const unverified = {
+  ...verified,
+  code: "foreground_unavailable",
+  effect: "none",
+  status: "failed",
+  reason: "not_in_front",
+  refusal: { code: "foreground_unavailable", message: notInFront },
+  activated: false,
+  front_window_id: 9,
+  exact_window_effect: { verified: false },
+  failing_predicates: ["front_in_process_on_display"],
 };
 const win = (
   window_id: number,
@@ -421,32 +412,34 @@ it.each([
   ],
   [
     "not focused",
-    {
-      exact_window_effect: {
-        ...unverified.exact_window_effect,
-        focused: false,
-      },
-    },
+    { failing_predicates: ["focused", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "another window focused",
-    { observed: { ...unverified.observed, focused_window_id: 9 } },
+    "its app not active",
+    { failing_predicates: ["process_activated", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "front process unknown",
-    {
-      observed: { ...unverified.observed, front_process_matches_target: null },
-    },
+    "focus not stable",
+    { failing_predicates: ["stability_confirmed"] },
     { pid: 42, window_id: 7 },
     helpers,
+    1,
+    null,
+  ],
+  ["nothing on top", {}, { pid: 42, window_id: 7 }, [document], 1, null],
+  [
+    "only the screen-sharing indicator on top, which Cua already ignores",
+    {},
+    { pid: 42, window_id: 7 },
+    [document, { ...win(9, 7, "", 66, 20), kind: "window_sharing_indicator" }],
     1,
     null,
   ],
@@ -467,6 +460,8 @@ it.each([
       list,
     );
     expect(result.exitCode).toBe(exitCode);
+    // Our own answer never carries the driver's refusal.
+    if (expectedCode !== null) expect(result.stdout).not.toContain("foreground_unavailable");
     if (expectedCode === null) expect(result.stdout).toBe(stdout);
     else if (exitCode === 0)
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
@@ -477,7 +472,7 @@ it.each([
       });
     else
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-        status: "partial",
+        status: "failed",
         activated: false,
         code: expectedCode,
         exact_window_effect: { verified: false, on_current_space: false },
@@ -502,7 +497,7 @@ it.each([
       },
     ],
     0,
-    "bring_to_front_exact_window_verified",
+    null,
   ],
   [
     "target on another Space (off screen) fails as off-Space",
@@ -552,27 +547,16 @@ it.each([
   expect(result.exitCode).toBe(exitCode);
   if (exitCode === 0) expect(result.stdout).toBe(stdout);
   else {
-    const offScreen = windows[0]?.is_on_screen === false;
     expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-      status: "partial",
+      status: "failed",
       activated: false,
       code,
-      exact_window_effect: {
-        verified: false,
-        ...(offScreen
-          ? {
-              target_visible_ordinary: false,
-              front_in_process_on_display: false,
-              frontmost_ordinary: false,
-              unobstructed: false,
-            }
-          : {}),
-      },
+      exact_window_effect: { verified: false },
     });
   }
 });
 
-// #1633: Cua Driver 0.59.5 fails a sheet button's press that returned an AX error after closing the sheet.
+// #1633: Cua Driver fails a sheet button's press that returned an AX error after closing the sheet.
 const windowRow = '- [0] AXWindow "Projects" [actions=[raise]]';
 const sheetTree = `${windowRow}\n  - [1] AXButton "Add"\n  - AXSheet\n    - [2] AXButton "Remove"\n`;
 const windowState = (tree: string, truncated = false) =>
@@ -585,13 +569,19 @@ const windowState = (tree: string, truncated = false) =>
   });
 const sheetClosed = windowState(`${windowRow}\n`);
 const windowGone = JSON.stringify({
-  code: "window_id_not_found",
+  code: "window_not_found",
   pid: 42,
   window_id: 7,
 });
+const pressError = (error: number) => `AXUIElementPerformAction(AXPress) returned ${error}.`;
 const pressFailed = (error: number) => ({
   exitCode: 1,
-  stdout: `AX action failed: AXUIElementPerformAction(AXPress) returned ${error}\n`,
+  stdout: JSON.stringify({
+    code: "operation_failed",
+    effect: "none",
+    refusal: { code: "operation_failed", message: pressError(error) },
+    status: "failed",
+  }),
   stderr: "Command failed: cua-driver call click",
 });
 it.each([
@@ -656,7 +646,7 @@ it.each([
       expect(JSON.parse(result.stdout)).toMatchObject({
         effect: "unverifiable",
         code: "ax_press_error_sheet_closed",
-        driver_error: failed.stdout.trim(),
+        driver_error: pressError(error),
       });
     }
   },
@@ -1497,6 +1487,10 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
       dir,
     );
     expect(stepsReply(reply)).toContain(`screenshot_file: ${observe.screenshot_out_file}`);
+    // Cua 0.88 keeps the tree when only the screenshot failed.
+    const noShot = JSON.parse(reply);
+    noShot.observation.state.screenshot_error = { code: "capture_unavailable", refusal: { message: "capture_unavailable: hidden." } };
+    expect(stepsReply(JSON.stringify(noShot))).toContain("No screenshot: capture_unavailable: hidden.\n- [0] button");
   } finally {
     await rm(dirname(dir), { recursive: true, force: true });
   }

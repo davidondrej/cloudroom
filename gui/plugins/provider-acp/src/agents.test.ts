@@ -234,12 +234,11 @@ describe("acpProviderDeclaration", () => {
       parameterizedModelPicker: true,
       primaryModels: [
         "default",
-        "grok-4.6",
-        "gpt-5.6-sol",
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-fable-5",
-        "composer-2.5",
+        "grok-*",
+        "gpt-*-sol",
+        "claude-opus-*",
+        "claude-fable-*",
+        "composer-*",
       ],
       reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
       acpLaunchSpec: {

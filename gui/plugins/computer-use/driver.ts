@@ -1,28 +1,28 @@
 export const DRIVER = {
-  version: "0.87.0",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.87.0",
+  version: "0.88.0",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.88.0",
   macTeamId: "YCK386LBJ7",
   windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.87.0-darwin-universal-binary.tar.gz",
-      sha256: "e76bb4bda0a75246a23b89bf8145975d622545f9a0c79b6e00ef2eba7d34a24d",
+      file: "cua-driver-rs-0.88.0-darwin-universal-binary.tar.gz",
+      sha256: "acfeea079a922a19365e61ecca1f61633d8e2263f960b1268a22f67a83869f16",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.87.0-linux-x86_64-binary.tar.gz",
-      sha256: "80206d5a4573f9f8ed033dcadb5b2ceb35fc0b74bfd3074756f609b5c8bed131",
+      file: "cua-driver-rs-0.88.0-linux-x86_64-binary.tar.gz",
+      sha256: "44585fb79cc717f5fb336ebf3c62c60dfc6e656ef522fe65f9bfe2e096bf3610",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.87.0-linux-arm64-binary.tar.gz",
-      sha256: "3891e5b76ecb86f8247401942aecf3a82b31945206a0191abf8e8754fc104003",
+      file: "cua-driver-rs-0.88.0-linux-arm64-binary.tar.gz",
+      sha256: "bbebfdf1d8426045f975826513cef30d98cc0d56d6a7455b42d3bdac3e535298",
     },
     "win32-x64": {
-      file: "cua-driver-rs-0.87.0-windows-x86_64-binary.zip",
-      sha256: "5a0ceb799f8d7660f9479e47ade86c0c8b255886147d075bcec2581b87d63f78",
+      file: "cua-driver-rs-0.88.0-windows-x86_64-binary.zip",
+      sha256: "2a0ef06e7daf2ad653a978a4bf9e11d0dcc6da8a25f5cd40fb59ac76d8fcbfcd",
     },
     "win32-arm64": {
-      file: "cua-driver-rs-0.87.0-windows-arm64-binary.zip",
-      sha256: "eb7b1fbc833bce6b3f945f1b87991db46761fc86867047ee725ef019e38ffcad",
+      file: "cua-driver-rs-0.88.0-windows-arm64-binary.zip",
+      sha256: "8ed1c57cf7768e3a400fad53de8717ba76d031e78790bba823bf8d639ac31966",
     },
   },
 } as const;
@@ -67,9 +67,7 @@ export const FREE_TOOLS = new Set([
 // skip its checks (steps.ts).
 // agent_display can list and remove any thread's virtual display, since threads share one driver.
 // parse_visual_regions needs an add-on we can't ship (AGPL). On a Mac, screen-text.ts reads the text instead.
-export const BLOCKED_TOOLS = new Set([
-  "set_config", "check_for_update", "run_actions", "agent_display", "parse_visual_regions",
-]);
+export const BLOCKED_TOOLS = new Set(["set_config", "run_actions", "agent_display", "parse_visual_regions"]);
 
 export const LIME_CURSOR_SUFFIX = "-8";
 
@@ -78,7 +76,7 @@ export const CLIPBOARD = { key: "clipboard", name: "the clipboard" } as const;
 export const ISOLATED_BROWSER = { key: "isolated-browser", name: "a separate browser instance" } as const;
 
 // Cua calls a filtered diff "no change" when matching rows only shift index, so agents reuse a stale [N]
-// (#910, still so in 0.87.0). Read filtered trees in full until the driver counts index-only shifts.
+// (#910, still so in 0.88.0). Read filtered trees in full until the driver counts index-only shifts.
 // run_steps always ends with a read, so agents need no separate look. In full too: Cua would diff it against a read
 // made between the steps, which the agent never saw. On the call's pid: Cua would follow a row token to its own app.
 export function withoutFilteredSince(tool: string, args: Record<string, unknown>) {

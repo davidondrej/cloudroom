@@ -428,8 +428,21 @@ export async function moveThread(
   if (!options) return "";
   const now: LoopAgent = { providerId, model: options.model, reasoningLevel: options.reasoningLevel };
   const idle = thread.status === "idle" || thread.status === "error";
+  const from = execution.moved?.to === providerId ? execution.moved.from : undefined;
+  const own: AgentExecution = {
+    ...execution,
+    ...now,
+    ...from,
+    agents: undefined,
+    ...(environmentId ? { environment: { type: "reuse", environmentId } } : {}),
+  };
+  // Off its own agent, it checks that one before every run, after an app restart too.
+  if (from) switched.add(automation.id);
+  const modelDead = idle && modelSkipped(db, automation.id);
+  // A rejected fallback should give the thread back if its own agent is already free.
+  const out = (modelDead && !from) || await isOut(sdk, automation, own, lastFailed(db, automation));
   // Step A for a dead/retired model on a same-thread loop: heal in place to this provider's default model first.
-  if (idle && modelSkipped(db, automation.id)) {
+  if (modelDead && out) {
     const healed = canHealModel(automation.id, providerId)
       ? await healModel?.(providerId, now.model, now.reasoningLevel).catch(() => null)
       : null;
@@ -437,6 +450,7 @@ export async function moveThread(
       const to = { providerId: healed.providerId, model: healed.model, reasoningLevel: healed.reasoningLevel };
       if (await safely(() => sdk.threads.update?.({ threadId, ...to }))) {
         markModelHealed(automation.id, providerId);
+        if (from) return fallbackNote(automation, own, healed);
         const latest = getAutomation(db, automation.id);
         const saved = latest && decodeAutomationRow(latest).automation;
         if (saved && !("problem" in saved) && saved.execution.mode === "agent" && saved.execution.moved)
@@ -452,17 +466,6 @@ export async function moveThread(
     // Already on the default model or same-provider heal failed: escalate to Step B (backup agent fallback).
     passOver(automation.id, providerId, "model");
   }
-  const from = execution.moved?.to === providerId ? execution.moved.from : undefined;
-  const own: AgentExecution = {
-    ...execution,
-    ...now,
-    ...from,
-    agents: undefined,
-    ...(environmentId ? { environment: { type: "reuse", environmentId } } : {}),
-  };
-  // Off its own agent, it checks that one before every run, after an app restart too.
-  if (from) switched.add(automation.id);
-  const out = await isOut(sdk, automation, own, lastFailed(db, automation));
   // It stays on its own agent, or on the one it moved to while that one works.
   const stays = !idle || (from ? out && !holdOn(automation.id, providerId) : !out);
   let agent = stays ? undefined : out ? await takeover(sdk, automation, own) : from;
@@ -473,7 +476,7 @@ export async function moveThread(
       const saved = latest && decodeAutomationRow(latest).automation;
       if (saved && !("problem" in saved) && saved.execution.mode === "agent") {
         // Never save a dead model in `moved.from` so the loop doesn't revert to it once the 24h hold expires.
-        const returnTo = holdOn(automation.id, providerId) === "model" ? undefined : (from ?? now);
+        const returnTo = from ?? (holdOn(automation.id, providerId) === "model" ? undefined : now);
         updateAutomation(db, {
           projectId: automation.projectId,
           automationId: automation.id,

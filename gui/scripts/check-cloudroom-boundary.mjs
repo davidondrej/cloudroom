@@ -80,7 +80,7 @@ const CARD = /\bkind:\s*["']approval["'](?:\s+as\s+const)?\s*[,}]/g;
 /** What app code makes in the data folder, or a plugin in its own, that agents may read, by reason. `*` is a part only a run
  *  can tell, and "/" at the end means with all in it. A token, login, key or chat never belongs here: hide it. */
 const READABLE = {
-  "settings, marks, counts and caches: no secret and no chat": `client.json bb-imports.json session-imports.json telemetry-unsent.json cloudroom-*.json
+  "settings, marks, counts and caches: no secret and no chat": `client.json bb-imports.json session-imports.json telemetry-agents.json telemetry-unsent.json cloudroom-*.json
     cloudroom-activation.json cloudroom-agent-forks.json cloudroom-agent-hours-telemetry.json cloudroom-capability-cache.json
     cloudroom-child-reports.json cloudroom-cloud-skills.json cloudroom-copy-logins.json cloudroom-disconnected-logins.json
     cloudroom-install-tag.json cloudroom-mac-access.json cloudroom-mac-review.json cloudroom-plan-limits.json cloudroom-popups.json

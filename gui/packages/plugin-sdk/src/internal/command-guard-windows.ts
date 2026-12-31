@@ -29,12 +29,12 @@ export function checkWindowsCommand(
                 : part.startsWith("'")
                   ? part
                   : part.replace(/\\(["'$`\\ ])/g, (_, next: string) =>
-                      next === " " ? "_" : next,
+                      next === " " ? "\0" : next,
                     ),
           )
       : command.replace(
           /`(\r?\n|["'$` ])/g,
-          (_, next: string) => next.trim() || (next === " " ? "_" : " "),
+          (_, next: string) => next.trim() || (next === " " ? "\0" : " "),
         );
   // The slip above: any \" left right after a space or quote is a lone \.
   const misquoted = /(?:^|[\s"'])\\+"/.test(text);
@@ -46,9 +46,9 @@ export function checkWindowsCommand(
   const groups: string[] = [];
   for (let depth = 0; depth < 10; depth++) {
     text = text
-      // "C:\Users\Ann Lee\app" is one path, not C:\Users\Ann.
+      // "C:\Users\Ann Lee\app" is one path, not C:\Users\Ann. \0 holds its spaces, shown again in the reason.
       .replace(/(["'])(?=[a-z]:|[\\/~$%])(?:(?!\1)[^()\r\n])*\1/gi, (path) =>
-        path.replace(/\s/g, "_"),
+        path.replace(/\s/g, "\0"),
       )
       // (…) runs on its own. Only a lone path keeps its place, also behind a command that returns it or its parent:
       // (Split-Path $HOME), $(cygpath -u 'C:\'). A built path does not: (Join-Path $HOME 'app').
@@ -129,7 +129,7 @@ export function checkWindowsCommand(
       }
 
       if (reason)
-        return `Blocked by Cloudroom Command Guard: ${reason}. Do not retry or work around this block. Explain it to the user. The user can disable Cloudroom Command Guard in Settings for a new session; personal guards remain separate.`;
+        return `Blocked by Cloudroom Command Guard: ${reason}. It matched ${JSON.stringify(statement.trim().replace(/\s+/g, " ").replaceAll("\0", " ").slice(0, 80))}. Do not retry or work around this block. Explain it to the user. The user can disable Cloudroom Command Guard in Settings for a new session; personal guards remain separate.`;
       break;
     }
   }

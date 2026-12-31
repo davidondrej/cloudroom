@@ -26,10 +26,10 @@ import type { ThreadContextWindowUsage } from "@cloudroom/server-contract";
 import {
   bufferedTextKey,
   orderEvents,
-  parsePromptInput,
   resolveBufferedTextIdentity,
   type ThreadEventWithMeta,
 } from "./events.js";
+import { parsePromptInput } from "./utils.js";
 
 export const THREAD_TIMELINE_EXCLUDED_EVENT_TYPES = [
   "thread/started",

@@ -75,6 +75,7 @@ import {
 } from "./composer-shared";
 import {
   getThreadStopGen,
+  isCloudFeatureSupported,
   notifyQueuedDelivery,
   submitCloudDraft,
   trackThreadQueueWrite,
@@ -281,6 +282,7 @@ function CompactThreadChat({
     inlineEditingQueuedMessage: inlineEdit.inlineEditingQueuedMessage,
     dismissInlineQueuedMessageEditor: inlineEdit.dismissInlineQueuedMessageEditor,
     activeComposerDraftInput: drafts.activeComposerDraftInput,
+    stopMutate: stopThread.mutate,
   });
 
   const submitMode = useMemo<FollowUpComposerProps["submitMode"]>(
@@ -427,15 +429,20 @@ function CompactThreadChat({
     return sendCloud(false);
   }, [drafts.promptDraft, isCloud, runCopyCommand, sendCloud, sendLocal]);
 
+  const cloudSteerSupported =
+    isCloud && isCloudFeatureSupported(exec.cloudConnection.data, threadProviderId, "steer");
+  const steerWhenReady = isProvisioning && (!isCloud || cloudSteerSupported);
   const isQueuePending = queueActions.queuedMessageActionPending || createQueuedMessage.isPending;
-  const canModifierSubmit = canSubmitFollowUpShortcut({
-    hasPromptDraftInput: drafts.currentPromptDraftInput.length > 0,
-    isFollowUpSubmitting: false,
-    isQueueMutationPending: isQueuePending,
-    queuedMessageCount: queuedMessages.length,
-    runtimeDisplayStatus: displayStatus,
-    submitModeKind: submitMode.kind,
-  });
+  const canModifierSubmit =
+    (!isCloud || cloudSteerSupported) &&
+    canSubmitFollowUpShortcut({
+      hasPromptDraftInput: drafts.currentPromptDraftInput.length > 0,
+      isFollowUpSubmitting: false,
+      isQueueMutationPending: isQueuePending,
+      queuedMessageCount: queuedMessages.length,
+      runtimeDisplayStatus: displayStatus,
+      submitModeKind: submitMode.kind,
+    });
 
   const handleModifierSubmit = useCallback(() => {
     if (!canModifierSubmit || exec.localAuthBlockedReason !== null) return;
@@ -602,12 +609,14 @@ function CompactThreadChat({
         resolveMentionLink={resolveMentionLink}
         attachmentProjectId={projectId}
         inlineEditor={inlineEditor}
-        sendAction={isProvisioning ? "steer-when-ready" : "send-now"}
+        reorderable={!isCloud || exec.cloudConnection.data?.queue_reorder === true}
+        sendAction={steerWhenReady ? "steer-when-ready" : "send-now"}
+        sendFirstOnly={isCloud && thread?.status !== "active"}
         sendDisabled={queueActions.queuedMessageActionPending}
         actionDisabled={queueActions.queuedMessageActionPending}
         processingMessageId={queueActions.processingQueuedMessage?.id ?? null}
         processingAction={queueActions.processingQueuedMessage?.action ?? null}
-        onSend={(id) => void queueActions.sendQueuedMessageById({ guard: "exists", messageId: id, mode: isProvisioning ? "steer" : "auto" })}
+        onSend={(id) => void queueActions.sendQueuedMessageById({ guard: "exists", messageId: id, mode: steerWhenReady ? "steer" : "auto" })}
         onReorder={queueActions.handleReorderQueuedMessage}
         onEdit={inlineEdit.beginEditQueuedMessage}
         onDelete={queueActions.handleDeleteQueuedMessage}
@@ -688,7 +697,7 @@ function CompactThreadChat({
               compactPromptPlaceholder: placeholder,
               promptPlaceholder: placeholder,
               canModifierSubmit,
-              steerActiveThreadOnEnter: steerOnEnter,
+              steerActiveThreadOnEnter: (!isCloud || cloudSteerSupported) && steerOnEnter,
               submitMode,
               threadRuntimeDisplayStatus: displayStatus,
               voiceTarget: { draftScope: composer.draftScope, send: handleSubmit },

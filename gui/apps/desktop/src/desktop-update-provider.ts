@@ -70,12 +70,15 @@ export interface DesktopAutoUpdateFeedConfig {
   channel: DesktopReleaseChannel;
   provider: "generic";
   url: string;
+  useMultipleRangeRequest: false;
 }
 
 export const DESKTOP_AUTO_UPDATE_FEED_CONFIG: DesktopAutoUpdateFeedConfig = {
   channel: DESKTOP_RELEASE_CHANNEL,
   provider: "generic",
   url: DESKTOP_UPDATE_RELEASE_BASE_URL,
+  // GitHub answers 501 when one request asks for several parts, so every update downloaded the whole app.
+  useMultipleRangeRequest: false,
 };
 
 interface DesktopUpdateSupport {

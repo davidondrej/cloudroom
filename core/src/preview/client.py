@@ -3459,6 +3459,7 @@ def windows_task_xml(folder):
         '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
         '<AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>'
         '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Hidden>true</Hidden>'
+        '<Priority>5</Priority>'
         '<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>'
         f'<Actions Context="Author"><Exec><Command>{xml_escape(cmd)}</Command><Arguments>{xml_escape(args)}</Arguments></Exec></Actions>'
         '</Task>'

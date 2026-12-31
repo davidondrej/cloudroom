@@ -132,7 +132,8 @@ function buildTargetInfo(
     url: page.url,
     attached: false,
     canAccessOpener: false,
-    browserContextId: "",
+    // Playwright detaches targets without a context ID, even in the default context.
+    browserContextId: "default",
   };
 }
 
@@ -587,6 +588,9 @@ function createConnection(
           userAgent: product,
           jsVersion: process.versions.v8,
         };
+      case "Browser.setDownloadBehavior":
+        // Acknowledge Playwright's setup without forwarding a download path to Electron.
+        return {};
       case "Target.getBrowserContexts":
         return { browserContextIds: [] };
       case "Target.getTargets":

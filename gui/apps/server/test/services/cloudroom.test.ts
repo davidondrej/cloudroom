@@ -24,6 +24,7 @@ import {
 } from "../../src/services/cloudroom/events.js";
 import { CloudroomClient, type SessionRecord } from "../../src/services/cloudroom/client.js";
 import { CloudRuntime } from "../../src/services/cloudroom/runtime.js";
+import { cloudroomSystemPrompt } from "../../src/services/threads/custom-instructions.js";
 import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { teleportToLocal } from "../../src/services/cloudroom/teleport-local.js";
@@ -127,7 +128,7 @@ it("reports storage before models and preserves transiently blocked messages thr
     const thread = await response.json();
     // #3106: the response and the agent's prompt say it runs on the user's own Core server, with no virtual desktop.
     expect(thread.cloudDestination).toBe("vm");
-    expect(JSON.parse(command(harness.db, `first_${thread.id}`)!.input).system_prompt).toContain("It has no virtual desktop");
+    expect(JSON.parse(command(harness.db, `first_${thread.id}`)!.input).system_prompt).toContain(cloudroomSystemPrompt(harness.db, "cloud", { ownCore: true }));
     // Only the spawn says so: a read, which `thread wait` repeats, never looks it up.
     expect(await (await request(`/threads/${thread.id}`)).json()).not.toHaveProperty("cloudDestination");
     await expect.poll(() => prompts.length).toBe(1);
@@ -1694,9 +1695,12 @@ it("keeps Fast on the thread for every turn, and only the user changes it", asyn
     const request = (id: string, method: string, body: object, path = "") => harness.app.request(`/api/v1/threads/${id}${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const say = async (text: string, more: object = {}) => expect((await request(thread.id, "POST", { mode: "auto", input: [{ type: "text", text, mentions: [] }], ...more }, "/send")).status).toBe(200);
     const speed = () => service.threadStatus(thread.id)?.serviceTier;
+    // Core gets a message before its answer is saved here: on a slow machine, the next step would still see the old speed.
+    const settled = () => service["delivery"].deliver(thread.id);
     expect((await request(claude.id, "PATCH", { serviceTier: "fast" })).status).toBe(400);
     expect((await request(thread.id, "PATCH", { serviceTier: "fast" })).status).toBe(200);
     await expect.poll(() => sent).toEqual([["model", undefined, "fast"]]);
+    await settled();
     // Core has it, so messages leave it out and queued ones follow a later pick. Another agent's own speed is for its message.
     await say("yours");
     await say("agent", { senderThreadId: agent.id });
@@ -1704,6 +1708,7 @@ it("keeps Fast on the thread for every turn, and only the user changes it", asyn
     await expect.poll(() => sent.slice(1)).toEqual([["prompt", "yours", undefined], ["prompt", "agent", undefined], ["prompt", "slow agent", "default"]]);
     expect(speed()).toBe("fast");
     // A new session (a project move) hears it with your next message.
+    await settled();
     harness.db.update(cloudroomThreads).set({ sessionId: "cr_moved" }).where(eq(cloudroomThreads.threadId, thread.id)).run();
     await say("moved");
     await expect.poll(() => sent.slice(4)).toEqual([["model", undefined, "fast"], ["prompt", "moved", undefined]]);
@@ -3361,9 +3366,11 @@ it.each([
     const path = "/api/v1/cloudroom/time-in-app";
     expect(await (await app.request(path)).json()).toEqual({ days, today: 0 });
     expect(await (await app.request("/api/v1/cloudroom/star-prompt")).json()).toMatchObject({ days: Object.keys(days).length, eligible: false });
+    const capture = vi.spyOn(deps.telemetry, "capture");
     const update = await app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     expect(update.status).toBe(200);
     expect(Object.values(JSON.parse(await readFile(file, "utf8")).days)).toContain(1);
+    expect(capture).toHaveBeenCalledWith({ name: "app_time", properties: { day: expect.any(String), minutes: 1 } });
     expect((await readdir(deps.config.dataDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 });

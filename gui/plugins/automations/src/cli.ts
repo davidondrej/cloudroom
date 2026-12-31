@@ -12,6 +12,7 @@ import { z } from "zod";
 import type { AutomationService } from "./service.js";
 import { newCopySettings, type CloudLoopRow, type LoopTemplate } from "../templates.js";
 import { firstRun, readyAgents, templateAgents } from "../lib/template-agents.js";
+import { forgetCloud } from "./paused.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import type {
   AgentEnvironment,
@@ -796,7 +797,7 @@ async function threadPermissionMode(
   return own?.permissionMode ?? null;
 }
 
-/** A thread below Full Access can't make, change, run or turn on a Local loop with more power than itself (#2093).
+/** A thread below Full Access can't make, change, run, pause, resume or delete a Local loop with more power than itself (#2093, #5096).
  *  Undefined means no limit: the user, the app, or a Full Access thread. A thread we can't read counts as Manual. */
 async function callerCeiling(
   room: Pick<RoomPluginApi, "sdk">,
@@ -838,7 +839,7 @@ async function refuseBroaderLoop(
     )
       continue;
     throw new Error(
-      `This thread runs in ${MODE_LABELS[ceiling]}, so it can't make, change, run or turn on this loop: ${power === null ? "its script would run outside this thread's sandbox" : `it runs in ${MODE_LABELS[power]}`}. Ask the user to do it, or to switch this thread to Full Access.`,
+      `This thread runs in ${MODE_LABELS[ceiling]}, so it can't make, change, run, pause, resume or delete this loop: ${power === null ? "its script would run outside this thread's sandbox" : `it runs in ${MODE_LABELS[power]}`}. Ask the user to do it, or to switch this thread to Full Access.`,
     );
   }
 }
@@ -858,7 +859,7 @@ async function refuseBroaderSavedLoop(
   });
   if (!("execution" in found)) {
     throw new Error(
-      `This thread runs in ${MODE_LABELS[ceiling]}, and Cloudroom can't read loop ${automationId}, so it can't change, run or turn it on. Ask the user to.`,
+      `This thread runs in ${MODE_LABELS[ceiling]}, and Cloudroom can't read loop ${automationId}, so it can't change, run, pause, resume or delete it. Ask the user to.`,
     );
   }
   await refuseBroaderLoop(room, ceiling, found.execution);
@@ -1731,7 +1732,7 @@ async function projectCloudAutomations(
   ];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
     const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
-      // A thread this computer doesn't know isn't in the project. Strict (paged) lists fail on any other error.
+      // A thread this computer doesn't know isn't in the project. Paged and JSON lists fail on any other error.
       if (strict && (error as { status?: unknown } | null)?.status !== 404) throw error;
       return null;
     });
@@ -1769,6 +1770,7 @@ async function runListCommand(
         matchesAutomationStatusFilters(loop, ["active"]),
     );
   const paged = args.flags.has("limit") || args.flags.has("offset");
+  const strict = paged || json;
   const needsCloud = end > result.length;
   // Local loops come first, so a page filled by them needs no Cloud list or thread lookups (#3644).
   let cloud: { automations: CloudAutomation[]; error: string } = {
@@ -1790,7 +1792,7 @@ async function runListCommand(
       }, CLOUD_LIST_TIMEOUT_MS);
     });
     cloud = await Promise.race([
-      projectCloudAutomations(room, projectId, wakes, paged, timeout.signal, active),
+      projectCloudAutomations(room, projectId, wakes, strict, timeout.signal, active),
       late,
     ])
       .then(
@@ -1805,10 +1807,12 @@ async function runListCommand(
   // Same shape as the host's own output-limit error, which picks JSON only for a literal --json.
   const fail = (error: { code: string; message: string }): PluginCliResult =>
     jsonError ? { exitCode: 1, stdout: JSON.stringify({ error }) } : { exitCode: 1, stderr: error.message };
-  // An empty page would look like the end of the list, so a page that needs Cloud loops fails and can be retried.
-  // Signed out, there are no Cloud loops to wait for, so the page just shows the Local ones.
-  if (cloud.error && needsCloud && paged && !(await signedOut(room.sdk))) {
-    return fail({ code: "cloud_loops_unavailable", message: `${cloud.error.trim()}. Retry this page.` });
+  // A partial JSON list or page looks complete to scripts. Signed out, the Local list is complete.
+  if (cloud.error && needsCloud && strict && !(await signedOut(room.sdk))) {
+    return fail({
+      code: "cloud_loops_unavailable",
+      message: paged ? `${cloud.error.trim()}. Retry this page.` : "Cloud loops unavailable. Retry the list.",
+    });
   }
   const render = (stop: number): PluginCliResult => {
     const local = result.slice(offset, stop);
@@ -1926,6 +1930,8 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     if (request.action === "create" && args.flags.has("template") && automation.enabled &&
         request.cron && !request.webhook && !("existing" in automation))
       await firstRun(cloud.automations({ action: "run", id: automation.id }));
+    if (request.action === "run" && "resumed" in automation && automation.resumed === true)
+      verb = `resumed and ${verb}`;
     const said = "existing" in automation ? "already exists with this name, prompt and schedule; unchanged" : verb;
     return { exitCode: 0, stdout: optionalJson(args, automation) ?? `Cloud loop ${said}\n${printCloudAutomation(automation)}` };
   };
@@ -2328,10 +2334,11 @@ export function registerAutomationCli(args: {
         if (command === "create" || command === "update") {
           await applyPromptFile(bb, parsed, ctx);
         }
-        const limited = ["create", "update", "run", "resume", "hook"];
-        const ceiling = limited.includes(command)
-          ? await callerCeiling(bb, ctx)
-          : undefined;
+        const savedLimited = ["update", "run", "pause", "resume", "hook", "delete"];
+        const ceiling =
+          command === "create" || savedLimited.includes(command)
+            ? await callerCeiling(bb, ctx)
+            : undefined;
         const fromTemplate =
           command === "create"
             ? await applyTemplate(bb, service, parsed, ctx, ceiling, catalog)
@@ -2350,12 +2357,13 @@ export function registerAutomationCli(args: {
         if (command === "report")
           return await runReportCommand(service, argv, parsed, ctx);
         if (isCloudCommand(parsed)) {
-          const result = await runCloudCommand(bb, parsed, ctx, wake);
+          // An agent that fixed a loop here clears it from the sidebar's paused label too.
+          const result = await runCloudCommand(bb, parsed, ctx, wake).finally(forgetCloud);
           await trackScanLoop(true);
           return result;
         }
         // Anyone with a webhook URL runs its loop, so `hook` counts as a run.
-        if (["update", "run", "resume", "hook"].includes(command)) {
+        if (savedLimited.includes(command)) {
           await refuseBroaderSavedLoop(bb, service, ceiling, parsed);
         }
         if (command === "review") return await runReviewCommand(service, parsed);
@@ -2479,7 +2487,7 @@ export function registerAutomationCli(args: {
             }
           }
           const updated =
-            command === "pause" ? service.pause(input) : service.resume(input);
+            command === "pause" ? service.pause(input) : await service.resume(input);
           const json = optionalJson(parsed, updated);
           return {
             exitCode: 0,

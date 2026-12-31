@@ -4,6 +4,7 @@ import {
   type AntigravityCloudDialogMode,
 } from "@/components/AntigravityCloudLogin";
 import { useAntigravityCloud } from "@/lib/antigravity-cloud";
+import { formatElapsed } from "@/lib/display/download";
 import {
   ClaudeConnectionButton,
   useClaudeConnection,
@@ -447,11 +448,6 @@ function useCliJob(hostId: string | null, providerId: string) {
 }
 
 const JOB_VERB = { install: "Installing", update: "Updating" } as const;
-
-function formatElapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
 
 /** A slow download behind a bare spinner looks frozen: say what runs and for how long. */
 function CliJobNote({

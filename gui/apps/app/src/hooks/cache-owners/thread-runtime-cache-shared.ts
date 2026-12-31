@@ -12,13 +12,11 @@ import type {
   PromptHistoryResponse,
   ThreadQueuedMessageListResponse,
   ThreadResponse,
-  TimelineConversationAttachments,
   TimelineRow,
 } from "@cloudroom/server-contract";
-import {
-  collectPromptAttachments,
-  prependPromptHistoryEntry,
-} from "@/lib/composer/inputs";
+import { parsePromptInput, toAttachments } from "@cloudroom/thread-view/utils";
+import { macIsOff } from "@/cloud/cloud-mode";
+import { prependPromptHistoryEntry } from "@/lib/composer/inputs";
 import { randomId } from "@/lib/random-id";
 import type { SendThreadMessageMutationRequest } from "../mutations/mutation-request-types";
 import {
@@ -87,35 +85,6 @@ function resolveTurnRequestKind(
   return isExplicitSteer || isAutoSteer ? "steer" : "message";
 }
 
-function collectVisiblePromptText(
-  parts: SendThreadMessageMutationRequest["input"],
-): string {
-  const chunks: string[] = [];
-  for (const part of parts) {
-    if (part.type === "text" && part.visibility !== "agent-only") {
-      chunks.push(part.text);
-    }
-  }
-  return chunks.join("\n\n");
-}
-
-function buildConversationAttachments(
-  input: SendThreadMessageMutationRequest["input"],
-): TimelineConversationAttachments | null {
-  const parsed = collectPromptAttachments(input);
-  if (!parsed) {
-    return null;
-  }
-  return {
-    imageUrls: parsed.imageUrls ?? [],
-    localFilePaths: parsed.localFilePaths ?? [],
-    localFiles: parsed.localFiles,
-    localImagePaths: parsed.localImagePaths ?? [],
-    localImages: parsed.localImages,
-    webImages: parsed.webImages,
-  };
-}
-
 export function buildOptimisticUserMessageRow(args: {
   createdAt: number;
   input: SendThreadMessageMutationRequest["input"];
@@ -123,13 +92,15 @@ export function buildOptimisticUserMessageRow(args: {
   threadId: string;
   threadStatus: ThreadWithRuntime["status"] | null;
 }): TimelineRow {
+  const parsed = parsePromptInput(args.input);
   return {
-    attachments: buildConversationAttachments(args.input),
+    attachments: parsed && toAttachments(parsed),
     createdAt: args.createdAt,
     id: `${OPTIMISTIC_TIMELINE_ROW_ID_PREFIX}${randomId()}`,
     initiator: "user",
     kind: "conversation",
-    mentions: [],
+    // With the Mac off, a phone sends plain text, so its final row has no tags either.
+    mentions: parsed && !macIsOff() ? parsed.mentions : [],
     role: "user",
     senderThreadId: null,
     sourceSeqEnd: 0,
@@ -137,7 +108,7 @@ export function buildOptimisticUserMessageRow(args: {
     startedAt: args.createdAt,
     systemMessageKind: "unlabeled",
     systemMessageSubject: null,
-    text: collectVisiblePromptText(args.input),
+    text: parsed?.text ?? "",
     threadId: args.threadId,
     turnId: null,
     turnRequest: {

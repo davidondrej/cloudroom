@@ -1659,7 +1659,7 @@ export function resumeAutomationsForUnarchivedThread(
               ? Math.max(trigger.runAt, now)
               : computeNextRecurringTime(trigger, now),
         lastError: null,
-        resetConsecutiveFailures: true,
+        consecutiveFailures: 0,
       });
       publishAutomationChange(room, automation.projectId, "automations-changed");
       resumed = true;

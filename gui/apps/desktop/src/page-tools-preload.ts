@@ -9,11 +9,20 @@ import type {
 } from "@cloudroom/desktop-contract";
 import {
   PAGE_TOOLS_EVENT_CHANNEL,
+  PAGE_TOOLS_REFRESH_CHANNEL,
   PAGE_TOOLS_STATE_CHANNEL,
 } from "./desktop-browser-ipc.js";
+import { hasTyping, isOutdated, watchPage } from "./page-refresh.js";
 
 type Tool = "comment" | "draw" | "tag";
 type Point = readonly [x: number, y: number];
+/** One line of a drawing, in page coordinates. One picture shows all lines of the same view. */
+interface Stroke {
+  points: Point[];
+  view: string;
+  left: number;
+  top: number;
+}
 
 const MARGIN = 12;
 const BAR_HEIGHT = 44;
@@ -82,6 +91,8 @@ svg { display: block; flex: none; fill: none; stroke: currentColor; stroke-width
 .small .hide { color: #ececec; }
 button:focus-visible { outline: 2px solid #8a8a8a; outline-offset: -2px; }
 .tip { position: absolute; translate: -50% 0; padding: 7px 10px; border: 1px solid #2c2c2c; border-radius: 7px; background: #1d1d1d; white-space: nowrap; box-shadow: 0 4px 14px rgb(0 0 0 / .25); }
+.update { position: absolute; top: ${MARGIN}px; left: 50%; translate: -50% 0; padding: 11px 16px; border: 1px solid #2c2c2c; border-radius: 18px; background: #1d1d1d; color: #ececec; white-space: nowrap; box-shadow: 0 12px 32px rgb(0 0 0 / .26), 0 2px 6px rgb(0 0 0 / .18); pointer-events: auto; cursor: default; }
+.update:hover { background: #2a2a2a; }
 [hidden] { display: none !important; }
 @media (max-width: 380px) { .tool { padding: 0 8px; } .tool span { display: none; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
@@ -124,12 +135,12 @@ const within = (value: number, max: number) =>
 
 // What the agent needs to find an element in the code.
 
-const textOf = (element: Element) =>
-  oneLine(
-    element instanceof HTMLElement
-      ? element.innerText
-      : (element.textContent ?? ""),
-  );
+const textOf = (element: Element) => {
+  if (!(element instanceof HTMLElement))
+    return oneLine(element.textContent ?? "");
+  // A text editor holds what someone typed.
+  return element.isContentEditable ? "" : oneLine(element.innerText);
+};
 
 const KINDS: Record<string, string | undefined> = {
   a: "link",
@@ -156,7 +167,7 @@ function nameOf(element: Element): string {
   return near && near.length <= 20 ? `${near} ${kind}` : kind;
 }
 
-/** Its opening tag. One without an id or a class says little, so it comes with its parent's. */
+/** Its opening tag, without what someone typed into it. One without an id or a class says little, so it comes with its parent's. */
 function htmlOf(element: Element): string {
   const tags = [element];
   const parent = element.parentElement;
@@ -164,11 +175,14 @@ function htmlOf(element: Element): string {
   if (!says && parent && parent !== document.body) tags.unshift(parent);
   return cut(
     tags
-      .map(({ localName, attributes }) => {
-        const values = [...attributes].map(
-          ({ name, value }) => ` ${name}="${cut(value, 120)}"`,
+      .map((tag) => {
+        const isField = tag.matches(
+          "input:not([type=submit], [type=button], [type=reset])",
         );
-        return `<${localName}${values.join("")}>`;
+        const values = [...tag.attributes]
+          .filter(({ name }) => !isField || name !== "value")
+          .map(({ name, value }) => ` ${name}="${cut(value, 120)}"`);
+        return `<${tag.localName}${values.join("")}>`;
       })
       .join(""),
     400,
@@ -241,9 +255,13 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   let tool: Tool | null = null;
   let isDragging = false;
   let note: Element | null = null;
-  let strokes: Point[][] = [];
-  let stroke: Point[] | null = null;
-  let landing: ReturnType<typeof setTimeout> | undefined;
+  let strokes: Stroke[] = [];
+  let stroke: Stroke | null = null;
+  /** The last change to the drawing, until its picture is taken. */
+  let landing: Stroke | null = null;
+  let landingTimer: ReturnType<typeof setTimeout> | undefined;
+  let landed = Promise.resolve();
+  let isLanding = false;
   /** Goes up when a list inside the page scrolls away under the drawing. */
   let scrolls = 0;
   /** Elements commented on since this page loaded. After a reload, their selectors find them. */
@@ -282,6 +300,8 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   });
   drawing(save, 16, ICONS.save);
   const tip = node("div", "tip", layer, { hidden: "" });
+  const update = node("button", "update", layer, { type: "button", hidden: "" });
+  update.textContent = "Updated, refresh";
 
   const grip = node("button", "grip", bar, { type: "button" });
   drawing(grip, 18, [DOTS]);
@@ -293,9 +313,7 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     const label = `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
     node("span", "", button).textContent = label;
     button.setAttribute("aria-label", label);
-    button.addEventListener("click", (event) => {
-      if (event.isTrusted) pick(tool === name ? null : name);
-    });
+    button.addEventListener("click", () => pick(tool === name ? null : name));
     return { name, button };
   });
   node("i", "line", bar);
@@ -345,7 +363,7 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   }
 
   grip.addEventListener("pointerdown", (down) => {
-    if (!down.isTrusted || down.button !== 0) return;
+    if (down.button !== 0) return;
     down.preventDefault();
     showTip(null);
     grip.setPointerCapture(down.pointerId);
@@ -384,8 +402,8 @@ function createPageTools(first: RoomDesktopPageToolsState) {
       { signal: drag.signal },
     );
   });
-  hide.addEventListener("click", (event) => {
-    if (!event.isTrusted) return;
+  hide.addEventListener("click", async () => {
+    await land();
     showTip(null);
     pick(null);
     moveBar({ hidden: !spot.hidden });
@@ -547,13 +565,13 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     }
   }
 
-  input.addEventListener("input", () => {
+  function onInput(): void {
     save.classList.toggle("ready", input.value.trim() !== "");
     placeNote();
-  });
+  }
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (event.isTrusted) saveNote();
+    saveNote();
   });
 
   // Drawing. Strokes are in page coordinates, so they scroll with the page.
@@ -575,69 +593,97 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     return `${path}L${last.join(" ")}`;
   };
 
-  function endStroke(): void {
-    stroke = null;
-    clearTimeout(landing);
-    landing = setTimeout(() => void land(), DRAWING_REST_MS);
+  /** The page these strokes are on. An app changes its pages without a reload. */
+  const page = () => location.href.replace(/#(?!!?\/).*$/u, "");
+
+  function landSoon(changed: Stroke): void {
+    clearTimeout(landingTimer);
+    landing = changed;
+    landingTimer = setTimeout(() => void land(), DRAWING_REST_MS);
   }
 
   /** The app takes a picture of the page with the drawing on it, without the bar. */
-  async function land(): Promise<void> {
+  function land(): Promise<void> {
+    if (landing) landed = takePicture(landing);
+    return landed;
+  }
+  async function takePicture({ view }: Stroke): Promise<void> {
+    clearTimeout(landingTimer);
+    landing = null;
+    isLanding = true;
     // Not `visibility`: parts of the bar would fade out, right into the picture.
-    bar.style.opacity = "0";
+    for (const own of [bar, update]) own.style.opacity = "0";
     showTip(null);
     await new Promise((painted) =>
       requestAnimationFrame(() => requestAnimationFrame(painted)),
     );
-    await send({
-      type: "drawing",
-      // A reload starts over: it has none of the old strokes.
-      view: `${location.href} ${performance.timeOrigin} ${Math.round(scrollX)},${Math.round(scrollY)} ${innerWidth}x${innerHeight} ${scrolls}`,
-      isEmpty: strokes.length === 0,
-    });
-    bar.style.opacity = "";
+    await send({ type: "drawing", view, isEmpty: false });
+    isLanding = false;
+    for (const own of [bar, update]) own.style.opacity = "";
   }
 
   function clearDrawing(): void {
-    clearTimeout(landing);
+    clearTimeout(landingTimer);
+    landing = null;
     strokes = [];
     stroke = null;
     ink.replaceChildren();
   }
 
   function undo(): void {
-    strokes.pop();
+    const last = strokes.pop();
+    if (!last) return;
     ink.lastElementChild?.remove();
-    endStroke();
+    // Back to where it was drawn, like undo in a text. Its picture shows that place.
+    scrollTo({ left: last.left, top: last.top, behavior: "instant" });
+    if (strokes.some(({ view }) => view === last.view)) landSoon(last);
+    else {
+      // Nothing left to show there, so its picture goes at once.
+      if (landing?.view === last.view) {
+        clearTimeout(landingTimer);
+        landing = null;
+      }
+      void landed.then(() =>
+        send({ type: "drawing", view: last.view, isEmpty: true }),
+      );
+    }
   }
 
   layer.addEventListener("pointerdown", (event) => {
-    if (!event.isTrusted || event.button !== 0 || event.target !== layer)
-      return;
-    if (tool !== "draw") return;
+    if (event.button !== 0 || event.target !== layer || tool !== "draw") return;
     event.preventDefault();
-    clearTimeout(landing);
+    clearTimeout(landingTimer);
     layer.setPointerCapture(event.pointerId);
-    stroke = [pointOf(event)];
+    stroke = {
+      points: [pointOf(event)],
+      // A reload starts over: it has none of the old strokes.
+      view: `${page()} ${performance.timeOrigin} ${Math.round(scrollX)},${Math.round(scrollY)} ${innerWidth}x${innerHeight} ${scrolls}`,
+      left: scrollX,
+      top: scrollY,
+    };
     strokes.push(stroke);
-    addPath(ink, lineThrough(stroke));
+    addPath(ink, lineThrough(stroke.points));
   });
   layer.addEventListener("pointermove", (event) => {
-    if (!event.isTrusted) return;
     if (stroke) {
-      stroke.push(...event.getCoalescedEvents().map(pointOf));
-      ink.lastElementChild?.setAttribute("d", lineThrough(stroke));
+      stroke.points.push(...event.getCoalescedEvents().map(pointOf));
+      ink.lastElementChild?.setAttribute("d", lineThrough(stroke.points));
     } else if (tool !== null && tool !== "draw" && !note) {
       const isOnPage = event.target === layer;
       outline(hover, isOnPage ? elementAt(event.clientX, event.clientY) : null);
     }
   });
   layer.addEventListener("lostpointercapture", () => {
-    if (stroke) endStroke();
+    if (stroke) landSoon(stroke);
+    stroke = null;
   });
-  layer.addEventListener("pointerleave", () => outline(hover, null));
+  layer.addEventListener("pointerleave", () => {
+    outline(hover, null);
+    // On the way to the Send button: the picture must be there first.
+    void land();
+  });
   layer.addEventListener("click", (event) => {
-    if (!event.isTrusted || event.target !== layer) return;
+    if (event.target !== layer) return;
     if (tool !== "comment" && tool !== "tag") return;
     const element = elementAt(event.clientX, event.clientY);
     if (tool === "comment") {
@@ -655,6 +701,12 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   layer.addEventListener(
     "wheel",
     (event) => {
+      // First the picture, then the page may move. It takes a blink.
+      if (landing || isLanding) {
+        event.preventDefault();
+        void land();
+        return;
+      }
       const { clientX, clientY, deltaX, deltaY } = event;
       let at =
         document
@@ -679,6 +731,16 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     { passive: false },
   );
 
+  // A newer page.
+
+  const loadAgain = () => ipcRenderer.send(PAGE_TOOLS_REFRESH_CHANNEL);
+  update.addEventListener("click", loadAgain);
+  /** At once, or when the user is done here. Until then, a button. */
+  function refresh(): void {
+    update.hidden = tool === null && strokes.length === 0 && !hasTyping();
+    if (update.hidden) loadAgain();
+  }
+
   // The page around it.
 
   let frame = 0;
@@ -696,7 +758,7 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   window.addEventListener(
     "scroll",
     ({ target }) => {
-      const start = strokes[0]?.[0];
+      const start = strokes[0]?.points[0];
       if (target instanceof Element && start && !stroke) {
         const { left, top, right, bottom } = target.getBoundingClientRect();
         const [x, y] = [start[0] - scrollX, start[1] - scrollY];
@@ -719,62 +781,32 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     },
     early,
   );
-  window.addEventListener(
-    "keydown",
-    (event) => {
-      if (!event.isTrusted || spot.hidden) return;
-      if (note && event.target === host) {
-        if (event.key === "Escape") closeNote();
-        else if (
-          event.key === "Enter" &&
-          !event.shiftKey &&
-          !event.isComposing
-        )
-          saveNote();
-        else return;
-      } else if (tool !== null && event.key === "Escape") pick(null);
-      else if (
-        tool === "draw" &&
-        strokes.length > 0 &&
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "z"
-      )
-        undo();
+  function onKey(event: KeyboardEvent): void {
+    const isSeen = !spot.hidden && host.style.visibility !== "hidden";
+    if (!event.isTrusted || !isSeen) return;
+    if (note && event.target === host) {
+      if (event.key === "Escape") closeNote();
+      else if (event.key === "Enter" && !event.shiftKey && !event.isComposing)
+        saveNote();
       else return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    },
-    early,
-  );
-  // A menu open on the page stays open: it never hears of a click on the bar, and keeps the focus.
-  for (const type of [
-    "pointerdown",
-    "pointerup",
-    "mousedown",
-    "mouseup",
-    "click",
-    "dblclick",
-    "touchstart",
-    "touchend",
-    "input",
-  ])
-    host.addEventListener(type, (event) => event.stopPropagation());
-  bar.addEventListener("mousedown", (event) => event.preventDefault());
-  // Typing a comment must not press the page's own shortcuts, or have its popups pull the cursor back.
-  for (const type of ["keydown", "keyup", "keypress", "focusin", "focusout"])
-    window.addEventListener(
-      type,
-      (event) => {
-        const related = event instanceof FocusEvent && event.relatedTarget;
-        if (event.target === host || related === host)
-          event.stopImmediatePropagation();
-      },
-      early,
-    );
+    } else if (tool !== null && event.key === "Escape") pick(null);
+    else if (
+      tool === "draw" &&
+      strokes.length > 0 &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "z"
+    )
+      undo();
+    else return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
   // The page changes under the pins without any event.
   const watch = setInterval(() => {
+    if (!update.hidden) refresh();
     if (state.pins.length > 0 || note) follow();
+    if (strokes[0] && !strokes[0].view.startsWith(`${page()} `)) clearDrawing();
     if (!host.isConnected) document.documentElement.append(host);
   }, 500);
 
@@ -783,6 +815,38 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   follow();
 
   return {
+    refresh,
+    /** Off a page nobody sees, so an agent working there finds only the page. */
+    show(isSeen: boolean): void {
+      host.style.visibility = isSeen ? "visible" : "hidden";
+    },
+    /** The page hears no press or key meant for the bar: a menu or dialog open there stays open, and keeps no hold on the cursor. */
+    keep(event: Event): void {
+      if (event instanceof KeyboardEvent && event.type === "keydown")
+        onKey(event);
+      const related = event instanceof FocusEvent && event.relatedTarget;
+      if (event.target !== host && related !== host) return;
+      event.stopImmediatePropagation();
+      if (event.type === "input") onInput();
+      if (!(event instanceof MouseEvent) || !event.isTrusted) return;
+      const { type, clientX, clientY, button, detail } = event;
+      const part =
+        type === "click" && detail === 0
+          ? root.activeElement // Pressed with a key.
+          : root.elementFromPoint(clientX, clientY);
+      if (!part || form.contains(part)) return;
+      // The bar still has to hear it, and the page keeps its focus.
+      const copy = new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX,
+        clientY,
+        button,
+        pointerId: event instanceof PointerEvent ? event.pointerId : 0,
+      });
+      if (!part.dispatchEvent(copy) || type === "mousedown")
+        event.preventDefault();
+    },
     update(next: RoomDesktopPageToolsState): void {
       const had = state.pins.length > 0 || state.hasDrawing;
       const isSent = had && next.pins.length === 0 && !next.hasDrawing;
@@ -799,7 +863,7 @@ function createPageTools(first: RoomDesktopPageToolsState) {
     },
     remove(): void {
       clearInterval(watch);
-      clearTimeout(landing);
+      clearTimeout(landingTimer);
       clearTimeout(tipTimer);
       cancelAnimationFrame(frame);
       life.abort();
@@ -811,11 +875,44 @@ function createPageTools(first: RoomDesktopPageToolsState) {
 let tools: ReturnType<typeof createPageTools> | null = null;
 ipcRenderer.on(
   PAGE_TOOLS_STATE_CHANNEL,
-  (_event, state: RoomDesktopPageToolsState | null) => {
+  (_event, state: RoomDesktopPageToolsState | null, isSeen: boolean) => {
     if (state === null) {
       tools?.remove();
       tools = null;
     } else if (tools) tools.update(state);
     else tools = createPageTools(state);
+    tools?.show(isSeen);
   },
 );
+const check = async () => {
+  if (tools && (await isOutdated())) tools?.refresh();
+};
+ipcRenderer.on(PAGE_TOOLS_REFRESH_CHANNEL, () => void check());
+watchPage(() => void check());
+// Before any script of the page, so these come first.
+for (const type of [
+  "pointerdown",
+  "pointerup",
+  "mousedown",
+  "mouseup",
+  "click",
+  "dblclick",
+  "touchstart",
+  "touchend",
+  "keydown",
+  "keyup",
+  "keypress",
+  "beforeinput",
+  "input",
+  "paste",
+  "copy",
+  "cut",
+  "compositionstart",
+  "compositionupdate",
+  "compositionend",
+  "focus",
+  "blur",
+  "focusin",
+  "focusout",
+])
+  window.addEventListener(type, (event) => tools?.keep(event), true);

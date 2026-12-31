@@ -11,6 +11,7 @@ import {
   followModel,
   providerModelCatalogDependsOnWorkspace,
   versionsOf,
+  withVersions,
   type AvailableModel,
   type ProviderInfo,
 } from "@cloudroom/domain";
@@ -418,20 +419,21 @@ function needsValidationRefresh(
   );
 }
 
-/** A model an account refused isn't the default: the first one no account refused is (#4366). */
-function withoutRefusedDefault(
-  models: AvailableModel[],
+/** A model an account refused moves under "More": the default, new threads, and loops skip it (#4366). */
+function withoutRefused(
+  { models, selectedOnlyModels }: Pick<CatalogGood, "models" | "selectedOnlyModels">,
   refused: ReadonlySet<string>,
-): AvailableModel[] {
-  if (!models.some((model) => model.isDefault && refused.has(model.model))) {
-    return models;
-  }
-  const next = models.find((model) => !refused.has(model.model));
-  return models.map((model) =>
-    model.isDefault || model === next
-      ? { ...model, isDefault: model === next }
-      : model,
-  );
+) {
+  const kept = models.filter((model) => !refused.has(model.model));
+  if (kept.length === 0 || kept.length === models.length) return { models, selectedOnlyModels };
+  const next = kept.find((model) => model.isDefault) ?? kept[0];
+  return {
+    models: kept.map((model) => (model === next ? { ...model, isDefault: true } : model)),
+    selectedOnlyModels: [
+      ...models.filter((model) => refused.has(model.model)).map((model) => ({ ...model, isDefault: false })),
+      ...selectedOnlyModels,
+    ],
+  };
 }
 
 /** Cloudroom's list keeps older versions for chats already on them. They stay valid, but no picker offers them. */
@@ -448,18 +450,13 @@ function hideOldVersions({ models, selectedOnlyModels }: Pick<CatalogGood, "mode
 /** Claude Code lists only the versions it shipped with. The Cloudroom agent's list comes from our website, which looks
  *  for new versions every hour: each newer Claude there joins, above the older one of its family. So a new model needs
  *  neither a new CLI nor an app release (docs/scopes/cloudroom-agent.md#newest-versions). */
-function withNewerClaude(listed: AvailableModel[], ours: readonly AvailableModel[]): AvailableModel[] {
-  const models = [...listed];
-  for (const { id, displayName } of ours) {
+function withNewerClaude(listed: readonly AvailableModel[], ours: readonly AvailableModel[]): AvailableModel[] {
+  return withVersions(listed, ours.flatMap(({ id, displayName }) => {
     const model = id.slice(id.lastIndexOf("/") + 1).replace(".", "-");
-    const older = versionsOf(model, models)[0];
-    // On a tie the one already listed comes first.
-    if (!older || versionsOf<{ id: string }>(model, [older, { id: model }])[0] === older) continue;
-    models.splice(models.indexOf(older), 0, {
-      ...older, id: model, model, displayName: displayName.replace("Claude ", ""), description: "", isDefault: false,
-    });
-  }
-  return models;
+    return versionsOf(model, listed).slice(0, 1).map((older) => (
+      { ...older, id: model, model, displayName: displayName.replace("Claude ", ""), description: "", isDefault: false }
+    ));
+  }));
 }
 
 // Claude accepts exact versions it omits until the first turn. Offer only public version IDs
@@ -536,11 +533,13 @@ function evaluate(
       kind: "serve",
       result: {
         kind: "catalog",
-        models: withoutRefusedDefault(
-          access.kind === "picker" ? pickerModels(entry, servable.models) : servable.models,
+        ...withoutRefused(
+          {
+            models: access.kind === "picker" ? pickerModels(entry, servable.models) : servable.models,
+            selectedOnlyModels: servable.selectedOnlyModels,
+          },
           entry.refused,
         ),
-        selectedOnlyModels: servable.selectedOnlyModels,
       },
       backgroundRefresh:
         !refreshed &&
@@ -743,8 +742,7 @@ export function createProviderModelCatalogStore(options: {
     if (now - servable.fetchedAt >= freshMs) return null;
     return {
       kind: "catalog",
-      models: withoutRefusedDefault(servable.models, ownerEntry.refused),
-      selectedOnlyModels: servable.selectedOnlyModels,
+      ...withoutRefused(servable, ownerEntry.refused),
     };
   }
 
@@ -1181,8 +1179,7 @@ export function createProviderModelCatalogStore(options: {
         }
         return {
           kind: "catalog",
-          models: withoutRefusedDefault(entry.good.models, entry.refused),
-          selectedOnlyModels: entry.good.selectedOnlyModels,
+          ...withoutRefused(entry.good, entry.refused),
         };
       }
       // A model list read (picker, `provider models`) of Pi here lists again, so a local model switch shows (#3978).
@@ -1321,12 +1318,10 @@ export function createProviderModelCatalogStore(options: {
       const listed = currentState(entry, fingerprint).good;
       if (model === null || listed === null) return;
       if (!lacksRequiredModel(listed, model)) {
-        // Still offered, as by a listing seconds old: the picker and new threads must stop defaulting to it (#4366).
+        // Still offered, as by a listing seconds old: the picker and new threads must stop starting on it (#4366).
         if (entry.refused.has(model)) return;
         entry.refused.add(model);
-        if (listed.models.some((m) => m.isDefault && m.model === model)) {
-          schedulePush(deps, args.hostId);
-        }
+        if (listed.models.some((m) => m.model === model)) schedulePush(deps, args.hostId);
       } else if (
         // The other folders' lists (a worktree, the new-thread picker) likely still offer it: list them on next read.
         listed !== before &&
@@ -1339,7 +1334,7 @@ export function createProviderModelCatalogStore(options: {
 
     lastListedModels(deps, args) {
       const entry = loadEntry(deps, catalogKey(args));
-      return withoutRefusedDefault(entry.good?.models ?? [], entry.refused);
+      return entry.good ? withoutRefused(entry.good, entry.refused).models : [];
     },
 
     findKnownModel(deps, args) {

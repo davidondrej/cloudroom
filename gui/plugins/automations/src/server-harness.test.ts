@@ -387,6 +387,7 @@ describe("automations server plugin harness", () => {
       execution: expect.objectContaining({ mode: "script" }),
     });
 
+    harness.sdk.stub("cloudroom.snippets", async () => null); // Signed out, so the Local list is complete.
     const cliList = await harness.runCli([
       "list",
       "--project",

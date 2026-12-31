@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { codexGuardConfig } from "../../../../../core/src/runtime/command-guard.mjs";
-import { commandGuardBlockReason, prepareCodexGuard } from "./command-guard.js";
+import {
+  checkCommand,
+  checkCommandSource,
+  commandGuardBlockReason,
+  prepareCodexGuard,
+} from "./command-guard.js";
 
 const fixture = { directory: "" };
 
@@ -177,6 +182,32 @@ describe("Codex Command Guard", () => {
       }
     },
   );
+
+  it("gives Git Bash's Windows rules the text the shared rules read", () => {
+    // #302: `rd = root / 'sub'` in a Python heredoc deletes nothing, but a delete after the heredoc still blocks.
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const source = new Function(
+        `return (${checkCommandSource("bash")});`,
+      )() as (command: string) => string | null;
+      for (const check of [
+        (command: string) => checkCommand(command, "bash"),
+        source,
+      ]) {
+        expect(check("python - <<'EOF'\nrd = root / 'sub'\nEOF")).toBeNull();
+        expect(check("python - <<'EOF'\nrd = 1\nEOF\nrm -rf /c/")).toContain(
+          'It matched "rm -rf /c/"',
+        );
+        // A line break after \ still joins, the reason shows the path as written, and a match only on blanked text passes.
+        expect(check("rm -rf \\\n/c/")).not.toBeNull();
+        expect(check('rm -rf "C:\\Users\\Ann Lee"')).toContain("Ann Lee");
+        expect(check("rm -f 'draft; C:\\'")).toBeNull();
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
 
   it("does not turn a failed hook into a command block", () => {
     expect(

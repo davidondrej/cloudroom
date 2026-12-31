@@ -60,6 +60,83 @@ it("a ping whose read adopts another, busy Director chat tries again in about a 
   expect(result.wait).toBeLessThanOrEqual(70_000);
 });
 
+it("welcomes the Local fallback only on its first Learning ping while the Cloud chat is missing (#5127)", async () => {
+  const fallback = makeThreadResponse({ id: "thr_local", executionTarget: "local", status: "idle", providerId: DEFAULTS.agent.providerId });
+  const stopped = { ...fallback, id: "thr_work", latestAttentionAt: Date.now() - 3_600_000, hasPendingInteraction: false, queuedWork: "none" };
+  const messages: string[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ ready: false, account: { id: "acct_1" } }),
+        director: async () => ({ reviewed: 0, approved: 0, goal: 30, lessons: [], threadId: "thr_cloud" }),
+      },
+      projects: { list: async () => [] },
+      system: { executionOptions: async () => ({ models: [], providers: [] }) } as never,
+      threads: {
+        get: async ({ threadId }) => threadId === fallback.id ? fallback : null,
+        list: async () => [stopped],
+        send: async ({ input }) => { if (input[0].type === "text") messages.push(input[0].text); },
+      },
+    },
+  });
+  await bb.storage.kv.set("agentSet", true);
+  await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, mode: "learning" });
+  await bb.storage.kv.set("state", { threadId: null, fallbackThreadId: fallback.id, seen: {}, nextAt: Date.now(), last: null });
+  await directorPlugin(bb);
+  await harness.callRpc("pingNow", null);
+  await harness.callRpc("pingNow", null);
+  await harness.dispose();
+  expect(messages).toHaveLength(2);
+  expect(messages[0]).toContain("This is my first time using you");
+  expect(messages[1]).toContain("[Director ping] Learning (1/30)");
+  expect(messages[1]).not.toContain("This is my first time using you");
+});
+
+it("does not repeat the first-open scan on subsequent Local fallback pings (#5127)", async () => {
+  const fallback = makeThreadResponse({ id: "thr_local", executionTarget: "local", status: "idle", providerId: DEFAULTS.agent.providerId });
+  const recent = Array.from({ length: 5 }, (_, i) => ({
+    ...fallback,
+    id: `thr_work_${i}`,
+    visibility: "visible" as const,
+    latestAttentionAt: Date.now() - 3_600_000,
+    hasPendingInteraction: false,
+    queuedWork: "none" as const,
+  }));
+  const messages: string[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ ready: false, account: { id: "acct_1" } }),
+        director: async () => ({ reviewed: 0, approved: 0, goal: 30, lessons: [], threadId: "thr_cloud" }),
+      },
+      projects: { list: async () => [] },
+      system: { executionOptions: async () => ({ models: [], providers: [] }) } as never,
+      threads: {
+        get: async ({ threadId }) => threadId === fallback.id ? fallback : null,
+        list: async (args) => (args?.hasParent || args?.archived ? [] : recent),
+        events: {
+          list: async () => [{ seq: 1, createdAt: Date.now(), type: "client/turn/requested", data: { initiator: "user", input: [{ type: "text", text: "Always keep replies short and run tests before pushing." }] } }],
+        } as never,
+        send: async ({ input }) => { if (input[0].type === "text") messages.push(input[0].text); },
+      },
+    },
+  });
+  await bb.storage.kv.set("agentSet", true);
+  await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, mode: "learning" });
+  await bb.storage.kv.set("state", { threadId: null, fallbackThreadId: fallback.id, seen: {}, nextAt: Date.now(), last: null });
+  await directorPlugin(bb);
+  await harness.callRpc("pingNow", null);
+  await harness.callRpc("pingNow", null);
+  await harness.dispose();
+  expect(messages).toHaveLength(2);
+  expect(messages[0]).toContain("Introduce yourself, scan my 5 recent threads");
+  expect(messages[1]).toContain("[Director ping] Fresh sweep (1/30)");
+  expect(messages[1]).not.toContain("scan my 5 recent threads");
+  expect(messages[1]).not.toContain("This is my first time using you");
+});
+
 const LEARNED = { reviewed: 30, approved: 30, goal: 30, lessons: [] };
 
 /** Pinned to Local, with the account's busy Cloud chat as the only known chat. The switch to `to` lands in the ping's own read. */

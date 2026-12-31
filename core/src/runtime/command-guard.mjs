@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 
-/** Best-effort accident prevention for catastrophic shell commands, not a sandbox. Never block logins or credential copies. */
-export function checkCommand(command) {
+/** Best-effort accident prevention for catastrophic shell commands, not a sandbox. Never block logins or credential copies.
+ * `windows`, when given, checks the same text the rules read (Git Bash's rules in command-guard-windows.ts). */
+export function checkCommand(command, windows) {
   if (typeof command !== "string") throw new Error("Invalid shell command");
   // Harmless prefixes before the command, each eating its own spaces: an assignment, a wrapper with its flags,
   // `sh -c '`, or `room-cli local|mac run` with the flags Core takes (core/src/mac/mod.rs). A flag's value never
@@ -10,11 +11,11 @@ export function checkCommand(command) {
   const path = String.raw`(?:[^\s;&|()'"]*/)?`;
   const wrapper = String.raw`(?:sudo|doas|command|builtin|exec|env|nohup|setpriv|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)`;
   const [shell, cli] = [String.raw`(?:ba|da|k|z)?sh`, String.raw`(?:room-cli|cloudroom)`];
-  const value = String.raw`\s+(?![-\d]|\w+=|${path}(?:${wrapper}|${shell}|${cli})(?=\s))${word}`;
-  const prefix = String.raw`(?:\w+=${word}?\s+` +
-    String.raw`|${path}${wrapper}(?:\s+(?:-(?![vV](?:\s|$))[^\s;&|()'"]*(?:${value})?|\d[\w.]*))*\s+` +
-    String.raw`|${path}${shell}(?:\s+-[a-zA-Z]+)*\s+['"]\s*` +
-    String.raw`|${path}${cli}\s+(?:local|mac)\s+run(?:\s+(?:--cwd\s+${word}|--stdin|--write))*(?:\s+--)?\s+(?:['"]\s*)?)`;
+  const value = String.raw`[^\S\n]+(?![-\d]|\w+=|${path}(?:${wrapper}|${shell}|${cli})(?=\s))${word}`;
+  const prefix = String.raw`(?:\w+=${word}?[^\S\n]+` +
+    String.raw`|${path}${wrapper}(?:[^\S\n]+(?:-(?![vV](?:\s|$))[^\s;&|()'"]*(?:${value})?|\d[\w.]*))*[^\S\n]+` +
+    String.raw`|${path}${shell}(?:[^\S\n]+-[a-zA-Z]+)*[^\S\n]+['"][^\S\n]*` +
+    String.raw`|${path}${cli}[^\S\n]+(?:local|mac)[^\S\n]+run(?:[^\S\n]+(?:--cwd[^\S\n]+${word}|--stdin|--write))*(?:[^\S\n]+--)?[^\S\n]+(?:['"][^\S\n]*)?)`;
   const start = String.raw`(?:^|[;&|()\n])[^\S\n]*${prefix}*(?:/(?:[^\s/]+/)*|)(?:`;
   const end = String.raw`)(?=\s|$)`;
   const home = String.raw`(?:/+(?:\*)?|~/?(?:\*)?|\$(?:HOME|\{HOME\})/?(?:\*)?|/(?:Users|home)(?:/[^/\s"']+)?/?(?:\*)?|/root/?(?:\*)?)`;
@@ -28,12 +29,99 @@ export function checkCommand(command) {
     ["deleting a hosted repository", new RegExp(start + String.raw`gh` + end + String.raw`\s+repo\s+delete(?=\s|$)`, "m")],
     ["starting a fork bomb", /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/m],
   ];
-  for (const [reason, pattern] of rules) {
-    if (pattern.test(command)) {
-      return `Blocked by Cloudroom Command Guard: ${reason}. Do not retry or work around this block. Explain it to the user. The user can disable Cloudroom Command Guard in Settings for a new session; personal guards remain separate.`;
+  // The rules read `text`: the command with text no shell runs as code turned to spaces, so a match keeps its place
+  // (#302). That is comments, quoted heredoc bodies (<<'EOF') and ; & | ( ) < > or line breaks in quotes. Text is only
+  // blanked and a rule must match the raw command too, so nothing is blocked that the raw command would not block. A
+  // call with a word that runs text as shell code outside quotes and heredoc bodies (bash, ssh, eval, `| sh`, a script
+  // run by path or `source`), or with syntax this pass can't follow, keeps the raw command. All in here for
+  // codexHookSource().
+  const scan = command.split(""), code = command.split(""), stack = [], heredocs = [];
+  let open = false, escaped = false;
+  for (let at = 0; at < command.length && !open; at++) {
+    const char = command[at], top = stack.at(-1), sub = command.startsWith("$(", at), prevEscaped = escaped;
+    escaped = false;
+    if (top?.close === '"' && char !== '"' && char !== "`" && !sub) {
+      // Inside double quotes. `code` loses the text, an escape and its character included.
+      code[at] = " ";
+      if (char === "\\" && at + 1 < command.length) code[++at] = " ";
+    } else if (char === "\\") {
+      at++;
+      escaped = true;
+    } else if (char === '"' && top?.close === '"') {
+      // A string with no $( ) or backtick in it is only text.
+      stack.pop();
+      if (!top.sub) for (let i = top.start; i < at; i++) if (/[;&|()<>\n]/.test(command[i])) scan[i] = " ";
+    } else if (char === '"') {
+      stack.push({ close: char, start: at, sub: false });
+    } else if (char === "`") {
+      // Backticks run code whose end this pass doesn't follow.
+      open = true;
+    } else if (sub || char === "(") {
+      if (top) top.sub = true;
+      stack.push({ close: ")", math: command[at + (sub ? 2 : 1)] === "(" || top?.math });
+      if (sub) at++;
+    } else if (char === ")") {
+      if (top?.close === ")") stack.pop();
+    } else if (char === "'") {
+      const quote = !prevEscaped && command[at - 1] === "$" ? /'(?:\\[\s\S]|[^\\'])*'/y : /'[^']*'/y;
+      quote.lastIndex = at;
+      if (!quote.exec(command)) open = true;
+      for (let i = at; i < quote.lastIndex; i++) [code[i], scan[i]] = [" ", /[;&|()<>\n]/.test(command[i]) ? " " : command[i]];
+      at = Math.max(at, quote.lastIndex - 1);
+    } else if (!prevEscaped && char === "#" && /^[\s;&|()]?$/.test(command[at - 1] ?? "")) {
+      const end = command.indexOf("\n", at) < 0 ? command.length : command.indexOf("\n", at);
+      code.fill(" ", at, end);
+      scan.fill(" ", at, end);
+      at = end - 1;
+    } else if (command.startsWith("<<<", at)) {
+      at += 2;
+    } else if (command.startsWith("<<", at) && !top?.math) {
+      const opener = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\\\n]*"|\\.|[^\s;&|()<>'"\\`])+)/y;
+      opener.lastIndex = at;
+      const found = opener.exec(command);
+      if (found) heredocs.push([found[2].replace(/'([^'\n]*)'|"([^"\\\n]*)"|\\(.)/g, (_, s, d, e) => s ?? d ?? e), /['"\\]/.test(found[2]), found[1]]);
+      if (found) code.fill(" ", opener.lastIndex - found[2].length, opener.lastIndex);
+      at = found ? opener.lastIndex - 1 : at + 1;
+    } else if (char === "\n" && heredocs.length) {
+      // Bodies start on the next line, one after another. Bash also ends one inside $( ) at a line like `EOF)`.
+      let from = at + 1;
+      for (const [index, [delimiter, quoted, tabs]] of heredocs.entries()) {
+        let [line, close] = [from, -1];
+        while (close < 0 && line < command.length) {
+          const stop = command.indexOf("\n", line) < 0 ? command.length : command.indexOf("\n", line);
+          const body = command.slice(line, stop).replace(tabs ? /^\t*/ : /^/, "");
+          const rest = body.startsWith(delimiter) ? body.slice(delimiter.length) : null;
+          if (rest === "" || rest === "\r" || (stack.length && /^[ \t]*\)/.test(rest ?? ""))) close = stop - rest.length;
+          else line = stop + 1;
+        }
+        if (close < 0) {
+          open = true;
+          break;
+        }
+        scan.fill(" ", quoted ? from : line, close);
+        code.fill(" ", from, close);
+        from = index < heredocs.length - 1 ? (command.indexOf("\n", close) + 1 || command.length) : close;
+      }
+      heredocs.length = 0;
+      at = from - 1;
     }
   }
-  return null;
+  // Words that run text as shell code, however attached (`bash<<'EOF'`, `|sh`, `cmd.exe`), and `case`, whose ) this
+  // pass can't follow. Then a command run by path, by `source` or `.`, from a variable, or a quoted shell.
+  const shells = String.raw`(?:(?:ba|da|k|z|fi|tc|c|a|mk)?sh|ssh|su|eval|trap|watch|xargs|parallel|flock|runuser|busybox|tmux|screen|cmd|powershell|pwsh|wsl|iex|invoke-expression|invoke-command|case)`;
+  const reader = new RegExp(String.raw`(?:^|[^\w.-])${shells}(?:\.exe)?(?![\w./-])|(?:sudo|doas)\s+-[a-zA-Z]*[is](?![\w-])|${cli}(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\$\{?(?:SHELL|BASH)(?!\w)`, "i");
+  const run = new RegExp(String.raw`(?:^|[;&|()\n])[^\S\n]*(?:${prefix}|(?:if|elif|while|until|!|\{)[^\S\n]+)*["']?(?:\$|(?!\w+=)[^\s;&|()<>'"]*[/\\]|(?:source|\.|${shells})["']?(?![\w./-]))`, "mi");
+  let text = scan.join("");
+  if (open || stack.length || heredocs.length || reader.test(code.join("")) || run.test(text)) text = command;
+  for (const [reason, pattern] of rules) {
+    const found = pattern.exec(text);
+    if (found && (text === command || pattern.test(command))) {
+      const matched = command.slice(found.index, found.index + found[0].length).replace(/^[\s;&|()]+/, "").replace(/\s+/g, " ").slice(0, 80);
+      return `Blocked by Cloudroom Command Guard: ${reason}. It matched ${JSON.stringify(matched)}. Do not retry or work around this block. Explain it to the user. The user can disable Cloudroom Command Guard in Settings for a new session; personal guards remain separate.`;
+    }
+  }
+  const reason = windows ? windows(text) : null;
+  return reason && text !== command && !windows(command) ? null : reason;
 }
 
 export function codexHookSource() {

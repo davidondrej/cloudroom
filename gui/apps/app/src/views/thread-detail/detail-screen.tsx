@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useAtom, useAtomValue, useSetAtom } from "jotai";
+import { useAtom, useSetAtom } from "jotai";
 import { useNavigate } from "react-router";
 import {
   cloudGitEnvironmentId,
@@ -110,7 +110,6 @@ import {
   useThreadStorageBrowser,
   useThreadStorageViewer,
 } from "@/components/right-panel/tabs/thread-storage";
-import { showSubagentBarAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { NeverStopHeaderPill } from "@/components/thread/NeverStopHeaderPill";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
 import {
@@ -269,7 +268,7 @@ import {
 } from "@/lib/threads/threads";
 import { DefaultPaneContextProvider, usePaneContext } from "./PaneContext";
 import { threadPaneContent } from "./splitThreadNavigation";
-import { SubagentBar } from "./SubagentBar";
+import { SubagentLine } from "./SubagentLine";
 import { ThreadArchiveCommandHandler } from "./ThreadArchiveCommandHandler";
 import { ThreadDetailHeader } from "./ThreadDetailHeader";
 import { ThreadDetailPromptArea } from "./ThreadDetailPromptArea";
@@ -302,7 +301,7 @@ import {
 } from "./useThreadSecondaryPanelVisibility";
 import { useThreadUnreadDividerState } from "./useThreadUnreadDividerState";
 
-const EMPTY_PARENTS: readonly ThreadListEntry[] = [];
+const EMPTY_THREADS: readonly ThreadListEntry[] = [];
 const EMPTY_FILTERS = {} satisfies ProjectThreadSubsetFilters;
 const EMPTY_TERMINALS: readonly TerminalSession[] = [];
 const BUG_REPORT_PROMPT =
@@ -371,7 +370,6 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const setSplitLayout = useSetAtom(splitLayoutAtom);
-  const showSubagentBar = useAtomValue(showSubagentBarAtom);
 
   const [postPaint, setPostPaint] = useState(
     () =>
@@ -1875,68 +1873,60 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
                 >
                   <ThreadDetailSecondaryContent
                     header={
-                      <>
-                        <ThreadDetailHeader
-                          actionsMenu={
-                            <ThreadActionsMenu
-                              thread={thread}
-                              triggerClassName={HEADER_ICON_BUTTON_CLASS}
-                              responsiveActions={responsiveActions}
-                            />
-                          }
-                          childPillLabel={
-                            isSideChat
-                              ? "side chat"
-                              : thread.parentThreadId
-                                ? "child"
-                                : null
-                          }
-                          isExperiment={thread.originPluginId === EXPERIMENT_TAG}
-                          isSecondaryPanelOpen={isPanelOpen}
-                          onClosePane={pane.onRequestClose ?? undefined}
-                          onToggleSecondaryPanel={toggleSecondaryPanel}
-                          onStartSideChat={startSideChat}
-                          pluginActions={
-                            <PluginThreadHeaderActions
-                              threadId={thread.id}
-                              projectId={thread.projectId}
-                            />
-                          }
-                          shareButton={
-                            <>
-                              <NeverStopHeaderPill thread={thread} />
-                              {!isCompact && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100 @max-md/page-header:hidden"
-                                  onClick={reportBug}
-                                >
-                                  <Icon name="Bug" className="size-3.5" />
-                                  Report a bug
-                                </Button>
-                              )}
-                              {!lock && (
-                                <ThreadShareButton
-                                  key={thread.id}
-                                  threadId={thread.id}
-                                  projectId={thread.projectId}
-                                />
-                              )}
-                            </>
-                          }
-                          threadId={thread.id}
-                          threadPurpose={thread.purpose ?? null}
-                          threadTitle={getThreadDisplayTitle(thread)}
-                        />
-                        {showSubagentBar && (
-                          <SubagentBar
-                            childThreads={childSubset.data ?? []}
-                            reserveRight={startSideChat != null}
+                      <ThreadDetailHeader
+                        actionsMenu={
+                          <ThreadActionsMenu
+                            thread={thread}
+                            triggerClassName={HEADER_ICON_BUTTON_CLASS}
+                            responsiveActions={responsiveActions}
                           />
-                        )}
-                      </>
+                        }
+                        childPillLabel={
+                          isSideChat
+                            ? "side chat"
+                            : thread.parentThreadId
+                              ? "child"
+                              : null
+                        }
+                        isExperiment={thread.originPluginId === EXPERIMENT_TAG}
+                        isSecondaryPanelOpen={isPanelOpen}
+                        onClosePane={pane.onRequestClose ?? undefined}
+                        onToggleSecondaryPanel={toggleSecondaryPanel}
+                        onStartSideChat={startSideChat}
+                        pluginActions={
+                          <PluginThreadHeaderActions
+                            threadId={thread.id}
+                            projectId={thread.projectId}
+                          />
+                        }
+                        shareButton={
+                          <>
+                            <NeverStopHeaderPill thread={thread} />
+                            {!isCompact && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100 @max-md/page-header:hidden"
+                                onClick={reportBug}
+                              >
+                                <Icon name="Bug" className="size-3.5" />
+                                Report a bug
+                              </Button>
+                            )}
+                            {!lock && (
+                              <ThreadShareButton
+                                key={thread.id}
+                                threadId={thread.id}
+                                projectId={thread.projectId}
+                              />
+                            )}
+                          </>
+                        }
+                        threadId={thread.id}
+                        threadPurpose={thread.purpose ?? null}
+                        threadTitle={getThreadDisplayTitle(thread)}
+                      />
                     }
                     footer={
                       <ThreadDetailPromptArea
@@ -2073,8 +2063,8 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
                         thread.parentThreadId ||
                         null,
                       parentThreads: loadParents
-                        ? (parentSubset.data ?? EMPTY_PARENTS)
-                        : EMPTY_PARENTS,
+                        ? (parentSubset.data ?? EMPTY_THREADS)
+                        : EMPTY_THREADS,
                       canAssignToParent: isRoot,
                       canTakeOverThread: Boolean(thread.parentThreadId),
                       isLoadingParentThreads: parentSubset.isLoading,
@@ -2250,6 +2240,12 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
                           )}
                         </>
                       ) : undefined,
+                      lastLine: (
+                        <SubagentLine
+                          childThreads={childSubset.data ?? EMPTY_THREADS}
+                          sentAt={sendMessage.submittedAt}
+                        />
+                      ),
                       computerUseWaits: isComputerUseRequest(chatCardInteraction),
                       isLoadingOlderTimelineRows:
                         timeline.isLoadingOlderTimelineRows,

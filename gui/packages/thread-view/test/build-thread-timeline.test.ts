@@ -2266,6 +2266,33 @@ describe("buildThreadTimelineFromEvents", () => {
     ]);
   });
 
+  it("shows a failed first message as one line saying who took over, without the failed agent's rows", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const login = "Not logged in · Please run /login";
+    const neverStop = {
+      kind: "bridge", auto: true, fromProvider: "claude-code", fromModel: "claude-opus-5-6", fromReasoning: null,
+      toProvider: "cloudroom-agent", toModel: "cloudroom/deepseek-v4.1-flash-1214", resetsAtMs: null, limitLabel: null,
+      firstFailure: { kind: "signed_out", detail: login }, bridgedAt: 1,
+    };
+    const rows = buildTimelineRows([
+      ...fromRows([event.clientTurnRequested({ requestId: "creq_23456789ab", text: "Fix the login bug" })]),
+      turnStartedEvent({ seq: 2 }),
+      providerErrorEvent({ message: "Claude Code failed", detail: login, seq: 3 }),
+      turnCompletedEvent({ seq: 4, status: "failed" }),
+      systemOperationEvent({
+        message: "Switched",
+        operation: "harness_switch",
+        metadata: { from: "claude-code", to: "cloudroom-agent", resend: true, neverStop },
+        seq: 5,
+      }),
+    ]);
+
+    expect(rows).toMatchObject([
+      { kind: "conversation", role: "user", text: "Fix the login bug" },
+      { detail: login, firstFailure: { provider: "claude-code", model: neverStop.toModel, kind: "signed_out" } },
+    ]);
+  });
+
   it("marks a Cloud Codex refusal so it gets the continue card, then who took over", () => {
     // The real event from a Cloud loop run (thr_fmewhjg2b5, seq 186).
     const refusal = systemErrorEvent({

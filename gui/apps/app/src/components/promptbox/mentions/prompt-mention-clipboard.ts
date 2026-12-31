@@ -3,7 +3,7 @@ import {
   promptMentionResourceSchema,
   type PromptMentionResource,
 } from "@cloudroom/domain";
-import { PLUGIN_MENTION_TRIGGER_VALUES } from "@cloudroom/client-core";
+import { PAGE_TAG, PLUGIN_MENTION_TRIGGER_VALUES } from "@cloudroom/client-core";
 
 const PROMPT_MENTION_CLIPBOARD_RESOURCE_ATTR = "data-prompt-mention-resource";
 const PROMPT_MENTION_CLIPBOARD_SERIALIZED_TEXT_ATTR =
@@ -120,7 +120,9 @@ function serializedTextForClipboardPayload(
   serializedText: string,
 ): string | null {
   if (resource.kind === "plugin") {
-    return isSerializedPluginMentionText(resource, serializedText)
+    // A copied page tag pastes as text: no plugin could look it up for the agent.
+    return resource.pluginId !== PAGE_TAG &&
+      isSerializedPluginMentionText(resource, serializedText)
       ? serializedText
       : null;
   }

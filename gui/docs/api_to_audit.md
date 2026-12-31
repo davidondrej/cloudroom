@@ -1205,6 +1205,15 @@ preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
 
+## Newest model versions (`experimental_hasMillionContext`, `experimental_withVersions`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** The shared rules in `@cloudroom/domain`'s `latest-models.ts`:
+whether a Claude model has 1M context, and a model list plus the newer versions
+it lacks. The Claude Code plugin uses both.
+
+**Audit before stabilizing.** The rules read model IDs, so a vendor's new naming
+can break them.
+
 ## Local MCP servers (`experimental_listLocalMcpServers`) (`@get-bb/plugin-sdk/provider-bridge`)
 
 Lists the MCP servers Claude Code and Codex would start in some folders, with

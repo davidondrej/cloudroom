@@ -12,25 +12,29 @@ import {
 } from "./command-guard-windows.js";
 export { commandGuardBlockReason } from "../../../../../core/src/runtime/command-guard.mjs";
 
-/** Why Command Guard blocks a command, or null. macOS and Linux run only the shared rules; `shell` matters on Windows. */
+/** Why Command Guard blocks a command, or null. macOS and Linux run only the shared rules; `shell` matters on Windows.
+ * Git Bash's rules read the text the shared rules read, and block only if the raw command also matches (#302). */
 export function checkCommand(
   command: unknown,
   shell: WindowsShell,
 ): string | null {
-  return (
-    checkSharedCommand(command) ??
-    (process.platform === "win32"
-      ? checkWindowsCommand(String(command), shell)
-      : null)
-  );
+  if (process.platform !== "win32") return checkSharedCommand(command);
+  return shell === "bash"
+    ? checkSharedCommand(command, (text: string) =>
+        checkWindowsCommand(text, shell),
+      )
+    : (checkSharedCommand(command) ??
+        checkWindowsCommand(String(command), shell));
 }
 
 /** checkCommand() as source, for an agent that runs it in its own process. On macOS and Linux, the shared rules as they are. */
 export function checkCommandSource(shell: WindowsShell): string {
   const shared = checkSharedCommand.toString();
-  return process.platform === "win32"
-    ? `(command) => (${shared})(command) ?? (${checkWindowsCommand.toString()})(command, "${shell}")`
-    : shared;
+  const windows = checkWindowsCommand.toString();
+  if (process.platform !== "win32") return shared;
+  return shell === "bash"
+    ? `(command) => (${shared})(command, (text) => (${windows})(text, "bash"))`
+    : `(command) => (${shared})(command) ?? (${windows})(command, "${shell}")`;
 }
 
 let cached: { path: string; config: ReturnType<typeof codexGuardConfig> } | undefined;

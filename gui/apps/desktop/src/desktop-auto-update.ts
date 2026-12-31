@@ -1,5 +1,6 @@
 import type {
   AppUpdater,
+  ProgressInfo,
   UpdateCheckResult,
   UpdateDownloadedEvent,
   UpdateInfo,
@@ -28,6 +29,7 @@ export type DesktopAutoUpdateDownloadedHandler = (
   event: UpdateDownloadedEvent,
 ) => void;
 export type DesktopAutoUpdateNotAvailableHandler = (info: UpdateInfo) => void;
+export type DesktopAutoUpdateProgressHandler = (progress: ProgressInfo) => void;
 
 export interface DesktopAutoUpdateErrorArgs {
   error: Error;
@@ -41,6 +43,7 @@ export type DesktopAutoUpdateErrorHandler = (
 export interface DesktopAutoUpdaterAdapter {
   checkForUpdates(): Promise<UpdateCheckResult | null>;
   downloadUpdate(): Promise<Array<string>>;
+  onDownloadProgress(handler: DesktopAutoUpdateProgressHandler): void;
   onError(handler: DesktopAutoUpdateErrorHandler): void;
   onUpdateAvailable(handler: DesktopAutoUpdateAvailableHandler): void;
   onUpdateDownloaded(handler: DesktopAutoUpdateDownloadedHandler): void;
@@ -193,12 +196,18 @@ export function createElectronAutoUpdaterAdapter(
       return spawnLog(launch.executablePath, launch.args, launch.env, stdio);
     };
   }
+  // Windows keeps full downloads. electron-updater compares with the last version it downloaded, but on Windows it only
+  // has the last one installed: skipping a version would download the parts, fail the checksum, then download it all.
+  if (process.platform === "win32") updater.disableDifferentialDownload = true;
   return {
     checkForUpdates() {
       return updater.checkForUpdates();
     },
     downloadUpdate() {
       return updater.downloadUpdate();
+    },
+    onDownloadProgress(handler) {
+      updater.on("download-progress", handler);
     },
     onError(handler) {
       updater.on("error", (error, message) => {
@@ -252,6 +261,7 @@ export function createDesktopAutoUpdateService(
   const now = args.now ?? (() => Date.now());
   let downloadInFlight: Promise<Array<string>> | null = null;
   let installing = false;
+  let progressAt = 0;
   const scheduler = createDesktopUpdateScheduler({
     enabled: args.enabled,
     initialInfo: createBaseInfo(
@@ -316,6 +326,7 @@ export function createDesktopAutoUpdateService(
     // NSIS and AppImage keep one installer: a new download deletes the staged one, so it's no longer ready.
     scheduler.updateInfo({
       ...scheduler.getInfo(),
+      downloadProgress: undefined,
       downloadState: "downloading",
       ...(args.platform !== "macos" ? { pendingVersion: null, updateDownloaded: false } : {}),
     });
@@ -342,6 +353,22 @@ export function createDesktopAutoUpdateService(
       .finally(() => {
         downloadInFlight = null;
       });
+  }
+
+  function applyDownloadProgress({ bytesPerSecond, total, transferred }: ProgressInfo): void {
+    const info = scheduler.getInfo();
+    if (info.downloadState !== "downloading") return;
+    const last = info.downloadProgress;
+    const elapsed = now() - progressAt;
+    // Partial downloads report after every chunk: pass on two a second at most, and always the last one.
+    if (last && transferred < total && elapsed < 500) return;
+    progressAt = now();
+    // electron-updater's speed is the average since the start. Weigh in the latest bytes, so a slower network shows at once.
+    const recent =
+      last && elapsed >= 500 && transferred > last.transferred
+        ? (last.bytesPerSecond + ((transferred - last.transferred) * 1_000) / elapsed) / 2
+        : bytesPerSecond;
+    scheduler.updateInfo({ ...info, downloadProgress: { bytesPerSecond: recent, total, transferred } });
   }
 
   async function runCheck(checkedAt: string): Promise<void> {
@@ -404,6 +431,7 @@ export function createDesktopAutoUpdateService(
       );
       startDownload();
     });
+    args.updater.onDownloadProgress(applyDownloadProgress);
     // On Mac, Squirrel.Mac still has to unpack and verify the zip after this.
     // A Restart before that leaves the app frozen until it finishes, so users
     // reopen it and macOS cancels the install. Show Restart only once it's ready.

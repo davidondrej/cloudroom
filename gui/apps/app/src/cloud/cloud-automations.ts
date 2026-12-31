@@ -423,8 +423,10 @@ export class CloudAutomations {
       }
       if (method === "cloud_automations") {
         const action = typeof input.action === "string" ? input.action : "";
-        if (action !== "list" && action !== "experimental_agents") this.invalidateList();
-        const result = await cloudApi.automations(input);
+        // Also after an error: a Resume that failed again changed the loop before it answered.
+        const result = await cloudApi.automations(input).finally(() => {
+          if (action !== "list" && action !== "experimental_agents") this.invalidateList();
+        });
         return ok(action === "list" ? this.enrichList(result) : result);
       }
       if (method === "cloud_keys") {

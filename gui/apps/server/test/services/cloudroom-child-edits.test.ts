@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -116,6 +116,34 @@ async function setupParentAndChild(
 
   return { harness, parent, child, vm };
 }
+
+it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("explains a failed take and lets the parent retry once access is restored", async () => {
+  const repo = initRepo("parent", { "a.txt": "original" });
+  const workspace = join(root, "child");
+  const { harness, parent, child } = await setupParentAndChild(repo, workspace);
+  const take = async () => harness.app.request(`/api/v1/cloudroom/threads/${child.id}/take`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  });
+  try {
+    writeFiles(workspace, { "private/child.txt": "updated" });
+    await bringEditsHome(harness.deps, child.id, parent);
+    writeFiles(repo, { "private/local.txt": "local" });
+    // Git can list the directory but cannot stat its files.
+    chmodSync(join(repo, "private"), 0o400);
+    const failed = await take().finally(() => chmodSync(join(repo, "private"), 0o700));
+    expect(failed.status).toBe(409);
+    expect(await failed.json()).toEqual({ code: "edits_unavailable", message: expect.stringMatching(/back up.*git status/i) });
+    // Git skips the directory during backup but needs it for the merge.
+    chmodSync(join(repo, "private"), 0o000);
+    const merge = await take().finally(() => chmodSync(join(repo, "private"), 0o700));
+    expect(merge.status).toBe(409);
+    expect(await merge.json()).toEqual({ code: "edits_unavailable", message: expect.stringMatching(/merge.*git restore --source=[a-f0-9]{40,64} /) });
+    expect((await take()).status).toBe(200);
+    expect(readFileSync(join(repo, "private/child.txt"), "utf8")).toBe("updated");
+  } finally {
+    await harness.cleanup();
+  }
+});
 
 linux("blocks a Cloud subagent from creating new gitignored files such as .claude/settings.local.json", async () => {
   const repo = initRepo("repo-new-ignored", {

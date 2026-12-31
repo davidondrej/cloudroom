@@ -197,7 +197,22 @@ describe("thread runtime cache owner", () => {
     },
   );
 
-  it("omits agent-only text from optimistic user messages", async () => {
+  it("omits agent-only text from optimistic user messages, and keeps their skills", async () => {
+    const mentions = [
+      {
+        start: 4,
+        end: 11,
+        resource: {
+          kind: "command" as const,
+          trigger: "/" as const,
+          name: "review",
+          source: "skill" as const,
+          origin: "user" as const,
+          label: "review",
+          argumentHint: null,
+        },
+      },
+    ];
     const queryClient = createAppQueryClient({
       defaultOptions: { queries: { gcTime: Infinity, retry: false } },
       showMutationErrorToasts: false,
@@ -221,8 +236,8 @@ describe("thread runtime cache owner", () => {
           },
           {
             type: "text",
-            text: "Visible question",
-            mentions: [],
+            text: "Run /review",
+            mentions,
           },
         ],
       },
@@ -235,7 +250,8 @@ describe("thread runtime cache owner", () => {
     expect(timeline?.rows[0]).toMatchObject({
       kind: "conversation",
       role: "user",
-      text: "Visible question",
+      text: "Run /review",
+      mentions,
     });
   });
 

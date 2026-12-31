@@ -1,3 +1,13 @@
+export function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "[::1]" ||
+    hostname === "0.0.0.0" ||
+    /^127(?:\.\d{1,3}){3}$/.test(hostname)
+  );
+}
+
 export function isAllowedBrowserUrl(url: string): boolean {
   if (url === "about:blank") return true;
   let parsed: URL;

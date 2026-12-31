@@ -90,4 +90,4 @@ For jobs that pay per item (scrapes, search, paid APIs):
 
 - Pass `--project` on every Local loop command.
 - Threads a loop starts cannot create loops.
-- Quote models with brackets: `'claude-opus-5-5[1m]'`.
+- Name the model family, not a version: `--model opus`, `astra`, or `neon`. The loop then runs the newest one.

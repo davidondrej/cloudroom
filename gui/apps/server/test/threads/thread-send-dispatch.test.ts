@@ -46,6 +46,7 @@ import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../src/services/threads/thread-environment-directory.js";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { buildExecutionOptions } from "../../src/services/threads/thread-commands.js";
+import { describeFailedTurn } from "../../src/services/threads/turn-failed.js";
 import * as threadCommands from "../../src/services/threads/thread-commands.js";
 import { formatAgentThreadInput, sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import {
@@ -1916,6 +1917,36 @@ describe("turn submit failure settlement", () => {
       }).map((event) => event.type);
       expect(eventTypes).not.toContain("client/turn/rejected");
       expect(eventTypes).not.toContain("system/error");
+    });
+  });
+
+  it.each([
+    ["model_rejected", "model_rejected"],
+    ["command_failed", undefined],
+  ])("reports %s at thread start to Local loops by code (#5091)", async (errorCode, expected) => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedColdIdleThreadFixture({ harness, value: 5091 });
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("check"),
+          mode: "start",
+          model: "gemini-4-neon",
+          permissionMode: "full",
+          reasoningLevel: "high",
+          serviceTier: "default",
+        },
+        thread,
+        trigger: "user",
+      });
+      const start = await waitForQueuedCommand(harness, ({ command }) =>
+        command.type === "thread.start" && command.threadId === thread.id,
+      );
+      await reportQueuedCommandError(harness, start, {
+        errorCode,
+        errorMessage: 'Model "gemini-4-neon" rejected: Unknown model ID: gemini-4-neon.',
+      });
+      expect(describeFailedTurn(harness.db, thread.id).errorInfo?.providerCode).toBe(expected);
     });
   });
 

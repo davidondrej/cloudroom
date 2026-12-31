@@ -1,18 +1,15 @@
-import { execFile } from "node:child_process";
-import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createWriteStream } from "node:fs";
+import { lstat, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { promisify } from "node:util";
+import { createGzip } from "node:zlib";
 import type { Command } from "commander";
-import { listSiteFiles, mimeFor, openNamedFile, uploadAll, uploadToStorage, type ListedFile, type StoragePlace } from "@cloudroom/config/site-files";
+import { listSiteFiles, mimeFor, openListedFile, openNamedFile, tarListedFiles, uploadAll, uploadToStorage, type ListedFile, type StoragePlace } from "@cloudroom/config/site-files";
 import { action } from "../action.js";
 import { cliFetch } from "../client.js";
 import { outputJson, type JsonOutputOptions } from "./helpers.js";
 
-const execFileAsync = promisify(execFile);
 type SiteSummary = { slug: string; url: string; visibility: string; status: string; target?: string };
 const SERVER_MARKERS = new Set(["server.ts", "server.js", "server.mjs", "app.py", "main.py", "requirements.txt", "pyproject.toml", "next.config.js", "next.config.ts", "next.config.mjs"]);
 const SERVER_DEPS = ["next", "express", "fastify", "koa", "hono", "elysia"];
@@ -35,11 +32,15 @@ async function isDir(p: string): Promise<boolean> {
   return stat(p).then((s) => s.isDirectory(), () => false);
 }
 
-async function looksLikeServer(root: string, files: ListedFile[]): Promise<boolean> {
+async function looksLikeServer(files: ListedFile[]): Promise<boolean> {
   if (files.some((f) => SERVER_MARKERS.has(f.rel))) return true;
-  if (!files.some((f) => f.rel === "package.json")) return false;
+  const listed = files.find((f) => f.rel === "package.json");
+  if (!listed) return false;
   try {
-    const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { dependencies?: Record<string, unknown>; scripts?: Record<string, unknown> };
+    // The listed file, read from its checked handle like the upload (site-files.ts): never what a link swapped in leads to.
+    const { handle } = await openListedFile(listed, true);
+    const text = await handle.readFile("utf8").finally(() => handle.close());
+    const pkg = JSON.parse(text) as { dependencies?: Record<string, unknown>; scripts?: Record<string, unknown> };
     return SERVER_DEPS.some((d) => typeof pkg.dependencies?.[d] === "string")
       || (typeof pkg.scripts?.start === "string" && pkg.scripts.start.trim().length > 0);
   } catch {
@@ -84,21 +85,24 @@ async function readRuntimeStdin(): Promise<Record<string, string>> {
   throw new Error("Expected a JSON object on stdin.");
 }
 
-async function packSourceBundle(baseDir: string, files: ListedFile[]): Promise<{ bundlePath: string; size: number }> {
-  const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-  const listPath = join(tmpdir(), `room-deploy-list-${stamp}.txt`);
-  const bundlePath = join(tmpdir(), `room-deploy-${stamp}.tar.gz`);
-  await writeFile(listPath, files.map((f) => f.rel).join("\0") + "\0");
-  try {
-    await execFileAsync("tar", ["-czf", bundlePath, "-C", baseDir, "--null", "-T", listPath]);
-    const info = await stat(bundlePath);
-    return { bundlePath, size: info.size };
-  } catch (error) {
-    await rm(bundlePath, { force: true });
-    throw error;
-  } finally {
-    await rm(listPath, { force: true });
+// The website's own limit for a deploy (MAX_DEPLOY_BYTES in web/lib/hosting-files.ts).
+const MAX_BUNDLE_BYTES = 100 * 1024 * 1024;
+
+/** A full-stack app's source bundle: the .tar.gz the build host unpacks, packed once from the listed files' checked
+ *  handles and kept in memory, never on disk: sandboxed agents can write the temp folder, and Codex denies the data
+ *  folder's private one even to a command the user approved (docs/scopes/security.md). The upload sends this snapshot,
+ *  so a running app's writes during the deploy change nothing. It stops at the website's limit, so memory stays bounded. */
+async function packSourceBundle(files: ListedFile[]): Promise<{ chunks: Buffer[]; bytes: number }> {
+  const gzip = createGzip(), chunks: Buffer[] = [];
+  // A failed read destroys `gzip` with its error, and leaving the loop ends the pack, closing its open file.
+  pipeline(Readable.from(tarListedFiles(files)), gzip).catch(() => {});
+  let bytes = 0;
+  for await (const chunk of gzip as AsyncIterable<Buffer>) {
+    bytes += chunk.length;
+    if (bytes > MAX_BUNDLE_BYTES) throw new Error(`Deploy exceeds the ${MAX_BUNDLE_BYTES / 1024 / 1024} MB limit.`);
+    chunks.push(chunk);
   }
+  return { chunks, bytes };
 }
 
 export function registerAppCommands(program: Command, getUrl: () => string): void {
@@ -149,42 +153,38 @@ export function registerDeployCommands(program: Command, getUrl: () => string): 
       if (!files.length) throw new Error(`No deployable files found in ${baseDir}`);
 
       const hasHtml = files.some((f) => f.rel === "index.html");
-      const detected = !explicitServer && !opts.static && await looksLikeServer(baseDir, files);
+      const detected = !explicitServer && !opts.static && await looksLikeServer(files);
       if (detected && hasHtml) throw new Error("Found both server files and index.html. Pass --start for a full-stack app or --static for static files.");
       const target = explicitServer || detected ? "metal" : "r2";
       const slug = opts.name ?? opts.slug;
 
       if (target === "metal") {
-        const { bundlePath, size: bundleBytes } = await packSourceBundle(baseDir, files);
-        try {
-          const sleep = opts.alwaysOn ? 0 : opts.sleep;
-          const init = await callHosting<{ siteId: string; deployId: string; bundleUploadUrl: string }>(getUrl(), {
-            action: "deploy-init", target: "metal", slug, public: Boolean(opts.public),
-            bundleBytes, size: opts.size, sleep, start: opts.start,
-          });
-          const put = await fetch(init.bundleUploadUrl, {
-            method: "PUT", headers: { "content-type": "application/gzip", "content-length": String(bundleBytes) },
-            body: Readable.toWeb(createReadStream(bundlePath)) as unknown as BodyInit, duplex: "half",
-          } as RequestInit);
-          if (!put.ok) throw new Error(`Source upload failed (HTTP ${put.status})`);
+        const bundle = await packSourceBundle(files);
+        const sleep = opts.alwaysOn ? 0 : opts.sleep;
+        const init = await callHosting<{ siteId: string; deployId: string; bundleUploadUrl: string }>(getUrl(), {
+          action: "deploy-init", target: "metal", slug, public: Boolean(opts.public),
+          bundleBytes: bundle.bytes, size: opts.size, sleep, start: opts.start,
+        });
+        const put = await fetch(init.bundleUploadUrl, {
+          method: "PUT", headers: { "content-type": "application/gzip", "content-length": String(bundle.bytes) },
+          body: Readable.toWeb(Readable.from(bundle.chunks)) as unknown as BodyInit, duplex: "half",
+        } as RequestInit);
+        if (!put.ok) throw new Error(`Source upload failed (HTTP ${put.status})`);
 
-          const basePayload = {
-            action: "deploy-commit", target: "metal", siteId: init.siteId, deployId: init.deployId,
-            public: Boolean(opts.public), size: opts.size, sleep, start: opts.start,
-            ...(process.env.ROOM_THREAD_ID ? { thread: process.env.ROOM_THREAD_ID } : {}),
-          };
-          let commit = await callHosting<{ site?: SiteSummary; pending?: boolean }>(getUrl(), { ...basePayload, runtime });
-          for (let attempt = 0; commit.pending; attempt++) {
-            if (attempt >= 160) throw new Error("Build timed out.");
-            await new Promise((r) => setTimeout(r, 3_000));
-            const st = await callHosting<{ pending: boolean }>(getUrl(), { action: "deploy-status", siteId: init.siteId, deployId: init.deployId });
-            if (!st.pending) commit = await callHosting<{ site?: SiteSummary; pending?: boolean }>(getUrl(), { ...basePayload, poll: true });
-          }
-          if (!outputJson(opts, commit) && commit.site) console.log(`${commit.site.url} (${commit.site.visibility}, full-stack)`);
-          return;
-        } finally {
-          await rm(bundlePath, { force: true });
+        const basePayload = {
+          action: "deploy-commit", target: "metal", siteId: init.siteId, deployId: init.deployId,
+          public: Boolean(opts.public), size: opts.size, sleep, start: opts.start,
+          ...(process.env.ROOM_THREAD_ID ? { thread: process.env.ROOM_THREAD_ID } : {}),
+        };
+        let commit = await callHosting<{ site?: SiteSummary; pending?: boolean }>(getUrl(), { ...basePayload, runtime });
+        for (let attempt = 0; commit.pending; attempt++) {
+          if (attempt >= 160) throw new Error("Build timed out.");
+          await new Promise((r) => setTimeout(r, 3_000));
+          const st = await callHosting<{ pending: boolean }>(getUrl(), { action: "deploy-status", siteId: init.siteId, deployId: init.deployId });
+          if (!st.pending) commit = await callHosting<{ site?: SiteSummary; pending?: boolean }>(getUrl(), { ...basePayload, poll: true });
         }
+        if (!outputJson(opts, commit) && commit.site) console.log(`${commit.site.url} (${commit.site.visibility}, full-stack)`);
+        return;
       }
 
       const init = await callHosting<{ siteId: string; deployId: string; uploads: { path: string; uploadUrl: string; contentType: string }[] }>(

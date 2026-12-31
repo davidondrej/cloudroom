@@ -67,6 +67,7 @@ const SESSION_TOOLS: &[&str] = &[
     "stop_recording",
     "type_text",
 ];
+// Cua 0.88 dropped check_for_update, but an older sandbox keeps its older driver under a new Core.
 const BLOCKED_TOOLS: &[&str] = &["set_config", "check_for_update"];
 const USAGE: &str = "Usage: room-cli computer-use status | start | launch <command> [args...] | tools [<tool>] | call <tool> ['<json-args>']";
 
@@ -365,7 +366,11 @@ async fn report(tool: &str, app: Option<String>, stdout: &[u8], code: i32, start
     // A working call can carry a code too, like bring_to_front's. A failed run_steps is named by the step it stopped at.
     let last = parsed["steps"].as_array().and_then(|steps| steps.last());
     let outcome = match code {
-        0 => "ok".into(),
+        // Since Cua 0.88 a window read works without its screenshot.
+        0 => parsed["screenshot_error"]["code"]
+            .as_str()
+            .unwrap_or("ok")
+            .into(),
         _ => field("error")
             .or(field("code"))
             .or_else(|| last?["code"].as_str().map(str::to_owned))
@@ -429,7 +434,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .and_then(Value::as_str)
             .is_some_and(|q| !q.is_empty())
         {
-            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.87.0).
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.88.0).
             read.remove("since");
         }
         wants_shot = read
@@ -476,7 +481,17 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
     let code = output.status.code().unwrap_or(1);
     let (mut stdout, mut exit) = (output.stdout.clone(), code);
     // X11 can't capture a hidden, minimized, off-screen or resizing window (#833). Keep its tree and say how to fix it.
-    if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
+    // Since 0.88 Cua keeps the tree itself. An older sandbox's driver fails the call, so read again without a screenshot.
+    if tool == "get_window_state"
+        && code == 0
+        && let Ok(Value::Object(mut state)) = serde_json::from_slice(&stdout)
+        && let Some(error) = state.get_mut("screenshot_error")
+        && x11_match(error.to_string().as_bytes())
+    {
+        *error = SCREENSHOT_ERROR.into();
+        stdout = serde_json::to_vec_pretty(&state)?;
+        stdout.push(b'\n');
+    } else if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
         args.insert("include_screenshot".into(), false.into());
         args.remove("screenshot_out_file");
         // A failed retry's own error is dropped: the first one is what the caller sees.
@@ -541,6 +556,14 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
             .or(window["screenshot_file_path"].as_str())
         {
             lines.push(format!("screenshot_file: {file}"));
+        }
+        // Since Cua 0.88 a read whose screenshot failed still answers with its tree.
+        if let Some(error) = window.get("screenshot_error") {
+            let why = match x11_match(error.to_string().as_bytes()) {
+                true => SCREENSHOT_ERROR.into(),
+                false => text(&error["refusal"]["message"]),
+            };
+            lines.push(format!("No screenshot: {why}"));
         }
         lines.push(text(&window["tree_markdown"]));
     } else {
@@ -717,11 +740,22 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn retries_only_on_x11_match() {
+    fn explains_only_an_x11_match() {
         let shm = "Capture error: window screenshot failed for window 8388610: all Linux window capture backends failed\n- XGetImage: get_image reply: X11 error X11Error { error_kind: Match, error_code: 8, request_name: Some(\"GetImage\") }";
         assert!(super::x11_match(shm.as_bytes()));
         let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
         assert!(!super::x11_match(format.as_bytes()));
+        // Cua 0.88's read of a minimized window: its tree, and the error in place of the screenshot.
+        let reply = |message: &str| {
+            let error =
+                serde_json::json!({"code": "capture_unavailable", "refusal": {"message": message}});
+            let state = serde_json::json!({"tree_markdown": "- frame", "screenshot_error": error});
+            let reply =
+                serde_json::json!({"steps": [], "total": 0, "observation": {"state": state}});
+            super::steps_reply(reply.to_string().as_bytes()).unwrap()
+        };
+        assert!(reply(shm).contains("No screenshot: Screenshot failed: the window was hidden"));
+        assert!(reply(format).contains("unsupported pixel format depth 30\n- frame"));
     }
 
     #[test]

@@ -196,9 +196,10 @@ async function listPaths(binary: string, command: CommandOf<"host.list_files"> |
     if (active !== undefined) return active;
     const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then((reply) => reply.paths);
     inFlightListings.set(key, promise);
-    void promise.finally(() => {
+    const cleanup = () => {
       if (inFlightListings.get(key) === promise) inFlightListings.delete(key);
-    });
+    };
+    void promise.then(cleanup, cleanup);
     return promise;
   }
   const stamp = await readListingStamp(command.path);
