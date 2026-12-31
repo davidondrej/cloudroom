@@ -287,7 +287,9 @@ mod tests {
         assert!(Profile::validated(&"😀".repeat(101), "Design").is_err());
         assert!(Profile::validated("Studio", &"🪷".repeat(241)).is_err());
         assert_eq!(
-            Profile::validated("Studio", "Design\tprinting").unwrap_err().1,
+            Profile::validated("Studio", "Design\tprinting")
+                .unwrap_err()
+                .1,
             "Replace tabs with spaces and remove other control characters. Only the business description may contain line breaks."
         );
         for (name, detail) in [
