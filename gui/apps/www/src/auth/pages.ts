@@ -67,6 +67,10 @@ export function accountPages(): Record<string, string> {
         <button class="button button-primary" type="submit" disabled>Sign in</button>
       </form>`),
     "signup/index.html": accountPage("signup", "Create your bapX account", `
+      <aside class="launch-notice" aria-label="Before you sign up">
+        <strong>Test accounts only until 1 January 2027 (IST)</strong>
+        <span>At launch, we’ll delete test accounts and their data. Wait until launch to create a permanent account. If you test now, save a copy of anything you want to keep.</span>
+      </aside>
       <form class="account-form" id="account-form" method="post" action="/api/auth/signup" hidden>
         <p class="account-help" id="password-help">Choose a password with at least 15 characters.</p>
         <label for="password">Password</label>
@@ -104,12 +108,13 @@ export function accountPages(): Record<string, string> {
           <h2 id="profile-heading">Set up your business profile</h2>
           <form id="business-profile-form" class="account-form" method="post" action="/api/auth/business-profile" hidden>
             <label for="organization-name">Organization name</label>
-            <input id="organization-name" name="organizationName" autocomplete="organization" maxlength="100" required>
+            <input id="organization-name" name="organizationName" autocomplete="organization" required>
             <label for="business-details">What does your business do?</label>
-            <textarea id="business-details" name="businessDetails" rows="3" maxlength="240" required></textarea>
+            <textarea id="business-details" name="businessDetails" rows="3" required></textarea>
             <button class="button button-primary" type="submit">Save business profile</button>
           </form>
           <p class="account-status" id="profile-status" role="status"></p>
+          <button class="button button-secondary" id="profile-retry" type="button" hidden>Retry loading profile</button>
         </section>
         <a href="https://docs.bapx.in/private-core/">Set up bapX Agents</a>
         <button class="button button-secondary" id="account-sign-out" type="button">Sign out</button>

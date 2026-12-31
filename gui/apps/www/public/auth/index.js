@@ -1,6 +1,9 @@
 const byId = (id) => document.getElementById(id);
 const page = document.body.dataset.accountPage;
 const status = byId("account-status");
+const sessionChange = "bapx.session-change";
+let sessionChannel;
+try { sessionChannel = new BroadcastChannel(sessionChange); } catch {}
 
 function message(text, error = false) {
   status.textContent = text;
@@ -9,6 +12,7 @@ function message(text, error = false) {
 
 async function request(path, data) {
   const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
+  if (path === "session") options.signal = AbortSignal.timeout(5_000);
   if (data !== undefined) {
     options.method = "POST";
     options.headers = { "Content-Type": "application/json" };
@@ -23,7 +27,8 @@ async function request(path, data) {
   }
   if (path === "sign-in" || path === "signup" || path === "sign-out") {
     // Notify other bapX account windows without sharing credentials or identity.
-    try { localStorage.setItem("bapx.session-change", crypto.randomUUID()); } catch {}
+    try { sessionChannel?.postMessage("changed"); } catch {}
+    try { localStorage.setItem(sessionChange, crypto.randomUUID()); } catch {}
   }
   return payload;
 }
@@ -261,87 +266,204 @@ function displayIdentity(account) {
   byId("account-details").hidden = false;
 }
 
-async function showBusinessProfile(accountId) {
+function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   const section = byId("business-profile");
   const form = byId("business-profile-form");
   const heading = byId("profile-heading");
   const feedback = byId("profile-status");
   const name = byId("organization-name");
   const details = byId("business-details");
+  const retry = byId("profile-retry");
   const save = form.querySelector("button");
   let revision = null;
-  async function sameSession() {
-    const latest = await request("session");
-    if (latest.id === accountId && latest.role === "member") return true;
-    section.hidden = true;
-    location.reload();
-    return false;
+  let loaded = false;
+  let working = false;
+  let generation = 0;
+  let verification;
+  let verificationVersion = 0;
+  let obscured = document.hidden;
+  let pageAway = false;
+
+  function syncForm() {
+    form.hidden = isInvalidated() || !loaded || obscured;
+    retry.hidden = isInvalidated() || loaded || working;
+    retry.disabled = working || isInvalidated();
+    save.disabled = name.disabled = details.disabled = working || !loaded || isInvalidated();
+  }
+  function clearProfile() {
+    // Clear, rather than just hide, values when identity cannot be established.
+    generation++;
+    loaded = false;
+    revision = null;
+    name.value = details.value = "";
+    heading.textContent = "Set up your business profile";
+    syncForm();
   }
   function showError(error) {
-    if (error.status === 401) {
-      section.hidden = true;
-      location.replace("/sign-in/");
-      return;
-    }
     feedback.textContent = error.status ? error.message : "Could not reach bapX. Try again.";
-    feedback.classList.add("account-error");
+    feedback.classList.toggle("account-error", true);
   }
+  async function sameSession(fresh = false) {
+    if (isInvalidated()) return false;
+    // Focus and timer checks may share active work. A profile response needs
+    // a new session read *after* it arrives, never an earlier in-flight read.
+    if (verification && !fresh) return verification;
+    const version = ++verificationVersion;
+    verification = (async () => {
+      try {
+        const latest = await request("session");
+        if (isInvalidated() || version !== verificationVersion) return false;
+        if (latest?.id !== accountId || latest?.role !== "member") {
+          invalidateAccount();
+          return false;
+        }
+        byId("account-identifier").textContent = latest.identifier;
+        if (!document.hidden && !pageAway) obscured = false;
+        return true;
+      } catch (error) {
+        if (isInvalidated() || version !== verificationVersion) return false;
+        if (error.status === 401) {
+          invalidateAccount(true);
+          return false;
+        }
+        clearProfile();
+        byId("account-identifier").textContent = "";
+        showError(new Error("Could not reach bapX. Try again."));
+        return false;
+      } finally {
+        if (version === verificationVersion) verification = undefined;
+      }
+    })();
+    return verification;
+  }
+  function populate(profile) {
+    name.value = profile?.organizationName ?? "";
+    details.value = profile?.businessDetails ?? "";
+    heading.textContent = profile ? "Your business profile" : "Set up your business profile";
+    validateText();
+  }
+  function validateText() {
+    // HTML maxlength counts UTF-16 code units; Rust validates Unicode scalar
+    // values. Use the same scalar bounds, including supplementary characters.
+    let valid = true;
+    for (const [field, limit] of [[name, 100], [details, 240]]) {
+      const over = Array.from(field.value.trim()).length > limit;
+      field.setCustomValidity(over ? `Use at most ${limit} characters.` : "");
+      valid = valid && !over;
+    }
+    return valid;
+  }
+  async function load() {
+    if (working || isInvalidated()) return;
+    working = true;
+    clearProfile();
+    const attempt = generation;
+    feedback.textContent = "";
+    feedback.classList.toggle("account-error", false);
+    try {
+      const current = await request("business-profile");
+      if (isInvalidated() || generation !== attempt) return;
+      if (current.accountId !== accountId) {
+        invalidateAccount();
+        return;
+      }
+      if (!await sameSession(true) || generation !== attempt || isInvalidated()) return;
+      revision = current.revision;
+      populate(current.profile);
+      loaded = true;
+      if (!document.hidden && !pageAway) obscured = false;
+    } catch (error) {
+      // A storage error does not establish that the account is still ours.
+      if (await sameSession(true) && generation === attempt && !isInvalidated()) showError(error);
+    } finally {
+      working = false;
+      syncForm();
+    }
+  }
+
   section.hidden = false;
-  try {
-    const current = await request("business-profile");
-    if (current.accountId !== accountId) {
-      location.reload();
-      return;
-    }
-    if (!await sameSession()) return;
-    revision = current.revision;
-    if (current.profile) {
-      name.value = current.profile.organizationName;
-      details.value = current.profile.businessDetails;
-      heading.textContent = "Your business profile";
-    }
-    form.hidden = false;
-  } catch (error) {
-    showError(error);
-    return;
-  }
+  retry.addEventListener("click", () => void load());
+  name.addEventListener("input", validateText);
+  details.addEventListener("input", validateText);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (save.disabled) return;
-    save.disabled = true;
-    name.disabled = true;
-    details.disabled = true;
+    if (!loaded || working || isInvalidated() || obscured) return;
+    if (!validateText()) {
+      form.reportValidity();
+      return;
+    }
+    working = true;
+    syncForm();
+    const attempt = generation;
     feedback.textContent = "";
     try {
       const saved = await request("business-profile", {
         accountId, expectedRevision: revision, organizationName: name.value, businessDetails: details.value,
       });
-      if (!await sameSession()) return;
+      obscure();
+      if (!await sameSession(true) || generation !== attempt || isInvalidated()) return;
       revision = saved.revision;
-      name.value = saved.profile.organizationName;
-      details.value = saved.profile.businessDetails;
-      heading.textContent = "Your business profile";
+      populate(saved.profile);
       const uncertain = saved.state === "durabilityUnconfirmed";
       feedback.classList.toggle("account-error", uncertain);
       if (uncertain) feedback.textContent = "Changes are visible, but durable storage could not be confirmed. Reload to verify.";
       else feedback.textContent = saved.state === "unchanged" ? "Business profile is up to date." : "Business profile saved.";
     } catch (error) {
-      showError(error);
+      obscure();
+      if (await sameSession(true) && generation === attempt && !isInvalidated()) showError(error);
     } finally {
-      save.disabled = false;
-      name.disabled = false;
-      details.disabled = false;
+      working = false;
+      syncForm();
     }
   });
+
+  async function checkVisibleSession() {
+    if (document.hidden || pageAway || isInvalidated()) return;
+    if (!await sameSession() || isInvalidated() || document.hidden || pageAway) return;
+    obscured = false;
+    syncForm();
+  }
+  function obscure() {
+    obscured = true;
+    syncForm();
+  }
+  // Storage notifications can be blocked. BroadcastChannel handles that case
+  // immediately, and these checks also work if both channels are unavailable.
+  addEventListener("focus", () => { obscure(); void checkVisibleSession(); });
+  document.addEventListener("visibilitychange", () => {
+    obscure();
+    if (!document.hidden) void checkVisibleSession();
+  });
+  addEventListener("pagehide", () => { pageAway = true; obscure(); });
+  addEventListener("pageshow", (event) => {
+    pageAway = false;
+    if (event.persisted) { obscure(); void checkVisibleSession(); }
+  });
+  setInterval(() => void checkVisibleSession(), 15_000);
+  void load();
 }
 
 async function showAccount() {
+  let invalidated = false;
+  function invalidateAccount(signIn = false) {
+    if (invalidated) return;
+    invalidated = true;
+    byId("account-identifier").textContent = "";
+    byId("organization-name").value = "";
+    byId("business-details").value = "";
+    byId("profile-heading").textContent = "Set up your business profile";
+    byId("business-profile").hidden = true;
+    byId("business-profile-form").hidden = true;
+    byId("account-details").hidden = true;
+    byId("account-navigation").hidden = true;
+    byId("admin-workspace").hidden = true;
+    if (signIn) location.replace("/sign-in/");
+    else location.reload();
+  }
   addEventListener("storage", (event) => {
-    if (event.key === "bapx.session-change") {
-      byId("account-details").hidden = true;
-      location.reload();
-    }
+    if (event.key === sessionChange) invalidateAccount();
   });
+  sessionChannel?.addEventListener("message", () => invalidateAccount());
   message("Checking your session…");
   const adminButton = byId("show-admin");
   byId("show-account").addEventListener("click", () => displayManagement(false));
@@ -349,6 +471,7 @@ async function showAccount() {
     adminButton.disabled = true;
     try {
       const account = await request("session");
+      if (invalidated) return;
       displayIdentity(account);
       if (account.role !== "operator") {
         message("Your bapX account does not have operator access.", true);
@@ -372,10 +495,12 @@ async function showAccount() {
   });
   try {
     const account = await request("session");
+    if (invalidated) return;
     displayIdentity(account);
-    if (account.role === "member") void showBusinessProfile(account.id);
+    if (account.role === "member") showBusinessProfile(account.id, () => invalidated, invalidateAccount);
     message("");
   } catch (error) {
+    if (invalidated) return;
     if (error.status === 401) location.replace("/sign-in/");
     else message("Could not load your account. Refresh to try again.", true);
   }

@@ -2,7 +2,7 @@
 
 ## Open your account
 
-Open [App](https://app.bapx.in/) and sign in on bapx.in. To create a member account, redeem the invitation from your operator. You can sign back in through App after a release. Keep invitation links private. After signing in, enter your organization name and a short description under **Set up your business profile**. You can edit both later in the account window. Your profile is private to your account.
+Open [App](https://app.bapx.in/) and sign in on bapx.in. To create a member account, redeem the invitation from your operator. You can sign back in through App after a release. Keep invitation links private. After signing in, enter your organization name and a short description under **Set up your business profile**. You can edit both later in the account window. Your profile is private to your account. Enter up to 100 characters for the organization name and up to 240 for the description, including supplementary Unicode characters. If bapX cannot verify your session, the profile is cleared from the form; use **Retry loading profile** after connectivity or storage recovers.
 
 ## Inspect a hosted website
 

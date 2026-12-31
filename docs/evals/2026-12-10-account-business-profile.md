@@ -28,3 +28,16 @@ Build the private candidate using `deploy/web.Dockerfile`, supply its commit to 
 The review regression suite also exercises a session switch during profile loading, an old edit submitted after another update, and an identical retried save. Rust tests cover the isolated write budget, the response timeout with a stalled disk job, and the distinction between a pre-rename failure and an unconfirmed directory sync after replacement.
 
 For the separate email-code path, use the [signup SMTP fixture](../../core/docs/signup-mail-fixture.md) with a fresh store and controlled catcher. Request a code, finish registration, sign in, save the profile, reopen the account and edit the description. Production rollout and exact live evidence belong on [issue #61](https://github.com/getwinharris/agency/issues/61).
+
+
+## December 31 review regressions
+
+Reconciled the review candidate with Agency main `247fa62a93d50fac8c9bf5735bd1d696bcdc7f3a`. Tested only disposable, synthetic data. The Node 24 suite (website tests and public-web verification) passed all 44 tests, including:
+
+- Profile GET or post-save session checks arriving after an account switch or being superseded by a newer check.
+- Non-401 session failures clear both profile fields and expose an in-page retry that loads only a freshly verified member.
+- Temporary profile storage failure cannot submit an unversioned profile; retry recovers without reloading the whole page.
+- Cross-tab BroadcastChannel notification when localStorage writes are denied, and fallback on focus, visibility restoration or a 15-second visible-tab session check when notifications are unavailable. No profile data is sent over either notification channel.
+- Supplementary Unicode characters at the 100/240 scalar limits reach the API; excess input is rejected without issuing another POST. Both inputs remain disabled while saving.
+
+The Rust regression holds member A's writer reservation, checks that another simultaneous write to A is refused, allows B to save independently, then releases A and proves both persisted profiles. It still needs the real Rust CI toolchain. The staged browser harness now covers supplementary Unicode input, fail-closed revalidation after an actual save, and recovery via the retry button at its two documented viewports. The isolated preview could not open in the cloud browser (loopback connection refused); the local Chromium executable and Rust/Docker tools were unavailable, so neither actual browser acceptance nor the full Rust build is claimed. The map was generated using a local normalization of the unchanged Compose YAML, not Docker Compose. Require exact-head real inventory, Core and public-web CI, independent browser QA and live acceptance before counting the feature released. No live data, entitlements, signup availability or production settings were changed.

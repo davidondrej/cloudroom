@@ -427,6 +427,19 @@ impl SiteStore {
     /// Inspect the local release store for an operator-approved binding.
     /// This neither checks public routing nor contacts the site's HTTPS origin.
     pub fn active_revision(&self, grant: &SiteGrant<'_>) -> io::Result<Option<String>> {
+        self.scoped_revision(grant)
+            .map(|result| result.map(|(revision, _)| revision))
+    }
+
+    /// Connectors can report only a release with its own matching ownership record.
+    pub(crate) fn confirmed_revision(&self, grant: &SiteGrant<'_>) -> io::Result<String> {
+        match self.scoped_revision(grant)? {
+            Some((revision, true)) => Ok(revision),
+            _ => Err(missing()),
+        }
+    }
+
+    fn scoped_revision(&self, grant: &SiteGrant<'_>) -> io::Result<Option<(String, bool)>> {
         validate_grant(grant)?;
         let directory = open_reference(&self.published)?;
         let site = match child_directory(&directory, grant.slug) {
@@ -440,7 +453,7 @@ impl SiteStore {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
 
-        Self::inspect_index(&site, &expected).map(|(revision, _)| Some(revision))
+        Self::inspect_index(&site, &expected).map(Some)
     }
 
     /// Read the routed pilot's selected index for an authenticated operator.

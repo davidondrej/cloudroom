@@ -4,42 +4,265 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../public/auth/index.js", import.meta.url), "utf8");
+const pageSource = readFileSync(new URL("../src/auth/pages.ts", import.meta.url), "utf8");
+const privateProfile = { organizationName: "Private A", businessDetails: "Private details" };
+const flush = () => new Promise(setImmediate);
+const response = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
 
-test("a late profile response cannot populate the previous member's form after a session switch", async () => {
+function harness({ handle, BroadcastChannel } = {}) {
   const nodes = new Map();
+  const listeners = new Map();
+  const documentListeners = new Map();
+  const intervals = [];
+  const requests = [];
+  const navigation = [];
+  const state = { user: "A", profile: privateProfile, revision: 1, sessionStatus: 200, readStatus: 200 };
   function element(id) {
-    if (!nodes.has(id)) nodes.set(id, {
-      hidden: true, textContent: "", value: "",
-      addEventListener() {}, classList: { toggle() {} }, querySelector: () => element("save"),
-    });
+    if (!nodes.has(id)) {
+      const events = new Map();
+      nodes.set(id, {
+        hidden: true, disabled: false, textContent: "", value: "", validity: "", reports: 0,
+        addEventListener(event, cb) { events.set(event, cb); },
+        emit(event) { return events.get(event)?.({ preventDefault() {}, currentTarget: this }); },
+        classList: { toggle() {} }, setAttribute() {}, focus() {},
+        setCustomValidity(message) { this.validity = message; },
+        reportValidity() { this.reports++; },
+        querySelector: () => element("save"),
+      });
+    }
     return nodes.get(id);
   }
-  let resolveProfile;
-  const delayed = new Promise(resolve => { resolveProfile = resolve; });
-  let user = "A";
-  let reloads = 0;
-  const paths = [];
-  const listeners = new Map();
+  const document = {
+    getElementById: element, body: { dataset: { accountPage: "account" } }, hidden: false,
+    addEventListener: (event, cb) => documentListeners.set(event, cb),
+  };
   runInNewContext(source, {
-    document: { getElementById: element, body: { dataset: { accountPage: "account" } } },
-    location: { reload() { reloads++; } },
+    document, BroadcastChannel, AbortSignal,
+    location: { reload() { navigation.push("reload"); }, replace(path) { navigation.push(path); } },
     addEventListener: (event, cb) => listeners.set(event, cb),
-    fetch: async path => {
-      paths.push(path);
-      const payload = path.endsWith("/session") ? { id: user, role: "member", identifier: user } : await delayed;
-      return { ok: true, status: 200, json: async () => payload };
+    setInterval: (callback, ms) => intervals.push({ callback, ms }),
+    crypto: { randomUUID: () => "signal" },
+    localStorage: { setItem() { throw new Error("storage blocked"); } },
+    fetch: async (path, options) => {
+      const endpoint = path.replace("/api/auth/", "");
+      requests.push({ endpoint, method: options.method ?? "GET", body: options.body && JSON.parse(options.body) });
+      const custom = handle?.(endpoint, options, state);
+      if (custom !== undefined) return await custom;
+      if (endpoint === "session") {
+        return response(state.sessionStatus, { id: state.user, role: "member", identifier: state.user });
+      }
+      if (endpoint === "business-profile") {
+        if (options.method === "POST") {
+          const parsed = JSON.parse(options.body);
+          state.profile = { organizationName: parsed.organizationName, businessDetails: parsed.businessDetails };
+          state.revision++;
+          return response(200, { revision: state.revision, profile: state.profile, state: "saved" });
+        }
+        return response(state.readStatus, {
+          message: "Storage temporarily unavailable.", accountId: state.user, revision: state.revision, profile: state.profile,
+        });
+      }
+      if (endpoint === "sign-out") return response(204);
+      throw new Error(`Unexpected endpoint ${endpoint}`);
     },
   });
-  await new Promise(setImmediate);
-  assert.deepEqual(paths, ["/api/auth/session", "/api/auth/business-profile"]);
-  user = "B";
-  resolveProfile({ accountId: "A", revision: 1, profile: { organizationName: "Private A", businessDetails: "Private details" } });
-  await new Promise(setImmediate);
-  assert.equal(paths.at(-1), "/api/auth/session");
-  assert.equal(reloads, 1);
-  assert.equal(element("business-profile-form").hidden, true);
-  assert.equal(element("organization-name").value, "");
-  listeners.get("storage")({ key: "bapx.session-change" });
-  assert.equal(element("account-details").hidden, true);
-  assert.equal(reloads, 2);
+  return { element, listeners, documentListeners, intervals, requests, navigation, state, document };
+}
+
+function assertScrubbed(h) {
+  assert.equal(h.element("business-profile-form").hidden, true);
+  assert.equal(h.element("organization-name").value, "");
+  assert.equal(h.element("business-details").value, "");
+}
+
+test("a late profile response cannot populate the previous member's form after a session switch", async () => {
+  let resolveProfile;
+  const delayed = new Promise(resolve => { resolveProfile = resolve; });
+  const h = harness({ handle: (endpoint) => endpoint === "business-profile" ? delayed : undefined });
+  await flush();
+  assert.deepEqual(h.requests.map(r => r.endpoint), ["session", "business-profile"]);
+  h.state.user = "B";
+  resolveProfile(response(200, { accountId: "A", revision: 1, profile: privateProfile }));
+  await flush();
+  assert.equal(h.requests.at(-1).endpoint, "session");
+  assert.deepEqual(h.navigation, ["reload"]);
+  assertScrubbed(h);
+  assert.equal(h.element("account-details").hidden, true);
+});
+
+test("non-401 session revalidation failure after a save scrubs the form and offers a safe retry", async () => {
+  let release;
+  const saved = new Promise(resolve => { release = resolve; });
+  const h = harness({ handle: (endpoint, options) => endpoint === "business-profile" && options.method === "POST" ? saved : undefined });
+  await flush();
+  assert.equal(h.element("organization-name").value, "Private A");
+  h.element("business-details").value = "Edited A";
+  const pending = h.element("business-profile-form").emit("submit");
+  assert.equal(h.element("organization-name").disabled, true);
+  assert.equal(h.element("business-details").disabled, true);
+  h.state.sessionStatus = 503;
+  release(response(200, { revision: 2, profile: { organizationName: "Private A", businessDetails: "Edited A" }, state: "saved" }));
+  await pending;
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  assert.equal(h.element("profile-retry").disabled, false);
+  assert.equal(h.element("account-identifier").textContent, "");
+  assert.notEqual(h.element("profile-status").textContent, "Business profile saved.");
+  h.state.sessionStatus = 200;
+  h.state.profile = { organizationName: "Private A", businessDetails: "Edited A" };
+  h.state.revision = 2;
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("business-details").value, "Edited A");
+});
+
+test("temporary profile storage failure has an in-page retry without allowing an unversioned save", async () => {
+  let readCount = 0;
+  const h = harness({ handle: (endpoint, options) => {
+    if (endpoint === "business-profile" && !options.method && ++readCount === 1) return response(503, { message: "Storage temporarily unavailable." });
+  }});
+  await flush();
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  await h.element("business-profile-form").emit("submit");
+  assert.equal(h.requests.filter(r => r.method === "POST").length, 0);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("organization-name").value, "Private A");
+  assert.equal(h.element("profile-retry").hidden, true);
+});
+
+test("a same-origin broadcast clears another tab even when localStorage writes throw", async () => {
+  const channels = [];
+  class BroadcastChannel {
+    constructor() { channels.push(this); }
+    addEventListener(_, callback) { this.callback = callback; }
+    postMessage(data) {
+      for (const channel of channels) if (channel !== this) channel.callback?.({ data });
+    }
+  }
+  const previous = harness({ BroadcastChannel });
+  const signingOut = harness({ BroadcastChannel });
+  await flush();
+  assert.equal(previous.element("organization-name").value, "Private A");
+  await signingOut.element("account-sign-out").emit("click");
+  assert.deepEqual(previous.navigation, ["reload"]);
+  assertScrubbed(previous);
+  assert.equal(previous.element("account-details").hidden, true);
+});
+
+test("focus revalidates immediately without either notification channel", async () => {
+  const h = harness();
+  await flush();
+  h.state.user = "B";
+  h.listeners.get("focus")();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+});
+
+test("visible-tab polling catches a session change without focus or notifications", async () => {
+  const h = harness();
+  await flush();
+  assert.equal(h.intervals.length, 1);
+  assert.equal(h.intervals[0].ms, 15_000);
+  h.state.user = "B";
+  h.intervals[0].callback();
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+});
+
+test("visibility resume obscures the profile until verification; a same-member draft survives", async () => {
+  const h = harness();
+  await flush();
+  h.element("business-details").value = "Unsaved draft";
+  h.document.hidden = true;
+  h.documentListeners.get("visibilitychange")();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  h.document.hidden = false;
+  h.documentListeners.get("visibilitychange")();
+  assert.equal(h.element("business-profile-form").hidden, true);
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("business-details").value, "Unsaved draft");
+  h.state.sessionStatus = 503;
+  h.listeners.get("focus")();
+  await flush();
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  h.state.sessionStatus = 200;
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+});
+
+test("cross-tab notification invalidates in-flight data and clears previously rendered fields", async () => {
+  let resolveProfile;
+  const delayed = new Promise(resolve => { resolveProfile = resolve; });
+  const h = harness({ handle: (endpoint) => endpoint === "business-profile" ? delayed : undefined });
+  await flush();
+  h.listeners.get("storage")({ key: "bapx.session-change" });
+  resolveProfile(response(200, { accountId: "A", revision: 1, profile: privateProfile }));
+  await flush();
+  assert.deepEqual(h.navigation, ["reload"]);
+  assertScrubbed(h);
+  assert.equal(h.element("account-details").hidden, true);
+});
+
+test("profile validation accepts full scalar lengths and refuses excess Unicode before submitting", async () => {
+  const h = harness();
+  await flush();
+  assert.doesNotMatch(pageSource.match(/<input id="organization-name"[^>]*>/)[0], /maxlength/);
+  assert.doesNotMatch(pageSource.match(/<textarea id="business-details"[^>]*>/)[0], /maxlength/);
+  const name = h.element("organization-name");
+  const details = h.element("business-details");
+  name.value = "😀".repeat(100);
+  details.value = "🪷".repeat(240);
+  name.emit("input");
+  details.emit("input");
+  assert.equal(name.validity, "");
+  assert.equal(details.validity, "");
+  await h.element("business-profile-form").emit("submit");
+  const posts = () => h.requests.filter(r => r.method === "POST");
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0].body.organizationName, name.value);
+  assert.equal(posts()[0].body.businessDetails, details.value);
+  name.value += "😀";
+  details.value += "🪷";
+  name.emit("input");
+  details.emit("input");
+  assert.equal(name.validity, "Use at most 100 characters.");
+  assert.equal(details.validity, "Use at most 240 characters.");
+  await h.element("business-profile-form").emit("submit");
+  assert.equal(posts().length, 1);
+  assert.equal(h.element("business-profile-form").reports, 1);
+});
+
+test("a profile save never reuses a session check sent before the profile response", async () => {
+  let sessionReads = 0, resolveOld, resolveSave;
+  const oldSession = new Promise(resolve => { resolveOld = resolve; });
+  const delayedSave = new Promise(resolve => { resolveSave = resolve; });
+  const h = harness({ handle: (endpoint, options) => {
+    if (endpoint === "session" && ++sessionReads === 3) return oldSession;
+    if (endpoint === "business-profile" && options.method === "POST") return delayedSave;
+  }});
+  await flush();
+  assert.equal(sessionReads, 2);
+  const pending = h.element("business-profile-form").emit("submit");
+  h.intervals[0].callback();
+  assert.equal(sessionReads, 3);
+  h.state.user = "B";
+  resolveSave(response(200, { revision: 2, profile: privateProfile, state: "saved" }));
+  await pending;
+  assert.equal(sessionReads, 4);
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+  resolveOld(response(200, { id: "A", role: "member", identifier: "A" }));
+  await flush();
+  assertScrubbed(h);
+  assert.equal(h.element("account-identifier").textContent, "");
 });

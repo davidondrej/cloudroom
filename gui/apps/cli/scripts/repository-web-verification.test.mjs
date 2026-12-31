@@ -11,7 +11,7 @@ const launcher = fileURLToPath(new URL("../bin/bapx-cli", import.meta.url));
 const revision = "a".repeat(40);
 const previewPath = "/brand/guided-workspace/workspace-preview.html";
 const previewAsset = "/brand/guided-workspace/assets/workspace-preview-hJ6_6Z1A.js";
-const homepage = `<h1 id="headline" class="hero">bapX</h1><div id="how-it-works"></div><div id="workflow"></div><iframe data-workspace-fixture sandbox="allow-scripts" src="${previewPath}?review=play-tour-v23"></iframe><div id="agent-access"></div><h2 id="faq">FAQ</h2>`;
+const homepage = `<h1 id="headline" class="hero">bapX</h1><div id="how-it-works"></div><div id="workflow"></div><iframe data-workspace-fixture sandbox="allow-scripts" src="${previewPath}?review=play-tour-v23"></iframe><div id="agent-access"></div><h2 id="faq">FAQ</h2><a href="https://app.bapx.in/">Open web app</a>`;
 const previewMarkup = '<script src="./ephemeral-storage.js"></script>';
 const previewHeaders = { "Content-Security-Policy": "sandbox allow-scripts; connect-src 'none'", "X-Frame-Options": "SAMEORIGIN" };
 const routes = new Map();
@@ -24,8 +24,8 @@ for (const path of ["/api/auth/session", "/api/admin/session", "/v1/sessions"]) 
 }
 for (const host of ["bapx.in", "www.bapx.in"]) {
   routes.set(`${host}/`, [200, homepage]);
-  routes.set(`${host}/download/`, [200, 'Get the bapX app <a href="/pricing/">Pricing</a>']);
-  routes.set(`${host}/pricing/`, [200, `Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month; Coming soon`]);
+  routes.set(`${host}/download/`, [200, '<meta http-equiv="refresh" content="0;url=https://app.bapx.in/"><a href="https://app.bapx.in/">Open bapX on the web</a>']);
+  routes.set(`${host}/pricing/`, [200, `Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month; Coming soon; <a href="https://app.bapx.in/">Open web app</a>`]);
 }
 routes.set(`bapx.in${previewPath}?review=play-tour-v23`, [200, previewMarkup, previewHeaders]);
 routes.set(`bapx.in${previewAsset}`, [200, "console.log('preview');", { "Access-Control-Allow-Origin": "*" }]);
@@ -49,6 +49,7 @@ for (const path of ["bapx.in/api/auth/session", "bapx.in/api/admin/session", "ad
   routes.set(path, [401, "Sign in"]);
 }
 routes.set("docs.bapx.in/api/auth/session", [404, "Not found"]);
+routes.set("bapx.in/mcp", [401, "", { "Cache-Control": "no-store" }]);
 routes.set("bapx.in/admin/", [404, "Not found"]);
 routes.set("bapx.in/favicon.svg", [308, "", { Location: "/brand/favicon.svg" }]);
 for (const [path, name] of [
@@ -64,6 +65,10 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
   const server = createServer((request, response) => {
     const path = `${request.headers.host}${request.url}`;
     requested.add(path);
+    if (path === "bapx.in/mcp" && request.method !== "POST") {
+      response.writeHead(405).end();
+      return;
+    }
     if (path === `bapx.in${previewAsset}` && request.headers.origin !== "null") {
       response.writeHead(400).end("Expected preview iframe origin");
       return;
@@ -99,10 +104,13 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
     ["missing storage shim", `bapx.in${previewPath}?review=play-tour-v23`, [200, "preview", previewHeaders], /missing .*ephemeral-storage/],
     ["missing preview asset", `bapx.in${previewAsset}`, [404, ""], /expected HTTP 200, received 404/],
     ["missing preview CORS", `bapx.in${previewAsset}`, [200, "preview"], /expected Access-Control-Allow-Origin/],
-    ["missing Pricing navigation", "bapx.in/download/", [200, "Get the bapX app"], /missing href="\/pricing\/"/],
+    ["installer page still advertised", "bapx.in/", [200, homepage + '<a href="/download/">Download</a>'], /native installers must not be promoted/],
+    ["missing legacy web handoff", "bapx.in/download/", [200, "Open bapX on the web"], /missing content="0;url=/],
     ["paid Pricing status missing", "bapx.in/pricing/", [200, "Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month"], /missing Coming soon/],
     ["Free Pricing exclusions missing", "www.bapx.in/pricing/", [200, "Solo, local only; ₹500/month; Coming soon"], /missing No hosted mailboxes, websites, or cloud agents/],
     ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, "Solo, local only; ₹700/month"], /missing ₹500\/month/],
+    ["anonymous MCP access", "bapx.in/mcp", [200, "Opened"], /expected HTTP 401, received 200/],
+    ["cacheable MCP denial", "bapx.in/mcp", [401, ""], /expected an empty, uncacheable response/],
     ["anonymous Admin access", "bapx.in/api/admin/session", [200, "Opened"], /expected HTTP 401, received 200/],
     ["escaping favicon redirect", "bapx.in/favicon.svg", [308, "", { Location: "https://docs.bapx.in/brand/favicon.svg" }], /expected a permanent redirect/],
     ["wrong favicon bytes", "admin.bapx.in/favicon.ico", [200, "changed"], /asset differs from favicon.ico/],

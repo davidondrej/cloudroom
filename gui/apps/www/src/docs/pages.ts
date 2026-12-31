@@ -33,8 +33,8 @@ function home(indexVersion: string) {
     surface: "Docs",
     body: layout(`
   <h1>bapX Agents documentation</h1>
-  <p>Find help for your bapX account and hosted websites, or set up native coding agents on a private Linux Core.</p>
-  <p>See the <a href="/release-notes/">release changelog</a> for verified web releases and desktop download availability.</p>
+  <p>Open your bapX account in a browser, or learn about the planned hosting, mail and Cloud tools.</p>
+  <p>See the <a href="/release-notes/">release changelog</a> for verified web releases and what is still pending. <a href="https://app.bapx.in/">Open the web app</a>.</p>
   <section id="guide-search" aria-label="Guide search">
     <p id="guide-search-fallback">Guide search is unavailable. Choose a guide from the documentation menu.</p>
     <div id="guide-search-controls" data-index="/guide-index.json?v=${indexVersion}" hidden>
@@ -48,10 +48,9 @@ function home(indexVersion: string) {
   </section>
   <section id="mac">
     <h2>Build the Mac app</h2>
-    <p>Build from source on Apple Silicon with macOS 13 or later. The first signed bapX download will be announced in Agency releases.</p>
+    <p>Build from source on Apple Silicon with macOS 13 or later. These are developer instructions; native distribution is deferred.</p>
     <div class="actions">
       <a class="button button-primary" href="/build-from-source/">Build instructions <span class="arrow" aria-hidden="true"></span></a>
-      <a class="button button-secondary" href="${repository}/releases">Agency releases <span class="arrow" aria-hidden="true"></span></a>
     </div>
   </section>
   <section id="windows-linux">

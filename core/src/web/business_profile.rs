@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 /// These descriptive fields are personal onboarding data. Only the authenticated
 /// member identity determines the storage key. Memberships and grants live elsewhere.
@@ -94,15 +95,30 @@ const PROFILE_CHANGED: Failure = Failure(
 
 pub(super) struct ProfileIo {
     workers: Arc<Semaphore>,
-    writer: Mutex<()>,
+    active_writers: Mutex<BTreeSet<String>>,
     writes: Mutex<Attempts>,
+}
+
+// Only simultaneous writes to the same member's file need serialization. The
+// active set is bounded by the dedicated profile workers, not account history.
+struct ProfileWriter<'a> {
+    active: &'a Mutex<BTreeSet<String>>,
+    account_id: &'a str,
+}
+
+impl Drop for ProfileWriter<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(self.account_id);
+        }
+    }
 }
 
 impl ProfileIo {
     pub(super) fn new() -> Self {
         Self {
             workers: Arc::new(Semaphore::new(2)),
-            writer: Mutex::new(()),
+            active_writers: Mutex::new(BTreeSet::new()),
             writes: Mutex::new(Attempts::new(Instant::now())),
         }
     }
@@ -132,6 +148,17 @@ impl ProfileIo {
             .map_err(|_| UNAVAILABLE)?
     }
 
+    fn reserve_writer<'a>(&'a self, account_id: &'a str) -> Result<ProfileWriter<'a>, Failure> {
+        let mut active = self.active_writers.lock().map_err(|_| UNAVAILABLE)?;
+        if !active.insert(account_id.to_owned()) {
+            return Err(LIMITED);
+        }
+        Ok(ProfileWriter {
+            active: &self.active_writers,
+            account_id,
+        })
+    }
+
     fn save(
         &self,
         path: &Path,
@@ -139,10 +166,7 @@ impl ProfileIo {
         expected: Option<u32>,
         profile: Profile,
     ) -> Result<Json<serde_json::Value>, Failure> {
-        let _writer = self.writer.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => LIMITED,
-            std::sync::TryLockError::Poisoned(_) => UNAVAILABLE,
-        })?;
+        let _writer = self.reserve_writer(account_id)?;
         let previous = read(path).map_err(|_| UNAVAILABLE)?;
         let revision = previous.as_ref().map(|value| value.revision);
         if let Some(current) = &previous
@@ -253,6 +277,9 @@ mod tests {
     #[test]
     fn bounded_fields_keep_plain_text_and_reject_invalid_values() {
         assert!(Profile::validated(&"é".repeat(100), &"工".repeat(240)).is_ok());
+        assert!(Profile::validated(&"😀".repeat(100), &"🪷".repeat(240)).is_ok());
+        assert!(Profile::validated(&"😀".repeat(101), "Design").is_err());
+        assert!(Profile::validated("Studio", &"🪷".repeat(241)).is_err());
         for (name, detail) in [
             (" ", "Design"),
             ("Studio", "\n"),
@@ -314,6 +341,39 @@ mod tests {
         );
         // Login has its own attempt budget after profile writes reach the cap.
         accounts.check_attempt("member").unwrap();
+    }
+
+    #[test]
+    fn unrelated_member_writes_do_not_contend_for_the_same_file_lock() {
+        let fixture = Temp::new();
+        let accounts = Accounts::open(&fixture.0).unwrap();
+        let store = &accounts.profile_io;
+        let first = fixture.0.join("first");
+        let second = fixture.0.join("second");
+        let profile = Profile::validated("Studio", "Design").unwrap();
+        let in_flight = store.reserve_writer("first").unwrap();
+        assert_eq!(
+            store
+                .save(&first, "first", None, profile.clone())
+                .unwrap_err()
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            store
+                .save(&second, "second", None, profile.clone())
+                .unwrap()
+                .0["revision"],
+            1
+        );
+        assert!(!first.exists());
+        drop(in_flight);
+        store
+            .save(&first, "first", None, profile.clone())
+            .unwrap();
+        assert_eq!(read(&first).unwrap().unwrap().profile, profile);
+        assert_eq!(read(&second).unwrap().unwrap().profile, profile);
+        assert!(store.active_writers.lock().unwrap().is_empty());
     }
 
     #[test]
