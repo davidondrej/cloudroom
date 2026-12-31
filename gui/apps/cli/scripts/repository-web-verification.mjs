@@ -16,6 +16,39 @@ const landingMarkers = [
   '<h1 id="headline"', 'id="how-it-works"', 'id="workflow"', "data-workspace-fixture",
   'sandbox="allow-scripts"', previewPath, 'id="agent-access"', 'id="faq"',
 ];
+const paidPlans = [
+  ["Smart", "₹500/month", ["1 site, 3 people", "5 GB shared workspace", "1 planned 1 GB business mailbox"], ["1 website · 3 people", "5 GB shared workspace", "1 mailbox with 1 GB"]],
+  ["Pro", "₹2,000/month", ["10 sites, 5 people", "25 GB shared workspace", "Included mailbox allowance pending"], ["10 websites · 5 people", "25 GB shared workspace, including 5 GB bonus", "Included mailbox allowance pending"]],
+  ["Max", "₹5,000/month", ["25 sites, 10 people", "62.5 GB shared workspace", "5 planned 1 GB business mailboxes"], ["25 websites · 10 people", "62.5 GB shared workspace, including a 25% bonus", "5 mailboxes with 1 GB each"]],
+];
+const legacyFreeOffer = /₹\s*0\b|bapX Free|Solo, local only|Free solo local use|Create free account|Create a free bapX account/i;
+const plannedLaunch = "5 February 2027 (IST)";
+
+function rejectLegacyFreeOffer(host, path, content) {
+  if (legacyFreeOffer.test(content.toString())) {
+    throw new Error(`${host}${path}: obsolete Free plan or account offer.`);
+  }
+}
+
+function verifyPaidPlans(host, path, content, homepage) {
+  rejectLegacyFreeOffer(host, path, content);
+  const html = content.toString();
+  const grid = homepage
+    ? html.match(/<div data-price-route="all"[^>]*>([\s\S]*?)<\/div>\s*<div data-price-route="codex"/)?.[1]
+    : html.match(/<section class="download-grid"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  const cards = grid ? [...grid.matchAll(homepage
+    ? /<div><strong>bapX ([^<]+)<\/strong>([\s\S]*?)<\/div>/g
+    : /<article class="download-card">\s*<h2>([^<]+)<\/h2>([\s\S]*?)<\/article>/g)] : [];
+  if (cards.length !== paidPlans.length || cards.some((card, i) => card[1] !== paidPlans[i][0])) {
+    throw new Error(`${host}${path}: expected only Smart, Pro and Max plan cards.`);
+  }
+  for (const [i, [name, price, summary, details]] of paidPlans.entries()) {
+    for (const marker of [price, "Coming soon", ...(homepage ? summary : details)]) {
+      if (!cards[i][2].includes(marker)) throw new Error(`${host}${path}: ${name} missing ${marker}.`);
+    }
+  }
+}
+
 const guides = {
   "build-from-source": [],
   "desktop-packaging": ["<table>"],
@@ -35,11 +68,11 @@ function localOrigin(value) {
   return url.origin;
 }
 
-function get(origin, host, path, headers = {}) {
+function webRequest(origin, host, path, headers = {}, method = "GET") {
   const send = origin ? httpRequest : httpsRequest;
   const url = new URL(path, origin ?? `https://${host}`);
   return new Promise((resolve, reject) => {
-    const request = send(url, { headers: { ...headers, Host: host }, signal: AbortSignal.timeout(6000) }, async (response) => {
+    const request = send(url, { method, headers: { ...headers, Host: host }, signal: AbortSignal.timeout(6000) }, async (response) => {
       try {
         const chunks = [];
         for await (const chunk of response) chunks.push(chunk);
@@ -64,7 +97,7 @@ async function health(origin, host, revision) {
   let response;
   for (let attempt = 0; ; attempt++) {
     try {
-      response = await get(origin, host, path);
+      response = await webRequest(origin, host, path);
       if (!origin || attempt === 10 || ![408, 429, 500, 502, 503, 504].includes(response.status)) break;
     } catch (error) {
       if (!origin || attempt === 10 || !["ECONNREFUSED", "ECONNRESET"].includes(error.code)) throw error;
@@ -96,7 +129,7 @@ async function verifyWeb(origin, revision) {
     return response.body;
   };
   const page = async (host, path, markers, status) =>
-    checkPage(await get(origin, host, path), host, path, markers, status);
+    checkPage(await webRequest(origin, host, path), host, path, markers, status);
   const asset = async (host, path, name) => {
     const actual = await page(host, path);
     const expected = await readFile(new URL(`../../www/public/brand/${name}`, import.meta.url));
@@ -106,7 +139,7 @@ async function verifyWeb(origin, revision) {
   for (const host of webHealthHosts) await health(origin, host, revision);
   const appHost = "app.bapx.in";
   const appPath = "/?next=https://example.invalid/";
-  const appRedirect = await get(origin, appHost, appPath);
+  const appRedirect = await webRequest(origin, appHost, appPath);
   requireStatus(appRedirect, appHost, appPath, 307);
   if (appRedirect.headers.location !== "https://bapx.in/account/") {
     throw new Error(`${appHost}${appPath}: expected redirect to the bapX account.`);
@@ -119,7 +152,10 @@ async function verifyWeb(origin, revision) {
     if (/127\.0\.0\.1:18819|data-landing-tour/.test(homepage.toString())) {
       throw new Error(`${host}/: unexpected local workspace fixture.`);
     }
-    const pricing = await page(host, "/pricing/", ["Solo, local only", "₹500/month", "Coming soon", "No hosted mailboxes, websites, or cloud agents"]);
+    verifyPaidPlans(host, "/", homepage, true);
+    checkPage({ status: 200, body: homepage }, host, "/", [plannedLaunch, "Paid checkout is not open", "Your API provider may charge separately"]);
+    const pricing = await page(host, "/pricing/", [plannedLaunch, "Paid checkout is not open yet", "There is no free bapX hosting plan or trial", "Use your own supported agent plan or API key", "₹100/month per GB", "Each additional mailbox costs ₹100/month"]);
+    verifyPaidPlans(host, "/pricing/", pricing, false);
     for (const [path, content] of [["/", homepage], ["/pricing/", pricing]]) {
       checkPage({ status: 200, body: content }, host, path, ['href="https://app.bapx.in/"']);
       if (/href="(?:https:\/\/(?:www\.)?bapx\.in)?\/download\/?(?:[?#][^"]*)?"/i.test(content.toString())) {
@@ -129,7 +165,7 @@ async function verifyWeb(origin, revision) {
     await page(host, "/download/", ["Open bapX on the web", 'content="0;url=https://app.bapx.in/"']);
   }
   const apex = "bapx.in";
-  const preview = await get(origin, apex, previewPath);
+  const preview = await webRequest(origin, apex, previewPath);
   checkPage(preview, apex, previewPath, ["./ephemeral-storage.js"]);
   if (!preview.headers["content-security-policy"]?.includes("sandbox allow-scripts; connect-src 'none'")) {
     throw new Error(`${apex}${previewPath}: missing preview sandbox policy.`);
@@ -137,7 +173,7 @@ async function verifyWeb(origin, revision) {
   if (preview.headers["x-frame-options"]?.toUpperCase() !== "SAMEORIGIN") {
     throw new Error(`${apex}${previewPath}: expected SAMEORIGIN frame protection.`);
   }
-  const bundledPreview = await get(origin, apex, previewAsset, { Origin: "null" });
+  const bundledPreview = await webRequest(origin, apex, previewAsset, { Origin: "null" });
   requireStatus(bundledPreview, apex, previewAsset, 200);
   if (!bundledPreview.body.length) throw new Error(`${apex}${previewAsset}: empty preview asset.`);
   if (bundledPreview.headers["access-control-allow-origin"] !== "*") {
@@ -159,12 +195,24 @@ async function verifyWeb(origin, revision) {
   await page("mediahub.bapx.in", "/clients/nebo-lifestyle-clinic/", [/Nebo Lifestyle Clinic/i]);
   await page("admin.bapx.in", "/", ['<h1 id="login-title">Sign in</h1>']);
   await page("admin.bapx.in", "/api/admin/session", [], 401);
-  for (const path of ["/sign-in/", "/signup/", "/account/"]) await page("bapx.in", path);
+  for (const path of ["/sign-in/", "/account/"]) await page("bapx.in", path);
+  const signup = await page(apex, "/signup/", [plannedLaunch, "Creating an account does not include hosting or start billing", /id="account-form"[^>]*hidden/, /id="open-signup-request"[^>]*hidden/, /id="open-signup-finish"[^>]*hidden/]);
+  rejectLegacyFreeOffer(apex, "/signup/", signup);
+  const availability = await page(apex, "/api/auth/signup/availability");
+  if (JSON.parse(availability.toString())?.emailCodeSignup !== false) {
+    throw new Error(`${apex}/api/auth/signup/availability: expected invitation-only signup.`);
+  }
   for (const path of ["/api/auth/session", "/api/admin/session"]) await page("bapx.in", path, [], 401);
   await page("docs.bapx.in", "/api/auth/session", [], 404);
   await page("bapx.in", "/admin/", [], 404);
+  const connector = await webRequest(origin, "bapx.in", "/mcp", {}, "POST");
+  requireStatus(connector, "bapx.in", "/mcp", 401);
+  if (connector.headers["cache-control"] !== "no-store" || connector.body.length !== 0) {
+    throw new Error("bapx.in/mcp: expected an empty, uncacheable response for a missing credential.");
+  }
 
-  const alias = await get(origin, "bapx.in", "/favicon.svg");
+
+  const alias = await webRequest(origin, "bapx.in", "/favicon.svg");
   const target = new URL("/brand/favicon.svg", "https://bapx.in");
   if (alias.status !== 308 || !alias.headers.location
       || new URL(alias.headers.location, "https://bapx.in/favicon.svg").href !== target.href) {

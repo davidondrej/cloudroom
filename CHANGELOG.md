@@ -3,10 +3,51 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
+Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
+
+- Bound the signup availability check and offer an in-page retry when registration is closed or unavailable. Keep email-code signup and its external delivery/activation gated; account creation does not include hosting or start billing.
+
+- Pin the private hosting provider contract to the reviewed Hestia 1.10.11 source and quota overlay; require independently verified runtime provenance, without enabling managed hosting or changing the production provider installation.
+
+- Harden Room fork snapshot handling while preserving ordinary edits and nested repository revisions; private production workflow acceptance is still pending.
+
+- Add a private read-only member-to-publication preflight that checks current member and selected workspace/site evidence; settled paid entitlement remains mandatory and access is not enabled.
+
+- Add an opt-in, loopback-only staging example for a bounded native hosting read. No production provider route or managed access is enabled.
+
+- Add a private, single-authorized-site hosting read contract with bounded provider evidence and grant validation. No managed route or paid entitlement is enabled.
+
+- Strengthen static site publication and serving validation; dynamic customer publication remains outside this release.
+
+- Remove the obsolete local-only Free offer from the public homepage and pricing, use neutral account-creation wording, and verify only the three planned paid Cloud cards. Public signup and checkout remain gated.
+
+- Add a first-party Hosting plugin for read-only CLI capability discovery. Publication, managed site status and listing remain blocked until authoritative tenant authorization is connected; no hosting service is enabled by installation.
+
+- Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
+
+- Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
+
+- Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.
+
+- Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
+
+- Guard automatic Core Git reads against programs configured by the checkout. Explicit commits still use the user's Git settings and hooks.
+
+- Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.
+
+- Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.
+
+- Document the paid-only Smart, Pro, and Max Cloud offer and separately list
+  live web capabilities, staging evidence, and pending signup, hosting,
+  billing, and mail features.
 
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 
+- Let invited members maintain a private business profile after signin. Verify session and revision before showing or saving profile data; recover from ambiguous or timed-out saves with a fresh read and explicit same-member draft review.
+
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
+
+- Check plugin SDK compatibility version increases on App pull requests.
 
 - Add operator DNS record inspection for supported bapX names in the signed-in Domains panel.
 
@@ -17,6 +58,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 - Show the static hosting pilot’s assigned hostname and selected publication in the signed-in operator’s Websites panel.
 
 - Update planned Smart, Pro and Max monthly Cloud pricing and mailbox allowances. Paid checkout remains pending.
+
+- Add an operator-issued, revocable site connection for reading one project’s selected publication with an MCP client.
 
 - Rehearse email-code signup through an isolated loopback SMTP catcher. Public signup still requires an invitation.
 

@@ -2,10 +2,10 @@ use super::*;
 use serde_json::Value;
 use std::fs;
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn open(&self) -> Site {
+    pub(super) fn open(&self) -> Site {
         let root = self.0.join("site");
         for (page, content) in [
             ("index.html", "Landing"),
@@ -582,6 +582,7 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
     use crate::site_release::{SiteGrant, SiteStore, stage};
 
     const PILOT: &str = "sandbox-check.app.bapx.in";
+    const PHP_SOURCE: &str = "<?php echo 'synthetic-php-source';";
     let build = "var testFixture = 'published';\n".repeat(8192);
     let fixture = Fixture(env::temp_dir().join(format!(
         "bapx-web-published-test-{}-{}",
@@ -606,12 +607,29 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
     fs::write(dist.join("app.JS"), &build).unwrap();
     fs::write(dist.join("favicon.ico"), b"test bytes").unwrap();
     fs::write(dist.join("data.blob"), b"opaque asset").unwrap();
+    fs::write(dist.join("example.php.txt"), PHP_SOURCE).unwrap();
+    fs::write(dist.join("download.zip"), b"opaque download").unwrap();
     fs::write(dist.parent().unwrap().join("source.txt"), "private").unwrap();
     stage(&users, &snapshot, &grant).unwrap();
-    SiteStore::open(&published)
+    let revision = SiteStore::open(&published)
         .unwrap()
         .publish(&snapshot, &grant)
         .unwrap();
+    // Model a legacy publication accepted before the static-runtime boundary.
+    // Synthetic source only, with no customer data or secrets.
+    let legacy = published.join("sandbox-check/revisions").join(revision);
+    fs::create_dir(legacy.join("legacy")).unwrap();
+    for filename in [
+        "legacy.PHP",
+        "legacy.php8",
+        "legacy.PHTML",
+        "legacy.phtm",
+        "legacy.PHAR",
+        "legacy.phps",
+        "legacy/nested.pht",
+    ] {
+        fs::write(legacy.join(filename), PHP_SOURCE).unwrap();
+    }
     fs::remove_dir_all(&users).unwrap();
     fs::remove_dir_all(&snapshot).unwrap();
     assert!(site.enable_published(&fixture.0.join("data")).is_err());
@@ -668,6 +686,37 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
         "application/octet-stream"
     );
     assert_eq!(opaque.bytes().await.unwrap(), "opaque asset");
+    for path in [
+        "/legacy.PHP",
+        "/legacy.php8",
+        "/legacy.PHTML",
+        "/legacy.phtm",
+        "/legacy.PHAR",
+        "/legacy.phps",
+        "/legacy/nested.pht",
+    ] {
+        let legacy_php = request(Method::GET, PILOT, path).send().await.unwrap();
+        let legacy_status = legacy_php.status();
+        assert_ne!(legacy_php.text().await.unwrap(), PHP_SOURCE, "{path}");
+        assert_eq!(legacy_status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            request(Method::HEAD, PILOT, path)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    for (path, expected) in [
+        ("/example.php.txt", PHP_SOURCE),
+        ("/download.zip", "opaque download"),
+    ] {
+        let response = request(Method::GET, PILOT, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.text().await.unwrap(), expected, "{path}");
+    }
 
     for (method, path, target) in [
         (Method::GET, "/?next=https://outside.invalid/", "/account/"),

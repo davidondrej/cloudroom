@@ -11,6 +11,7 @@ import { stopPreviews } from "./previews.js";
 import {
   accountSchema,
   connectionSchema,
+  devProdSyncBlocked,
   HOSTED_WEBSITE,
   ownerOf,
   publicError,
@@ -33,7 +34,7 @@ import {
 } from "./sandboxes.js";
 import { cliPlace, reportAgentConnect } from "./setup-telemetry.js";
 import { binding, bindings, stampBindings } from "./store.js";
-import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCopyMacLogin, skillInCloud, stopSync } from "./sync.js";
+import { copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCopyMacLogin, stopSync } from "./sync.js";
 
 export interface AuthHooks {
   start: () => void;
@@ -71,7 +72,7 @@ export class CloudAccountAuth {
   async copyPiSetup(client: CloudroomClient, sandbox: boolean): Promise<void> {
     if (!sandbox) return importPiLogin(this.rt.host.deps);
     try {
-      if (await copyLogins(this.rt.host.deps) !== true) return;
+      if (await copyLogins(this.rt.host.deps) !== true || await this.devProdSyncBlocked()) return;
       const setup = await macPiSetup(this.rt.host.deps);
       if (setup) await client.piSetup(setup);
     } catch (error) {
@@ -184,18 +185,21 @@ export class CloudAccountAuth {
     return { state: logins[name] ? "connected" : "missing", email: null, plan: null, message: null, login_id: null, verification_url: null, user_code: null };
   }
 
+  async devProdSyncBlocked(): Promise<boolean> {
+    if (!this.rt.host.config.isDevelopment) return false;
+    return devProdSyncBlocked(true, (await this.rt.sandboxes.account())?.website);
+  }
+
   async uploadMacConfig(): Promise<void> {
-    if (!await this.rt.sandboxMode()) return;
-    await Promise.all([
-      this.rt.sandboxes.copyMacConfig(skillInCloud(await cloudSkills(this.rt.host.deps))).catch((error) => this.rt.host.warn("Skills could not be copied to cloud sandboxes", error)),
-      this.rt.sandboxes.refreshMacMcp().catch((error) => this.rt.host.warn("MCP servers could not be copied to cloud sandboxes", error)),
-    ]);
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+    // Legacy skill choices are device-global. Do not turn them into a bundle for whichever account is now active.
+    await this.rt.sandboxes.refreshMacMcp().catch((error) => this.rt.host.warn("MCP servers could not be copied to cloud sandboxes", error));
   }
 
   /** Copies logins both ways when the user allowed it (ADRs 0130, 0175), and the DeepAPI key to this Mac
    *  (ADR 20261111-214204). Only the Mac → cloud copy is awaited. */
   async syncLogins(cloudChanged = false): Promise<void> {
-    if (!await this.rt.sandboxMode()) return;
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
     void this.rt.sandboxes.copyDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be copied to this Mac", error));
     if (await copyLogins(this.rt.host.deps) !== true) return;
     void this.rt.sandboxes.copyCloudLogins(cloudChanged).catch((error) => this.rt.host.warn("Cloud logins could not be copied to this Mac", error));
@@ -212,7 +216,7 @@ export class CloudAccountAuth {
   async copyLoginsNow(): Promise<void> {
     if (Date.now() - this.signInCopyAt < 60_000) return;
     this.signInCopyAt = Date.now();
-    if (!await this.rt.sandboxMode() || await copyLogins(this.rt.host.deps) !== true) return;
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked() || await copyLogins(this.rt.host.deps) !== true) return;
     await this.rt.sandboxes.copyMacLogins(true).catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
   }
 

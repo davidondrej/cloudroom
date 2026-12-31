@@ -89,6 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(cloudroom::runtime::terminal::local_cli(&args[1..]));
     }
     #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("site-connector") {
+        return Ok(cloudroom::web::site_connector::cli(&args[1..])?);
+    }
+    #[cfg(target_os = "linux")]
     if args.first().map(String::as_str) == Some("publish-site") {
         return Ok(cloudroom::site_release::cli(&args[1..])?);
     }

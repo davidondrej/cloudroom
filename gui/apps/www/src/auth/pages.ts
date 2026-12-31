@@ -68,9 +68,10 @@ export function accountPages(): Record<string, string> {
       </form>`),
     "signup/index.html": accountPage("signup", "Create your bapX account", `
       <aside class="launch-notice" aria-label="Before you sign up">
-        <strong>Test accounts only until 1 January 2027 (IST)</strong>
-        <span>At launch, we’ll delete test accounts and their data. Wait until launch to create a permanent account. If you test now, save a copy of anything you want to keep.</span>
+        <strong>Public launch planned for 5 February 2027 (IST)</strong>
+        <span>Pre-launch test accounts are temporary. Save a copy of anything you want to keep; wait until launch to create a permanent account.</span>
       </aside>
+      <p class="account-help">Creating an account does not include hosting or start billing.</p>
       <form class="account-form" id="account-form" method="post" action="/api/auth/signup" hidden>
         <p class="account-help" id="password-help">Choose a password with at least 15 characters.</p>
         <label for="password">Password</label>
@@ -79,21 +80,26 @@ export function accountPages(): Record<string, string> {
         <input id="confirm-password" type="password" autocomplete="new-password" maxlength="256" required>
         <button class="button button-primary" type="submit" disabled>Create account</button>
       </form>
+      <div id="signup-paused" hidden>
+        <p class="account-help">Already have a bapX account? <a href="/sign-in/">Sign in</a></p>
+        <button class="button button-secondary" id="signup-retry" type="button" disabled>Check availability again</button>
+      </div>
       <form class="account-form" id="open-signup-request" method="post" action="/api/auth/signup/code/request" hidden>
-        <p class="account-help">Create a free bapX account without an invitation. Free is for local desktop use only.</p>
+        <p class="account-help">Step 1 of 2 · Verify your email address to create a bapX account.</p>
         <label for="signup-email">Email address</label>
         <input id="signup-email" name="email" type="email" autocomplete="email" autocapitalize="none" maxlength="254" required>
         <button class="button button-primary" type="submit" disabled>Request a code</button>
       </form>
       <form class="account-form" id="open-signup-finish" method="post" action="/api/auth/signup/code/finish" hidden>
+        <p class="account-help" id="signup-destination"></p>
         <label for="signup-code">Verification code</label>
-        <input id="signup-code" name="code" type="text" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
+        <input id="signup-code" aria-describedby="signup-destination" name="code" type="text" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
         <p class="account-help" id="signup-password-help">Use 15 to 128 characters.</p>
         <label for="signup-password">Password</label>
         <input id="signup-password" name="password" type="password" autocomplete="new-password" aria-describedby="signup-password-help" maxlength="256" required>
         <label for="signup-confirm">Confirm password</label>
         <input id="signup-confirm" type="password" autocomplete="new-password" maxlength="256" required>
-        <button class="button button-primary" type="submit" disabled>Create free account</button>
+        <button class="button button-primary" type="submit" disabled>Create account</button>
         <p class="account-help" id="signup-retry-help">Wait at least one minute before requesting again. If you already have a code, use it. Another message may not be sent while a code is still valid, up to ten minutes.</p>
         <button class="button button-secondary" id="signup-resend-code" type="button" aria-describedby="signup-retry-help" disabled>Request a code again</button>
         <button class="button button-secondary" id="signup-change-email" type="button">Change email</button>
@@ -104,6 +110,28 @@ export function accountPages(): Record<string, string> {
           <dt>Signed in as</dt>
           <dd id="account-identifier"></dd>
         </dl>
+        <section id="business-profile" aria-labelledby="profile-heading" hidden>
+          <h2 id="profile-heading">Set up your business profile</h2>
+          <form id="business-profile-form" class="account-form" method="post" action="/api/auth/business-profile" hidden>
+            <label for="organization-name">Organization name</label>
+            <input id="organization-name" name="organizationName" autocomplete="organization" required>
+            <label for="business-details">What does your business do?</label>
+            <textarea id="business-details" name="businessDetails" rows="3" required></textarea>
+            <button class="button button-primary" type="submit">Save business profile</button>
+          </form>
+          <p class="account-status" id="profile-status" role="status"></p>
+          <button class="button button-secondary" id="profile-retry" type="button" hidden>Retry loading profile</button>
+          <section id="profile-draft-review" aria-label="Previous unsaved draft" hidden>
+            <h3>Previous draft</h3>
+            <p class="account-help">Compare this draft with the latest saved profile above. Restoring it does not save changes.</p>
+            <dl>
+              <dt>Organization name</dt><dd id="profile-draft-name"></dd>
+              <dt>Business description</dt><dd id="profile-draft-details"></dd>
+            </dl>
+            <button class="button button-secondary" id="profile-use-draft" type="button">Restore previous draft</button>
+            <button class="button button-secondary" id="profile-dismiss-draft" type="button">Dismiss draft</button>
+          </section>
+        </section>
         <a href="https://docs.bapx.in/private-core/">Set up bapX Agents</a>
         <button class="button button-secondary" id="account-sign-out" type="button">Sign out</button>
       </div>`),

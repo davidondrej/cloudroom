@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@get-bb/plugin-sdk/app";
+import { experimental_ProviderIcon as ProviderIcon, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -12,8 +12,10 @@ export type Config = View["config"];
 const CHANGED: typeof ChangedChannel = "changed";
 /** The app marks where the row goes; the plugin never targets the sidebar's own classes. */
 export const SLOT = "[data-sidebar-top-slot]";
-export const ICONS = ["Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
-export const COLORS = ["", "#7dd3fc", "#c4b5fd", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
+/** "Rank" is the Director's own icon; the rest are the app's. */
+export const ICONS = ["Rank", "Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
+/** The first is the default; "" is the app's own color. */
+export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
 export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["15 min", 15], ["1 hour", 60], ["6 hours", 360]];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -48,6 +50,20 @@ function isDark(color: string): boolean {
   return dark;
 }
 
+/** The Director's icon alone: its own (a general's star over two chevrons, drawn like the app's icons), one of the app's, or an emoji. */
+export function Glyph({ icon, size }: { icon: string; size: number }) {
+  if (icon === "Rank") {
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="shrink-0" aria-hidden="true">
+        <path d="M12 2.5L13.23 5.8L16.76 5.95L14 8.15L14.94 11.55L12 9.6L9.06 11.55L10 8.15L7.24 5.95L10.77 5.8Z" />
+        <path d="m5 14.5 7 3.25 7-3.25" />
+        <path d="m5 18.25 7 3.25 7-3.25" />
+      </svg>
+    );
+  }
+  return ICONS.includes(icon) ? <Icon name={icon} style={{ width: size, height: size }} /> : <>{icon}</>;
+}
+
 /** The Director's icon in its small solid tile. */
 export function Tile({ icon, color, size = 20 }: { icon: string; color: string; size?: number }) {
   const ink = color ? (isDark(color) ? "#ffffff" : "#141414") : "var(--primary-foreground)";
@@ -57,7 +73,7 @@ export function Tile({ icon, color, size = 20 }: { icon: string; color: string; 
       style={{ width: size, height: size, background: color || "var(--primary)", color: ink, fontSize: size * 0.6 }}
       aria-hidden="true"
     >
-      {ICONS.includes(icon) ? <Icon name={icon} style={{ width: size * 0.65, height: size * 0.65 }} /> : icon}
+      <Glyph icon={icon} size={size * 0.65} />
     </span>
   );
 }
@@ -87,14 +103,14 @@ export function Minutes({ value, className = "", onSave }: { value: number; clas
   const [draft, setDraft] = useState(String(value));
   const commit = () => {
     const typed = Math.round(Number(draft));
-    const minutes = draft.trim() === "" || Number.isNaN(typed) ? value : Math.min(1440, Math.max(5, typed));
+    const minutes = draft.trim() === "" || Number.isNaN(typed) ? value : Math.min(1440, Math.max(1, typed));
     setDraft(String(minutes));
     if (minutes !== value) onSave(minutes);
   };
   return (
     <Input
       type="number"
-      min={5}
+      min={1}
       max={1440}
       aria-label="Minutes between pings"
       className={`h-8 w-20 ${className}`}
@@ -105,6 +121,70 @@ export function Minutes({ value, className = "", onSave }: { value: number; clas
         if (event.key === "Enter") commit();
       }}
     />
+  );
+}
+
+export const MAX_THREADS_MIN = 1;
+export const MAX_THREADS_MAX = 20;
+export const COMPACT_MIN = 30;
+export const COMPACT_MAX = 95;
+export const COMPACT_PRESETS: ReadonlyArray<number> = [30, 50, 70, 85];
+
+/** Context usage percent that triggers auto-compaction (30–95). Typed freely, saved on leaving the box or on Enter. */
+export function CompactPercent({ value, disabled = false, className = "", onSave }: { value: number; disabled?: boolean; className?: string; onSave(next: number): void }) {
+  const [draft, setDraft] = useState(String(value));
+  const commit = () => {
+    const typed = Math.round(Number(draft));
+    const percent = draft.trim() === "" || Number.isNaN(typed) ? value : Math.min(COMPACT_MAX, Math.max(COMPACT_MIN, typed));
+    setDraft(String(percent));
+    if (percent !== value) onSave(percent);
+  };
+  return (
+    <Input
+      type="number"
+      min={COMPACT_MIN}
+      max={COMPACT_MAX}
+      disabled={disabled}
+      aria-label="Auto-compact percent"
+      className={`h-8 w-20 tabular-nums ${className}`}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") commit();
+      }}
+    />
+  );
+}
+
+/** Compact − N + stepper for how many stopped threads a ping can check and unblock at once. */
+export function MaxThreads({ value, onSave }: { value: number; onSave(next: number): void }) {
+  const step = (delta: number) => {
+    const next = Math.min(MAX_THREADS_MAX, Math.max(MAX_THREADS_MIN, value + delta));
+    if (next !== value) onSave(next);
+  };
+  return (
+    <span className="inline-flex h-7 items-center rounded-full bg-state-hover px-1">
+      <button
+        type="button"
+        aria-label="Decrease max threads per ping"
+        disabled={value <= MAX_THREADS_MIN}
+        onClick={() => step(-1)}
+        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+      >
+        −
+      </button>
+      <span className="min-w-6 text-center font-medium tabular-nums text-foreground">{value}</span>
+      <button
+        type="button"
+        aria-label="Increase max threads per ping"
+        disabled={value >= MAX_THREADS_MAX}
+        onClick={() => step(1)}
+        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+      >
+        +
+      </button>
+    </span>
   );
 }
 
@@ -146,7 +226,7 @@ export function useSettings() {
     rpc.call("forget", { id }).then(setView, (cause: unknown) => setError(message(cause)));
   };
   /** Runs after the saves still on their way, so a ping right after an edit uses it. */
-  const run = (method: "pingNow" | "fresh" | "skip") => {
+  const run = (method: "pingNow" | "skip") => {
     setBusy(true);
     setError(null);
     saves.current
@@ -154,7 +234,16 @@ export function useSettings() {
       .then(setView, (cause: unknown) => setError(message(cause)))
       .finally(() => setBusy(false));
   };
-  return { view, save, run, forget, busy, error };
+  /** Starts a thread scan after pending saves, returning the Director's thread ID on success. */
+  const scan = (onReady: (threadId: string) => void) => {
+    setBusy(true);
+    setError(null);
+    saves.current
+      .then(() => rpc.call("scanNow", null))
+      .then(({ threadId }) => onReady(threadId), (cause: unknown) => setError(message(cause)))
+      .finally(() => setBusy(false));
+  };
+  return { view, save, run, scan, forget, busy, error };
 }
 
 /** How well taught the Director is, in numbers and one sentence. */
@@ -189,6 +278,37 @@ export function Meter({ view, onSkip }: { view: View; onSkip(): void }) {
           </button>
         ) : null}
       </p>
+    </div>
+  );
+}
+
+/** A red alert under the model picker when the Director's model is too weak or an older version (David, 2026-11-27). */
+export function WeakModel({ check, onPick }: { check: View["modelCheck"]; onPick(agent: Config["agent"]): void }) {
+  const { providers } = useProviders();
+  if (check === null || check.problem === null) return null;
+  const picks = check.picks.flatMap((pick) => {
+    const provider = providers.find((each) => each.id === pick.agent.providerId);
+    return provider ? [{ ...pick, provider }] : [];
+  });
+  return (
+    <div className="mt-2.5 flex items-start gap-2.5 rounded-xl px-3.5 py-3" style={{ background: "color-mix(in oklab, var(--destructive) 14%, transparent)" }} role="alert">
+      <span className="mt-0.5 shrink-0 text-destructive">
+        <Icon name="AlertTriangle" className="size-4" />
+      </span>
+      <div className="min-w-0 space-y-2">
+        <p className="text-[13px] font-semibold text-foreground">
+          {check.name} is too {check.problem === "old" ? "old" : "weak"} to be your Director.
+        </p>
+        <p className="text-xs text-muted-foreground">Use a frontier model:</p>
+        <div className="flex flex-wrap gap-1.5">
+          {picks.map(({ name, agent, provider }) => (
+            <button key={name} type="button" onClick={() => onPick(agent)} className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-state-hover px-2.5 text-[13px] text-foreground hover:bg-state-active">
+              <ProviderIcon providerKind="agent" provider={provider} className="size-3.5 shrink-0" aria-hidden />
+              {name}
+            </button>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }

@@ -37,6 +37,7 @@ jobs:
           cargo test --locked --all-targets
           cargo build --locked
           cargo clippy --locked --features signup-smtp-staging --example signup-smtp-staging -- -D warnings
+          cargo clippy --locked --features hosting-read-staging --example hosting-read-staging -- -D warnings
       - name: Disposable business sandbox checks
         run: |
           docker pull node:24-alpine

@@ -43,9 +43,12 @@ flowchart TD
     routing["Landing and privacy · App account entry · Docs guides · MediaHub cases"]
     readiness["First-party /healthz · exact release SHA"]
     briefs["MediaHub brief intake · core/src/web/inquiry.rs"]
+    connector["Scoped MCP site status · core/src/web/site_connector.rs"]
     adminApi["Admin sign-in and authenticated API · core/src/web/admin.rs"]
+    stripeTest["Stripe Test account and monthly prices · core/src/web/admin/billing.rs"]
     dnsRecords["Platform DNS records · core/src/web/admin/domains.rs"]
     accountApi["Apex signup, role checks and sign-in · core/src/web/accounts.rs"]
+    businessProfile["Member-only profile · core/src/web/business_profile.rs"]
     staticPilot["Published assets · core/src/web/published.rs"]
     webData["Private writable volume · accounts, briefs, notes and published copy"]
     adminSecret["Private read-only bind · Admin sign-in credential"]
@@ -57,12 +60,16 @@ flowchart TD
     webRuntime --> routing
     webRuntime --> readiness
     webRuntime --> briefs
+    webRuntime --> connector
     webRuntime --> adminApi
+    adminApi -->|"Operator-only read and verify"| stripeTest
     adminApi -->|"Query configured recursive resolver"| dnsRecords
     webRuntime --> accountApi
     webRuntime --> staticPilot
     briefs -->|"Persist accepted briefs"| webData
     adminApi -->|"Read briefs and update operator data"| webData
+    accountApi -->|"Authenticate member"| businessProfile
+    businessProfile -->|"Persist private per-member profile"| webData
     accountApi -->|"Persist invitations and accounts"| webData
     accountApi -->|"Verify operator role"| adminApi
     adminSecret --> adminApi
@@ -75,6 +82,7 @@ flowchart TD
     ingress_agency_app_app_dot_bapx_dot_in["app.bapx.in · agency-app"] --> appRouter
     ingress_agency_mediahub_brief_mediahub_dot_bapx_dot_in["mediahub.bapx.in POST /api/mediahub/inquiries · agency-mediahub-brief"] --> webRouter
     ingress_agency_sandbox_check_sandbox_dash_check_dot_app_dot_bapx_dot_in["sandbox-check.app.bapx.in · agency-sandbox-check"] --> pilotRouter
+    ingress_agency_site_connector_bapx_dot_in["bapx.in POST /mcp · agency-site-connector"] --> webRouter
     ingress_agency_web_bapx_dot_in["bapx.in · agency-web"] --> webRouter
     ingress_agency_web_docs_dot_bapx_dot_in["docs.bapx.in · agency-web"] --> webRouter
     ingress_agency_web_mediahub_dot_bapx_dot_in["mediahub.bapx.in · agency-web"] --> webRouter

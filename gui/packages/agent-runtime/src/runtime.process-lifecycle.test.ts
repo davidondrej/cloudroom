@@ -1252,6 +1252,52 @@ describe("createAgentRuntime process lifecycle", () => {
     }
   });
 
+  it("keeps an idle session whose background job just ended, so Claude's own next turn can start (#1114)", async () => {
+    const events: ThreadEvent[] = [];
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+      },
+      launch: { scripted: { sessionRestorable: true } },
+    });
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        clientRequestId: "creq_bgendidxe2",
+        input: [promptTextInput({ text: "bg_task bg_task_done_in:1000" })],
+        options: fullRuntimeOptions,
+        threadId: "t1",
+      });
+      await waitForRuntimeState({
+        label: "the job ended after its turn",
+        predicate: () =>
+          events.some((event) => event.type === "turn/completed") &&
+          events.some(
+            (event) =>
+              event.type === "item/backgroundTask/progress" &&
+              event.item.status === "completed",
+          ),
+        timeoutMs: 5_000,
+      });
+      // Idle for longer than the reap age, but the job's terminal update only just came (its close comes later).
+      const result = await runtime.reapIdleProviderSessions({
+        idleForMs: 500,
+        nowMs: Date.now(),
+      });
+      expect(result.reapedSessions).toEqual([]);
+      expect(runtime.hasThread("t1")).toBe(true);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("marks a cold-resumed session restorable from the bridge's resume result", async () => {
     const runtime = createScriptedEchoRuntime({
       runtime: { workspacePath: tmpDir, onEvent: () => {} },

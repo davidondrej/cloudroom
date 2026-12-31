@@ -4,17 +4,18 @@ import { isDeepStrictEqual } from "node:util";
 import { PLUGIN_CATALOG_CATEGORIES as BUILTIN_DISCOVERY_CATEGORIES } from "@cloudroom/domain";
 import {
   deletePluginMarketplace,
-  getInstalledPlugin,
   getPluginMarketplace,
   getPluginMarketplaceIcon,
   listInstalledPlugins,
   listInstalledPluginsFromMarketplace,
+  listPluginMarketplaceIconMetadata,
   listPluginMarketplaces,
   recordPluginMarketplaceRefreshFailure,
   replacePluginMarketplaceIcons,
   setInstalledPluginDirectProvenance,
   upsertPluginMarketplace,
   type DbConnection,
+  type PluginMarketplaceIconMetadata,
   type PluginMarketplaceRow,
 } from "@cloudroom/db";
 import {
@@ -422,8 +423,9 @@ export function createPluginCatalogService(deps: {
   function entryIconAsset(
     marketplace: string,
     entryId: string,
+    iconsByEntryId: ReadonlyMap<string, PluginMarketplaceIconMetadata>,
   ): { iconUrl: string | null; iconTinted: boolean } {
-    const icon = getPluginMarketplaceIcon(deps.db, marketplace, entryId);
+    const icon = iconsByEntryId.get(entryId);
     return icon === undefined
       ? { iconUrl: null, iconTinted: false }
       : {
@@ -436,7 +438,9 @@ export function createPluginCatalogService(deps: {
     entry: MarketplaceEntry;
     row: PluginMarketplaceRow;
     catalog: MarketplaceManifest;
+    iconsByEntryId: ReadonlyMap<string, PluginMarketplaceIconMetadata>;
     installedEntryIds: ReadonlySet<string>;
+    installedPluginIds: ReadonlySet<string>;
     installs: number | null;
     collections: readonly PluginCatalogCollectionMembership[];
   }): Promise<PluginCatalogSearchResult | null> {
@@ -452,7 +456,7 @@ export function createPluginCatalogService(deps: {
       manifest === null ? null : await bundledIcon(manifest);
     const iconAsset =
       bundled === undefined
-        ? entryIconAsset(row.name, entry.id)
+        ? entryIconAsset(row.name, entry.id, args.iconsByEntryId)
         : bundledIconAsset === null
           ? { iconUrl: null, iconTinted: false }
           : {
@@ -483,6 +487,7 @@ export function createPluginCatalogService(deps: {
       icon: manifest?.branding.icon ?? entryIconName(entry),
       ...iconAsset,
       ...metadata,
+      tags: entry.tags ?? [],
       ...(overview === undefined ? {} : { overview }),
       collections: [...args.collections],
       source: entrySourceDisplay(entry),
@@ -501,7 +506,7 @@ export function createPluginCatalogService(deps: {
       author: entryAuthor(entry),
       installed:
         args.installedEntryIds.has(catalogEntryKey(row.name, entryId)) ||
-        getInstalledPlugin(deps.db, pluginId) !== undefined,
+        args.installedPluginIds.has(pluginId),
       installs: args.installs,
       compatible: compatibility === null,
       incompatibleReason: compatibility,
@@ -1068,8 +1073,10 @@ export function createPluginCatalogService(deps: {
         curatedRow?.statsJson ?? null,
         (message) => deps.warn?.(message),
       );
+      const installedPlugins = listInstalledPlugins(deps.db);
+      const installedPluginIds = new Set(installedPlugins.map((row) => row.id));
       const installedEntryIds = new Set(
-        listInstalledPlugins(deps.db)
+        installedPlugins
           .filter(
             (
               row,
@@ -1090,6 +1097,12 @@ export function createPluginCatalogService(deps: {
             ? (collectionIndex.catalogsByMarketplace.get(row.name) ?? null)
             : catalogOf(row);
           if (catalog === null) return [];
+          const iconsByEntryId = new Map(
+            listPluginMarketplaceIconMetadata(deps.db, row.name).map((icon) => [
+              icon.entryId,
+              icon,
+            ]),
+          );
           return catalog.plugins.map(async (entry) => {
             const bundled = bundledRegistration(entry);
             const pluginId = bundled?.pluginId ?? entry.id;
@@ -1097,7 +1110,9 @@ export function createPluginCatalogService(deps: {
               entry,
               row,
               catalog,
+              iconsByEntryId,
               installedEntryIds,
+              installedPluginIds,
               installs: isReservedMarketplace(row.name)
                 ? (curatedInstalls.get(pluginId) ?? null)
                 : null,

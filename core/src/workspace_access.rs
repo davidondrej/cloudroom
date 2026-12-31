@@ -63,16 +63,7 @@ pub fn authorize(
     }
     let policy = Policy::read(path)?;
     Ok(policy
-        .projects
-        .into_iter()
-        .find(|grant| {
-            grant.business_id == business_id
-                && grant.project_id == project_id
-                && grant
-                    .members
-                    .iter()
-                    .any(|member| member == verified_member_id)
-        })
+        .member_project(verified_member_id, business_id, project_id)
         .map(ProjectGrant::target))
 }
 
@@ -115,6 +106,22 @@ impl ProjectGrant {
 }
 
 impl Policy {
+    fn member_project(
+        self,
+        verified_member_id: &str,
+        business_id: &str,
+        project_id: &str,
+    ) -> Option<ProjectGrant> {
+        self.projects.into_iter().find(|grant| {
+            grant.business_id == business_id
+                && grant.project_id == project_id
+                && grant
+                    .members
+                    .iter()
+                    .any(|member| member == verified_member_id)
+        })
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         // SAFETY: geteuid has no arguments and does not modify process state.
         let euid = unsafe { libc::geteuid() };
@@ -250,3 +257,9 @@ fn https_origin(value: &str) -> bool {
 #[cfg(test)]
 #[path = "workspace_access_tests.rs"]
 mod tests;
+
+#[allow(
+    dead_code,
+    reason = "selected publication reader is not mounted in production"
+)]
+pub(crate) mod hosting_publication;

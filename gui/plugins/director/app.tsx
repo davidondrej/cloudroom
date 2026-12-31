@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -6,8 +6,9 @@ import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
-import { COLORS, ICONS, INTERVALS, Meter, Minutes, Prompt, SLOT, Tile, message, taught, timeLeft, useDirector, useSettings } from "./src/parts.js";
+import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, MaxThreads, Meter, Minutes, Prompt, SLOT, Tile, WeakModel, message, taught, timeLeft, useDirector, useSettings } from "./src/parts.js";
 import { DirectorModal } from "./src/modal.js";
+import { DirectorScanCard } from "./src/scan-card.js";
 
 /** The sidebar row above Pinned. It opens the Director's thread. */
 function Row() {
@@ -19,15 +20,25 @@ function Row() {
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
 
-  // The sidebar mounts and unmounts on its own; the same pass keeps the countdown fresh.
+  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it the moment it changes,
+  // not on the next tick, or the row vanishes for up to 2 seconds. The tick only keeps the countdown fresh.
   useEffect(() => {
-    const look = () => {
-      setSlot(document.querySelector(SLOT));
-      redraw((count) => count + 1);
+    let current: Element | null = null;
+    const find = () => {
+      if (current?.isConnected) return;
+      const next = document.querySelector(SLOT);
+      if (next === current) return;
+      current = next;
+      setSlot(next);
     };
-    look();
-    const timer = window.setInterval(look, 2_000);
-    return () => window.clearInterval(timer);
+    find();
+    const observer = new MutationObserver(find);
+    observer.observe(document.body, { childList: true, subtree: true });
+    const timer = window.setInterval(() => redraw((count) => count + 1), 2_000);
+    return () => {
+      observer.disconnect();
+      window.clearInterval(timer);
+    };
   }, []);
 
   const threadId = view?.threadId ?? null;
@@ -37,7 +48,8 @@ function Row() {
     if (!active) refresh();
   }, [active, refresh]);
 
-  if (slot === null || view === null) return null;
+  const byline = view?.threadId ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
+  if (slot === null || view === null) return byline;
   const { config } = view;
   // While it is being taught, the row shows how far along it is instead of the countdown.
   const learning = taught(view);
@@ -50,22 +62,35 @@ function Row() {
       .finally(() => setOpening(false));
   };
 
+  // The row is lit from the left in the Director's color, and fades into the sidebar (David, 2026-11-27).
+  const tint = config.color || "var(--primary)";
+  const ink = `color-mix(in oklab, ${tint} 65%, var(--foreground))`;
+  const glow = (share: string) => `color-mix(in oklab, ${tint} var(${share}), var(--sidebar))`;
+  const lit = "[--director-near:46%] [--director-mid:20%]";
+
   return (
     <>
       {createPortal(
         // The mark puts the row inside the plugin's own stylesheet scope.
-        <div className="mb-2" data-room-plugin="director">
+        // 10px below: the sticky label under it paints a 10px sidebar-colored strip above itself.
+        <div className="mb-2.5" data-room-plugin="director">
           <div
-            className={`bb-sidebar-hover-actions-row group/director relative flex h-[var(--room-sidebar-row-height)] items-center rounded-md text-sm text-sidebar-foreground hover:bg-sidebar-accent max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)] ${active || settings ? "bg-sidebar-accent" : ""}`}
+            className={`bb-sidebar-hover-actions-row group/director relative flex h-[var(--room-sidebar-row-height)] items-center rounded-md text-sm text-sidebar-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)] ${active || settings ? lit : "[--director-near:34%] [--director-mid:12%] hover:[--director-near:46%] hover:[--director-mid:20%]"}`}
+            style={{ backgroundImage: `linear-gradient(90deg, ${glow("--director-near")} 0%, ${glow("--director-mid")} 55%, var(--sidebar) 100%)` }}
           >
             <button type="button" onClick={open} disabled={opening} aria-label="Open the Director" className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md pl-2 pr-2.5">
-              <Tile icon={config.icon} color={config.color} />
+              <span className="flex shrink-0 items-center text-sm leading-none" style={{ color: ink }} aria-hidden="true">
+                <Glyph icon={config.icon} size={16} />
+              </span>
               <span className="min-w-0 flex-1 truncate text-left font-medium text-foreground">Director</span>
               <span className={`flex shrink-0 items-center group-hover/director:opacity-0 max-md:pointer-coarse:mr-9 ${settings ? "opacity-0" : ""}`}>
                 {view.unread && !active ? (
-                  <span className="size-1.5 rounded-full bg-primary" aria-label="New from the Director" />
+                  <span className="size-1.5 rounded-full" style={{ background: ink }} aria-label="New from the Director" />
+                ) : !config.ping && !opening ? (
+                  // Off: say so, so nobody waits on a Director that is not running (David, 2026-11-27).
+                  <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] font-medium text-muted-foreground">Paused</span>
                 ) : (
-                  <span className="font-mono text-[11px] tabular-nums text-subtle-foreground">{opening ? "…" : learning.on && learning.done < learning.goal ? `${learning.done}/${learning.goal}` : config.ping ? timeLeft(view.nextAt) : "off"}</span>
+                  <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>{opening ? "…" : learning.on && learning.done < learning.goal ? `${learning.done}/${learning.goal}` : timeLeft(view.nextAt)}</span>
                 )}
               </span>
             </button>
@@ -90,6 +115,32 @@ function Row() {
         slot,
       )}
       {settings ? <DirectorModal onClose={() => setSettings(false)} /> : null}
+      {byline}
+    </>
+  );
+}
+
+/** Puts the Director's icon and name above each of its messages, in its color (David, 2026-11-28, option 2 of 8). */
+function Byline({ threadId, icon, color }: { threadId: string; icon: string; color: string }) {
+  const glyph = useRef<HTMLSpanElement>(null);
+  const [css, setCss] = useState("");
+  useEffect(() => {
+    const svg = glyph.current?.querySelector("svg");
+    // An emoji icon goes in the text; an svg icon is drawn in the Director's color.
+    const ink = color || getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "currentColor";
+    const image = svg ? `url("data:image/svg+xml,${encodeURIComponent(svg.outerHTML.replace(/^<svg(?![^>]*xmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"').replaceAll("currentColor", ink))}") left center / 15px 15px no-repeat` : "none";
+    const label = svg ? "Director" : `${glyph.current?.textContent ?? ""}  Director`;
+    const tint = color || "var(--primary)";
+    setCss(
+      `[data-thread-view="${threadId}"] [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:color-mix(in oklab,${tint} 80%,var(--foreground));background:${image}}`,
+    );
+  }, [threadId, icon, color]);
+  return (
+    <>
+      <span ref={glyph} hidden>
+        <Glyph icon={icon} size={15} />
+      </span>
+      <style>{css}</style>
     </>
   );
 }
@@ -105,7 +156,8 @@ function Field({ title, hint, children }: { title: string; hint?: string; childr
 }
 
 function Settings() {
-  const { view, save, run, forget, busy, error } = useSettings();
+  const { view, save, run, scan, forget, busy, error } = useSettings();
+  const navigate = useBbNavigate();
   if (view === null) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const { config } = view;
   const watched = config.projectIds;
@@ -116,7 +168,7 @@ function Settings() {
 
   return (
     <div className="w-full space-y-6">
-      <Field title="Ping" hint="Each ping checks one thread that stopped since the Director last looked. When nothing stopped, no model runs.">
+      <Field title="Ping" hint="Each ping checks stopped threads since the Director last looked. When nothing stopped, no model runs.">
         <label className="flex items-center gap-3 text-sm">
           <Switch checked={config.ping} onCheckedChange={(ping) => save({ ping })} aria-label="Wake the Director on a timer" />
           Wake the Director on a timer
@@ -133,6 +185,11 @@ function Settings() {
             Ping now
           </Button>
         </div>
+        <div className="mt-3 flex items-center gap-2 text-sm text-muted-foreground">
+          <span>Unblock up to</span>
+          <MaxThreads value={config.maxThreads} onSave={(maxThreads) => save({ maxThreads })} />
+          <span>{config.maxThreads === 1 ? "thread" : "threads"} per ping</span>
+        </div>
         <p className="mt-2 text-xs text-muted-foreground" role="status">
           {view.last ? `Last ping ${new Date(view.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${view.last.text}. ` : "No ping yet. "}
           {config.ping ? `Next in ${timeLeft(view.nextAt)}.` : "The timer is off."}
@@ -141,6 +198,30 @@ function Settings() {
 
       <Field title="Agent" hint="The harness, model and effort the Director runs on. Changing the harness starts a new Director thread.">
         <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+        <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
+      </Field>
+
+      <Field
+        title="Auto-compact"
+        hint={
+          view.supportsAutoCompact
+            ? `Automatically compacts the Director's thread once context usage hits this threshold (${COMPACT_MIN}%–${COMPACT_MAX}%).`
+            : "Not supported by this harness."
+        }
+      >
+        <label className={`flex items-center gap-3 text-sm ${view.supportsAutoCompact ? "" : "opacity-40"}`}>
+          <Switch checked={config.autoCompact} disabled={!view.supportsAutoCompact} onCheckedChange={(autoCompact) => save({ autoCompact })} aria-label="Auto-compact Director context" />
+          Auto-compact Director context
+        </label>
+        <div className={`mt-3 flex flex-wrap items-center gap-1.5 transition-opacity ${view.supportsAutoCompact && config.autoCompact ? "" : "opacity-40"}`}>
+          {COMPACT_PRESETS.map((percent) => (
+            <Button key={percent} size="sm" disabled={!view.supportsAutoCompact} variant={view.supportsAutoCompact && config.autoCompact && config.autoCompactPercent === percent ? "secondary" : "outline"} onClick={() => save({ autoCompact: true, autoCompactPercent: percent })}>
+              {percent}%
+            </Button>
+          ))}
+          <CompactPercent key={config.autoCompactPercent} value={config.autoCompactPercent} disabled={!view.supportsAutoCompact} onSave={(autoCompactPercent) => view.supportsAutoCompact && save({ autoCompact: true, autoCompactPercent })} />
+          <span className="text-xs text-muted-foreground">%</span>
+        </div>
       </Field>
 
       <Field title="What it watches" hint="Sub-agents and threads waiting on a prompt or a form are always skipped.">
@@ -163,10 +244,15 @@ function Settings() {
       </Field>
 
       <Field title="Learning" hint="Until it is taught, the Director asks before it acts. It remembers each correction with the place it applies to. Lessons are saved with your Cloudroom account, so they work on every computer and from your phone.">
-        <label className="mb-3 flex items-center gap-3 text-sm">
-          <Switch checked={config.learning} onCheckedChange={(learning) => save({ learning })} aria-label="Learn from my corrections" />
-          Learn from my corrections
-        </label>
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-3 text-sm">
+            <Switch checked={config.learning} onCheckedChange={(learning) => save({ learning })} aria-label="Learn from my corrections" />
+            Learn from my corrections
+          </label>
+          <Button size="sm" variant="outline" className="ml-auto" disabled={busy || !config.learning} onClick={() => scan((id) => navigate.toThread(id))}>
+            Scan threads
+          </Button>
+        </div>
         <Meter view={view} onSkip={() => run("skip")} />
         {view.learned?.lessons.length ? (
           <ul className="mt-3 space-y-2">
@@ -192,7 +278,7 @@ function Settings() {
         <Prompt key={config.role} value={config.role} fallback={view.defaults.role} rows={12} max={4096} onSave={(role) => save({ role })} />
       </Field>
 
-      <Field title="Ping message" hint="What each ping asks. The thread to check is added below it.">
+      <Field title="Ping message" hint="What each ping asks. The threads to check are added below it.">
         <Prompt key={config.prompt} value={config.prompt} fallback={view.defaults.prompt} rows={2} max={2000} onSave={(prompt) => save({ prompt })} />
       </Field>
 
@@ -235,12 +321,6 @@ function Settings() {
         </div>
       </Field>
 
-      <Field title="Start over" hint="Archives the Director's thread. The next ping starts a new one with a clean memory.">
-        <Button size="sm" variant="outline" disabled={busy || view.threadId === null} onClick={() => run("fresh")}>
-          New Director thread
-        </Button>
-      </Field>
-
       {error ? (
         <p className="text-xs text-destructive" role="alert">
           {error}
@@ -253,4 +333,5 @@ function Settings() {
 export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "sidebar-row", component: Row });
   app.slots.settingsSection({ id: "director", component: Settings });
+  app.slots.messageDirective({ id: "director-scan", component: DirectorScanCard });
 });

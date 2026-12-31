@@ -1,0 +1,37 @@
+{
+  "name": "bb-plugin-hosting",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Discover bapX hosting capabilities and inspect their verification state.",
+  "engines": {
+    "bb": ">=0.0",
+    "bbPluginSdk": ">=0.6.55"
+  },
+  "bb": {
+    "name": "Hosting",
+    "description": "Discover bapX hosting capabilities. Managed site access remains unavailable until the scoped service is verified.",
+    "branding": {
+      "icon": "Globe"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "keywords": [
+    "bb-plugin"
+  ],
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "bun check",
+    "prepare:bundled": "bb-plugin-build prepare-bundled"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@get-bb/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^4.1.1"
+  }
+}

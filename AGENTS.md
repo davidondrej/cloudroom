@@ -64,6 +64,10 @@ blocker and the safe fallback used.
   [desktop packaging guide](gui/apps/desktop/README.md#build-an-apple-silicon-release-candidate) pass.
 - For App CI, use the Node version in `gui/.nvmrc`, the pnpm version in
   `gui/package.json`, and the Bun version in the App workflow.
+  For changes to the [plugin SDK surface](gui/.github/workflows/check-plugin-sdk-version.mjs),
+  commit matching increases to the SDK compatibility and manifest versions.
+  Check from `gui/` with `node .github/workflows/check-plugin-sdk-version.mjs`
+  with the target branch history available. The npm publication pin is separate.
 - Ship portable agent workflows as Agent Skills and callable tool interfaces
   through MCP. Verify native discovery in the clients listed in
   `gui/docs/configuration.md`. Desktop UI extensions use the Agency plugin runtime.
@@ -104,7 +108,10 @@ blocker and the safe fallback used.
   existing `admin.bapx.in` operator access during the migration. A separate
   routing change requires live acceptance of the in-window replacement.
 - Public web runs separately from the native coding Core. Verify that the
-  public router exposes no agent execution endpoints.
+  public router exposes no agent execution endpoints. The apex read-only site
+  connector accepts a dedicated per-client, per-project grant. Keep its
+  anonymous denial in web release checks and exercise reads and revocation
+  with an authorized disposable project when the connector changes.
 
 ## Agent change and delivery workflow
 
