@@ -87,6 +87,29 @@ fn paid_for(customer: &str, sub: &str, price: &str, start: u64, end: u64) -> Cur
     let amount = PLANS.iter().find(|(id, _, _)| *id == price).unwrap().2;
     let item = format!("si_{sub}");
     let invoice = format!("in_{sub}_{price}_{start}");
+    let line = json!({
+        "object":"line_item","invoice":invoice,"livemode":false,"currency":"inr",
+        "amount":amount,"quantity":1,
+        "parent":{"type":"subscription_item_details","subscription_item_details":{
+            "subscription":sub,"subscription_item":item,"proration":false}},
+        "pricing":{"type":"price_details","price_details":{"price":price}},
+        "period":{"start":start,"end":end}
+    });
+    let payment = json!({
+        "object":"invoice_payment","id":format!("inpay_{invoice}"),"invoice":invoice,
+        "livemode":false,"currency":"inr","status":"paid","amount_paid":amount,
+        "payment":{"type":"payment_intent","payment_intent":{
+            "id":format!("pi_{invoice}"),"object":"payment_intent","status":"succeeded",
+            "livemode":false,"customer":customer,"currency":"inr","amount_received":amount}}
+    });
+    let latest_invoice = json!({
+        "object":"invoice","id":invoice,"customer":customer,"livemode":false,
+        "parent":{"type":"subscription_details","subscription_details":{"subscription":sub}},
+        "currency":"inr","status":"paid","billing_reason":"subscription_create",
+        "amount_due":amount,"amount_paid":amount,"amount_remaining":0,"total":amount,
+        "lines":{"has_more":false,"data":[line]},
+        "payments":{"has_more":false,"data":[payment]}
+    });
     Current {
         subscription: json!({
             "object":"subscription","id":sub,"customer":customer,"livemode":false,
@@ -96,27 +119,7 @@ fn paid_for(customer: &str, sub: &str, price: &str, start: u64, end: u64) -> Cur
                 "price":{"id":price,"livemode":false,"currency":"inr","unit_amount":amount,
                     "recurring":{"interval":"month","interval_count":1}}
             }]},
-            "latest_invoice":{
-                "object":"invoice","id":invoice,"customer":customer,"livemode":false,
-                "parent":{"type":"subscription_details","subscription_details":{"subscription":sub}},
-                "currency":"inr","status":"paid","billing_reason":"subscription_create",
-                "amount_due":amount,"amount_paid":amount,"amount_remaining":0,"total":amount,
-                "lines":{"has_more":false,"data":[{
-                    "object":"line_item","invoice":invoice,"livemode":false,"currency":"inr",
-                    "amount":amount,"quantity":1,
-                    "parent":{"type":"subscription_item_details","subscription_item_details":{
-                        "subscription":sub,"subscription_item":item,"proration":false}},
-                    "pricing":{"type":"price_details","price_details":{"price":price}},
-                    "period":{"start":start,"end":end}
-                }]},
-                "payments":{"has_more":false,"data":[{
-                    "object":"invoice_payment","id":format!("inpay_{invoice}"),"invoice":invoice,
-                    "livemode":false,"currency":"inr","status":"paid","amount_paid":amount,
-                    "payment":{"type":"payment_intent","payment_intent":{
-                        "id":format!("pi_{invoice}"),"object":"payment_intent","status":"succeeded",
-                        "livemode":false,"customer":customer,"currency":"inr","amount_received":amount}}
-                }]}
-            }
+            "latest_invoice":latest_invoice
         }),
         credit_transactions: vec![],
         credit_has_more: false,
