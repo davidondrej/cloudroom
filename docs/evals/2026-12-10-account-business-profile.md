@@ -115,3 +115,18 @@ UI distinguishes a visible record from confirmed durability. Added actual
 Chrome fixture coverage for transient draft recovery and a deliberately
 stalled body after a real committed save; the final integrated browser/Core
 runs remain required. No production account, signup, billing or data change.
+
+The bounded-request candidate `cc355fa5e1cbe56fbeb57bd213a980bd9b304ce6`
+passed both actual disposable Chrome viewports in
+[job 164151260700](https://github.com/getwinharris/agency/actions/runs/53014218846/job/164151260700),
+tested merge revision `c83b17b7fc0dd9ddd14462e174a768b70674ed60` and image
+`sha256:26de25cf6edf62f2c48fc9907a1f2292cc245a5fcb35a4e2939eb87ae092b757`.
+A subsequent concrete review reproduced ordinary unsaved edits being lost
+on a transient session 503 even though an earlier conflict draft was
+preserved. The new regression failed on that exact source (30 passed,
+one failed) and passes with the fix (31/31). Unsaved changes relative to the
+last verified profile are held in the same private in-memory draft, scrubbed
+from DOM on failure, and shown only after a fresh same-member read. Restoring
+does not submit; no data is revealed after identity changes. The added real
+Chrome case verifies that ordinary edit recovery does not increment the
+profile revision; final exact CI and live rollout remain pending.

@@ -234,6 +234,27 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await signOut();
       await signIn(memberA, memberPassword);
       await until(() => js("return document.querySelector('#business-details')?.value==='First synthetic edit'"), "reopened profile");
+      await fill("business-details", "Ordinary unsaved edit");
+      await js(`
+        const original=window.fetch;
+        window.fetch=async (...args)=>{
+          if(args[0]==="/api/auth/session"){
+            window.fetch=original;
+            return new Response(JSON.stringify({message:"Synthetic session unavailable"}),{status:503});
+          }
+          return original(...args);
+        };
+        window.dispatchEvent(new Event("focus"));
+      `);
+      await until(() => js("return document.querySelector('#profile-retry')?.checkVisibility()"), "ordinary edit temporary-session retry");
+      assert.ok(await js("return !document.querySelector('#business-profile-form').checkVisibility() && document.querySelector('#business-details').value===''"));
+      await click("#profile-retry");
+      await until(() => js("return document.querySelector('#profile-draft-review')?.checkVisibility()"), "ordinary unsaved draft review");
+      assert.equal(await js("return document.querySelector('#business-details').value"), "First synthetic edit");
+      assert.equal(await js("return document.querySelector('#profile-draft-details').textContent"), "Ordinary unsaved edit");
+      await click("#profile-use-draft");
+      assert.equal(await js("return document.querySelector('#business-details').value"), "Ordinary unsaved edit");
+      assert.equal((await api("/api/auth/business-profile", 200)).revision, 1);
       await fill("business-details", "Second synthetic edit");
       await js(`
         const original=window.fetch;

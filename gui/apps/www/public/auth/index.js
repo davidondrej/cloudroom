@@ -306,6 +306,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   // A locally held draft is shown only after a fresh same-member profile read.
   // It is never stored in browser persistence, sent elsewhere or auto-applied.
   let pendingDraft = null;
+  let loadedValues = null;
   let revision = null;
   let loaded = false;
   let working = false;
@@ -330,6 +331,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
     // Clear, rather than just hide, values when identity cannot be established.
     generation++;
     if (!preserveDraft) pendingDraft = null;
+    loadedValues = null;
     loaded = false;
     revision = null;
     name.value = details.value = "";
@@ -362,8 +364,9 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
           invalidateAccount(true);
           return false;
         }
-        // A previously captured same-member draft remains private in memory.
-        // Clear all visible fields; only a fresh profile read may reveal it.
+        // Preserve the member's latest unsaved edits privately in memory,
+        // then clear all visible fields until a fresh same-member profile read.
+        captureUnsavedDraft();
         clearProfile(true);
         byId("account-identifier").textContent = "";
         showError(new Error("Could not reach bapX. Try again."));
@@ -391,9 +394,17 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       : "Could not confirm the save. Reload your profile before trying again.";
     feedback.classList.toggle("account-error", true);
   }
+  function captureUnsavedDraft() {
+    if (!loaded || !loadedValues || isInvalidated()) return;
+    const draft = { organizationName: name.value.trim(), businessDetails: details.value.trim() };
+    if (draft.organizationName !== loadedValues.organizationName || draft.businessDetails !== loadedValues.businessDetails) {
+      pendingDraft = draft;
+    }
+  }
   function populate(profile) {
     name.value = profile?.organizationName ?? "";
     details.value = profile?.businessDetails ?? "";
+    loadedValues = { organizationName: name.value, businessDetails: details.value };
     heading.textContent = profile ? "Your business profile" : "Set up your business profile";
     validateText();
   }
