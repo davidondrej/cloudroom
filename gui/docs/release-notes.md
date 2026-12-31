@@ -2,26 +2,22 @@
 
 See the [bapX Agents desktop package source](../apps/desktop/package.json) for the current product version. The first-party landing page, Docs, MediaHub, and Admin ship together in one Rust Core image identified by its full Git SHA. The [Docs health endpoint](https://docs.bapx.in/healthz) reports the revision currently serving requests.
 
-## Free local use and paid cloud
+## Paid cloud launch and availability
 
-**Free (₹0) is for one person working on their own computer.** Run the
-supported desktop app and local agents on your own compute and keep project
-files on your own device. Free does not include bapX cloud access, any hosted
-storage quota, team collaboration, cloud agent runs, cloud automations, or the
-Android APK. bapX does not charge for this plan; third-party model or agent
-providers may charge separately. Inherited Cloudroom documentation may describe
-Cloud Credits or GPU rentals. Those are Cloudroom service terms, not an
-entitlement to bapX-managed compute on Free.
+[App](https://app.bapx.in/) opens the shared account window. Sign-in and
+Help are live. Creating a test account requires an invitation. Operators can
+inspect the pilot website and DNS records. Publishing and restoring a site
+from Git have been tested in staging.
 
-Free is a way to try the workspace before choosing Cloud. **One bapX Cloud
-subscription includes website and app hosting.** There is no separate hosting
-plan, subscription, or checkout. The intended workflow is to build an app in
-bapX or import it from GitHub, deploy it, and continue developing in the same
-cloud workspace. Cloud also covers remote agent sessions and automations that
-run on bapX infrastructure.
-
-This describes what the Cloud plan is intended to include, not what is
-available today. See [Pending](#pending) for release status.
+The former local-only plan is not part of the planned Agency launch. The
+three paid plans combine workspace storage and hosting, starting with Smart
+(₹500/month). There is no free hosted plan at launch. Inherited upstream
+credit and GPU terms do not create bapX hosting or model entitlements.
+Public launch is planned for 5 February 2027 (IST). Pre-launch test accounts
+are temporary: save a copy of anything you want to keep and wait until launch
+for a permanent account. Customer publishing, custom domains, business
+mailboxes and paid checkout are pending. See [Cloud hosting help](/cloud-hosting/)
+for the planned monthly allowances and [Pending](#pending) for release status.
 
 ## Verified web deployments
 
@@ -44,6 +40,23 @@ The [MediaHub client portfolio](https://mediahub.bapx.in/#work) now uses a respo
 - Web revision `3eb18bb21d0139e9f1cbccedaa385e9dcf962769`
 - Image `sha256:d6dc1fb5372899496208ba0f8e4f1b68d207a8a745d73dafbcf8053a8351f025`
 - [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/51422052354/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/51422052354/job/158901453810)
+
+### 10 December 2026, 18:55 UTC (11 December, 00:25 IST)
+
+The [landing page](https://bapx.in/), [Docs](https://docs.bapx.in/),
+[MediaHub](https://mediahub.bapx.in/) and [shared sign-in](https://bapx.in/sign-in/)
+now link to **Create account**. Signed-in members can open **Account** and **Help** from the account
+header. Operators retain in-window **Admin**. On 15 December, Blockers/mail independently repeated the desktop and phone
+browser tests and confirmed the links, member and operator navigation, and
+invitation-only messaging. This did not enable public email-code signup.
+[Merged PR #192](https://github.com/getwinharris/agency/pull/192) ·
+[Owner verification](https://github.com/getwinharris/agency/pull/192#issuecomment-7596955802) ·
+[Blockers/mail browser verification](https://github.com/getwinharris/agency/pull/192#issuecomment-7728827834)
+
+- Desktop source version `0.1.0` (no native release)
+- Web revision `9b5697149fe8c32b6e83cd5eb9b3f9c4e6c92129`
+- Image `sha256:7c3f533e0c2a6a775313cc2f3bf8f714548c1697399b11171af3c5378f50b116`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/48618296606/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/48618296606/job/149419318028)
 
 ### 10 December 2026, 18:14 UTC
 
@@ -311,13 +324,82 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 - Image `sha256:60673e5098b2bac78047548caf4a809e26fcae2d8ab3ada1bdb0440d8a632fe0`
 - [Exact-main web build and registry publish](https://github.com/getwinharris/agency/actions/runs/45898407724/job/140177950575) · [App checks](https://github.com/getwinharris/agency/actions/runs/45898407743) · [Core checks](https://github.com/getwinharris/agency/actions/runs/45898407828), all attempt 1
 
+## 31 December deployment checkpoints
+
+These records show successful normal Public web rollouts and the release coordinator's six-host exact-revision HTTPS checks, not complete feature acceptance. Each digest is the published registry image in its workflow log. The #215 deployment job reports successful VPS verification; for the earlier checkpoints a fresh VPS last-good receipt was not independently accessible. The desktop source version in these commits is `0.1.0`; no native release is implied. Public checkout and customer hosting remain pending.
+
+### 31 December 2026, 16:40 UTC — PR #215
+
+The homepage, pricing and signup now show the planned public launch on 5 February 2027 (IST). Independent Chrome and HTTPS verification at approximately 16:41 UTC confirmed the same date, matching homepage metadata, temporary-account guidance with no automatic deletion promise, all six first-party hosts serving the exact revision, invitation-only signup and closed checkout. The public [signup availability endpoint](https://bapx.in/api/auth/signup/availability) returned HTTP 200 with `emailCodeSignup: false`. The earlier Free Local pricing card is still visible; removing it remains tracked by [#208](https://github.com/getwinharris/agency/issues/208). This notice does not activate a service or entitlement.
+
+- Web revision `23ff970a62a7ca9d782a3ad7040720602214f015`
+- Published registry image `sha256:1eb99e518e03ccf997c474494bf0323deaf82cda197d31087697428d3de71444`
+- [PR #215](https://github.com/getwinharris/agency/pull/215) · [Public web run, attempt 3](https://github.com/getwinharris/agency/actions/runs/52995566294/attempts/3) · [Release artifact](https://github.com/getwinharris/agency/actions/runs/52995566294/artifacts/18344533887) · [Successful VPS deployment](https://github.com/getwinharris/agency/actions/runs/52995566294/job/164108232602)
+
+### 31 December 2026, 14:56 UTC — PR #188
+
+Read-only publication-status MCP route shipped. Guest POST to the canonical apex returned an empty 401, no-store; other host routes denied it. Authenticated production-issued disposable grant, selected-site A/B verification and revoke remain pending.
+
+- Web revision `247fa62a93d50fac8c9bf5735bd1d696bcdc7f3a`
+- Published registry image `sha256:530f25c0c7aa2a62412e24c028f8af6bc9c444e84e9828bc564cb0f5131c7fe2`
+- [PR #188](https://github.com/getwinharris/agency/pull/188) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52981745929) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52981745929/job/164056190629)
+
+### 31 December 2026, 14:41 UTC — PR #181
+
+Private inference authorization-policy changes shipped in the web image. Public inference remained unavailable; the configured ceiling does not establish remaining spend, provider dispatch, or a running worker's acceptance.
+
+- Web revision `d7f29fef5396e3fb5abed8007102f0a2a18378d1`
+- Published registry image `sha256:50eb1365275e55972436bd78b58ef9a76fd962ff0008697ef7af584785ea4d32`
+- [PR #181](https://github.com/getwinharris/agency/pull/181) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52981640571) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52981640571/job/164048919383)
+
+### 31 December 2026, 14:02 UTC — PR #202
+
+Operator-only Stripe Test status and INR price-check code shipped in the web image. A signed-out billing request returned 401; no real Stripe Test account, checkout, live collection or paid access was verified.
+
+- Web revision `b3a5de86abe120d88aa8f1eabcaccb936847faf4`
+- Published registry image `sha256:03f20124b903aed3189fa2720bcfb593041ce507be91ec3cc710768069def54a`
+- [PR #202](https://github.com/getwinharris/agency/pull/202) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52974914777) · [Successful deploy retry](https://github.com/getwinharris/agency/actions/runs/52974914777/job/164029602114)
+
+### 31 December 2026, 13:47 UTC — PR #177
+
+CLI source and regression tests retain the explicitly selected Cloud child model. The public web image served the revision; the actual installed linked Local-to-Cloud agent run remains unverified.
+
+- Web revision `536c0997476ab0c9c3c0d68872fab159aedb2d88`
+- Published registry image `sha256:7f9d4420a01353bee91953ca96097fea6974c434ecf3cf2f6ff1deb9887983c7`
+- [PR #177](https://github.com/getwinharris/agency/pull/177) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52972246143) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52972246143/job/164022715109)
+
+### 31 December 2026, 13:33 UTC — PR #207
+
+App PR CI now enforces the plugin SDK compatibility-version gate. The public web rollout and invite-only signup entry were checked; this is a source/CI change, not a native installer release.
+
+- Web revision `0130692b87625870342ba4a303372365ebe6c75e`
+- Published registry image `sha256:b40e10ee46e226631957fd9b1dd33b484ddba5b0f5adf633c9a2b33856c03963`
+- [PR #207](https://github.com/getwinharris/agency/pull/207) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52970685994) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52970685994/job/164016061641)
+
+### 31 December 2026, 13:19 UTC — PR #213
+
+Evidence-only documentation update: records the two already verified 23 December web releases. The release coordinator reopened the live Docs release timeline; this is not a second product release.
+
+- Web revision `23265db1c8adc8c4873eadfce2eb9135e00d6e36`
+- Published registry image `sha256:8ce1304f3361fa14b42c8f1c79e2daf0fc00ef8057f9117f49986d571e660483`
+- [PR #213](https://github.com/getwinharris/agency/pull/213) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52969918338) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52969918338/job/164009088898)
+
+An additional independent HTTPS check at about 15:45 UTC confirmed the six first-party hosts at `247fa62a93d50fac8c9bf5735bd1d696bcdc7f3a`, canonical anonymous MCP POST empty 401 and `Cache-Control: no-store`, anonymous Admin billing GET 401, and public inference POST 404. These are routing and access-denial receipts only; no private grants or customer data were used.
+
+
 ## Pending
 
-- **Read-only site connector.** Operator provisioning and client access for one project’s selected publication are pending public release verification. [Client guide](configuration.md#read-a-published-sites-revision-over-mcp) · [Issue #56](https://github.com/getwinharris/agency/issues/56)
+- **Paid-only plan copy.** The planned date and temporary-account notice are deployed in [PR #215](https://github.com/getwinharris/agency/pull/215). The live pricing still shows a Free Local card; the approved launch is paid-only and [#208](https://github.com/getwinharris/agency/issues/208) tracks reconciling that card. Public signup, checkout and hosting activation remain gated.
 
-- **Billing settings.** Operators will be able to check Stripe Test account access and the Smart, Pro and Max monthly prices. Live checkout, webhook delivery and paid access remain unverified. Razorpay is planned as a separate customer-site plugin.
+- **Hosting control-panel dependency.** The offline Hestia source inventory is merged in the separate [control-panel repository](https://github.com/getwinharris/bapX-control-panel/pull/2) at `7ce6df1281e149b6c9e40fd60ef21e70b73c8fa8`. The exact PR source passed eight inventory tests, lint and documentation checks, plus the disposable BATS suites: [nginx](https://github.com/getwinharris/bapX-control-panel/actions/runs/52992717053/job/164079110291) 495 passed / 23 skipped, [nginx + Apache](https://github.com/getwinharris/bapX-control-panel/actions/runs/52992717053/job/164079110648) 493 passed / 25 skipped, zero failures in either suite. [Main Test](https://github.com/getwinharris/bapX-control-panel/actions/runs/52998539016) and [main Lint](https://github.com/getwinharris/bapX-control-panel/actions/runs/52998539053) also passed. This records source and disposable-container evidence only, not an Agency deployment or an installation on the existing VPS. The [upstream runtime candidate](https://github.com/getwinharris/bapX-control-panel/pull/1) and [local mail acceptance fixture](https://github.com/getwinharris/bapX-control-panel/pull/3) are still open. External support mail, hosted-site mailbox provisioning and customer hosting remain pending.
 
-- **Account navigation.** The landing page, Docs, MediaHub and sign-in link to the shared signup page. Signed-in members can open Account and Help from the header. Operators also have Admin there. Public email signup still requires verified transactional mail.
+- **Member business profile.** The private profile candidate [PR #193](https://github.com/getwinharris/agency/pull/193) passed exact [Core](https://github.com/getwinharris/agency/actions/runs/52997130419), [App](https://github.com/getwinharris/agency/actions/runs/52997130413), [Public web and sample](https://github.com/getwinharris/agency/actions/runs/52997130376) and [inventory](https://github.com/getwinharris/agency/actions/runs/52997130351) checks at `90fc325702fb6762bd3b58107605ad163d5373d5`. The synthetic regression prevents stale member data being re-shown or an obsolete revision submitted after session changes. Actual disposable browser acceptance and live deployment remain pending; account creation is still invitation-only.
+
+- **Unified Hosting CLI and upstream sync.** The Hosting plugin registration and metadata-only command candidate ([PR #216](https://github.com/getwinharris/agency/pull/216)) and staged upstream runtime adaptation ([PR #170](https://github.com/getwinharris/agency/pull/170)) are open development work, not deployed capabilities. No Hestia provisioning or authenticated managed-workspace access is implied.
+
+- **Read-only site connector.** The scoped apex POST route is deployed; anonymous requests are denied. A separately authorized disposable site's grant, client read and revoke still need end-to-end acceptance. No customer provisioning is implied. [Client guide](configuration.md#read-a-published-sites-revision-over-mcp) · [Issue #56](https://github.com/getwinharris/agency/issues/56) · [PR #188](https://github.com/getwinharris/agency/pull/188)
+
+- **Billing settings.** The operator-only Stripe Test account and INR price-check foundation is deployed. Actual Stripe Test account acceptance, checkout, webhook delivery, paid access and live collection remain unverified. Razorpay is planned as a separate customer-site plugin. [PR #202](https://github.com/getwinharris/agency/pull/202)
 
 - **Local project doctor.** The source CLI adds a read-only JSON diagnostic
   for the current Git checkout and its local project inventory. It does not
@@ -338,10 +420,10 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 - **Ego browser skill.** The app skill catalog prefers the @ego integration for browser work. Packaged availability awaits platform release checks.
 - **bapX CLI.** The primary command is `bapx-cli`, with `room-cli` compatibility. The checkout CLI includes `repo skills list`, `read`, and `edit`. Packaged availability awaits platform release checks. [CLI branding #43](https://github.com/getwinharris/agency/issues/43)
 - **Managed workspace access.** The shared bapX account is the entry point for the planned hosted workflow. Authorized workspace grants, automatic desktop enrollment, and running and reconnecting to a real task still require production verification. [Workspace access #46](https://github.com/getwinharris/agency/issues/46) · [Hosted pairing #85](https://github.com/getwinharris/agency/issues/85)
-- **Desktop downloads and updates.** Apple Silicon, Windows x64, and Linux x64 have source packaging instructions and native CI build artifacts. Public downloads await platform release verification, signing where applicable, and publication in Agency Releases. [Package verification PR #64](https://github.com/getwinharris/agency/pull/64) · [Agency Releases](https://github.com/getwinharris/agency/releases)
-- **Apple Silicon beta.** The first planned beta uses package version `0.1.0` and the `v0.1.0` prerelease tag. The [release candidate procedure](../apps/desktop/README.md#build-an-apple-silicon-release-candidate) covers signed artifacts. Public Mac availability awaits signing, notarization, signup, installation, and real local integration tests. [Mac acceptance #60](https://github.com/getwinharris/agency/issues/60) · [Gatekeeper #88](https://github.com/getwinharris/agency/issues/88)
-- **Android and hosted agent runtimes.** A private Android build passed the emulator sign-in handoff test. No public APK has shipped. A paid user's hosted-agent run and Free access denial still require end-to-end verification. [Android PR #65](https://github.com/getwinharris/agency/pull/65) · [Plan access #50](https://github.com/getwinharris/agency/issues/50)
+- **Desktop downloads and updates.** Apple Silicon, Windows x64, and Linux x64 have source packaging instructions and native CI build artifacts. These are outside the Cloud/PWA commercial launch scope; public downloads remain unverified. [Package verification PR #64](https://github.com/getwinharris/agency/pull/64) · [Agency Releases](https://github.com/getwinharris/agency/releases)
+- **Apple Silicon beta.** Earlier packaging work used package version `0.1.0` and the `v0.1.0` prerelease tag. The [release candidate procedure](../apps/desktop/README.md#build-an-apple-silicon-release-candidate) covers signed artifacts. No public Mac release is promised; signing, notarization, signup, installation, and real local integration remain unverified. [Mac acceptance #60](https://github.com/getwinharris/agency/issues/60) · [Gatekeeper #88](https://github.com/getwinharris/agency/issues/88)
+- **Android and hosted agent runtimes.** A private Android build passed the emulator sign-in handoff test. No public APK has shipped. A paid user's hosted-agent run and denial to an unentitled account still require end-to-end verification. [Android PR #65](https://github.com/getwinharris/agency/pull/65) · [Plan access #50](https://github.com/getwinharris/agency/issues/50)
 - **Self-serve signup.** Public portal signup still needs an invitation. Email verification codes and business workspace setup are pending. An account will not grant paid Cloud access on its own. [Account work #85](https://github.com/getwinharris/agency/issues/85) · [Business membership #47](https://github.com/getwinharris/agency/issues/47)
-- **Cloud billing and usage.** Planned monthly tiers are Smart (₹500, 5 GB), Pro (₹2,000, 25 GB), and Max (₹5,000, 62.5 GB). The Pro mailbox allowance is pending. Additional shared storage is ₹100 per GB per month. Each extra mailbox has its own login and 1 GB for ₹100 per month. Billing, renewals, storage measurement and entitlement enforcement are not verified for self-service. Hosting is included in Cloud, not sold as a separate hosting subscription. [Billing and entitlements #50](https://github.com/getwinharris/agency/issues/50)
+- **Cloud billing and usage.** Planned monthly tiers are Smart (₹500, 5 GB), Pro (₹2,000, 25 GB), and Max (₹5,000, 62.5 GB). The Pro mailbox allowance is pending. Additional shared storage is ₹100 per GB per month. Each extra mailbox has its own login and 1 GB for ₹100 per month. Billing, renewals, storage measurement and entitlement enforcement are not verified for self-service. Hosting is included in Cloud, not sold as a separate hosting subscription. Stripe-backed platform checkout is planned; Razorpay is separate for customer sites. [Plan coverage](cloud-hosting.md#plans-and-availability) · [Billing and entitlements #50](https://github.com/getwinharris/agency/issues/50)
 - **Customer app and website hosting.** An operator can inspect an approved release snapshot; restart and rollback passed in isolated CI. These do not enable customer publishing. Building or importing from GitHub, deploying, connecting a custom domain with HTTPS, and managing a live site are pending customer acceptance. [Hosted sites #45](https://github.com/getwinharris/agency/issues/45) · [Release inspection #132](https://github.com/getwinharris/agency/pull/132) · [Isolated rollback #75](https://github.com/getwinharris/agency/pull/75)
-- **Email for hosted sites.** `mail.bapx.in` is the planned webmail entry for eligible hosted sites, not an available service. Customer domain ownership, mailbox provisioning, quotas and real send/receive still need verification. bapX signup codes will use a separate transactional sender, not customer mailboxes. [Hosted sites #45](https://github.com/getwinharris/agency/issues/45) · [Transactional delivery #59](https://github.com/getwinharris/agency/issues/59)
+- **Email for hosted sites.** `mail.bapx.in` is the planned webmail entry for eligible hosted sites, not an available service. Customer domain ownership, mailbox provisioning, quotas and real send/receive still need verification. bapX signup codes will use a separate transactional sender, not customer mailboxes. [Hosted-site mail #139](https://github.com/getwinharris/agency/issues/139) · [Platform mail #141](https://github.com/getwinharris/agency/issues/141)
