@@ -5,6 +5,16 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Add a private read-only member-to-publication preflight that checks current member and selected workspace/site evidence; settled paid entitlement remains mandatory and access is not enabled.
+
+- Add an opt-in, loopback-only staging example for a bounded native hosting read. No production provider route or managed access is enabled.
+
+- Add a private, single-authorized-site hosting read contract with bounded provider evidence and grant validation. No managed route or paid entitlement is enabled.
+
+- Strengthen static site publication and serving validation; dynamic customer publication remains outside this release.
+
+- Remove the obsolete local-only Free offer from the public homepage and pricing, use neutral account-creation wording, and verify only the three planned paid Cloud cards. Public signup and checkout remain gated.
+
 - Add a first-party Hosting plugin for read-only CLI capability discovery. Publication, managed site status and listing remain blocked until authoritative tenant authorization is connected; no hosting service is enabled by installation.
 
 - Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
