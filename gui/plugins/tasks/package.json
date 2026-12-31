@@ -1,6 +1,10 @@
 {
   "name": "bb-plugin-tasks",
   "version": "0.2.0",
+  "author": {
+    "name": "BB",
+    "url": "https://github.com/get-bb/bb"
+  },
   "description": "Plan and track work in bapX, delegate tasks to agent threads, and keep task context synced.",
   "private": true,
   "license": "Apache-2.0",

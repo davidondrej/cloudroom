@@ -3,6 +3,10 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "author": {
+    "name": "BB",
+    "url": "https://github.com/get-bb/bb"
+  },
   "description": "Preview and validate bapX themes across mock app screens, components, overlays, and WCAG contrast checks.",
   "engines": {
     "bb": ">=0.0"

@@ -3,6 +3,10 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "author": {
+    "name": "BB",
+    "url": "https://github.com/get-bb/bb"
+  },
   "description": "Edit text and code files directly inside bapX with Monaco.",
   "engines": {
     "bb": ">=0.0"
