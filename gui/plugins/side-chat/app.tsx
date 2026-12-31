@@ -104,8 +104,14 @@ function openSideChat(
   const existing = pendingOpens.get(key);
   if (existing) return existing;
 
-  let settled = false;
-  const run = (async () => {
+  const open = { timedOut: false, promise: undefined as Promise<void> | undefined };
+  const timeoutId = setTimeout(() => {
+    open.timedOut = true;
+    if (pendingOpens.get(key) === open.promise) pendingOpens.delete(key);
+    toast.error("Side chat creation timed out. Try again.");
+  }, 15000);
+
+  open.promise = (async () => {
     try {
       const threadId = await createSideChatThread(
         sourceThreadId,
@@ -114,18 +120,21 @@ function openSideChat(
         toast.error(`Failed to start side chat: ${formatError(error)}`);
         throw error;
       });
-      openPanel({
-        title: "Side chat",
-        params: { threadId, sourceThreadId, sourceMessageText: anchorText },
-      });
+      // A create that lands after the toast is late: the user may already have retried, so the panel stays closed.
+      if (!open.timedOut) {
+        openPanel({
+          title: "Side chat",
+          params: { threadId, sourceThreadId, sourceMessageText: anchorText },
+        });
+      }
     } finally {
-      settled = true;
-      pendingOpens.delete(key);
+      clearTimeout(timeoutId);
+      if (pendingOpens.get(key) === open.promise) pendingOpens.delete(key);
     }
   })();
 
-  if (!settled) pendingOpens.set(key, run);
-  return run;
+  pendingOpens.set(key, open.promise);
+  return open.promise;
 }
 
 function ReplyingTo({ text }: { text: string }) {

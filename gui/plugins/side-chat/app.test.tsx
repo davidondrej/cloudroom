@@ -285,6 +285,47 @@ describe("reply-in-side-chat message action", () => {
       },
     });
   });
+
+  it("times out a create that never lands and lets the user retry", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveLate: ((response: Response) => void) | undefined;
+      const fetchMock = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveLate = resolve;
+          }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const openPanel = vi.fn(() => true);
+
+      const late = app.threadPanelActions[0]!.run!({
+        threadId: "thr_timeout",
+        openPanel,
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(openPanel).not.toHaveBeenCalled();
+
+      // The timed-out open is dropped, so the same anchor can be opened again.
+      stubRpcFetch(() => ({ threadId: "thr_retry" }));
+      await app.threadPanelActions[0]!.run!({
+        threadId: "thr_timeout",
+        openPanel,
+      });
+      expect(openPanel).toHaveBeenCalledTimes(1);
+
+      // The late create lands after the toast: its panel stays closed.
+      resolveLate!({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { threadId: "thr_late" } }),
+      } as unknown as Response);
+      await late;
+      expect(openPanel).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("SideChatPanel", () => {
