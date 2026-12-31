@@ -4,6 +4,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 ## Unreleased
 
+- Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.
+
 - Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
 
 - Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.

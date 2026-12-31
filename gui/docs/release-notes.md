@@ -313,6 +313,8 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 
 ## Pending
 
+- **Billing settings.** Operators will be able to check Stripe Test account access and the Smart, Pro and Max monthly prices. Live checkout, webhook delivery and paid access remain unverified. Razorpay is planned as a separate customer-site plugin.
+
 - **Account navigation.** The landing page, Docs, MediaHub and sign-in link to the shared signup page. Signed-in members can open Account and Help from the header. Operators also have Admin there. Public email signup still requires verified transactional mail.
 
 - **Local project doctor.** The source CLI adds a read-only JSON diagnostic

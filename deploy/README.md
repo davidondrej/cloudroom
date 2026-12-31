@@ -246,3 +246,27 @@ bash deploy/app-sample/test.sh agency-app-sample:check "$sha"
 This is a local and PR CI fixture. The first-party Rust image and its release
 workflow remain independent of the sample. A public sample requires a
 separately reviewed deployment that meets the repository runtime policy.
+
+## Check the Stripe test environment
+
+In an isolated test deployment, mount an approved, owner-only JSON file read-only at
+`/run/secrets/bapx-stripe-test.json` for UID 10001. Keep the file outside the
+checkout and build context. The server reads it once at startup. Replace the file
+and restart the test service to rotate access. Revoke the old key in Stripe.
+Each restart clears the previous check. A missing or rejected file keeps the
+verification button disabled.
+
+Use the dedicated bapX sandbox. Set `account` to the expected Stripe account ID,
+`api_key` to a restricted Test key with read access to the account and prices,
+and `smart_price`, `pro_price`, `max_price` to three separate Stripe price IDs.
+Do not put live credentials or webhook signing secrets in this file.
+
+In the shared account window open Admin → Billing. Verify the test account and
+prices. The check reads the account and compares active, licensed, monthly INR
+prices against ₹500, ₹2,000 and ₹5,000 respectively. Requests are limited to
+one check per 30 seconds per process. Results are timestamps for the current
+process. A previous success does not establish current access after revocation.
+
+Checkout, webhook verification and subscription entitlements require separate
+acceptance in #198. Customer Razorpay credentials belong to a separate site
+integration. This check never creates a customer, subscription or payment.

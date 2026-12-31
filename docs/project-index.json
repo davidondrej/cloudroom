@@ -177,6 +177,7 @@
       "core/src/web/accounts.rs",
       "core/src/web/accounts_tests.rs",
       "core/src/web/admin.rs",
+      "core/src/web/admin/billing.rs",
       "core/src/web/admin/domains.rs",
       "core/src/web/admin_store.rs",
       "core/src/web/admin_tests.rs",

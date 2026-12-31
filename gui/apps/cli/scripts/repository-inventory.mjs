@@ -328,6 +328,7 @@ flowchart TD
     readiness["First-party /healthz · exact release SHA"]
     briefs["MediaHub brief intake · core/src/web/inquiry.rs"]
     adminApi["Admin sign-in and authenticated API · core/src/web/admin.rs"]
+    stripeTest["Stripe Test account and monthly prices · core/src/web/admin/billing.rs"]
     dnsRecords["Platform DNS records · core/src/web/admin/domains.rs"]
     accountApi["Apex signup, role checks and sign-in · core/src/web/accounts.rs"]
     staticPilot["Published assets · core/src/web/published.rs"]
@@ -342,6 +343,7 @@ flowchart TD
     webRuntime --> readiness
     webRuntime --> briefs
     webRuntime --> adminApi
+    adminApi -->|"Operator-only read and verify"| stripeTest
     adminApi -->|"Query configured recursive resolver"| dnsRecords
     webRuntime --> accountApi
     webRuntime --> staticPilot
@@ -446,7 +448,8 @@ function outputs() {
   requireSource("core/src/main.rs", ["return cloudroom::web::serve().await;",
     "cloudroom::serve(cloudroom::config::Config::from_env()?).await",
     "return cloudroom::business_sandbox::serve(policy.as_ref()).await;"]);
-  requireSource("core/src/web/admin.rs", ["mod domains;",
+  requireSource("core/src/web/admin.rs", ["mod domains;", "mod billing;",
+    '.route("/billing", get(billing::status).post(billing::verify))',
     '.route("/domains", get(domains::catalog))', '.route("/domains/{name}/{kind}", get(domains::lookup))']);
   requireSource("core/src/web/admin/domains.rs", ["TokioResolver::builder_tokio()", "resolver.lookup("]);
   requireSource(driver, ["gh run download", 'check_public "$sha"', "restore_pending"]);

@@ -124,6 +124,17 @@ try {
     throw new Error("Expected the web image OCI revision to match " + revision);
   }
   writeFileSync(join(stage, "proof"), proof, { mode: 0o600 });
+  // Optional, deliberately unreachable provider. This container has no network.
+  const billingMount = [];
+  if (process.env.BAPX_ADMIN_QA_OFFLINE_BILLING === "1") {
+    const fixture = join(stage, "billing");
+    writeFileSync(fixture, JSON.stringify({
+      account: "acct_fixture", api_key: ["rk", "test", "fixture"].join("_"),
+      smart_price: "price_a", pro_price: "price_b", max_price: "price_c",
+    }), { mode: 0o600 });
+    run("chown", ["10001:10001", fixture]);
+    billingMount.push("--mount", "type=bind,source=" + fixture + ",destination=/run/secrets/bapx-stripe-test.json,readonly");
+  }
   const passwordFile = join(stage, "operator");
   writeFileSync(passwordFile, randomBytes(24).toString("hex"), { mode: 0o600 });
   // The image runs as UID 10001. Docker mounts only this generated credential.
@@ -148,6 +159,7 @@ try {
     "--env", "BAPX_ADMIN_USERNAME=" + operator,
     "--env", "BAPX_ADMIN_PASSWORD_FILE=/run/secrets/staging-admin",
     "--mount", "type=bind,source=" + passwordFile + ",destination=/run/secrets/staging-admin,readonly",
+    ...billingMount,
     candidate.Id,
   ]);
   started = true;
