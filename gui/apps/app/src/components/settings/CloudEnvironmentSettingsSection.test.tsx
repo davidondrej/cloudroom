@@ -332,7 +332,7 @@ it("keeps legacy skill controls disabled when dev sync targets production", asyn
   const skillButton = await screen.findByRole("button", { name: "blocked-fixture-skill" }) as HTMLButtonElement;
   expect(skillButton.disabled).toBe(true);
   expect(screen.getByRole("switch", { name: "Select new local skills automatically" }).getAttribute("disabled")).not.toBeNull();
-  expect(screen.getByText(/Dev build: Cloudroom production sync is blocked/)).toBeTruthy();
+  expect(screen.getByText("Dev build: production cloud sync is blocked and these settings are read-only.")).toBeTruthy();
   fireEvent.click(skillButton);
   expect(mocks.cloudroom.setCloudSkills).not.toHaveBeenCalled();
 });
