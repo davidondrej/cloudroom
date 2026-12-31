@@ -13,6 +13,8 @@ Earlier local-only and free plan entries are historical; they do not describe th
 
 - Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
 
+- Guard automatic Core Git reads against programs configured by the checkout. Explicit commits still use the user's Git settings and hooks.
+
 - Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.
 
 - Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.

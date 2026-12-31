@@ -304,7 +304,7 @@ describe("SkillsOverview", () => {
     expect(markup).not.toContain("Provider: 1 selected");
     expect(markup).toContain("Sort");
     expect(markup).not.toContain('role="tab"');
-    expect(markup).toContain("Cloudroom Official");
+    expect(markup).toContain("Bundled with bapX");
     expect(markup).toContain("New skill");
     expect(markup).not.toContain('aria-label="Open zz-official-skill"');
   });
@@ -352,7 +352,7 @@ describe("SkillsOverview", () => {
     fireEvent.pointerDown(typeTrigger);
     expect(screen.getByText("Type")).toBeTruthy();
     expect(screen.queryByRole("menuitemcheckbox", { name: "All" })).toBeNull();
-    for (const name of ["Cloudroom Official", "Included in plugin", "User"]) {
+    for (const name of ["Bundled with bapX", "Included in plugin", "User"]) {
       expect(
         screen
           .getByRole("menuitemcheckbox", { name })
@@ -366,7 +366,7 @@ describe("SkillsOverview", () => {
     expect(await screen.findByText("automations")).toBeTruthy();
     expect(
       screen.getByLabelText(
-        "automations is included with Automations (Cloudroom plugin)",
+        "automations is included with Automations (bapX plugin)",
       ).textContent,
     ).toBe("Included");
     expect(screen.queryByText("official-skill")).toBeNull();
@@ -482,7 +482,7 @@ describe("SkillsOverview", () => {
     expect(onSelectSkill).toHaveBeenLastCalledWith(codexCopy);
   });
 
-  it("toggles Cloudroom Official independently from Included in plugin", async () => {
+  it("toggles Bundled with bapX independently from Included in plugin", async () => {
     renderDom(
       <SkillsOverview
         providerRoster={NO_PROVIDER_ROSTER}
@@ -517,7 +517,7 @@ describe("SkillsOverview", () => {
     expect(screen.queryByText("official-skill")).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+      screen.getByRole("menuitemcheckbox", { name: "Bundled with bapX" }),
     );
     expect(await screen.findByText("official-skill")).toBeTruthy();
     expect(screen.getByText("automations")).toBeTruthy();
@@ -526,7 +526,7 @@ describe("SkillsOverview", () => {
       screen.getByRole("menuitemcheckbox", { name: "Included in plugin" }),
     );
     fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+      screen.getByRole("menuitemcheckbox", { name: "Bundled with bapX" }),
     );
     expect(await screen.findByText("official-skill")).toBeTruthy();
     expect(screen.getByText("automations")).toBeTruthy();
@@ -688,7 +688,7 @@ describe("SkillsOverview", () => {
     ).not.toBeNull();
     expect(
       screen
-        .getByRole("menuitemcheckbox", { name: "Cloudroom" })
+        .getByRole("menuitemcheckbox", { name: "bapX" })
         .getAttribute("aria-disabled"),
     ).toBe("true");
   });
@@ -723,12 +723,12 @@ describe("SkillsOverview", () => {
     expect(screen.getByText("Provider")).toBeTruthy();
     expect(
       screen
-        .getByRole("menuitemcheckbox", { name: "Cloudroom" })
+        .getByRole("menuitemcheckbox", { name: "bapX" })
         .querySelector("img"),
     ).not.toBeNull();
   });
 
-  it("shows provider skills by default with the Cloudroom filter off", async () => {
+  it("shows provider skills by default with the bapX filter off", async () => {
     renderDom(
       <SkillsOverview
         providerRoster={NO_PROVIDER_ROSTER}
@@ -750,7 +750,7 @@ describe("SkillsOverview", () => {
 
     fireEvent.pointerDown(screen.getByRole("button", { name: /^Filters/ }));
     const roomFilter = screen.getByRole("menuitemcheckbox", {
-      name: "Cloudroom",
+      name: "bapX",
     });
     expect(roomFilter.getAttribute("aria-checked")).toBe("false");
   });
@@ -1533,7 +1533,7 @@ describe("RegistrySkillDetailView reference creation", () => {
 });
 
 describe("SkillDetailDialogView", () => {
-  it("presents a built-in skill as Cloudroom Official without an actions menu", async () => {
+  it("presents a built-in skill as Bundled with bapX without an actions menu", async () => {
     const skill = makeSkill({
       name: "bb-cli",
       provider: null,
@@ -1542,12 +1542,12 @@ describe("SkillDetailDialogView", () => {
     });
     renderSkillDetailDialog(skill);
 
-    const official = screen.getByLabelText("bb-cli is Cloudroom Official");
-    expect(official.textContent).toBe("Cloudroom Official");
+    const official = screen.getByLabelText("bb-cli is Bundled with bapX");
+    expect(official.textContent).toBe("Bundled with bapX");
     expect(screen.queryByRole("button", { name: "bb-cli actions" })).toBeNull();
     fireEvent.pointerMove(official);
     expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Ships with Cloudroom",
+      "Ships with bapX",
     );
   });
 
@@ -1573,7 +1573,7 @@ describe("SkillDetailDialogView", () => {
         manageable: false,
       }),
       accessibleLabel:
-        "plugin-notes is included with Skill catalog fixture (Cloudroom plugin)",
+        "plugin-notes is included with Skill catalog fixture (bapX plugin)",
       tooltipName: "Skill catalog fixture plugin.",
       providerIcon: "bb",
     },
@@ -1642,7 +1642,7 @@ describe("SkillDetailDialogView", () => {
     });
     expect(screen.getByText("~/.bb/skills/bb-skill")).toBeTruthy();
     expect(
-      screen.queryByText("Cloudroom Official", { exact: true }),
+      screen.queryByText("Bundled with bapX", { exact: true }),
     ).toBeNull();
     expect(screen.queryByText("Included", { exact: true })).toBeNull();
     expect(screen.queryByText("Imported", { exact: true })).toBeNull();

@@ -481,7 +481,7 @@ describe("published marketplace schema parity", () => {
     const manifest = {
       ...manifestV2With({ source: { bundled: { plugin: "docs" } } }),
       name: "bb-official",
-      displayName: "Cloudroom Official",
+      displayName: "Bundled with bapX",
     };
 
     expect(validate(manifest)).toBe(false);

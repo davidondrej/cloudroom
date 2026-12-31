@@ -481,25 +481,27 @@ function openBackgroundTask(session: Session, providerTurnId: string): void {
   logProcessStep(`bg_task/open:${process.pid}:${session.threadId}`);
 }
 
-function settleBackgroundTasks(session: Session): void {
+/** `updateOnly`: only the terminal update, like Claude's `task_updated` before its `task_notification`. */
+function settleBackgroundTasks(session: Session, updateOnly = false): void {
   const open = openBackgroundTasks.get(session.threadId) ?? [];
-  openBackgroundTasks.delete(session.threadId);
+  if (!updateOnly) openBackgroundTasks.delete(session.threadId);
   emitDeltas(
     session.threadId,
-    open.map((task) => ({
-      kind: "item.close",
-      key: { providerItemId: task.providerItemId },
-      status: "completed",
-      item: {
-        type: "backgroundTask",
+    open.map((task): ThreadDelta => {
+      const key = { providerItemId: task.providerItemId };
+      const item = {
+        type: "backgroundTask" as const,
         familyId: task.familyId,
-        taskType: "workflow",
+        taskType: "workflow" as const,
         description: "scripted background task",
-        status: "completed",
-        taskStatus: "completed",
+        status: "completed" as const,
+        taskStatus: "completed" as const,
         skipTranscript: false,
-      },
-    })),
+      };
+      return updateOnly
+        ? { kind: "item.progress", key, snapshot: item }
+        : { kind: "item.close", key, status: "completed", item };
+    }),
   );
 }
 
@@ -581,6 +583,12 @@ function beginTurn(args: {
   if (plan.settleBackgroundTasks) {
     settleBackgroundTasks(session);
   }
+  // The job ends on its own later, after its turn has finished.
+  const settleIn = /(?:^|\s)bg_task_done_in:(\d+)(?:\s|$)/u.exec(
+    promptText(args.input),
+  );
+  if (settleIn)
+    setTimeout(() => settleBackgroundTasks(session, true), Number(settleIn[1]));
 
   if (plan.holdTurn) {
     emitRecoveryHint(session.threadId, plan.recoverKind);

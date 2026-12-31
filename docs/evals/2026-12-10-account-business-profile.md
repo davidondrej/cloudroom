@@ -73,3 +73,17 @@ response completes, then invalidation. The exact updated Node 24 profile
 suite passed 22/22; new real Chrome and Core checks remain required. Reconciled
 the separate paid-only documentation merge with current main; no launch
 dates, entitlement, account signup gate or production data changed.
+
+The review-corrected exact source `5df97f2e866872a826d3c7c0d6fcc83e177cf613`
+subsequently passed [Core](https://github.com/getwinharris/agency/actions/runs/53005099273),
+[App](https://github.com/getwinharris/agency/actions/runs/53005099360),
+[Public web/sample](https://github.com/getwinharris/agency/actions/runs/53005099496)
+and [Source inventory](https://github.com/getwinharris/agency/actions/runs/53005099279).
+The actual [Chrome test](https://github.com/getwinharris/agency/actions/runs/53005099496/job/164120680104)
+served tested merge revision `a474c140106d70e1036c62cb970ba5c7e9ce66fe`
+from image `sha256:d9104abd88ba0179dd3c81fc36e53fe8d817ba1d23b7d155417dc536d1d2829e`.
+Both desktop and phone passed the padded submission, control-character error,
+genuine stale revision/draft/recovery and held replacement identity checks.
+All 18 review threads were resolved against verified findings; no production
+release was claimed. The PR is now reconciled with the separate upstream and
+paid-only work in main; rerun the exact integrated candidate before merge.

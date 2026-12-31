@@ -526,23 +526,39 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (!Object.keys(variables).length) throw new ApiError(404, "mac_variables_missing", `Those variables are no longer set in your shell on this ${COMPUTER}.`);
     return context.json(await environment({ action: "set", variables }, revision));
   });
-  // Skills from this Mac that every new cloud thread gets. A change saves at once; the upload runs in the background.
+  // Device-local skill selections for the verified Cloudroom settings; remote copying is paused.
   const skillList = async () => {
     const choice = await cloudSkills(deps);
     const inCloud = skillInCloud(choice);
     const skills = (await macSkills()).map(({ name, description }) => ({ name, description, cloud: inCloud(name) }));
-    const { sandboxes } = cloudroom(deps);
-    return { auto: choice.auto, skills, issue: sandboxes.configIssue, leftOut: sandboxes.configLeftOut, copiedAt: await sandboxes.configCopiedAt() };
+    const service = cloudroom(deps);
+    const { sandboxes } = service;
+    const [copy, devBlocked] = await Promise.all([sandboxes.skillsCopyStatus(), service.devProdSyncBlocked()]);
+    return { auto: choice.auto, skills, ...copy, localOnly: true as const, devBlocked };
   };
   let skillChange = Promise.resolve();
   app.get("/api/v1/cloudroom/account/skills", async (context) => context.json(await skillList()));
   app.post("/api/v1/cloudroom/account/skills", async (context) => {
-    const input = z.union([
-      z.object({ names: z.array(z.string().min(1)).min(1).max(1000), cloud: z.boolean() }).strict(),
-      z.object({ auto: z.boolean() }).strict(),
-    ]).parse(await context.req.json());
-    // One change at a time, so quick clicks never overwrite each other.
+    const { sandboxes } = cloudroom(deps);
+    const accountChanged = () => new ApiError(409, "cloud_skills_account_changed", "Verify your linked cloud account and try again.");
+    const bound = await sandboxes.bindSkillsCopyAccount().catch((error: unknown) => {
+      if (error instanceof CloudroomError && error.code === "cloud_skills_dev_blocked") {
+        throw new ApiError(409, error.code, error.message);
+      }
+      throw accountChanged();
+    });
+    const parsed = z.union([
+      z.object({ names: z.array(z.string().min(1)).min(1).max(1000), cloud: z.boolean(), localOnly: z.literal(true).optional() }).strict(),
+      z.object({ auto: z.boolean(), localOnly: z.literal(true).optional() }).strict(),
+    ]).safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_request", "Choose skills or set the automatic selection option.");
+    const input = parsed.data;
+    const current = () => sandboxes.checkSkillsCopyAccount(bound).then(() => {
+      if (bound.signal.aborted) throw accountChanged();
+    }, () => { throw accountChanged(); });
+    // Quick clicks serialize. Only a device-local preference is saved; it cannot schedule a cloud copy.
     const change = skillChange.then(async () => {
+      await current();
       const choice = await cloudSkills(deps);
       if ("auto" in input) {
         // Skills already on this Mac keep their place; only skills added later follow the new setting.
@@ -550,13 +566,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
         for (const { name } of await macSkills()) choice.chosen[name] = inCloud(name);
         choice.auto = input.auto;
       } else for (const name of input.names) choice.chosen[name] = input.cloud;
+      await current();
       await setCloudSkills(deps, choice);
+      await current();
       if ("cloud" in input && input.cloud) void noteSkillDone(deps).catch(() => {});
-      void cloudroom(deps).sandboxes.copyMacConfig(skillInCloud(choice), true).catch((error: unknown) => deps.logger.warn({ error }, "Skills could not be copied to cloud sandboxes"));
     });
     skillChange = change.catch(() => {});
     await change;
-    return context.json(await skillList());
+    const list = await skillList();
+    await current();
+    return context.json(list);
   });
   // CLIs on this Mac that Cloudroom knows how to install in a sandbox. The app adds them to the setup script.
   app.get("/api/v1/cloudroom/account/clis", (context) => context.json({ clis: macClis() }));

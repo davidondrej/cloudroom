@@ -22,6 +22,7 @@ export interface PluginListRow {
   pluginId: string;
   title: string;
   description: string;
+  searchText: string;
   installed: boolean;
   entry: PluginCatalogSearchEntry | null;
   plugin: PluginListItem | null;
@@ -40,38 +41,58 @@ export function catalogEntryKey(entry: PluginCatalogSearchEntry): string {
   return `${entry.marketplace}/${entry.entryId}`;
 }
 
-function installedPluginForEntry(
-  entry: PluginCatalogSearchEntry,
-  plugins: readonly PluginListItem[],
-): PluginListItem | null {
-  if (!entry.installed) return null;
-  return (
-    plugins.find(
-      (plugin) =>
-        plugin.id === entry.pluginId &&
-        plugin.catalogEntryId === entry.entryId &&
-        plugin.catalogMarketplaceName === entry.marketplace,
-    ) ??
-    plugins.find((plugin) => plugin.id === entry.pluginId) ??
-    null
-  );
+function buildSearchText(
+  parts: readonly (string | null | undefined)[],
+): string {
+  return parts.filter(Boolean).join(" ").toLowerCase();
 }
 
 export function pluginListRows(
   entries: readonly PluginCatalogSearchEntry[],
   plugins: readonly PluginListItem[],
 ): PluginListRow[] {
+  const pluginsByCatalogKey = new Map<string, PluginListItem>();
+  const pluginsById = new Map<string, PluginListItem>();
+  for (const plugin of plugins) {
+    if (!pluginsById.has(plugin.id)) pluginsById.set(plugin.id, plugin);
+    if (
+      plugin.catalogMarketplaceName !== null &&
+      plugin.catalogEntryId !== null
+    ) {
+      const catalogKey = `${plugin.catalogMarketplaceName}/${plugin.catalogEntryId}/${plugin.id}`;
+      if (!pluginsByCatalogKey.has(catalogKey)) {
+        pluginsByCatalogKey.set(catalogKey, plugin);
+      }
+    }
+  }
   const matchedPluginIds = new Set<string>();
   const rows: PluginListRow[] = [];
   for (const entry of entries) {
     if (!entry.compatible) continue;
-    const plugin = installedPluginForEntry(entry, plugins);
+    const plugin = entry.installed
+      ? (pluginsByCatalogKey.get(
+          `${entry.marketplace}/${entry.entryId}/${entry.pluginId}`,
+        ) ??
+        pluginsById.get(entry.pluginId) ??
+        null)
+      : null;
     if (plugin !== null) matchedPluginIds.add(plugin.id);
     rows.push({
       key: catalogEntryKey(entry),
       pluginId: entry.pluginId,
       title: entry.displayName,
       description: entry.description,
+      searchText: buildSearchText([
+        entry.displayName,
+        entry.description,
+        entry.pluginId,
+        entry.entryId,
+        entry.category,
+        entry.author?.name,
+        entry.publisherLabel,
+        entry.marketplaceDisplayName,
+        ...(entry.tags ?? []),
+      ]),
       installed: entry.installed,
       entry,
       plugin,
@@ -83,11 +104,19 @@ export function pluginListRows(
       (left.name ?? left.id).localeCompare(right.name ?? right.id),
     );
   for (const plugin of notInCatalog) {
+    const title = plugin.name ?? plugin.id;
+    const description = plugin.description ?? "";
     rows.push({
       key: `installed/${plugin.id}`,
       pluginId: plugin.id,
-      title: plugin.name ?? plugin.id,
-      description: plugin.description ?? "",
+      title,
+      description,
+      searchText: buildSearchText([
+        title,
+        description,
+        plugin.id,
+        plugin.publisherLabel,
+      ]),
       installed: true,
       entry: null,
       plugin,
@@ -100,13 +129,17 @@ export function pluginRowHasUpdate(row: PluginListRow): boolean {
   return row.plugin?.updateState.availableVersion != null;
 }
 
+export function isAlwaysEnabledRow(row: PluginListRow): boolean {
+  return row.plugin?.alwaysEnabled === true;
+}
+
 export function filterPluginRows(
   rows: readonly PluginListRow[],
   filter: PluginListFilter,
   query: string,
-  catalogMatches: ReadonlySet<string> | null = null,
 ): PluginListRow[] {
-  const needle = query.trim().toLowerCase();
+  const trimmed = query.trim().toLowerCase();
+  const tokens = trimmed === "" ? [] : trimmed.split(/\s+/u);
   return rows.filter((row) => {
     if (filter === "installed" && !row.installed) return false;
     if (filter === "updates" && !pluginRowHasUpdate(row)) return false;
@@ -116,20 +149,28 @@ export function filterPluginRows(
     ) {
       return false;
     }
-    if (needle === "") return true;
-    if (row.entry !== null && catalogMatches?.has(row.key)) return true;
-    return [
-      row.title,
-      row.description,
-      row.pluginId,
-      row.entry?.category ?? "",
-      row.entry?.author?.name ?? "",
-      row.entry?.publisherLabel ?? row.plugin?.publisherLabel ?? "",
-    ]
-      .join(" ")
-      .toLowerCase()
-      .includes(needle);
+    if (tokens.length === 0) return true;
+    return tokens.every((token) => row.searchText.includes(token));
   });
+}
+
+export function slicePluginGroups(
+  groups: readonly PluginListGroup[],
+  limit: number,
+): PluginListGroup[] {
+  const sliced: PluginListGroup[] = [];
+  let remaining = limit;
+  for (const group of groups) {
+    if (remaining <= 0) break;
+    if (group.rows.length <= remaining) {
+      sliced.push(group);
+      remaining -= group.rows.length;
+    } else {
+      sliced.push({ ...group, rows: group.rows.slice(0, remaining) });
+      remaining = 0;
+    }
+  }
+  return sliced;
 }
 
 function rowGroup(row: PluginListRow): Omit<PluginListGroup, "rows"> {

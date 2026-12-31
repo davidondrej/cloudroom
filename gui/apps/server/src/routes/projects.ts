@@ -1,7 +1,12 @@
 import path from "node:path";
 import {
+  DIRECTOR_PLUGIN_ID,
+  isMentionableHiddenThread,
+} from "@cloudroom/domain";
+import {
   countProjectSources,
   findOrCreateProjectByLocalPathSource,
+  getInstalledPlugin,
   getPersonalProject,
   getProject,
   getProjectExecutionDefaults,
@@ -13,6 +18,7 @@ import {
   listPublicProjects,
   listProjectSourcesByProjectIds,
   listThreadSections,
+  listThreadsWithPendingInteractionState,
   listThreadsWithPendingInteractionStateForProjects,
   moveCheckoutEnvironments,
   reorderProject,
@@ -89,6 +95,7 @@ import {
   requestProjectDeletionAdvance,
 } from "../services/projects/project-deletion.js";
 import { projectRemote } from "../services/cloudroom/project-copy.js";
+import { deleteProjectFromCloud, syncProjectToCloud } from "../services/cloudroom/project-sync.js";
 import { stopSharingDeleted } from "../services/cloudroom/shares.js";
 import { resolveDefaultWorktreeBaseBranch } from "../services/projects/worktree-base-branch.js";
 import {
@@ -106,7 +113,11 @@ import {
 } from "./branch-list-query.js";
 import { parseFileListLimit } from "./file-list-query.js";
 import { parseSafeRelativeRoutePath } from "./relative-route-path.js";
-import { resolveSkillCatalog } from "../services/skills/skill-catalog.js";
+import {
+  getCommandCatalogRevision,
+  invalidateCommandCatalog,
+  resolveSkillCatalog,
+} from "../services/skills/skill-catalog.js";
 import { resolveWorkspaceProjectSkills } from "../services/skills/workspace-skills.js";
 import { resolveSharedSkills } from "../services/skills/shared-skills.js";
 import {
@@ -317,6 +328,17 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
       "Personal project response was not built",
     );
   }
+  const mentionableHiddenThreads =
+    getInstalledPlugin(deps.db, DIRECTOR_PLUGIN_ID)?.enabled === false
+      ? []
+      : toThreadListEntryResponses(deps, {
+          threads: listThreadsWithPendingInteractionState(deps.db, {
+            archived: false,
+            hasParent: false,
+            includeHidden: true,
+            originPluginId: DIRECTOR_PLUGIN_ID,
+          }).filter(isMentionableHiddenThread),
+        });
   return {
     sections: listThreadSections(deps.db),
     projects: buildProjectsWithThreadsResponseFromRows(
@@ -324,6 +346,7 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
       listPublicProjects(deps.db),
     ),
     personalProject: personalProjectResponse,
+    mentionableHiddenThreads,
   };
 }
 
@@ -415,6 +438,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     const existingProject = getPublicProjectByLocalPathSource(deps.db, source);
     if (existingProject) {
       setProjectHidden(deps.db, deps.hub, existingProject.id, false);
+      syncProjectToCloud(deps, existingProject.id);
       return context.json(
         buildProjectResponses(deps, existingProject.id)[0],
         201,
@@ -429,6 +453,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       },
     );
     await fillProjectGitRemote(deps, project, source);
+    syncProjectToCloud(deps, project.id);
     return context.json(buildProjectResponses(deps, project.id)[0], 201);
   });
 
@@ -473,6 +498,8 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     if (payload.name !== undefined) {
       updateProject(deps.db, deps.hub, projectId, { name: payload.name });
     }
+    if (payload.hidden === true) deleteProjectFromCloud(deps, projectId);
+    else syncProjectToCloud(deps, projectId);
     return context.json(buildProjectResponses(deps, projectId)[0]);
   });
 
@@ -504,6 +531,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       );
     }
     beginProjectDeletion(deps, { projectId: id });
+    deleteProjectFromCloud(deps, id);
     void stopSharingDeleted(deps);
     requestProjectDeletionAdvance(deps, { projectId: id });
     return context.json({ ok: true });
@@ -545,6 +573,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
               payload,
             ),
           });
+    syncProjectToCloud(deps, projectId);
     return context.json(source, 201);
   });
 
@@ -613,6 +642,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       const saved = getProject(deps.db, projectId);
       if (saved?.gitRemoteUrl) await projectRemote(deps, saved, source.path).catch(() => null);
     }
+    syncProjectToCloud(deps, projectId);
     return context.json(source);
   });
 
@@ -738,6 +768,18 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     return context.json({ paths: result.paths, truncated: result.truncated });
   });
 
+  const COMMAND_CATALOG_CACHE_TTL_MS = 20_000;
+  const COMMAND_CATALOG_CACHE_MAX_ENTRIES = 32;
+  type DiscoveredCommandCatalog = {
+    commands: Parameters<typeof buildCommandListResponse>[0]["commands"];
+    skillCatalog: ReturnType<typeof resolveSkillCatalog>;
+  };
+  const commandCatalogCache = new Map<
+    string,
+    { expiresAt: number; promise: Promise<DiscoveredCommandCatalog> }
+  >();
+  let cachedCatalogRevision = getCommandCatalogRevision();
+
   get(routes.commands, async (context, query) => {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
@@ -747,42 +789,94 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       return context.json({ commands: [] });
     }
 
+    const catalogRevision = getCommandCatalogRevision();
+    if (catalogRevision !== cachedCatalogRevision) {
+      commandCatalogCache.clear();
+      cachedCatalogRevision = catalogRevision;
+    }
+
     const workspace = resolveProjectCommandWorkspace(deps, {
       projectId,
       environmentId: query.environmentId,
       hostId: query.hostId,
     });
-    const listProviderCommands = async () => {
-      if (!providerHasNativeRootSurface(registration)) {
-        return { commands: [] };
-      }
-      return scanProviderNativeRoots(deps, {
-        type: "host.list_commands",
-        registration,
-        hostId: workspace.hostId,
-        cwd: workspace.cwd,
-      });
-    };
-    const [result, projectSkillSources, sharedSkills] = await Promise.all([
-      listProviderCommands(),
-      workspace.cwd === null
-        ? Promise.resolve([])
-        : resolveWorkspaceProjectSkills(deps, {
-            hostId: workspace.hostId,
-            workspacePath: workspace.cwd,
-          }),
-      resolveSharedSkills(deps, {
-        hostId: workspace.hostId,
-        cwd: workspace.cwd,
-      }),
+    const cacheKey = JSON.stringify([
+      projectId,
+      query.provider,
+      workspace.hostId,
+      workspace.cwd ?? "",
+      deps.providerRegistry.getRegistrationRevision(),
+      catalogRevision,
     ]);
-    const skillCatalog = resolveSkillCatalog(deps, {
-      projectSkillSources,
-      sharedSkillSources: sharedSkills.runtimeSources,
-    });
+    const now = Date.now();
+    const cached = commandCatalogCache.get(cacheKey);
+    let catalogPromise: Promise<DiscoveredCommandCatalog>;
+    if (cached !== undefined && cached.expiresAt > now) {
+      catalogPromise = cached.promise;
+    } else {
+      const loadCatalog = async (): Promise<DiscoveredCommandCatalog> => {
+        const listProviderCommands = async () => {
+          if (!providerHasNativeRootSurface(registration)) {
+            return { commands: [] };
+          }
+          return scanProviderNativeRoots(deps, {
+            type: "host.list_commands",
+            registration,
+            hostId: workspace.hostId,
+            cwd: workspace.cwd,
+          });
+        };
+        const [result, projectSkillSources, sharedSkills] = await Promise.all([
+          listProviderCommands(),
+          workspace.cwd === null
+            ? Promise.resolve([])
+            : resolveWorkspaceProjectSkills(deps, {
+                hostId: workspace.hostId,
+                workspacePath: workspace.cwd,
+              }),
+          resolveSharedSkills(deps, {
+            hostId: workspace.hostId,
+            cwd: workspace.cwd,
+          }),
+        ]);
+        const skillCatalog = resolveSkillCatalog(deps, {
+          projectSkillSources,
+          sharedSkillSources: sharedSkills.runtimeSources,
+          includeTreeHash: false,
+        });
+        return { commands: result.commands, skillCatalog };
+      };
+      catalogPromise = loadCatalog();
+      const entry = {
+        expiresAt: now + COMMAND_CATALOG_CACHE_TTL_MS,
+        promise: catalogPromise,
+      };
+      if (
+        commandCatalogCache.size >= COMMAND_CATALOG_CACHE_MAX_ENTRIES &&
+        !commandCatalogCache.has(cacheKey)
+      ) {
+        const oldestKey = commandCatalogCache.keys().next().value;
+        if (oldestKey !== undefined) commandCatalogCache.delete(oldestKey);
+      }
+      commandCatalogCache.set(cacheKey, entry);
+      void catalogPromise.then(
+        () => {
+          if (commandCatalogCache.get(cacheKey) === entry) {
+            entry.expiresAt = Date.now() + COMMAND_CATALOG_CACHE_TTL_MS;
+          }
+        },
+        () => {
+          if (commandCatalogCache.get(cacheKey) === entry) {
+            commandCatalogCache.delete(cacheKey);
+          }
+        },
+      );
+    }
+
+    const { commands, skillCatalog } = await catalogPromise;
     return context.json(
       buildCommandListResponse({
-        commands: result.commands,
+        commands,
         commandUsage: listCommandUsage(deps),
         includeBuiltinCompact: deps.providerRegistry.supportsManualCompaction(
           query.provider,
@@ -829,6 +923,8 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       skillId: payload.skillId,
       workspace,
     });
+    invalidateCommandCatalog();
+    commandCatalogCache.clear();
     return context.json({ deletedPath });
   });
 
@@ -869,6 +965,8 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       revision: payload.revision,
       workspace,
     });
+    invalidateCommandCatalog();
+    commandCatalogCache.clear();
     return context.json(result);
   });
 

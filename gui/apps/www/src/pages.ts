@@ -175,7 +175,7 @@ export function publicPages() {
 </html>`,
     "pricing/index.html": page({
       title: "bapX pricing",
-      description: "Free solo local use and storage-based pricing for bapX cloud.",
+      description: "Storage-based pricing for planned bapX Cloud hosting.",
       canonical: `${website}/pricing/`,
       landing: true,
       body: `<link rel="stylesheet" href="/brand/downloads.css">
@@ -185,12 +185,6 @@ export function publicPages() {
     <p>Compare monthly Cloud plans for hosting, workspace storage and business email. Public launch is planned for 5 February 2027 (IST). Allowances are proposed and checkout is closed.</p>
   </header>
   <section class="download-grid" aria-label="bapX plans">
-    <article class="download-card">
-      <h2>Free</h2>
-      <p><strong>₹0</strong> · Solo, local only</p>
-      <p>Run your own CLIs and use your own APIs on your device. No team workspace or bapX cloud storage.</p>
-      <p>No hosted mailboxes, websites, or cloud agents. Free also excludes cloud automations and the Android app.</p>
-    </article>
     <article class="download-card">
       <h2>Smart</h2>
       <p class="download-pending"><span aria-hidden="true"></span>Coming soon</p>
@@ -212,13 +206,13 @@ export function publicPages() {
   </section>
   <section class="download-next download-card">
     <div><h2>Workspace storage and add-ons</h2><p>Your shared workspace holds project and website files, media uploads, and saved exports. Rendering charges, where applicable, are separate.</p><p>Additional shared workspace storage costs ₹100/month per GB. Each additional mailbox costs ₹100/month and has its own login and separate 1 GB of mail storage.</p>
-    <p>Paid checkout is not open yet. Hosted-site email is planned for eligible sites on verified domains and is separate from account verification email. No free cloud tier or trial.</p></div>
+    <p>Paid checkout is not open yet. Hosted-site email is planned for eligible sites on verified domains and is separate from account verification email. There is no free bapX hosting plan or trial.</p></div>
   </section>
   <section class="download-next download-card">
     <div><h2>Custom Enterprise</h2><p>Discuss a dedicated VM or deployment on your own server.</p></div>
     <div class="download-next-links"><a href="mailto:${contact}?subject=bapX%20Enterprise%20inquiry">Contact sales</a></div>
   </section>
-  <p>Third-party model providers may charge separately. <a href="https://docs.bapx.in/release-notes/#pending">Check release and signup status</a>.</p>
+  <p>Use your own supported agent plan or API key. Third-party model providers may charge separately. <a href="https://docs.bapx.in/release-notes/#pending">Check release and signup status</a>.</p>
   <div class="download-next-links"><a href="${webApp}">Open your web account</a></div>
 </main>`,
     }),
