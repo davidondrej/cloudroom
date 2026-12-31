@@ -1,3 +1,6 @@
+#[path = "business_profile.rs"]
+mod business_profile;
+
 // The sender and route are intentionally not configured in the public portal.
 #[allow(
     dead_code,
@@ -55,6 +58,7 @@ pub(super) struct Accounts {
     sessions: Mutex<BTreeMap<String, Session>>,
     attempts: Mutex<Attempts>,
     workers: Arc<Semaphore>,
+    profile_io: Arc<business_profile::ProfileIo>,
 }
 
 struct Attempts {
@@ -64,6 +68,23 @@ struct Attempts {
 }
 
 impl Attempts {
+    fn check(&mut self, identifier: &str) -> Result<(), Failure> {
+        let now = Instant::now();
+        if now.duration_since(self.start) >= ATTEMPT_WINDOW {
+            *self = Attempts::new(now);
+        }
+        if self.total >= MAX_ATTEMPTS {
+            return Err(LIMITED);
+        }
+        let count = self.by_identifier.entry(identifier.to_owned()).or_default();
+        if *count >= MAX_ATTEMPTS_PER_IDENTIFIER {
+            return Err(LIMITED);
+        }
+        *count += 1;
+        self.total += 1;
+        Ok(())
+    }
+
     fn new(now: Instant) -> Self {
         Self {
             start: now,
@@ -211,6 +232,7 @@ impl Accounts {
             sessions: Mutex::new(BTreeMap::new()),
             attempts: Mutex::new(Attempts::new(Instant::now())),
             workers: Arc::new(Semaphore::new(2)),
+            profile_io: Arc::new(business_profile::ProfileIo::new()),
         };
         accounts.read()?;
         Ok(accounts)
@@ -266,24 +288,10 @@ impl Accounts {
     }
 
     fn check_attempt(&self, identifier: &str) -> Result<(), Failure> {
-        let now = Instant::now();
-        let mut attempts = self.attempts.lock().map_err(|_| UNAVAILABLE)?;
-        if now.duration_since(attempts.start) >= ATTEMPT_WINDOW {
-            *attempts = Attempts::new(now);
-        }
-        if attempts.total >= MAX_ATTEMPTS {
-            return Err(LIMITED);
-        }
-        let count = attempts
-            .by_identifier
-            .entry(identifier.to_owned())
-            .or_default();
-        if *count >= MAX_ATTEMPTS_PER_IDENTIFIER {
-            return Err(LIMITED);
-        }
-        *count += 1;
-        attempts.total += 1;
-        Ok(())
+        self.attempts
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .check(identifier)
     }
 
     fn issue(&self, principal: Principal) -> Result<Response, Failure> {
@@ -449,6 +457,10 @@ fn signup_routes(signup: Option<Arc<signup_service::Signup>>) -> Router<Arc<Site
             }),
         )
         .route("/session", get(session))
+        .route(
+            "/business-profile",
+            get(business_profile::get).post(business_profile::save),
+        )
         .route("/sign-out", post(sign_out))
         .route("/invitations", post(invitation))
         .route("/account-overview", get(account_overview));

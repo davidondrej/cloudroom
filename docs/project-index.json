@@ -189,6 +189,7 @@
       "core/src/web/admin/domains.rs",
       "core/src/web/admin_store.rs",
       "core/src/web/admin_tests.rs",
+      "core/src/web/business_profile.rs",
       "core/src/web/inquiry.rs",
       "core/src/web/published.rs",
       "core/src/web/signup_service.rs",

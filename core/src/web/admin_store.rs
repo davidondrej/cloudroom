@@ -46,7 +46,7 @@ fn valid_id(id: &str) -> bool {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let metadata = path.symlink_metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
         return Err(io::Error::new(
