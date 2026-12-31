@@ -22,6 +22,7 @@ export type MediaHubClient = {
   logo: string;
   logoAlt: string;
   links: readonly MediaHubClientLink[];
+  productDetails?: readonly { title: string; description: string }[];
   social?: {
     narrative: string;
     examples: readonly MediaHubSocialExample[];
@@ -29,6 +30,47 @@ export type MediaHubClient = {
 };
 
 export const mediahubClients = [
+  {
+    slug: "dr-guhan-ramasamy",
+    name: "Dr. Guhan Ramasamy · Saaga Surgical Centre",
+    category: "Surgical practice + patient education",
+    summary: "A practice website, CMS and CRM for Saaga, with patient guides, consultation enquiries, and separate agents for visitor support and the practice team.",
+    narrative: "A place for patients to understand the practice and prepare for a consultation.",
+    challenge: "Give visitors a clear path from reading about a condition to preparing for a visit and contacting Saaga Surgical Centre in Coimbatore.",
+    shipped: [
+      "Practice and team pages, service guides, patient FAQs, and visit preparation",
+      "Consultation enquiries, confirmation emails, and an admin inbox for follow-up",
+      "An article library and direct links to Saaga’s Instagram, Facebook and YouTube profiles",
+      "Separate visitor Support and admin-only Enterprise agents",
+    ],
+    operating: "Saaga runs its own service-focused bapXcms installation on server-rendered PHP. The team can maintain practice information, follow up on enquiries and review article drafts from the same administration.",
+    logo: "/mediahub/saaga-surgical-centre.png",
+    logoAlt: "Saaga Surgical Centre logo",
+    links: [
+      { label: "Live website", href: "https://drguhanramasamy.com/", kind: "website" },
+      { label: "Instagram", href: "https://www.instagram.com/saagasurgicalcentre", kind: "social" },
+      { label: "Facebook", href: "https://www.facebook.com/saagasurgicalcentre", kind: "social" },
+      { label: "YouTube", href: "https://www.youtube.com/@saagasurgicalcentre", kind: "social" },
+    ],
+    productDetails: [
+      {
+        title: "CMS and Markdown guides",
+        description: "The CMS renders Markdown patient guides with article metadata and related topics. The practice can update its guides, team information and links to ask about or prepare for a visit.",
+      },
+      {
+        title: "CRM and enquiry follow-up",
+        description: "The admin inbox groups enquiries and support requests, with statuses, staff notes and customer replies. The customer view brings recent interactions together for follow-up.",
+      },
+      {
+        title: "Customer support agent",
+        description: "The visitor assistant uses published practice information to guide people to relevant pages and the practice team.",
+      },
+      {
+        title: "Enterprise agent",
+        description: "The admin-only assistant uses separate tools to look up permitted practice records and prepare content drafts for staff review.",
+      },
+    ],
+  },
   {
     slug: "gut-conference",
     name: "GUT Conference",
@@ -63,21 +105,35 @@ export const mediahubClients = [
   {
     slug: "sri-panchami-spiritual",
     name: "Sri Panchami Spiritual",
-    category: "Spiritual commerce + consultations",
-    summary: "A PHP/MySQL storefront and consultation platform for products, bookings, content, customer accounts, and owner operations.",
-    narrative: "A complete shared-hosting commerce application for a spiritual-service brand, designed to make products, consultations, temple guidance, and post-purchase service operable from one system.",
-    challenge: "Replace a collection of disconnected sales and enquiry steps with one fast, maintainable platform that works on standard PHP hosting and remains editable by the business owner.",
+    category: "Spiritual commerce + temple guides",
+    summary: "A native PHP/MySQL storefront for spiritual products and temple guides, with customer support and an owner workspace built into the same product.",
+    narrative: "A storefront that brings product discovery, temple guidance and post-purchase support together.",
+    challenge: "Give shoppers one path from catalogue or temple guide to checkout and help, while keeping catalogue, orders and publishing manageable for the owner on shared hosting.",
     shipped: [
       "Product catalogue, categories, cart, checkout, coupons, payments, orders, shipping, and tax workflows",
-      "Consultant profiles, appointment requests, customer accounts, saved addresses, and reviews",
+      "Customer accounts, saved addresses, reviews, order history, and general enquiries",
       "Markdown publishing for educational and help content plus a Panchami temple guide",
-      "Owner administration for catalogue, appointments, content, media, email, integrations, and support",
+      "Owner administration for catalogue, orders, content, media, email, integrations, and support",
     ],
-    operating: "The live product uses server-rendered PHP with hosted MySQL, so the catalogue and business records stay editable without a frontend build pipeline. Customer journeys cover discovery, consultation, purchase, account history, and support.",
-    logo: "/mediahub/sri-panchami-spiritual.jpeg",
+    operating: "Sri Panchami is the commerce reference deployment of the bapX Native PHP Business Platform. Server-rendered PHP serves the shop, while hosted MySQL holds the catalogue, customers and orders. The journal and help centre publish from files in the same product.",
+    logo: "/mediahub/sri-panchami-spiritual.webp",
     logoAlt: "Sri Panchami Spiritual logo",
     links: [
       { label: "Live website", href: "https://sripanchamispiritual.com/", kind: "website" },
+    ],
+    productDetails: [
+      {
+        title: "Customer support agent",
+        description: "The storefront’s assistant uses PHP tools for catalogue, shipping policy and help lookups. Account queries are limited to the signed-in customer’s own records. The support form provides a path to the team.",
+      },
+      {
+        title: "Enterprise agent",
+        description: "The admin-only workspace uses its own business instructions and tools for operator guidance and reporting. PHP checks the user's role, the enabled modules and each tool’s inputs before it runs.",
+      },
+      {
+        title: "Markdown journal and help centre",
+        description: "Journal and help articles live in Markdown files with YAML metadata. The CMS governs publication and renders those articles on the storefront; the support agent can retrieve published articles through its tools.",
+      },
     ],
   },
   {
@@ -94,8 +150,8 @@ export const mediahubClients = [
       "Blog/help publishing and administration for products, appointments, media, settings, and integrations",
     ],
     operating: "The live PHP/MySQL application combines public education and healthcare content with commerce and account workflows. A single admin surface owns the records and media used across those customer journeys.",
-    logo: "/mediahub/auraedu.svg",
-    logoAlt: "AuraEdu brand mark",
+    logo: "/mediahub/auraedu.png",
+    logoAlt: "Aura Medical Institute of Electropathy and Hospital logo",
     links: [
       { label: "Live website", href: "https://auraedu.co.in/", kind: "website" },
     ],
@@ -103,17 +159,17 @@ export const mediahubClients = [
   {
     slug: "nebo-lifestyle-clinic",
     name: "NEBO Lifestyle Clinic",
-    category: "Custom clinic platform + social",
-    summary: "A custom PHP/MySQL clinic platform replacing WordPress, supported by ongoing education-led social content across the clinic's linked channels.",
-    narrative: "A forward-deployed rebuild for a lifestyle clinic: we moved the website from WordPress to a custom, server-rendered application built around consultation, publishing, customer, and owner workflows.",
-    challenge: "Replace a general-purpose WordPress surface with a maintainable clinic system that fits modest hosting, gives the owner direct control, and keeps service discovery connected to the questions potential clients ask on social channels.",
+    category: "Clinic CMS, support agents + social marketing",
+    summary: "NEBO’s bapXcms installation brings programmes, consultations, patient education and clinic operations together, with separate visitor support and owner agents.",
+    narrative: "Social education brings people to the clinic’s own programmes, articles and consultation paths.",
+    challenge: "Move NEBO from WordPress to a service-focused platform the clinic can operate, and give its educational campaigns useful destinations for people who want to learn more or request a visit.",
     shipped: [
-      "Custom PHP 8.2/MySQL application with server-rendered pages and no frontend build step",
-      "Consultation requests, customer accounts, publishing, contact, and owner administration",
-      "Integration modules for Google, Meta, payments, email, and production operations",
-      "Ongoing educational social publishing across the linked Instagram, Facebook, and YouTube channels",
+      "Editable programme pages and enquiry forms, consultation scheduling and clinic administration",
+      "Separate visitor support and owner-agent workflows in a service-focused PHP CMS and CRM",
+      "Markdown publishing for articles and help content",
+      "Educational content on the clinic’s linked Instagram, Facebook and YouTube channels",
     ],
-    operating: "The public repository and live site now reflect the custom build. Hostinger Git deployment follows the application main branch, while the owner-facing administration keeps consultations, content, media, settings, and integrations operable. Social content remains the recurring education and audience-prompt layer.",
+    operating: "NEBO runs a service-focused bapXcms installation on Hostinger. The clinic edits programmes, enquiry forms, appointment settings and publishing from its administration. Stable programme and article pages give social campaigns a destination and give support answers a published source.",
     logo: "/mediahub/nebo-lifestyle-clinic.png",
     logoAlt: "NEBO Lifestyle Clinic logo",
     links: [
@@ -121,6 +177,20 @@ export const mediahubClients = [
       { label: "Instagram", href: "https://www.instagram.com/nebolifestyleclinic/", kind: "social" },
       { label: "Facebook", href: "https://www.facebook.com/nebolifestyleclinic", kind: "social" },
       { label: "YouTube", href: "https://www.youtube.com/@nebolifestyleclinic", kind: "social" },
+    ],
+    productDetails: [
+      {
+        title: "Customer support agent",
+        description: "The visitor assistant uses scoped PHP tools to look up published programmes, practitioners, consultation fees and help articles. It can point visitors to the relevant page or direct them to the clinic team.",
+      },
+      {
+        title: "Enterprise agent",
+        description: "The owner signs in to an assistant with a separate set of read-only tools for clinic operations. It can look up allowed records and draft content for review. Saving and publishing stay with the owner.",
+      },
+      {
+        title: "Markdown publishing",
+        description: "Articles and help entries are editable in the CMS and stored as Markdown with YAML metadata. Publication settings govern what appears on the site and in the agent’s lookups. Revision history lets the owner review and restore earlier article copy.",
+      },
     ],
     social: {
       narrative: "The managed channel mix uses short, topic-specific education and direct response prompts to turn everyday wellness questions into clinic awareness and conversations.",
@@ -205,7 +275,7 @@ export const mediahubClients = [
       "Channel-level customer contact and enquiry paths without a separate website claim",
     ],
     operating: "The content moves between accessible technology explainers and condition-specific education. Public examples cover personalised 3D scanning and transmetatarsal amputation, showing a useful specialist-content approach instead of repetitive sales posts.",
-    logo: "/mediahub/happy-feet-erode.jpg",
+    logo: "/mediahub/happy-feet-erode.webp",
     logoAlt: "Happy Feet Foot Care Centre logo",
     links: [
       { label: "Instagram", href: "https://www.instagram.com/happyfeeterode/", kind: "social" },

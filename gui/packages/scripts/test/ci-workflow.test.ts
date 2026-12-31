@@ -76,6 +76,16 @@ it.each([".", "gui"])(
     mkdirSync(join(workspace, "packages/plugin-sdk/src"), { recursive: true });
     const source = join(workspace, "packages/plugin-sdk/src/app-contract.ts");
     writeFileSync(source, "export const version = 1;\n");
+    const versionFile = join(
+      workspace,
+      "packages/domain/src/plugin-sdk-version.ts",
+    );
+    const manifest = join(workspace, "packages/plugin-sdk/package.json");
+    mkdirSync(dirname(versionFile), { recursive: true });
+    const version = (value: string) =>
+      `export const PLUGIN_SDK_VERSION = "${value}";\n`;
+    writeFileSync(versionFile, version("0.6.55"));
+    writeFileSync(manifest, JSON.stringify({ version: "0.6.55" }));
     const git = (...args: string[]) =>
       spawnSync(
         "git",
@@ -100,18 +110,52 @@ it.each([".", "gui"])(
     ]) {
       expect(git(...args).status).toBe(0);
     }
+    const check = (base = "") =>
+      spawnSync(
+        process.execPath,
+        [join(repoRoot, ".github/workflows/check-plugin-sdk-version.mjs")],
+        {
+          cwd: workspace,
+          encoding: "utf8",
+          env: { ...process.env, GITHUB_BASE_REF: "main", SDK_BASE_SHA: base },
+        },
+      );
+    const commit = (name: string) =>
+      expect(git("commit", "-qam", name).status).toBe(0);
+    const base = git("rev-parse", "main").stdout.toString().trim();
+    expect(check().status).toBe(0);
     writeFileSync(source, "export const version = 2;\n");
-    expect(git("commit", "-qam", "change SDK").status).toBe(0);
-    const result = spawnSync(
-      process.execPath,
-      [join(repoRoot, ".github/workflows/check-plugin-sdk-version.mjs")],
-      {
-        cwd: workspace,
-        encoding: "utf8",
-        env: { ...process.env, GITHUB_BASE_REF: "main" },
-      },
-    );
+    commit("change SDK");
+    const result = check(base);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("surface changed without a version bump");
+
+    writeFileSync(versionFile, version("0.6.56"));
+    commit("host only");
+    writeFileSync(manifest, JSON.stringify({ version: "0.6.56" }));
+    expect(check().status).toBe(1); // Uncommitted manifest cannot satisfy the guard.
+    writeFileSync(
+      versionFile,
+      `/*\n${version("0.6.55")}*/\n${version("0.6.56")}`,
+    );
+    commit("matching bump");
+    expect(check(base).status).toBe(0);
+    writeFileSync(
+      versionFile,
+      version("0.6.56") + "export const PLUGIN_SDK_VERSION = getVersion();\n",
+    );
+    commit("duplicate declaration");
+    expect(check().status).toBe(1);
+
+    // An unrelated remote branch must not fall back to a local main at HEAD.
+    expect(git("branch", "-f", "main", "HEAD").status).toBe(0);
+    const unrelated = git("commit-tree", "HEAD^{tree}", "-m", "unrelated")
+      .stdout.toString()
+      .trim();
+    expect(
+      git("update-ref", "refs/remotes/origin/main", unrelated).status,
+    ).toBe(0);
+    expect(check().stderr).toContain("Cannot resolve a merge base");
   },
+  20_000,
 );

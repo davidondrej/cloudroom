@@ -2,6 +2,7 @@ import { brandLockup, brandStylesheet, faviconLinks } from "../brand.ts";
 import { adminWorkspace } from "../admin/pages.ts";
 
 const origin = "https://bapx.in";
+export const signupUrl = `${origin}/signup/`;
 export const signInUrl = `${origin}/sign-in/`;
 
 function accountPage(route: "sign-in" | "signup" | "account", title: string, content: string) {
@@ -27,10 +28,14 @@ function accountPage(route: "sign-in" | "signup" | "account", title: string, con
   <a class="skip" href="#main">Skip to content</a>
   <header class="shell site-header">
     ${brandLockup("brand", 120)}${signedInPage ? `
-    <nav class="account-menu" id="operator-menu" aria-label="Account" hidden>
+    <nav class="account-menu" id="account-navigation" aria-label="Account navigation" hidden>
       <button type="button" id="show-account" aria-controls="account-view" aria-pressed="true">Account</button>
-      <button type="button" id="show-admin" aria-controls="admin-workspace" aria-pressed="false">Admin</button>
-    </nav>` : ""}
+      <button type="button" id="show-admin" aria-controls="admin-workspace" aria-pressed="false" hidden>Admin</button>
+      <a href="https://docs.bapx.in/#guide-search">Search bapX help</a>
+    </nav>` : `
+    <nav aria-label="Account navigation">
+      ${route === "sign-in" ? '<a href="/signup/">Create account</a>' : '<a href="/sign-in/">Sign in</a>'}
+    </nav>`}
   </header>
   <main id="main">
     <div class="account-layout" id="account-view">
@@ -62,6 +67,10 @@ export function accountPages(): Record<string, string> {
         <button class="button button-primary" type="submit" disabled>Sign in</button>
       </form>`),
     "signup/index.html": accountPage("signup", "Create your bapX account", `
+      <aside class="launch-notice" aria-label="Before you sign up">
+        <strong>Test accounts only until 1 January 2027 (IST)</strong>
+        <span>At launch, we’ll delete test accounts and their data. Wait until launch to create a permanent account. If you test now, save a copy of anything you want to keep.</span>
+      </aside>
       <form class="account-form" id="account-form" method="post" action="/api/auth/signup" hidden>
         <p class="account-help" id="password-help">Choose a password with at least 15 characters.</p>
         <label for="password">Password</label>
@@ -88,8 +97,7 @@ export function accountPages(): Record<string, string> {
         <p class="account-help" id="signup-retry-help">Wait at least one minute before requesting again. If you already have a code, use it. Another message may not be sent while a code is still valid, up to ten minutes.</p>
         <button class="button button-secondary" id="signup-resend-code" type="button" aria-describedby="signup-retry-help" disabled>Request a code again</button>
         <button class="button button-secondary" id="signup-change-email" type="button">Change email</button>
-      </form>
-      <p class="account-help"><a href="/sign-in/">Already have an account? Sign in</a></p>`),
+      </form>`),
     "account/index.html": accountPage("account", "Your bapX account", `
       <div class="account-details" id="account-details" hidden>
         <dl>

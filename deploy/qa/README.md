@@ -22,7 +22,7 @@ disposable container, account state, profiles and keys.
 
 The browser checks the App entry and shared sign-in, operator Admin in the
 account window, receipt and update of a synthetic MediaHub brief, draft and
-published copy, invitation totals, redemption and reuse rejection, member sign-in with an unknown return URL, and continued access at
+published copy, invitation totals, redemption and reuse rejection, member sign-in with an unknown return URL, member access to searchable hosting help on Docs, and continued access at
 the separate legacy Admin host. Separate guest and ordinary member sessions
 check hidden Admin controls, HTTP 401 and HTTP 403, and persistence of the
 operator's edits after denied member requests.
@@ -40,3 +40,5 @@ Both viewports passed against source
 `sha256:4c975ce201c25652deea251ee6b1d0519ddfc4908676a326bf7c1bd8c48e0ae7`.
 The [Admin migration issue](https://github.com/getwinharris/agency/issues/85)
 tracks the remaining production and workspace acceptance.
+
+For a Docs search incident, inspect the web service logs for `docs search index failure:`. The service logs at most one report per category per minute. Timeout, invalid JSON and other unavailable responses are distinguished. Run the checkout web verifier against the served SHA to check the actual published assets.

@@ -737,3 +737,53 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn docs_search_diagnostics_accept_only_fixed_kinds_on_the_docs_origin() {
+    for (host, origin, kind, expected) in [
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "timeout",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "index",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "unavailable",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "other",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "bapx.in",
+            "https://docs.bapx.in",
+            "timeout",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "docs.bapx.in",
+            "https://other.test",
+            "timeout",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        assert_eq!(
+            docs_search_failure(headers, axum::extract::Path(kind.into())).await,
+            expected
+        );
+    }
+}

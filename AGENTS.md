@@ -64,6 +64,10 @@ blocker and the safe fallback used.
   [desktop packaging guide](gui/apps/desktop/README.md#build-an-apple-silicon-release-candidate) pass.
 - For App CI, use the Node version in `gui/.nvmrc`, the pnpm version in
   `gui/package.json`, and the Bun version in the App workflow.
+  For changes to the [plugin SDK surface](gui/.github/workflows/check-plugin-sdk-version.mjs),
+  commit matching increases to the SDK compatibility and manifest versions.
+  Check from `gui/` with `node .github/workflows/check-plugin-sdk-version.mjs`
+  with the target branch history available. The npm publication pin is separate.
 - Ship portable agent workflows as Agent Skills and callable tool interfaces
   through MCP. Verify native discovery in the clients listed in
   `gui/docs/configuration.md`. Desktop UI extensions use the Agency plugin runtime.

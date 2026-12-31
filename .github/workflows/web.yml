@@ -8,6 +8,7 @@ on:
       - 'gui/apps/desktop/README.md'
       - 'gui/apps/desktop/package.json'
       - 'gui/apps/www/**'
+      - 'gui/docs/cloud-hosting.md'
       - 'gui/docs/configuration.md'
       - 'gui/docs/release-notes.md'
       - 'gui/package.json'

@@ -12,7 +12,7 @@ if (process.argv.length !== 4 || !image || image.startsWith("-") || !/^[a-f0-9]{
   throw new Error("Usage: node deploy/qa/admin-staging.mjs <local web image> <full source SHA>");
 }
 
-const hosts = ["bapx.in", "admin.bapx.in", "mediahub.bapx.in", "app.bapx.in"];
+const hosts = ["bapx.in", "admin.bapx.in", "mediahub.bapx.in", "app.bapx.in", "docs.bapx.in"];
 const operator = "staging-operator";
 const stage = mkdtempSync(join(tmpdir(), "bapx-admin-stage-"));
 const container = "bapx-admin-qa-" + randomBytes(6).toString("hex");
@@ -124,6 +124,17 @@ try {
     throw new Error("Expected the web image OCI revision to match " + revision);
   }
   writeFileSync(join(stage, "proof"), proof, { mode: 0o600 });
+  // Optional, deliberately unreachable provider. This container has no network.
+  const billingMount = [];
+  if (process.env.BAPX_ADMIN_QA_OFFLINE_BILLING === "1") {
+    const fixture = join(stage, "billing");
+    writeFileSync(fixture, JSON.stringify({
+      account: "acct_fixture", api_key: ["rk", "test", "fixture"].join("_"),
+      smart_price: "price_a", pro_price: "price_b", max_price: "price_c",
+    }), { mode: 0o600 });
+    run("chown", ["10001:10001", fixture]);
+    billingMount.push("--mount", "type=bind,source=" + fixture + ",destination=/run/secrets/bapx-stripe-test.json,readonly");
+  }
   const passwordFile = join(stage, "operator");
   writeFileSync(passwordFile, randomBytes(24).toString("hex"), { mode: 0o600 });
   // The image runs as UID 10001. Docker mounts only this generated credential.
@@ -148,6 +159,7 @@ try {
     "--env", "BAPX_ADMIN_USERNAME=" + operator,
     "--env", "BAPX_ADMIN_PASSWORD_FILE=/run/secrets/staging-admin",
     "--mount", "type=bind,source=" + passwordFile + ",destination=/run/secrets/staging-admin,readonly",
+    ...billingMount,
     candidate.Id,
   ]);
   started = true;
@@ -173,6 +185,10 @@ try {
   gateway = await startGateway(socketPath);
   console.log("Testing Admin on disposable loopback for " + revision + " (" + candidate.Id + ")");
   await verifyBrowser(gateway.address().port, certificateKey);
+  const log = spawnSync("docker", ["logs", container], { encoding: "utf8" });
+  if (log.status !== 0 || !["timeout", "index"].every(kind => log.stderr.includes("docs search index failure: " + kind))) {
+    throw new Error("Docs search failures did not reach the operator log");
+  }
 } finally {
   gateway?.close();
   relay?.kill();

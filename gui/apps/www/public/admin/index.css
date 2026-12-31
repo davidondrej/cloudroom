@@ -302,3 +302,13 @@ thead tr:hover { background: transparent; }
   .copy-heading { align-items: flex-start; }
   .copy-editor :is(input, textarea) { font-size: 1rem; }
 }
+
+.billing-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 1.25rem;
+  padding: 1.25rem;
+}
+.billing-modes h3 { margin: 0; }
+.billing-modes .control { white-space: normal; }
+.billing-plugin { padding: 0 1.25rem 1.25rem; line-height: 1.5; }
