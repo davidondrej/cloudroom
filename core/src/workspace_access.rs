@@ -258,5 +258,8 @@ fn https_origin(value: &str) -> bool {
 #[path = "workspace_access_tests.rs"]
 mod tests;
 
-#[allow(dead_code, reason = "selected publication reader is not mounted in production")]
+#[allow(
+    dead_code,
+    reason = "selected publication reader is not mounted in production"
+)]
 pub(crate) mod hosting_publication;

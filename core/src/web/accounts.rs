@@ -797,6 +797,9 @@ fn unix_seconds() -> Result<u64, Failure> {
 mod tests;
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code, reason = "hosting preflight has no paid entitlement or public route")]
+#[allow(
+    dead_code,
+    reason = "hosting preflight has no paid entitlement or public route"
+)]
 #[path = "hosting_preflight.rs"]
 mod hosting_preflight;

@@ -163,7 +163,10 @@ impl Companion {
 fn slug(value: &str) -> bool {
     stable_id(value)
         && value.len() <= 63
-        && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
 }
 
 fn generation(value: &str) -> bool {
@@ -207,7 +210,7 @@ fn read_current<T: DeserializeOwned>(path: &Path) -> io::Result<(T, Stamp)> {
     {
         return Err(invalid("publication authority changed during read"));
     }
-    let value =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid publication authority JSON"))?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("invalid publication authority JSON"))?;
     Ok((value, stamp))
 }

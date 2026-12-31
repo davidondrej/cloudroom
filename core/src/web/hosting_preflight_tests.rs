@@ -1,8 +1,11 @@
+use super::super::{
+    DirBuilder, OPERATOR_ID, PasswordHash, PathBuf, Principal, header, hex, random_bytes,
+    session_key, token_digest,
+};
 use super::*;
-use super::super::{DirBuilder, PasswordHash, PathBuf, Principal, OPERATOR_ID, header, hex, random_bytes, session_key, token_digest};
+use crate::site_release::{SiteGrant, SiteStore, stage};
 use serde_json::json;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use crate::site_release::{SiteGrant, SiteStore, stage};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
 
 struct Fixture(PathBuf);
@@ -25,20 +28,33 @@ impl Drop for Fixture {
 fn member(accounts: &Accounts, email: &str) -> (String, HeaderMap) {
     let invite = token_digest(&accounts.invite(email.to_owned()).unwrap());
     let user = accounts
-        .accept_invite(&invite, PasswordHash::derive("disposable password").unwrap(), None)
+        .accept_invite(
+            &invite,
+            PasswordHash::derive("disposable password").unwrap(),
+            None,
+        )
         .unwrap();
     let id = user.id.clone();
     let response = accounts.issue(user).unwrap();
     let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap());
+    headers.insert(
+        header::COOKIE,
+        cookie.split(';').next().unwrap().parse().unwrap(),
+    );
     (id, headers)
 }
 
 fn write_protected(path: &Path, value: serde_json::Value) {
     let next = path.with_extension("next");
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .open(&next).unwrap().write_all(&serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&next)
+        .unwrap()
+        .write_all(&serde_json::to_vec(&value).unwrap())
+        .unwrap();
     fs::rename(next, path).unwrap();
 }
 
@@ -72,10 +88,20 @@ fn publish(root: &Path, store: &SiteStore, suffix: &str) -> String {
     let project = format!("project-{suffix}");
     let slug = format!("site-{suffix}");
     let users = root.join("users");
-    let source = users.join(&account).join(&business).join("projects").join(&project).join("dist");
+    let source = users
+        .join(&account)
+        .join(&business)
+        .join("projects")
+        .join(&project)
+        .join("dist");
     fs::create_dir_all(&source).unwrap();
     fs::write(source.join("index.html"), "synthetic tenant site").unwrap();
-    let grant = SiteGrant { account: &account, business: &business, project: &project, slug: &slug };
+    let grant = SiteGrant {
+        account: &account,
+        business: &business,
+        project: &project,
+        slug: &slug,
+    };
     let staged = root.join(format!("staged-{suffix}"));
     stage(&users, &staged, &grant).unwrap();
     let revision = store.publish(&staged, &grant).unwrap();
@@ -110,28 +136,50 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
         store: &store,
     };
     let pick = |headers: &HeaderMap, business: &str, project: &str, site: &str| {
-        verify_member_publication(&accounts, headers, &config, Selection { business, project, site })
+        verify_member_publication(
+            &accounts,
+            headers,
+            &config,
+            Selection {
+                business,
+                project,
+                site,
+            },
+        )
     };
     let receipt = pick(&a_headers, "business-a", "project-a", "site-a").unwrap();
     assert_eq!(receipt.revision, revision);
     assert!(receipt == pick(&a_headers, "business-a", "project-a", "site-a").unwrap());
     assert_eq!(
-        hosting_preflight(&accounts, &a_headers, &config,
-            Selection { business: "business-a", project: "project-a", site: "site-a" }),
+        hosting_preflight(
+            &accounts,
+            &a_headers,
+            &config,
+            Selection {
+                business: "business-a",
+                project: "project-a",
+                site: "site-a"
+            }
+        ),
         PreflightDecision::EntitlementUnavailable
     );
     assert!(pick(&b_headers, "business-b", "project-b", "site-b").is_ok());
     assert!(crate::workspace_access::check_policy(&policy).is_ok());
     let guests = HeaderMap::new();
     assert!(pick(&guests, "business-a", "project-a", "site-a").is_err());
-    let operator = accounts.issue(Principal {
-        id: OPERATOR_ID.to_owned(),
-        identifier: "operator".to_owned(),
-        role: Role::Operator,
-    }).unwrap();
+    let operator = accounts
+        .issue(Principal {
+            id: OPERATOR_ID.to_owned(),
+            identifier: "operator".to_owned(),
+            role: Role::Operator,
+        })
+        .unwrap();
     let operator_cookie = operator.headers()[header::SET_COOKIE].to_str().unwrap();
     let mut operator_headers = HeaderMap::new();
-    operator_headers.insert(header::COOKIE, operator_cookie.split(';').next().unwrap().parse().unwrap());
+    operator_headers.insert(
+        header::COOKIE,
+        operator_cookie.split(';').next().unwrap().parse().unwrap(),
+    );
     assert!(pick(&operator_headers, "business-a", "project-a", "site-a").is_err());
     assert!(pick(&b_headers, "business-a", "project-a", "site-a").is_err());
     assert!(pick(&a_headers, "business-a", "project-a", "site-b").is_err());
@@ -142,9 +190,19 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
         selections: None,
         store: &store,
     };
-    assert_eq!(hosting_preflight(&accounts, &a_headers, &absent,
-        Selection { business: "business-a", project: "project-a", site: "site-a" }),
-        PreflightDecision::Denied);
+    assert_eq!(
+        hosting_preflight(
+            &accounts,
+            &a_headers,
+            &absent,
+            Selection {
+                business: "business-a",
+                project: "project-a",
+                site: "site-a"
+            }
+        ),
+        PreflightDecision::Denied
+    );
     let mut invented = sa.clone();
     invented["paid_hosting_entitled"] = json!(true);
     write_protected(&companion, json!({"version":1,"selections":[invented,sb]}));
@@ -159,11 +217,17 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     let mut wrong_owner = sa.clone();
     wrong_owner["account_namespace"] = json!("tenant-b");
-    write_protected(&companion, json!({"version":1,"selections":[wrong_owner,sb]}));
+    write_protected(
+        &companion,
+        json!({"version":1,"selections":[wrong_owner,sb]}),
+    );
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     let mut wrong_workspace = sa.clone();
     wrong_workspace["workspace_id"] = json!("ws_b");
-    write_protected(&companion, json!({"version":1,"selections":[wrong_workspace,sb]}));
+    write_protected(
+        &companion,
+        json!({"version":1,"selections":[wrong_workspace,sb]}),
+    );
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     write_protected(&companion, json!({"version":1,"selections":[sa,sa,sb]}));
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
@@ -175,15 +239,29 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
     // Atomically regranting may restore the same member, but the old receipt
     // is never reusable. The protected file's identity also changes.
     write_protected(&policy, json!({"version":1,"projects":[a,b]}));
+    // Even accidentally reusing the old logical generation cannot revive
+    // an earlier in-memory receipt after atomic policy/selection replacement.
+    let same_generation = pick(&a_headers, "business-a", "project-a", "site-a").unwrap();
+    assert!(same_generation != receipt);
     let mut regrant = sa.clone();
     regrant["generation"] = json!("2123456789abcdef0123456789abcdef");
     write_protected(&companion, json!({"version":1,"selections":[regrant,sb]}));
     let fresh = pick(&a_headers, "business-a", "project-a", "site-a").unwrap();
     assert!(fresh != receipt);
+    assert!(fresh != same_generation);
     assert_eq!(fresh.revision, receipt.revision);
     let new_revision = publish(&fixture.0, &store, "a");
-    assert_eq!(pick(&a_headers, "business-a", "project-a", "site-a").unwrap().revision, new_revision);
-    accounts.sessions.lock().unwrap().remove(&session_key(&a_headers).unwrap());
+    assert_eq!(
+        pick(&a_headers, "business-a", "project-a", "site-a")
+            .unwrap()
+            .revision,
+        new_revision
+    );
+    accounts
+        .sessions
+        .lock()
+        .unwrap()
+        .remove(&session_key(&a_headers).unwrap());
     assert!(accounts.principal(&a_headers).is_none());
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     assert!(pick(&b_headers, "business-b", "project-b", "site-b").is_ok());
