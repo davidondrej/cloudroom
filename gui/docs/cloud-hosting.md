@@ -9,8 +9,9 @@ your operator. Keep invitation links private. Signed-in members can use
 and links to the relevant section. Creating an identity or accepting a team
 invitation does not provision hosting or start billing.
 
-The private member business profile is pending exact live verification.
-When available in the account window, enter an organization name (up to 100
+The private member business profile is included in the deployed web release.
+Authenticated editing was verified in disposable browser tests, not by modifying
+an actual production member account. In the account window, enter an organization name (up to 100
 characters) and a business description (up to 240). Both are private to the
 member's account and can be edited later. If identity or saving cannot be
 confirmed, use **Retry loading profile** before another edit. After a
@@ -24,7 +25,11 @@ Refresh to see the assigned hostname and selected release, or use **Open
 published site** to open the [pilot](https://sandbox-check.app.bapx.in/) in a
 new tab. A legacy publication can have an unknown original grant. Members can
 visit the public pilot but cannot use operator management tools. Git-based
-publish and rollback were rehearsed in staging; member self-service is pending.
+publish and rollback were rehearsed in staging. A [three-plan static hosting
+fixture](https://github.com/getwinharris/bapX-control-panel/actions/runs/53011468430/job/164142099534)
+also passed isolated native publication and rollback over strict local HTTPS,
+including site-limit denial and preservation of newer private data. This is
+not customer self-service, a paid entitlement or an external domain test.
 
 ## Connect a custom domain
 
@@ -49,8 +54,8 @@ These are **planned monthly allowances** for paid hosting, not services
 you can purchase today. Smart is the entry plan. The previous local-only
 offering and a free hosted plan are not part of the Agency launch. Public
 launch is planned for 5 February 2027 (IST). The live [pricing](https://bapx.in/pricing/)
-cards still include the earlier Free Local offer; its removal is tracked by
-[#208](https://github.com/getwinharris/agency/issues/208). Pre-launch test accounts are
+cards show Smart, Pro and Max only; the planned allowances remain unchanged.
+Pre-launch test accounts are
 temporary: save a copy of anything you want to keep and wait until launch
 for a permanent account. See the [release timeline](/release-notes/#pending)
 for availability. Checkout remains closed.
