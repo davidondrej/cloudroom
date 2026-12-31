@@ -52,7 +52,7 @@ URL or that no snapshot is present. It rejects mismatched ownership and
 incomplete release metadata without changing the store. The output does not
 confirm DNS, TLS, routing, or public reachability. Verify those separately.
 
-The signed-in account’s Admin menu includes a Websites panel for operators. It reads the pilot’s selected release from this store and shows an empty state before the first publication. New publications record the operator-supplied owner inside the private snapshot metadata. The panel compares that record with the site grant and checks that the selected index can be opened. Historical revisions display their selected revision and identify the missing corroborating record. A store read failure or grant mismatch displays an error.
+The signed-in account’s Admin menu includes a Websites panel for operators. It reads the pilot’s selected release from this store and shows an empty state before the first publication. New publications record the operator-supplied owner inside the private snapshot metadata. The panel compares that record with the site grant and checks that the selected index can be opened. Historical revisions display their selected revision and identify the missing corroborating record. A store read failure or grant mismatch displays an error. After publication, choose **Open published site** to visit the active pilot in a separate tab. Refresh the panel to check which release is selected.
 
 ## One exact-host pilot
 

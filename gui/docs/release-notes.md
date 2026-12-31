@@ -25,7 +25,106 @@ available today. See [Pending](#pending) for release status.
 
 ## Verified web deployments
 
-These entries record when Hostinger verified each deployed image. The desktop version identifies the package source at that commit. Download availability is tracked under [Pending](#pending).
+These entries record verified Hostinger deployments and the checks on the live sites. The desktop version identifies the package source at that commit. Download availability is tracked under [Pending](#pending).
+
+### 23 December 2026, 21:29 UTC
+
+[MediaHub Client work](https://mediahub.bapx.in/#work) now shows a continuously moving client-logo strip. Desktop and mobile checks confirmed mouse hover and touch hold, case-study links, keyboard access, pause controls and reduced motion. Holding the pointer over a logo displays a click hint after half a second. The [bapX homepage](https://bapx.in/) now uses a split hero, makes the hosting, domain and mail cards fully clickable, and lets visitors expand and restore the [guided sample workspace](https://bapx.in/#enterprise-workspace). [Release and author verification](https://github.com/getwinharris/agency/pull/214#issuecomment-8009556199) · [Independent desktop and mobile verification](https://github.com/getwinharris/agency/pull/214#issuecomment-8009478355)
+
+- Desktop source version `0.1.0`
+- Web revision `c50029ec64a23016a6ec79a691b7559e9d0a7178`
+- Image `sha256:bcfd15414adffe13a899b8df9e08da52700daef61e1a9b366bad07ae5e3243d9`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/51438254267/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/51438254267/job/158957830936)
+
+### 23 December 2026, 20:01 UTC
+
+The [MediaHub client portfolio](https://mediahub.bapx.in/#work) now uses a responsive grid and a shared case-study layout. The [Saaga Surgical Centre case](https://mediahub.bapx.in/clients/dr-guhan-ramasamy/) introduces Dr. Guhan Ramasamy’s practice website, CRM, publishing and separate support and staff agents, with links to the practice’s social pages. The [NEBO](https://mediahub.bapx.in/clients/nebo-lifestyle-clinic/) and [Sri Panchami Spiritual](https://mediahub.bapx.in/clients/sri-panchami-spiritual/) cases explain their agent roles and Markdown publishing. MediaHub uses the supplied Saaga and AuraEdu artwork and transparent Sri Panchami and Happy Feet logos. [Release and author verification](https://github.com/getwinharris/agency/pull/212#issuecomment-8006907959) · [Independent desktop and mobile verification](https://github.com/getwinharris/agency/pull/212#issuecomment-8006896573)
+
+- Desktop source version `0.1.0`
+- Web revision `3eb18bb21d0139e9f1cbccedaa385e9dcf962769`
+- Image `sha256:d6dc1fb5372899496208ba0f8e4f1b68d207a8a745d73dafbcf8053a8351f025`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/51422052354/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/51422052354/job/158901453810)
+
+### 10 December 2026, 18:14 UTC
+
+Members can open **Help** in the [shared account window](https://bapx.in/account/) and search the published guides. On desktop and phone, a custom DNS search opened the [custom domain instructions](https://docs.bapx.in/cloud-hosting/#connect-a-custom-domain), and an exact configuration setting opened the Private Core guide. The original window kept the member signed in. If the search index cannot load, Help offers the guide links. [Release and author verification](https://github.com/getwinharris/agency/pull/186#issuecomment-7595856190) · [Independent browser verification](https://github.com/getwinharris/agency/pull/186#issuecomment-7595865196)
+
+- Desktop source version `0.1.0`
+- Web revision `989dc50832d0504afa7ce83d2fe67e4b083f0fd1`
+- Image `sha256:1e1b7fd2d1a1eea619a00bb7e62a2b6f022754629ee5567fd61046e16490081d`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/48610669332/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/48610669332/job/149392104307)
+
+### 10 December 2026, 17:22 UTC
+
+Operators can inspect A, AAAA, CNAME, NS, MX and TXT records for nine platform names in **Admin → Domains** in the shared [account window](https://bapx.in/account/). Desktop and phone checks confirmed that operators could refresh the results and distinguish an empty record set. Members had no Admin menu and received HTTP 403. All 54 combinations of name and record type matched the web container’s recursive resolver. [Release and author verification](https://github.com/getwinharris/agency/pull/187#issuecomment-7594344978) · [Independent browser verification](https://github.com/getwinharris/agency/pull/187#issuecomment-7594352743)
+
+The first deployment attempt timed out connecting to the VPS. Its automatic retry reached the VPS before GitHub reported the build as verified. The release owner reran the failed deployment after all required build results were available. [Recovery record](https://github.com/getwinharris/agency/pull/187#issuecomment-7594287428)
+
+- Desktop source version `0.1.0`
+- Web revision `44b76ac078d553bbf93ba876562536a2c1069f19`
+- Image `sha256:c02725ff34bda80e7c8d3d45ea98028e9f158dd7cf600c7f917a01ec1f68fbab`
+- [Public web run, attempt 2](https://github.com/getwinharris/agency/actions/runs/48599672321/attempts/2) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/48599672321/job/149353745031)
+
+### 10 December 2026, 16:58 UTC
+
+Operators can open the selected [published pilot](https://sandbox-check.app.bapx.in/) from **Admin → Websites** in the shared [account window](https://bapx.in/account/). The desktop and phone checks opened the published site in a new tab and kept the operator signed in. Members had no Admin menu and received HTTP 403 from the Websites API. Signed-out requests received HTTP 401. [Release and author verification](https://github.com/getwinharris/agency/pull/185#issuecomment-7593761056) · [Independent browser verification](https://github.com/getwinharris/agency/pull/185#issuecomment-7593748655)
+
+- Desktop source version `0.1.0`
+- Web revision `8a16ed6d75601dfea8b1e00c51a7c7c6c50fdd44`
+- Image `sha256:73f41dc12dcca131cdc661a6b7881daa2527aff97cd646c7558196547f31519c`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/48596386510/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/48596386510/job/149340152563)
+
+### 10 December 2026, 15:08 UTC
+
+Operators can open Websites in the shared [account window](https://bapx.in/account/)
+to see the hosting pilot’s hostname and selected release. The panel identifies
+historical releases that predate per-release ownership records. The live
+browser check confirmed that members have no Admin menu and receive HTTP 403
+on the Websites API. Signed-out visitors receive HTTP 401.
+[Websites release and author verification](https://github.com/getwinharris/agency/pull/179#issuecomment-7590510562) ·
+[Independent operator verification](https://github.com/getwinharris/agency/pull/179#issuecomment-7590496589) ·
+[Independent member verification](https://github.com/getwinharris/agency/pull/179#issuecomment-7590536048)
+
+The [published pilot](https://sandbox-check.app.bapx.in/) served its page
+and logo. Its links opened the homepage and Docs on desktop and phone.
+Git-based customer publishing was rehearsed in isolated staging. Self-service
+publishing and custom-domain onboarding remain pending.
+[Pilot release and author verification](https://github.com/getwinharris/agency/pull/178#issuecomment-7590495883) ·
+[Independent pilot verification](https://github.com/getwinharris/agency/pull/178#issuecomment-7590511567)
+
+Public [signup](https://bapx.in/signup/) continues to require an invitation.
+A private staging test verified delivery to a controlled VPS inbox, one-time
+redemption and recovery after failed delivery. External email delivery and
+public email-code signup remain pending.
+[Signup release and author verification](https://github.com/getwinharris/agency/pull/176#issuecomment-7590517546) ·
+[Independent signup verification](https://github.com/getwinharris/agency/pull/176#issuecomment-7590495140)
+
+The first production image containing all three changes served
+`6b7cccdea1c4172a9256d8d70fbca981a8dbbbb2` on the apex, www, App,
+Docs, MediaHub and legacy Admin. The earlier pilot and Websites deployment
+attempts timed out connecting to the VPS over SSH.
+
+- Desktop source version `0.1.0`
+- Image `sha256:0d6b0cc823cdfa058ea5ee8dd75ceaa9e2dc3e94011d9d27a19a01e9b3dcfb29`
+- [Public web run, attempt 1](https://github.com/getwinharris/agency/actions/runs/48569042088/attempts/1) · [Hostinger deployment](https://github.com/getwinharris/agency/actions/runs/48569042088/job/149257263755)
+
+### 10 December 2026, 14:23 UTC
+
+The [cloud pricing page](https://bapx.in/pricing/) now lists Smart at ₹500,
+Pro at ₹2,000 and Max at ₹5,000 per month. Each plan shows its website,
+team and shared storage limits. Pro's included mailbox allowance is pending.
+Additional workspace storage costs ₹100 per GB per month and each separate
+1 GB mailbox costs ₹100 per month. Paid checkout remains closed.
+
+All six first-party hosts served `2ef5cb480376248c9968da55fcb62269c3214840`.
+The desktop package source version at this revision was `0.1.0`.
+The first deployment attempt timed out connecting to the VPS over SSH.
+The second attempt deployed the same verified image,
+`sha256:fb6b801940810ed5ab632e7e60d50df1e778e4d516661de2757ef55bac04d407`.
+Browser checks covered the plan details, add-ons, and Download link.
+[Public web run, attempt 2](https://github.com/getwinharris/agency/actions/runs/48564041971/attempts/2) ·
+[Author verification](https://github.com/getwinharris/agency/pull/130#issuecomment-7589148278) ·
+[Independent desktop and phone verification](https://github.com/getwinharris/agency/pull/130#issuecomment-7589121571)
 
 ### 30 November 2026, 12:49 IST
 
@@ -214,7 +313,9 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 
 ## Pending
 
-- The signed-in operator’s Websites panel shows the hosting pilot’s selected release. Public browser acceptance is pending. [Hosting pilot](https://github.com/getwinharris/agency/issues/121)
+- **Billing settings.** Operators will be able to check Stripe Test account access and the Smart, Pro and Max monthly prices. Live checkout, webhook delivery and paid access remain unverified. Razorpay is planned as a separate customer-site plugin.
+
+- **Account navigation.** The landing page, Docs, MediaHub and sign-in link to the shared signup page. Signed-in members can open Account and Help from the header. Operators also have Admin there. Public email signup still requires verified transactional mail.
 
 - **Local project doctor.** The source CLI adds a read-only JSON diagnostic
   for the current Git checkout and its local project inventory. It does not

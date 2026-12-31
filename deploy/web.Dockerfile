@@ -7,7 +7,7 @@ RUN corepack pnpm --filter @bapx/www install --prod --frozen-lockfile --ignore-s
 COPY gui/apps/www/ apps/www/
 COPY gui/README.md README.md
 COPY gui/apps/desktop/README.md apps/desktop/README.md
-COPY gui/docs/configuration.md gui/docs/release-notes.md docs/
+COPY gui/docs/configuration.md gui/docs/release-notes.md gui/docs/cloud-hosting.md docs/
 COPY core/docs/setup.md /build/core/docs/setup.md
 RUN corepack pnpm build:web
 

@@ -29,6 +29,11 @@ index aligned with this surface.
 Local installed-daemon start, stop, and uninstall operations are flags on
 `install-machine.sh`, not `bapx-cli machine` subcommands.
 
+For `bapx-cli thread spawn --machine cloud`, pass the destination provider and
+its catalog model explicitly. A Local parent's model preference does not
+override the Cloud selection. Use `--parent-self` to link from the current
+thread and `--base-branch` for a branch already pushed to the project remote.
+
 `bapx-cli thread spawn --machine-inputs <json>` configures either an explicit
 `--new-machine` or the machine provider owned by a composed
 `--environment-provider`; a composition rejects separate machine selectors.

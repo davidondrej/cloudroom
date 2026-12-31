@@ -18,7 +18,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 const CHUNK_BYTES: usize = 64 * 1024;
-pub(super) const PILOT_HOST: &str = "sandbox-check.app.bapx.in";
 const MAX_READERS: usize = 16;
 
 pub(super) struct PublishedSites {

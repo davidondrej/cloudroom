@@ -40,7 +40,7 @@ ${render(end)}`;
 
 export function renderMarkdown(source: string, resolveLink: (href: string) => string, timeline = false) {
   const tokens = markdown.parse(source, {});
-  const headings: { id: string; title: string; level: number }[] = [];
+  const headings: { id: string; title: string; level: number; text: string }[] = [];
   const ids = new Set(["main"]);
 
   for (const [index, token] of tokens.entries()) {
@@ -51,7 +51,16 @@ export function renderMarkdown(source: string, resolveLink: (href: string) => st
       for (let suffix = 1; ids.has(id); suffix++) id = `${base}-${suffix}`;
       ids.add(id);
       token.attrSet("id", id);
-      headings.push({ id, title, level: Number(token.tag.slice(1)) });
+      headings.push({ id, title, level: Number(token.tag.slice(1)), text: "" });
+    } else if (token.type === "fence" || token.type === "code_block" ||
+        (token.type === "inline" && tokens[index - 1]?.type !== "heading_open")) {
+      const heading = headings.at(-1);
+      if (heading) {
+        const text = token.children?.map(child =>
+          child.type === "softbreak" || child.type === "hardbreak" ? " " : child.content
+        ).join("") ?? token.content;
+        heading.text += " " + text;
+      }
     }
 
     if (token.type === "table_open") {

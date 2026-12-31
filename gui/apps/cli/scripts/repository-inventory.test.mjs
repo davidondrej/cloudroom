@@ -106,6 +106,12 @@ test("checkout CLI preserves generated outputs and rejects drift without writing
     expectFailure("check", /Public ingress, storage or pilot request isolation differs/);
     write(compose, ingress);
 
+    const admin = "core/src/web/admin.rs";
+    const routes = read(admin);
+    write(admin, routes.replace('.route("/domains/{name}/{kind}",', '.route("/old-domains/{name}/{kind}",'));
+    expectFailure("check", /Update the architecture map for core\/src\/web\/admin\.rs/);
+    write(admin, routes);
+
     const dockerfile = inventory.release.image;
     const image = read(dockerfile);
     write(dockerfile, image.replace(/^COPY gui\/README\.md README\.md\n/m, ""));

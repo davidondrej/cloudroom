@@ -128,6 +128,8 @@ h3 { margin: 1.4rem 0 .5rem; font-size: .84rem; }
   margin: 0 0 1.2rem;
 }
 .metrics div { padding: 1rem; border: 1px solid var(--border); border-radius: .7rem; background: var(--panel); }
+#website-release .metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+#website-release dd { font-size: 1rem; overflow-wrap: anywhere; }
 .metrics dt { display: flex; align-items: center; gap: .45rem; margin: 0 0 .5rem; color: var(--muted); font-size: .82rem; }
 .metrics dd { margin: 0; font: 550 1.65rem ui-monospace, monospace; }
 .status-dot { display: inline-block; inline-size: .5rem; block-size: .5rem; border-radius: 50%; background: #b4aab9; flex: 0 0 .5rem; }
@@ -169,6 +171,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 textarea { resize: vertical; }
 form label:not(:first-child) { margin-top: 1rem; }
 
+.dns-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; padding: 1rem; }
+.dns-controls label:first-child { flex: 1 1 14rem; min-width: 0; }
+.dns-controls select { width: 100%; }
+.dns-notice { margin: 0; padding: 0 1rem 1rem; }
+#dns-records td { overflow-wrap: anywhere; }
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; text-align: start; }
 thead { background: #1e1825; }
@@ -295,3 +302,13 @@ thead tr:hover { background: transparent; }
   .copy-heading { align-items: flex-start; }
   .copy-editor :is(input, textarea) { font-size: 1rem; }
 }
+
+.billing-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 1.25rem;
+  padding: 1.25rem;
+}
+.billing-modes h3 { margin: 0; }
+.billing-modes .control { white-space: normal; }
+.billing-plugin { padding: 0 1.25rem 1.25rem; line-height: 1.5; }

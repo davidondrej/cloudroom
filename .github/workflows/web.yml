@@ -8,6 +8,7 @@ on:
       - 'gui/apps/desktop/README.md'
       - 'gui/apps/desktop/package.json'
       - 'gui/apps/www/**'
+      - 'gui/docs/cloud-hosting.md'
       - 'gui/docs/configuration.md'
       - 'gui/docs/release-notes.md'
       - 'gui/package.json'
@@ -70,6 +71,7 @@ jobs:
         run: |
           bash -n deploy/deploy-web.sh
           bash -n deploy/deploy-web-ssh.sh
+          bash deploy/qa/test-actions-deploy.sh
           bash -n deploy/publish-site.sh
           sudo visudo -cf deploy/web-deploy.sudoers
       - name: Build
@@ -151,41 +153,34 @@ jobs:
     if: github.repository == 'getwinharris/agency' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment:
+    outputs:
+      retry_connect: ${{ steps.deliver.outputs.retry_connect }}
+    env:
+      BAPX_ALLOW_CONNECT_RETRY: 'true'
+    environment: &production_environment
       name: public-web-production
       url: https://bapx.in
-    permissions: {}
-    steps:
+    permissions:
+      contents: read
+    steps: &production_steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Deploy verified web image on Hostinger
+        id: deliver
         shell: bash
         env:
           VPS_SSH_HOST: ${{ secrets.VPS_SSH_HOST }}
           VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
-        run: |
-          if [[ ! $GITHUB_SHA =~ ^[0-9a-f]{40}$ ||
-                ! $GITHUB_RUN_ID =~ ^[1-9][0-9]*$ ||
-                ! $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]; then
-            echo 'Invalid GitHub release identity.' >&2
-            exit 1
-          fi
-          if [[ ! $VPS_SSH_HOST =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ||
-                -z $VPS_SSH_KNOWN_HOSTS || -z $VPS_SSH_PRIVATE_KEY ]]; then
-            echo 'Missing or invalid production SSH configuration.' >&2
-            exit 1
-          fi
+        run: bash deploy/actions-deploy.sh
 
-          umask 077
-          ssh_dir=$(mktemp -d "$RUNNER_TEMP/agency-web-ssh.XXXXXXXX")
-          trap 'rm -rf -- "$ssh_dir"' EXIT
-          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > "$ssh_dir/key"
-          printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          unset VPS_SSH_PRIVATE_KEY VPS_SSH_KNOWN_HOSTS
-
-          ssh -F /dev/null -nT -i "$ssh_dir/key" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
-            -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
-            -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
-            -- "bapx-web-deploy@$VPS_SSH_HOST" \
-            "deploy-web $GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+  deploy-retry:
+    needs: deploy
+    if: needs.deploy.outputs.retry_connect == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: *production_environment
+    permissions:
+      contents: read
+    steps: *production_steps

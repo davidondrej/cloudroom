@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { publicPages } from "../src/pages.ts";
 
 test("planned Cloud cards publish monthly allowances and separate mailbox storage", () => {
@@ -19,4 +20,22 @@ test("planned Cloud cards publish monthly allowances and separate mailbox storag
   assert.match(pricing, /₹100\/month per GB/);
   assert.match(pricing, /Each additional mailbox costs ₹100\/month/);
   assert.doesNotMatch(pricing, /billed yearly|annual billing|₹21,600|₹43,200/i);
+});
+
+
+test("web launch links and plan preview replace native installer promotion", () => {
+  const home = readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8");
+  const pages = publicPages();
+  const pricing = pages["pricing/index.html"];
+  for (const html of [home, pricing]) {
+    assert.match(html, /href="https:\/\/app\.bapx\.in\//);
+    assert.doesNotMatch(html, /href="(?:https:\/\/(?:www\.)?bapx\.in)?\/download\/?"/i);
+  }
+  assert.match(home, /bapX Smart[\s\S]*?1 planned 1 GB business mailbox/);
+  for (const amount of ["₹500/month", "₹2,000/month", "₹5,000/month"]) assert.ok(home.includes(amount));
+  assert.match(home, /Included mailbox allowance pending/);
+  assert.match(home, /Paid checkout is not open/);
+  assert.match(pricing, /Hosted-site email is planned for eligible sites on verified domains/);
+  assert.match(pages["download/index.html"], /content="0;url=https:\/\/app\.bapx\.in\//);
+  assert.doesNotMatch(pages["download/index.html"], /Choose your platform|\.dmg|\.apk|Download pending/i);
 });

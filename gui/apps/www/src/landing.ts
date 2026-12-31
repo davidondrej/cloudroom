@@ -14,11 +14,10 @@ export function landingHero(docs: string) {
       <h1 id="headline">Run your coding agents on <em>bapX.</em></h1>
       <p>Connect a Git project to your own Linux Core, run a supported coding agent, and reopen the same thread from the desktop app.</p>
       <div class="actions">
-        <a class="button button-primary" href="${docs}/private-core/">Set up a private Core <span class="arrow" aria-hidden="true"></span></a>
+        <a class="button button-primary" href="https://app.bapx.in/">Open web app <span class="arrow" aria-hidden="true"></span></a>
         <a class="button button-secondary" href="#how-it-works">See the walkthrough <span class="arrow arrow-down" aria-hidden="true"></span></a>
       </div>
       <nav class="hero-resources" aria-label="Product resources">
-        <a href="${docs}/desktop-packaging/">Desktop packages</a>
         <a href="${docs}/">Read Docs</a>
       </nav>
     </div>

@@ -64,6 +64,10 @@ blocker and the safe fallback used.
   [desktop packaging guide](gui/apps/desktop/README.md#build-an-apple-silicon-release-candidate) pass.
 - For App CI, use the Node version in `gui/.nvmrc`, the pnpm version in
   `gui/package.json`, and the Bun version in the App workflow.
+  For changes to the [plugin SDK surface](gui/.github/workflows/check-plugin-sdk-version.mjs),
+  commit matching increases to the SDK compatibility and manifest versions.
+  Check from `gui/` with `node .github/workflows/check-plugin-sdk-version.mjs`
+  with the target branch history available. The npm publication pin is separate.
 - Ship portable agent workflows as Agent Skills and callable tool interfaces
   through MCP. Verify native discovery in the clients listed in
   `gui/docs/configuration.md`. Desktop UI extensions use the Agency plugin runtime.
@@ -227,7 +231,9 @@ superseded releases.
   required checks complete and the exact revision's verified image and release
   manifest are published. Include changes to shared code, build inputs, and
   deployment configuration. Keep production deployment event-driven and verify
-  the exact served revision and rollback image on each release.
+  the exact served revision and rollback image on each release. A timeout
+  before the initial SSH connection may use one fresh Actions runner. Follow
+  that job through completion and verify the served SHA.
 - Ship the first-party web hosts together as one Rust Core release. The landing,
   App entry, Docs, MediaHub, and Admin assets are part of the exact `main` image, not
   independently deployed sites or SPAs. Identify the image by its immutable

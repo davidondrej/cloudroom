@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: gui/.nvmrc
@@ -32,6 +33,11 @@ jobs:
           cache: true
           cache_dependency_path: gui/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: Check plugin SDK compatibility on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          SDK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/workflows/check-plugin-sdk-version.mjs
       - name: Build and typecheck
         run: pnpm exec turbo run build typecheck --filter=@cloudroom/app --filter=@cloudroom/server --filter=@cloudroom/desktop --concurrency=2
       - name: Tests
@@ -56,6 +62,7 @@ jobs:
           apps/app/src/components/secondary-panel/ThreadSecondaryPanelTabContent.markdown-images.test.tsx
           packages/plugin-sdk/src/internal/command-guard.test.ts
           packages/scripts/test/run-cli.test.ts
+          packages/scripts/test/ci-workflow.test.ts
       - name: Session file route checks
         run: pnpm exec vitest run --maxWorkers=2 apps/server/test/public/public-thread-data.test.ts -t 'thread storage|stale scoped session'
       - name: Workspace Automations navigation checks

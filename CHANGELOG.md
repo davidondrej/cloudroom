@@ -5,6 +5,26 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
 
+- Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.
+
+- Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
+
+- Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.
+
+- Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.
+
+- Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
+
+- Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
+
+- Check plugin SDK compatibility version increases on App pull requests.
+
+- Add operator DNS record inspection for supported bapX names in the signed-in Domains panel.
+
+- Open the published hosting pilot from the signed-in operator’s Websites panel.
+
+- Retry a timed-out initial production SSH connection once on a fresh GitHub Actions runner.
+
 - Show the static hosting pilot’s assigned hostname and selected publication in the signed-in operator’s Websites panel.
 
 - Update planned Smart, Pro and Max monthly Cloud pricing and mailbox allowances. Paid checkout remains pending.
@@ -22,6 +42,9 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 - Separate upcoming bapX Agent Cloud, self-hosted Private Core readiness, and the connected Cloudroom account controls in desktop Settings.
 
 - Mark paid Cloud as coming soon until checkout is ready and clarify that Free is local-only, with no hosted mailbox, website, or cloud agent.
+
+- Make the public landing and Pricing web-first. Retire the installer page
+  without breaking existing bookmarks, and show planned Cloud and mailbox coverage.
 
 - Add local Git project source maps and indexes to `bapx-cli project inventory` and the `room-cli` alias, without changing the Agency architecture generator.
 

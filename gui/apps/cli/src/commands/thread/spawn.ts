@@ -603,7 +603,8 @@ export function registerSpawnCommand(
         const sdk = createCliRoomSdk(getUrl(), DEFAULT_BB_REQUEST_TIMEOUT_MS);
         let thread: Thread;
         try {
-          const model = opts.model && (await preferCallerModel(sdk, opts.model));
+          // Cloud requires an explicit model for its selected provider.
+          const model = opts.model && (cloudTarget ? opts.model : await preferCallerModel(sdk, opts.model));
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,

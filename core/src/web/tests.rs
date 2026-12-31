@@ -187,6 +187,53 @@ async fn account_pages_and_apis_use_only_the_canonical_origin() {
             StatusCode::NOT_FOUND
         );
     }
+    let dns = "/api/admin/domains";
+    let dns_records = "/api/admin/domains/bapx.in/A";
+    for route in [dns, dns_records] {
+        assert_eq!(
+            get(APEX, route).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for host in [admin::HOST, MEDIAHUB, "tenant.app.bapx.in"] {
+            assert_eq!(
+                get(host, route)
+                    .header(header::COOKIE, &operator_cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    let operator_dns = |path| get(APEX, path).header(header::COOKIE, &operator_cookie);
+    let catalog = operator_dns(dns).send().await.unwrap();
+    assert_eq!(catalog.status(), StatusCode::OK);
+    assert_eq!(catalog.headers()[header::CACHE_CONTROL], "no-store");
+    let catalog = catalog.json::<Value>().await.unwrap();
+    assert!(
+        catalog["names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(PILOT_HOST))
+    );
+    assert!(catalog["types"].as_array().unwrap().contains(&json!("MX")));
+    assert_eq!(
+        operator_dns("/api/admin/domains/unassigned.example/A")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator_dns("/api/admin/domains/bapx.in/ANY")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let websites = "/api/admin/websites";
     assert_eq!(
         get(APEX, websites).send().await.unwrap().status(),
@@ -267,6 +314,17 @@ async fn account_pages_and_apis_use_only_the_canonical_origin() {
     let member = post(origin, "signup", signup.clone()).send().await.unwrap();
     assert_eq!(member.status(), StatusCode::OK);
     let member_cookie = cookie_pair(&member);
+    for route in [dns, dns_records] {
+        assert_eq!(
+            get(APEX, route)
+                .header(header::COOKIE, &member_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     assert_eq!(
         get(APEX, websites)
             .header(header::COOKIE, &member_cookie)
@@ -678,4 +736,54 @@ async fn published_host_serves_its_own_artifacts_and_never_enters_first_party_ro
         0
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn docs_search_diagnostics_accept_only_fixed_kinds_on_the_docs_origin() {
+    for (host, origin, kind, expected) in [
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "timeout",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "index",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "unavailable",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "docs.bapx.in",
+            "https://docs.bapx.in",
+            "other",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "bapx.in",
+            "https://docs.bapx.in",
+            "timeout",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "docs.bapx.in",
+            "https://other.test",
+            "timeout",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        assert_eq!(
+            docs_search_failure(headers, axum::extract::Path(kind.into())).await,
+            expected
+        );
+    }
 }

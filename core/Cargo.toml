@@ -37,6 +37,7 @@ lettre = { version = "=0.11.24", optional = true, default-features = false, feat
 
 # File flags for Unix staging account files and Linux site snapshots.
 libc = "0.2"
+hickory-resolver = "0.26.4"
 
 # Standard unit tests retain the fixture coverage without enabling an
 # executable staging route in the ordinary production build.
