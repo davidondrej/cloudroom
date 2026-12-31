@@ -58,13 +58,13 @@ describe("bb-official marketplace generator", () => {
     );
 
     expect(catalog.name).toBe(BUNDLED_MARKETPLACE_NAME);
-    expect(catalog.displayName).toBe("Cloudroom Official");
+    expect(catalog.displayName).toBe("Bundled with bapX");
     expect(catalog.categories).toEqual(PLUGIN_CATALOG_CATEGORIES);
     expect(catalog.plugins).toHaveLength(BUNDLED_PLUGINS.length);
     expect(catalog.collections).toEqual([
       {
         id: "bb-official",
-        displayName: "Cloudroom Official",
+        displayName: "Bundled with bapX",
         pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
       },
     ]);

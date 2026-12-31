@@ -25,6 +25,7 @@ export function ResourceToolbar({
   searchPlaceholder,
   searchLabel,
   onSearchChange,
+  onSearchBlur,
   leading,
   controls,
   action,
@@ -33,6 +34,7 @@ export function ResourceToolbar({
   searchPlaceholder: string;
   searchLabel?: string;
   onSearchChange: (value: string) => void;
+  onSearchBlur?: () => void;
   leading?: ReactNode;
   controls?: ReactNode;
   action?: ReactNode;
@@ -51,6 +53,7 @@ export function ResourceToolbar({
         <Input
           value={searchValue}
           onChange={(event) => onSearchChange(event.target.value)}
+          onBlur={onSearchBlur}
           placeholder={searchPlaceholder}
           aria-label={searchLabel ?? searchPlaceholder}
           className="h-8 pl-8"

@@ -126,7 +126,7 @@ describe("MarketplacesSettingsSection", () => {
 
   it("offers Remove only for third-party marketplaces", async () => {
     stubFetch([
-      { ...OFFICIAL, name: "bb-official", displayName: "Cloudroom Official" },
+      { ...OFFICIAL, name: "bb-official", displayName: "Bundled with bapX" },
       OFFICIAL,
       ACME,
     ]);
@@ -135,7 +135,7 @@ describe("MarketplacesSettingsSection", () => {
 
     await screen.findByText("Acme Plugins");
     expect(
-      screen.queryByRole("button", { name: "Remove Cloudroom Official" }),
+      screen.queryByRole("button", { name: "Remove Bundled with bapX" }),
     ).toBeNull();
     expect(screen.queryByRole("button", { name: "Remove BB Community" })).toBeNull();
     expect(screen.getByText("By Cloudroom")).toBeTruthy();

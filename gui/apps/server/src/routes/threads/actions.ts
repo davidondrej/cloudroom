@@ -48,8 +48,9 @@ import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
 import { validatePromptAttachmentReferences } from "../../services/projects/attachments.js";
 import {
   createQueuedMessageForThread,
+  drainedQueuedMessageStatus,
+  queuedMessageAwaitingAcknowledgementError,
   sendQueuedMessageNow,
-  wasQueuedMessageDrainAccepted,
 } from "../../services/threads/queued-messages.js";
 import {
   ensureThreadIsNotAwaitingUserInteraction,
@@ -207,6 +208,7 @@ function buildActivePinnedThreadRootListResponse(
 }
 
 function assertPinnedThreadOrderResult(
+  db: AppDeps["db"],
   result: ReorderPinnedThreadResult,
 ): void {
   switch (result.kind) {
@@ -224,6 +226,19 @@ function assertPinnedThreadOrderResult(
         409,
         "invalid_request",
         "Pinned thread order is invalid",
+      );
+    case "grouped_pin":
+      try {
+        // Name the top-level pin only if the reorder API would accept it.
+        requirePublicThread(db, result.rootThreadId);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        throw new ApiError(409, "invalid_request", "Pinned thread order changed");
+      }
+      throw new ApiError(
+        409,
+        "invalid_request",
+        `Pinned thread ${result.threadId} is grouped under its pinned parent ${result.parentThreadId}, so it has no top-level pin order. Reorder only top-level pins; its top-level pin is ${result.rootThreadId}.`,
       );
   }
 }
@@ -290,14 +305,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadQueueIsWritable(thread);
     // A delivered message stays "sent" even if its turn now asks the user (#1954).
-    if (
-      wasQueuedMessageDrainAccepted(deps.db, {
-        queuedMessageId: context.req.param("queuedMessageId"),
-        threadId: thread.id,
-      })
-    ) {
+    const drained = drainedQueuedMessageStatus(deps.db, {
+      queuedMessageId: context.req.param("queuedMessageId"),
+      threadId: thread.id,
+    });
+    if (drained === "sent") {
       return context.json({ ok: true, delivery: "sent" as const });
     }
+    if (drained === "awaiting") throw queuedMessageAwaitingAcknowledgementError();
     ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
     const result = await sendQueuedMessageNow(deps, {
       queuedMessageId: context.req.param("queuedMessageId"),
@@ -603,6 +618,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   patch(routes.pinOrder, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     assertPinnedThreadOrderResult(
+      deps.db,
       reorderPinnedThread({
         db: deps.db,
         notifier: deps.hub,

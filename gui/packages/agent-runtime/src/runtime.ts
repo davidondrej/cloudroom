@@ -890,6 +890,19 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     }
   }
 
+  /**
+   * A job that ends while the session is idle makes Claude start its own turn a moment later. Restart the idle
+   * clock, or the reaper can stop Claude before that turn opens and the thread never wakes (#1114).
+   */
+  function observeBackgroundWork(event: ThreadEvent): void {
+    if (
+      backgroundWorkState.observe(event) &&
+      idleProviderSessionSinceMsByThreadId.has(event.threadId)
+    ) {
+      idleProviderSessionSinceMsByThreadId.set(event.threadId, Date.now());
+    }
+  }
+
   function observeOpenTurnActivity(event: ThreadEvent): void {
     if (turnState.getActiveTurnId(event.threadId) === null) {
       openTurnActivity.delete(event.threadId);
@@ -1013,7 +1026,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return null;
     }
 
-    if (args.nowMs - idleSinceMs < args.idleForMs) {
+    // A zero age frees the session now, even if a job just restarted its idle clock.
+    if (args.idleForMs > 0 && args.nowMs - idleSinceMs < args.idleForMs) {
       return null;
     }
 
@@ -1390,7 +1404,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       }
       turnState.observe(normalizedEvent);
       observeOpenTurnActivity(normalizedEvent);
-      backgroundWorkState.observe(normalizedEvent);
+      observeBackgroundWork(normalizedEvent);
       observeProviderSessionIdleState(normalizedEvent);
       options.onEvent(normalizedEvent);
       threadGoalState.observe(normalizedEvent);

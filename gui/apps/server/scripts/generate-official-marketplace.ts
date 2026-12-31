@@ -289,13 +289,13 @@ export async function generateRoomOfficialMarketplace(args: {
   const document = {
     schemaVersion: 2,
     name: BUNDLED_MARKETPLACE_NAME,
-    displayName: "Cloudroom Official",
-    description: "Plugins that ship with Cloudroom.",
+    displayName: "Bundled with bapX",
+    description: "Plugins that ship with bapX.",
     categories: PLUGIN_CATALOG_CATEGORIES,
     collections: [
       {
         id: "bb-official",
-        displayName: "Cloudroom Official",
+        displayName: "Bundled with bapX",
         pluginIds: entries.map((entry) => entry.id),
       },
     ],

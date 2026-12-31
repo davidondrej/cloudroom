@@ -22,7 +22,7 @@ import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { HoverCardTrigger } from "@cloudroom/shared-ui/hover-card";
 import { SidebarStickyTier } from "@/components/ui/sidebar.js";
-import { NavLink } from "react-router";
+import { Link } from "react-router";
 import {
   ThreadActionsContextMenu,
   ThreadActionsMenu,
@@ -39,7 +39,7 @@ import { useInlineThreadTitle } from "@/components/thread/InlineThreadTitle";
 import {
   preventPurposeOpenOnFocus,
   SidebarThreadPurposeHoverCard,
-  threadPurposeShowInSidebarAtom,
+  useSidebarPurposeCard,
 } from "@/components/thread/ThreadPurposeHoverCard";
 import {
   COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
@@ -111,7 +111,6 @@ import {
 import { pluginIconName } from "@/components/plugin/PluginIcon";
 import { useComputerUseActivity } from "@/lib/computer-use-active";
 import { usePluginThreadRowStatus } from "@/lib/plugin-thread-row-status";
-import { useLoopThreadLabel } from "@/lib/loop-threads";
 import { harnessIconModeAtom } from "@/components/settings/HarnessIconsSetting";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
@@ -119,7 +118,7 @@ import { getProviderIconInfo } from "@/lib/provider-icon";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
 
-/** A small glyph after the title (loop, other project); a click opens the row, hovering names it. */
+/** A small glyph after the title (other project); a click opens the row, hovering names it. */
 function ThreadTitleMark({
   icon,
   label,
@@ -635,9 +634,7 @@ function ThreadRowComponent({
   const prefetchOnHover = usePrefetchThreadOnHover(thread.id);
   const pluginThreadRowStatus = usePluginThreadRowStatus(thread.id);
   const harnessIconMode = useAtomValue(harnessIconModeAtom);
-  const sidebarPurpose = useAtomValue(threadPurposeShowInSidebarAtom)
-    ? (thread.purpose ?? null)
-    : null;
+  const sidebarCard = useSidebarPurposeCard(thread.id, thread.purpose ?? null);
   const showActive = isActive;
   const hasPendingInteraction = thread.hasPendingInteraction;
   const threadRuntimeBusy = isRuntimeBusyThread(thread);
@@ -652,7 +649,6 @@ function ThreadRowComponent({
   const threadUnreadSuccess = threadUnreadDone && !threadUnreadError;
   const threadTitle = getThreadDisplayTitle(thread);
   const labelTitle = useThreadTitleDisplayText(threadTitle);
-  const loopLabel = useLoopThreadLabel(thread.id);
   const crossProjectName = useSidebarProjectName(crossProjectId);
   const crossProjectLabel =
     crossProjectId === null
@@ -908,9 +904,10 @@ function ThreadRowComponent({
     );
   const rowContent = (
     <>
-      <NavLink
+      <Link
         ref={rowLinkRef}
         to={getThreadRoutePath({ projectId, threadId: thread.id })}
+        aria-current={isActive ? "page" : undefined}
         data-sidebar-thread-shortcut-target=""
         data-sidebar-thread-id={thread.id}
         data-sidebar-project-id={projectId}
@@ -972,7 +969,7 @@ function ThreadRowComponent({
               "bb-thread-title",
               waiting && "flex-col font-semibold text-foreground",
             )}
-            title={sidebarPurpose ? undefined : labelTitle}
+            title={sidebarCard ? undefined : labelTitle}
             onDoubleClick={startTitleEditing}
           >
             {waiting ? (
@@ -989,13 +986,6 @@ function ThreadRowComponent({
             )}
           </span>
         )}
-        {loopLabel !== null ? (
-          <ThreadTitleMark
-            icon="Repeat"
-            label={loopLabel}
-            onClick={() => rowLinkRef.current?.click()}
-          />
-        ) : null}
         {crossProjectLabel !== null ? (
           <ThreadTitleMark
             icon="FolderExport"
@@ -1143,7 +1133,7 @@ function ThreadRowComponent({
 
   return (
     <SidebarThreadPurposeHoverCard
-      purpose={isEditing ? null : sidebarPurpose}
+      card={isEditing ? null : sidebarCard}
       threadId={thread.id}
     >
       <ThreadActionsContextMenu

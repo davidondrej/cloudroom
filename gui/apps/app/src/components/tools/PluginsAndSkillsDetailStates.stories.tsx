@@ -29,7 +29,6 @@ import {
   CatalogPluginDetailBanner,
   PluginDetail,
   PluginDetailBanners,
-  PluginProvenancePill,
 } from "@/components/tools/PluginDetail";
 import {
   ProviderLogo,
@@ -259,12 +258,12 @@ export function SkillDetailStates() {
       </State>
 
       <State
-        name="Cloudroom Official"
-        note="A skill that ships with Cloudroom uses the same publisher badge as a Cloudroom Official plugin. Its read-only behavior remains a separate permission fact."
+        name="Bundled with bapX"
+        note="A skill that ships with Cloudroom uses the same publisher badge as a Bundled with bapX plugin. Its read-only behavior remains a separate permission fact."
       >
         <Skill
           titleBadge={{
-            label: "Cloudroom Official",
+            label: "Bundled with bapX",
             tooltip: "Ships with Cloudroom",
           }}
         />
@@ -513,9 +512,9 @@ const UNINSTALLED_CATALOG_PLUGIN = {
   collections: [],
   source: "builtin:github",
   repositoryUrl: null,
-  marketplaceDisplayName: "Cloudroom Official",
+  marketplaceDisplayName: "Bundled with bapX",
   publisherKey: "bb-official",
-  publisherLabel: "Cloudroom Official",
+  publisherLabel: "Bundled with bapX",
   official: true,
   author: null,
   installed: false,
@@ -582,27 +581,17 @@ function FailedReleaseLifecycle() {
   return <Plugin plugin={plugin} />;
 }
 
-function Plugin({
-  plugin,
-  isLoading = false,
-}: {
-  plugin: PluginListItem | null;
-  isLoading?: boolean;
-}) {
+function Plugin({ plugin }: { plugin: PluginListItem }) {
   return (
     <div className="flex min-w-0 flex-col">
-      {plugin === null ? null : (
-        <div className="-mx-4 md:-mx-5">
-          <PluginDetailBanners plugin={plugin} />
-        </div>
-      )}
+      <div className="-mx-4 md:-mx-5">
+        <PluginDetailBanners plugin={plugin} />
+      </div>
       <div className="pt-3 md:pt-4">
         <PluginDetail
-          isLoading={isLoading}
           plugin={plugin}
           pending={false}
           openSourceDisabled
-          onToggle={noop}
           onEdit={noop}
           onOpenSource={noop}
           onDelete={noop}
@@ -639,7 +628,7 @@ function CatalogPlugin({
           entryId: entry.entryId,
           pluginId: entry.pluginId,
           marketplace: "bb-official",
-          publisherLabel: "Cloudroom Official",
+          publisherLabel: "Bundled with bapX",
           displayName: entry.displayName,
           icon: entry.icon,
           iconUrl: entry.iconUrl,
@@ -688,11 +677,11 @@ export function PluginDetailStates() {
     <PluginStoryQueryBoundary>
       <Story
         title="Plugin detail states"
-        description="An uninstalled Cloudroom Official plugin shows the catalog facts bb can verify and offers Install. Once installed, the page adds runtime capabilities, settings, services, and schedules when they apply."
+        description="An uninstalled Bundled with bapX plugin shows the catalog facts bb can verify and offers Install. Once installed, the page adds runtime capabilities, settings, services, and schedules when they apply."
       >
         <State
           name="Before ownership"
-          note="An uninstalled Cloudroom Official plugin opens as a real detail page. Install is the primary header action; the full-trust confirmation is the commit step."
+          note="An uninstalled Bundled with bapX plugin opens as a real detail page. Install is the primary header action; the full-trust confirmation is the commit step."
         >
           <CatalogPlugin />
         </State>
@@ -772,14 +761,14 @@ export function PluginDetailStates() {
         </State>
 
         <State
-          name="Cloudroom Official · catalog"
-          note="Installed from bb's catalog. It shares the Cloudroom Official badge with built-in plugins, while its install date and ownership menu preserve the lifecycle difference."
+          name="Bundled with bapX · catalog"
+          note="Installed from bb's catalog. It shares the Bundled with bapX badge with built-in plugins, while its install date and ownership menu preserve the lifecycle difference."
         >
           <Plugin plugin={CATALOG_PLUGIN} />
         </State>
 
         <State
-          name="Cloudroom Official · built-in"
+          name="Bundled with bapX · built-in"
           note="Ships with Cloudroom. The badge matches catalog-installed official plugins; the missing install date and ownership menu show that it cannot be uninstalled separately."
         >
           <Plugin plugin={BUNDLED_PLUGIN} />
@@ -807,7 +796,11 @@ export function PluginDetailStates() {
         </State>
 
         <State name="Route loading" note="Before the plugin list resolves.">
-          <Plugin plugin={null} isLoading />
+          <ResourceListState
+            state="loading"
+            message="Loading plugin"
+            layout="detail"
+          />
         </State>
 
         <State
@@ -1127,7 +1120,7 @@ export function ResourceControlStates() {
                 onAction={noop}
               />
             }
-            meaning="Canonical Cloudroom Official plugin acquisition action on both Browse and the pre-ownership detail page."
+            meaning="Canonical Bundled with bapX plugin acquisition action on both Browse and the pre-ownership detail page."
           />
           <ControlRow
             state="Plugin · installing"
@@ -1173,19 +1166,23 @@ export function ResourceControlStates() {
           description="Badges appear only when provenance changes how the resource should be understood. Ordinary owned resources stay unlabelled in their detail-page stories."
         >
           <ControlRow
-            state="Plugin · Cloudroom Official catalog"
-            control={<PluginProvenancePill plugin={CATALOG_PLUGIN} />}
+            state="Plugin · Bundled with bapX catalog"
+            control={
+              <ProvenancePill label={CATALOG_PLUGIN.publisherLabel ?? ""} />
+            }
             meaning="Published by bb and installed from the catalog."
           />
           <ControlRow
-            state="Plugin · Cloudroom Official built-in"
-            control={<PluginProvenancePill plugin={BUNDLED_PLUGIN} />}
+            state="Plugin · Bundled with bapX built-in"
+            control={
+              <ProvenancePill label={BUNDLED_PLUGIN.publisherLabel ?? ""} />
+            }
             meaning="Ships with Cloudroom. The same badge communicates publisher; lifecycle differences remain in metadata and actions."
           />
           <ControlRow
-            state="Skill · Cloudroom Official"
+            state="Skill · Bundled with bapX"
             control={
-              <ProvenancePill label="Cloudroom Official" tooltip="Ships with Cloudroom" />
+              <ProvenancePill label="Bundled with bapX" tooltip="Ships with Cloudroom" />
             }
             meaning="A skill that ships with Cloudroom."
           />
@@ -1292,7 +1289,7 @@ export function ResourceControlStates() {
             meaning="Local sources can be edited, opened, submitted to the marketplace, or removed from bb without deleting the source directory."
           />
           <ControlRow
-            state="Cloudroom Official built-in actions"
+            state="Bundled with bapX built-in actions"
             control={<NoControl>No ownership menu</NoControl>}
             meaning="Built-in plugins cannot be uninstalled or source-edited here."
           />
@@ -1349,7 +1346,7 @@ export function ResourceControlStates() {
           <ControlRow
             state="Read-only actions"
             control={<NoControl>No ownership menu</NoControl>}
-            meaning="Cloudroom Official, Included, and Imported skills expose provenance without pretending they are mutable."
+            meaning="Bundled with bapX, Included, and Imported skills expose provenance without pretending they are mutable."
           />
         </ControlTable>
 
