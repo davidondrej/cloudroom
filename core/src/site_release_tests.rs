@@ -210,7 +210,9 @@ fn legacy_publication_refuses_reserved_site_without_affecting_sibling() {
     // must fence ordinary publication rather than be silently ignored.
     let reservation = site.join(".managed-release-intent");
     let mut intent = create_file(&reservation, 0o600).unwrap();
-    intent.write_all(b"unknown managed release reservation").unwrap();
+    intent
+        .write_all(b"unknown managed release reservation")
+        .unwrap();
     intent.sync_all().unwrap();
     sync_directory(&site).unwrap();
 
