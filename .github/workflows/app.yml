@@ -64,6 +64,8 @@ jobs:
           packages/plugin-sdk/src/internal/command-guard.test.ts
           packages/scripts/test/run-cli.test.ts
           packages/scripts/test/ci-workflow.test.ts
+      - name: Room fork snapshot security and transfer regression
+        run: pnpm exec vitest run --maxWorkers=2 apps/server/test/security/fork-snapshot-submodule-config.test.ts apps/server/test/services/cloudroom-fork-code.test.ts
       - name: Hosting CLI capability and denial checks
         run: |
           pnpm exec turbo run typecheck --filter=bb-plugin-hosting --concurrency=2
