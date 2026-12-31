@@ -685,6 +685,13 @@ impl Adapter for Protocol {
                     let said = error.as_deref().unwrap_or("usage limit reached");
                     error = Some(super::plan_limit_error("Codex", resets, said));
                 }
+                // Do not drain the next user messages through a rejected selected login.
+                if params["turn"]["status"] == "failed"
+                    && params["turn"]["error"]["codexErrorInfo"] == "unauthorized"
+                {
+                    events.push(Event::Authentication { accepted: false });
+                    error = Some(super::auth::LOGIN_REJECTED.to_owned());
+                }
                 events.extend(state.finished(
                     params["turn"]["status"].as_str().unwrap_or("unknown"),
                     error,

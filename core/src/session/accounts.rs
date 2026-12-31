@@ -57,6 +57,22 @@ impl PlanState {
     }
 }
 
+/// Bind to the provider-reported, verified ChatGPT account without saving its email.
+fn account_fingerprint(email: &str) -> Option<String> {
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() || email.len() > 320 {
+        return None;
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, email.as_bytes());
+    Some(
+        digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 /// A plan-limit error that promised a resume time Core will not keep (4 resumes used): point to a switch instead.
 pub(super) fn unpromise(mut error: String) -> String {
     if let Some(start) = error.find("Resumes at ")
@@ -287,6 +303,85 @@ impl Manager {
         *self.codex_reported.lock().unwrap() = None;
         self.clear_plan("codex", true);
         self.clear_plan("pi", true);
+    }
+
+    /// A private account probe, cached by CodexAuth; failure leaves account identity unknown.
+    pub(super) async fn codex_turn_account(&self) -> Option<String> {
+        let status =
+            tokio::time::timeout(Duration::from_secs(5), self.codex_auth.status(&self.config))
+                .await
+                .ok()?;
+        if !matches!(status.state, "connected" | "limited") {
+            return None;
+        }
+        account_fingerprint(status.email.as_deref()?)
+    }
+
+    /// Only a user's single-session Resume may clear a rejected Codex login's pause. A fresh probe
+    /// checks the selected login without switching it, and the receipt revision is checked again
+    /// under the session lock before release. Ordinary Stop/Resume behavior is untouched.
+    pub async fn resume_user(
+        self: &Arc<Self>,
+        id: &str,
+        request: String,
+        input: Value,
+    ) -> Result<Receipt> {
+        let (pause, binding, expected_account) = {
+            let local = self.local.lock().unwrap();
+            let session = local.sessions.get(id).ok_or(Error::NotFound)?;
+            if let Some(receipt) = Self::retry(session, &request, "resume", &input)? {
+                return Ok(receipt);
+            }
+            if input["keep_paused"] == true {
+                (None, None, None)
+            } else {
+                let binding = session.codex_auth_origin.clone();
+                let expected = binding
+                    .as_deref()
+                    .and_then(|origin| local.journal.codex_auth_binding(origin));
+                (session.codex_auth_pause.clone(), binding, expected)
+            }
+        };
+        let Some(pause) = pause else {
+            return self.command(id, request, "resume", input);
+        };
+        let (Some(binding), Some(expected_account)) = (binding, expected_account) else {
+            return Err(Error::Conflict(
+                "Cannot identify the rejected Codex subscription. Its queue remains paused.",
+            ));
+        };
+        self.codex_auth
+            .with_verified(&self.config, |status| {
+                if status.state != "connected" || status.limit.is_some_and(|(credits, _)| credits) {
+                    return Err(Error::Conflict(runtime::auth::LOGIN_REJECTED));
+                }
+                let account = status.email.as_deref().and_then(account_fingerprint);
+                if account.as_deref() != Some(expected_account.as_str()) {
+                    return Err(Error::Conflict(
+                        "Sign in to the same Codex subscription before resuming its queue.",
+                    ));
+                }
+                self.apply_codex_status(&status);
+                let receipt = self.command_inner(
+                    id,
+                    request,
+                    "resume",
+                    input,
+                    false,
+                    CommandOrigin::VerifiedCodexResume {
+                        pause: &pause,
+                        binding: &binding,
+                        digest: &expected_account,
+                    },
+                )?;
+                self.local
+                    .lock()
+                    .unwrap()
+                    .journal
+                    .remove_codex_auth_binding(&binding);
+                Ok(receipt)
+            })
+            .await
     }
 
     /// Verify a login installed outside the core, then continue quota-stopped work.

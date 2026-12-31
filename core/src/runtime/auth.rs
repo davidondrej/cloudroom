@@ -400,6 +400,18 @@ impl CodexAuth {
     pub async fn verify(&self, config: &Config) -> Status {
         Self::inspect(&mut *self.state.lock().await, config, true).await
     }
+    /// Run a synchronous action against a fresh verification without interleaving a different
+    /// local account login or import through this controller.
+    pub(crate) async fn with_verified<T: Send>(
+        &self,
+        config: &Config,
+        action: impl FnOnce(Status) -> T + Send,
+    ) -> T {
+        let mut state = self.state.lock().await;
+        let status = Self::inspect(&mut state, config, true).await;
+        action(status)
+    }
+
     pub async fn take_switched(&self) -> bool {
         std::mem::take(&mut self.state.lock().await.switched)
     }

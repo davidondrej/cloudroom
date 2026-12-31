@@ -2,7 +2,8 @@
 use super::*;
 
 /// Bump when `apply` builds state differently, so older snapshots are replayed from the journal instead.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
+pub(super) const CODEX_AUTH_PAUSE: &str = "codex_auth_pause_";
 /// A busy sandbox wrote up to ~100k records an hour; this bounds the replay after an unplanned stop.
 const SNAPSHOT_EVERY: u64 = 20_000;
 
@@ -127,6 +128,8 @@ struct Derived {
     harness_pid: Option<u32>,
     usage_limited: bool,
     #[serde(default)]
+    codex_auth_origin: Option<String>,
+    #[serde(default)]
     usage_resets_ms: Option<u64>,
     #[serde(default)]
     resume_loop: Option<String>,
@@ -166,6 +169,7 @@ impl Derived {
             close_request: s.close_request.clone(),
             harness_pid: s.harness_pid,
             usage_limited: s.usage_limited,
+            codex_auth_origin: s.codex_auth_origin.clone(),
             usage_resets_ms: s.usage_resets_ms,
             resume_loop: s.resume_loop.clone(),
             resume_spent: s.resume_spent.clone(),
@@ -192,6 +196,7 @@ impl Derived {
         s.close_request = self.close_request;
         s.harness_pid = self.harness_pid;
         s.usage_limited = self.usage_limited;
+        s.codex_auth_origin = self.codex_auth_origin;
         s.usage_resets_ms = self.usage_resets_ms;
         s.resume_loop = self.resume_loop;
         s.resume_spent = self.resume_spent;
@@ -308,6 +313,28 @@ impl Local {
             counts.last_activity = counts.last_activity.max(session.last_activity);
         }
         counts
+    }
+
+    /// Record authentication pause as an ordinary Stop, so an older executable also holds the queue.
+    pub(super) fn hold_codex_auth(&mut self, id: &str) -> Result<()> {
+        let session = &self.sessions[id];
+        if session.codex_auth_pause.is_some() {
+            return Ok(());
+        }
+        let request = format!("{CODEX_AUTH_PAUSE}{}_{}", self.journal.last() + 1, now_ms());
+        let account_bound = session
+            .codex_turn_account
+            .as_ref()
+            .filter(|(turn, _)| Some(turn) == session.current_request.as_ref())
+            .is_some_and(|(_, account)| {
+                self.journal
+                    .store_codex_auth_binding(&request, account)
+                    .is_ok()
+            });
+        let receipt = json!({"request_id":request,"command":"stop","state":"accepted",
+            "input":{"codex_auth_pause":true,"account_bound":account_bound}});
+        self.append(id, "receipt", receipt, None)?;
+        self.finish_receipt(id, &request, "completed")
     }
 
     pub(super) fn finish_receipt(&mut self, id: &str, request: &str, state: &str) -> Result<()> {
@@ -515,13 +542,28 @@ impl Local {
                 {
                     if receipt.command == "stop" {
                         let agent = super::thread::agent_stop(&receipt.request_id);
-                        session.agent_paused =
-                            agent && (session.agent_paused || !session.queue_paused);
+                        let authentication = session.harness == runtime::Kind::Codex
+                            && receipt.request_id.starts_with(CODEX_AUTH_PAUSE)
+                            && receipt.input["codex_auth_pause"] == true;
+                        if authentication {
+                            session.codex_auth_origin = (receipt.input["account_bound"] == true)
+                                .then(|| receipt.request_id.clone());
+                        }
+                        // A later Stop changes this revision, never authorizes an unverified resume.
+                        if authentication || session.codex_auth_pause.is_some() {
+                            session.codex_auth_pause = Some(receipt.request_id.clone());
+                            session.agent_paused = false;
+                        } else {
+                            session.agent_paused =
+                                agent && (session.agent_paused || !session.queue_paused);
+                        }
                         session.queue_paused = true;
                     }
                     // Only a resume without `keep_paused` lifts the pause; older journals never have it.
                     if receipt.command == "resume" && receipt.input["keep_paused"] != true {
                         session.queue_paused = false;
+                        session.codex_auth_pause = None;
+                        session.codex_auth_origin = None;
                     }
                 }
                 if receipt.command == "close" {
