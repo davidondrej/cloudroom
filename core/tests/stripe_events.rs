@@ -141,7 +141,8 @@ fn credit_renewal(start: u64, end: u64) -> Current {
 fn deliver(f: &Fixture, id: &str, at: u64, current: Current) {
     let raw = serde_json::to_vec(&event(id, "invoice.paid")).unwrap();
     assert_eq!(
-        f.ledger().deliver(&f.sign(&raw, at), &raw, at, |_| Some(current)),
+        f.ledger()
+            .deliver(&f.sign(&raw, at), &raw, at, |_| Some(current)),
         Ok(Outcome::Applied)
     );
 }
@@ -408,15 +409,15 @@ fn paid_labels_and_mismatched_collection_cannot_grant_a_workspace() {
     empty.subscription["latest_invoice"]["payments"]["data"] = json!([]);
     cases.push(("paid_label_only", empty));
     let mut pending = paid();
-    pending.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]
-        ["status"] = json!("processing");
+    pending.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]["status"] =
+        json!("processing");
     cases.push(("processing", pending));
     let mut partial = paid();
     partial.subscription["latest_invoice"]["payments"]["data"][0]["amount_paid"] = json!(1);
     cases.push(("partial_assignment", partial));
     let mut short = paid();
-    short.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]
-        ["amount_received"] = json!(1);
+    short.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]["amount_received"] =
+        json!(1);
     cases.push(("partial_intent", short));
     let mut unexpanded = paid();
     unexpanded.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"] =
@@ -427,23 +428,23 @@ fn paid_labels_and_mismatched_collection_cannot_grant_a_workspace() {
         json!("in_other");
     cases.push(("foreign_invoice_payment", wrong_invoice));
     let mut wrong_customer = paid();
-    wrong_customer.subscription["latest_invoice"]["payments"]["data"][0]["payment"]
-        ["payment_intent"]["customer"] = json!("cus_b");
+    wrong_customer.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]
+        ["customer"] = json!("cus_b");
     cases.push(("foreign_customer", wrong_customer));
     let mut wrong_subscription = paid();
-    wrong_subscription.subscription["latest_invoice"]["parent"]["subscription_details"]
-        ["subscription"] = json!("sub_b");
+    wrong_subscription.subscription["latest_invoice"]["parent"]["subscription_details"]["subscription"] =
+        json!("sub_b");
     cases.push(("foreign_subscription", wrong_subscription));
     let mut live = paid();
-    live.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]
-        ["livemode"] = json!(true);
+    live.subscription["latest_invoice"]["payments"]["data"][0]["payment"]["payment_intent"]["livemode"] =
+        json!(true);
     cases.push(("live_intent", live));
     let mut usd = paid();
     usd.subscription["latest_invoice"]["currency"] = json!("usd");
     cases.push(("wrong_currency", usd));
     let mut stale_price = paid();
-    stale_price.subscription["latest_invoice"]["lines"]["data"][0]["pricing"]["price_details"]
-        ["price"] = json!("price_c");
+    stale_price.subscription["latest_invoice"]["lines"]["data"][0]["pricing"]["price_details"]["price"] =
+        json!("price_c");
     cases.push(("wrong_invoice_price", stale_price));
     let mut stale_period = paid();
     stale_period.subscription["latest_invoice"]["lines"]["data"][0]["period"]["end"] = json!(NOW);
@@ -577,7 +578,8 @@ fn previously_collected_subscription_allows_only_proven_credit_cover_for_renewal
     // Reopening still finds the valid grant and does not perform another lookup.
     let raw = serde_json::to_vec(&event("evt_valid_credit_upgrade", "invoice.paid")).unwrap();
     assert_eq!(
-        f.ledger().deliver(&f.sign(&raw, later), &raw, later, |_| panic!()),
+        f.ledger()
+            .deliver(&f.sign(&raw, later), &raw, later, |_| panic!()),
         Ok(Outcome::Duplicate)
     );
 }
