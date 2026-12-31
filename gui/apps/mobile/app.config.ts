@@ -80,7 +80,7 @@ const config: ExpoConfig = {
     // APNs. A free team can't sign it, so `.dev` builds drop it (below) and have no push: the Settings switch stays hidden.
     ["expo-notifications", { mode: "production" }],
     // The launch screen matches the phone's light or dark mode, so a dark phone never flashes white.
-    ["expo-splash-screen", { image: "./assets/adaptive-foreground.png", imageWidth: 120, backgroundColor: "#ffffff", dark: { backgroundColor: "#000000" } }],
+    ["expo-splash-screen", { image: "./assets/adaptive-foreground.png", imageWidth: 120, backgroundColor: "#ffffff", dark: { image: "./assets/adaptive-foreground.png", backgroundColor: "#000000" } }],
   ],
   extra: {
     appUrl,
