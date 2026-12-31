@@ -6,6 +6,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 - Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.
 
+- Preserve the explicitly requested provider model when launching a linked Cloud child from a Local agent.
+
 - Give MediaHub a continuously moving, pauseable client-logo strip with a pointer hint and interactive service cards. Refine the bapX landing layout, make hosting and mail cards clickable, and add an expandable guided workspace preview.
 
 - Update the MediaHub portfolio grid and shared case-study layout with unboxed client logos. Add Dr. Guhan Ramasamy and Saaga Surgical Centre, use the supplied Saaga and AuraEdu marks, and explain the customer CMS, CRM, agent, and Markdown publishing workflows.
@@ -13,6 +15,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
+
+- Check plugin SDK compatibility version increases on App pull requests.
 
 - Add operator DNS record inspection for supported bapX names in the signed-in Domains panel.
 
