@@ -6,6 +6,8 @@ mod admin_store;
 mod inquiry;
 #[cfg(feature = "signup-smtp-staging")]
 pub mod signup_staging;
+#[cfg(target_os = "linux")]
+pub mod site_connector;
 #[cfg(test)]
 mod tests;
 
@@ -156,9 +158,10 @@ fn router_with_accounts(state: Arc<Site>, account_routes: Router<Arc<Site>>) -> 
             post(inquiry::accept).layer(DefaultBodyLimit::max(MAX_INQUIRY_BYTES)),
         )
         .nest("/api/auth", account_routes)
-        .nest("/api/admin", admin::routes())
-        .fallback(static_page)
-        .with_state(Arc::clone(&state));
+        .nest("/api/admin", admin::routes());
+    #[cfg(target_os = "linux")]
+    let router = router.merge(site_connector::routes());
+    let router = router.fallback(static_page).with_state(Arc::clone(&state));
     #[cfg(target_os = "linux")]
     let router = router.layer(axum::middleware::from_fn_with_state(
         state,

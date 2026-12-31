@@ -108,7 +108,10 @@ blocker and the safe fallback used.
   existing `admin.bapx.in` operator access during the migration. A separate
   routing change requires live acceptance of the in-window replacement.
 - Public web runs separately from the native coding Core. Verify that the
-  public router exposes no agent execution endpoints.
+  public router exposes no agent execution endpoints. The apex read-only site
+  connector accepts a dedicated per-client, per-project grant. Keep its
+  anonymous denial in web release checks and exercise reads and revocation
+  with an authorized disposable project when the connector changes.
 
 ## Agent change and delivery workflow
 

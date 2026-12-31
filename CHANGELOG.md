@@ -29,6 +29,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 
 - Update planned Smart, Pro and Max monthly Cloud pricing and mailbox allowances. Paid checkout remains pending.
 
+- Add an operator-issued, revocable site connection for reading one project’s selected publication with an MCP client.
+
 - Rehearse email-code signup through an isolated loopback SMTP catcher. Public signup still requires an invitation.
 
 - Add a controlled-inbox staging mode for the bapX VPS SMTP relay. Public email-code signup remains disabled.

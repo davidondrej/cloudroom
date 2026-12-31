@@ -164,6 +164,40 @@ The helper uses the verified web image from the deployment record. The native `c
 
 Check the certificate, index, and representative asset at [sandbox-check.app.bapx.in](https://sandbox-check.app.bapx.in/). Check that traversal attempts, `/healthz`, and `/api/admin/session` return 404 there and that the Admin host still requires authentication. Verify that a different hostname receives no project content. Use the configured first-party hosts for release revision checks. Preserve the site release volume on deployment and keep its backups private.
 
+## Issue a read-only site connection
+
+An operator must first confirm that the recipient is authorized for the
+specific account, business, project, and site. Issue one credential per
+client. The service refuses mismatched bindings and legacy publications
+without a release-level ownership record. Republish an approved project
+through its ordinary release process if that record is missing.
+
+Identify the running container for the verified release’s `agency-web` service
+in the existing Compose project. Set `WEB_CONTAINER` to its container ID.
+In a private directory outside the checkout, run:
+
+```sh
+(
+  umask 077
+  set -C
+  docker exec -i "$WEB_CONTAINER" bapx-core site-connector issue CLIENT SLUG ACCOUNT BUSINESS PROJECT > connection.json
+)
+```
+
+The private receipt holds the one-time bearer value `accessToken`, the
+non-secret `connectionId`, and `expiresAt` in Unix seconds. Deliver the
+bearer through the recipient's approved secret store. Keep receipts out of
+Git, logs, and issue trackers. Each grant expires after 24 hours. Revoke a
+connection early with the ID from its receipt:
+
+```sh
+docker exec -i "$WEB_CONTAINER" bapx-core site-connector revoke CONNECTION_ID
+```
+
+Calls to `bapx_site_status` inspect the selected publication through the
+existing read-only release volume. The web data volume holds the protected
+grants. See the [client guide](../gui/docs/configuration.md#read-a-published-sites-revision-over-mcp).
+
 ## Agency checkout script inventory
 
 Compared with Cloudroom commit `501f5123cb8e25097040ffb164d4bfdd205f929f`,

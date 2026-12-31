@@ -2,10 +2,10 @@ use super::*;
 use serde_json::Value;
 use std::fs;
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn open(&self) -> Site {
+    pub(super) fn open(&self) -> Site {
         let root = self.0.join("site");
         for (page, content) in [
             ("index.html", "Landing"),

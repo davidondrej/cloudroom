@@ -61,6 +61,13 @@
       "source": "deploy/compose.web.yml"
     },
     {
+      "host": "bapx.in",
+      "router": "agency-site-connector",
+      "method": "POST",
+      "path": "/mcp",
+      "source": "deploy/compose.web.yml"
+    },
+    {
       "host": "docs.bapx.in",
       "router": "agency-web",
       "method": null,
@@ -186,6 +193,7 @@
       "core/src/web/signup_service.rs",
       "core/src/web/signup_service/smtp.rs",
       "core/src/web/signup_staging.rs",
+      "core/src/web/site_connector.rs",
       "core/src/web/tests.rs"
     ],
     "web_sources": [

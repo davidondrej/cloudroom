@@ -98,6 +98,7 @@ function validateAccountIngress(labels) {
     return /^-?[0-9]+$/.test(value) ? Number(value) : Number.NaN;
   };
   const accountRoutes = [
+    ["site-connector", "Path(`/mcp`) && Method(`POST`)", "agency-connector-rate,agency-public", "web"],
     ["account", "PathPrefix(`/api/auth/`)", "", "web"],
     ["account-admin", "PathPrefix(`/api/admin/`)", "", "web"],
     ["account-login", "Path(`/api/auth/sign-in`) && Method(`POST`)", "agency-admin-rate", "account"],
@@ -327,6 +328,7 @@ flowchart TD
     routing["Landing and privacy · App account entry · Docs guides · MediaHub cases"]
     readiness["First-party /healthz · exact release SHA"]
     briefs["MediaHub brief intake · core/src/web/inquiry.rs"]
+    connector["Scoped MCP site status · core/src/web/site_connector.rs"]
     adminApi["Admin sign-in and authenticated API · core/src/web/admin.rs"]
     stripeTest["Stripe Test account and monthly prices · core/src/web/admin/billing.rs"]
     dnsRecords["Platform DNS records · core/src/web/admin/domains.rs"]
@@ -342,6 +344,7 @@ flowchart TD
     webRuntime --> routing
     webRuntime --> readiness
     webRuntime --> briefs
+    webRuntime --> connector
     webRuntime --> adminApi
     adminApi -->|"Operator-only read and verify"| stripeTest
     adminApi -->|"Query configured recursive resolver"| dnsRecords
