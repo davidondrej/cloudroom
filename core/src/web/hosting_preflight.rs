@@ -1,5 +1,5 @@
 //! Internal selected-publication preflight. Not mounted by serve-web.
-use super::{Accounts, HeaderMap, Role, unix_seconds};
+use super::{Accounts, HeaderMap, Role, normalize_email, unix_seconds};
 use crate::site_release::SiteStore;
 use crate::workspace_access::hosting_publication::{PublicationSelection, selected_publication};
 use std::path::Path;
@@ -42,6 +42,20 @@ fn verify_member_publication(
             .principal(headers)
             .filter(|principal| principal.role == Role::Member)
             .ok_or(PreflightDecision::Denied)?;
+        // A current cookie alone is insufficient for hosting. Recheck the
+        // durable registered account; a replacement account at the same
+        // normalized identifier must not inherit this member UUID's scope.
+        let identifier =
+            normalize_email(&principal.identifier).map_err(|_| PreflightDecision::Denied)?;
+        let records = accounts.read().map_err(|_| PreflightDecision::Denied)?;
+        if identifier != principal.identifier
+            || !records
+                .members
+                .get(&identifier)
+                .is_some_and(|member| member.id == principal.id)
+        {
+            return Err(PreflightDecision::Denied);
+        }
         let now = unix_seconds().map_err(|_| PreflightDecision::Denied)?;
         selected_publication(
             config.policy,

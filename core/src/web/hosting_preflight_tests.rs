@@ -265,4 +265,18 @@ fn member_preflight_has_only_current_private_scope_and_never_paid_authority() {
     assert!(accounts.principal(&a_headers).is_none());
     assert!(pick(&a_headers, "business-a", "project-a", "site-a").is_err());
     assert!(pick(&b_headers, "business-b", "project-b", "site-b").is_ok());
+
+    // A stale session remains valid to the existing cookie reader when a
+    // synthetic member record is removed. Hosting must not treat it as active.
+    accounts
+        .update(|records| {
+            records.members.remove("bob@example.test");
+            Ok(())
+        })
+        .unwrap();
+    assert!(accounts.principal(&b_headers).is_some());
+    assert!(pick(&b_headers, "business-b", "project-b", "site-b").is_err());
+    let (replacement, replacement_headers) = member(&accounts, "bob@example.test");
+    assert_ne!(replacement, bob);
+    assert!(pick(&replacement_headers, "business-b", "project-b", "site-b").is_err());
 }
