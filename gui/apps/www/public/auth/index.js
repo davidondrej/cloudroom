@@ -343,6 +343,12 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
     obscured = false;
     return true;
   }
+  function requireReloadAfterUnconfirmedSave(attempt) {
+    if (isInvalidated() || generation !== attempt) return;
+    clearProfile();
+    feedback.textContent = "Could not confirm the save. Reload your profile before trying again.";
+    feedback.classList.toggle("account-error", true);
+  }
   function populate(profile) {
     name.value = profile?.organizationName ?? "";
     details.value = profile?.businessDetails ?? "";
@@ -411,7 +417,10 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       });
       obscure();
       const verified = await sameSession(true);
-      if (!verifiedNow(verified) || generation !== attempt) return;
+      if (!verifiedNow(verified) || generation !== attempt) {
+        requireReloadAfterUnconfirmedSave(attempt);
+        return;
+      }
       revision = saved.revision;
       populate(saved.profile);
       revealVerified(verified);
@@ -425,6 +434,8 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       if (verifiedNow(verified) && generation === attempt) {
         revealVerified(verified);
         showError(error);
+      } else {
+        requireReloadAfterUnconfirmedSave(attempt);
       }
     } finally {
       working = false;

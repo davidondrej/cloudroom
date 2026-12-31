@@ -341,3 +341,59 @@ test("a superseded restore cannot reveal fields while the newest focus check wai
   assertScrubbed(h);
   assert.deepEqual(h.navigation, ["reload"]);
 });
+
+test("a superseded same-member save receipt requires a fresh profile reload before next save", async () => {
+  let reads = 0, finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const h = harness({ handle(endpoint) {
+    if (endpoint === "session" && ++reads === 3) return delayed;
+  }});
+  await flush();
+  h.element("business-details").value = "Saved A";
+  const pending = h.element("business-profile-form").emit("submit");
+  await flush();
+  assert.equal(h.state.revision, 2);
+  assert.equal(reads, 3);
+  h.listeners.get("focus")();
+  await flush();
+  finish(response(200, { id: "A", role: "member", identifier: "A" }));
+  await pending;
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("business-details").value, "Saved A");
+  h.element("business-details").value = "Save after recovery";
+  await h.element("business-profile-form").emit("submit");
+  assert.equal(h.requests.filter(r => r.method === "POST").at(-1).body.expectedRevision, 2);
+});
+
+test("a superseded verification after a lost save response also forces profile reload", async () => {
+  let reads = 0, finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const h = harness({ handle(endpoint, options, state) {
+    if (endpoint === "session" && ++reads === 3) return delayed;
+    if (endpoint === "business-profile" && options.method === "POST") {
+      const payload = JSON.parse(options.body);
+      state.profile = { organizationName: payload.organizationName, businessDetails: payload.businessDetails };
+      state.revision++;
+      return Promise.reject(new Error("Response lost after storage"));
+    }
+  }});
+  await flush();
+  h.element("business-details").value = "Stored despite lost response";
+  const pending = h.element("business-profile-form").emit("submit");
+  await flush();
+  assert.equal(h.state.revision, 2);
+  h.listeners.get("focus")();
+  await flush();
+  finish(response(200, { id: "A", role: "member", identifier: "A" }));
+  await pending;
+  assertScrubbed(h);
+  assert.equal(h.element("profile-retry").hidden, false);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("business-details").value, "Stored despite lost response");
+});
