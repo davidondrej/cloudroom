@@ -11,13 +11,13 @@ from Git have been tested in staging.
 
 The former local-only plan is not part of the planned Agency launch. The
 three paid plans combine workspace storage and hosting, starting with Smart
-(₹500/month). There is no free hosted workspace or trial. Upstream Cloudroom
+(₹500/month). There is no free hosted plan at launch. Upstream Cloudroom
 credit and GPU terms do not create bapX hosting or model entitlements.
-Earlier launch-date
-and plan copy is superseded by this direction; no new launch date is
-confirmed. Customer publishing, custom domains, business mailboxes and paid
-checkout are pending. See [Cloud hosting help](/cloud-hosting/) for the
-planned monthly allowances and [Pending](#pending) for release status.
+Public launch is planned for 5 February 2027 (IST). Pre-launch test accounts
+are temporary: save a copy of anything you want to keep and wait until launch
+for a permanent account. Customer publishing, custom domains, business
+mailboxes and paid checkout are pending. See [Cloud hosting help](/cloud-hosting/)
+for the planned monthly allowances and [Pending](#pending) for release status.
 
 ## Verified web deployments
 
@@ -324,7 +324,66 @@ Launched the Agency [landing page](https://bapx.in/) and [Docs](https://docs.bap
 - Image `sha256:60673e5098b2bac78047548caf4a809e26fcae2d8ab3ada1bdb0440d8a632fe0`
 - [Exact-main web build and registry publish](https://github.com/getwinharris/agency/actions/runs/45898407724/job/140177950575) · [App checks](https://github.com/getwinharris/agency/actions/runs/45898407743) · [Core checks](https://github.com/getwinharris/agency/actions/runs/45898407828), all attempt 1
 
+## 31 December deployment checkpoints
+
+These records show successful normal Public web rollouts and the release coordinator's six-host exact-revision HTTPS checks, not complete feature acceptance. The digest is the published registry image in each workflow log; a fresh VPS last-good receipt was not accessible. The desktop source version in these commits is `0.1.0`; no native release is implied. Public checkout and customer hosting remain pending.
+
+### 31 December 2026, 14:56 UTC — PR #188
+
+Read-only publication-status MCP route shipped. Guest POST to the canonical apex returned an empty 401, no-store; other host routes denied it. Authenticated production-issued disposable grant, selected-site A/B verification and revoke remain pending.
+
+- Web revision `247fa62a93d50fac8c9bf5735bd1d696bcdc7f3a`
+- Published registry image `sha256:530f25c0c7aa2a62412e24c028f8af6bc9c444e84e9828bc564cb0f5131c7fe2`
+- [PR #188](https://github.com/getwinharris/agency/pull/188) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52981745929) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52981745929/job/164056190629)
+
+### 31 December 2026, 14:41 UTC — PR #181
+
+Private inference authorization-policy changes shipped in the web image. Public inference remained unavailable; the configured ceiling does not establish remaining spend, provider dispatch, or a running worker's acceptance.
+
+- Web revision `d7f29fef5396e3fb5abed8007102f0a2a18378d1`
+- Published registry image `sha256:50eb1365275e55972436bd78b58ef9a76fd962ff0008697ef7af584785ea4d32`
+- [PR #181](https://github.com/getwinharris/agency/pull/181) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52981640571) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52981640571/job/164048919383)
+
+### 31 December 2026, 14:02 UTC — PR #202
+
+Operator-only Stripe Test status and INR price-check code shipped in the web image. A signed-out billing request returned 401; no real Stripe Test account, checkout, live collection or paid access was verified.
+
+- Web revision `b3a5de86abe120d88aa8f1eabcaccb936847faf4`
+- Published registry image `sha256:03f20124b903aed3189fa2720bcfb593041ce507be91ec3cc710768069def54a`
+- [PR #202](https://github.com/getwinharris/agency/pull/202) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52974914777) · [Successful deploy retry](https://github.com/getwinharris/agency/actions/runs/52974914777/job/164029602114)
+
+### 31 December 2026, 13:47 UTC — PR #177
+
+CLI source and regression tests retain the explicitly selected Cloud child model. The public web image served the revision; the actual installed linked Local-to-Cloud agent run remains unverified.
+
+- Web revision `536c0997476ab0c9c3c0d68872fab159aedb2d88`
+- Published registry image `sha256:7f9d4420a01353bee91953ca96097fea6974c434ecf3cf2f6ff1deb9887983c7`
+- [PR #177](https://github.com/getwinharris/agency/pull/177) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52972246143) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52972246143/job/164022715109)
+
+### 31 December 2026, 13:33 UTC — PR #207
+
+App PR CI now enforces the plugin SDK compatibility-version gate. The public web rollout and invite-only signup entry were checked; this is a source/CI change, not a native installer release.
+
+- Web revision `0130692b87625870342ba4a303372365ebe6c75e`
+- Published registry image `sha256:b40e10ee46e226631957fd9b1dd33b484ddba5b0f5adf633c9a2b33856c03963`
+- [PR #207](https://github.com/getwinharris/agency/pull/207) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52970685994) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52970685994/job/164016061641)
+
+### 31 December 2026, 13:19 UTC — PR #213
+
+Evidence-only documentation update: records the two already verified 23 December web releases. The release coordinator reopened the live Docs release timeline; this is not a second product release.
+
+- Web revision `23265db1c8adc8c4873eadfce2eb9135e00d6e36`
+- Published registry image `sha256:8ce1304f3361fa14b42c8f1c79e2daf0fc00ef8057f9117f49986d571e660483`
+- [PR #213](https://github.com/getwinharris/agency/pull/213) · [Public web run](https://github.com/getwinharris/agency/actions/runs/52969918338) · [Successful deployment](https://github.com/getwinharris/agency/actions/runs/52969918338/job/164009088898)
+
+An additional independent HTTPS check at about 15:45 UTC confirmed the six first-party hosts at `247fa62a93d50fac8c9bf5735bd1d696bcdc7f3a`, canonical anonymous MCP POST empty 401 and `Cache-Control: no-store`, anonymous Admin billing GET 401, and public inference POST 404. These are routing and access-denial receipts only; no private grants or customer data were used.
+
+
 ## Pending
+
+- **Launch notice.** [PR #215](https://github.com/getwinharris/agency/pull/215) merged with the planned 5 February 2027 (IST) date and temporary-account guidance. Verification of the [Public web rollout](https://github.com/getwinharris/agency/actions/runs/52995566294) is pending. The date itself does not enable public signup, checkout or deletion. The paid-only pricing-card cleanup remains separate.
+
+- **Unified Hosting CLI and upstream sync.** The Hosting plugin registration and metadata-only command candidate ([PR #216](https://github.com/getwinharris/agency/pull/216)) and staged Cloudroom upstream adaptation ([PR #170](https://github.com/getwinharris/agency/pull/170)) are open development work, not deployed capabilities. No Hestia provisioning or authenticated managed-workspace access is implied.
 
 - **Read-only site connector.** The scoped apex POST route is deployed; anonymous requests are denied. A separately authorized disposable site's grant, client read and revoke still need end-to-end acceptance. No customer provisioning is implied. [Client guide](configuration.md#read-a-published-sites-revision-over-mcp) · [Issue #56](https://github.com/getwinharris/agency/issues/56) · [PR #188](https://github.com/getwinharris/agency/pull/188)
 

@@ -39,11 +39,12 @@ entry at `mail.bapx.in`. Provisioning and public send/receive are not live.
 
 These are **planned monthly allowances** for paid hosting, not services
 you can purchase today. Smart is the entry plan. The previous local-only
-offering, a free hosted workspace and a free trial are not part of the
-Agency launch. Older [pricing](https://bapx.in/pricing/) and landing copy may
-still show the previous offer or launch date; no new launch date is
-confirmed. See the [release timeline](/release-notes/#pending) for
-availability. Checkout remains closed.
+offering and a free hosted plan are not part of the Agency launch. Public
+launch is planned for 5 February 2027 (IST). Older [pricing](https://bapx.in/pricing/)
+cards may still show the previous offer. Pre-launch test accounts are
+temporary: save a copy of anything you want to keep and wait until launch
+for a permanent account. See the [release timeline](/release-notes/#pending)
+for availability. Checkout remains closed.
 
 | Plan | INR/month | Hosted sites | People, including owner | Shared workspace storage | Included business mailboxes |
 | --- | ---: | ---: | ---: | --- | --- |

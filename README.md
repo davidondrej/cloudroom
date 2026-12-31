@@ -32,10 +32,12 @@ can open Account and search Help; operators additionally have Websites
 (published pilot status and link) and Domains (read-only bapX DNS inspection).
 
 The planned Agency hosting offer has three paid monthly plans: Smart (₹500),
-Pro (₹2,000) and Max (₹5,000). The former local-only plan and a free cloud
-trial are not part of this launch. Prior pricing or launch-date copy may
-still need reconciliation; no new launch date is confirmed and checkout
-remains closed. One paid Cloud subscription is intended to include hosting;
+Pro (₹2,000) and Max (₹5,000). The former local-only plan and a free hosted
+plan are not part of this launch. Public launch is planned for 5 February
+2027 (IST); older pricing cards may still need reconciliation, and checkout
+remains closed. Pre-launch test accounts are temporary: save a copy of
+anything you want to keep and wait until launch for a permanent account.
+One paid Cloud subscription is intended to include hosting;
 creating an account or bringing your own agent subscription or keys does
 not provision Cloud access. Cloud/PWA is the product focus; native installer
 expansion is not part of the launch.
