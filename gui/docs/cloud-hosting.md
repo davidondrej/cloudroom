@@ -2,20 +2,82 @@
 
 ## Open your account
 
-Open [App](https://app.bapx.in/) and sign in on bapx.in. To create a member account, redeem the invitation from your operator. You can sign back in through App after a release. Keep invitation links private.
+Open [App](https://app.bapx.in/) and sign in on bapx.in. Use **Create account**
+to check availability: creating an account still requires an invitation from
+your operator. Keep invitation links private. Signed-in members can use
+**Account** and **Help** in the header. Help searches the published guides
+and links to the relevant section. Creating an identity or accepting a team
+invitation does not provision hosting or start billing.
 
 ## Inspect a hosted website
 
-Sign in as an operator and choose **Admin → Websites** in your account window. Refresh the panel to see the assigned hostname and the selected publication. A legacy publication can have an unknown original grant. Open the [published pilot](https://sandbox-check.app.bapx.in/) to see what a visitor receives. Members can view the public site. Website management requires the operator role.
+Sign in as an operator and choose **Admin → Websites** in your account window.
+Refresh to see the assigned hostname and selected release, or use **Open
+published site** to open the [pilot](https://sandbox-check.app.bapx.in/) in a
+new tab. A legacy publication can have an unknown original grant. Members can
+visit the public pilot but cannot use operator management tools. Git-based
+publish and rollback were rehearsed in staging; member self-service is pending.
 
 ## Connect a custom domain
 
-The pilot uses an assigned bapX hostname. Self-service custom domains, DNS ownership verification and HTTPS onboarding are pending. Keep your current domain and DNS records in place until you have a verified target for your site. Follow the [release notes](/release-notes/#pending) for availability.
+The pilot uses an assigned bapX hostname. Operators can inspect bapX DNS
+records in **Admin → Domains**. The panel is read-only: it does not attach a
+customer domain, change DNS, or issue a certificate. Self-service ownership
+verification, DNS connection and HTTPS are pending. Keep your current
+records in place until you have a verified target for your site.
 
 ## Mailboxes and email signup
 
-Public signup requires an invitation. Transactional signup-code delivery has been verified in private staging. Hosted-site business mailboxes and public email signup are pending. A site allowance and a mailbox allowance are separate. Check [Cloud pricing](https://bapx.in/pricing/) for the current plan limits and monthly add-ons.
+The signup-code flow delivered to a controlled VPS staging inbox and redeemed
+the code there. Delivery to an external inbox and public email-code signup
+are not verified. Platform signup codes are separate from hosted-site business
+email. Planned customer mailboxes are for eligible bapX-hosted sites on
+verified customer domains, use separate mail storage, and will have a webmail
+entry at `mail.bapx.in`. Provisioning and public send/receive are not live.
+
+## Plans and availability
+
+These are **planned monthly allowances** for paid hosting, not services
+you can purchase today. Smart is the entry plan. The previous local-only
+offering and a free hosted plan are not part of the Agency launch. Public
+launch is planned for 5 February 2027 (IST). The live [pricing](https://bapx.in/pricing/)
+cards still include the earlier Free Local offer; its removal is tracked by
+[#208](https://github.com/getwinharris/agency/issues/208). Pre-launch test accounts are
+temporary: save a copy of anything you want to keep and wait until launch
+for a permanent account. See the [release timeline](/release-notes/#pending)
+for availability. Checkout remains closed.
+
+| Plan | INR/month | Hosted sites | People, including owner | Shared workspace storage | Included business mailboxes |
+| --- | ---: | ---: | ---: | --- | --- |
+| Smart | ₹500 | 1 | 3 | 5 GB | 1 × 1 GB |
+| Pro | ₹2,000 | 10 | 5 | 25 GB (20 GB + 5 GB bonus) | Pending |
+| Max | ₹5,000 | 25 | 10 | 62.5 GB (50 GB + 25% bonus) | 5 × 1 GB total |
+
+The paid plan is intended to cover eligible website and app hosting without
+a separate hosting subscription. Site counts and mailbox counts are separate;
+adding a custom domain to a site does not count as another site. Shared
+workspace storage covers project and website files, media uploads and saved
+exports. It is separate from mail storage. Extra shared workspace storage
+is ₹100 per GB per month. An extra mailbox is ₹100 per month and includes its
+own login and 1 GB of mail storage. This does not quote a price to expand an
+existing mailbox. Rendering charges, where applicable, are separate.
+
+The plan table describes the intended Cloud/PWA product. Desktop and
+Android installers are not part of its launch. Public checkout, hosted
+mail, member publishing and custom domains are pending. The operator-only
+Stripe Test account and price check is a separate step from verifying paid
+checkout, subscription access and live INR collection. Razorpay is planned
+as a separate customer-site payment plugin using the customer’s own merchant
+account, not the way to pay for bapX Cloud. This table does not promise
+agent hours, concurrent sessions, active Loops or bandwidth allowances.
 
 ## Connect an agent
 
-For a self-hosted coding session, follow the [Private Core setup](/private-core/). To install portable skills and register callable tools in your own agent client, use the [project skills guide](/project-skills/). Your bapX account and your agent provider use separate credentials. Check the [release notes](/release-notes/) for hosted API availability.
+For a self-hosted coding session, follow the [Private Core setup](/private-core/).
+To install portable skills and register callable tools in your own agent client,
+use the [project skills guide](/project-skills/). Bring your own authorized CLI
+subscription or API credentials. Your bapX account and the agent provider use
+separate credentials and entitlements. Third-party providers may charge
+separately; inherited upstream credit and GPU terms are not bapX
+entitlements. See the [release notes](/release-notes/)
+for hosted availability.

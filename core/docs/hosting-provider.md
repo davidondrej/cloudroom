@@ -12,7 +12,7 @@ server-side authenticated session resolved to a current, entitled site grant.
 The scope resolver and private transport are not implemented by this increment:
 the existing MCP bearer is project-specific and operator-issued, and native
 plugin context is not authoritative tenant authentication. Hosting CLI
-`status` and `list` must remain explicitly blocked until that real resolver
+`publication`, `status` and `list` must remain explicitly blocked until that real resolver
 and verified transport exist. No new HTTP route, background provider request,
 root credential, customer record or production DNS change is introduced.
 
@@ -43,7 +43,24 @@ publication selection changes or degraded provider evidence.
 The list operation returns only the one approved site; broader listing
 requires a separate tenant-wide authority.
 
-Synthetic tests use a disposable publication store, fictional tenants and a
-mock transport (no network). Actual installation, credentials, Hestia API
-integration, tenant entitlement, production testing and customer enablement
-remain separate acceptance gates.
+Synthetic contract tests use a disposable publication store, fictional tenants
+and a mock transport (no network). The canonical authenticated web account
+Principal UUID is not yet connected to the existing workspace access policy
+and selected SiteGrant; neither host caller proof nor a global plugin secret
+establishes membership or a settled plan. The existing metadata-only Hosting
+plugin (#216) deliberately declines all managed reads and has no provider or
+credential setting. Do not add a parallel identity, entitlement or plugin
+registry to activate this contract. The dedicated workspace binding, settled
+payment-based entitlement and verified owner-scoped transport must all be
+connected and revalidated before exposing these reads. See #193, #209 and
+`docs/evals/2026-12-31-hosting-capabilities.md` for the actual current boundary.
+
+Separate actual installed, disposable native Hestia API and Agency probe passed
+in [run 53006221839](https://github.com/getwinharris/bapX-control-panel/actions/runs/53006221839)
+(job 164124477681): exact stable source pin above, exact Agency staging
+`348cc6b6afa9d24a1a7b13472047b6686de267e6`. Non-root owner/domain/command
+scope and the bounded sanitized read succeeded. That read step passed despite
+later independent fixture failures; neither the entire fixture nor production
+hosting and subscription scope is established. Current #218 carries that
+separate feature-gated loopback-only transport. This source-only #217 does not
+configure it or make a provider call.

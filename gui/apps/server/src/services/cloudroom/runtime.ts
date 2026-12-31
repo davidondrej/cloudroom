@@ -21,6 +21,7 @@ import {
   CHECKOUT_READ_TIMEOUT_MS,
   CLEAR_DISK,
   connectionSchema,
+  devProdSyncBlocked,
   HOSTED_WEBSITE,
   keySourceOf,
   publicError,
@@ -64,6 +65,8 @@ export interface ThreadState {
   streamError?: string;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;
   sleptAtCheck?: number;
+  /** True when local status was forced `idle` (via asleep/readHistory) past records, so next connect syncs Core's state. */
+  needsStatusSync?: boolean;
   /** Threads whose running turn this app saw cut off when their sandbox stopped, with the lookups made since. */
   cutOffTries?: number;
   delivery?: Promise<void>;
@@ -173,10 +176,15 @@ export class CloudRuntime implements SyncHost {
     this.secrets = new CloudSecrets(host.deps, (threadId) => this.ownsTurn(threadId, binding(host.db, threadId)?.turnId ?? ""));
     this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"));
     this.sync = new CloudSync(host.deps, this);
-    this.sandboxes = new SandboxDirectory(async () => sandboxAccountOf(await this.savedConnection()), (thread) => {
-      void noteWake(host.deps, thread).catch(() => {});
-      this.hooks.onWakeNoted?.();
-    }, join(host.config.dataDir, "cloudroom-skills-copied.json"));
+    this.sandboxes = new SandboxDirectory(
+      async () => sandboxAccountOf(await this.savedConnection()),
+      (thread) => {
+        void noteWake(host.deps, thread).catch(() => {});
+        this.hooks.onWakeNoted?.();
+      },
+      join(host.config.dataDir, "cloudroom-skills-copied.json"),
+      (website) => !devProdSyncBlocked(host.config.isDevelopment, website),
+    );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.
     // The minute's awake answer repeats the last week's runs, so only a run new here, once per app run, asks for a list.
     this.sandboxes.onRuns = (runs) => void this.sandboxes.followsThreads().catch(() => null).then((follows) => {
@@ -416,6 +424,15 @@ export class CloudRuntime implements SyncHost {
     return Boolean(saved.accountId) && saved.accountId !== (await this.savedConnection())?.account?.id;
   }
 
+  /** The only API keys the sandbox a thread runs in gets (ADR 0342): null for every key and for threads without a
+   *  sandbox, like a VM's, and undefined when the website has no row for it or doesn't confirm one. `saved`: its
+   *  binding, if this app's copy is gone. A sandbox with a list gets nothing from this Mac at its agent's request, and
+   *  reaches no thread outside its tree (ADR 0286). */
+  async keyList(threadId: string, saved?: Binding): Promise<string[] | null | undefined> {
+    const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
+    return sandbox ? this.sandboxes.loopSecrets(sandbox, true) : null;
+  }
+
   /** Capture the signed-in account once; check the entire family before changing any thread. */
   async threadOwnerCheck() {
     const accountId = (await this.savedConnection())?.account?.id;
@@ -507,9 +524,9 @@ export class CloudRuntime implements SyncHost {
     }
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, signal?: AbortSignal): Promise<Capabilities> {
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { signal?: AbortSignal; models?: boolean }): Promise<Capabilities> {
     this.requireStorage(storage === undefined ? await this.storage(client) : storage);
-    return capabilitiesSchema.parse(await client.capabilities(signal));
+    return capabilitiesSchema.parse(await client.capabilities(options?.signal, options));
   }
 
   probePrivateCatalog(connection: Connection, storage?: Storage | null, previous: Capabilities | null = null): PrivateCatalog {
@@ -526,7 +543,7 @@ export class CloudRuntime implements SyncHost {
       capabilities: previous,
       failure: null,
       refreshAt: Infinity,
-      request: Promise.race([this.capabilities(client, storage, controller.signal), timeout]).then(
+      request: Promise.race([this.capabilities(client, storage, { signal: controller.signal }), timeout]).then(
         (capabilities) => {
           if (capabilities) {
             catalog.capabilities = capabilities;

@@ -757,6 +757,8 @@ function parseDaemonThreadEvent(input: AppendDaemonEventInput): ThreadEvent | nu
 export function appendDaemonEventsInTransaction(
   db: DbTransaction,
   eventInputs: readonly AppendDaemonEventInput[],
+  /** A settled item whose stored end was only provisional: its event counts. */
+  mayResettle?: (input: AppendDaemonEventInput & { itemId: string }) => boolean,
 ): AppendDaemonEventsResult {
   if (eventInputs.length === 0) {
     return {
@@ -790,6 +792,17 @@ export function appendDaemonEventsInTransaction(
       .filter((row) => isTerminalItemEventType(row.type))
       .map(buildItemLifecycleKey),
   );
+  for (const input of eventInputs) {
+    if (
+      input.itemId !== null &&
+      isTerminalItemEventType(input.type) &&
+      mayResettle?.({ ...input, itemId: input.itemId })
+    ) {
+      settledItemKeys.delete(
+        buildItemLifecycleKey({ itemId: input.itemId, threadId: input.threadId }),
+      );
+    }
+  }
   const now = Date.now();
   for (const [index, input] of eventInputs.entries()) {
     const turnStartDisposition = resolveDaemonTurnStartDisposition(
@@ -3350,6 +3363,20 @@ export function listContextWindowUsageHistory(
     if (row.turnId && !byTurn.has(row.turnId)) byTurn.set(row.turnId, row.usedTokens);
   }
   return [...byTurn.values()].reverse();
+}
+
+/** True when this turn compacted the context, by either signal. */
+export function hasTurnContextCompaction(
+  db: DbQueryConnection,
+  args: { threadId: string; turnId: string },
+): boolean {
+  return (
+    db
+      .select({ id: events.id })
+      .from(events)
+      .where(and(eq(events.threadId, args.threadId), eq(events.turnId, args.turnId), isContextCompaction))
+      .get() !== undefined
+  );
 }
 
 // Matches the timeline: one "Context compacted" row per turn.

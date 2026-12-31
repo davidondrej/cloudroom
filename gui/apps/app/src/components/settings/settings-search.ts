@@ -129,6 +129,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
     ["Fade inactive splits", "dim split panes"],
+    [
+      "Slow animations when unfocused",
+      "spinner loader throttle lag blur background cpu performance",
+    ],
     ["Sidebar footer", "buttons reorder"],
     ["Question cards", "agent questions ask"],
     ["Wallpaper", "background image photo picture gif"],
@@ -169,6 +173,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["MCP servers", "mcp tools model context protocol cloud"],
     ["GitHub repos", "clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
+    ["Commit email", "git author email private noreply github work company commits"],
   ]),
   ...entries("auto-delete", "Auto-delete", [
     ["Delete unused cloud threads after", "retention delete old cloud threads sessions history days year never"],

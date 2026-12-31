@@ -9,7 +9,7 @@ pub(super) const HERMES: cursor::Flavor = cursor::Flavor {
     harness: "hermes",
     name: "Hermes",
     native_path: |home, _| home.join(DATABASE),
-    valid_id: cursor::valid_id,
+    valid_id,
     capture: false,
     notices: &[],
     // Hermes replays the whole conversation on `session/load`; Cloudroom already has it.
@@ -21,6 +21,15 @@ pub(super) const HERMES: cursor::Flavor = cursor::Flavor {
 const DATABASE: &str = "state.db";
 /// The efforts Local threads offer for Hermes (provider-acp).
 pub const REASONING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Hermes v0.21 used 36-char UUIDs; v0.23+ gateway sessions use 70-char `local-<sha256>` IDs.
+/// Hermes never puts this ID in a file path (`native_path` is always `state.db`).
+fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -92,7 +101,7 @@ pub(super) fn validate(
     saved: &Resume,
     identity: super::files::Identity,
 ) -> io::Result<()> {
-    if !cursor::valid_id(&saved.id) || saved.path != profile.home.join(DATABASE) {
+    if !valid_id(&saved.id) || saved.path != profile.home.join(DATABASE) {
         return Err(io::Error::other(
             "Hermes native path does not match its session",
         ));

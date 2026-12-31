@@ -1,4 +1,4 @@
-import semver from "semver";
+import * as semver from "@cloudroom/domain/semver";
 import { ROOM_APP_COMPAT_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
 
 export function isPluginSdkRangeSatisfied(range: string): boolean {
@@ -11,7 +11,7 @@ export function isPluginSdkRangeSatisfied(range: string): boolean {
 }
 
 export function pluginSdkRangeProblem(range: string): string {
-  return `requires Cloudroom plugin SDK ${range}, running SDK is ${PLUGIN_SDK_VERSION}`;
+  return `requires plugin SDK ${range}, running SDK is ${PLUGIN_SDK_VERSION}`;
 }
 
 export function roomCompatAppVersion(appVersion: string): string {

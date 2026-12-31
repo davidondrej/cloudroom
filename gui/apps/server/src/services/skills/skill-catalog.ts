@@ -13,6 +13,17 @@ interface ResolveSkillCatalogSourcesArgs {
   pluginSkillSelections?: ReadonlyMap<string, ReadonlySet<string>>;
   projectSkillSources?: readonly ProjectInjectedSkillSource[];
   sharedSkillSources?: readonly SharedInjectedSkillSource[];
+  includeTreeHash?: boolean;
+}
+
+let commandCatalogRevision = 0;
+
+export function getCommandCatalogRevision(): number {
+  return commandCatalogRevision;
+}
+
+export function invalidateCommandCatalog(): void {
+  commandCatalogRevision += 1;
 }
 
 export function resolveSkillCatalog(
@@ -37,6 +48,9 @@ export function resolveSkillCatalog(
       : {}),
     ...(args.sharedSkillSources !== undefined
       ? { sharedSkillSources: args.sharedSkillSources }
+      : {}),
+    ...(args.includeTreeHash !== undefined
+      ? { includeTreeHash: args.includeTreeHash }
       : {}),
     skillTreeRegistry: deps.skillTreeRegistry,
   });
