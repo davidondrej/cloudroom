@@ -1,17 +1,6 @@
-import { basename, dirname, join } from "node:path";
-import {
-  LEGACY_SQLITE_DATABASE_FILE_NAME,
-  ROOM_SQLITE_DATABASE_FILE_NAME,
-} from "@cloudroom/config/runtime";
-import {
-  createConnection,
-  ensurePersonalProject,
-  migrate,
-  migrateLegacyDatabaseFile,
-} from "@cloudroom/db";
+import { createConnection, ensurePersonalProject, migrate } from "@cloudroom/db";
 import type {
   DbConnection,
-  LegacyDatabaseMigrationLogger,
   MigrationWarningLogger,
   SlowDbQueryLogger,
 } from "@cloudroom/db";
@@ -25,8 +14,7 @@ import { noteBlockingEventLoopWork } from "./services/system/event-loop-work.js"
 /** Enough SQL to name the query on a stall line; the full text is on its "Slow DB query" line. */
 const SQL_LABEL_LENGTH = 120;
 
-type InitDbLogger = LegacyDatabaseMigrationLogger &
-  MigrationWarningLogger &
+type InitDbLogger = MigrationWarningLogger &
   SlowDbQueryLogger &
   Pick<Logger, "error" | "info">;
 
@@ -40,18 +28,7 @@ export function initDb(
   options: InitDbOptions = {},
 ): DbConnection {
   const logger = options.logger;
-  const resolvedDatabasePath =
-    basename(databasePath) === ROOM_SQLITE_DATABASE_FILE_NAME
-      ? migrateLegacyDatabaseFile({
-          legacyPath: join(
-            dirname(databasePath),
-            LEGACY_SQLITE_DATABASE_FILE_NAME,
-          ),
-          logger,
-          targetPath: databasePath,
-        })
-      : databasePath;
-  const db = createConnection(resolvedDatabasePath, {
+  const db = createConnection(databasePath, {
     slowQueryLogger: logger && {
       info: (fields, message) => {
         noteBlockingEventLoopWork(

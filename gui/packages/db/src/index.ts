@@ -1,10 +1,8 @@
-export { createConnection, migrateLegacyDatabaseFile } from "./connection.js";
+export { createConnection } from "./connection.js";
 export type {
   DbConnection,
   DbQueryConnection,
   DbTransaction,
-  LegacyDatabaseMigrationLogger,
-  MigrateLegacyDatabaseFileArgs,
   SlowDbQueryLogger,
   SlowDbQueryLogFields,
 } from "./connection.js";

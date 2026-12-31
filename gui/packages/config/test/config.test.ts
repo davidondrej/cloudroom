@@ -383,9 +383,7 @@ describe("consumer-specific config", () => {
 
     expect(serverConfig.BB_SERVER_PORT).toBe(4444);
     expect(serverConfig.BB_HOST_DAEMON_PORT).toBe(5555);
-    expect(serverConfig.databasePath).toBe(
-      path.resolve("/tmp/bb-data/cloudroom.db"),
-    );
+    expect(serverConfig.databasePath).toBe(path.resolve("/tmp/bb-data/bb.db"));
     expect(serverConfig.BB_APP_URL).toBe("");
     expect(serverConfig.BB_APP_SURFACE).toBe("web");
     expect(serverConfig.BB_APP_VERSION).toBe("0.0.0-dev");
@@ -556,9 +554,7 @@ describe("consumer-specific config", () => {
       },
     });
 
-    expect(databaseConfig.databasePath).toBe(
-      path.resolve("/tmp/bb-data/cloudroom.db"),
-    );
+    expect(databaseConfig.databasePath).toBe(path.resolve("/tmp/bb-data/bb.db"));
   });
 
   it("requires provider/model format for BB_INFERENCE", () => {
