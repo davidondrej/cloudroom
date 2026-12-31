@@ -428,7 +428,7 @@ export interface CloudroomArea {
    *  say why its start or messages aren't going through yet (older apps send neither); `waiting` is the website's
    *  words while its sandbox's server restarts or is full. */
   threadStatus(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadStatus | null>;
-  /** `room-cli usage`: the account's Cloud Credits and, with a view (days, threads, or a thread ID), the last 7 days' `text`. */
+  /** `bapx-cli usage`: the linked upstream account's reported usage (not a bapX allowance) and, with a view (days, threads, or a thread ID), the last 7 days' `text`. */
   /** One website read per thread a minute at most (the app server caches it). */
   threadCredits(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadCredits>;
   retryStart(threadId: string): Promise<void>;

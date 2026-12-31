@@ -29,7 +29,7 @@ vi.mock("node:child_process", () => ({
 vi.mock("node:fs/promises", () => ({
   default: {
     readFile: (file: string) => {
-      if (file.includes("cloudroom-claude-usage-throttle")) {
+      if (file.includes("bapx-claude-usage-throttle")) {
         return state.throttle === null
           ? Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
           : Promise.resolve(state.throttle);
@@ -41,13 +41,13 @@ vi.mock("node:fs/promises", () => ({
       );
     },
     writeFile: (file: string, content: string) => {
-      if (file.includes("cloudroom-claude-usage-throttle")) {
+      if (file.includes("bapx-claude-usage-throttle")) {
         state.throttle = content;
       }
       return Promise.resolve();
     },
     unlink: (file: string) => {
-      if (file.includes("cloudroom-claude-usage-throttle")) {
+      if (file.includes("bapx-claude-usage-throttle")) {
         state.throttle = null;
       }
       return Promise.resolve();

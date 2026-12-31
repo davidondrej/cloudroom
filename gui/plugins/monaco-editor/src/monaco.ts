@@ -63,7 +63,7 @@ export function detectLanguage(filePath: string): string {
 
 // --- Lazy Monaco loader & overflow container ---
 
-const OVERFLOW_HOST_ID = "cloudroom-monaco-overflow";
+const OVERFLOW_HOST_ID = "bapx-monaco-overflow";
 const WORD_DELIMITERS = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 let loaderPromise: Promise<typeof Monaco> | null = null;
 

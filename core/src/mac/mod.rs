@@ -64,8 +64,8 @@ const STALE: &str = "Mac not responding: the paired Mac is connected but didn't 
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
 const RESTARTED: &str = "Cloudroom restarted in this sandbox after this command started, so its result is lost. It may have run, fully or in part: check its effects before running it again.";
-/// Windows hides the app's computer use (docs/scopes/windows.md), so its `room-cli` only says "unknown command" (#2783).
-const NO_WINDOWS_COMPUTER_USE: &str = "Computer use unavailable: the user's computer runs Windows, where Cloudroom has no desktop control. room-cli mac run, pull, and push still work there. Continue without it; tell the user only if the task needs their own apps.";
+/// Windows hides the app's computer use (docs/scopes/windows.md), so its `bapx-cli` only says "unknown command" (#2783).
+const NO_WINDOWS_COMPUTER_USE: &str = "Computer use unavailable: the user's computer runs Windows, where bapX has no desktop control. bapx-cli mac run, pull, and push still work there. Continue without it; tell the user only if the task needs their own apps.";
 /// The helper connection changed while this command waited for it to confirm the command.
 const RECONNECTED: &str = "Mac unavailable: the connection to the Mac restarted while this command was starting. Run it again.";
 /// How long room-cli waits for a read Core answers from what it knows (`status`): under Codex's 10 s command
@@ -1339,9 +1339,10 @@ else under that new name, which must not exist yet.";
 /// The Cloudroom app's CLI on the user's computer: its `~/.local/bin` link, else the macOS app's copy, else PATH's.
 const APP_CLI: &str = "c=\"$HOME/.local/bin/bapx-cli\"; [ -x \"$c\" ] || \
      c=\"$HOME/.local/bin/bapx-agents-cli\"; [ -x \"$c\" ] || \
+     c=\"/Applications/bapX Agents.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bapx-cli\"; [ -x \"$c\" ] || \
      c=\"$HOME/.local/bin/room-cli\"; [ -x \"$c\" ] || \
      c=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli; \
-     [ -x \"$c\" ] || c=room-cli;";
+     [ -x \"$c\" ] || c=bapx-cli; command -v \"$c\" >/dev/null 2>&1 || c=room-cli;";
 /// Where `mac computer-use` saves the screenshots its replies carry.
 const SHOTS: &str = "/tmp/cloudroom-mac-computer-use";
 

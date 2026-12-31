@@ -66,8 +66,10 @@ describe("childLoginFailure", () => {
 });
 
 describe("child login fix row", () => {
-  it("keeps the cause of a child that did not start", () => {
-    expect(generatedConversationBodySlice({ initiator: "system", text: CODEX_NOT_STARTED }).text).toBe("Connect your ChatGPT subscription to use Codex in Cloud. Your prompt is saved. It did not start.");
+  it("keeps the cause of a child that did not start under both new and historical prefixes", () => {
+    for (const text of [CODEX_NOT_STARTED, CODEX_NOT_STARTED.replace("[Cloudroom]", "[bapX]")]) {
+      expect(generatedConversationBodySlice({ initiator: "system", text }).text).toBe("Connect your ChatGPT subscription to use Codex in Cloud. Your prompt is saved. It did not start.");
+    }
   });
 
   it("opens Codex sign-in for the child that never started", () => {

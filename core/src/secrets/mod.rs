@@ -257,7 +257,7 @@ async fn ask(
         answer = answer => answer,
         () = unseen => return Err(Failure(
             StatusCode::CONFLICT,
-            "No Cloudroom app received the secure form. Ask the user to open this thread in the Cloudroom app, then run the command again when they are ready".into(),
+            "No bapX app received the secure form. Ask the user to open this thread in the bapX app, then run the command again when they are ready".into(),
         )),
     };
     match answer {
@@ -328,7 +328,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     let names = request.names;
     check_file(&read(&path)?, &names)?;
     let body = json!({"names":names,"descriptions":request.descriptions,"purpose":request.purpose,"path":path});
-    eprintln!("Waiting for the user to fill the secure form in this thread in the Cloudroom app.");
+    eprintln!("Waiting for the user to fill the secure form in this thread in the bapX app.");
     let answer = crate::mac::request(crate::mac::SOCKET, "POST", "/secrets", Some(body)).await?;
     let values: Values = serde_json::from_value(answer["values"].clone())?;
     if values.len() != names.len() || !names.iter().all(|n| values.contains_key(n)) {

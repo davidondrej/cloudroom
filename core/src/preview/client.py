@@ -915,7 +915,7 @@ def identity(folder):
 MAC_LIMIT = 16 * 1024 * 1024
 MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # Read-only commands (ADR 0186): no file writes outside their own temp folder (TEMP, their TMPDIR) and copy staging
-# (/tmp/cloudroom.*, a pull's /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
+# (/tmp/bapx.* and legacy staged-copy prefixes /tmp/cloudroom.*, /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
 # tmux's (#1933). Apple's bash 3.2 ignores TMPDIR for here-documents, so it may also create and remove its own
 # /tmp/sh-thd-N, but never write into one that exists. They can listen on Unix sockets only in their own temp folder.
 # No signals to other processes, and no tools that drive apps or system settings. Beyond those named tools, they cannot
@@ -923,9 +923,9 @@ MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # jobs, or write preferences through cfprefsd.
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
-# read Cloudroom's folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works.
+# read bapX's folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works.
 READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
-             '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
+             '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/bapx\\.") (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
              ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
              # bash 3.2 creates a here-document, reopens it by name, then unlinks it (redir.c). A new file needs
              # only file-write-create; file-write-data would let a command write into another program's mid-read.
@@ -968,7 +968,7 @@ def real_paths(paths):
 
 
 def hidden_folders(data):
-    """Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
+    """bapX's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
     machine install here for another Mac (~/.bb-machines), which holds that Mac's relay key. An install can be a link.
     Older installs could use another folder; their LaunchAgent names it (install-machine.sh)."""
     home = Path.home()
@@ -985,7 +985,7 @@ def hidden_folders(data):
 
 
 def read_only(data, temp, *marks):
-    """sandbox-exec arguments for a read-only command; `data` is Cloudroom's folder, which holds its tokens, and `temp`
+    """sandbox-exec arguments for a read-only command; `data` is bapX's folder, which holds its tokens, and `temp`
     the command's own temp folder (private_temp). The sandbox denies the `marks`, names no Mach service has, so end() can
     find all the command started."""
     data = data.resolve()  # Seatbelt matches real paths.
@@ -1006,7 +1006,7 @@ def private_temp():
     """A read-only command's own new temp folder, its TMPDIR, with zsh's TMPPREFIX there too, since zsh ignores TMPDIR
     for here-documents. It is the only folder the command may write besides copy staging (READ_ONLY). Real path, for
     Seatbelt; the caller removes it once the command ends."""
-    temp = Path('/tmp').resolve() / f'cloudroom-tmp.{uuid.uuid4().hex[:16]}'
+    temp = Path('/tmp').resolve() / f'bapx-tmp.{uuid.uuid4().hex[:16]}'
     temp.mkdir(0o700)
     return temp, {**os.environ, 'TMPDIR': f'{temp}/', 'TMPPREFIX': f'{temp}/zsh'}
 
@@ -1264,8 +1264,8 @@ COPY_ACL = '/bin/ls -ldeL' if sys.platform == 'darwin' else 'ls -ldL'
 # so agents can change things in it without asking (in_temp).
 PRIVATE_TMP = '/private/tmp'
 # Why a push into /tmp failed: it runs read-only (as_copy), as in jobs.rs.
-PUSH_HINT = (b'\nCloudroom: a push into /tmp runs read-only, so it can land only in /tmp/cloudroom.NAME. Push there instead, '
-             b'such as `room-cli mac push FILE /tmp/cloudroom.NAME/`, or to a folder outside /tmp.\n')
+PUSH_HINT = (b'\nbapX: a push into /tmp runs read-only, so it can land only in /tmp/bapx.NAME. Push there instead, '
+             b'such as `bapx-cli mac push FILE /tmp/bapx.NAME/`, or to a folder outside /tmp.\n')
 
 
 def disk_path(path):
@@ -1367,9 +1367,9 @@ def copy_command(copy, token=None, tmp=True):
         raise ValueError('Invalid copy')
     place = os.path.join(folder, final)
     temp = in_temp(place)  # Anywhere in /tmp, whatever its name (#1933): read-only commands can swap paths there.
-    # One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/cloudroom.*). Others use a hidden
+    # One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/bapx.*). Others use a hidden
     # name read-only commands can't write.
-    scratch = 'cloudroom.' if temp else '.cloudroom.'
+    scratch = 'bapx.' if temp else '.bapx.'
     taken = '{ [ ! -e "$to" ] && [ ! -L "$to" ] || taken; }'
     return (f"b={shlex.quote(posix(folder))}; n={shlex.quote(name)}; to={shlex.quote(posix(place))}; s={staged or ''}; "
             "taken() { printf '%s already exists; nothing was copied\\n' \"$to\" >&2; return 1; }; "
@@ -1865,17 +1865,17 @@ class MacJobs:
                     self.sandboxes[mark], self.contained = (None, None, None), False  # end_unwanted keeps ending it.
             # Blocked local connections fail as EPERM, or as curl's "couldn't connect".
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in (b'not permitted', b'eperm', b"couldn't connect")) and b'deadlock avoided' not in output['stderr'].lower():
-                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nbapX: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read bapX's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/bapx.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
                                      if mac_level(self.enabled() or {}) == 'read-only' else
-                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
-                                     b'rerun with `room-cli mac run --write ...`; the user approves it first.\n')
+                                     b"\nbapX: this ran read-only, without this Mac's local servers, sockets, or bapX's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/bapx.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
+                                     b'rerun with `bapx-cli mac run --write ...`; the user approves it first.\n')
             # Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
             if sandboxed and result['code'] and b'deadlock avoided' in output['stderr'].lower():
-                output['stderr'] += b"\nCloudroom: this iCloud file isn't downloaded to the Mac, and read-only commands cannot download it. " + (
+                output['stderr'] += b"\nbapX: this iCloud file isn't downloaded to the Mac, and read-only commands cannot download it. " + (
                     b"Mac access is Read-only, so ask the user to download it in Finder: Download Now, or Keep Downloaded so macOS doesn't move it off again.\n"
                     if mac_level(self.enabled() or {}) == 'read-only' else
-                    b'Rerun your command with `room-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. '
-                    b"Or download it first with `room-cli mac run --write 'brctl download PATH'`. The user approves either.\n")
+                    b'Rerun your command with `bapx-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. '
+                    b"Or download it first with `bapx-cli mac run --write 'brctl download PATH'`. The user approves either.\n")
             result['truncated'] = any(len(value) > MAC_LIMIT for value in output.values())
             result.update({name: bytes(value[:MAC_LIMIT]).hex() for name, value in output.items()})
         finally:

@@ -1,3 +1,4 @@
+import { legacyThreadUsageAccountId } from "@/lib/legacy-credit-visibility";
 // @vitest-environment jsdom
 
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
@@ -52,3 +53,12 @@ it.each([{ account: null }, { signedOut: true }, { selfHosted: true }])(
     expect(screen.queryByText(/Get more credits/)).toBeNull();
   },
 );
+
+it("keeps linked-provider thread usage out of loop-only and unrelated account views", () => {
+  expect(legacyThreadUsageAccountId(linked, true)).toBe("fixture");
+  expect(legacyThreadUsageAccountId(linked, false)).toBeNull();
+  expect(legacyThreadUsageAccountId(undefined, true)).toBeNull();
+  expect(legacyThreadUsageAccountId({ ...linked, account: null }, true)).toBeNull();
+  expect(legacyThreadUsageAccountId({ ...linked, signedOut: true }, true)).toBeNull();
+  expect(legacyThreadUsageAccountId({ ...linked, selfHosted: true }, true)).toBeNull();
+});

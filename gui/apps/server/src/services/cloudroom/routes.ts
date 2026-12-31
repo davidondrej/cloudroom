@@ -540,7 +540,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.get("/api/v1/cloudroom/account/skills", async (context) => context.json(await skillList()));
   app.post("/api/v1/cloudroom/account/skills", async (context) => {
     const { sandboxes } = cloudroom(deps);
-    const accountChanged = () => new ApiError(409, "cloud_skills_account_changed", "Verify your Cloudroom account and try again.");
+    const accountChanged = () => new ApiError(409, "cloud_skills_account_changed", "Verify your linked cloud account and try again.");
     const bound = await sandboxes.bindSkillsCopyAccount().catch((error: unknown) => {
       if (error instanceof CloudroomError && error.code === "cloud_skills_dev_blocked") {
         throw new ApiError(409, error.code, error.message);

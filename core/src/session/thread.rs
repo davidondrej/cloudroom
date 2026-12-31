@@ -37,9 +37,9 @@ room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|dev
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread wait --children
-room-cli thread output THREAD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
-room-cli thread log THREAD_ID
-room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] [--request-id ID] TEXT|--message-file PATH
+bapx-cli thread output THREAD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
+bapx-cli thread log THREAD_ID
+bapx-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] [--request-id ID] TEXT|--message-file PATH
 room-cli thread stop CHILD_ID
 room-cli thread archive CHILD_ID...
 Flags go in any order.";
@@ -76,7 +76,7 @@ const LOCAL_ONLY: [&str; 25] = [
 /// access, so both Mac commands need `--write`, as in helper/jobs.rs.
 fn mark_note(verb: &str) -> String {
     format!(
-        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a child thread's messages, use bapx-cli thread log CHILD_ID. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
+        "`bapx-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: bapx-cli mac run --write '~/.local/bin/bapx-cli thread {verb} THREAD_ID'. To read a child thread's messages, use bapx-cli thread log CHILD_ID. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
     )
 }
 /// `thread compact`'s follow-up unless `--then` or `--no-then`. The Local CLI sends the same.
@@ -103,7 +103,7 @@ const REPEAT_NOTE: &str =
     "Not sent again: this request ID's message was already taken. The state is that message's.";
 const PAUSED_NOTE: &str = "Queued, paused by a Stop. It sends when that thread is resumed.";
 const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
-const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `room-cli thread log ID` and message it with `room-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
+const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `bapx-cli thread log ID` and message it with `bapx-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
 /// How long `spawn --top-level` keeps retrying a start the website could not finish (say, a slow wake).
 const LAUNCH_RETRY: Duration = Duration::from_secs(240);
 /// How long a spawn waits for the website to name a child it starts in a sandbox of its own. It stays under Claude
@@ -1790,7 +1790,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             // empty list read as "the project has no open threads".
             if let Some(word) = unknown_word(rest, &[], &["--include-archived"]) {
                 eprintln!(
-                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt and `room-cli loop runs ID`."
+                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt and `bapx-cli loop runs ID`."
                 );
                 return Ok(2);
             }
@@ -1923,7 +1923,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                         return Ok(1);
                     }
                     eprintln!(
-                        "{} is not a child thread of this thread. See room-cli thread list; to read another of the user's threads: room-cli thread log THREAD_ID.",
+                        "{} is not a child thread of this thread. See bapx-cli thread list; to read another of the user's threads: bapx-cli thread log THREAD_ID.",
                         ids[0]
                     );
                     return Ok(1);
@@ -1976,7 +1976,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             Ok(_) => {
                 eprintln!(
-                    "Name a thread: room-cli thread {command} THREAD_ID. Your own chat is already in your context."
+                    "Name a thread: bapx-cli thread {command} THREAD_ID. Your own chat is already in your context."
                 );
                 return Ok(2);
             }
@@ -2153,7 +2153,7 @@ mod tests {
         use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
 
         let fixture = RevivalFixture(
-            std::env::temp_dir().join(format!("cloudroom-revive-{name}-{}", std::process::id(),)),
+            std::env::temp_dir().join(format!("bapx-revive-{name}-{}", std::process::id(),)),
         );
         fs::DirBuilder::new()
             .mode(0o700)
@@ -2375,7 +2375,7 @@ mod tests {
     fn a_mark_note_prints_runnable_mac_commands() {
         for verb in ["read", "unread"] {
             let note = mark_note(verb);
-            assert!(note.contains(&format!("room-cli thread {verb} THREAD_ID'")));
+            assert!(note.contains(&format!("bapx-cli thread {verb} THREAD_ID'")));
             assert!(!note.contains('|'));
             assert_eq!(
                 note.matches("mac run").count(),

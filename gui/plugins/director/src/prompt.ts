@@ -34,7 +34,7 @@ export function welcome(facts: { ping: boolean; minutes: number; maxThreads: num
   const count = `up to ${facts.maxThreads} stopped ${facts.maxThreads === 1 ? "thread" : "threads"} at a time${facts.goal === null || facts.maxThreads === 1 ? "" : " (one at a time while learning)"}`;
   const teach =
     facts.goal === null
-      ? "You are not learning from me (learning is off, or I'm signed out of Cloudroom), so you act on your own from the start."
+      ? "You are not learning from me (learning is off, or the linked cloud account is signed out), so you act on your own from the start."
       : `Teaching (0 of ${facts.goal}, the number on your row): for the first ${facts.goal} threads you only propose the message and wait. I answer in plain words: yes, my correction, or skip. Each correction becomes a lesson you keep. After ${facts.goal}, you act on your own.`;
   return `[Director] This is my first time using you. Explain how you work and how I should work with you. Plain English, short sentences, at most 8 short lines. No headings, no tables.
 

@@ -2205,7 +2205,7 @@ export class SandboxDirectory {
 
   private assertConfigAllowed(website: string): void {
     if (!this.configAllowed(website)) {
-      throw new CloudroomError("Dev builds don't sync skills to production cloudroom.dev. Point to a local website or set CLOUDROOM_DEV_SYNC=1.", 409, "cloud_skills_dev_blocked");
+      throw new CloudroomError("Dev builds keep production cloud skill sync blocked. Use a local test server.", 409, "cloud_skills_dev_blocked");
     }
   }
 

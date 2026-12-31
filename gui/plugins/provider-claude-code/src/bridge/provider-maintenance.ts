@@ -81,14 +81,14 @@ function uidSuffix(): string {
 function throttleFilePath(tokenHash: string): string {
   return path.join(
     os.tmpdir(),
-    `cloudroom-claude-usage-throttle${uidSuffix()}-${tokenHash.slice(0, 16)}.json`,
+    `bapx-claude-usage-throttle${uidSuffix()}-${tokenHash.slice(0, 16)}.json`,
   );
 }
 
 function cliVersionCachePath(): string {
   return path.join(
     os.tmpdir(),
-    `cloudroom-claude-cli-version${uidSuffix()}.json`,
+    `bapx-claude-cli-version${uidSuffix()}.json`,
   );
 }
 

@@ -20,6 +20,8 @@ import { formatRelativeTime } from "@/lib/relative-time";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useLoopLines, type LoopLine } from "@/lib/loop-threads";
+import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { legacyThreadUsageAccountId } from "@/lib/legacy-credit-visibility";
 
 export const threadPurposeShowInSidebarAtom = createSyncedPreferenceAtom(
   "threadPurpose.showInSidebar",
@@ -111,9 +113,8 @@ function PurposeSummary({ purpose }: { purpose: ThreadPurpose }) {
   );
 }
 
-// Every thread, Local or Cloud: the purpose on lime and the thread's Cloud Credits on black, split by GPU sessions and
-// the commands that used them (David, 2026-11-16 and 2026-11-18, docs/scopes/thread-purpose.md). Asked when the card
-// opens; the app server caches it a minute.
+// Read-only legacy linked-provider usage, not a bapX entitlement. Preserve the
+// prior purpose-only scope; do not initiate this query on loop-only cards.
 const threadCreditsSchema = z.object({
   credits: z.number().nullable(),
   pending: z.boolean(),
@@ -124,28 +125,28 @@ const threadCreditsSchema = z.object({
 
 async function loadThreadCredits(threadId: string, signal?: AbortSignal) {
   const response = await fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/credits`, { signal });
-  if (!response.ok) throw new Error(`Cloud Credits: ${response.status}`);
+  if (!response.ok) throw new Error(`Linked account usage: ${response.status}`);
   return threadCreditsSchema.parse(await response.json());
 }
 
 const updatedText = (purpose: ThreadPurpose) =>
   `updated ${formatRelativeTime({ timestamp: purpose.updatedAt, now: Date.now() }).toLowerCase()}`;
 
-function ThreadCredits({ threadId }: { threadId: string }) {
+function ThreadCredits({ threadId, accountId }: { threadId: string; accountId: string }) {
   const query = useQuery({
-    queryKey: ["cloudroom-thread-credits", threadId],
+    queryKey: ["cloudroom-thread-credits", accountId, threadId],
     queryFn: ({ signal }) => loadThreadCredits(threadId, signal),
     staleTime: 60_000,
     retry: false,
   });
   const data = query.data, total = data?.credits ?? null;
-  const note = query.isPending ? "Loading…" : !data ? "Couldn't load Cloud Credits." : total === null ? "Not available yet."
+  const note = query.isPending ? "Loading…" : !data ? "Couldn't load linked account usage." : total === null ? "Not available yet."
     : data.pending ? "Breakdown not ready yet. Usage data arrives every few minutes."
-    : data.rows.length === 0 ? `No Cloud Credits used${data.partial ? " in the last 7 days" : ""}.` : null;
+    : data.rows.length === 0 ? `No linked account usage${data.partial ? " in the last 7 days" : ""}.` : null;
   return (
     <div className="flex min-w-0 flex-1 basis-0 flex-col bg-black p-5 font-mono text-xs">
       <div className="flex items-baseline justify-between">
-        <span className="text-[11px] uppercase tracking-wider text-white/45">Cloud Credits</span>
+        <span className="text-[11px] uppercase tracking-wider text-white/45">Linked account usage</span>
         <span className="text-[26px] leading-none text-primary tabular-nums">{total === null ? "—" : Math.round(total).toLocaleString("en-US")}</span>
       </div>
       <div className="my-3.5 border-t border-dashed border-white/15" />
@@ -171,6 +172,8 @@ function ThreadCredits({ threadId }: { threadId: string }) {
 }
 
 function PurposeCreditsCard({ purpose, loops, threadId }: SidebarPurposeCard & { threadId: string }) {
+  // Observe existing account state, not a new external account/activity poll.
+  const accountId = legacyThreadUsageAccountId(useCloudroomAccount(false).data, purpose !== null);
   return (
     <div className="flex">
       <div className="flex min-w-0 flex-1 basis-0 flex-col gap-3 bg-primary p-5 text-primary-foreground">
@@ -187,7 +190,7 @@ function PurposeCreditsCard({ purpose, loops, threadId }: SidebarPurposeCard & {
         {loops.length ? <LoopChips loops={loops} /> : null}
         {purpose ? <div className="mt-auto pt-2 text-xs opacity-60">{updatedText(purpose)}</div> : null}
       </div>
-      <ThreadCredits threadId={threadId} />
+      {accountId ? <ThreadCredits threadId={threadId} accountId={accountId} /> : null}
     </div>
   );
 }

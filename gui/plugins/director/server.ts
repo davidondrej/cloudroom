@@ -229,7 +229,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   /** Batch-save confirmed scan learnings (server caps meter credit at 12). */
   async function teachSeed(lessons: readonly { scope: "general" | "project"; target: string | null; words: string; meaning: string }[]): Promise<Learned> {
     const owner = config.learning ? await account() : null;
-    if (owner === null) throw new Error(config.learning ? "Sign in to Cloudroom to save learnings." : "Learning is off. Turn it on in the Director's settings.");
+    if (owner === null) throw new Error(config.learning ? "Link the supported external cloud account to save learnings." : "Learning is off. Turn it on in the Director's settings.");
     return keep(await room.sdk.cloudroom.director({ action: "teach", event: "seed", lessons }), owner);
   }
 

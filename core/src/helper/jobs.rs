@@ -30,7 +30,7 @@ const SCRIPT_TYPES: [&str; 10] = [
 // so agents can change things in it without asking (in_temp).
 pub(super) const PRIVATE_TMP: &str = "/private/tmp";
 // Why a push into /tmp failed: it runs read-only (as_copy), as in client.py.
-const PUSH_HINT: &[u8] = b"\nCloudroom: a push into /tmp runs read-only, so it can land only in /tmp/cloudroom.NAME. Push there instead, such as `room-cli mac push FILE /tmp/cloudroom.NAME/`, or to a folder outside /tmp.\n";
+const PUSH_HINT: &[u8] = b"\nbapX: a push into /tmp runs read-only, so it can land only in /tmp/bapx.NAME. Push there instead, such as `bapx-cli mac push FILE /tmp/bapx.NAME/`, or to a folder outside /tmp.\n";
 const NOT_APPROVED: &str =
     "The user did not approve this command on their Mac. Do not retry it unless they ask you to.";
 const CHANGED: &str = "The folder changed after it was approved, so this command did not run.";
@@ -124,7 +124,7 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 // Read-only commands (ADR 0186): no file writes outside their own temp folder (TEMP, their TMPDIR) and copy staging
-// (/tmp/cloudroom.*, a pull's /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
+// (/tmp/bapx.* and legacy staged-copy prefixes /tmp/cloudroom.*, /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
 // tmux's (#1933). Apple's bash 3.2 ignores TMPDIR for here-documents, so it may also create and remove its own
 // /tmp/sh-thd-N, but never write into one that exists (another program's, while it reads it). bash picks that folder
 // with access(W_OK), which Seatbelt answers with file-write-data on the folder itself, so /private/tmp alone gets that:
@@ -135,7 +135,7 @@ const SIGKILL: i32 = 9;
 // Nothing they start outlives them (end). They also cannot reach this Mac's own servers and sockets or read Cloudroom's
 // folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works. Seatbelt's
 // localhost misses IPv4-mapped IPv6, so IPv6 is blocked outright and clients fall back to IPv4.
-const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
+const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/bapx\.") (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
 // Cloudroom's own tools stay readable in its hidden data folder.
 pub(super) const READ_ONLY_TOOLS: &str = r#"(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))"#;
 // Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
@@ -525,9 +525,9 @@ pub(super) fn copy_command(
     if !inside {
         command += &format!("{taken} || exit 1; ");
     }
-    // One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/cloudroom.*). Others use a hidden
+    // One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/bapx.*). Others use a hidden
     // name read-only commands can't write.
-    let scratch = if temp { "cloudroom." } else { ".cloudroom." };
+    let scratch = if temp { "bapx." } else { ".bapx." };
     command += &format!(
         r#"mkdir -p -- "$b" && x=$(mktemp -d "$b/{scratch}XXXXXX") && mkdir -- "$x/i" || exit 1; "#
     );
@@ -598,7 +598,7 @@ pub(super) fn as_copy(job: &mut Value, home: &Path, tmp: &Path) -> Option<String
     None
 }
 
-/// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
+/// bapX's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
 /// machine install here for another Mac (~/.bb-machines), which holds that Mac's relay key. An install can be a link.
 /// Older installs could use another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -653,7 +653,7 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     )
 }
 
-/// sandbox-exec arguments for a read-only command; `data` is Cloudroom's folder, which holds its tokens, and `temp` the
+/// sandbox-exec arguments for a read-only command; `data` is bapX's folder, which holds its tokens, and `temp` the
 /// command's own temp folder (private_temp). The sandbox denies the `marks`, names no Mach service has, so `end` can
 /// find all the command started.
 pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -> Vec<String> {
@@ -711,7 +711,7 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
 /// Seatbelt; the caller removes it once the command ends.
 fn private_temp() -> std::io::Result<PathBuf> {
     let temp =
-        realpath(Path::new("/tmp")).join(format!("cloudroom-tmp.{}", &super::uuid4()?[..16]));
+        realpath(Path::new("/tmp")).join(format!("bapx-tmp.{}", &super::uuid4()?[..16]));
     std::fs::DirBuilder::new().mode(0o700).create(&temp)?;
     Ok(temp)
 }
@@ -1966,18 +1966,18 @@ impl Jobs {
             err.extend_from_slice(if truthy(&job["copy"]) {
                 PUSH_HINT
             } else if read_only {
-                b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                b"\nbapX: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read bapX's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/bapx.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
             } else {
-                b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
+                b"\nbapX: this ran read-only, without this Mac's local servers, sockets, or bapX's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/bapx.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `bapx-cli mac run --write ...`; the user approves it first.\n"
             });
         }
         // Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
         if sandboxed && failed && contains(&lower, b"deadlock avoided") {
-            err.extend_from_slice(b"\nCloudroom: this iCloud file isn't downloaded to the Mac, and read-only commands cannot download it. ");
+            err.extend_from_slice(b"\nbapX: this iCloud file isn't downloaded to the Mac, and read-only commands cannot download it. ");
             err.extend_from_slice(if read_only {
                 &b"Mac access is Read-only, so ask the user to download it in Finder: Download Now, or Keep Downloaded so macOS doesn't move it off again.\n"[..]
             } else {
-                b"Rerun your command with `room-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. Or download it first with `room-cli mac run --write 'brctl download PATH'`. The user approves either.\n"
+                b"Rerun your command with `bapx-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. Or download it first with `bapx-cli mac run --write 'brctl download PATH'`. The user approves either.\n"
             });
         }
         result["truncated"] = json!(out.len() > LIMIT || err.len() > LIMIT);

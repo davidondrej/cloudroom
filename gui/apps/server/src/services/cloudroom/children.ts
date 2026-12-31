@@ -413,12 +413,12 @@ export class CloudChildren {
     const moving = this.moving(parent.id);
     if (!moving && this.rt.host.isRepeatedChildReport(report)) return;
     const text = status === "refused" || status === "blocked"
-      ? `[Cloudroom] Child thread ${name} has not started: ${cause} ${status === "refused" ? "It starts by itself once that clears, so don't spawn a replacement. If it can't wait, ask" : "That may not change soon, so ask"} the user to archive it, then spawn it again with --shared-sandbox.`
+      ? `[bapX] Child thread ${name} has not started: ${cause} ${status === "refused" ? "It starts by itself once that clears, so don't spawn a replacement. If it can't wait, ask" : "That may not change soon, so ask"} the user to archive it, then spawn it again with --shared-sandbox.`
       : status === "completed"
-        ? `[Cloudroom] Child thread ${name} completed:\n\n${reply ? reply.length > 4000 ? `${reply.slice(0, 4000)}\n\n[... reply truncated. Read all of it with \`bapx-cli thread output ${child.id}\` ...]` : reply : "No final output was recorded."}`
+        ? `[bapX] Child thread ${name} completed:\n\n${reply ? reply.length > 4000 ? `${reply.slice(0, 4000)}\n\n[... reply truncated. Read all of it with \`bapx-cli thread output ${child.id}\` ...]` : reply : "No final output was recorded."}`
         : status === "interrupted"
-          ? `[Cloudroom] Child thread ${name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask.`
-          : `[Cloudroom] Child thread ${name} failed or its outcome is uncertain.${cause ? ` Cause: ${cause.trim().replace(/\.$/, "")}.` : ""} ${status === "not_started" ? "It did not start." : "Its turn did not finish; resend the task if it still matters."}`;
+          ? `[bapX] Child thread ${name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask.`
+          : `[bapX] Child thread ${name} failed or its outcome is uncertain.${cause ? ` Cause: ${cause.trim().replace(/\.$/, "")}.` : ""} ${status === "not_started" ? "It did not start." : "Its turn did not finish; resend the task if it still matters."}`;
     if (this.queuePrompt(parent.id, `notice_${createHash("sha256").update(`${child.id}:${turn}`).digest("hex").slice(0, 40)}`, text) && !moving) this.rt.host.rememberChildReport(report);
   }
 

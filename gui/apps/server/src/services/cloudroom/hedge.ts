@@ -18,7 +18,7 @@ export function hedge<T>(
 ): Promise<T> {
   const { delayMs = HEDGE_DELAY_MS, signal: outer, onHedge } = options;
   if (outer?.aborted) {
-    return Promise.reject(outer.reason ?? new DOMException("Cloudroom request cancelled or timed out", "AbortError"));
+    return Promise.reject(outer.reason ?? new DOMException("Cloud request cancelled or timed out", "AbortError"));
   }
 
   return new Promise<T>((resolve, reject) => {
@@ -49,7 +49,7 @@ export function hedge<T>(
     };
 
     const onOuterAbort = () => {
-      finish({ ok: false, error: outer?.reason ?? new DOMException("Cloudroom request cancelled or timed out", "AbortError") });
+      finish({ ok: false, error: outer?.reason ?? new DOMException("Cloud request cancelled or timed out", "AbortError") });
     };
     outer?.addEventListener("abort", onOuterAbort, { once: true });
 

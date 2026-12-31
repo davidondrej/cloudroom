@@ -567,7 +567,7 @@ class MacJobTests(unittest.TestCase):
         profile = args[args.index('-p') + 1]
         # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
         self.assertEqual(params['TEMP'], str(home / 'temp'))
-        self.assertIn('(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")', profile)
+        self.assertIn('(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/bapx\\.") (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")', profile)
         # bash 3.2's own here-documents in /tmp, never written into once they exist; Unix listening only in its own folder.
         self.assertIn('(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))', profile)
         self.assertIn('(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))', profile)
@@ -657,7 +657,7 @@ class MacJobTests(unittest.TestCase):
                 # #1933: each read-only command writes in its own temp folder, removed once it ends.
                 self.assertEqual(run(f'touch "$TMPDIR/x" && echo "$TMPDIR" > {beats}/temp'), 0)
                 temp = (beats / 'temp').read_text().strip()
-                self.assertTrue(temp.startswith(f"{Path('/tmp').resolve()}/cloudroom-tmp.") and not os.path.exists(temp))
+                self.assertTrue(temp.startswith(f"{Path('/tmp').resolve()}/bapx-tmp.") and not os.path.exists(temp))
                 # A running read-only command survives another one's end and the check that ends what earlier runs left.
                 first = start('first')
                 self.assertEqual(run('true'), 0)
@@ -911,7 +911,7 @@ class MacJobTests(unittest.TestCase):
                 temp = {'copy': {'name': 'x', 'to': folder + '/'}}
                 self.assertIsNone(preview.as_copy(temp))
                 self.assertTrue(temp['write'] and temp['sandbox'])
-                self.assertIn('mktemp -d "$b/cloudroom.XXXXXX"', temp['command'])  # Where READ_ONLY lets it unpack (#1933).
+                self.assertIn('mktemp -d "$b/bapx.XXXXXX"', temp['command'])  # Where READ_ONLY lets it unpack (#1933).
                 odd = {'copy': {'name': 'x', 'to': folder + '/ſh-thd-1/new/'}}  # By identity, never by name (#1933).
                 self.assertTrue(preview.as_copy(odd) is None and odd['sandbox'])
             self.assertEqual(preview.as_copy({'copy': {'name': 'x', 'to': '~', 'staged': '/tmp/cloudroom.a/..'}}),

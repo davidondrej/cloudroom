@@ -67,7 +67,7 @@ host for platform, version, auth and benign task canary checks. Keep the old
 known-good pin and rollback path until a reviewed rollout has been verified.
 Do not use this audit to feed the existing opt-in host provider auto-installer.
 
-## Cloudroom sync preflight
+## bapX upstream sync preflight
 
 Fetch the two refs in an isolated checkout, then run:
 

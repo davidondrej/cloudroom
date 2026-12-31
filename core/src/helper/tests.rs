@@ -320,7 +320,7 @@ fn ask_first_popup_shows_a_push_as_a_copy() {
         temp["command"]
             .as_str()
             .unwrap()
-            .contains(r#"mktemp -d "$b/cloudroom.XXXXXX""#)
+            .contains(r#"mktemp -d "$b/bapx.XXXXXX""#)
     );
     let mut bad = json!({"copy": {"name": "x", "to": "~", "staged": "/tmp/cloudroom.a/.."}});
     assert_eq!(
@@ -536,7 +536,7 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
     // #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
     assert!(params.contains(&("TEMP".into(), temp)));
-    assert!(profile.contains(r##"(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")"##));
+    assert!(profile.contains(r##"(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/bapx\.") (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")"##));
     // bash 3.2's own here-documents in /tmp, never written into once they exist; Unix listening only in its own folder.
     assert!(profile.contains(
         r##"(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))"##
