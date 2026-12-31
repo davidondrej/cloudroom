@@ -104,6 +104,99 @@ fn publishes_complete_revisions_and_reads_only_the_bound_host() {
 }
 
 #[test]
+fn static_release_rejects_php_family_at_staging_and_promotion() {
+    let fixture = Fixture::new();
+    let selected = fixture.publish().unwrap();
+    let old = fixture.store.published.join("pilot/current");
+    let legacy_snapshot = fixture._root.0.join("legacy-snapshot");
+    fs::create_dir(&legacy_snapshot).unwrap();
+    fs::write(legacy_snapshot.join("index.html"), "unsafe candidate").unwrap();
+    let payload = "<?php echo 'synthetic-only';";
+
+    for filename in [
+        "index.php",
+        "admin.PHP",
+        "legacy.pHp8",
+        "legacy.php82",
+        "sample.phtml",
+        "sample.PHT",
+        "sample.phtm",
+        "archive.PHAR",
+        "source.phps",
+    ] {
+        let workspace_file = fixture.source.join("assets").join(filename);
+        fs::write(&workspace_file, payload).unwrap();
+        let staged = fixture._root.0.join("blocked-stage");
+        assert_eq!(
+            stage(&fixture.users, &staged, &GRANT).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!staged.exists(), "{filename} left a partial stage");
+        fs::remove_file(workspace_file).unwrap();
+
+        let snapshot_file = legacy_snapshot.join(filename);
+        fs::write(&snapshot_file, payload).unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .publish(&legacy_snapshot, &GRANT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_file(snapshot_file).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), format!("{selected}\n"));
+        assert_eq!(fixture.text("/").unwrap(), "first revision");
+        assert_eq!(
+            fixture.text(&format!("/{filename}")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    // Previously approved revision remains immutable even when a candidate
+    // is invalid. No rejected revision should have been added.
+    assert_eq!(
+        fs::read_dir(fixture.store.published.join("pilot/revisions"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn static_release_keeps_deliberately_static_examples_and_downloads() {
+    let fixture = Fixture::new();
+    for filename in [
+        "example.php.txt",
+        "guide.zip",
+        "data.blob",
+        "styles.css",
+        "bundle.js",
+        "bundle.js.map",
+        "module.wasm",
+        "README",
+    ] {
+        fs::write(fixture.source.join("assets").join(filename), filename).unwrap();
+    }
+    fixture.publish().unwrap();
+    for filename in [
+        "example.php.txt",
+        "guide.zip",
+        "data.blob",
+        "styles.css",
+        "bundle.js",
+        "bundle.js.map",
+        "module.wasm",
+        "README",
+    ] {
+        assert_eq!(
+            fixture.text(&format!("/assets/{filename}")).unwrap(),
+            filename
+        );
+    }
+}
+
+#[test]
 fn assigned_slug_cannot_be_taken_by_another_project() {
     let fixture = Fixture::new();
     fixture.publish().unwrap();
