@@ -368,7 +368,8 @@ mod tests {
         );
         assert!(!first.exists());
         drop(in_flight);
-        store.save(&first, "first", None, profile.clone()).unwrap();
+        let saved = store.save(&first, "first", None, profile.clone()).unwrap();
+        assert_eq!(saved.0["revision"], 1);
         assert_eq!(read(&first).unwrap().unwrap().profile, profile);
         assert_eq!(read(&second).unwrap().unwrap().profile, profile);
         assert!(store.active_writers.lock().unwrap().is_empty());
