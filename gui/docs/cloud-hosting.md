@@ -78,6 +78,6 @@ To install portable skills and register callable tools in your own agent client,
 use the [project skills guide](/project-skills/). Bring your own authorized CLI
 subscription or API credentials. Your bapX account and the agent provider use
 separate credentials and entitlements. Third-party providers may charge
-separately; upstream Cloudroom credit and GPU terms are not bapX
+separately; inherited upstream credit and GPU terms are not bapX
 entitlements. See the [release notes](/release-notes/)
 for hosted availability.

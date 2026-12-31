@@ -2,7 +2,7 @@
 
 See the [bapX Agents desktop package source](../apps/desktop/package.json) for the current product version. The first-party landing page, Docs, MediaHub, and Admin ship together in one Rust Core image identified by its full Git SHA. The [Docs health endpoint](https://docs.bapx.in/healthz) reports the revision currently serving requests.
 
-## Free local use and paid cloud
+## Paid cloud launch and availability
 
 [App](https://app.bapx.in/) opens the shared account window. Sign-in and
 Help are live. Creating a test account requires an invitation. Operators can
@@ -11,7 +11,7 @@ from Git have been tested in staging.
 
 The former local-only plan is not part of the planned Agency launch. The
 three paid plans combine workspace storage and hosting, starting with Smart
-(₹500/month). There is no free hosted plan at launch. Upstream Cloudroom
+(₹500/month). There is no free hosted plan at launch. Inherited upstream
 credit and GPU terms do not create bapX hosting or model entitlements.
 Public launch is planned for 5 February 2027 (IST). Pre-launch test accounts
 are temporary: save a copy of anything you want to keep and wait until launch
@@ -395,7 +395,7 @@ An additional independent HTTPS check at about 15:45 UTC confirmed the six first
 
 - **Member business profile.** The private profile candidate [PR #193](https://github.com/getwinharris/agency/pull/193) passed exact [Core](https://github.com/getwinharris/agency/actions/runs/52997130419), [App](https://github.com/getwinharris/agency/actions/runs/52997130413), [Public web and sample](https://github.com/getwinharris/agency/actions/runs/52997130376) and [inventory](https://github.com/getwinharris/agency/actions/runs/52997130351) checks at `90fc325702fb6762bd3b58107605ad163d5373d5`. The synthetic regression prevents stale member data being re-shown or an obsolete revision submitted after session changes. Actual disposable browser acceptance and live deployment remain pending; account creation is still invitation-only.
 
-- **Unified Hosting CLI and upstream sync.** The Hosting plugin registration and metadata-only command candidate ([PR #216](https://github.com/getwinharris/agency/pull/216)) and staged Cloudroom upstream adaptation ([PR #170](https://github.com/getwinharris/agency/pull/170)) are open development work, not deployed capabilities. No Hestia provisioning or authenticated managed-workspace access is implied.
+- **Unified Hosting CLI and upstream sync.** The Hosting plugin registration and metadata-only command candidate ([PR #216](https://github.com/getwinharris/agency/pull/216)) and staged upstream runtime adaptation ([PR #170](https://github.com/getwinharris/agency/pull/170)) are open development work, not deployed capabilities. No Hestia provisioning or authenticated managed-workspace access is implied.
 
 - **Read-only site connector.** The scoped apex POST route is deployed; anonymous requests are denied. A separately authorized disposable site's grant, client read and revoke still need end-to-end acceptance. No customer provisioning is implied. [Client guide](configuration.md#read-a-published-sites-revision-over-mcp) · [Issue #56](https://github.com/getwinharris/agency/issues/56) · [PR #188](https://github.com/getwinharris/agency/pull/188)
 

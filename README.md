@@ -1,7 +1,7 @@
 # bapX Agency
 
 Open [bapX App](https://app.bapx.in/) to sign in to the shared account window.
-Agency is the Cloudroom-derived source for the bapX web app, Docs, MediaHub
+This is the Agency source for the bapX web app, Docs, MediaHub
 and the operator tools inside Account.
 
 [bapX](https://bapx.in/) · [Documentation](https://docs.bapx.in/) ·
