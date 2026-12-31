@@ -105,6 +105,28 @@ export function accountPages(): Record<string, string> {
           <dt>Signed in as</dt>
           <dd id="account-identifier"></dd>
         </dl>
+        <section id="business-profile" aria-labelledby="profile-heading" hidden>
+          <h2 id="profile-heading">Set up your business profile</h2>
+          <form id="business-profile-form" class="account-form" method="post" action="/api/auth/business-profile" hidden>
+            <label for="organization-name">Organization name</label>
+            <input id="organization-name" name="organizationName" autocomplete="organization" required>
+            <label for="business-details">What does your business do?</label>
+            <textarea id="business-details" name="businessDetails" rows="3" required></textarea>
+            <button class="button button-primary" type="submit">Save business profile</button>
+          </form>
+          <p class="account-status" id="profile-status" role="status"></p>
+          <button class="button button-secondary" id="profile-retry" type="button" hidden>Retry loading profile</button>
+          <section id="profile-draft-review" aria-label="Previous unsaved draft" hidden>
+            <h3>Previous draft</h3>
+            <p class="account-help">Compare this draft with the latest saved profile above. Restoring it does not save changes.</p>
+            <dl>
+              <dt>Organization name</dt><dd id="profile-draft-name"></dd>
+              <dt>Business description</dt><dd id="profile-draft-details"></dd>
+            </dl>
+            <button class="button button-secondary" id="profile-use-draft" type="button">Restore previous draft</button>
+            <button class="button button-secondary" id="profile-dismiss-draft" type="button">Dismiss draft</button>
+          </section>
+        </section>
         <a href="https://docs.bapx.in/private-core/">Set up bapX Agents</a>
         <button class="button button-secondary" id="account-sign-out" type="button">Sign out</button>
       </div>`),

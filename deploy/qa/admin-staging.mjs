@@ -18,6 +18,7 @@ const stage = mkdtempSync(join(tmpdir(), "bapx-admin-stage-"));
 const container = "bapx-admin-qa-" + randomBytes(6).toString("hex");
 const proof = randomBytes(16).toString("hex");
 const signal = new AbortController();
+const profileOnly = process.env.BAPX_ADMIN_QA_PROFILE_ONLY === "1";
 
 function run(binary, args, input) {
   return execFileSync(binary, args, {
@@ -184,10 +185,15 @@ try {
   })()]);
   gateway = await startGateway(socketPath);
   console.log("Testing Admin on disposable loopback for " + revision + " (" + candidate.Id + ")");
-  await verifyBrowser(gateway.address().port, certificateKey);
-  const log = spawnSync("docker", ["logs", container], { encoding: "utf8" });
-  if (log.status !== 0 || !["timeout", "index"].every(kind => log.stderr.includes("docs search index failure: " + kind))) {
-    throw new Error("Docs search failures did not reach the operator log");
+  if (profileOnly) {
+    const { verifyProfileBrowser } = await import("./profile-browser.mjs");
+    await verifyProfileBrowser({ stage, port: gateway.address().port, certificateKey, proof, revision, operator, hosts, signal: signal.signal });
+  } else {
+    await verifyBrowser(gateway.address().port, certificateKey);
+    const log = spawnSync("docker", ["logs", container], { encoding: "utf8" });
+    if (log.status !== 0 || !["timeout", "index"].every(kind => log.stderr.includes("docs search index failure: " + kind))) {
+      throw new Error("Docs search failures did not reach the operator log");
+    }
   }
 } finally {
   gateway?.close();

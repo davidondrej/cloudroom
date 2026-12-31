@@ -222,7 +222,7 @@ export function publicPages() {
       canonical: `${website}/privacy/`,
       body: `<main id="main" class="shell document">
   <h1>Privacy</h1>
-  <section><h2>bapX accounts</h2><p>When you accept an invitation, we keep the invited email address and a password hash to operate your account. We use a secure browser cookie to keep you signed in. You can sign out from your account page.</p></section>
+  <section><h2>bapX accounts</h2><p>When you accept an invitation, we keep the invited email address and a password hash to operate your account. If you save a business profile, we also keep your organization name and description with your account. We use a secure browser cookie to keep you signed in. You can sign out from your account page.</p></section>
   <section><h2>Docs search</h2><p>Search terms stay in your browser. If guide search fails, the browser reports a failure category to bapX without sending the search text, account information or cookies.</p></section>
   <section><h2>MediaHub project briefs</h2><p>When you send a brief, we store the contact and project information you provide, your consent and limited source context such as campaign parameters, referrer and device category. We use it to review and respond to your engagement request. Your brief is only complete after the server validates and saves it.</p></section>
   <section><h2>Access and retention</h2><p>Only authorised bapX operators can access stored briefs. We keep them as long as needed to review or deliver the engagement and meet operational and legal obligations.</p></section>
