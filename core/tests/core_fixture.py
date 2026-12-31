@@ -1204,6 +1204,9 @@ class RecoveryTests(unittest.TestCase):
         login = self.repo / "auth-state"
         self.prompt("auth_first", "delay auth first")
         self.wait(lambda: self.status()["current_request"] == "auth_first", "first auth turn running")
+        # The Core receipt precedes its private account probe. Wait for the actual
+        # fake provider turn receipt so the prior login has genuinely been checked.
+        self.wait(lambda: self.turns() == ["delay auth first"], "fake provider received first turn")
         self.prompt("auth_second", "auth second")
         self.prompt("auth_third", "auth third")
         self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
@@ -1218,6 +1221,8 @@ class RecoveryTests(unittest.TestCase):
         )
         self.assertIn("Sign in again", state["receipts"]["auth_first"]["error"])
         self.assertTrue(state["codex_auth_pause"].startswith("codex_auth_pause_"))
+        self.assertTrue(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"],
+                        "prior verified account binding must be durable")
         from hashlib import sha256
         digest = sha256(b"fixture@example.invalid").hexdigest()
         [binding] = self.state.glob("codex_auth_pause_*.account")
@@ -1351,6 +1356,7 @@ class RecoveryTests(unittest.TestCase):
         email.write_text("")
         self.prompt("unknown_first", "delay unknown")
         self.wait(lambda: self.status()["current_request"] == "unknown_first", "unknown account turn")
+        self.wait(lambda: self.turns() == ["delay unknown"], "fake provider received unknown-account turn")
         self.prompt("unknown_second", "must stay queued")
         (self.repo / "auth-state").write_text("unauthorized")
         (self.repo / "release").touch()
@@ -1369,6 +1375,7 @@ class RecoveryTests(unittest.TestCase):
         self.seed(); self.start(); self.ready()
         self.prompt("old_first", "delay old auth")
         self.wait(lambda: self.status()["current_request"] == "old_first", "old auth turn")
+        self.wait(lambda: self.turns() == ["delay old auth"], "fake provider received old-reader turn")
         self.prompt("old_pending", "old pending")
         (self.repo / "auth-state").write_text("unauthorized")
         (self.repo / "release").touch()

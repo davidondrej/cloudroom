@@ -14,8 +14,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Reviewed source pin, not evidence that this provider has been installed.
-pub const HESTIA_SOURCE_PIN: &str = "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0";
+/// Reviewed stable source and active overlay pin, not installation evidence.
+pub const HESTIA_SOURCE_PIN: &str = "d84cc0afba6e5ee785009aa04569d8a017e86a4a";
 pub const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[cfg(any(test, feature = "hosting-read-staging"))]
@@ -97,16 +97,132 @@ pub trait ManagedHostingAuthority {
     fn resolve(&self, session: &Self::Session) -> Result<ManagedSiteScope, ReadError>;
 }
 
-/// Runtime verification is distinct from a source checkout. A transport is
-/// usable only after the operator has proved the exact source pin and that
-/// its credentials are restricted to the reviewed read command. No key,
-/// endpoint, root path or credential is exposed in this evidence type.
-/// These indicators do not attest native credential ownership; that is a
-/// separate required check by the real transport against the mapped user.
+/// Reviewed publisher/package identity from disposable signed-stock proofs.
+/// The values are public version pins, not an installation attestation. A
+/// future trusted issuer must actually verify the signature and all archive,
+/// installed source, binary, version and active-overlay bytes before issuing
+/// a witness. Changing any pin requires a new review and installed-runtime proof.
+#[derive(Clone, PartialEq, Eq)]
+struct OfficialStockIdentity {
+    stock_source_revision: String,
+    overlay_source_revision: String,
+    suite: String,
+    architecture: String,
+    publisher_fingerprint: String,
+    publisher_key_sha256: String,
+    in_release_sha256: String,
+    packages_sha256: String,
+    // Fixed order: hestia, hestia-nginx, hestia-php, hestia-web-terminal.
+    // The terminal archive is verified, not installed.
+    archive_sha256: [String; 4],
+    // Fixed order: hestia, hestia-nginx, hestia-php.
+    installed_versions: [String; 3],
+    // Fixed order: native nginx binary, PHP CLI, PHP-FPM.
+    installed_binary_sha256: [String; 3],
+    stock_quota_sha256: String,
+    active_quota_sha256: String,
+    native_source_entries: usize,
+    api_source_entries: usize,
+}
+
+fn reviewed_official_stock() -> OfficialStockIdentity {
+    OfficialStockIdentity {
+        stock_source_revision: "7f61ab55ac505503bb0ef685b8a920ad83094694".into(),
+        overlay_source_revision: HESTIA_SOURCE_PIN.into(),
+        suite: "resolute".into(),
+        architecture: "amd64".into(),
+        publisher_fingerprint: "159F0BD6EC2656F183BFD07BA189E93654F0B0E5".into(),
+        publisher_key_sha256: "0020f1fb33bc0c53062a967b5c87fb51fd42550ab7ada15824cc1e4882b40dea"
+            .into(),
+        in_release_sha256: "41f99e1fa3af825d63ab4617dd824227b1f6415270123c1b8c6f1fcb564f4f31"
+            .into(),
+        packages_sha256: "dd09e4c1c869f1c5108f31a18a7b2a81cb115a0ca004dd172eb9ff99b17b92e1".into(),
+        archive_sha256: [
+            "fbc4f6f0449bffcc5980527b821076e37643c8467810008670b07567bf427e2a",
+            "55b191402f0a62dcd39c52a265dcbf2f84a034002bd0186eb41c5e99360050ae",
+            "e0d59746de664f806bc9b06ea028ab9a7888187383b3d454361bd444403dbe9e",
+            "544b5d95b64e6a22fa80a335c981d20cb872a68a184cf6cf4c02f33f9f3b7327",
+        ]
+        .map(str::to_owned),
+        installed_versions: [
+            "1.10.11-1+ubuntu26.04",
+            "1.30.9-1+ubuntu26.04",
+            "8.5.14-1+ubuntu26.04",
+        ]
+        .map(str::to_owned),
+        installed_binary_sha256: [
+            "9ca23693be94834adc7310ef5310650a501259dd362507ed127eb2d76b9a357c",
+            "034f1569aec8f65ebf5b6b1f020a0a12ab6b9a8608be8dd5531729ac6246f0ad",
+            "36337de964790cfb8a62b06a296e67313d7a03a8caca3ceb69e310be7ba3cbaa",
+        ]
+        .map(str::to_owned),
+        stock_quota_sha256: "452c3f6b23b793e37dc7b243b68a205413c04c1b36043ececf565d5afb902089"
+            .into(),
+        active_quota_sha256: "88a6d7c52fa4f530857ba05e2a49abdb0549afb5167d85fb3a649f9ebe989bab"
+            .into(),
+        native_source_entries: 962,
+        api_source_entries: 3,
+    }
+}
+
+/// Opaque internal witness. There is intentionally no production issuer,
+/// deserializer or constructor in this source-only increment. The exact
+/// identity alone (or a copied fixture receipt) cannot create this witness.
+/// Counts do not prove bytes: a future issuer must verify every native and
+/// API source entry as well as the actual installed runtime.
+#[derive(Clone)]
+struct VerifiedOfficialStockRuntime {
+    identity: OfficialStockIdentity,
+    publisher_signature_verified: bool,
+    archive_bytes_verified: bool,
+    installed_runtime_verified: bool,
+    native_and_api_source_bytes_verified: bool,
+    active_overlay_verified: bool,
+    terminal_not_installed: bool,
+}
+
+impl VerifiedOfficialStockRuntime {
+    fn is_reviewed(&self) -> bool {
+        self.identity == reviewed_official_stock()
+            && self.publisher_signature_verified
+            && self.archive_bytes_verified
+            && self.installed_runtime_verified
+            && self.native_and_api_source_bytes_verified
+            && self.active_overlay_verified
+            && self.terminal_not_installed
+    }
+}
+
+enum ProviderRuntimeEvidence {
+    Unverified,
+    #[cfg(any(test, feature = "hosting-read-staging"))]
+    DisposableFixture,
+    // No production issuer exists yet. Only the synthetic contract tests
+    // construct this variant; adding a real issuer requires separate review.
+    #[allow(dead_code)]
+    VerifiedOfficialStock(Box<VerifiedOfficialStockRuntime>),
+}
+
+/// Independent runtime evidence is distinct from a source checkout or a
+/// fixture's native key record. No key, endpoint or credential is exposed.
+/// The future transport must also prove the native owner matches the mapped
+/// non-admin site user; read-only access is necessary, not sufficient.
 pub struct ProviderEvidence {
-    pub source_revision: String,
-    pub verified_runtime: bool,
-    pub read_only_access_key: bool,
+    source_revision: String,
+    runtime: ProviderRuntimeEvidence,
+    read_only_access_key: bool,
+}
+
+impl ProviderEvidence {
+    /// A transport without an independently verified runtime can only fail
+    /// closed. This constructor cannot confer trust.
+    pub fn unverified(source_revision: String) -> Self {
+        Self {
+            source_revision,
+            runtime: ProviderRuntimeEvidence::Unverified,
+            read_only_access_key: false,
+        }
+    }
 }
 
 /// Native command arguments come only from the validated server mapping.
@@ -248,8 +364,11 @@ fn read_native(response: NativeReadResponse, hostname: &str) -> Result<NativeDom
 
 fn verified_provider(evidence: &ProviderEvidence) -> bool {
     evidence.source_revision == HESTIA_SOURCE_PIN
-        && evidence.verified_runtime
         && evidence.read_only_access_key
+        && matches!(
+            &evidence.runtime,
+            ProviderRuntimeEvidence::VerifiedOfficialStock(runtime) if runtime.is_reviewed()
+        )
 }
 
 /// Single-site read, bound to an authenticated service session, with no
@@ -421,9 +540,25 @@ mod tests {
         }
     }
 
+    // Synthetic positive control only: no production code can issue this
+    // witness, and these literals do not attest any installed provider.
+    fn synthetic_runtime() -> VerifiedOfficialStockRuntime {
+        VerifiedOfficialStockRuntime {
+            identity: reviewed_official_stock(),
+            publisher_signature_verified: true,
+            archive_bytes_verified: true,
+            installed_runtime_verified: true,
+            native_and_api_source_bytes_verified: true,
+            active_overlay_verified: true,
+            terminal_not_installed: true,
+        }
+    }
+
     struct MockProvider<'a> {
         calls: Cell<usize>,
         verified: bool,
+        fixture_only: bool,
+        witness: VerifiedOfficialStockRuntime,
         pin: &'static str,
         read_only: bool,
         status: u16,
@@ -431,6 +566,7 @@ mod tests {
         body: String,
         on_read: Option<&'a dyn Fn()>,
         degrade_evidence: bool,
+        drift_overlay_after_read: bool,
     }
 
     impl MockProvider<'_> {
@@ -438,6 +574,8 @@ mod tests {
             Self {
                 calls: Cell::new(0),
                 verified: true,
+                fixture_only: false,
+                witness: synthetic_runtime(),
                 pin: HESTIA_SOURCE_PIN,
                 read_only: true,
                 status: 200,
@@ -451,6 +589,7 @@ mod tests {
                 .to_string(),
                 on_read: None,
                 degrade_evidence: false,
+                drift_overlay_after_read: false,
             }
         }
     }
@@ -459,8 +598,18 @@ mod tests {
         fn evidence(&self) -> ProviderEvidence {
             ProviderEvidence {
                 source_revision: self.pin.into(),
-                verified_runtime: self.verified
-                    && !(self.degrade_evidence && self.calls.get() != 0),
+                runtime: if !self.verified || (self.degrade_evidence && self.calls.get() != 0) {
+                    ProviderRuntimeEvidence::Unverified
+                } else if self.fixture_only {
+                    ProviderRuntimeEvidence::DisposableFixture
+                } else {
+                    let mut runtime = self.witness.clone();
+                    if self.drift_overlay_after_read && self.calls.get() != 0 {
+                        runtime.identity.active_quota_sha256 =
+                            runtime.identity.stock_quota_sha256.clone();
+                    }
+                    ProviderRuntimeEvidence::VerifiedOfficialStock(Box::new(runtime))
+                },
                 read_only_access_key: self.read_only,
             }
         }
@@ -640,6 +789,18 @@ mod tests {
                 ..MockProvider::new()
             },
             MockProvider {
+                pin: "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0",
+                ..MockProvider::new()
+            },
+            MockProvider {
+                pin: "7f61ab55ac505503bb0ef685b8a920ad83094694",
+                ..MockProvider::new()
+            },
+            MockProvider {
+                fixture_only: true,
+                ..MockProvider::new()
+            },
+            MockProvider {
                 read_only: false,
                 ..MockProvider::new()
             },
@@ -650,6 +811,67 @@ mod tests {
                 &provider,
             );
         }
+    }
+
+    #[test]
+    fn official_stock_provenance_mismatch_or_missing_verification_never_calls_provider() {
+        let fixture = Fixture::new();
+        let authority = Authority::new(good_scope());
+        let identity_mutations: &[fn(&mut OfficialStockIdentity)] = &[
+            |id| id.stock_source_revision = "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0".into(),
+            |id| id.overlay_source_revision = id.stock_source_revision.clone(),
+            |id| id.suite = "wrong-suite".into(),
+            |id| id.architecture = "arm64".into(),
+            |id| id.publisher_fingerprint = "forged-fingerprint".into(),
+            |id| id.publisher_key_sha256 = "forged-key".into(),
+            |id| id.in_release_sha256 = "wrong-release".into(),
+            |id| id.packages_sha256 = "wrong-packages".into(),
+            |id| id.archive_sha256[0] = "wrong-hestia".into(),
+            |id| id.archive_sha256[1] = "wrong-nginx".into(),
+            |id| id.archive_sha256[2] = "wrong-php".into(),
+            |id| id.archive_sha256[3] = "wrong-terminal".into(),
+            |id| id.installed_versions[0] = "1.10.11-99+ubuntu26.04".into(),
+            |id| id.installed_versions[1] = "wrong-nginx-version".into(),
+            |id| id.installed_versions[2] = "wrong-php-version".into(),
+            |id| id.installed_binary_sha256[0] = "wrong-nginx-binary".into(),
+            |id| id.installed_binary_sha256[1] = "wrong-php-binary".into(),
+            |id| id.installed_binary_sha256[2] = "wrong-php-fpm-binary".into(),
+            |id| id.stock_quota_sha256 = "wrong-stock-template".into(),
+            |id| id.active_quota_sha256 = id.stock_quota_sha256.clone(),
+            |id| id.native_source_entries -= 1,
+            |id| id.api_source_entries -= 1,
+        ];
+        for mutate in identity_mutations {
+            let mut provider = MockProvider::new();
+            mutate(&mut provider.witness.identity);
+            denied(
+                read(&fixture, &authority, Some(&provider), ReadOperation::Status),
+                ReadError::ProviderUnverified,
+                &provider,
+            );
+        }
+
+        let verification_mutations: &[fn(&mut VerifiedOfficialStockRuntime)] = &[
+            |proof| proof.publisher_signature_verified = false,
+            |proof| proof.archive_bytes_verified = false,
+            |proof| proof.installed_runtime_verified = false,
+            |proof| proof.native_and_api_source_bytes_verified = false,
+            |proof| proof.active_overlay_verified = false,
+            |proof| proof.terminal_not_installed = false,
+        ];
+        for mutate in verification_mutations {
+            let mut provider = MockProvider::new();
+            mutate(&mut provider.witness);
+            denied(
+                read(&fixture, &authority, Some(&provider), ReadOperation::Status),
+                ReadError::ProviderUnverified,
+                &provider,
+            );
+        }
+
+        // A copied matching version pin or disposable proof is not an issuer.
+        let unverified = ProviderEvidence::unverified(HESTIA_SOURCE_PIN.into());
+        assert!(!verified_provider(&unverified));
     }
 
     #[test]
@@ -766,6 +988,21 @@ mod tests {
         assert_eq!(
             read(&fixture, &authority, Some(&provider), ReadOperation::List).err(),
             Some(ReadError::PublicationUnavailable)
+        );
+        assert_eq!(provider.calls.get(), 1);
+    }
+
+    #[test]
+    fn changed_official_overlay_during_read_drops_the_receipt() {
+        let fixture = Fixture::new();
+        let authority = Authority::new(good_scope());
+        let provider = MockProvider {
+            drift_overlay_after_read: true,
+            ..MockProvider::new()
+        };
+        assert_eq!(
+            read(&fixture, &authority, Some(&provider), ReadOperation::Status).err(),
+            Some(ReadError::ProviderUnverified)
         );
         assert_eq!(provider.calls.get(), 1);
     }

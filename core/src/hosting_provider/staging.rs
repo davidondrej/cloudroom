@@ -2,7 +2,8 @@
 
 use super::{
     DomainRead, HESTIA_SOURCE_PIN, HestiaReadTransport, MAX_PROVIDER_RESPONSE_BYTES,
-    NativeReadResponse, ProviderEvidence, ReadError, TransportFailure, read_native,
+    NativeReadResponse, ProviderEvidence, ProviderRuntimeEvidence, ReadError, TransportFailure,
+    read_native,
 };
 use reqwest::{Certificate, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -177,7 +178,9 @@ impl HestiaReadTransport for StagingTransport {
     fn evidence(&self) -> ProviderEvidence {
         ProviderEvidence {
             source_revision: self.proof.source_revision.clone(),
-            verified_runtime: self.proof.valid(),
+            // Even an exact reviewed source pin and valid native fixture key
+            // are not an installed-runtime attestation for managed hosting.
+            runtime: ProviderRuntimeEvidence::DisposableFixture,
             read_only_access_key: self.proof.native_commands == [COMMAND],
         }
     }
@@ -578,6 +581,50 @@ mod tests {
         assert!(read_proof(&path).is_err());
         fs::write(&path, b"{ malformed").unwrap();
         assert!(read_proof(&path).is_err());
+    }
+
+    #[test]
+    fn isolated_release_candidate_does_not_promote_production_contract_pin() {
+        let certs = Certs::new();
+        let address = "127.0.0.1:8083".parse().unwrap();
+        let transport =
+            StagingTransport::new(proof(), address, "hestia.local.test", &certs.ca()).unwrap();
+        let evidence = transport.evidence();
+        assert_eq!(evidence.source_revision, HESTIA_SOURCE_PIN);
+        assert!(evidence.read_only_access_key);
+        assert!(!super::super::verified_provider(&evidence));
+
+        for source in [
+            "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0",
+            "7f61ab55ac505503bb0ef685b8a920ad83094694",
+            "unreviewed-source",
+        ] {
+            let mut candidate = proof();
+            candidate.source_revision = source.into();
+            let rejected =
+                StagingTransport::new(candidate, address, "hestia.local.test", &certs.ca());
+            assert!(rejected.is_err());
+        }
+
+        // A private credential JSON record cannot claim official runtime
+        // verification, even if it includes the reviewed source and pin.
+        let mut forged = serde_json::json!({
+            "sourceRevision": HESTIA_SOURCE_PIN,
+            "nativeOwner": "fixture-a",
+            "nativeRootUser": "admin",
+            "nativeCommands": [COMMAND],
+            "accessKey": "fictional-access",
+            "secretKey": "fictional-secret",
+            "hostname": "fixture.test"
+        });
+        forged["verifiedRuntime"] = true.into();
+        assert!(serde_json::from_value::<CredentialProof>(forged.clone()).is_err());
+        forged.as_object_mut().unwrap().remove("verifiedRuntime");
+        forged["officialStockRuntime"] = serde_json::json!({
+            "overlaySourceRevision": HESTIA_SOURCE_PIN,
+            "publisherFingerprint": "159F0BD6EC2656F183BFD07BA189E93654F0B0E5"
+        });
+        assert!(serde_json::from_value::<CredentialProof>(forged).is_err());
     }
 
     #[test]
