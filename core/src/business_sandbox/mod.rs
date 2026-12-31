@@ -55,6 +55,24 @@ struct Business {
 #[serde(deny_unknown_fields)]
 struct Project {
     members: BTreeSet<String>,
+    #[serde(default)]
+    inference: Option<InferencePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferencePolicy {
+    entitled: bool,
+    budget_microusd: u64,
+    applications: BTreeMap<String, InferenceApplication>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceApplication {
+    key_sha256: String,
+    harness: String,
+    model: String,
 }
 
 struct Service {
@@ -124,7 +142,14 @@ impl Policy {
         if bytes.len() > MAX_POLICY {
             return Err(invalid("sandbox policy exceeds the size limit"));
         }
-        let policy: Self = serde_json::from_slice(&bytes)?;
+        let policy: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            // Serde messages can include operator-supplied policy values.
+            invalid(&format!(
+                "invalid sandbox policy JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ))
+        })?;
         policy.validate()?;
         Ok(policy)
     }
@@ -163,6 +188,24 @@ impl Policy {
                     .all(|(key, project)| id(key) && known_members(&project.members))
             {
                 return Err(invalid("invalid sandbox business or project membership"));
+            }
+            for policy in business
+                .projects
+                .values()
+                .filter_map(|project| project.inference.as_ref())
+            {
+                for (application, grant) in &policy.applications {
+                    if !id(application)
+                        || !is_digest(&grant.key_sha256)
+                        || !hashes.insert(&grant.key_sha256)
+                        || !id(&grant.harness)
+                        || grant.model.is_empty()
+                        || grant.model.len() > 256
+                        || grant.model.chars().any(char::is_control)
+                    {
+                        return Err(invalid("invalid or repeated inference application grant"));
+                    }
+                }
             }
         }
         Ok(())
@@ -255,7 +298,14 @@ async fn run_job(
 ) -> Response {
     let policy = match Policy::read(&service.policy_file) {
         Ok(policy) if policy.settings == service.settings => policy,
-        _ => return failure(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(_) => {
+            eprintln!("sandbox policy settings changed; restart worker to apply settings");
+            return failure(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(error) => {
+            eprintln!("sandbox policy reload failed: {error}");
+            return failure(StatusCode::SERVICE_UNAVAILABLE);
+        }
     };
     let grant = match policy.authorize(&headers, &business, &project) {
         Ok(grant) => grant,
@@ -292,6 +342,51 @@ async fn run_job(
         Ok(Err(runner::Error::Timeout)) => failure(StatusCode::GATEWAY_TIMEOUT),
         _ => failure(StatusCode::SERVICE_UNAVAILABLE),
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct BusinessId<'a>(pub &'a str);
+#[derive(Clone, Copy)]
+pub struct ProjectId<'a>(pub &'a str);
+#[derive(Clone, Copy)]
+pub struct ApplicationId<'a>(pub &'a str);
+
+#[derive(Clone, Copy)]
+pub struct InferenceRequest<'a> {
+    pub business: BusinessId<'a>,
+    pub project: ProjectId<'a>,
+    pub application: ApplicationId<'a>,
+    pub key: &'a str,
+    pub harness: &'a str,
+    pub model: &'a str,
+}
+
+/// Check a private application grant before reserving project budget. The caller
+/// must reserve cost atomically and verify provider availability before dispatch.
+pub fn inference_budget_limit(
+    policy_file: &Path,
+    request: InferenceRequest<'_>,
+) -> io::Result<Option<u64>> {
+    let policy = Policy::read(policy_file)?;
+    let Some(scope) = policy
+        .businesses
+        .get(request.business.0)
+        .and_then(|business| business.projects.get(request.project.0))
+        .and_then(|project| project.inference.as_ref())
+        .filter(|scope| scope.entitled && scope.budget_microusd > 0)
+    else {
+        return Ok(None);
+    };
+    Ok(scope
+        .applications
+        .get(request.application.0)
+        .filter(|grant| {
+            is_digest(request.key)
+                && grant.harness == request.harness
+                && grant.model == request.model
+                && crate::api::same_token(&grant.key_sha256, &hash(request.key.as_bytes()))
+        })
+        .map(|_| scope.budget_microusd))
 }
 
 pub async fn serve(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -337,4 +432,114 @@ pub async fn serve(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // A client may already have disconnected from a still-running job.
     let _drained = jobs.acquire_many(2).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod inference_tests {
+    use super::*;
+    use std::io::Write;
+    struct PolicyFixture(PathBuf);
+    impl Drop for PolicyFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn project_inference_is_explicit_scoped_and_revocable() {
+        let key = "a".repeat(64);
+        let nonce = ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose();
+        let path = std::env::temp_dir().join(format!("inference-policy-{}", hex(&nonce)));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let fixture = PolicyFixture(path);
+        let path = fixture.0.as_path();
+        let mut policy = json!({
+            "settings":{"installation":"fixture","listen":"127.0.0.1:8123","image":format!("sha256:{}", "1".repeat(64)),"docker_socket":"/unused"},
+            "accounts":{}, "businesses":{"tenant":{"members":[],"projects":{"demo":{"members":[]}}}}
+        });
+        let request = InferenceRequest {
+            business: BusinessId("tenant"),
+            project: ProjectId("demo"),
+            application: ApplicationId("worker"),
+            key: &key,
+            harness: "opencode",
+            model: "fixture",
+        };
+        let check = |request| inference_budget_limit(path, request).unwrap();
+        file.write_all(&serde_json::to_vec(&policy).unwrap())
+            .unwrap();
+        assert_eq!(check(request), None);
+        let scope = &mut policy["businesses"]["tenant"]["projects"]["demo"]["inference"];
+        *scope = json!({"entitled":true,"budget_microusd":100,"applications":{"worker":{"key_sha256":"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb","harness":"opencode","model":"fixture"}}});
+        std::fs::write(path, policy.to_string()).unwrap();
+        assert_eq!(check(request), Some(100));
+        let wrong_key = "b".repeat(64);
+        for denied in [
+            InferenceRequest {
+                business: BusinessId("other"),
+                ..request
+            },
+            InferenceRequest {
+                project: ProjectId("other"),
+                ..request
+            },
+            InferenceRequest {
+                application: ApplicationId("other"),
+                ..request
+            },
+            InferenceRequest {
+                harness: "other",
+                ..request
+            },
+            InferenceRequest {
+                model: "other",
+                ..request
+            },
+            InferenceRequest {
+                key: &wrong_key,
+                ..request
+            },
+        ] {
+            assert_eq!(check(denied), None);
+        }
+        for (field, value) in [
+            ("entitled", json!(false)),
+            ("budget_microusd", json!(0)),
+            ("applications", json!({})),
+        ] {
+            let mut denied = policy.clone();
+            denied["businesses"]["tenant"]["projects"]["demo"]["inference"][field] = value;
+            std::fs::write(path, denied.to_string()).unwrap();
+            assert_eq!(check(request), None);
+        }
+        let scope = &mut policy["businesses"]["tenant"]["projects"]["demo"]["inference"];
+        scope["applications"]["worker"]["model"] = json!("Módèle public");
+        std::fs::write(path, policy.to_string()).unwrap();
+        assert_eq!(
+            check(InferenceRequest {
+                model: "Módèle public",
+                ..request
+            }),
+            Some(100)
+        );
+
+        for invalid in ["", "control\n", &"m".repeat(257)] {
+            let mut bad = policy.clone();
+            bad["businesses"]["tenant"]["projects"]["demo"]["inference"]["applications"]["worker"]
+                ["model"] = json!(invalid);
+            std::fs::write(path, bad.to_string()).unwrap();
+            assert!(Policy::read(path).is_err());
+        }
+        policy["businesses"]["tenant"]["projects"]["demo"]["inference"]["unsupported"] =
+            json!(true);
+        std::fs::write(path, policy.to_string()).unwrap();
+        assert!(Policy::read(path).is_err());
+    }
 }
