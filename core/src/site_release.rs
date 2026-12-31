@@ -62,6 +62,22 @@ fn component(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Static releases never execute PHP. Do not publish known PHP-family source
+/// as an ordinary downloadable asset merely because it has no registered MIME
+/// type. Explicit documentation such as example.php.txt remains a static file.
+fn php_runtime_source(name: &str) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "php" | "phtml" | "pht" | "phtm" | "phar" | "phps"
+    ) || extension.strip_prefix("php").is_some_and(|version| {
+        !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn revision_id(value: &str) -> bool {
     value.len() == 32
         && value
@@ -297,6 +313,9 @@ fn copy_build(source: &File, target: &Path, depth: usize, budget: &mut Budget) -
         }
         if !before.is_file() || before.nlink() != 1 {
             return Err(invalid("Site can contain only regular, unlinked files"));
+        }
+        if php_runtime_source(name) {
+            return Err(invalid("PHP source requires a dynamic hosting target"));
         }
         let remaining = MAX_RELEASE_BYTES - budget.bytes;
         let limit = remaining.min(MAX_FILE_BYTES);
@@ -539,6 +558,12 @@ impl SiteStore {
         let (_, mut entry) = selected_revision(&site)?;
         for (index, segment) in segments.iter().enumerate() {
             if index + 1 == segments.len() {
+                // Older releases could have accepted PHP-family source. Keep
+                // serving their approved static assets, but do not expose those
+                // runtime files even if the operator has not republished yet.
+                if php_runtime_source(segment) {
+                    return Err(missing());
+                }
                 let asset = child(&entry, segment).map_err(|_| missing())?;
                 let metadata = asset.metadata()?;
                 if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES {

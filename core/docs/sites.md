@@ -15,7 +15,16 @@ label to that project and subsequent releases enforce the same assignment.
 The build runs in the sandbox. Its output must have an `index.html`, contain
 only regular files and directories, and use visible ASCII path components
 with letters, digits, dots, hyphens, or underscores. A release accepts up to
-8,192 entries and 128 MiB, including up to 32 MiB per file.
+8,192 entries and 128 MiB, including up to 32 MiB per file. This target is
+static only: the publisher rejects PHP-family runtime/source filenames
+(`.php`, versioned `.phpN`, `.phtml`, `.pht`, `.phtm`, `.phar`, and
+`.phps`, case-insensitively) in both staging and release promotion. It does
+not execute PHP or expose those files as downloads. Older releases still
+serve their static assets, but requests for those PHP-family files return
+404. Explicitly public examples named `example.php.txt` and ordinary
+static downloads remain supported. Review all output before publishing;
+other filenames are not evidence that their contents are safe to expose.
+Dynamic PHP requires a separate, authorized hosting runtime.
 
 The publisher opens each source relative to a held directory descriptor and
 copies from the verified file inode. It refuses symlinks, multiply linked
