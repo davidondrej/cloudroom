@@ -84,3 +84,5 @@
 .account-details dl { margin: 0 0 .5rem; }
 .account-details dt { color: var(--muted); font-size: .875rem; }
 .account-details dd { margin: .3rem 0 0; overflow-wrap: anywhere; }
+
+#signup-destination { overflow-wrap: anywhere; }
