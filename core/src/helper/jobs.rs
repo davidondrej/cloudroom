@@ -710,8 +710,7 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
 /// here-documents. It is the only folder the command may write besides copy staging (READ_ONLY). Real path, for
 /// Seatbelt; the caller removes it once the command ends.
 fn private_temp() -> std::io::Result<PathBuf> {
-    let temp =
-        realpath(Path::new("/tmp")).join(format!("bapx-tmp.{}", &super::uuid4()?[..16]));
+    let temp = realpath(Path::new("/tmp")).join(format!("bapx-tmp.{}", &super::uuid4()?[..16]));
     std::fs::DirBuilder::new().mode(0o700).create(&temp)?;
     Ok(temp)
 }

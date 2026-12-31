@@ -799,8 +799,7 @@ mod tests {
 
     #[test]
     fn catalog_fingerprint_changes_on_binary_or_login_update() {
-        let root =
-            std::env::temp_dir().join(format!("bapx-catalog-fp-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("bapx-catalog-fp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state");
         let home = root.join("home");

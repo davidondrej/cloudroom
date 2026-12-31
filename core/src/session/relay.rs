@@ -1323,8 +1323,7 @@ mod tests {
         tokio::spawn(
             async move { axum::serve(site, Router::new().route("/relay", post(gone))).await },
         );
-        let dir =
-            std::env::temp_dir().join(format!("bapx-parent-tell-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bapx-parent-tell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::config::Config {
