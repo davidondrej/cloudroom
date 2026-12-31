@@ -13,6 +13,8 @@ pub mod git;
 pub mod gpu;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(target_os = "linux")]
+pub mod hosting_provider;
 #[cfg(unix)]
 pub mod mac;
 #[cfg(unix)]
