@@ -17,10 +17,10 @@
   <link rel="icon" href="/favicon.ico?v=5f983d83" sizes="48x48">
   <link rel="icon" href="/favicon-96x96.png?v=3860a303" type="image/png" sizes="96x96">
   <link rel="icon" href="/brand/favicon.svg?v=583e9a9d" type="image/svg+xml" sizes="any">
-  <link rel="stylesheet" href="/site.css?v=agent-worktree-demo">
+  <link rel="stylesheet" href="/site.css?v=interactive-product">
   <link rel="stylesheet" href="/brand/reference-ui.css?v=sign-in-pill">
   <link rel="stylesheet" href="/brand/hero-orbit.css?v=cli-agents-v7">
-  <link rel="stylesheet" href="/brand/enterprise-workspace.css?v=guided-workspace-v23">
+  <link rel="stylesheet" href="/brand/enterprise-workspace.css?v=interactive-product">
   <link rel="stylesheet" href="/brand/credential-routes.css?v=33">
   <link rel="stylesheet" href="/brand/scroll-scenes.css?v=2">
   <link rel="stylesheet" href="/brand/workflow-scene.css?v=restored-chart-1">
@@ -45,6 +45,18 @@
     <span>Test accounts and their data will be deleted at launch. Wait until launch to create an account you want to keep.</span>
   </aside>
   <section class="hero reference-hero orbit-hero" id="how-it-works" aria-labelledby="headline" data-hero-orbit>
+    <div class="hero-content orbit-copy">
+      <h1 id="headline">
+        <span class="orbit-title-accessible">Your agents. One workspace, local or cloud.</span>
+        <span class="orbit-title-motion" aria-hidden="true">Your agents. <em>One <span class="orbit-title-slot"><span class="orbit-title-word orbit-title-word--local">Local</span><span class="orbit-title-word orbit-title-word--cloud">Cloud</span></span> workspace.</em></span>
+        <span class="orbit-title-still" aria-hidden="true">Your agents. <em>One workspace, local or cloud.</em></span>
+      </h1>
+      <p>Sign in to your account or preview the workspace. Cloud hosting, custom domains and business email are planned.</p>
+      <div class="actions">
+        <a class="button button-primary" href="https://app.bapx.in/">Open web app <span class="arrow" aria-hidden="true"></span></a>
+        <a class="button button-secondary" href="#enterprise-workspace">Preview the workspace <span class="arrow arrow-down" aria-hidden="true"></span></a>
+      </div>
+    </div>
     <div class="orbit-stage" role="img" aria-label="Local and private Core agents converge on bapX.">
       <div class="orbit-grid" aria-hidden="true">
         <svg class="orbit-links" aria-hidden="true"><path data-orbit-link="local"/><path data-orbit-link="cloud"/></svg>
@@ -112,32 +124,26 @@
   </div>
       </div>
     </div>
-    <div class="hero-content orbit-copy">
-      <h1 id="headline">
-        <span class="orbit-title-accessible">Your agents. One workspace, local or cloud.</span>
-        <span class="orbit-title-motion" aria-hidden="true">Your agents. <em>One <span class="orbit-title-slot"><span class="orbit-title-word orbit-title-word--local">Local</span><span class="orbit-title-word orbit-title-word--cloud">Cloud</span></span> workspace.</em></span>
-        <span class="orbit-title-still" aria-hidden="true">Your agents. <em>One workspace, local or cloud.</em></span>
-      </h1>
-      <p>Sign in to your account or preview the workspace. Cloud hosting, custom domains and business email are planned.</p>
-      <div class="actions">
-        <a class="button button-primary" href="https://app.bapx.in/">Open web app <span class="arrow" aria-hidden="true"></span></a>
-        <a class="button button-secondary" href="#enterprise-workspace">Preview the workspace <span class="arrow arrow-down" aria-hidden="true"></span></a>
-      </div>
-    </div>
   </section>
   <section class="cloud-offer" id="cloud-hosting" aria-labelledby="hosting-heading">
     <h2 id="hosting-heading">Hosting, domains and business email</h2>
     <p>Planned with bapX Cloud from ₹500/month. Paid checkout is not open.</p>
     <div class="cloud-features">
-      <article><h3>Website hosting</h3>
+      <article><a class="cloud-feature" href="https://docs.bapx.in/cloud-hosting/#inspect-a-hosted-website">
+        <h3>Website hosting</h3>
         <p>Publish from GitHub and restore a previous version. We’ve tested both in staging. Customer publishing is coming later.</p>
-        <a href="https://docs.bapx.in/cloud-hosting/#inspect-a-hosted-website">Hosting status →</a></article>
-      <article><h3>Custom domains</h3>
+        <span class="cloud-feature-action">Hosting status <span class="arrow" aria-hidden="true"></span></span>
+      </a></article>
+      <article><a class="cloud-feature" href="https://docs.bapx.in/cloud-hosting/#connect-a-custom-domain">
+        <h3>Custom domains</h3>
         <p>Operators can check bapX DNS records today. Connecting your own domain and issuing its HTTPS certificate are planned.</p>
-        <a href="https://docs.bapx.in/cloud-hosting/#connect-a-custom-domain">Domain setup →</a></article>
-      <article><h3>Business email</h3>
+        <span class="cloud-feature-action">Domain setup <span class="arrow" aria-hidden="true"></span></span>
+      </a></article>
+      <article><a class="cloud-feature" href="/pricing/">
+        <h3>Business email</h3>
         <p>Smart is planned to include one 1 GB mailbox for an eligible hosted site on a verified domain, separate from 5 GB of workspace storage.</p>
-        <a href="/pricing/">Compare plans →</a></article>
+        <span class="cloud-feature-action">Compare plans <span class="arrow" aria-hidden="true"></span></span>
+      </a></article>
     </div>
   </section>
   <section class="workflow-scene" id="workflow" aria-labelledby="workflow-title" data-workflow-scene>
@@ -201,11 +207,15 @@
   </section>
   <section id="enterprise-workspace" class="enterprise-workspace" aria-labelledby="enterprise-title" data-enterprise-workspace>
     <header>
-      <h2 id="enterprise-title">Switch agents is now<br>
-        seamless <span class="workspace-title-heart" aria-hidden="true">❤️</span> <span class="workspace-title-slot" data-workspace-target="local"><span class="workspace-title-word" data-target-word="local">Local!</span><span class="workspace-title-word" data-target-word="cloud" aria-hidden="true">Cloud!</span></span></h2>
+      <h2 id="enterprise-title">Try the bapX workspace.</h2>
+      <p>Explore a guided session with sample data.</p>
     </header>
     <figure class="workspace-preview" data-scroll-scene>
-      <iframe data-workspace-fixture title="bapX app workspace with sample data" src="/brand/guided-workspace/workspace-preview.html?review=play-tour-v23" sandbox="allow-scripts" loading="lazy"></iframe>
+      <div class="workspace-preview-toolbar">
+        <span class="workspace-preview-status">Sample session <span class="workspace-title-slot" data-workspace-target="local"><span class="workspace-title-word" data-target-word="local">Local</span><span class="workspace-title-word" data-target-word="cloud" aria-hidden="true">Cloud</span></span></span>
+        <button class="button button-secondary workspace-resize" type="button" aria-controls="workspace-demo-frame" data-workspace-resize hidden>Expand preview</button>
+      </div>
+      <iframe id="workspace-demo-frame" data-workspace-fixture title="bapX app workspace with sample data" src="/brand/guided-workspace/workspace-preview.html?review=play-tour-v23" sandbox="allow-scripts" loading="lazy"></iframe>
       <figcaption><a href="#provider-pricing">See provider access and requirements</a></figcaption>
     </figure>
   </section>
@@ -398,7 +408,7 @@
 </main>
 <script src="/brand/reference-ui.js" defer></script>
 <script src="/brand/hero-orbit.js?v=cli-agents-v6" defer></script>
-<script src="/brand/enterprise-workspace.js?v=guided-workspace-v23" defer></script>
+<script src="/brand/enterprise-workspace.js?v=interactive-product" defer></script>
 <script src="/brand/credential-routes.js?v=19" defer></script>
 <script src="/brand/scroll-scenes.js?v=reversible" defer></script>
 <script src="/brand/workflow-scene.js?v=restored-chart-1" defer></script>
