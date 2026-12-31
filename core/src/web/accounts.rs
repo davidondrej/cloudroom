@@ -420,13 +420,17 @@ pub(super) fn routes() -> Router<Arc<Site>> {
 }
 
 #[cfg(feature = "signup-smtp-staging")]
+pub(super) use signup_service::RelayAccount;
+
+#[cfg(feature = "signup-smtp-staging")]
 pub(super) fn staging_routes(
     site: Arc<Site>,
     relay: std::net::SocketAddr,
     ca_pem: &[u8],
+    account: Option<RelayAccount>,
 ) -> io::Result<Router<Arc<Site>>> {
     Ok(signup_routes(Some(signup_service::open_staging(
-        site, relay, ca_pem,
+        site, relay, ca_pem, account,
     )?)))
 }
 

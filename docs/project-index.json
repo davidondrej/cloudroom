@@ -104,6 +104,10 @@
         "source": "gui/README.md"
       },
       {
+        "slug": "cloud-hosting",
+        "source": "gui/docs/cloud-hosting.md"
+      },
+      {
         "slug": "desktop-packaging",
         "source": "gui/apps/desktop/README.md"
       },
@@ -123,6 +127,7 @@
   },
   "release": {
     "workflow": ".github/workflows/web.yml",
+    "dispatch": "deploy/actions-deploy.sh",
     "smoke_verifier": "gui/apps/cli/scripts/repository-web-verification.mjs",
     "smoke_driver": "deploy/deploy-web.sh",
     "image": "deploy/web.Dockerfile"
@@ -172,6 +177,7 @@
       "core/src/web/accounts.rs",
       "core/src/web/accounts_tests.rs",
       "core/src/web/admin.rs",
+      "core/src/web/admin/domains.rs",
       "core/src/web/admin_store.rs",
       "core/src/web/admin_tests.rs",
       "core/src/web/inquiry.rs",

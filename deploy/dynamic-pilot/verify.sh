@@ -4,15 +4,31 @@ umask 077
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
-source_sha=$(git -C "$repo" rev-parse --verify "${1:-HEAD}^{commit}")
-baseline_sha=b5b01577d2991698f0ddac5d750ff23698b33a1a
 keep=${BAPX_PILOT_KEEP:-0}
 [[ "$keep" == 0 || "$keep" == 1 ]]
-git -C "$repo" grep -q APP_BIND_ADDRESS "$source_sha" -- starters/app-admin/config.mjs
+build_network=${BAPX_PILOT_BUILD_NETWORK:-default}
+[[ "$build_network" == default || "$build_network" == host ]]
+git_branch=
+source_repo=$repo
+git_url=https://github.com/getwinharris/agency.git
+host=dynamic-check.example.test
+if [[ "${1:-}" == --git ]]; then
+    if [[ $# != 4 || "$keep" != 0 || ! "$3" =~ ^[0-9a-f]{40}$ || ! "$4" =~ ^[0-9a-f]{40}$ || "$3" == "$4" ]]; then
+        echo 'Usage: verify.sh --git BRANCH EARLIER_SHA EXPECTED_BRANCH_SHA (without BAPX_PILOT_KEEP)' >&2
+        exit 2
+    fi
+    git check-ref-format "refs/heads/$2"
+    git_branch=$2
+    baseline_sha=$3
+    source_sha=$4
+    host=git-rehearsal.app.bapx.in
+else
+    source_sha=$(git -C "$repo" rev-parse --verify "${1:-HEAD}^{commit}")
+    baseline_sha=b5b01577d2991698f0ddac5d750ff23698b33a1a
+fi
 
 node_image=node:24-alpine@sha256:a0b9bf06e4e6193cf7a0f58816cc935ff8c2a908f81e6f1a95432d679c54fbfd
 edge_image=nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
-host=dynamic-check.example.test
 origin="https://$host:8443"
 work=$(mktemp -d "${TMPDIR:-/tmp}/bapx-dynamic-hosting.XXXXXXXX")
 suffix=${work##*.}
@@ -24,6 +40,7 @@ fixture="$project-fixture"
 edge="$project-proxy"
 app=
 volumes=()
+port_binding=
 
 cleanup() {
     local status=$? cleanup_failed=0 volume
@@ -35,11 +52,12 @@ cleanup() {
     if [[ -n "$app" ]]; then docker rm -f "$app" >/dev/null 2>&1 || true; fi
     docker rm -f "$edge" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
-    if (( keep == 1 )); then docker network rm "$ingress" >/dev/null 2>&1 || true; fi
+    if [[ -n "$port_binding" ]]; then docker network rm "$ingress" >/dev/null 2>&1 || true; fi
     for volume in ${volumes[@]+"${volumes[@]}"}; do
         docker volume rm "$volume" >/dev/null || cleanup_failed=1
     done
     rm -f -- "$work/owner-password" "$work/tls/key.pem" || cleanup_failed=1
+    rm -rf -- "$work/source.git" "$work/source-baseline" "$work/source-candidate" || cleanup_failed=1
     if (( cleanup_failed )); then
         echo 'Could not remove all isolated fixture volumes or credentials.' >&2
         exit 1
@@ -49,15 +67,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "$git_branch" ]]; then
+    source_repo="$work/source.git"
+    git clone --quiet --bare --single-branch --no-tags --filter=blob:none --branch="$git_branch" "$git_url" "$source_repo"
+    fetched=$(git -C "$source_repo" rev-parse --verify "refs/heads/$git_branch")
+    if [[ "$fetched" != "$source_sha" ]] || ! git -C "$source_repo" merge-base --is-ancestor "$baseline_sha" "$fetched"; then
+        echo 'Fetched branch or earlier commit does not match the exact rehearsal inputs.' >&2
+        exit 1
+    fi
+fi
+git -C "$source_repo" grep -q APP_BIND_ADDRESS "$source_sha" -- starters/app-admin/config.mjs
+
 build() {
     local sha=$1 tag="$project:$2" context="$work/source-$2"
-    mkdir "$context"
-    git -C "$repo" archive "$sha" starters/app-admin |
-        tar --same-permissions --no-same-owner -xf - -C "$context"
-    docker build --file "$here/Dockerfile" --build-arg "SOURCE_SHA=$sha" --tag "$tag" "$context" >&2
+    mkdir "$context" || return
+    git -C "$source_repo" archive "$sha" starters/app-admin |
+        tar --same-permissions --no-same-owner -xf - -C "$context" || return
+    docker build --network "$build_network" --file "$here/Dockerfile" \
+        --build-arg "SOURCE_SHA=$sha" --tag "$tag" "$context" >&2 || return
     local id
-    id=$(docker image inspect --format '{{.Id}}' "$tag")
-    test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" = "$sha"
+    id=$(docker image inspect --format '{{.Id}}' "$tag") || return
+    test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" = "$sha" || return
     printf '%s\n' "$id"
 }
 baseline_image=$(build "$baseline_sha" baseline)
@@ -82,22 +112,35 @@ docker run --rm --network none --mount "type=volume,source=$fixture,target=/fixt
 hardened=(--network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
     --memory 256m --cpus .5 --pids-limit 64)
 edge_ports=()
-if (( keep == 1 )); then edge_ports=(--publish 127.0.0.1:8443:8443); fi
+edge_config="$here/nginx.conf"
+if [[ -n "$git_branch" ]]; then
+    port_binding=127.0.0.1::8443
+    edge_config="$work/nginx.conf"
+    sed 's/dynamic-check\.example\.test/git-rehearsal.app.bapx.in/' "$here/nginx.conf" > "$edge_config"
+    chmod 0444 "$edge_config"
+elif (( keep == 1 )); then
+    port_binding=127.0.0.1:8443:8443
+fi
+if [[ -n "$port_binding" ]]; then edge_ports=(--publish "$port_binding"); fi
 docker run -d --name "$edge" --network-alias edge --user 101:101 "${hardened[@]}" "${edge_ports[@]}" \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
     --mount "type=bind,src=$work/tls,dst=/tls,readonly" \
-    --mount "type=bind,src=$here/nginx.conf,dst=/nginx.conf,readonly" \
+    --mount "type=bind,src=$edge_config,dst=/nginx.conf,readonly" \
     --entrypoint nginx "$edge_image" -c /nginx.conf -g 'daemon off;' >/dev/null
-if (( keep == 1 )); then
+if [[ -n "$port_binding" ]]; then
     docker network create "$ingress" >/dev/null
     docker network connect "$ingress" "$edge"
+    endpoint=$(docker port "$edge" 8443/tcp)
+    [[ "$endpoint" =~ ^127\.0\.0\.1:([0-9]+)$ ]]
+    host_port=${BASH_REMATCH[1]}
+    origin="https://$host:$host_port"
 fi
 
 start() {
-    local image_id=$1
+    local image_id=$1 data_volume=${3:-$data}
     app="$project-app-$2"
     docker run -d --name "$app" --network-alias app "${hardened[@]}" \
-        --mount "type=volume,source=$data,target=/private" \
+        --mount "type=volume,source=$data_volume,target=/private" \
         --mount "type=volume,source=$fixture,target=/fixture-data" \
         --mount "type=bind,source=$here/fixture.mjs,target=/fixture.mjs,readonly" \
         -e APP_ID=dynamic-pilot -e APP_NAME='Isolated Dynamic Pilot' -e "APP_ORIGIN=$origin" \
@@ -110,10 +153,11 @@ start() {
     docker inspect "$app" | jq -e --arg net "$network" --arg image "$image_id" '
         .[0] | .Image == $image and ((.HostConfig.PortBindings // {}) | length) == 0
         and (.NetworkSettings.Networks | keys == [$net])' >/dev/null
-    docker inspect "$edge" | jq -e --argjson keep "$keep" --arg net "$network" --arg ingress "$ingress" '
-        .[0] | (.NetworkSettings.Networks | keys == (if $keep == 1 then [$net, $ingress] | sort else [$net] end)) and
-        (.HostConfig.PortBindings // {} | if $keep == 1 then
-          . == {"8443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}]}
+    docker inspect "$edge" | jq -e --arg port "${host_port:-}" --arg net "$network" --arg ingress "$ingress" '
+        .[0] | (.NetworkSettings.Networks | keys == (if $port != "" then [$net, $ingress] | sort else [$net] end)) and
+        (.HostConfig.PortBindings // {} | keys == (if $port != "" then ["8443/tcp"] else [] end)) and
+        (.NetworkSettings.Ports["8443/tcp"] // [] | if $port != "" then
+          . == [{"HostIp":"127.0.0.1","HostPort":$port}]
         else length == 0 end)' >/dev/null
 }
 
@@ -129,17 +173,48 @@ probe() {
 replace() {
     docker stop --time 10 "$app" >/dev/null
     docker rm "$app" >/dev/null
-    start "$1" "$2"
+    start "$@"
 }
 
-start "$baseline_image" baseline
-probe seed "$baseline_sha"
+if [[ -n "$git_branch" ]]; then
+    preview_data="$project-preview-data"
+    docker volume create "$preview_data" >/dev/null
+    volumes+=("$preview_data")
+    start "$baseline_image" preview-first "$preview_data"
+    probe preview "$baseline_sha"
+    printf 'First preview %s/ revision %s\nCA %s. Resolve %s to 127.0.0.1. Press Enter after checking it.\n' \
+        "$origin" "$baseline_sha" "$work/tls/cert.pem" "$host"
+    IFS= read -r
+    replace "$candidate_image" preview-candidate "$preview_data"
+    probe preview "$source_sha"
+    printf 'Second preview %s/ revision %s\nApprove the isolated release by entering the exact revision and image ID below.\n%s %s\n' \
+        "$origin" "$source_sha" "$source_sha" "$candidate_image"
+    if ! IFS= read -r approval || [[ "$approval" != "$source_sha $candidate_image" ]]; then
+        echo 'Approval did not match the previewed revision and image.' >&2
+        exit 1
+    fi
+    printf 'repo=%s\nbranch=%s\nrevision=%s\nimage=%s\n' \
+        "$git_url" "$git_branch" "$source_sha" "$candidate_image" > "$work/approval.txt"
+    replace "$baseline_image" baseline
+    probe seed-password "$baseline_sha"
+else
+    start "$baseline_image" baseline
+    probe seed "$baseline_sha"
+fi
 replace "$candidate_image" candidate
 probe upgrade "$source_sha"
+if [[ -n "$git_branch" ]]; then
+    printf 'Approved release %s/ revision %s. Press Enter after verifying the staged release.\n' "$origin" "$source_sha"
+    IFS= read -r
+fi
 replace "$candidate_image" restarted
 probe restart "$source_sha"
 replace "$baseline_image" rollback
 probe rollback "$baseline_sha"
+if [[ -n "$git_branch" ]]; then
+    printf 'Rolled back %s/ to %s. Press Enter after checking the rollback.\n' "$origin" "$baseline_sha"
+    IFS= read -r
+fi
 
 if (( keep == 1 )); then
     replace "$candidate_image" staging

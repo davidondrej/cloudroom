@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { request } from "node:https";
 import { setTimeout } from "node:timers/promises";
@@ -29,7 +30,7 @@ function send(path, { body, host = origin.host, requestOrigin = origin.origin } 
   };
   return new Promise((resolve, reject) => {
     const req = request({
-      host: "edge", port: origin.port, servername: origin.hostname, ca,
+      host: "edge", port: 8443, servername: origin.hostname, ca,
       path, method: form ? "POST" : "GET", headers,
     }, (response) => {
       let html = "";
@@ -56,7 +57,7 @@ async function ready() {
     try {
       const health = await send("/healthz");
       if (health.code === 204 && health.headers["x-bapx-fixture-revision"] === expected) {
-        if (phase === "upgrade" || phase === "restart") {
+        if (phase === "preview" || phase === "upgrade" || phase === "restart") {
           assert.equal(health.headers["x-bapx-app-revision"], expected, "Unexpected application revision");
         }
         return;
@@ -110,13 +111,14 @@ async function assertEnquiry(path, message) {
   assert.ok(response.html.includes(message), "Stored enquiry was not readable");
 }
 
-await ready();
-assert.equal((await send("/healthz", { host: "unrelated.example.test" })).code, 404);
-const signedOut = await send("/admin");
-assert.equal(signedOut.code, 401);
-assert.equal(signedOut.headers["cache-control"], "no-store");
+async function signInWithPassword() {
+  const password = (await readFile("/owner-password", "utf8")).trim();
+  const result = await send("/auth/password/signin", { body: { email, password } });
+  assert.equal(result.code, 303);
+  secureCookie(result, "session");
+}
 
-if (phase === "seed") {
+async function signInWithFixtureEmail() {
   const denied = await send("/auth/email", { body: { email }, requestOrigin: "https://unrelated.example.test" });
   assert.equal(denied.code, 403);
   const signIn = await send("/auth/email", { body: { email } });
@@ -130,7 +132,33 @@ if (phase === "seed") {
   const verified = await send("/auth/email/verify", { body: { token: hidden(verifyPage.html, "token") } });
   assert.equal(verified.code, 303);
   secureCookie(verified, "session");
+}
 
+await ready();
+assert.equal((await send("/healthz", { host: "unrelated.example.test" })).code, 404);
+const signedOut = await send("/admin");
+assert.equal(signedOut.code, 401);
+assert.equal(signedOut.headers["cache-control"], "no-store");
+
+if (phase === "preview") {
+  const home = await send("/");
+  assert.equal(home.code, 200);
+  assert.equal(home.headers["x-bapx-fixture-revision"], expected, "Unexpected preview homepage revision");
+
+  const customer = { email: `customer-${randomUUID()}@example.test`, password: randomBytes(24).toString("hex") };
+  assert.equal((await send("/auth/password/signup", { body: customer })).code, 303);
+  client.clear();
+  const signedIn = await send("/auth/password/signin", { body: customer });
+  assert.equal(signedIn.code, 303);
+  secureCookie(signedIn, "session");
+  assert.equal((await send("/admin")).code, 403);
+  client.clear();
+  await signInWithPassword();
+  assert.equal((await send("/admin")).code, 200);
+  console.log(`Private HTTPS preview served ${expected}; customer denied Admin and owner signed in.`);
+} else if (phase === "seed" || phase === "seed-password") {
+  if (phase === "seed") await signInWithFixtureEmail();
+  else await signInWithPassword();
   const cookie = client.get("__Host-bapx-app-session");
   const path = await submit(enquiry);
   await writeFile(proofPath, JSON.stringify({ cookie, path }), { mode: 0o600 });
@@ -140,10 +168,7 @@ if (phase === "seed") {
   client.set("__Host-bapx-app-session", proof.cookie);
   await assertEnquiry(proof.path, enquiry);
   if (phase === "upgrade") {
-    const password = (await readFile("/owner-password", "utf8")).trim();
-    const signedIn = await send("/auth/password/signin", { body: { email, password } });
-    assert.equal(signedIn.code, 303);
-    secureCookie(signedIn, "session");
+    await signInWithPassword();
     proof.newPath = await submit(upgradedEnquiry);
     proof.newCookie = client.get("__Host-bapx-app-session");
     await writeFile(proofPath, JSON.stringify(proof), { mode: 0o600 });

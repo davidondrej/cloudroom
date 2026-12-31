@@ -31,7 +31,7 @@ function readInvitation() {
 }
 
 async function showOpenSignup() {
-  const availability = await request("signup/availability").catch(() => null);
+  const availability = await request("signup/availability");
   if (availability?.emailCodeSignup !== true) return false;
 
   const start = byId("open-signup-request");
@@ -188,8 +188,12 @@ async function showForm() {
   const invite = signup ? readInvitation() : null;
 
   if (signup && !invite) {
-    if (await showOpenSignup()) return;
-    message("Open the invitation link you received to create your bapX account.", true);
+    try {
+      if (await showOpenSignup()) return;
+      message("Signup currently requires an invitation. Open your invitation link to create your account.");
+    } catch {
+      message("Could not check signup availability. Refresh to try again.", true);
+    }
     return;
   }
 
@@ -248,7 +252,8 @@ function displayManagement(open) {
 
 function displayIdentity(account) {
   byId("account-identifier").textContent = account.identifier;
-  byId("operator-menu").hidden = account.role !== "operator";
+  byId("show-admin").hidden = account.role !== "operator";
+  byId("account-navigation").hidden = false;
   byId("account-details").hidden = false;
 }
 
@@ -278,7 +283,7 @@ async function showAccount() {
   });
   addEventListener("bapx:admin-access-denied", () => {
     displayManagement(false);
-    byId("operator-menu").hidden = true;
+    byId("show-admin").hidden = true;
     message("Your bapX account does not have operator access.", true);
   });
   try {

@@ -25,11 +25,13 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const MEDIAHUB: &str = "mediahub.bapx.in";
 const APEX: &str = "bapx.in";
+const PILOT_HOST: &str = "sandbox-check.app.bapx.in";
 const APP: &str = "app.bapx.in";
 const APEX_ORIGIN: &str = "https://bapx.in";
 const MEDIAHUB_ORIGIN: &str = "https://mediahub.bapx.in";
@@ -147,6 +149,7 @@ fn router(site: Site) -> Router {
 fn router_with_accounts(state: Arc<Site>, account_routes: Router<Arc<Site>>) -> Router {
     let router = Router::new()
         .route("/healthz", get(health))
+        .route("/api/docs/search-failure/{kind}", post(docs_search_failure))
         .route("/favicon.svg", get(favicon))
         .route(
             INQUIRY_PATH,
@@ -162,6 +165,32 @@ fn router_with_accounts(state: Arc<Site>, account_routes: Router<Arc<Site>>) -> 
         published::dispatch,
     ));
     router
+}
+
+/// Log a bounded operational signal. No request or account data enters the log.
+async fn docs_search_failure(
+    headers: HeaderMap,
+    axum::extract::Path(kind): axum::extract::Path<String>,
+) -> StatusCode {
+    if host(&headers).as_deref() != Some("docs.bapx.in") {
+        return StatusCode::NOT_FOUND;
+    }
+    if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some("https://docs.bapx.in") {
+        return StatusCode::FORBIDDEN;
+    }
+    const KINDS: [&str; 3] = ["timeout", "index", "unavailable"];
+    let Some(category) = KINDS.iter().position(|label| *label == kind) else {
+        return StatusCode::NOT_FOUND;
+    };
+    static LAST: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
+    if let Ok(mut last) = LAST.lock() {
+        let recorded = &mut last[category];
+        if recorded.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
+            *recorded = Some(Instant::now());
+            eprintln!("docs search index failure: {}", KINDS[category]);
+        }
+    }
+    StatusCode::NO_CONTENT
 }
 
 fn host(headers: &HeaderMap) -> Option<String> {

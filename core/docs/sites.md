@@ -24,7 +24,7 @@ observed during copying. Finish the build before publishing. The staging step
 creates a protected copy outside the workspace before Docker opens the mount
 source. The one-shot publisher runs with network disabled and a read-only
 container filesystem. It reads that copy and writes complete revisions to the
-named release volume. The active pointer changes atomically.
+named release volume. The first publication makes the complete site directory visible in one rename. Subsequent publications verify the stored owner and change the active pointer atomically.
 Asset requests use the active revision. If a release removes an asset that an
 older open page still needs, reload the page to load the current release.
 
@@ -51,6 +51,8 @@ The command reports the selected immutable snapshot and its assigned HTTPS
 URL or that no snapshot is present. It rejects mismatched ownership and
 incomplete release metadata without changing the store. The output does not
 confirm DNS, TLS, routing, or public reachability. Verify those separately.
+
+The signed-in account’s Admin menu includes a Websites panel for operators. It reads the pilot’s selected release from this store and shows an empty state before the first publication. New publications record the operator-supplied owner inside the private snapshot metadata. The panel compares that record with the site grant and checks that the selected index can be opened. Historical revisions display their selected revision and identify the missing corroborating record. A store read failure or grant mismatch displays an error. After publication, choose **Open published site** to visit the active pilot in a separate tab. Refresh the panel to check which release is selected.
 
 ## One exact-host pilot
 

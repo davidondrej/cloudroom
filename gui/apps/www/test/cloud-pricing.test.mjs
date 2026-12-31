@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { publicPages } from "../src/pages.ts";
+
+test("planned Cloud cards publish monthly allowances and separate mailbox storage", () => {
+  const pricing = publicPages()["pricing/index.html"];
+  const cards = [...pricing.matchAll(/<article class="download-card">([\s\S]*?)<\/article>/g)].map(match => match[1]);
+  assert.equal(cards.length, 4);
+  for (const [name, price, limits, storage, mail] of [
+    ["Smart", "500", "1 website · 3 people", "5 GB shared workspace", "1 mailbox with 1 GB"],
+    ["Pro", "2,000", "10 websites · 5 people", "25 GB shared workspace, including 5 GB bonus", "Included mailbox allowance pending"],
+    ["Max", "5,000", "25 websites · 10 people", "62.5 GB shared workspace, including a 25% bonus", "5 mailboxes with 1 GB each"],
+  ]) {
+    const card = cards.find(value => value.includes("<h2>" + name + "</h2>"));
+    for (const term of ["Coming soon", "₹" + price + "/month", limits, storage, mail]) assert.ok(card?.includes(term), name + " " + term);
+  }
+  assert.match(pricing, /project and website files, media uploads, and saved exports/);
+  assert.match(pricing, /Rendering charges, where applicable, are separate/);
+  assert.match(pricing, /₹100\/month per GB/);
+  assert.match(pricing, /Each additional mailbox costs ₹100\/month/);
+  assert.doesNotMatch(pricing, /billed yearly|annual billing|₹21,600|₹43,200/i);
+});
+
+
+test("web launch links and plan preview replace native installer promotion", () => {
+  const home = readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8");
+  const pages = publicPages();
+  const pricing = pages["pricing/index.html"];
+  for (const html of [home, pricing]) {
+    assert.match(html, /href="https:\/\/app\.bapx\.in\//);
+    assert.doesNotMatch(html, /href="(?:https:\/\/(?:www\.)?bapx\.in)?\/download\/?"/i);
+  }
+  assert.match(home, /bapX Smart[\s\S]*?1 planned 1 GB business mailbox/);
+  for (const amount of ["₹500/month", "₹2,000/month", "₹5,000/month"]) assert.ok(home.includes(amount));
+  assert.match(home, /Included mailbox allowance pending/);
+  assert.match(home, /Paid checkout is not open/);
+  assert.match(pricing, /Hosted-site email is planned for eligible sites on verified domains/);
+  assert.match(pages["download/index.html"], /content="0;url=https:\/\/app\.bapx\.in\//);
+  assert.doesNotMatch(pages["download/index.html"], /Choose your platform|\.dmg|\.apk|Download pending/i);
+});
