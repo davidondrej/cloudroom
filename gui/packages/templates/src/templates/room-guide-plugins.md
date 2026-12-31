@@ -72,6 +72,14 @@ block recovery. Its `maximumWait` setting defaults to `6 hours`; choose
 `24 hours` or `No limit` from the plugin detail page, or configure it with
 `room-cli plugin config provider-retry set maximumWait <value>`.
 
+The builtin Hosting plugin contributes `bapx-cli hosting capabilities --json`
+and `bapx-cli hosting describe <capability-id> --json`. These show metadata only.
+`bapx-cli hosting publication --json`, `bapx-cli hosting status --json` and
+`bapx-cli hosting list --json` fail closed
+until the canonical managed-project authorization and hosting service are
+verified. Installing or enabling the plugin grants neither a site nor access
+to the underlying panel. See the Hosting skill for the boundary.
+
 The builtin Workflows plugin runs durable provider-independent JavaScript
 orchestration. It is disabled on fresh installations; enable `workflows` under
 Settings → Installed plugins or run `room-cli plugin enable workflows` before using:

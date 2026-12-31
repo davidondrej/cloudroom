@@ -116,6 +116,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "plugin-api-tester",
     defaultEnabled: false,
   },
+  // Installed for discovery only; managed operations fail closed until the
+  // authoritative hosting adapter can validate a tenant grant.
+  {
+    name: "hosting",
+    pluginId: "hosting",
+    defaultEnabled: true,
+  },
   // RepoSync (docs/scopes/repo-sync.md): off until the user turns it on.
   {
     name: "repo-sync",
