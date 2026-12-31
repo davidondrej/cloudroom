@@ -115,7 +115,7 @@ const PLUGIN: PluginListItem = makePluginListItem({
   provenance: "catalog",
   catalogEntryId: "github",
   publisherLabel: "BB Community",
-  sourceDisplay: "Cloudroom Official · GitHub",
+  sourceDisplay: "Bundled with bapX · GitHub",
 });
 
 function renderPlugin(

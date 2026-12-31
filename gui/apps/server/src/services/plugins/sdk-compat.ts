@@ -11,7 +11,7 @@ export function isPluginSdkRangeSatisfied(range: string): boolean {
 }
 
 export function pluginSdkRangeProblem(range: string): string {
-  return `requires Cloudroom plugin SDK ${range}, running SDK is ${PLUGIN_SDK_VERSION}`;
+  return `requires plugin SDK ${range}, running SDK is ${PLUGIN_SDK_VERSION}`;
 }
 
 export function roomCompatAppVersion(appVersion: string): string {

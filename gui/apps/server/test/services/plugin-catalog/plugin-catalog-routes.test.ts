@@ -79,7 +79,7 @@ describe("plugin catalog routes", () => {
     );
     await expect(search.json()).resolves.toMatchObject({
       results: [{ entryId: "github", installed: false }],
-      collections: [{ id: "bb-official", displayName: "Cloudroom Official" }],
+      collections: [{ id: "bb-official", displayName: "Bundled with bapX" }],
     });
 
     const refresh = await app.request("/plugin-catalog/refresh", {

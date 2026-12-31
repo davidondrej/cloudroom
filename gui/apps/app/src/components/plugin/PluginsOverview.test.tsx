@@ -40,7 +40,7 @@ const AUTOMATIONS_PLUGIN = {
   hasSettings: false,
   provenance: "builtin",
   publisherKey: "bb-official",
-  publisherLabel: "Cloudroom Official",
+  publisherLabel: "Bundled with bapX",
   isOrphanedBuiltin: false,
   sourceDisplay: "builtin · automations",
   updateState: {},
@@ -62,9 +62,9 @@ const GITHUB_CATALOG_ENTRY = {
   category: "Developer tools",
   source: "builtin:github",
   marketplace: "bb-official",
-  marketplaceDisplayName: "Cloudroom Official",
+  marketplaceDisplayName: "Bundled with bapX",
   publisherKey: "bb-official",
-  publisherLabel: "Cloudroom Official",
+  publisherLabel: "Bundled with bapX",
   official: true,
   author: null,
   installed: false,
@@ -147,9 +147,9 @@ function installFetch(plugins: readonly unknown[] = [AUTOMATIONS_PLUGIN]) {
             icon: GITHUB_CATALOG_ENTRY.icon,
             provenance: "catalog",
             publisherKey: "bb-official",
-            publisherLabel: "Cloudroom Official",
+            publisherLabel: "Bundled with bapX",
             catalogEntryId: GITHUB_CATALOG_ENTRY.entryId,
-            sourceDisplay: "Cloudroom Official · GitHub",
+            sourceDisplay: "Bundled with bapX · GitHub",
           },
         });
       }
@@ -244,7 +244,7 @@ describe("PluginsOverview", () => {
         icon: DOCS_CATALOG_ENTRY.icon,
         provenance: "catalog",
         publisherKey: "bb-official",
-        publisherLabel: "Cloudroom Official",
+        publisherLabel: "Bundled with bapX",
         catalogEntryId: "docs",
       },
     ]);
@@ -300,7 +300,7 @@ describe("PluginsOverview", () => {
       screen.getByRole("button", { name: "Plugin list options" }),
     );
     expect(
-      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+      screen.getByRole("menuitemcheckbox", { name: "Bundled with bapX" }),
     ).toBeTruthy();
   });
 
@@ -475,7 +475,7 @@ describe("PluginsOverview", () => {
     expect(screen.queryByRole("menuitemcheckbox", { name: "All" })).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+      screen.getByRole("menuitemcheckbox", { name: "Bundled with bapX" }),
     );
     await waitFor(() => {
       expect(rowIds()).toEqual(["plugin-row-builtin-one"]);
@@ -493,7 +493,7 @@ describe("PluginsOverview", () => {
 
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "User" }));
     fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Cloudroom Official" }),
+      screen.getByRole("menuitemcheckbox", { name: "Bundled with bapX" }),
     );
     fireEvent.click(
       screen.getByRole("menuitemcheckbox", { name: "BB Community" }),

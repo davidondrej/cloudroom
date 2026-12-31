@@ -24,9 +24,9 @@ const searchResult = {
   source: "builtin:linear",
   repositoryUrl: null,
   marketplace: "bb-official",
-  marketplaceDisplayName: "Cloudroom Official",
+  marketplaceDisplayName: "Bundled with bapX",
   publisherKey: "bb-official",
-  publisherLabel: "Cloudroom Official",
+  publisherLabel: "Bundled with bapX",
   official: true,
   author: null,
   installed: false,
@@ -155,7 +155,7 @@ describe("room-cli plugin catalog", () => {
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
     expect(output).toContain("Marketplace");
     expect(output).toContain("Acme Plugins");
-    expect(output).toContain("Cloudroom Official");
+    expect(output).toContain("Bundled with bapX");
   });
 
   it("adds an Installs column only once a listing reports counts", async () => {

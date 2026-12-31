@@ -1852,7 +1852,7 @@ export default async function plugin(room: BbPluginApi) {
       const id = current("claude-code");
       noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
-      const reason = `Cloudroom account ${account?.email ?? account?.id}`;
+      const reason = `Connected provider account ${account?.email ?? account?.id}`;
       // An account's one-year token works on any machine, so it never waits for host-id (#2758).
       const secret =
         account && !account.profile
@@ -1900,7 +1900,7 @@ export default async function plugin(room: BbPluginApi) {
       const account = accounts.find((entry) => entry.id === id);
       const key = account ? await readCursorKey(account).catch(() => null) : null;
       if (!account || !key) return [];
-      const reason = `Cloudroom account ${account.email ?? account.id}`;
+      const reason = `Connected provider account ${account.email ?? account.id}`;
       return Object.entries(cursorEnv(key)).map(([name, value]) => ({
         name,
         value,
@@ -1928,7 +1928,7 @@ export default async function plugin(room: BbPluginApi) {
       );
       if (!placed) return [];
       const account = accounts.find((entry) => entry.id === id);
-      const reason = `Cloudroom account ${account?.email ?? id}`;
+      const reason = `Connected provider account ${account?.email ?? id}`;
       // The account's id changes the env on every switch, so a running agy restarts on the new login.
       return Object.entries({ ...AGY_FILE_LOGIN, CLOUDROOM_ANTIGRAVITY_ACCOUNT: id }).map(([name, value]) => ({
         name,

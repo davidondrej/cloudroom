@@ -1,15 +1,15 @@
-# bapX Agents
+# bapX Agency
 
-bapX Agents is the bapX fork of Cloudroom for running native coding agents on a
-Mac and a private Linux Core. Agency is the GitHub source for the app, public
-website, documentation, MediaHub, and its operator workspace.
+Open [bapX App](https://app.bapx.in/) to sign in to the shared account window.
+This is the Agency source for the bapX web app, Docs, MediaHub
+and the operator tools inside Account.
 
 [bapX](https://bapx.in/) · [Documentation](https://docs.bapx.in/) ·
 [MediaHub](https://mediahub.bapx.in/) · [Admin](https://admin.bapx.in/) ·
 [Agency releases](https://github.com/getwinharris/agency/releases)
 
 The [bapX release notes](gui/docs/release-notes.md) record verified web
-deployments and desktop download availability.
+deployments, planned Cloud features and native download availability.
 
 The [architecture map](map.mmd) traces public routes, private runtime, and
 deployment boundaries. The [Agency project index](docs/project-index.json)
@@ -23,6 +23,31 @@ and verify runtime behavior separately. Use `repo inventory map` or
 The installed `bapx-cli` command manages agents and their tools. Existing
 `room-cli` invocations still work on supported installations. Use the
 [checkout skills commands](gui/README.md#work-with-repository-skills) to work with tracked Agency skills. [CLI configuration](gui/docs/configuration.md#cloudroom-cli)
+
+## bapX web: available now and coming soon
+
+Start at [bapX App](https://app.bapx.in/). The shared sign-in and account
+pages are live; account creation remains invitation-only. Signed-in members
+can open Account and search Help; operators additionally have Websites
+(published pilot status and link) and Domains (read-only bapX DNS inspection).
+
+The planned Agency hosting offer has three paid monthly plans: Smart (₹500),
+Pro (₹2,000) and Max (₹5,000). The former local-only plan and a free hosted
+plan are not part of this launch. Public launch is planned for 5 February
+2027 (IST); the live pricing cards still include the earlier Free Local offer
+([#208](https://github.com/getwinharris/agency/issues/208)). The planned paid-only
+hosting offer supersedes that card; checkout remains closed. Pre-launch test accounts are temporary: save a copy of
+anything you want to keep and wait until launch for a permanent account.
+One paid Cloud subscription is intended to include hosting;
+creating an account or bringing your own agent subscription or keys does
+not provision Cloud access. Cloud/PWA is the product focus; native installer
+expansion is not part of the launch.
+
+See the [plan coverage and availability guide](https://docs.bapx.in/cloud-hosting/#plans-and-availability)
+for allowances and mailbox eligibility, and the
+[verified release timeline](https://docs.bapx.in/release-notes/) for evidence.
+A staging pass does not enable public email-code signup, customer publishing
+or custom domains.
 
 ## Upstream Cloudroom
 

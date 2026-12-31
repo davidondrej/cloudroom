@@ -75,8 +75,8 @@ const GITHUB_PLUGIN = makePluginListItem({
   app: { hasApp: true, bundle: null },
   provenance: "catalog",
   catalogEntryId: "github",
-  publisherLabel: "Cloudroom Official",
-  sourceDisplay: "Cloudroom Official · GitHub",
+  publisherLabel: "Bundled with bapX",
+  sourceDisplay: "Bundled with bapX · GitHub",
 });
 
 const GITHUB_CATALOG_ENTRY = {
@@ -93,9 +93,9 @@ const GITHUB_CATALOG_ENTRY = {
   collections: [],
   source: "builtin:github",
   repositoryUrl: null,
-  marketplaceDisplayName: "Cloudroom Official",
+  marketplaceDisplayName: "Bundled with bapX",
   publisherKey: "bb-official",
-  publisherLabel: "Cloudroom Official",
+  publisherLabel: "Bundled with bapX",
   official: true,
   author: null,
   installed: false,
@@ -148,7 +148,7 @@ afterEach(() => {
 });
 
 describe("PluginDetail official catalog lifecycle", () => {
-  it("offers Install from an unowned Cloudroom Official plugin detail page", () => {
+  it("offers Install from an unowned Bundled with bapX plugin detail page", () => {
     const onInstall = vi.fn();
     const { container } = render(
       <CatalogPluginDetail
@@ -160,7 +160,7 @@ describe("PluginDetail official catalog lifecycle", () => {
     );
 
     expect(screen.getByRole("heading", { name: "GitHub" })).toBeTruthy();
-    expect(screen.getByText("Cloudroom Official")).toBeTruthy();
+    expect(screen.getByText("Bundled with bapX")).toBeTruthy();
     expect(screen.getByText("Developer tools")).toBeTruthy();
     expect(
       screen.getByText("Browse GitHub issues and pull requests in BB."),
@@ -278,7 +278,7 @@ describe("PluginDetail official catalog lifecycle", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getAllByText("Cloudroom Official").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Bundled with bapX").length).toBeGreaterThan(0);
     expect(
       screen.queryByRole("button", { name: "Uninstall GitHub" }),
     ).toBeNull();
@@ -527,7 +527,7 @@ describe("PluginDetail official catalog lifecycle", () => {
       provenance: "builtin" as const,
       catalogEntryId: null,
       publisherKey: "bb-official",
-      publisherLabel: "Cloudroom Official",
+      publisherLabel: "Bundled with bapX",
     };
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
     render(
@@ -547,7 +547,7 @@ describe("PluginDetail official catalog lifecycle", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByText("Cloudroom Official")).toBeTruthy();
+    expect(screen.getByText("Bundled with bapX")).toBeTruthy();
     expect(
       screen.getByRole("switch", { name: "Disable automations" }),
     ).toBeTruthy();
@@ -570,7 +570,7 @@ describe("PluginDetail official catalog lifecycle", () => {
   });
 });
 
-describe("Cloudroom Official plugin detail routing", () => {
+describe("Bundled with bapX plugin detail routing", () => {
   it("uses the installed catalog identity when plugin ids collide", async () => {
     const firstCatalogEntry = {
       ...GITHUB_CATALOG_ENTRY,
@@ -1279,7 +1279,7 @@ describe("PluginDetail runtime health", () => {
       provenance: "builtin" as const,
       catalogEntryId: null,
       publisherKey: "bb-official",
-      publisherLabel: "Cloudroom Official",
+      publisherLabel: "Bundled with bapX",
       status,
       statusDetail: "The runtime reported a problem.",
       ...overrides,

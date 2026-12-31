@@ -55,6 +55,7 @@ describe("marketplace publisher labels", () => {
       }),
     ).toBe("acme");
     for (const displayName of [
+      "Bundled with bapX",
       "Cloudroom Official",
       "BB Official",
       "BB Community",
@@ -79,7 +80,7 @@ describe("marketplace publisher labels", () => {
     }
   });
 
-  it("keeps a store-installed bundled plugin on Cloudroom Official", () => {
+  it("keeps a store-installed bundled plugin on Bundled with bapX", () => {
     const labels = publisherLabels([
       { marketplaceName: "bb-community", displayName: "BB Community" },
     ]);
@@ -91,10 +92,10 @@ describe("marketplace publisher labels", () => {
         catalogMarketplaceName: "bb-community",
         labels,
       }),
-    ).toBe("Cloudroom Official");
+    ).toBe("Bundled with bapX");
   });
 
-  it("badges bundled plugins Cloudroom Official and user installs not at all", () => {
+  it("badges bundled plugins Bundled with bapX and user installs not at all", () => {
     const labels = publisherLabels([]);
 
     expect(
@@ -102,7 +103,7 @@ describe("marketplace publisher labels", () => {
         marketplaceName: "bb-official",
         displayName: "BB Official",
       }),
-    ).toBe("Cloudroom Official");
+    ).toBe("Bundled with bapX");
 
     expect(
       pluginPublisherLabel({
@@ -111,7 +112,7 @@ describe("marketplace publisher labels", () => {
         catalogMarketplaceName: null,
         labels,
       }),
-    ).toBe("Cloudroom Official");
+    ).toBe("Bundled with bapX");
     expect(
       pluginPublisherLabel({
         sourceKind: "git",
@@ -122,7 +123,7 @@ describe("marketplace publisher labels", () => {
     ).toBeNull();
   });
 
-  it("does not reuse Cloudroom Official for the marketplace BB curates", () => {
+  it("does not reuse Bundled with bapX for the marketplace BB curates", () => {
     expect(BUNDLED_CURATED_MARKETPLACE.displayName).toBe("BB Marketplace");
   });
 });
