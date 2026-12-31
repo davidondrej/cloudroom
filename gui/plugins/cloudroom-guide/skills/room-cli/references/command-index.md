@@ -33,6 +33,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `bapx-cli cloud env list|set NAME|unset NAME`
 - `bapx-cli cloud repo add|remove OWNER/NAME`
 - `bapx-cli cloud setup set`
+- `bapx-cli cloud commit-email [email|private]`
 - `bapx-cli cloud auto-delete [30|90|180|365|never]`
 
 `sign-in --project ID` prints the browser link for connecting the account's existing VM. `--website-url http://127.0.0.1:PORT` is for local website development. All commands accept `--json`. Logout removes this app's VM credentials, not remote jobs or local history. Existing cloud bindings block switching to another account/core. `retry-start` retries a rejected launch with its saved prompt and original request ID; it never reruns an existing cloud session.
@@ -169,6 +170,7 @@ accepts either CLI name, and refuses explicitly selected managed scopes.
 - `bapx-cli machine resume`
 - `bapx-cli machine reconcile`
 - `bapx-cli machine retry-cleanup`
+- `bapx-cli machine forget`
 - `bapx-cli machine retry-update`
 - `bapx-cli machine provider-cli`
 - `bapx-cli machine provider-cli status`
@@ -220,7 +222,6 @@ configures the machine with optional configured `preset` and `image` names;
 - `bapx-cli thread section create`
 - `bapx-cli thread section rename`
 - `bapx-cli thread section delete`
-- `bapx-cli thread search`
 - `bapx-cli thread history`
 - `bapx-cli thread read`
 - `bapx-cli thread unread`

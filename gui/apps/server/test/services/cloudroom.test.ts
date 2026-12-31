@@ -1456,6 +1456,57 @@ it("starts Cloud Claude with no level at the Mac catalog default, after a retry'
   }
 });
 
+it("skips live capabilities on cached Cloud model picks and rolls back via ?models=false on an older Core 404", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let oldCore = false;
+  let hitModelEndpoint = false;
+  const seenCapabilities: string[] = [];
+  const core = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    if (req.url?.startsWith("/v1/capabilities")) {
+      seenCapabilities.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "claude-code", model: "test-model", set_model: !oldCore, idle_set_model: !oldCore, models: ["test-model", "opus"].map((model) => ({ model, reasoning_levels: ["medium", "high"] })) }] }));
+      return;
+    }
+    if (req.url === "/v1/sessions/cr_old/model") {
+      hitModelEndpoint = true;
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
+    await service.status();
+    seenCapabilities.length = 0;
+    oldCore = true;
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `http://127.0.0.1:${address.port}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const res = await harness.app.request(`/api/v1/threads/${thread.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "opus" }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    await vi.waitFor(() => expect(service.threadStatus(thread.id)?.model).toBe("test-model"));
+    expect(hitModelEndpoint).toBe(true);
+    expect(seenCapabilities).toContain("/v1/capabilities?models=false");
+  } finally {
+    service.stop();
+    core.closeAllConnections();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
+    await harness.cleanup();
+  }
+});
+
 it("credits Claude usage that arrives after a follow-up was sent to the turn that used it", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -2279,6 +2330,27 @@ it("tells a Local parent why its Cloud child's turn failed", async () => {
   } finally { await harness.cleanup(); }
 });
 
+it("does not dispatch deferred Cloud child parent-tell records", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const environment = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id });
+    const parent = seedThread(harness.deps, { projectId: project.id, environmentId: environment.id });
+    const child = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: parent.id, executionTarget: "cloud", providerId: "codex", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: child.id, coreUrl: `sandbox:${child.id}`, sessionId: "cr_child", startRequestId: "start", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    const sent = vi.fn();
+    const service = cloudroom(harness.deps) as unknown as { childTold: typeof sent; rt: { state(id: string): { actFrom: number | null } }; stream: { handleStreamRecord(...args: unknown[]): Promise<unknown> } };
+    service.childTold = sent;
+    const state = Object.assign(service.rt.state(child.id), { actFrom: 0 });
+    const record = { sequence: 1, timestamp_ms: 1, session_id: "cr_child", kind: "parent_tell", data: { text: "Synthetic recorded message", queue: true } };
+    await service.stream.handleStreamRecord(binding(harness.db, child.id), null, record, new AbortController().signal, false, false, null, 0, 0, () => state, () => {});
+    await Promise.resolve();
+    expect(sent).not.toHaveBeenCalled();
+    expect(listQueuedThreadMessages(harness.db, parent.id)).toHaveLength(0);
+  } finally { await harness.cleanup(); }
+});
+
 it("tells a Cloud parent once when Core keeps refusing its child's start for now, and keeps it trying (#865)", async () => {
   const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
@@ -2367,4 +2439,21 @@ it("never takes the website's copy of an untitled Cloud thread's fallback as its
     await service.sync.run();
     expect(getThread(harness.db, thread.id)?.title).toBe("Rename broken");
   } finally { service.stop(); website.close(); await harness.cleanup(); }
+});
+
+it("blocks dev builds from auto-syncing with production cloudroom.dev unless CLOUDROOM_DEV_SYNC=1", async () => {
+  const { devProdSyncBlocked, HOSTED_WEBSITE } = await import("../../src/services/cloudroom/protocol.js");
+  const saved = process.env.CLOUDROOM_DEV_SYNC;
+  delete process.env.CLOUDROOM_DEV_SYNC;
+  try {
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(true);
+    expect(devProdSyncBlocked(true, "https://cloudroom.dev")).toBe(true);
+    expect(devProdSyncBlocked(true, "http://127.0.0.1:3000")).toBe(false);
+    expect(devProdSyncBlocked(false, HOSTED_WEBSITE)).toBe(false);
+    process.env.CLOUDROOM_DEV_SYNC = "1";
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.CLOUDROOM_DEV_SYNC;
+    else process.env.CLOUDROOM_DEV_SYNC = saved;
+  }
 });

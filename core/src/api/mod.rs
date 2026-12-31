@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 mod device_access;
 pub(crate) use device_access::DeviceAccess;
@@ -939,8 +939,21 @@ async fn ready(State(manager): State<Arc<Manager>>) -> impl IntoResponse {
     )
 }
 
-async fn capabilities(State(manager): State<Arc<Manager>>) -> Json<Value> {
-    Json(manager.capabilities().await)
+#[derive(Deserialize)]
+struct CapabilitiesQuery {
+    #[serde(default = "default_true")]
+    models: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn capabilities(
+    State(manager): State<Arc<Manager>>,
+    Query(query): Query<CapabilitiesQuery>,
+) -> Json<Value> {
+    Json(manager.capabilities(query.models).await)
 }
 
 #[derive(Deserialize)]
@@ -1904,7 +1917,11 @@ async fn stream(
     if after > session.last_sequence {
         return Err(session::Error::Conflict("cursor exceeds session history"));
     }
+    // Readers that never show forms (the phone proxy, history replays) say so, so they don't count as showing one (#915).
+    let forms = !headers.contains_key("x-cloudroom-no-forms");
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
+    let shown = manager.clone();
+    let open = forms.then(|| crate::secrets::Stream::open(manager.clone(), id.clone()));
     tokio::spawn(async move {
         loop {
             if manager.is_stopping() {
@@ -1914,12 +1931,15 @@ async fn stream(
                 Ok(records) if !records.is_empty() => {
                     for record in records {
                         let sequence = record.sequence;
+                        let secret = (forms && record.kind == "secret_request")
+                            .then(|| record.data["id"].as_str().map(str::to_owned))
+                            .flatten();
                         let event = Event::default()
                             .id(sequence.to_string())
                             .event("record")
                             .data(serde_json::to_string(&record).expect("record serialization"));
                         tokio::select! {
-                            result = sender.send(Ok::<_, Infallible>(event)) => if result.is_err() { return; },
+                            result = sender.send((event, secret)) => if result.is_err() { return; },
                             _ = changed.wait_for(|_| manager.is_stopping()) => return,
                         }
                         after = sequence;
@@ -1933,5 +1953,14 @@ async fn stream(
             }
         }
     });
-    Ok(Sse::new(ReceiverStream::new(receiver)).keep_alive(KeepAlive::default()))
+    // A secret request counts as sent once the connection takes its record, not when it is queued.
+    let events =
+        ReceiverStream::new(receiver).map(move |(event, secret): (Event, Option<String>)| {
+            let _ = &open; // Counted as open until the connection drops this stream.
+            if let Some(id) = secret {
+                shown.secrets.sent(&id);
+            }
+            Ok::<_, Infallible>(event)
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

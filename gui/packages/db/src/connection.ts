@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
-import { chmodSync, closeSync, openSync, statSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, openSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { registerHostPathSqlFunctions } from "./data/host-path-sql.js";
@@ -180,11 +181,35 @@ function makeDatabaseFilesOwnerOnly(path: string): void {
   }
 }
 
+// Keep the established bapX filename so rolling back the executable reopens
+// the same database and retains writes from the newer release. Never choose an
+// alternate upstream filename automatically: it may contain newer WAL writes.
+function assertDatabasePath(source: string): void {
+  if (source === ":memory:" || source === "") return;
+  const upstream = "cloudroom.db"; // Legacy upstream migration recovery only.
+  if (basename(source) === upstream) {
+    throw new Error("Refusing the alternate upstream database path; reconcile offline to bb.db first.");
+  }
+  if (basename(source) !== "bb.db") return;
+  const alternate = join(dirname(source), upstream);
+  for (const suffix of ["", "-wal", "-shm", "-journal", ".migrate.lock"]) {
+    // lstat also sees a dangling symlink. Do not open/create a rival database.
+    if (lstatSync(`${alternate}${suffix}`, { throwIfNoEntry: false })) {
+      throw new Error(
+        "Alternate upstream database files exist. Stop all runners and reconcile both database file sets offline before opening bb.db; no files were changed.",
+      );
+    }
+  }
+}
+
 export function createConnection(
   source: string | Buffer = "bb.db",
   options: CreateConnectionOptions = {},
 ) {
-  if (typeof source === "string") makeDatabaseFilesOwnerOnly(source);
+  if (typeof source === "string") {
+    assertDatabasePath(source);
+    makeDatabaseFilesOwnerOnly(source);
+  }
   const sqlite = new Database(source);
 
   sqlite.pragma("auto_vacuum = INCREMENTAL");

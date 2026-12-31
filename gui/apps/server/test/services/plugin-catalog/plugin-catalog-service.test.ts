@@ -208,9 +208,9 @@ describe("plugin catalog service", () => {
       ],
       source: "builtin:tasks",
       marketplace: "bb-official",
-      marketplaceDisplayName: "Cloudroom Official",
+      marketplaceDisplayName: "Bundled with bapX",
       publisherKey: "bb-official",
-      publisherLabel: "Cloudroom Official",
+      publisherLabel: "Bundled with bapX",
       author: { name: "BB", url: "https://github.com/get-bb/bb" },
       installed: false,
       compatible: true,
@@ -218,7 +218,7 @@ describe("plugin catalog service", () => {
     expect(catalog.collections()).toEqual([
       {
         id: "bb-official",
-        displayName: "Cloudroom Official",
+        displayName: "Bundled with bapX",
         pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
       },
     ]);
@@ -561,7 +561,7 @@ describe("plugin catalog service", () => {
       expect(catalog.collections()).toEqual([
         {
           id: "bb-official",
-          displayName: "Cloudroom Official",
+          displayName: "Bundled with bapX",
           pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
         {
@@ -605,7 +605,7 @@ describe("plugin catalog service", () => {
       expect(catalog.collections()).toEqual([
         {
           id: "bb-official",
-          displayName: "Cloudroom Official",
+          displayName: "Bundled with bapX",
           pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
       ]);

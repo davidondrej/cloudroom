@@ -31,6 +31,21 @@ it("exposes account status, sign-in, cancellation and local logout over the same
   ]);
 });
 
+it("marks a skill settings write as local-only so an older server cannot accept it as an upload", async () => {
+  const calls: { path: string; body: unknown }[] = [];
+  const local = { auto: false, skills: [], issue: null, localOnly: true };
+  const sdk = createRoomSdk({ transport: createHttpTransport({ runtime: "node", baseUrl: "http://localhost:1234", fetch: async (input, init) => {
+    calls.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
+    return Response.json(local);
+  } }) });
+  expect(await sdk.cloudroom.setCloudSkills({ names: ["fixture"], cloud: false })).toEqual(local);
+  expect(await sdk.cloudroom.setCloudSkills({ auto: false })).toEqual(local);
+  expect(calls).toEqual([
+    { path: "/api/v1/cloudroom/account/skills", body: { names: ["fixture"], cloud: false, localOnly: true } },
+    { path: "/api/v1/cloudroom/account/skills", body: { auto: false, localOnly: true } },
+  ]);
+});
+
 it("carries the displayed environment revision and falls back only to a verified status", async () => {
   const calls: [string, string | null][] = [];
   let current: string | null = "b".repeat(64);
