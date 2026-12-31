@@ -24,7 +24,11 @@ mapped non-admin panel user. Listing the entire panel user
 Custom domain mappings require a future authoritative ownership check.
 
 The future transport must use restricted credentials privately, verify TLS,
-reject redirects and cap bytes at 64 KiB. The reviewed
+reject redirects and cap bytes at 64 KiB. It must authenticate with a
+restricted non-admin access key whose native Hestia owner matches the mapped
+panel user on each command. The evidence flags in the adapter are not proof
+of key ownership. Hestia's root-user key bypasses the native USER check:
+never use that key for tenant operations. The reviewed
 [access-key API](https://github.com/getwinharris/bapX-control-panel/blob/6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0/web/api/index.php)
 sets `Hestia-Exit-Code`; receipt success requires HTTP 200, exit code 0,
 and exactly the expected single domain with valid SSL/suspension flags.
@@ -34,7 +38,8 @@ configuration, not successful HTTPS/TLS, mail, DNS, provisioning or
 customer runtime availability.
 
 Re-resolve the authenticated scope and verify the selected publication
-after the transport responds, denying revocation or scope/revision changes.
+after the transport responds, denying revocation, grant replacement,
+publication selection changes or degraded provider evidence.
 The list operation returns only the one approved site; broader listing
 requires a separate tenant-wide authority.
 

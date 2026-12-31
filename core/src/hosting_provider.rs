@@ -67,9 +67,10 @@ impl ManagedSiteScope {
             && !user.is_empty()
             && user.len() <= 32
             && user[0].is_ascii_lowercase()
-            && user.iter().copied().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-            })
+            && user
+                .iter()
+                .copied()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
             && !matches!(self.panel_user.as_str(), "root" | "admin")
             && self.panel_hostname == self.canonical_hostname()
     }
@@ -97,6 +98,8 @@ pub trait ManagedHostingAuthority {
 /// usable only after the operator has proved the exact source pin and that
 /// its credentials are restricted to the reviewed read command. No key,
 /// endpoint, root path or credential is exposed in this evidence type.
+/// These indicators do not attest native credential ownership; that is a
+/// separate required check by the real transport against the mapped user.
 pub struct ProviderEvidence {
     pub source_revision: String,
     pub verified_runtime: bool,
@@ -133,6 +136,9 @@ pub struct TransportFailure;
 
 /// Implementations must authenticate privately, enforce the exact command,
 /// bound the response while reading, reject redirects, and validate TLS.
+/// They must also verify the native access-key owner matches the request's
+/// mapped non-admin panel user. Hestia's root key bypasses its USER check;
+/// a read-only command allowlist alone does not establish tenant isolation.
 /// No transport is configured by this module, and no network code runs here.
 pub trait HestiaReadTransport {
     fn evidence(&self) -> ProviderEvidence;
@@ -229,8 +235,8 @@ fn read_native(response: NativeReadResponse, hostname: &str) -> Result<NativeDom
     {
         return Err(ReadError::ProviderResponseInvalid);
     }
-    let OneDomain(domain, record) = serde_json::from_slice(&response.body)
-        .map_err(|_| ReadError::ProviderResponseInvalid)?;
+    let OneDomain(domain, record) =
+        serde_json::from_slice(&response.body).map_err(|_| ReadError::ProviderResponseInvalid)?;
     if domain != hostname {
         return Err(ReadError::ProviderResponseInvalid);
     }
@@ -420,7 +426,8 @@ mod tests {
         status: u16,
         exit: Option<&'static str>,
         body: String,
-        revoke: Option<&'a Authority>,
+        on_read: Option<&'a dyn Fn()>,
+        degrade_evidence: bool,
     }
 
     impl MockProvider<'_> {
@@ -439,7 +446,8 @@ mod tests {
                     "AUTH_USER":"hidden-fixture-auth"
                 }})
                 .to_string(),
-                revoke: None,
+                on_read: None,
+                degrade_evidence: false,
             }
         }
     }
@@ -448,7 +456,8 @@ mod tests {
         fn evidence(&self) -> ProviderEvidence {
             ProviderEvidence {
                 source_revision: self.pin.into(),
-                verified_runtime: self.verified,
+                verified_runtime: self.verified
+                    && !(self.degrade_evidence && self.calls.get() != 0),
                 read_only_access_key: self.read_only,
             }
         }
@@ -463,8 +472,8 @@ mod tests {
                 request.arguments(),
                 ["fixture-user", "pilot.app.bapx.in", "json"]
             );
-            if let Some(authority) = self.revoke {
-                authority.enabled.set(false);
+            if let Some(on_read) = self.on_read {
+                on_read();
             }
             Ok(NativeReadResponse {
                 http_status: self.status,
@@ -694,8 +703,9 @@ mod tests {
     fn revocation_during_provider_read_drops_the_receipt_and_denies_next_call() {
         let fixture = Fixture::new();
         let authority = Authority::new(good_scope());
+        let revoke = || authority.enabled.set(false);
         let provider = MockProvider {
-            revoke: Some(&authority),
+            on_read: Some(&revoke),
             ..MockProvider::new()
         };
         assert_eq!(
@@ -705,6 +715,73 @@ mod tests {
         assert_eq!(
             read(&fixture, &authority, Some(&provider), ReadOperation::List).err(),
             Some(ReadError::Forbidden)
+        );
+        assert_eq!(provider.calls.get(), 1);
+    }
+
+    #[test]
+    fn reissued_grant_during_provider_read_drops_the_receipt() {
+        let fixture = Fixture::new();
+        let authority = Authority::new(good_scope());
+        let reissue = || {
+            authority
+                .scope
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .grant_generation = "grant-2".into();
+        };
+        let provider = MockProvider {
+            on_read: Some(&reissue),
+            ..MockProvider::new()
+        };
+        assert_eq!(
+            read(&fixture, &authority, Some(&provider), ReadOperation::Status).err(),
+            Some(ReadError::Forbidden)
+        );
+        assert_eq!(provider.calls.get(), 1);
+    }
+
+    #[test]
+    fn newly_selected_publication_during_provider_read_drops_the_receipt() {
+        let fixture = Fixture::new();
+        let authority = Authority::new(good_scope());
+        let republish = || {
+            let new_revision = fixture
+                .store
+                .publish(
+                    &fixture.root.join("snapshot"),
+                    &good_scope().publication_grant(),
+                )
+                .unwrap();
+            assert_ne!(new_revision, fixture.selected);
+        };
+        let provider = MockProvider {
+            on_read: Some(&republish),
+            ..MockProvider::new()
+        };
+        assert_eq!(
+            read(&fixture, &authority, Some(&provider), ReadOperation::List).err(),
+            Some(ReadError::PublicationUnavailable)
+        );
+        assert_eq!(provider.calls.get(), 1);
+    }
+
+    #[test]
+    fn degraded_provider_evidence_during_read_drops_the_receipt() {
+        let fixture = Fixture::new();
+        let authority = Authority::new(good_scope());
+        let provider = MockProvider {
+            degrade_evidence: true,
+            ..MockProvider::new()
+        };
+        assert_eq!(
+            read(&fixture, &authority, Some(&provider), ReadOperation::Status).err(),
+            Some(ReadError::ProviderUnverified)
+        );
+        assert_eq!(
+            read(&fixture, &authority, Some(&provider), ReadOperation::List).err(),
+            Some(ReadError::ProviderUnverified)
         );
         assert_eq!(provider.calls.get(), 1);
     }
