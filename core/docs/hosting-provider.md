@@ -143,3 +143,48 @@ permissions, bounded TLS and native owner scope. The canonical Agency
 member/business/site/settled-plan grant, runtime witness issuer and
 production configuration remain independent, unproven gates. The production
 build does not include this example or connect it to an existing API/CLI route.
+
+
+## Internal managed-release recovery contract (not activated)
+
+The existing static SiteStore remains the only publication store. Its
+`owner`, `revisions/<id>/.bapx-owner` and newline-terminated `current`
+format are unchanged. The operator wrapper and all current SiteStore writers
+use a persistent private per-site lock; a first publication carries its lock
+inode from the hidden staging directory into the atomic site rename. Static
+publication otherwise retains its existing stage/publish/read behavior.
+A hidden pending managed intent, even malformed or linked, blocks further
+publication for that site instead of being ignored. Other sites remain
+independent.
+
+The internal managed primitives prepare a fresh immutable revision without
+changing `current`, reusing existing copy limits and ownership records.
+The bounded single private intent references the old and candidate revision,
+exact content manifest digests, scope generation and binding fingerprint.
+It records Prepared, Claimed or Blocked, not a second identity/run database.
+A claim is synced before any future dispatch. After a claim, a restarted
+coordinator may only reconcile; uncertainty is blocked, never another blind
+dispatch. Finalization requires an exact independent selected-root and
+strict-HTTPS asset proof, matching fresh authority and the same old pointer,
+then uses an atomic pointer write. If the pointer is already the candidate
+after a crash, it does not reselect. Missing or mismatched evidence, manifest
+drift, conflicting current, or a replaced/expired scope never returns success.
+Rollback is a fresh authorized publication of verified previous bytes with a
+fresh revision ID; old immutable revisions and business data are preserved.
+
+No production code can issue the opaque managed authorization or readback
+witnesses in this increment; tests supply isolated synthetic evidence. No
+native write request, route, CLI capability, production runtime configuration,
+payment or entitlement grant has been enabled. The historical actual #13
+proof covers native operations but is not a production transaction proof.
+Current public readers retain their legacy selected pointer; future managed
+status must refuse pending/blocked state. Before activating a real coordinator
+it must verify a current settled member/site/grant, exact installed provider,
+approval and HTTPS bytes; also fence earlier binaries and out-of-band panel
+writers, and drain any pending transaction before downgrade. The stock
+native API cannot atomically compare-and-swap its root with the Agency pointer;
+it can serve the candidate before the Agency pointer commits. This is
+recoverable consistency between cooperative writers, not distributed atomic
+visibility. Revocation/ambiguous dispatch requires separate authorized operator
+reconciliation, not an implicit compensating write. No provider activation
+should depend on these synthetic transaction checks alone.
