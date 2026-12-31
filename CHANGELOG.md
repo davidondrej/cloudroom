@@ -27,6 +27,8 @@ Earlier local-only and free plan entries are historical; they do not describe th
 
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 
+- Let invited members maintain a private business profile after signin. Verify session and revision before showing or saving profile data; recover from ambiguous or timed-out saves with a fresh read and explicit same-member draft review.
+
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
 
 - Check plugin SDK compatibility version increases on App pull requests.

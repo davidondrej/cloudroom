@@ -333,6 +333,7 @@ flowchart TD
     stripeTest["Stripe Test account and monthly prices · core/src/web/admin/billing.rs"]
     dnsRecords["Platform DNS records · core/src/web/admin/domains.rs"]
     accountApi["Apex signup, role checks and sign-in · core/src/web/accounts.rs"]
+    businessProfile["Member-only profile · core/src/web/business_profile.rs"]
     staticPilot["Published assets · core/src/web/published.rs"]
     webData["Private writable volume · accounts, briefs, notes and published copy"]
     adminSecret["Private read-only bind · Admin sign-in credential"]
@@ -352,6 +353,8 @@ flowchart TD
     webRuntime --> staticPilot
     briefs -->|"Persist accepted briefs"| webData
     adminApi -->|"Read briefs and update operator data"| webData
+    accountApi -->|"Authenticate member"| businessProfile
+    businessProfile -->|"Persist private per-member profile"| webData
     accountApi -->|"Persist invitations and accounts"| webData
     accountApi -->|"Verify operator role"| adminApi
     adminSecret --> adminApi
@@ -455,6 +458,9 @@ function outputs() {
     '.route("/billing", get(billing::status).post(billing::verify))',
     '.route("/domains", get(domains::catalog))', '.route("/domains/{name}/{kind}", get(domains::lookup))']);
   requireSource("core/src/web/admin/domains.rs", ["TokioResolver::builder_tokio()", "resolver.lookup("]);
+  requireSource("core/src/web/accounts.rs", ["mod business_profile;",
+    "get(business_profile::get).post(business_profile::save)"]);
+  requireSource("core/src/web/business_profile.rs", ["member(&site, &headers)?", "business-profile-{}.json"]);
   requireSource(driver, ["gh run download", 'check_public "$sha"', "restore_pending"]);
   return [
     ["map.mmd", renderMap(routers, routeGroups)],
