@@ -4,16 +4,13 @@
 fn main() -> Result<(), String> {
     use std::{env, net::SocketAddr, path::Path};
 
-    const USAGE: &str = "Usage: hosting-read-staging LOOPBACK_ADDRESS TEST_TLS_NAME CA_PEM PROOF_JSON";
+    const USAGE: &str =
+        "Usage: hosting-read-staging LOOPBACK_ADDRESS TEST_TLS_NAME CA_PEM PROOF_JSON";
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [address, tls_name, ca, proof] = args.as_slice() else {
         return Err(USAGE.into());
     };
-    let address: SocketAddr = address
-        .to_str()
-        .ok_or(USAGE)?
-        .parse()
-        .map_err(|_| USAGE)?;
+    let address: SocketAddr = address.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
     let receipt = cloudroom::hosting_provider::staging::probe_fixture(
         address,
         tls_name.to_str().ok_or(USAGE)?,

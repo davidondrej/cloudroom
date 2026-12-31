@@ -1,8 +1,8 @@
 //! Explicitly isolated Hestia HTTPS transport; never constructed by production APIs.
 
 use super::{
-    DomainRead, HESTIA_SOURCE_PIN, HestiaReadTransport, MAX_PROVIDER_RESPONSE_BYTES, NativeReadResponse,
-    ProviderEvidence, ReadError, TransportFailure, read_native,
+    DomainRead, HESTIA_SOURCE_PIN, HestiaReadTransport, MAX_PROVIDER_RESPONSE_BYTES,
+    NativeReadResponse, ProviderEvidence, ReadError, TransportFailure, read_native,
 };
 use reqwest::{Certificate, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -59,9 +59,7 @@ fn panel_user(name: &str) -> bool {
 }
 
 fn key_part(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 512
-        && value.bytes().all(|b| b.is_ascii_graphic())
+    !value.is_empty() && value.len() <= 512 && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 fn fixture_name(value: &str) -> bool {
@@ -146,7 +144,8 @@ impl StagingTransport {
             .await
             .map_err(|_| TransportFailure)?;
         let http_status = response.status().as_u16();
-        let mut values = response.headers().get_all("Hestia-Exit-Code").iter();
+        let exit_headers = response.headers().get_all("Hestia-Exit-Code");
+        let mut values = exit_headers.iter();
         let hestia_exit_code = values.next().and_then(|value| value.to_str().ok());
         let hestia_exit_code = if values.next().is_none() {
             hestia_exit_code.map(str::to_owned)
@@ -361,24 +360,70 @@ mod tests {
             )
         .unwrap();
             certs.openssl(&[
-                "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt",
-                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj",
-                "/CN=Disposable Hestia CA", "-addext", "basicConstraints=critical,CA:TRUE",
-                "-keyout", "ca.key", "-out", "ca.pem",
+                "req",
+                "-x509",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=Disposable Hestia CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
             ]);
             certs.openssl(&[
-                "req", "-new", "-newkey", "ec", "-pkeyopt",
-                "ec_paramgen_curve:prime256v1", "-nodes", "-subj",
-                "/CN=hestia.local.test", "-keyout", "leaf.key", "-out", "leaf.csr",
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=hestia.local.test",
+                "-keyout",
+                "leaf.key",
+                "-out",
+                "leaf.csr",
             ]);
             certs.openssl(&[
-                "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                "-set_serial", "1", "-days", "1", "-extfile", "leaf.ext", "-outform", "DER",
-                "-out", "leaf.der",
+                "x509",
+                "-req",
+                "-in",
+                "leaf.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-set_serial",
+                "1",
+                "-days",
+                "1",
+                "-extfile",
+                "leaf.ext",
+                "-outform",
+                "DER",
+                "-out",
+                "leaf.der",
             ]);
             certs.openssl(&[
-                "pkcs8", "-topk8", "-nocrypt", "-in", "leaf.key", "-outform", "DER",
-                "-out", "leaf-key.der",
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                "leaf.key",
+                "-outform",
+                "DER",
+                "-out",
+                "leaf-key.der",
             ]);
             certs
         }
@@ -389,7 +434,10 @@ mod tests {
                 .current_dir(&self.0)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "fixture certificate generation failed");
+            assert!(
+                output.status.success(),
+                "fixture certificate generation failed"
+            );
         }
 
         fn acceptor(&self) -> TlsAcceptor {
@@ -418,12 +466,7 @@ mod tests {
         }
     }
 
-    async fn serve(
-        listener: TcpListener,
-        acceptor: TlsAcceptor,
-        answer: String,
-        valid_tls: bool,
-    ) {
+    async fn serve(listener: TcpListener, acceptor: TlsAcceptor, answer: String, valid_tls: bool) {
         let (tcp, _) = listener.accept().await.unwrap();
         let handshake = acceptor.accept(tcp).await;
         if !valid_tls {
@@ -514,8 +557,16 @@ mod tests {
         assert!(!receipt.to_string().contains("private"));
         for answer in [
             http_answer("200 OK", "Hestia-Exit-Code: 10\r\n", body),
-            http_answer("200 OK", "Hestia-Exit-Code: 0\r\nHestia-Exit-Code: 0\r\n", body),
-            http_answer("302 Found", "Location: https://other.test/\r\nHestia-Exit-Code: 0\r\n", body),
+            http_answer(
+                "200 OK",
+                "Hestia-Exit-Code: 0\r\nHestia-Exit-Code: 0\r\n",
+                body,
+            ),
+            http_answer(
+                "302 Found",
+                "Location: https://other.test/\r\nHestia-Exit-Code: 0\r\n",
+                body,
+            ),
         ] {
             assert_eq!(
                 exchange(&certs, &ca, answer, true).await.err(),
@@ -529,7 +580,9 @@ mod tests {
         let certs = Certs::new();
         let wrong = Certs::new();
         assert_eq!(
-            exchange(&certs, &wrong.ca(), String::new(), false).await.err(),
+            exchange(&certs, &wrong.ca(), String::new(), false)
+                .await
+                .err(),
             Some(ReadError::ProviderTransportFailed)
         );
         let transport = StagingTransport::new(
@@ -539,14 +592,22 @@ mod tests {
             &certs.ca(),
         )
         .unwrap();
-        assert!(transport.read_domain(DomainRead {
-            user: "fixture-b",
-            hostname: "fixture.test",
-        }).is_err());
-        assert!(transport.read_domain(DomainRead {
-            user: "fixture-a",
-            hostname: "sibling.test",
-        }).is_err());
+        assert!(
+            transport
+                .read_domain(DomainRead {
+                    user: "fixture-b",
+                    hostname: "fixture.test",
+                })
+                .is_err()
+        );
+        assert!(
+            transport
+                .read_domain(DomainRead {
+                    user: "fixture-a",
+                    hostname: "sibling.test",
+                })
+                .is_err()
+        );
         let mut root = proof();
         root.native_owner = root.native_root_user.clone();
         assert!(!root.valid());
