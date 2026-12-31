@@ -562,7 +562,7 @@ describe("git semver tag resolution", () => {
                   engine: "bbPluginSdk",
                   required: ">=99.0.0",
                   actual: PLUGIN_SDK_VERSION,
-                  message: "requires Cloudroom plugin SDK >=99.0.0",
+                  message: "requires plugin SDK >=99.0.0",
                 },
               ],
             }
@@ -603,7 +603,7 @@ describe("git semver tag resolution", () => {
               engine: "bbPluginSdk",
               required: ">=99.0.0",
               actual: PLUGIN_SDK_VERSION,
-              message: "requires Cloudroom plugin SDK >=99.0.0",
+              message: "requires plugin SDK >=99.0.0",
             },
           ],
         }),

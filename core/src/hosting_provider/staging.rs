@@ -309,7 +309,7 @@ pub fn probe_fixture(
 mod tests {
     use super::*;
     use std::{
-        os::unix::fs::DirBuilderExt,
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
         path::PathBuf,
         process::Command,
         sync::{
@@ -535,6 +535,75 @@ mod tests {
             "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
         )
+    }
+
+    #[test]
+    fn private_proof_rejects_unsafe_paths_and_permissions() {
+        let certs = Certs::new();
+        let path = certs.0.join("proof.json");
+        let sample = serde_json::json!({
+            "sourceRevision": HESTIA_SOURCE_PIN,
+            "nativeOwner": "fixture-a",
+            "nativeRootUser": "admin",
+            "nativeCommands": [COMMAND],
+            "accessKey": "fictional-access",
+            "secretKey": "fictional-secret",
+            "hostname": "fixture.test"
+        });
+        fs::write(&path, sample.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_proof(&path).is_ok_and(|proof| proof.valid()));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_proof(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&certs.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_proof(&path).is_err());
+        fs::set_permissions(&certs.0, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let alias = certs.0.join("alias.json");
+        symlink(&path, &alias).unwrap();
+        assert!(read_proof(&alias).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_proof(&path).is_err());
+        assert!(read_proof(&alias).is_err());
+        fs::remove_file(&alias).unwrap();
+
+        let git = certs.0.join(".git");
+        fs::create_dir(&git).unwrap();
+        assert!(read_proof(&path).is_err());
+        fs::remove_dir(&git).unwrap();
+        fs::write(&path, vec![b'x'; MAX_PROOF_BYTES as usize + 1]).unwrap();
+        assert!(read_proof(&path).is_err());
+        fs::write(&path, b"{ malformed").unwrap();
+        assert!(read_proof(&path).is_err());
+    }
+
+    #[test]
+    fn fixture_transport_rejects_non_loopback_and_real_customer_names() {
+        let certs = Certs::new();
+        for (address, name) in [
+            ("192.0.2.1:8083", "hestia.local.test"),
+            ("127.0.0.1:0", "hestia.local.test"),
+            ("127.0.0.1:8083", "bapx.in"),
+            ("127.0.0.1:8083", "hestia.local.test/api/"),
+        ] {
+            let address = address.parse().unwrap();
+            let rejected = StagingTransport::new(proof(), address, name, &certs.ca());
+            assert!(rejected.is_err());
+        }
+        let mut real_site = proof();
+        real_site.hostname = "customer.app.bapx.in".into();
+        assert!(
+            StagingTransport::new(
+                real_site,
+                "127.0.0.1:8083".parse().unwrap(),
+                "hestia.local.test",
+                &certs.ca(),
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

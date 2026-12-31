@@ -18,7 +18,7 @@
 .download-platform-links a { display: inline-block; min-height: 2.75rem; align-content: center; padding: .35rem .65rem; color: #e0c6ff; font-size: .82rem; }
 .download-platform-links a:hover { color: #fff; }
 .download-card:target { outline: 2px solid #d7b4ff; outline-offset: 3px; }
-.download-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }
+.download-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; }
 .download-card {
   min-width: 0; scroll-margin-top: 5rem; padding: clamp(.95rem, 2vw, 1.45rem); border: 1px solid var(--line); border-radius: .75rem;
   background: linear-gradient(145deg, #1e1727, #121019 70%);

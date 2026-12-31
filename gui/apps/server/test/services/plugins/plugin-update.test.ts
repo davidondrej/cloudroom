@@ -606,7 +606,7 @@ describe("plugin update service and routes", () => {
           outcome: "incompatible",
           blocked: {
             version: incompatibleCommit,
-            reasons: [expect.stringContaining("requires Cloudroom plugin SDK >=99.0.0")],
+            reasons: [expect.stringContaining("requires plugin SDK >=99.0.0")],
           },
         },
       ],

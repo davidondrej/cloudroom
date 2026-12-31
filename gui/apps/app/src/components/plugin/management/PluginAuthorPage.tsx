@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Link, useLocation, useSearchParams } from "react-router";
+import { Link } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   ResourceCollectionViewport,
@@ -12,17 +12,14 @@ import {
   usePluginCatalogSearch,
 } from "@/hooks/queries/plugin-catalog-queries";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
-import {
-  SETTINGS_PLUGINS_ROUTE_PATH,
-  getPluginsRoutePath,
-  isSettingsPluginsRoutePath,
-} from "@/lib/route-paths";
+import { getPluginsRoutePath } from "@/lib/route-paths";
 import type { AddPluginInitial } from "./AddPluginDialog";
 import {
   PLUGINS_LIST_BAND_CLASSES,
   PLUGINS_LIST_SCROLL_CONTENT_CLASS,
   PluginRowGroups,
-  useCatalogSearchMatches,
+  usePluginSearchQuery,
+  type OpenPlugin,
 } from "./BrowsePluginsTab";
 import { PluginAuthorAvatar } from "./PluginAuthorAvatar";
 import {
@@ -67,18 +64,15 @@ function authorForEntries(
 
 export function PluginAuthorPage({
   authorKey,
-  selectedPluginId,
   onInstall,
   onOpenPlugin,
 }: {
   authorKey: string;
-  selectedPluginId: string | null;
   onInstall: (initial: AddPluginInitial) => void;
-  onOpenPlugin: (pluginId: string, trigger: HTMLButtonElement) => void;
+  onOpenPlugin: OpenPlugin;
 }) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const inSettings = isSettingsPluginsRoutePath(useLocation().pathname);
-  const query = searchParams.get("query") ?? "";
+  const { searchParams, inputQuery, deferredQuery, onQueryChange, flushQuery } =
+    usePluginSearchQuery();
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
   const entries = useMemo(
@@ -90,30 +84,25 @@ export function PluginAuthorPage({
     [authorKey, catalogQuery.data?.entries],
   );
   const author = useMemo(() => authorForEntries(entries), [entries]);
-  const catalogMatches = useCatalogSearchMatches(query);
-  const groups = useMemo(
+  const rows = useMemo(
     () =>
-      groupPluginRows(
-        filterPluginRows(
-          pluginListRows(entries, listQuery.data?.plugins ?? []).filter(
-            (row) => row.entry !== null,
-          ),
-          "all",
-          query,
-          catalogMatches,
-        ),
+      pluginListRows(entries, listQuery.data?.plugins ?? []).filter(
+        (row) => row.entry !== null,
       ),
-    [catalogMatches, entries, listQuery.data?.plugins, query],
+    [entries, listQuery.data?.plugins],
+  );
+  const groups = useMemo(
+    () => groupPluginRows(filterPluginRows(rows, "all", deferredQuery)),
+    [deferredQuery, rows],
   );
   const browseParams = new URLSearchParams(searchParams);
   browseParams.delete("author");
+  if (inputQuery === "") browseParams.delete("query");
+  else browseParams.set("query", inputQuery);
   const browseSearch = browseParams.toString();
 
-  const setQuery = (value: string) => {
-    const next = new URLSearchParams(searchParams);
-    if (value === "") next.delete("query");
-    else next.set("query", value);
-    setSearchParams(next, { replace: true });
+  const handleOpenPlugin: OpenPlugin = (pluginId, trigger, marketplace) => {
+    onOpenPlugin(pluginId, trigger, marketplace, flushQuery());
   };
 
   return (
@@ -124,18 +113,14 @@ export function PluginAuthorPage({
       <div className={cn("space-y-6 pb-8", PLUGINS_LIST_BAND_CLASSES)}>
         <div className="space-y-2">
           <Link
-            to={
-              inSettings
-                ? SETTINGS_PLUGINS_ROUTE_PATH
-                : {
-                    pathname: getPluginsRoutePath(),
-                    search: browseSearch === "" ? "" : `?${browseSearch}`,
-                  }
-            }
+            to={{
+              pathname: getPluginsRoutePath(),
+              search: browseSearch === "" ? "" : `?${browseSearch}`,
+            }}
             className="-ml-1 inline-flex items-center gap-1 rounded-sm px-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <Icon name="ChevronLeft" className="size-3" aria-hidden />
-            {inSettings ? "Plugins" : "Browse plugins"}
+            Browse plugins
           </Link>
           {author === null ? null : (
             <div className="flex items-center gap-3">
@@ -182,9 +167,10 @@ export function PluginAuthorPage({
         ) : (
           <section className="space-y-6">
             <ResourceToolbar
-              searchValue={query}
+              searchValue={inputQuery}
               searchPlaceholder="Search plugins"
-              onSearchChange={setQuery}
+              onSearchChange={onQueryChange}
+              onSearchBlur={flushQuery}
             />
             {catalogQuery.isError ? (
               <p className="text-xs text-warning-text" role="status">
@@ -199,9 +185,9 @@ export function PluginAuthorPage({
             ) : (
               <PluginRowGroups
                 groups={groups}
-                selectedPluginId={selectedPluginId}
+                resetKey={`${authorKey}:${deferredQuery}`}
                 onInstall={onInstall}
-                onOpenPlugin={onOpenPlugin}
+                onOpenPlugin={handleOpenPlugin}
               />
             )}
           </section>
