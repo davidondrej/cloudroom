@@ -284,6 +284,9 @@ async fn loopback_reconciles_current_test_subscription_instead_of_event_order() 
     canceled.subscription["status"] = json!("canceled");
     let mut unknown = paid();
     unknown.subscription["items"]["data"][0]["price"]["id"] = json!("price_unknown");
+    // Keep invoice pricing aligned: deny unknown catalog ID, not a line mismatch.
+    unknown.subscription["latest_invoice"]["lines"]["data"][0]["pricing"]["price_details"]["price"] =
+        json!("price_unknown");
     // Keep the invoice line and subscription period aligned: expiry alone denies.
     let expired = paid_for("cus_a", "sub_a", "price_a", NOW - 3600, NOW);
     let mut open = paid();
