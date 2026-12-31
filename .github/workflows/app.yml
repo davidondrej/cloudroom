@@ -63,6 +63,10 @@ jobs:
           packages/plugin-sdk/src/internal/command-guard.test.ts
           packages/scripts/test/run-cli.test.ts
           packages/scripts/test/ci-workflow.test.ts
+      - name: Hosting CLI capability and denial checks
+        run: |
+          pnpm exec turbo run typecheck --filter=bb-plugin-hosting --concurrency=2
+          pnpm --filter bb-plugin-hosting run test
       - name: Session file route checks
         run: pnpm exec vitest run --maxWorkers=2 apps/server/test/public/public-thread-data.test.ts -t 'thread storage|stale scoped session'
       - name: Workspace Automations navigation checks

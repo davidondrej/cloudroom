@@ -3,6 +3,8 @@
 See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified web deployment timeline and current public availability.
 
 ## Unreleased
+- Add a first-party Hosting plugin for read-only CLI capability discovery. Managed site reads remain blocked until authoritative tenant authorization and the hosting adapter are verified.
+
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
 
 - Add an operator-only Stripe Test account and INR price check inside the shared Admin window. Checkout and payment collection stay disabled.

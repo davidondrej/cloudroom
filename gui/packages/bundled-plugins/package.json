@@ -21,6 +21,7 @@
     "bb-plugin-environment-project-checkout": "workspace:*",
     "bb-plugin-drafts": "workspace:*",
     "bb-plugin-github": "workspace:*",
+    "bb-plugin-hosting": "workspace:*",
     "bb-plugin-inline-vis": "workspace:*",
     "bb-plugin-internet-watch": "workspace:*",
     "bb-plugin-keep-awake": "workspace:*",

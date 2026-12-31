@@ -108,6 +108,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     defaultEnabled: false,
   },
   // RepoSync (docs/scopes/repo-sync.md): off until the user turns it on.
+  // Installed for discovery only; managed operations fail closed until the
+  // authoritative hosting adapter can validate a tenant grant.
+  {
+    name: "hosting",
+    pluginId: "hosting",
+    defaultEnabled: true,
+  },
   {
     name: "repo-sync",
     pluginId: "repo-sync",
