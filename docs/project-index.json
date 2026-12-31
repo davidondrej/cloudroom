@@ -160,6 +160,7 @@
       "core/src/git.rs",
       "core/src/gpu/mod.rs",
       "core/src/helper/mod.rs",
+      "core/src/hosting_provider.rs",
       "core/src/lib.rs",
       "core/src/mac/mod.rs",
       "core/src/main.rs",
