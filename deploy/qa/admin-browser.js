@@ -99,15 +99,41 @@ await page.getByRole("link", { name: "Sign in", exact: true }).click();
 await expectUrl(apex + "/sign-in/");
 
 assert.equal(await page.getByRole("button", { name: "Admin", exact: true }).count(), 0);
-for (const route of ["session", "inquiries", "mediahub", "websites"]) await api("/api/admin/" + route, 401);
+for (const route of ["session", "inquiries", "mediahub", "websites", "billing"]) await api("/api/admin/" + route, 401);
+await api("/api/admin/billing", 401, {});
 await api("/api/auth/account-overview", 401);
+await api("/api/auth/business-profile", 401);
 await signIn(operator, operatorPassword);
 await expectUrl(apex + "/account/");
 await text("#account-identifier", operator);
+await api("/api/auth/business-profile", 403);
 await page.getByRole("button", { name: "Admin", exact: true }).click();
 await page.getByRole("heading", { name: "Project inquiries", exact: true }).waitFor({ state: "visible" });
 assert.equal(await page.evaluate(() => location.href), apex + "/account/");
 await api("/api/admin/session", 200);
+await page.locator("#nav-billing").click();
+if (process.env.BAPX_ADMIN_QA_OFFLINE_BILLING === "1") {
+  const state = await api("/api/admin/billing", 200);
+  assert.ok(["unchecked", "failed"].includes(state.test));
+  if (state.test === "unchecked") {
+    await text("#billing-test", "Test configuration loaded. Verification pending.");
+    await page.locator("#verify-billing").click();
+    await page.waitForFunction(() => document.querySelector("#billing-test").textContent.startsWith("Verification failed."), undefined, { timeout: 16000 });
+    await api("/api/admin/billing", 429, {});
+  }
+  await text("#billing-test", "Verification failed. Check account access and price settings.");
+  const failed = await api("/api/admin/billing", 200);
+  assert.ok(Number.isInteger(failed.lastCheck));
+  assert.deepEqual(failed, { test: "failed", live: false, checkout: false, lastCheck: failed.lastCheck });
+} else {
+  await text("#billing-test", "Test credentials have not been configured.");
+  assert.ok(await page.evaluate(() => document.querySelector("#verify-billing").disabled));
+  assert.deepEqual(await api("/api/admin/billing", 200), { test: "missing", live: false, checkout: false, lastCheck: null });
+  await api("/api/admin/billing", 409, {});
+}
+assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+await page.locator("#reload-billing").click();
+await page.locator("#billing-settings").waitFor({ state: "visible" });
 await page.getByRole("button", { name: "Websites", exact: true }).click();
 await text("#website-revision", "No release published");
 const publishedSiteLink = page.locator("#open-published-site");
@@ -173,13 +199,60 @@ await page.locator("#confirm-password").fill(memberPassword);
 await page.getByRole("button", { name: "Create account", exact: true }).click();
 await expectUrl(apex + "/account/");
 await text("#account-identifier", member);
+await text("#profile-heading", "Set up your business profile");
+const profile = await api("/api/auth/business-profile", 200);
+assert.equal(profile.profile, null);
+const organizationName = "Synthetic Studio " + runId;
+const businessDetails = "Design and print for local shops.";
+await page.locator("#organization-name").fill(organizationName);
+await page.locator("#business-details").fill(businessDetails);
+await page.evaluate(() => {
+  const original = window.fetch;
+  window.fetch = async (...args) => {
+    const result = await original(...args);
+    if (args[0] === "/api/auth/business-profile" && args[1]?.method === "POST") {
+      window.fetch = original;
+      await new Promise(resolve => { window.finishPendingSave = resolve; });
+    }
+    return result;
+  };
+});
+await page.getByRole("button", { name: "Save business profile" }).click();
+assert.ok(await page.waitForFunction(() => typeof window.finishPendingSave === "function"));
+assert.ok(await page.evaluate(() => document.querySelector("#organization-name").disabled && document.querySelector("#business-details").disabled));
+await page.evaluate(() => window.finishPendingSave());
+await text("#profile-status", "Business profile saved.");
+assert.ok(await page.evaluate(() => !document.querySelector("#organization-name").disabled && !document.querySelector("#business-details").disabled));
+const savedProfile = await api("/api/auth/business-profile", 200);
+assert.deepEqual(savedProfile.profile, { organizationName, businessDetails });
+assert.equal(savedProfile.revision, 1);
+await api("/api/auth/business-profile", 409, { accountId: profile.accountId, expectedRevision: null, organizationName, businessDetails: "Stale edit" });
+const duplicate = await api("/api/auth/business-profile", 200, { accountId: profile.accountId, expectedRevision: null, organizationName, businessDetails });
+assert.equal(duplicate.state, "unchanged");
+assert.equal(duplicate.revision, savedProfile.revision);
+await api("/api/auth/business-profile", 409, { accountId: "different-account", organizationName, businessDetails });
+for (const fields of [
+  { organizationName: " " },
+  { businessDetails: "" },
+  { organizationName: "x".repeat(101) },
+  { businessDetails: "x".repeat(241) },
+  { organizationName: "Broken\nname" },
+  { businessDetails: "bad\0control" },
+]) {
+  await api("/api/auth/business-profile", 400, {
+    accountId: profile.accountId, organizationName, businessDetails, ...fields,
+  });
+}
+await api("/api/auth/business-profile", 422, { accountId: profile.accountId, organizationName, businessDetails, role: "operator" });
+assert.deepEqual((await api("/api/auth/business-profile", 200)).profile, { organizationName, businessDetails });
 assert.equal(await page.getByRole("button", { name: "Admin", exact: true }).count(), 0);
 assert.equal(await page.locator("#admin-workspace").isVisible(), false);
 assert.equal((await api("/api/auth/session", 200)).role, "member");
 assert.ok(await page.locator("header nav[aria-label='Account navigation'] #show-account").isVisible());
 assert.ok(await page.locator("header nav a[href='https://docs.bapx.in/#guide-search']").isVisible());
 
-for (const route of ["session", "inquiries", "mediahub", "websites"]) await api("/api/admin/" + route, 403);
+for (const route of ["session", "inquiries", "mediahub", "websites", "billing"]) await api("/api/admin/" + route, 403);
+await api("/api/admin/billing", 403, {});
 await api("/api/auth/account-overview", 403);
 await api("/api/admin/inquiries/" + record.id, 403, { updatedAt: record.updatedAt, status: "closed", notes: "denied" });
 await api("/api/admin/mediahub", 403, { headline: "denied", briefIntro: "denied", updatedAt: null });
@@ -201,6 +274,51 @@ assert.ok(await page.locator("header nav[aria-label='Account navigation'] #show-
 assert.ok(await page.locator("header nav a[href='https://docs.bapx.in/#guide-search']").isVisible());
 
 assert.equal(await page.getByRole("button", { name: "Admin", exact: true }).count(), 0);
+
+await text("#profile-heading", "Your business profile");
+assert.equal(await page.locator("#organization-name").inputValue(), organizationName);
+assert.equal(await page.locator("#business-details").inputValue(), businessDetails);
+await page.locator("#business-details").fill("Design, print and signage.");
+await page.getByRole("button", { name: "Save business profile" }).click();
+await text("#profile-status", "Business profile saved.");
+assert.equal((await api("/api/auth/business-profile", 200)).profile.businessDetails, "Design, print and signage.");
+
+// Supplementary characters count as Unicode scalars, not UTF-16 code units.
+await page.locator("#organization-name").fill("😀".repeat(100));
+await page.locator("#business-details").fill("🪷".repeat(240));
+assert.equal(await page.locator("#organization-name").inputValue(), "😀".repeat(100));
+assert.equal(await page.locator("#business-details").inputValue(), "🪷".repeat(240));
+assert.ok(await page.evaluate(() => document.querySelector("#business-profile-form").checkValidity()));
+await page.locator("#business-details").fill("🪷".repeat(241));
+assert.equal(await page.evaluate(() => document.querySelector("#business-profile-form").checkValidity()), false);
+await page.locator("#organization-name").fill(organizationName);
+await page.locator("#business-details").fill("Design, print and signage.");
+
+// After a genuine unchanged save, fail the subsequent session verification.
+// The previously displayed profile must be scrubbed until a successful retry.
+await page.evaluate(() => {
+  const original = window.fetch.bind(window);
+  let afterSave = false;
+  window.fetch = async (...args) => {
+    if (afterSave && args[0] === "/api/auth/session") {
+      window.fetch = original;
+      return new Response(JSON.stringify({ message: "Session unavailable." }), { status: 503 });
+    }
+    const response = await original(...args);
+    if (args[0] === "/api/auth/business-profile" && args[1]?.method === "POST") afterSave = true;
+    return response;
+  };
+});
+await page.getByRole("button", { name: "Save business profile" }).click();
+await text("#profile-status", "Could not reach bapX. Try again.");
+assert.equal(await page.locator("#business-profile-form").isVisible(), false);
+assert.equal(await page.locator("#organization-name").inputValue(), "");
+assert.equal(await page.locator("#business-details").inputValue(), "");
+await page.getByRole("button", { name: "Retry loading profile" }).click();
+await page.locator("#organization-name").waitFor({ state: "visible" });
+assert.equal(await page.locator("#organization-name").inputValue(), organizationName);
+assert.equal(await page.locator("#business-details").inputValue(), "Design, print and signage.");
+
 
 await cdp("Network.enable");
 await cdp("Network.setCacheDisabled", { cacheDisabled: true });
@@ -267,6 +385,33 @@ await domainResult.click();
 await expectUrl(docs + "/cloud-hosting/#connect-a-custom-domain");
 assert.ok(await page.getByRole("heading", { name: "Connect a custom domain" }).isVisible());
 assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+
+// Hold an actual authenticated GET after the server responds, then sign out
+// before the page receives it. The stale response must never fill the form.
+await open(apex + "/healthz");
+const intercept = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    const response = await originalFetch(...args);
+    if (args[0] === "/api/auth/business-profile" && !args[1]?.method) {
+      await new Promise(resolve => { window.resumeProfileRead = resolve; });
+    }
+    return response;
+  };
+` });
+await page.goto(apex + "/account/");
+assert.ok(await page.waitForFunction(() => typeof window.resumeProfileRead === "function"));
+assert.equal(await page.locator("#organization-name").inputValue(), "");
+const signedOut = await page.evaluate(async () => {
+  const response = await fetch("/api/auth/sign-out", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  });
+  window.resumeProfileRead();
+  return response.status;
+});
+assert.equal(signedOut, 204);
+await expectUrl(apex + "/sign-in/");
+await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: intercept.identifier });
 
 await taskSpaces.useOrCreate("Admin staging operator");
 await open(apex + "/account/");

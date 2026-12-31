@@ -6,6 +6,7 @@ import {
 
 const RESERVED_PUBLISHER_LABELS: ReadonlySet<string> = new Set([
   BUILTIN_PUBLISHER_LABEL,
+  "Cloudroom Official",
   "BB Official",
   "BB Community",
   "BB Marketplace",

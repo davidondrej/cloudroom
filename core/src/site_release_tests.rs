@@ -104,6 +104,133 @@ fn publishes_complete_revisions_and_reads_only_the_bound_host() {
 }
 
 #[test]
+fn static_release_rejects_php_family_at_staging_and_promotion() {
+    let fixture = Fixture::new();
+    let selected = fixture.publish().unwrap();
+    let old = fixture.store.published.join("pilot/current");
+    let legacy_snapshot = fixture._root.0.join("legacy-snapshot");
+    fs::create_dir(&legacy_snapshot).unwrap();
+    fs::write(legacy_snapshot.join("index.html"), "unsafe candidate").unwrap();
+    let payload = "<?php echo 'synthetic-only';";
+
+    for filename in [
+        "index.php",
+        "admin.PHP",
+        "legacy.pHp8",
+        "legacy.php82",
+        "sample.phtml",
+        "sample.PHT",
+        "sample.phtm",
+        "archive.PHAR",
+        "source.phps",
+    ] {
+        let workspace_file = fixture.source.join("assets").join(filename);
+        fs::write(&workspace_file, payload).unwrap();
+        let staged = fixture._root.0.join("blocked-stage");
+        assert_eq!(
+            stage(&fixture.users, &staged, &GRANT).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!staged.exists(), "{filename} left a partial stage");
+        fs::remove_file(workspace_file).unwrap();
+
+        let snapshot_file = legacy_snapshot.join(filename);
+        fs::write(&snapshot_file, payload).unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .publish(&legacy_snapshot, &GRANT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_file(snapshot_file).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), format!("{selected}\n"));
+        assert_eq!(fixture.text("/").unwrap(), "first revision");
+        assert_eq!(
+            fixture.text(&format!("/{filename}")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    // Previously approved revision remains immutable even when a candidate
+    // is invalid. No rejected revision should have been added.
+    assert_eq!(
+        fs::read_dir(fixture.store.published.join("pilot/revisions"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn static_release_keeps_deliberately_static_examples_and_downloads() {
+    let fixture = Fixture::new();
+    for filename in [
+        "example.php.txt",
+        "guide.zip",
+        "data.blob",
+        "styles.css",
+        "bundle.js",
+        "bundle.js.map",
+        "module.wasm",
+        "README",
+    ] {
+        fs::write(fixture.source.join("assets").join(filename), filename).unwrap();
+    }
+    fixture.publish().unwrap();
+    for filename in [
+        "example.php.txt",
+        "guide.zip",
+        "data.blob",
+        "styles.css",
+        "bundle.js",
+        "bundle.js.map",
+        "module.wasm",
+        "README",
+    ] {
+        assert_eq!(
+            fixture.text(&format!("/assets/{filename}")).unwrap(),
+            filename
+        );
+    }
+}
+
+#[test]
+fn legacy_publication_refuses_reserved_site_without_affecting_sibling() {
+    let fixture = Fixture::new();
+    let first = fixture.publish().unwrap();
+    let sibling = SiteGrant {
+        slug: "sibling",
+        ..GRANT
+    };
+    let sibling_first = fixture.publish_grant(&sibling).unwrap();
+    let site = fixture.store.published.join("pilot");
+    // A protected recovery record (even an unreadable or unknown version)
+    // must fence ordinary publication rather than be silently ignored.
+    let reservation = site.join(".managed-release-intent");
+    let mut intent = create_file(&reservation, 0o600).unwrap();
+    intent
+        .write_all(b"unknown managed release reservation")
+        .unwrap();
+    intent.sync_all().unwrap();
+    sync_directory(&site).unwrap();
+
+    fs::write(fixture.source.join("index.html"), "new candidate").unwrap();
+    assert!(
+        fixture.publish().is_err(),
+        "legacy publication advanced while a managed release reservation existed"
+    );
+    assert_eq!(fixture.store.confirmed_revision(&GRANT).unwrap(), first);
+    assert_eq!(fixture.text("/").unwrap(), "first revision");
+    let sibling_current = fixture.store.confirmed_revision(&sibling).unwrap();
+    assert_eq!(sibling_current, sibling_first);
+    assert_ne!(fixture.publish_grant(&sibling).unwrap(), sibling_first);
+    let retained = fs::read(&reservation).unwrap();
+    assert_eq!(retained, b"unknown managed release reservation");
+}
+
+#[test]
 fn assigned_slug_cannot_be_taken_by_another_project() {
     let fixture = Fixture::new();
     fixture.publish().unwrap();

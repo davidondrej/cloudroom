@@ -15,6 +15,13 @@ const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RELEASE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_DEPTH: usize = 12;
+const SITE_WRITER_LOCK: &str = ".site-release-lock";
+const MANAGED_INTENT: &str = ".managed-release-intent";
+
+// Internal transaction primitives have no production authorization issuer or
+// native switch adapter. A reviewed future managed writer must supply both.
+#[allow(dead_code)]
+mod managed;
 const USAGE: &str = "Usage: cloudroom publish-site stage USERS_ROOT SNAPSHOT SLUG ACCOUNT BUSINESS PROJECT\n       cloudroom publish-site release SNAPSHOT RELEASE_ROOT SLUG ACCOUNT BUSINESS PROJECT\n       cloudroom publish-site status RELEASE_ROOT SLUG ACCOUNT BUSINESS PROJECT";
 
 /// Taken from the operator's authorization mapping, never from an HTTP request.
@@ -60,6 +67,22 @@ fn component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Static releases never execute PHP. Do not publish known PHP-family source
+/// as an ordinary downloadable asset merely because it has no registered MIME
+/// type. Explicit documentation such as example.php.txt remains a static file.
+fn php_runtime_source(name: &str) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "php" | "phtml" | "pht" | "phtm" | "phar" | "phps"
+    ) || extension.strip_prefix("php").is_some_and(|version| {
+        !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn revision_id(value: &str) -> bool {
@@ -142,6 +165,93 @@ impl Drop for Temporary {
             let _ = fs::remove_dir_all(&self.0);
         } else {
             let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// All current SiteStore writers acquire the same persistent per-site lock.
+/// A first site creates the lock inside its hidden staging directory before
+/// the atomic rename, so the winning directory carries the same lock inode.
+struct LockedSite {
+    directory: File,
+    lock: File,
+}
+
+impl LockedSite {
+    fn acquire(directory: File) -> io::Result<Self> {
+        let metadata = directory.metadata()?;
+        // SAFETY: geteuid has no arguments and does not modify process state.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let path = ref_path(&directory).join(SITE_WRITER_LOCK);
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let before = lock.metadata()?;
+        if !before.is_file()
+            || before.uid() != uid
+            || before.mode() & 0o077 != 0
+            || before.nlink() != 1
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        lock.lock()?;
+        // Reject a replaced or linked lock after waiting. Never publish with
+        // a best-effort or missing lock, and never remove the persistent file.
+        if file_stamp(&fs::symlink_metadata(&path)?) != file_stamp(&before)
+            || file_stamp(&lock.metadata()?) != file_stamp(&before)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        lock.sync_all()?;
+        sync_directory(&ref_path(&directory))?;
+        Ok(Self { directory, lock })
+    }
+
+    fn path(&self) -> PathBuf {
+        ref_path(&self.directory)
+    }
+
+    // A cooperating writer never unlinks the lock. Detect replaced or
+    // permission-changed lock files before any further durable state change.
+    fn ensure_current(&self) -> io::Result<()> {
+        let locked = self.lock.metadata()?;
+        let current = fs::symlink_metadata(self.path().join(SITE_WRITER_LOCK))?;
+        if !current.is_file()
+            || locked.nlink() != 1
+            || locked.mode() & 0o077 != 0
+            || current.uid() != self.directory.metadata()?.uid()
+            || file_stamp(&current) != file_stamp(&locked)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+
+    fn ensure_named(&self, site: &Path) -> io::Result<()> {
+        let named = open_reference(site)?.metadata()?;
+        let locked = self.directory.metadata()?;
+        if !named.is_dir() || named.dev() != locked.dev() || named.ino() != locked.ino() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.ensure_current()
+    }
+
+    fn require_unreserved(&self) -> io::Result<()> {
+        match fs::symlink_metadata(self.path().join(MANAGED_INTENT)) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Website publication has a pending managed release",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }
@@ -298,6 +408,9 @@ fn copy_build(source: &File, target: &Path, depth: usize, budget: &mut Budget) -
         if !before.is_file() || before.nlink() != 1 {
             return Err(invalid("Site can contain only regular, unlinked files"));
         }
+        if php_runtime_source(name) {
+            return Err(invalid("PHP source requires a dynamic hosting target"));
+        }
         let remaining = MAX_RELEASE_BYTES - budget.bytes;
         let limit = remaining.min(MAX_FILE_BYTES);
         if before.len() > limit {
@@ -369,10 +482,12 @@ impl SiteStore {
         let first = self.published.join(format!(".site-{}", new_revision()?));
         fs::create_dir(&first)?;
         let first = Temporary(first);
-        let mut owner = create_file(&first.0.join("owner"), 0o600)?;
+        let locked = LockedSite::acquire(open_reference(&first.0)?)?;
+        locked.require_unreserved()?;
+        let mut owner = create_file(&locked.path().join("owner"), 0o600)?;
         owner.write_all(identity.as_bytes())?;
         owner.sync_all()?;
-        let revision = self.write_revision(snapshot, &first.0, &identity)?;
+        let revision = self.write_revision(snapshot, &locked, &identity)?;
         match fs::rename(&first.0, &site) {
             Ok(()) => {
                 sync_directory(&self.published)?;
@@ -391,10 +506,37 @@ impl SiteStore {
         if !directory.metadata()?.is_dir() || Self::owner(&directory)? != identity {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        self.write_revision(snapshot, site, identity)
+        let locked = LockedSite::acquire(directory)?;
+        locked.require_unreserved()?;
+        if Self::owner(&locked.directory)? != identity {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        locked.ensure_named(site)?;
+        let revision = self.write_revision(snapshot, &locked, identity)?;
+        locked.ensure_named(site)?;
+        Ok(revision)
     }
 
-    fn write_revision(&self, snapshot: &Path, site: &Path, identity: &str) -> io::Result<String> {
+    fn write_revision(
+        &self,
+        snapshot: &Path,
+        locked: &LockedSite,
+        identity: &str,
+    ) -> io::Result<String> {
+        locked.ensure_current()?;
+        let revision = self.prepare_revision(snapshot, &locked.path(), identity)?;
+        locked.ensure_current()?;
+        locked.require_unreserved()?;
+        if Self::owner(&locked.directory)? != identity {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.select_revision(locked, &revision)?;
+        Ok(revision)
+    }
+
+    /// Copy an approved immutable revision without changing the reader's
+    /// pointer. The caller owns the persistent site writer lock.
+    fn prepare_revision(&self, snapshot: &Path, site: &Path, identity: &str) -> io::Result<String> {
         let source = open_reference(snapshot)?;
         if !source.metadata()?.is_dir() {
             return Err(invalid("Website snapshot must be a real directory"));
@@ -402,7 +544,16 @@ impl SiteStore {
         separate(&ref_path(&source).canonicalize()?, &self.published)?;
 
         let revisions = site.join("revisions");
-        fs::create_dir_all(&revisions)?;
+        match fs::create_dir(&revisions) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        let directory = open_reference(&revisions)?;
+        if !directory.metadata()?.is_dir() {
+            return Err(invalid("Website revisions must be a real directory"));
+        }
+        let revisions = ref_path(&directory);
         let revision = new_revision()?;
         let staged = new_snapshot(&source, &revisions.join(format!(".build-{revision}")))?;
 
@@ -414,19 +565,49 @@ impl SiteStore {
         sync_directory(&staged.0)?;
         fs::rename(&staged.0, revisions.join(&revision))?;
         sync_directory(&revisions)?;
+        Ok(revision)
+    }
 
-        let pointer = Temporary(site.join(format!(".current-{revision}")));
+    fn select_revision(&self, locked: &LockedSite, revision: &str) -> io::Result<()> {
+        if !revision_id(revision) {
+            return Err(invalid("Invalid website release revision"));
+        }
+        locked.ensure_current()?;
+        let site = locked.path();
+        let revisions = child_directory(&locked.directory, "revisions")?;
+        let entry = child_directory(&revisions, revision)?;
+        let index = child(&entry, "index.html")?;
+        let metadata = index.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES {
+            return Err(missing());
+        }
+        // A prior crash may have left a temporary pointer for this same
+        // prepared revision. Use a fresh hidden name, never delete that state.
+        let pointer = Temporary(site.join(format!(".current-{revision}-{}", new_revision()?)));
         let mut pointer_file = create_file(&pointer.0, 0o644)?;
         writeln!(pointer_file, "{revision}")?;
         pointer_file.sync_all()?;
         fs::rename(&pointer.0, site.join("current"))?;
-        sync_directory(site)?;
-        Ok(revision)
+        sync_directory(&site)?;
+        Ok(())
     }
 
     /// Inspect the local release store for an operator-approved binding.
     /// This neither checks public routing nor contacts the site's HTTPS origin.
     pub fn active_revision(&self, grant: &SiteGrant<'_>) -> io::Result<Option<String>> {
+        self.scoped_revision(grant)
+            .map(|result| result.map(|(revision, _)| revision))
+    }
+
+    /// Connectors can report only a release with its own matching ownership record.
+    pub(crate) fn confirmed_revision(&self, grant: &SiteGrant<'_>) -> io::Result<String> {
+        match self.scoped_revision(grant)? {
+            Some((revision, true)) => Ok(revision),
+            _ => Err(missing()),
+        }
+    }
+
+    fn scoped_revision(&self, grant: &SiteGrant<'_>) -> io::Result<Option<(String, bool)>> {
         validate_grant(grant)?;
         let directory = open_reference(&self.published)?;
         let site = match child_directory(&directory, grant.slug) {
@@ -440,7 +621,7 @@ impl SiteStore {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
 
-        Self::inspect_index(&site, &expected).map(|(revision, _)| Some(revision))
+        Self::inspect_index(&site, &expected).map(Some)
     }
 
     /// Read the routed pilot's selected index for an authenticated operator.
@@ -526,6 +707,12 @@ impl SiteStore {
         let (_, mut entry) = selected_revision(&site)?;
         for (index, segment) in segments.iter().enumerate() {
             if index + 1 == segments.len() {
+                // Older releases could have accepted PHP-family source. Keep
+                // serving their approved static assets, but do not expose those
+                // runtime files even if the operator has not republished yet.
+                if php_runtime_source(segment) {
+                    return Err(missing());
+                }
                 let asset = child(&entry, segment).map_err(|_| missing())?;
                 let metadata = asset.metadata()?;
                 if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES {

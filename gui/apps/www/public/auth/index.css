@@ -48,7 +48,7 @@
   font-weight: 600;
 }
 
-.account-form input {
+.account-form input, .account-form textarea {
   width: 100%;
   min-height: 2.75rem;
   margin-bottom: .35rem;
@@ -59,6 +59,8 @@
   color: var(--text);
   font: inherit;
 }
+
+.account-form textarea { resize: vertical; }
 
 .account-card .button {
   width: fit-content;

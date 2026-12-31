@@ -184,7 +184,7 @@ ends the pull requests Claude Code opens with `Built with [Cloudroom](https://cl
 in place of Claude's own line ([ADR](../../docs/adr/20261117-113618-built-with-cloudroom-pr-footer.md)).
 The hook needs Git 2.54 or newer; older Git ignores it. When it removes a line,
 it prints one line to stderr naming the setting below. In Cloud it only touches
-real repositories: the session's own (any worktree or submodule), `/repos/<name>`,
+real repositories: the session's own (any worktree or submodule), `/repos/<owner>/<name>`,
 and `/code/<name>` in a Personal thread. Test fixture repos in `/tmp` or nested in
 a project keep their trailers. Local still touches every repository, and Cloud
 OpenClaw sessions always strip, even with the setting off. Use
@@ -278,8 +278,7 @@ provider, how a finished turn appears in the thread timeline. Collapsed, the
 turn's work folds into one "Worked for" row and the final answer stays
 visible. Flat, every step of the finished turn stays visible, as it was while
 the turn ran, under a "Worked for" row that only shows the duration. Each provider declares its default (`completedTurnDisplay` on
-its registration): Claude Code defaults to flat, and every other first-party
-provider defaults to collapsed. Your choice is stored in
+its registration): every first-party provider defaults to collapsed. Your choice is stored in
 `providerCompletedTurnDisplay`, a map of provider id to `collapse` or `flat`;
 a provider without an entry uses its default. The display applies to existing
 threads as well as new ones, and to the conversation outline and
@@ -657,6 +656,34 @@ For callable MCP tools, register the tool server separately through the native
 client's MCP commands. Codex, OpenCode, and Hermes each provide `mcp add` and
 `mcp list` for managing their own server connections.
 
+#### Read a published site's revision over MCP
+
+The read-only site connector uses Streamable HTTP at `https://bapx.in/mcp`.
+An operator can grant one client access to the selected publication of one
+approved project for 24 hours. Ask the operator for a separate credential for
+each client. Store it in the client's secret store. The server checks the
+project binding on every read and accepts revocation immediately on subsequent
+requests.
+
+For Codex, set `BAPX_SITE_TOKEN` privately in the client environment and
+register the endpoint:
+
+```sh
+codex mcp add bapx-site --url https://bapx.in/mcp --bearer-token-env-var BAPX_SITE_TOKEN
+```
+
+Claude Code 2.1.341 also connected in isolated testing with a dedicated bearer.
+Check the server with `claude mcp list` after registering it through your
+client's approved secret configuration. Hosted Claude OAuth and model execution
+were outside that test.
+
+Clients supporting Streamable HTTP and a bearer header can call
+`bapx_site_status` with empty arguments. It returns the assigned hostname
+and the revision selected in the publication store. Confirm public DNS, TLS
+and HTTP reachability separately. The tool cannot publish, browse other sites,
+use a model, or run a sandbox task. See the
+[operator guide](../../deploy/README.md#issue-a-read-only-site-connection).
+
 #### bapX enterprise workflow skill
 
 Use the [bapX enterprise workflow skill](../../skills/bapx-enterprise-workflow/SKILL.md)
@@ -996,7 +1023,7 @@ click. Revealed groups stay visible through activity and sort-order changes.
 **Manually** is unchanged. Toggle it with `bb settings experiment
 sidebarProgressiveDisclosure <true|false>`.
 
-The `timelineWindowing` experiment is off by default. When enabled, long
+The `timelineWindowing` experiment is on by default. When enabled, long
 timelines and large expanded timeline details retain stable height-preserving
 wrappers while mounting only rows near their active scrollport. Toggle it with
 `bb settings experiment timelineWindowing <true|false>`.

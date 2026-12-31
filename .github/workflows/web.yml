@@ -74,6 +74,8 @@ jobs:
           bash deploy/qa/test-actions-deploy.sh
           bash -n deploy/publish-site.sh
           sudo visudo -cf deploy/web-deploy.sudoers
+      - name: Verify signup availability and private profile regressions
+        run: node --test gui/apps/www/test/signup-retry.test.mjs gui/apps/www/test/business-profile.test.mjs
       - name: Build
         run: |
           docker build --file deploy/web.Dockerfile --tag agency-web:check \
@@ -101,6 +103,20 @@ jobs:
             docker logs agency-web || true
             docker rm -f agency-web
           fi
+      - name: Verify signup and private profile in disposable desktop and phone Chrome
+        if: github.event_name == 'pull_request'
+        run: |
+          chrome="$(command -v google-chrome)"
+          driver="$(command -v chromedriver)"
+          node_path="$(command -v node)"
+          "$chrome" --version
+          "$driver" --version
+          sudo /usr/bin/env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            SUDO_USER="$(id -un)" SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+            BAPX_ADMIN_QA_PROFILE_ONLY=1 BAPX_ADMIN_QA_CHROME="$chrome" \
+            BAPX_ADMIN_QA_CHROMEDRIVER="$driver" \
+            "$node_path" deploy/qa/admin-staging.mjs agency-web:check "$GITHUB_SHA"
       - name: Publish main image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

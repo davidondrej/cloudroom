@@ -164,6 +164,10 @@ it("lists the data folder's secret files, including ones found by scanning", asy
       [
         "auth.json",
         "cloudroom.json",
+        "cloudroom.db",
+        "cloudroom.db-wal",
+        "cloudroom.db-shm",
+        "cloudroom.db-journal",
         "bb.db",
         join("plugins", "snapshots"),
         join("plugins", "github", "secrets"),

@@ -13,6 +13,8 @@ pub mod git;
 pub mod gpu;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(target_os = "linux")]
+pub mod hosting_provider;
 #[cfg(unix)]
 pub mod mac;
 #[cfg(unix)]
@@ -97,6 +99,8 @@ pub const FEATURES: &[&str] = &[
     "agent_limits",
     "plan_only",
     "loop_report",
+    // `room-cli loop runs ID` in Cloud threads (ADR 20261127-143904): the website then points loop runs at it.
+    "loop_runs",
     "mac_device",
     "credits_usage",
     "room_ids",

@@ -318,7 +318,7 @@ describe("marketplace manifest schema", () => {
       const bundled = {
         schemaVersion: 2,
         name: BUNDLED_MARKETPLACE_NAME,
-        displayName: "Cloudroom Official",
+        displayName: "Bundled with bapX",
         plugins: [entry({ source: { bundled: { plugin: "docs" } } })],
       };
       expect(() =>

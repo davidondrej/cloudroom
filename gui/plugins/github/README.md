@@ -2,7 +2,7 @@
 
 GitHub issues and pull requests inside Cloudroom, with one-click agent dispatch.
 
-Install it from the Cloudroom Official catalog:
+Install it from the Bundled with bapX catalog:
 
 ```sh
 room-cli plugin install github

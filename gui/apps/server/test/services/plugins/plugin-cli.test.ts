@@ -254,6 +254,58 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     expect(response.status).toBe(400);
   });
 
+  it("exposes Hosting through the installed plugin lifecycle without granting managed site access", async () => {
+    const entry = await harness.pluginService.install("builtin:hosting", { kind: "root" });
+    expect(entry.status, entry.statusDetail ?? undefined).toBe("running");
+    const contributions = await (
+      await harness.app.request(`${BASE}/api/v1/plugins/contributions`)
+    ).json() as { cliCommands: Array<{ pluginId: string; name: string }> };
+    expect(contributions.cliCommands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pluginId: "hosting", name: "hosting" }),
+    ]));
+    const skill = await readFile(join(pluginCommandsSkillDir(harness.config.dataDir), "SKILL.md"), "utf8");
+    expect(skill).toContain("bapx-cli hosting capabilities");
+    const metadata = await (
+      await runCli(harness, "hosting", { argv: ["capabilities", "--json"] })
+    ).json() as { exitCode: number; stdout: string };
+    expect(metadata.exitCode).toBe(0);
+    expect(JSON.parse(metadata.stdout)).toMatchObject({ ok: true });
+
+    for (const context of [
+      {},
+      { projectId: "proj_own", threadId: "thread_own" },
+      { projectId: "proj_other", threadId: "thread_own", cwd: "/untrusted" },
+    ]) {
+      for (const command of ["publication", "status", "list"]) {
+        const blocked = await (
+          await runCli(harness, "hosting", { argv: [command, "--json"], ...context })
+        ).json() as { exitCode: number; stdout: string };
+        expect(blocked.exitCode).toBe(2);
+        const receipt = JSON.parse(blocked.stdout);
+        expect(receipt).toMatchObject({
+          ok: false,
+          authorization: "unverified",
+          paidEntitlement: "unverified",
+          hostingRuntime: "blocked",
+          error: { code: "managed_scope_unavailable" },
+        });
+        expect(receipt).not.toHaveProperty("sites");
+        expect(receipt).not.toHaveProperty("publication");
+      }
+    }
+
+    await harness.pluginService.setEnabled("hosting", false);
+    const disabled = await (
+      await runCli(harness, "hosting", { argv: ["capabilities", "--json"] })
+    ).json() as { exitCode: number; stderr: string };
+    expect(disabled.exitCode).toBe(1);
+    expect(disabled.stderr).toContain('plugin "hosting" is not running');
+    const inactive = await (
+      await harness.app.request(`${BASE}/api/v1/plugins/contributions`)
+    ).json() as { cliCommands: Array<{ pluginId: string }> };
+    expect(inactive.cliCommands.some(({ pluginId }) => pluginId === "hosting")).toBe(false);
+  });
+
   it("not-running and unknown plugins fail with helpful stderr", async () => {
     await harness.pluginService.setEnabled("acme", false);
     const disabled = (await (
