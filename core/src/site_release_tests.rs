@@ -197,6 +197,38 @@ fn static_release_keeps_deliberately_static_examples_and_downloads() {
 }
 
 #[test]
+fn legacy_publication_refuses_reserved_site_without_affecting_sibling() {
+    let fixture = Fixture::new();
+    let first = fixture.publish().unwrap();
+    let sibling = SiteGrant {
+        slug: "sibling",
+        ..GRANT
+    };
+    let sibling_first = fixture.publish_grant(&sibling).unwrap();
+    let site = fixture.store.published.join("pilot");
+    // A protected recovery record (even an unreadable or unknown version)
+    // must fence ordinary publication rather than be silently ignored.
+    let reservation = site.join(".managed-release-intent");
+    let mut intent = create_file(&reservation, 0o600).unwrap();
+    intent.write_all(b"unknown managed release reservation").unwrap();
+    intent.sync_all().unwrap();
+    sync_directory(&site).unwrap();
+
+    fs::write(fixture.source.join("index.html"), "new candidate").unwrap();
+    assert!(
+        fixture.publish().is_err(),
+        "legacy publication advanced while a managed release reservation existed"
+    );
+    assert_eq!(fixture.store.confirmed_revision(&GRANT).unwrap(), first);
+    assert_eq!(fixture.text("/").unwrap(), "first revision");
+    let sibling_current = fixture.store.confirmed_revision(&sibling).unwrap();
+    assert_eq!(sibling_current, sibling_first);
+    assert_ne!(fixture.publish_grant(&sibling).unwrap(), sibling_first);
+    let retained = fs::read(&reservation).unwrap();
+    assert_eq!(retained, b"unknown managed release reservation");
+}
+
+#[test]
 fn assigned_slug_cannot_be_taken_by_another_project() {
     let fixture = Fixture::new();
     fixture.publish().unwrap();
