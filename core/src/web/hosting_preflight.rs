@@ -45,8 +45,7 @@ fn verify_member_publication(
         // A current cookie alone is insufficient for hosting. Recheck the
         // durable registered account; a replacement account at the same
         // normalized identifier must not inherit this member UUID's scope.
-        let identifier =
-            normalize_email(&principal.identifier).ok_or(PreflightDecision::Denied)?;
+        let identifier = normalize_email(&principal.identifier).ok_or(PreflightDecision::Denied)?;
         let records = accounts.read().map_err(|_| PreflightDecision::Denied)?;
         if identifier != principal.identifier
             || !records
