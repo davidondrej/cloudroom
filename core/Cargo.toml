@@ -35,9 +35,9 @@ hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 lettre = { version = "=0.11.24", optional = true, default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Also used by Tokio and ring. Use the platform's file flags for site snapshots.
+# File flags for Unix staging account files and Linux site snapshots.
 libc = "0.2"
+hickory-resolver = "0.26.4"
 
 # Standard unit tests retain the fixture coverage without enabling an
 # executable staging route in the ordinary production build.

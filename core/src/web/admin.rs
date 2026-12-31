@@ -1,3 +1,5 @@
+mod domains;
+
 use super::{APEX, APEX_ORIGIN, Site, accounts, admin_store, host};
 use axum::{
     Json, Router,
@@ -43,6 +45,7 @@ pub(super) struct Admin {
     sessions: Mutex<HashMap<String, Instant>>,
     login_failures: Mutex<(Instant, u8)>,
     store: Mutex<()>,
+    dns: tokio::sync::OnceCell<hickory_resolver::TokioResolver>,
 }
 
 impl Admin {
@@ -93,6 +96,7 @@ impl Admin {
             sessions: Mutex::new(HashMap::new()),
             login_failures: Mutex::new((Instant::now(), 0)),
             store: Mutex::new(()),
+            dns: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -191,6 +195,9 @@ pub(super) fn routes() -> Router<Arc<Site>> {
         .route("/session", get(session))
         .route("/login", post(login))
         .route("/logout", post(logout))
+        .route("/websites", get(websites))
+        .route("/domains", get(domains::catalog))
+        .route("/domains/{name}/{kind}", get(domains::lookup))
         .route("/inquiries", get(inquiries))
         .route("/inquiries/{id}", post(update_inquiry))
         .route("/mediahub", get(mediahub).post(publish_mediahub))
@@ -362,6 +369,34 @@ async fn with_store<T: Send + 'static>(
     })
     .await
     .map_err(|_| UNAVAILABLE)?
+}
+
+fn account_operator<'a>(site: &'a Site, headers: &HeaderMap) -> Result<&'a Admin, Failure> {
+    if host(headers).as_deref() != Some(APEX) {
+        return Err(MISSING);
+    }
+    authenticated(site, headers)
+}
+
+async fn websites(
+    State(site): State<Arc<Site>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Failure> {
+    account_operator(&site, &headers)?;
+    #[cfg(not(target_os = "linux"))]
+    return Err(UNAVAILABLE);
+    #[cfg(target_os = "linux")]
+    {
+        let published = site.published.clone().ok_or(UNAVAILABLE)?;
+        let release = tokio::task::spawn_blocking(move || published.pilot_revision())
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .map_err(|_| UNAVAILABLE)?;
+        let (revision, grant_confirmed) = release.unzip();
+        Ok(Json(
+            json!({ "hostname": super::PILOT_HOST, "revision": revision, "grantConfirmed": grant_confirmed }),
+        ))
+    }
 }
 
 async fn inquiries(

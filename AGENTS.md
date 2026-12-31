@@ -227,7 +227,9 @@ superseded releases.
   required checks complete and the exact revision's verified image and release
   manifest are published. Include changes to shared code, build inputs, and
   deployment configuration. Keep production deployment event-driven and verify
-  the exact served revision and rollback image on each release.
+  the exact served revision and rollback image on each release. A timeout
+  before the initial SSH connection may use one fresh Actions runner. Follow
+  that job through completion and verify the served SHA.
 - Ship the first-party web hosts together as one Rust Core release. The landing,
   App entry, Docs, MediaHub, and Admin assets are part of the exact `main` image, not
   independently deployed sites or SPAs. Identify the image by its immutable

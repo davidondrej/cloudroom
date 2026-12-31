@@ -360,15 +360,41 @@ impl SiteStore {
         validate_grant(grant)?;
         let site = self.published.join(grant.slug);
         let identity = format!("{}/{}/{}\n", grant.account, grant.business, grant.project);
-        let owner = site.join("owner");
-        match fs::read_to_string(&owner) {
-            Ok(prior) if prior != identity => {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if site.try_exists()? {
+            return self.update_release(snapshot, &site, &identity);
         }
+
+        // Keep the entire first release out of the reader's namespace until its
+        // owner, selected revision and index are all durable.
+        let first = self.published.join(format!(".site-{}", new_revision()?));
+        fs::create_dir(&first)?;
+        let first = Temporary(first);
+        let mut owner = create_file(&first.0.join("owner"), 0o600)?;
+        owner.write_all(identity.as_bytes())?;
+        owner.sync_all()?;
+        let revision = self.write_revision(snapshot, &first.0, &identity)?;
+        match fs::rename(&first.0, &site) {
+            Ok(()) => {
+                sync_directory(&self.published)?;
+                Ok(revision)
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {
+                // Another first publication won. Enforce its ownership.
+                self.update_release(snapshot, &site, &identity)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn update_release(&self, snapshot: &Path, site: &Path, identity: &str) -> io::Result<String> {
+        let directory = open_reference(site)?;
+        if !directory.metadata()?.is_dir() || Self::owner(&directory)? != identity {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.write_revision(snapshot, site, identity)
+    }
+
+    fn write_revision(&self, snapshot: &Path, site: &Path, identity: &str) -> io::Result<String> {
         let source = open_reference(snapshot)?;
         if !source.metadata()?.is_dir() {
             return Err(invalid("Website snapshot must be a real directory"));
@@ -380,19 +406,12 @@ impl SiteStore {
         let revision = new_revision()?;
         let staged = new_snapshot(&source, &revisions.join(format!(".build-{revision}")))?;
 
-        let claim = Temporary(site.join(format!(".owner-{revision}")));
-        let mut claim_file = create_file(&claim.0, 0o600)?;
-        claim_file.write_all(identity.as_bytes())?;
-        claim_file.sync_all()?;
-        match fs::hard_link(&claim.0, &owner) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::read_to_string(&owner)? != identity {
-                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-                }
-            }
-            Err(error) => return Err(error),
-        }
+        // Dot-prefixed names are rejected in both workspace inputs and public
+        // requests. Record the operator-supplied grant beside this snapshot.
+        let mut binding = create_file(&staged.0.join(".bapx-owner"), 0o600)?;
+        binding.write_all(identity.as_bytes())?;
+        binding.sync_all()?;
+        sync_directory(&staged.0)?;
         fs::rename(&staged.0, revisions.join(&revision))?;
         sync_directory(&revisions)?;
 
@@ -401,8 +420,7 @@ impl SiteStore {
         writeln!(pointer_file, "{revision}")?;
         pointer_file.sync_all()?;
         fs::rename(&pointer.0, site.join("current"))?;
-        sync_directory(&site)?;
-        sync_directory(&self.published)?;
+        sync_directory(site)?;
         Ok(revision)
     }
 
@@ -418,26 +436,68 @@ impl SiteStore {
         };
 
         let expected = format!("{}/{}/{}\n", grant.account, grant.business, grant.project);
-        let owner = child(&site, "owner")?;
-        let metadata = owner.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != expected.len() as u64 {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        let mut identity = Vec::new();
-        File::open(ref_path(&owner))?
-            .take(expected.len() as u64 + 1)
-            .read_to_end(&mut identity)?;
-        if identity.as_slice() != expected.as_bytes() {
+        if Self::owner(&site)? != expected {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
 
-        let (revision, entry) = selected_revision(&site)?;
+        Self::inspect_index(&site, &expected).map(|(revision, _)| Some(revision))
+    }
+
+    /// Read the routed pilot's selected index for an authenticated operator.
+    pub(crate) fn pilot_revision(&self) -> io::Result<Option<(String, bool)>> {
+        let root = open_reference(&self.published)?;
+        match child_directory(&root, "sandbox-check") {
+            Ok(site) => {
+                let owner = Self::owner(&site)?;
+                Self::inspect_index(&site, &owner).map(Some)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn owner(site: &File) -> io::Result<String> {
+        let owner = child(site, "owner")?;
+        Self::read_owner(&owner)
+    }
+
+    fn read_owner(owner: &File) -> io::Result<String> {
+        let metadata = owner.metadata()?;
+        // Three 255-byte components, two slashes and a newline.
+        const MAX_IDENTITY: u64 = 768;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_IDENTITY {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let mut identity = String::new();
+        File::open(ref_path(owner))?
+            .take(MAX_IDENTITY + 1)
+            .read_to_string(&mut identity)?;
+        let parts: Vec<_> = identity
+            .strip_suffix('\n')
+            .unwrap_or("")
+            .split('/')
+            .collect();
+        if parts.len() != 3 || !parts.into_iter().all(component) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(identity)
+    }
+
+    fn inspect_index(site: &File, owner: &str) -> io::Result<(String, bool)> {
+        let (revision, entry) = selected_revision(site)?;
         let index = child(&entry, "index.html")?;
         let metadata = index.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES {
             return Err(missing());
         }
-        Ok(Some(revision))
+        File::open(ref_path(&index))?;
+        let confirmed = match open_reference(&ref_path(&entry).join(".bapx-owner")) {
+            Ok(binding) if Self::read_owner(&binding)? == owner => true,
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        Ok((revision, confirmed))
     }
 
     /// Resolve only an exact hostname and the immutable published revision.

@@ -293,3 +293,80 @@ fn operator_status_rejects_symlinked_site_metadata() {
         assert!(fixture.store.active_revision(&GRANT).unwrap().is_some());
     }
 }
+
+#[test]
+fn failed_first_publication_leaves_empty_pilot_then_owner_is_checked() {
+    let fixture = Fixture::new();
+    let pilot = SiteGrant {
+        slug: "sandbox-check",
+        ..GRANT
+    };
+    fs::remove_file(fixture.source.join("index.html")).unwrap();
+    assert!(fixture.store.publish(&fixture.source, &pilot).is_err());
+    assert_eq!(fixture.store.pilot_revision().unwrap(), None);
+    assert_eq!(fs::read_dir(&fixture.store.published).unwrap().count(), 0);
+    fs::write(fixture.source.join("index.html"), "recovered").unwrap();
+    let selected = fixture.store.publish(&fixture.source, &pilot).unwrap();
+    assert_eq!(
+        fixture.store.pilot_revision().unwrap(),
+        Some((selected.clone(), true))
+    );
+    let owner = fixture.store.published.join("sandbox-check/owner");
+    fs::write(&owner, "other/business/project\n").unwrap();
+    assert!(fixture.store.pilot_revision().is_err());
+    fs::write(&owner, "qa-user/qa-business/qa-project\n").unwrap();
+    assert!(
+        fixture
+            .store
+            .resolve("sandbox-check.app.bapx.in", "/.bapx-owner")
+            .is_err()
+    );
+    fs::remove_file(
+        fixture
+            .store
+            .published
+            .join("sandbox-check/revisions")
+            .join(&selected)
+            .join(".bapx-owner"),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.store.pilot_revision().unwrap(),
+        Some((selected, false))
+    );
+    for malformed in ["", "../biz/proj\n", "a/b/c/d\n", "a/b/c"] {
+        fs::write(&owner, malformed).unwrap();
+        assert!(fixture.store.pilot_revision().is_err());
+    }
+    fs::remove_file(&owner).unwrap();
+    assert!(fixture.store.pilot_revision().is_err());
+    assert!(fixture.store.publish(&fixture.source, &pilot).is_err());
+}
+
+#[test]
+fn concurrent_first_publications_preserve_the_winners_project_grant() {
+    let fixture = Fixture::new();
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes = std::thread::scope(|scope| {
+        let publish = |account| {
+            barrier.wait();
+            fixture.store.publish(
+                &fixture.source,
+                &SiteGrant {
+                    slug: "sandbox-check",
+                    account,
+                    ..GRANT
+                },
+            )
+        };
+        let other = scope.spawn(move || publish("owner-b"));
+        [publish("owner-a"), other.join().unwrap()]
+    });
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    let winner = outcomes.iter().flatten().next().unwrap();
+    assert_eq!(
+        fixture.store.pilot_revision().unwrap(),
+        Some((winner.clone(), true))
+    );
+    assert_eq!(fs::read_dir(&fixture.store.published).unwrap().count(), 1);
+}

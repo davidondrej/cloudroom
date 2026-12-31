@@ -106,3 +106,17 @@
   .docs-article .release-entry > h3 { padding-block-start: 0; }
   .release-entry::before { inset-block-start: .45rem; }
 }
+
+#guide-search-controls label { display: block; font-weight: 600; margin-bottom: .4rem; }
+#guide-query {
+  width: min(100%, 32rem);
+  min-height: 2.75rem;
+  padding: .6rem .8rem;
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+}
+#search-results:empty, #search-status:empty { display: none; }
+#search-results a { display: block; padding-block: .5rem; }
