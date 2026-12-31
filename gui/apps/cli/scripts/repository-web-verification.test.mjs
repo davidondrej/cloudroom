@@ -11,7 +11,21 @@ const launcher = fileURLToPath(new URL("../bin/bapx-cli", import.meta.url));
 const revision = "a".repeat(40);
 const previewPath = "/brand/guided-workspace/workspace-preview.html";
 const previewAsset = "/brand/guided-workspace/assets/workspace-preview-hJ6_6Z1A.js";
-const homepage = `<h1 id="headline" class="hero">bapX</h1><div id="how-it-works"></div><div id="workflow"></div><iframe data-workspace-fixture sandbox="allow-scripts" src="${previewPath}?review=play-tour-v23"></iframe><div id="agent-access"></div><h2 id="faq">FAQ</h2><a href="https://app.bapx.in/">Open web app</a>`;
+const homePlans = `<div data-price-route="all" class="credential-bapx-pricing">
+    <p>Your API provider may charge separately.</p>
+    <div><strong>bapX Smart</strong><span>₹500/month</span><small>Coming soon. 1 site, 3 people, 5 GB shared workspace and 1 planned 1 GB business mailbox.</small></div>
+    <div><strong>bapX Pro</strong><span>₹2,000/month</span><small>Coming soon. 10 sites, 5 people and 25 GB shared workspace. Included mailbox allowance pending.</small></div>
+    <div><strong>bapX Max</strong><span>₹5,000/month</span><small>Coming soon. 25 sites, 10 people, 62.5 GB shared workspace and 5 planned 1 GB business mailboxes.</small></div>
+    <p>Paid checkout is not open.</p></div><div data-price-route="codex" hidden></div>`;
+const pricing = `5 February 2027 (IST). Paid checkout is not open yet. There is no free bapX hosting plan or trial. Use your own supported agent plan or API key. ₹100/month per GB. Each additional mailbox costs ₹100/month.
+    <section class="download-grid" aria-label="bapX plans">
+    <article class="download-card"><h2>Smart</h2><p>Coming soon</p><p>₹500/month</p><p>1 website · 3 people</p><p>5 GB shared workspace</p><p>1 mailbox with 1 GB</p></article>
+    <article class="download-card"><h2>Pro</h2><p>Coming soon</p><p>₹2,000/month</p><p>10 websites · 5 people</p><p>25 GB shared workspace, including 5 GB bonus</p><p>Included mailbox allowance pending</p></article>
+    <article class="download-card"><h2>Max</h2><p>Coming soon</p><p>₹5,000/month</p><p>25 websites · 10 people</p><p>62.5 GB shared workspace, including a 25% bonus</p><p>5 mailboxes with 1 GB each</p></article>
+    </section><a href="https://app.bapx.in/">Open web app</a>`;
+const signup = `5 February 2027 (IST). Creating an account does not include hosting or start billing.
+    <form id="account-form" hidden></form><form id="open-signup-request" hidden></form><form id="open-signup-finish" hidden></form>`;
+const homepage = `<h1 id="headline" class="hero">bapX</h1><div id="how-it-works"></div><div id="workflow"></div><iframe data-workspace-fixture sandbox="allow-scripts" src="${previewPath}?review=play-tour-v23"></iframe><div id="agent-access"></div><h2 id="faq">FAQ</h2><a href="https://app.bapx.in/">Open web app</a>5 February 2027 (IST). ${homePlans}`;
 const previewMarkup = '<script src="./ephemeral-storage.js"></script>';
 const previewHeaders = { "Content-Security-Policy": "sandbox allow-scripts; connect-src 'none'", "X-Frame-Options": "SAMEORIGIN" };
 const routes = new Map();
@@ -25,7 +39,7 @@ for (const path of ["/api/auth/session", "/api/admin/session", "/v1/sessions"]) 
 for (const host of ["bapx.in", "www.bapx.in"]) {
   routes.set(`${host}/`, [200, homepage]);
   routes.set(`${host}/download/`, [200, '<meta http-equiv="refresh" content="0;url=https://app.bapx.in/"><a href="https://app.bapx.in/">Open bapX on the web</a>']);
-  routes.set(`${host}/pricing/`, [200, `Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month; Coming soon; <a href="https://app.bapx.in/">Open web app</a>`]);
+  routes.set(`${host}/pricing/`, [200, pricing]);
 }
 routes.set(`bapx.in${previewPath}?review=play-tour-v23`, [200, previewMarkup, previewHeaders]);
 routes.set(`bapx.in${previewAsset}`, [200, "console.log('preview');", { "Access-Control-Allow-Origin": "*" }]);
@@ -44,7 +58,9 @@ routes.set("docs.bapx.in/release-notes/", [200, `<h2>Verified web deployments</h
 routes.set("docs.bapx.in/docs.css", [200, "body {}"]);
 routes.set("mediahub.bapx.in/clients/nebo-lifestyle-clinic/", [200, "Nebo Lifestyle Clinic"]);
 routes.set("admin.bapx.in/", [200, '<h1 id="login-title">Sign in</h1>']);
-for (const path of ["/sign-in/", "/signup/", "/account/"]) routes.set(`bapx.in${path}`, [200, "Account"]);
+for (const path of ["/sign-in/", "/account/"]) routes.set(`bapx.in${path}`, [200, "Account"]);
+routes.set("bapx.in/signup/", [200, signup]);
+routes.set("bapx.in/api/auth/signup/availability", [200, '{"emailCodeSignup":false}']);
 for (const path of ["bapx.in/api/auth/session", "bapx.in/api/admin/session", "admin.bapx.in/api/admin/session"]) {
   routes.set(path, [401, "Sign in"]);
 }
@@ -106,9 +122,17 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
     ["missing preview CORS", `bapx.in${previewAsset}`, [200, "preview"], /expected Access-Control-Allow-Origin/],
     ["installer page still advertised", "bapx.in/", [200, homepage + '<a href="/download/">Download</a>'], /native installers must not be promoted/],
     ["missing legacy web handoff", "bapx.in/download/", [200, "Open bapX on the web"], /missing content="0;url=/],
-    ["paid Pricing status missing", "bapx.in/pricing/", [200, "Solo, local only; No hosted mailboxes, websites, or cloud agents; ₹500/month"], /missing Coming soon/],
-    ["Free Pricing exclusions missing", "www.bapx.in/pricing/", [200, "Solo, local only; ₹500/month; Coming soon"], /missing No hosted mailboxes, websites, or cloud agents/],
-    ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, "Solo, local only; ₹700/month"], /missing ₹500\/month/],
+    ["paid Pricing status missing", "bapx.in/pricing/", [200, pricing.replace("Coming soon", "Available now")], /Smart missing Coming soon/],
+    ["legacy free plan advertised on landing", "www.bapx.in/", [200, homepage + '<p>bapX Free</p>'], /obsolete Free plan/],
+    ["legacy Free Pricing card", "www.bapx.in/pricing/", [200, pricing.replace('<h2>Smart</h2>', '<h2>Free</h2>')], /expected only Smart, Pro and Max/],
+    ["extra Pricing plan", "bapx.in/pricing/", [200, pricing.replace("</section>", '<article class="download-card"><h2>Trial</h2></article></section>')], /expected only Smart, Pro and Max/],
+    ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, pricing.replace("₹500/month", "₹700/month")], /Smart missing ₹500\/month/],
+    ["incorrect mailbox allowance", "www.bapx.in/", [200, homepage.replace("1 planned 1 GB business mailbox", "1 planned 2 GB business mailbox")], /Smart missing 1 planned 1 GB business mailbox/],
+    ["checkout opening copy", "bapx.in/pricing/", [200, pricing.replace("Paid checkout is not open yet", "Paid checkout is now open")], /missing Paid checkout is not open yet/],
+    ["wrong launch date", "www.bapx.in/", [200, homepage.replace("5 February 2027 (IST)", "1 January 2027 (IST)")], /missing 5 February 2027/],
+    ["legacy free account label", "bapx.in/signup/", [200, signup + '<button>Create free account</button>'], /obsolete Free plan/],
+    ["unhidden signup form", "bapx.in/signup/", [200, signup.replace('id="open-signup-request" hidden', 'id="open-signup-request"')], /missing .*open-signup-request/],
+    ["unexpected public signup activation", "bapx.in/api/auth/signup/availability", [200, '{"emailCodeSignup":true}'], /expected invitation-only signup/],
     ["anonymous MCP access", "bapx.in/mcp", [200, "Opened"], /expected HTTP 401, received 200/],
     ["cacheable MCP denial", "bapx.in/mcp", [401, ""], /expected an empty, uncacheable response/],
     ["anonymous Admin access", "bapx.in/api/admin/session", [200, "Opened"], /expected HTTP 401, received 200/],
