@@ -13,24 +13,47 @@ function message(text, error = false) {
 async function request(path, data) {
   const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
   if (path === "session") options.signal = AbortSignal.timeout(5_000);
+  // The server's profile worker deadline is 3 seconds. Also bound browser
+  // transport and response-body delivery before exposing recovery controls.
+  if (path === "business-profile") options.signal = AbortSignal.timeout(8_000);
   if (data !== undefined) {
     options.method = "POST";
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(data);
   }
-  const response = await fetch(`/api/auth/${path}`, options);
-  const payload = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) {
-    const error = new Error(typeof payload?.message === "string" ? payload.message : "Your bapX account is temporarily unavailable. Try again.");
-    error.status = response.status;
-    throw error;
+  const perform = async () => {
+    const response = await fetch(`/api/auth/${path}`, options);
+    const payload = response.status === 204 ? null : await response.json().catch(error => {
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      return null;
+    });
+    if (!response.ok) {
+      const error = new Error(typeof payload?.message === "string" ? payload.message : "Your bapX account is temporarily unavailable. Try again.");
+      error.status = response.status;
+      throw error;
+    }
+    if (path === "sign-in" || path === "signup" || path === "sign-out") {
+      // Notify other bapX account windows without sharing credentials or identity.
+      try { sessionChannel?.postMessage("changed"); } catch {}
+      try { localStorage.setItem(sessionChange, crypto.randomUUID()); } catch {}
+    }
+    return payload;
+  };
+  const signal = options.signal;
+  if (!signal) return perform();
+  let onAbort;
+  const expired = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error("Request timed out."));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  // A deadline must also release the caller if a transport or body reader
+  // doesn't promptly reject on abort. Late results cannot reach the caller.
+  try {
+    return await Promise.race([perform(), expired]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
-  if (path === "sign-in" || path === "signup" || path === "sign-out") {
-    // Notify other bapX account windows without sharing credentials or identity.
-    try { sessionChannel?.postMessage("changed"); } catch {}
-    try { localStorage.setItem(sessionChange, crypto.randomUUID()); } catch {}
-  }
-  return payload;
 }
 
 function readInvitation() {
@@ -339,7 +362,9 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
           invalidateAccount(true);
           return false;
         }
-        clearProfile();
+        // A previously captured same-member draft remains private in memory.
+        // Clear all visible fields; only a fresh profile read may reveal it.
+        clearProfile(true);
         byId("account-identifier").textContent = "";
         showError(new Error("Could not reach bapX. Try again."));
         return false;
@@ -462,7 +487,7 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
       revealVerified(verified);
       const uncertain = saved.state === "durabilityUnconfirmed";
       feedback.classList.toggle("account-error", uncertain);
-      if (uncertain) feedback.textContent = "Changes are visible, but durable storage could not be confirmed. Reload to verify.";
+      if (uncertain) feedback.textContent = "Changes are visible, but durable storage could not be confirmed. A fresh read can confirm the visible value, not durable storage.";
       else feedback.textContent = saved.state === "unchanged" ? "Business profile is up to date." : "Business profile saved.";
     } catch (error) {
       obscure();
@@ -514,13 +539,20 @@ function showBusinessProfile(accountId, isInvalidated, invalidateAccount) {
   });
   setInterval(() => void checkVisibleSession(), 15_000);
   void load();
+  return () => {
+    // Invalidate outstanding profile results as well as the local draft.
+    // If sign-out fails, the member must reload before another mutation.
+    clearProfile();
+  };
 }
 
 async function showAccount() {
   let invalidated = false;
+  let discardPrivateDraft;
   function invalidateAccount(signIn = false) {
     if (invalidated) return;
     invalidated = true;
+    discardPrivateDraft?.();
     byId("account-identifier").textContent = "";
     byId("organization-name").value = "";
     byId("business-details").value = "";
@@ -573,7 +605,7 @@ async function showAccount() {
     const account = await request("session");
     if (invalidated) return;
     displayIdentity(account);
-    if (account.role === "member") showBusinessProfile(account.id, () => invalidated, invalidateAccount);
+    if (account.role === "member") discardPrivateDraft = showBusinessProfile(account.id, () => invalidated, invalidateAccount);
     message("");
   } catch (error) {
     if (invalidated) return;
@@ -583,11 +615,13 @@ async function showAccount() {
   byId("account-sign-out").addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
+    // Signing out explicitly abandons the previous same-member draft.
+    discardPrivateDraft?.();
     try {
       await request("sign-out", {});
-      location.replace("/sign-in/");
+      invalidateAccount(true);
     } catch (error) {
-      if (error.status === 401) location.replace("/sign-in/");
+      if (error.status === 401) invalidateAccount(true);
       else message("Could not sign out. Try again.", true);
       button.disabled = false;
     }

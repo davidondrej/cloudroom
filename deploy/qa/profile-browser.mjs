@@ -276,11 +276,59 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await until(() => js("return document.querySelector('#profile-draft-review')?.checkVisibility()"), "private conflict draft");
       assert.equal(await js("return document.querySelector('#business-details').value"), "Concurrent synthetic edit");
       assert.equal(await js("return document.querySelector('#profile-draft-details').textContent"), "Third synthetic edit");
+      // A temporary identity read failure must scrub the visible draft without
+      // discarding it from this same member's private in-memory recovery.
+      await js(`
+        const original=window.fetch;
+        window.fetch=async (...args)=>{
+          if(args[0]==="/api/auth/session"){
+            window.fetch=original;
+            return new Response(JSON.stringify({message:"Synthetic session unavailable"}),{status:503});
+          }
+          return original(...args);
+        };
+        window.dispatchEvent(new Event("focus"));
+      `);
+      await until(() => js("return document.querySelector('#profile-retry')?.checkVisibility()"), "transient session retry");
+      assert.ok(await js("return !document.querySelector('#profile-draft-review').checkVisibility() && document.querySelector('#profile-draft-details').textContent===''"));
+      await click("#profile-retry");
+      await until(() => js("return document.querySelector('#profile-draft-review')?.checkVisibility()"), "same-member draft recovered");
+      assert.equal(await js("return document.querySelector('#profile-draft-details').textContent"), "Third synthetic edit");
       await click("#profile-use-draft");
       assert.equal(await js("return document.querySelector('#business-details').value"), "Third synthetic edit");
       await click("#business-profile-form button");
       await waitText("profile-status", "Business profile saved.");
       assert.equal((await api("/api/auth/business-profile", 200)).revision, 5);
+
+      // Commit a real write but deliberately stall delivery of its JSON body.
+      // The browser deadline must unblock retry even with a non-settling reader.
+      await fill("business-details", "Stored despite stalled body");
+      await js(`
+        const original=window.fetch;
+        window.fetch=async (...args)=>{
+          const response=await original(...args);
+          if(args[0]==="/api/auth/business-profile" && args[1]?.method==="POST"){
+            const receipt=await response.json();
+            window.fetch=original;
+            return {ok:response.ok,status:response.status,json:()=>new Promise(resolve=>{window.qaReleaseStalledBody=()=>resolve(receipt);})};
+          }
+          return response;
+        };
+      `);
+      await click("#business-profile-form button");
+      await until(() => js("return typeof window.qaReleaseStalledBody==='function'"), "stalled real POST JSON body");
+      assert.ok(await js("return document.querySelector('#business-details').disabled"));
+      await until(() => js("return document.querySelector('#profile-retry')?.checkVisibility()"), "bounded POST deadline recovery");
+      assert.ok(await js("return !document.querySelector('#business-profile-form').checkVisibility() && document.querySelector('#business-details').value===''"));
+      await click("#profile-retry");
+      await until(() => js("return document.querySelector('#business-details')?.value==='Stored despite stalled body'"), "fresh committed value");
+      assert.equal((await api("/api/auth/business-profile", 200)).revision, 6);
+      await fill("business-details", "Final synthetic edit after timeout");
+      await click("#business-profile-form button");
+      await waitText("profile-status", "Business profile saved.");
+      assert.equal((await api("/api/auth/business-profile", 200)).revision, 7);
+      await js("window.qaReleaseStalledBody()");
+      assert.equal(await js("return document.querySelector('#business-details').value"), "Final synthetic edit after timeout");
 
       // Hold an actual A profile GET. Switch the real session cookie to B
       // before delivering it, then verify the account auto-reloads without
@@ -357,7 +405,7 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: pollIntercept.identifier });
       await js("window.qaResumeFresh()");
       await waitText("account-identifier", memberA);
-      await until(() => js("return document.querySelector('#business-details')?.value==='Third synthetic edit'"), "A reloaded with only A data");
+      await until(() => js("return document.querySelector('#business-details')?.value==='Final synthetic edit after timeout'"), "A reloaded with only A data");
       assert.equal((await api("/api/auth/business-profile", 200)).accountId, initial.accountId);
       await signOut();
       await api("/api/auth/business-profile", 401);

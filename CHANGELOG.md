@@ -5,6 +5,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Add a first-party Hosting plugin for read-only CLI capability discovery. Publication, managed site status and listing remain blocked until authoritative tenant authorization is connected; no hosting service is enabled by installation.
+
 - Update the planned public launch date to 5 February 2027 (IST) on the homepage, pricing and signup; public signup and paid checkout remain gated.
 
 - Add private project inference grant validation for a configured harness, model, and budget. Provider execution remains pending.
@@ -25,7 +27,7 @@ Earlier local-only and free plan entries are historical; they do not describe th
 
 - Link signup from the landing page, Docs, MediaHub and sign-in and show Account and Help to signed-in members.
 
-- Let invited members maintain a private business profile after signin. Verify session and revision before showing or saving profile data; recover from ambiguous saves with a fresh read and explicit same-member draft review.
+- Let invited members maintain a private business profile after signin. Verify session and revision before showing or saving profile data; recover from ambiguous or timed-out saves with a fresh read and explicit same-member draft review.
 
 - Search published guides from the shared account window and find help for hosted websites, domains, mail and agent connections.
 

@@ -283,6 +283,7 @@
       "gui/plugins/environment-project-checkout/package.json",
       "gui/plugins/github/package.json",
       "gui/plugins/gpu/package.json",
+      "gui/plugins/hosting/package.json",
       "gui/plugins/inline-vis/package.json",
       "gui/plugins/internet-watch/package.json",
       "gui/plugins/keep-awake/package.json",

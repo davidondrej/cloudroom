@@ -9,7 +9,7 @@ const privateProfile = { organizationName: "Private A", businessDetails: "Privat
 const flush = () => new Promise(setImmediate);
 const response = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
 
-function harness({ handle, BroadcastChannel } = {}) {
+function harness({ handle, BroadcastChannel, requestAbortSignal = AbortSignal } = {}) {
   const nodes = new Map();
   const listeners = new Map();
   const documentListeners = new Map();
@@ -37,7 +37,7 @@ function harness({ handle, BroadcastChannel } = {}) {
     addEventListener: (event, cb) => documentListeners.set(event, cb),
   };
   runInNewContext(source, {
-    document, BroadcastChannel, AbortSignal,
+    document, BroadcastChannel, AbortSignal: requestAbortSignal,
     location: { reload() { navigation.push("reload"); }, replace(path) { navigation.push(path); } },
     addEventListener: (event, cb) => listeners.set(event, cb),
     setInterval: (callback, ms) => intervals.push({ callback, ms }),
@@ -517,4 +517,185 @@ for (const status of [400,429]) test("definitive save rejection remains editable
   assert.equal(h.element("business-details").disabled,false);
   assert.equal(h.element("business-details").value,"Current unsaved edit");
   assert.equal(h.element("profile-retry").hidden,true);
+});
+
+function controlledDeadlines() {
+  const calls = [];
+  return {
+    calls,
+    signal: {
+      timeout(ms) {
+        const controller = new AbortController();
+        calls.push({ ms, controller });
+        return controller.signal;
+      },
+    },
+  };
+}
+
+test("conflict draft survives a transient session failure and same-member retry", async () => {
+  let conflicted = false;
+  const h = harness({ handle(endpoint, options) {
+    if (endpoint === "business-profile" && options.method === "POST" && !conflicted) {
+      conflicted = true;
+      return response(409, { message: "Conflict" });
+    }
+  }});
+  await flush();
+  h.element("business-details").value = "Preserve draft";
+  await h.element("business-profile-form").emit("submit");
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("profile-draft-details").textContent, "Preserve draft");
+  h.state.sessionStatus = 503;
+  h.listeners.get("focus")();
+  await flush();
+  assertScrubbed(h);
+  h.state.sessionStatus = 200;
+  h.listeners.get("focus")();
+  await flush();
+  // A successful session poll alone cannot disclose the preserved draft.
+  assertScrubbed(h);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("profile-draft-details").textContent, "Preserve draft");
+  assert.equal(h.element("business-details").value, "Private details");
+});
+
+test("a retained draft stays scrubbed if recovery identifies a different member", async () => {
+  const h = harness({ handle(endpoint, options) {
+    if (endpoint === "business-profile" && options.method === "POST") return response(409, { message: "Conflict" });
+  }});
+  await flush();
+  h.element("business-details").value = "Confidential previous draft";
+  await h.element("business-profile-form").emit("submit");
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("profile-draft-review").hidden, false);
+  h.state.sessionStatus = 503;
+  h.listeners.get("focus")();
+  await flush();
+  assertScrubbed(h);
+  h.state.sessionStatus = 200;
+  h.state.user = "B";
+  h.element("profile-retry").emit("click");
+  await flush();
+  assertScrubbed(h);
+  assert.deepEqual(h.navigation, ["reload"]);
+  h.element("profile-use-draft").emit("click");
+  assertScrubbed(h);
+});
+
+test("sign-out discards a conflict draft even if the sign-out response fails", async () => {
+  const h = harness({ handle(endpoint, options) {
+    if (endpoint === "business-profile" && options.method === "POST") return response(409, { message: "Conflict" });
+    if (endpoint === "sign-out") return response(503, { message: "Sign out unavailable" });
+  }});
+  await flush();
+  h.element("business-details").value = "Discard on sign-out";
+  await h.element("business-profile-form").emit("submit");
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("profile-draft-review").hidden, false);
+  await h.element("account-sign-out").emit("click");
+  assertScrubbed(h);
+  h.element("profile-retry").emit("click");
+  await flush();
+  assert.equal(h.element("business-profile-form").hidden, false);
+  assert.equal(h.element("profile-draft-review").hidden, true);
+  assert.equal(h.element("profile-draft-details").textContent, "");
+});
+
+for (const stalledPart of ["transport", "body"]) test(
+  "a stalled profile GET unlocks recovery after the bounded " + stalledPart + " deadline",
+  async () => {
+    const deadlines = controlledDeadlines();
+    let first = true, release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const h = harness({ requestAbortSignal: deadlines.signal, handle(endpoint, options) {
+      if (endpoint === "business-profile" && !options.method && first) {
+        first = false;
+        return stalledPart === "transport" ? pending : { ok: true, status: 200, json: () => pending };
+      }
+    }});
+    await flush();
+    const budget = deadlines.calls.find(call => call.ms === 8_000);
+    assert.ok(budget, "GET has no bounded profile deadline");
+    assert.equal(h.element("profile-retry").disabled, true);
+    budget.controller.abort(new Error("Profile GET timed out"));
+    await flush();
+    assertScrubbed(h);
+    assert.equal(h.element("profile-retry").hidden, false);
+    assert.equal(h.element("profile-retry").disabled, false);
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.requests.filter(request => request.method === "POST").length, 0);
+    h.element("profile-retry").emit("click");
+    await flush();
+    assert.equal(h.element("business-profile-form").hidden, false);
+    assert.equal(h.element("organization-name").value, "Private A");
+    const old = { accountId: "A", revision: 0, profile: { organizationName: "Late", businessDetails: "Late" } };
+    release(stalledPart === "transport" ? response(200, old) : old);
+    await flush();
+    assert.equal(h.element("organization-name").value, "Private A");
+  }
+);
+
+for (const stalledPart of ["transport", "body"]) test(
+  "a stalled POST " + stalledPart + " is ambiguous and requires a fresh revision",
+  async () => {
+    const deadlines = controlledDeadlines();
+    let first = true, release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const h = harness({ requestAbortSignal: deadlines.signal, handle(endpoint, options, state) {
+      if (endpoint === "business-profile" && options.method === "POST" && first) {
+        first = false;
+        const input = JSON.parse(options.body);
+        // Simulate a committed write whose browser receipt never arrives.
+        state.profile = { organizationName: input.organizationName, businessDetails: input.businessDetails };
+        state.revision++;
+        return stalledPart === "transport" ? pending : { ok: true, status: 200, json: () => pending };
+      }
+    }});
+    await flush();
+    const before = deadlines.calls.length;
+    h.element("business-details").value = "Stored but response stalled";
+    const save = h.element("business-profile-form").emit("submit");
+    await flush();
+    const budget = deadlines.calls.slice(before).find(call => call.ms === 8_000);
+    assert.ok(budget, "POST has no bounded profile deadline");
+    assert.equal(h.element("business-details").disabled, true);
+    budget.controller.abort(new Error("Profile POST timed out"));
+    await save;
+    assertScrubbed(h);
+    assert.equal(h.element("profile-retry").hidden, false);
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.requests.filter(request => request.method === "POST").length, 1);
+    h.element("profile-retry").emit("click");
+    await flush();
+    assert.equal(h.element("business-details").value, "Stored but response stalled");
+    h.element("business-details").value = "New revision";
+    await h.element("business-profile-form").emit("submit");
+    assert.equal(h.requests.filter(request => request.method === "POST").at(-1).body.expectedRevision, 2);
+    const old = { revision: 2, profile: { organizationName: "Private A", businessDetails: "Stored but response stalled" }, state: "saved" };
+    release(stalledPart === "transport" ? response(200, old) : old);
+    await flush();
+    assert.equal(h.element("business-details").value, "New revision");
+  }
+);
+
+test("uncertain durability feedback distinguishes visible values from durable storage", async () => {
+  const h = harness({ handle(endpoint, options, state) {
+    if (endpoint === "business-profile" && options.method === "POST") {
+      const input = JSON.parse(options.body);
+      state.profile = { organizationName: input.organizationName, businessDetails: input.businessDetails };
+      state.revision++;
+      return response(200, { revision: state.revision, profile: state.profile, state: "durabilityUnconfirmed" });
+    }
+  }});
+  await flush();
+  await h.element("business-profile-form").emit("submit");
+  const feedback = h.element("profile-status").textContent;
+  assert.match(feedback, /durable storage could not be confirmed/i);
+  assert.doesNotMatch(feedback, /Reload to verify/i);
+  assert.match(feedback, /fresh read.*visible value, not durable storage/i);
 });

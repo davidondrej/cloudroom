@@ -87,3 +87,31 @@ genuine stale revision/draft/recovery and held replacement identity checks.
 All 18 review threads were resolved against verified findings; no production
 release was claimed. The PR is now reconciled with the separate upstream and
 paid-only work in main; rerun the exact integrated candidate before merge.
+
+### Reconciled paid-only candidate and final request recovery
+
+After reconciliation with the paid-only public copy and upstream changes, exact
+source `02274a20f387857927dfe1072acdf7e1f27a24b3` passed [Core](https://github.com/getwinharris/agency/actions/runs/53011519439),
+[App](https://github.com/getwinharris/agency/actions/runs/53011519428),
+[Public web/sample](https://github.com/getwinharris/agency/actions/runs/53011519599)
+and [Source inventory](https://github.com/getwinharris/agency/actions/runs/53011519404).
+The actual [isolated Chrome](https://github.com/getwinharris/agency/actions/runs/53011519599/job/164142272965)
+image `sha256:57cb0d5a66ca369bc29b4d828669fb044eceff93abc50bde3c0754957d6f8fb5`
+served merge revision `1a740a83aff0bd7e725ebff57a469c7a9f45cb33`; 1440×1000
+and 390×844 passed. The excluded desktop packaging workflow failed, not a
+public web deployment or profile result.
+
+Three new independent review findings produced four RED tests on that source:
+a conflict draft was discarded after transient session 503, stalled GET and
+POST/body lacked a request deadline, and the uncertain durability message
+suggested a fresh read could verify storage synchronization. All 30 current
+synthetic profile tests now pass. The client bounds the full profile request
+and body to 8 seconds, longer than the server's 3-second worker deadline; a
+timed-out POST remains ambiguous and requires fresh verified read. A conflict
+draft remains privately in memory during temporary failure, but its DOM is
+scrubbed and it is only shown after a fresh read for the same member. Sign-out
+or identity invalidation discards it, including outstanding operations. The
+UI distinguishes a visible record from confirmed durability. Added actual
+Chrome fixture coverage for transient draft recovery and a deliberately
+stalled body after a real committed save; the final integrated browser/Core
+runs remain required. No production account, signup, billing or data change.
