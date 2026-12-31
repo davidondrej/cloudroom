@@ -238,6 +238,7 @@ pub(super) fn profile_env(
     // Claude's commands run in a non-login bash; Core's hook gives its first one what Codex's `bash -lc` sees (#4247).
     if !shell {
         command.env("CLOUDROOM_LOGIN_ENV", "1");
+        command.env("CLAUDE_CODE_ENTRYPOINT", "cloudroom");
     }
     // Claude prefers an API key over a subscription token, so pass only one. A key the user saved in Cloud
     // environment settings for their app must not replace the login saved here either (#1340).
