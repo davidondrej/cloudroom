@@ -46,7 +46,7 @@ fn verify_member_publication(
         // durable registered account; a replacement account at the same
         // normalized identifier must not inherit this member UUID's scope.
         let identifier =
-            normalize_email(&principal.identifier).map_err(|_| PreflightDecision::Denied)?;
+            normalize_email(&principal.identifier).ok_or(PreflightDecision::Denied)?;
         let records = accounts.read().map_err(|_| PreflightDecision::Denied)?;
         if identifier != principal.identifier
             || !records
