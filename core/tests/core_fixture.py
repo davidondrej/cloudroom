@@ -142,6 +142,14 @@ def codex():
                     event("turn/completed", turn={"id": turn, "status": "failed", "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}})
                     continue
                 reply = {"id": message["id"], "result": {"turn": {"id": turn}}}
+                if Path('auth-state').exists() and Path('auth-state').read_text() == 'unauthorized':
+                    # The fixture refuses a refresh exactly as Codex does; no real account or network is used.
+                    refused = {"message": "Your access token could not be refreshed because your refresh token was already used.", "codexErrorInfo": "unauthorized"}
+                    send(reply)
+                    event("turn/started", turn={"id": turn, "status": "inProgress"})
+                    event("error", turnId=turn, error=refused, willRetry=False)
+                    event("turn/completed", turn={"id": turn, "status": "failed", "error": refused})
+                    continue
                 if text == "reply-first":
                     send(reply)
                     time.sleep(.05)
@@ -1185,6 +1193,24 @@ class RecoveryTests(unittest.TestCase):
         self.service.stop(crash=True); self.env["CLOUDROOM_PREVIOUS_EXIT"] = "137"; self.start(); self.ready()
         self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "cut child turn")
         self.assertNotIn("error", child()["receipts"]["task_kid"])
+
+    def test_rejected_codex_login_holds_later_queued_work(self):
+        self.seed(); self.start(); self.ready()
+        login = self.repo / "auth-state"
+        self.prompt("auth_first", "delay auth first")
+        self.wait(lambda: self.status()["current_request"] == "auth_first", "first auth turn running")
+        self.prompt("auth_second", "auth second")
+        self.prompt("auth_third", "auth third")
+        self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
+        login.write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["receipts"]["auth_first"]["state"] == "failed", "auth rejection")
+        self.wait(lambda: self.status()["state"] == "idle" and not self.status().get("current_request"), "auth queue settles")
+        state = self.status()
+        self.assertEqual(
+            (state["queue_paused"], state["queue"], self.turns()),
+            (True, ["auth_second", "auth_third"], ["delay auth first"]),
+        )
 
     def test_manual_stop_keeps_queue_paused_across_restart_until_resume(self):
         self.seed(); self.start(); self.ready()
