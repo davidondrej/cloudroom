@@ -89,6 +89,23 @@ flowchart TD
     ingress_agency_web_www_dot_bapx_dot_in["www.bapx.in · agency-web"] --> webRouter
   end
 
+  subgraph mailStage["Private mail stage · deploy/mail-stage/compose.yml"]
+    mailRunbook["Approved private host staging only · deploy/mail-stage/README.md"]
+    mailImage["Pinned Hestia mail components · deploy/mail-stage/Dockerfile"]
+    mailLauncher["Immutable local image ID · deploy/mail-stage/start-stage.sh"]
+    mailRuntime["Native Exim + Dovecot · deploy/mail-stage/stage.py"]
+    mailSecrets["Read-only private manifest + TLS"]
+    mailData["Independent bounded Maildir + service state"]
+    mailQueue["Independent bounded Exim queue + logs"]
+    mailQA["Disposable synthetic native QA · deploy/mail-stage/test-stage.sh"]
+    mailRunbook --> mailLauncher
+    mailImage --> mailLauncher -->|"Network none, no public ports"| mailRuntime
+    mailSecrets --> mailRuntime
+    mailRuntime --> mailData
+    mailRuntime --> mailQueue
+    mailQA -->|"Private acceptance only"| mailRuntime
+  end
+
   subgraph native["Private desktop and native Core"]
     desktopCI["Desktop packages CI · .github/workflows/desktop-packages.yml"]
     package["macOS, Windows and Linux builds · gui/apps/desktop/"]
@@ -134,6 +151,7 @@ flowchart TD
   workspace --> rust
   workspace --> desktopCI
   workspace --> skills
+  workspace --> mailRunbook
   workspace --> projects
   image --> webChecks
   rollout -->|"Replace only agency-web, verify routes, restore healthy release on failure"| webRuntime

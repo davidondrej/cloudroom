@@ -20,6 +20,15 @@ const docsRegistry = "gui/apps/www/src/docs/pages.ts";
 const workspaceConfig = "gui/pnpm-workspace.yaml";
 const indexPath = "docs/project-index.json";
 const command = "bapx-cli repo inventory";
+const mailStage = {
+  compose: "deploy/mail-stage/compose.yml",
+  entrypoint: "deploy/mail-stage/stage.py",
+  image: "deploy/mail-stage/Dockerfile",
+  launcher: "deploy/mail-stage/start-stage.sh",
+  acceptance: "deploy/mail-stage/test-stage.sh",
+  workflow: ".github/workflows/dynamic-pilot.yml",
+  runbook: "deploy/mail-stage/README.md",
+};
 
 function run(file, args, options) {
   return execFileSync(file, args, { cwd: root, encoding: "utf8", ...options });
@@ -267,6 +276,7 @@ function renderIndex(routers, guides, sources) {
     docs: { registry: docsRegistry, guides },
     release: { workflow, dispatch, smoke_verifier: verifier, smoke_driver: driver, image: dockerfile },
     workspace_config: workspaceConfig,
+    private_mail_stage: mailStage,
     sources,
   }, null, 2) + "\n";
 }
@@ -361,6 +371,23 @@ flowchart TD
 ${edges.join("\n")}
   end
 
+  subgraph mailStage["Private mail stage · deploy/mail-stage/compose.yml"]
+    mailRunbook["Approved private host staging only · deploy/mail-stage/README.md"]
+    mailImage["Pinned Hestia mail components · deploy/mail-stage/Dockerfile"]
+    mailLauncher["Immutable local image ID · deploy/mail-stage/start-stage.sh"]
+    mailRuntime["Native Exim + Dovecot · deploy/mail-stage/stage.py"]
+    mailSecrets["Read-only private manifest + TLS"]
+    mailData["Independent bounded Maildir + service state"]
+    mailQueue["Independent bounded Exim queue + logs"]
+    mailQA["Disposable synthetic native QA · deploy/mail-stage/test-stage.sh"]
+    mailRunbook --> mailLauncher
+    mailImage --> mailLauncher -->|"Network none, no public ports"| mailRuntime
+    mailSecrets --> mailRuntime
+    mailRuntime --> mailData
+    mailRuntime --> mailQueue
+    mailQA -->|"Private acceptance only"| mailRuntime
+  end
+
   subgraph native["Private desktop and native Core"]
     desktopCI["Desktop packages CI · .github/workflows/desktop-packages.yml"]
     package["macOS, Windows and Linux builds · gui/apps/desktop/"]
@@ -406,6 +433,7 @@ ${edges.join("\n")}
   workspace --> rust
   workspace --> desktopCI
   workspace --> skills
+  workspace --> mailRunbook
   workspace --> projects
   image --> webChecks
   rollout -->|"Replace only agency-web, verify routes, restore healthy release on failure"| webRuntime
@@ -414,6 +442,42 @@ ${edges.join("\n")}
   rust --> sandboxRunner
   siteData -->|"Read-only mount"| staticPilot
 `;
+}
+
+function validateMailStage(tracked) {
+  for (const source of Object.values(mailStage)) {
+    if (!tracked.has(source) || !statSync(join(root, source), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Private mail stage source is missing or untracked: ${source}.`);
+    }
+  }
+  let config;
+  const id = "sha256:" + "a".repeat(64);
+  try {
+    config = JSON.parse(run("docker", ["compose", "--env-file", "/dev/null",
+      "--project-name", "agency-mail-map", "--file", mailStage.compose, "config", "--format", "json",
+      "--no-env-resolution", "--no-path-resolution",
+    ], { env: { ...process.env, LC_ALL: "C", BAPX_MAIL_IMAGE_ID: id,
+      BAPX_MAIL_HOSTNAME: "mail.inventory.test", BAPX_MAIL_CONFIG: "/inventory/config",
+      BAPX_MAIL_DATA: "/inventory/mail", BAPX_MAIL_QUEUE: "/inventory/queue" } }));
+  } catch (error) {
+    throw new Error(`Could not read ${mailStage.compose} with Docker Compose. ${error.message}`);
+  }
+  const services = config.services ?? {};
+  const service = services["mail-stage"] ?? {};
+  const volumes = service.volumes ?? [];
+  const binds = volumes.map((volume) => [volume.type, volume.target, volume.read_only === true])
+    .sort((left,right)=>compare(left[1], right[1]));
+  const wanted = [["bind", "/config", true], ["bind", "/var/lib/bapx-mail", false],
+    ["bind", "/var/spool/bapx-mail", false]];
+  if (Object.keys(services).length !== 1 || service.image !== id || service.network_mode !== "none"
+      || service.read_only !== true || service.pull_policy !== "never" || service.ports?.length
+      || service.networks && Object.keys(service.networks).length || service.labels && Object.keys(service.labels).length
+      || JSON.stringify(binds) !== JSON.stringify(wanted)) {
+    throw new Error("Private mail stage isolation or state mounts differ from the mapped configuration.");
+  }
+  requireSource(mailStage.launcher, ["immutable local image ID", "docker image inspect", "up -d --no-build"]);
+  requireSource(mailStage.entrypoint, ["private .test hostname", "network-none only", "queue_only = true"]);
+  requireSource(mailStage.workflow, ["private-mail-stage:", "deploy/mail-stage/test-stage.sh"]);
 }
 
 function outputs() {
@@ -444,6 +508,7 @@ function outputs() {
   const routeGroups = validateRoutes(routers);
   const tracked = new Set(run("git", ["ls-files", "-z"]).split("\0"));
   const guides = publishedGuides(ci, tracked);
+  validateMailStage(tracked);
   validateIngress(service);
   requireSource(workflow, ["branches: [main]", "needs: [app, core]", "needs: web",
     "name: agency-web-release", "docker push", "run: bash deploy/actions-deploy.sh", "deploy-retry:"]);

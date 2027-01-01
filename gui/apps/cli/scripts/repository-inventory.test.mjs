@@ -23,7 +23,8 @@ test("checkout CLI preserves generated outputs and rejects drift without writing
     launcher, "gui/apps/cli/scripts/repository-cli.mjs",
     "gui/apps/cli/scripts/repository-inventory.mjs", mapPath, indexPath,
     compose, inventory.docs.registry, inventory.workspace_config,
-    ...Object.values(inventory.release), ...Object.values(inventory.sources).flat(),
+    ...Object.values(inventory.release), ...Object.values(inventory.private_mail_stage),
+    ...Object.values(inventory.sources).flat(),
     ...inventory.docs.guides.map(({ source }) => source),
     "core/src/web/admin.rs", "deploy/publish-site.sh",
   ]);
@@ -105,6 +106,15 @@ test("checkout CLI preserves generated outputs and rejects drift without writing
     ));
     expectFailure("check", /Public ingress, storage or pilot request isolation differs/);
     write(compose, ingress);
+
+    const privateMail = inventory.private_mail_stage.compose;
+    const privateCompose = read(privateMail);
+    write(privateMail, privateCompose.replace("network_mode: none", "network_mode: host"));
+    expectFailure("check", /Private mail stage isolation or state mounts differ/);
+    write(privateMail, privateCompose);
+    write(privateMail, privateCompose.replace(/^    image: .*$/m, "    image: mutable:tag"));
+    expectFailure("check", /Private mail stage isolation or state mounts differ/);
+    write(privateMail, privateCompose);
 
     const admin = "core/src/web/admin.rs";
     const routes = read(admin);
