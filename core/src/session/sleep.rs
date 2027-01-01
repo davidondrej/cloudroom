@@ -614,7 +614,8 @@ mod tests {
         stop.receipts
             .insert("stop".into(), receipt("stop", "stop", "delivered"));
         let mut other = closed.clone();
-        other.receipts
+        other
+            .receipts
             .insert("start".into(), receipt("start", "start", "accepted"));
 
         for (name, blocked) in [

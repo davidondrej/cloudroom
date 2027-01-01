@@ -805,6 +805,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(after["state"], before["state"])
         self.assertEqual(after["receipts"]["close_lost"], before["receipts"]["close_lost"])
         self.assertEqual(after["queue"], before["queue"])
+        # Drain snapshots the state. The next Core must neither revive the lost
+        # conversation nor lose its uncertain close receipt or native identity.
+        self.service.stop()
+        self.start()
+        restored = self.status()
+        self.assertEqual(restored["state"], "process_lost")
+        self.assertEqual(restored["native_id"], before["native_id"])
+        self.assertEqual(restored["receipts"]["close_lost"], before["receipts"]["close_lost"])
+        self.assertEqual(restored["queue"], [])
+        self.assertEqual(self.turns(), [])
+        self.assertTrue(self.service.request("POST", "/v1/drain", {"hold": True}, 200)["drained"])
         self.service.request("POST", "/v1/drain", {"hold": False}, 200)
 
     def test_a_switch_continues_the_conversation_once_and_a_move_freezes_the_thread(self):
