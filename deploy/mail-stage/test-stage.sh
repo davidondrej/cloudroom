@@ -62,11 +62,15 @@ PY
 if docker run --rm --network bridge "$image" >"$root/refusal" 2>&1; then
     echo "Unexpected network acceptance"; exit 1
 fi
+echo 'CHECK: nonprivate network refusal'
+cat "$root/refusal"
 grep -q network-none "$root/refusal"
 sudo chmod 644 "$root/config/manifest.json"
 if "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
     echo "Unexpected permissive credential file acceptance"; exit 1
 fi
+echo 'CHECK: permissive manifest refusal'
+cat "$root/refusal"
 grep -q 'unsafe configuration file mode' "$root/refusal"
 sudo chmod 600 "$root/config/manifest.json"
 mkdir "$root/unbounded"
@@ -74,6 +78,8 @@ sudo chown root:root "$root/unbounded"
 if BAPX_MAIL_DATA="$root/unbounded" "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
     echo "Unexpected unbounded storage acceptance"; exit 1
 fi
+echo 'CHECK: unbounded storage refusal'
+cat "$root/refusal"
 grep -q 'dedicated root-owned filesystem required' "$root/refusal"
 test -z "$(sudo ls -A "$root/mail")" && test -z "$(sudo ls -A "$root/queue")"
 echo 'PASS: startup refused network, permissive manifest and unbounded state'
@@ -110,8 +116,8 @@ PY
     printf '%s()\n' "$1"
 }
 "${compose[@]}" up -d --no-build
-id_before="$("${compose[@]}" ps -q mail-stage)"
-test -n "$id_before"
+id_before="$("${compose[@]}" ps -aq mail-stage)"
+if ! test -n "$id_before"; then "${compose[@]}" logs --tail=80 mail-stage; exit 1; fi
 docker inspect "$id_before" --format 'STAGE network={{.HostConfig.NetworkMode}} root_read_only={{.HostConfig.ReadonlyRootfs}} memory={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} cpu={{.HostConfig.NanoCpus}} port_bindings={{json .HostConfig.PortBindings}}'
 if ! fixture phase1 | "${compose[@]}" exec -T mail-stage python3 -; then
     "${compose[@]}" logs --tail=80 mail-stage
@@ -121,13 +127,15 @@ docker stats --no-stream --format 'STAGE memory={{.MemUsage}} processes={{.PIDs}
 if "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
     echo "Unexpected simultaneous state owner"; exit 1
 fi
+echo 'CHECK: simultaneous state owner refusal'
+cat "$root/refusal"
 grep -q 'state filesystem already owned by running stage' "$root/refusal"
 echo 'PASS: simultaneous state owner denied'
 "${compose[@]}" stop mail-stage
 "${compose[@]}" rm -f mail-stage
 "${compose[@]}" up -d --no-build
-id_after="$("${compose[@]}" ps -q mail-stage)"
-test -n "$id_after" && test "$id_before" != "$id_after"
+id_after="$("${compose[@]}" ps -aq mail-stage)"
+if ! test -n "$id_after" || test "$id_before" = "$id_after"; then "${compose[@]}" logs --tail=80 mail-stage; exit 1; fi
 if ! fixture phase2 | "${compose[@]}" exec -T mail-stage python3 -; then
     "${compose[@]}" logs --tail=80 mail-stage
     exit 1
@@ -143,6 +151,8 @@ PY
 if "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
     echo "Unexpected state adoption"; exit 1
 fi
+echo 'CHECK: wrong instance refusal'
+cat "$root/refusal"
 grep -q 'unmatched stage identity/topology' "$root/refusal"
 echo 'PASS: replacement preserved both independent bounded filesystems; foreign instance rejected'
 echo 'No external email, public DNS, customer account or live deployment.'
