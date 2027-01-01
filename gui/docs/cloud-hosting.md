@@ -30,8 +30,11 @@ visit the public pilot but cannot use operator management tools. Git-based
 publish and rollback were rehearsed in staging. A [three-plan static hosting
 fixture](https://github.com/getwinharris/bapX-control-panel/actions/runs/53011468430/job/164142099534)
 also passed isolated native publication and rollback over strict local HTTPS,
-including site-limit denial and preservation of newer private data. This is
-not customer self-service, a paid entitlement or an external domain test.
+including site-limit denial and preservation of newer private data. A separate
+[Node edge fixture](https://github.com/getwinharris/bapX-control-panel/actions/runs/53060980561/job/164305646059)
+rehearsed Git-based Node 24 rollback in isolated workers behind Hestia's HTTPS
+edge, not a live customer runtime. These are not customer self-service, paid
+entitlement or external domain tests.
 
 ## Connect a custom domain
 
