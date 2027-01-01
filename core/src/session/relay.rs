@@ -843,8 +843,12 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
                 .values()
                 .any(|o| o.session_id != s.session_id && visible(o))
         };
-        (!waiting && s.parent_session.is_none() && !(archive && (s.busy() || others())))
-            .then(|| (s.session_id.clone(), report.clone()))
+        // Archiving may stop this sandbox; a remote parent must first settle its owed result.
+        let parent_pending = || s.parent_thread().is_some() && owed(s).next().is_some();
+        (!waiting
+            && s.parent_session.is_none()
+            && !(archive && (s.busy() || others() || parent_pending())))
+        .then(|| (s.session_id.clone(), report.clone()))
     })
 }
 
@@ -1497,6 +1501,145 @@ mod tests {
             local.sessions["main"].last_app_prompt.as_ref().unwrap()["request_id"],
             "app_0123456789ab_x"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_archive_waits_for_the_remote_parent_result_receipt() {
+        for parent_outcome in ["delivered", "rejected"] {
+            let dir = std::env::temp_dir().join(format!(
+                "bapx-archive-parent-order-{}-{parent_outcome}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut local = Local::open(&dir).unwrap();
+            let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":"thr_parent"}});
+            let prompt = json!({"request_id":"p","command":"prompt","state":"accepted","input":{}});
+            local.append("main", "receipt", start, None).unwrap();
+            local.append("main", "receipt", prompt, None).unwrap();
+            local
+                .append(
+                    "main",
+                    "state",
+                    json!({"state":"running","request_id":"p"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    "main",
+                    "archive",
+                    json!({"archived":true,"self":true,"wake":"w"}),
+                    None,
+                )
+                .unwrap();
+            assert!(next_thread_report(&local).is_none(), "turn still running");
+            local
+                .append(
+                    "main",
+                    "child_reply",
+                    json!({"request_id":"p","text":"fixture result"}),
+                    None,
+                )
+                .unwrap();
+            local.finish_receipt("main", "p", "completed").unwrap();
+            local
+                .append("main", "state", json!({"state":"idle"}), None)
+                .unwrap();
+            let (session, turn, body, key) = next_report(&local, u64::MAX).unwrap();
+            assert_eq!((session.as_str(), turn.as_str()), ("main", "p"));
+            assert_eq!(body["reply"], "fixture result");
+            assert!(
+                next_thread_report(&local).is_none(),
+                "an archive must not stop the sandbox before its parent gets the result"
+            );
+            // A transient relay failure leaves no settlement receipt. Restart and retry exactly the owed turn.
+            drop(local);
+            let mut local = Local::open(&dir).unwrap();
+            assert!(next_thread_report(&local).is_none());
+            let (_, retry, retry_body, _) = next_report(&local, u64::MAX).unwrap();
+            assert_eq!((retry, retry_body), (turn.clone(), body));
+            local
+                .append(
+                    "main",
+                    "parent_report",
+                    json!({"request_id":"unrelated"}),
+                    None,
+                )
+                .unwrap();
+            assert!(next_thread_report(&local).is_none());
+            // watch_reports writes a receipt on success or permanent refusal, but not on a retryable failure.
+            let settlement = if parent_outcome == "delivered" {
+                json!({"request_id":turn,"reply":key.expect("new result is reportable")})
+            } else {
+                json!({"request_id":turn})
+            };
+            local
+                .append("main", "parent_report", settlement, None)
+                .unwrap();
+            drop(local);
+            let mut local = Local::open(&dir).unwrap();
+            assert!(next_report(&local, u64::MAX).is_none());
+            let (_, report) = next_thread_report(&local).expect("settled parent result");
+            assert_eq!(
+                (report["kind"].as_str(), report["wake"].as_str()),
+                (Some("archived"), Some("w"))
+            );
+            // The unrelated thread remains independently visible and must continue to block sandbox archive.
+            let sibling =
+                json!({"request_id":"s2","command":"start","state":"completed","input":{}});
+            local.append("sibling", "receipt", sibling, None).unwrap();
+            local
+                .append("sibling", "state", json!({"state":"idle"}), None)
+                .unwrap();
+            assert!(!local.sessions["sibling"].archived);
+            assert!(next_thread_report(&local).is_none());
+            local
+                .append(
+                    "sibling",
+                    "archive",
+                    json!({"archived":true,"user":true}),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(next_thread_report(&local).unwrap().0, "main");
+            drop(local);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn standalone_self_archive_needs_no_remote_parent_receipt() {
+        let dir =
+            std::env::temp_dir().join(format!("bapx-archive-standalone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        let turn = json!({"request_id":"p","command":"prompt","state":"completed","input":{}});
+        local.append("main", "receipt", start, None).unwrap();
+        local
+            .append(
+                "main",
+                "state",
+                json!({"state":"running","request_id":"p"}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "main",
+                "archive",
+                json!({"archived":true,"self":true,"wake":"w"}),
+                None,
+            )
+            .unwrap();
+        local.append("main", "receipt", turn, None).unwrap();
+        local
+            .append("main", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        assert!(next_report(&local, u64::MAX).is_none());
+        assert_eq!(next_thread_report(&local).unwrap().1["kind"], "archived");
+        drop(local);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
