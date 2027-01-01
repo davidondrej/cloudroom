@@ -6,6 +6,7 @@ on:
       - 'deploy/app-sample/**'
       - 'deploy/dynamic-pilot/**'
       - 'deploy/durable-hosting-fixture/**'
+      - 'deploy/mail-stage/**'
       - 'starters/app-admin/**'
       - '.github/workflows/dynamic-pilot.yml'
   workflow_dispatch:
@@ -39,3 +40,26 @@ jobs:
           export BAPX_FIXTURE_CHROME="$(command -v google-chrome)"
           test -x "$BAPX_FIXTURE_CHROME"
           node --test deploy/durable-hosting-fixture/recovery.test.mjs
+
+  private-mail-stage:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: getwinharris/bapX-control-panel
+          ref: d84cc0afba6e5ee785009aa04569d8a017e86a4a
+          path: .mail-dependency
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: getwinharris/bapX-control-panel
+          ref: 790a0af86aa4172312fd24756667863f3e477cda
+          path: .mail-qa
+          persist-credentials: false
+      - name: Validate isolated mail stage package
+        run: bash deploy/mail-stage/test-stage.sh .mail-dependency .mail-qa

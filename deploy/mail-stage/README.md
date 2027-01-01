@@ -1,0 +1,146 @@
+# Private mail stage (not a public mail service)
+
+Issue [#141](https://github.com/getwinharris/agency/issues/141) owns platform mail.
+[#194](https://github.com/getwinharris/agency/pull/194), public signup and recovery,
+production sender configuration, customer mail, webmail and billing remain
+separately gated. This package is not on the first-party web release path.
+Do not install the full panel or attach this service to existing Traefik.
+
+## Source and boundary
+
+The reviewed Hestia fork [stable revision d84cc0af](https://github.com/getwinharris/bapX-control-panel/tree/d84cc0afba6e5ee785009aa04569d8a017e86a4a)
+is a separate build context. Its installer chooses Exim's 4.95 template for the
+actual Exim 4.99 package; the image includes that exact template, native Dovecot
+2.4 passwd-file configuration and reviewed Maildir quota driver, and upstream
+GPLv3 notice/source reference. The materializer checks all four Git blob IDs
+before startup, extracts the exact detainted router, transport, and auth stanzas,
+and applies the stable installer's Dovecot 2.4 direct-home substitution.
+No Hestia panel, HTTP/web, SQL, FTP, DNS, POP3 or anti-virus daemon is added.
+Python is used only as an operator-side strict manifest validator/config
+materializer and PID1 supervisor, not an SMTP or IMAP implementation or a
+first-party web runtime. Exim and Dovecot handle the actual mail protocols.
+The package is intentionally a local-only **stage** (private .test identities,
+SMTP 2525 STARTTLS and IMAPS 2993 on the container's loopback). It cannot send
+outside the stage or receive public mail. No ingress, no Docker socket, no
+Traefik network, no remote router, no public certificates or DNS changes.
+It is not a live webmail server.
+
+The image pins the Ubuntu 26.04 base digest and the tested Exim and Dovecot
+distro package versions. APT verifies the distro signatures. Build dependencies
+are still resolved by APT; the package versions alone do not imply
+bit-for-bit identical builds. Save the actual built image ID, exact source SHA,
+package listing and image archive SHA256 in the operator's private receipt.
+Do not use a mutable tag alone as release identity. Do not publish an image or
+accept an upstream/package update without re-running the private verification.
+Preserve all component notices and obtain corresponding source under the
+applicable licenses if distributing any derivative image.
+
+## Before any installation on the existing VPS
+
+No second VPS or new paid service. Get explicit approval of the actual host
+access, package/container installation and security-sensitive configuration.
+The initial inspection is read-only: identify existing Compose projects,
+Traefik/HTTPS listeners, existing mail listeners, free memory/disk/inodes,
+cgroup v2 limits, and verified backups; record all six current site health/SHA
+values. Do not alter existing customer data, site routes or reservations.
+If there is insufficient capacity for the separate bounded state filesystems
+and limited container, stop without starting this stage.
+
+Build on an approved host or runner from the exact reviewed Agency source,
+using a separate clean checkout of the stable Hestia source. Verify both
+revisions and working trees. The build context is only this directory; never
+include credentials or mail data. For example, after approval:
+
+~~~sh
+docker build --build-context "hestia=$VERIFIED_HESTIA_CHECKOUT" \
+  -t "$LOCAL_REVIEWED_IMAGE_TAG" deploy/mail-stage
+docker image inspect "$LOCAL_REVIEWED_IMAGE_TAG" --format '{{.Id}} {{.Size}}'
+~~~
+
+Keep the private configuration outside source, in a root-owned 0700
+directory with root-owned regular files. Required:
+- manifest.json (0600): exact fields instanceId, hostname, domains.
+  instanceId is a new canonical UUID; hostname and mail domains end in
+  .test. domains maps each full domain to slot (unique integer 1–8) and
+  mailboxes (localpart keys mapping to hash and quotaMiB). At most 32
+  mailboxes total, each 1–64 MiB, aggregate <=256 MiB and <=75% of the
+  private mail filesystem. Slots are fixed local Unix isolation identities,
+  not real customer accounts or paid entitlements. Use unrelated disposable
+  addresses and independently generated strong credentials. Generate each
+  hash using the pinned image's native doveadm pw -s BLF-CRYPT -r 12
+  interactive prompt, with no plaintext credential written to argv, logs,
+  the manifest or source. Do not use actual customer or platform credentials.
+- ca.crt and leaf.crt, root-owned and not writable by group/others;
+  leaf.key root-owned 0600. Use an operator-managed private CA and leaf
+  with correct hostname SAN, serverAuth, validity, and key match. Do not
+  mount the CA private key. Stage validates the chain and key before touching
+  state. Store recovery copies separately protected.
+- Two new independent, dedicated, persistently mounted bounded file systems:
+  a mail filesystem no greater than 512 MiB and queue/log filesystem no
+  greater than 128 MiB; use a clean root-owned subdirectory on each (not
+  an existing data directory). Allow at least 8 MiB total and 4 MiB free
+  on each at startup. Do not use two arbitrary directories on the shared
+  host filesystem, unbounded Docker named volumes, or a tmpfs for actual
+  persistent staging. Arrange durable disk/filesystem quotas and verify
+  available bytes/inodes before allocating them; this runbook does not
+  perform host partition/mount/security changes. Both state roots carry
+  the same identity and topology marker; replacement rejects mismatched
+  instance, hostname, slots, quota or accounts. No implicit migration,
+  resizing, deletion or foreign-volume adoption.
+
+The distinct Compose project is not part of the Agency web project.
+Set BAPX_MAIL_IMAGE to the local reviewed image tag only after confirming
+its exact image ID; BAPX_MAIL_HOSTNAME to the manifest hostname, and
+BAPX_MAIL_CONFIG, BAPX_MAIL_DATA, BAPX_MAIL_QUEUE to the approved absolute
+paths. Inspect resolved compose config and refuse any network or published
+port. Then start only this project:
+
+~~~sh
+docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml config
+docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml up -d --no-build
+docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml ps
+~~~
+
+The package fails closed without a read-only root and configuration, bounded
+separate storage, cgroup v2 CPU <=1, memory <=256 MiB and PIDs <=64, exact
+Hestia source, private hostname, and loopback-only network. Compose caps
+container logs; native queue/log files live inside the separately bounded
+filesystem. Monitor queue usage and filesystem bytes/inodes, leave reserve,
+and stop sending synthetic test traffic before exhaustion. There is no
+claim of capacity for customer use or production mail. The stage will only
+be accessed through approved local container execution, not public ingress.
+
+## Acceptance and rollback
+
+CI uses disposable GitHub-hosted runner filesystems and reuses panel's pinned
+[#15](https://github.com/getwinharris/bapX-control-panel/pull/15) native mail
+QA at revision 790a0af. The QA harness is not built into the runtime image.
+Run bash deploy/mail-stage/test-stage.sh <stable-checkout> <qa-checkout>
+only in the GitHub-hosted disposable workflow, never on the VPS. It builds
+from exact source, exercises refusals and local native SMTP/IMAP, then
+replaces the container keeping separate state mounts. A failed acceptance
+leaves readiness pending, not released.
+
+For a separately approved existing-VPS stage, generate fresh synthetic
+config and run the same local protocol scenarios with owner-controlled
+test credentials via protected input, not the CI teardown script.
+Require trusted hostname verification, local support and sender message
+receipts, wrong-tenant and relay denial, no plaintext auth or delivery,
+quota-deferred native queue ID, clean container shutdown, replacement
+preserving mail and queue, freed synthetic filler and exact-ID retry once.
+Test isolated backup restore to different resources; record image IDs,
+native queue and message IDs without credentials or user records.
+Recheck all existing HTTPS health/SHA and resource headroom. If any check
+fails, stop just the stage project and preserve both state mounts. Do not
+remove volumes or restart existing services. Rollback to the previously
+verified image using the original protected config and same supported state
+contract only after read-only compatibility review; never overwrite newer
+mail with an older backup. In a partial setup or incompatible layout, stop,
+preserve both state roots, and use a separately approved restore rehearsal.
+An actual successful backup/restore and VPS stage remain required.
+
+Public mail routing, PTR/MX/SPF/DKIM/DMARC, public trusted TLS, anti-spam,
+external relay safeguards and delivery, monitored support inbox, OTP/recovery
+activation and billing are separate future acceptance/approval gates. No
+public or customer data changes, real incoming/outgoing messages, live
+account changes, or payment activation are authorized by this package.

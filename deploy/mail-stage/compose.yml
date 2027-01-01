@@ -1,0 +1,46 @@
+# Private staging only. No dependency on the first-party web project or proxy.
+services:
+  mail-stage:
+    image: ${BAPX_MAIL_IMAGE:?exact locally reviewed image required}
+    pull_policy: never
+    hostname: ${BAPX_MAIL_HOSTNAME:?private manifest hostname required}
+    extra_hosts:
+      - "${BAPX_MAIL_HOSTNAME:?private manifest hostname required}:127.0.0.1"
+    network_mode: none
+    read_only: true
+    cpus: 1.0
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+      - MKNOD
+    tmpfs:
+      - /run:rw,nosuid,nodev,size=16m,mode=0755
+      - /tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777
+    volumes:
+      - type: bind
+        source: ${BAPX_MAIL_CONFIG:?root-owned private config directory required}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BAPX_MAIL_DATA:?separate bounded filesystem required}
+        target: /var/lib/bapx-mail
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BAPX_MAIL_QUEUE:?separate bounded filesystem required}
+        target: /var/spool/bapx-mail
+        bind:
+          create_host_path: false
+    restart: "no"
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 4m
+        max-file: "2"
