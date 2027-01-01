@@ -109,13 +109,37 @@ def check_stage_tls():
 original_phase1=phase1
 def phase1():
     wait_ready(); check_stage_tls()
-    for user in OWNER.values():
+    import grp
+    # Positive controls prove runuser executed under each real Unix identity
+    # and can read/write its owned synthetic mailbox; negative tests therefore
+    # cannot pass merely because runuser or the test command failed to start.
+    probes={}
+    for user,address,slot in ((OWNER[A],SUPPORT,1),(OWNER[B],OTHER,2)):
+        require(run("runuser","-u",user,"--","id","-u").stdout.strip()==str(29000+slot),"tenant uid positive control failed")
+        require(run("runuser","-u",user,"--","id","-g").stdout.strip()==str(grp.getgrnam("mail").gr_gid),"tenant gid positive control failed")
+        require(str(grp.getgrnam("bapx-mail-auth").gr_gid) not in run("runuser","-u",user,"--","id","-G").stdout.split(),"tenant has auth group")
+        probe=maildir(address)/".qa-owner-probe"
+        script="import os, pathlib, sys; os.umask(0o077); p=pathlib.Path(sys.argv[1]); p.open('x').write('synthetic-owner-only'); assert p.read_text()=='synthetic-owner-only'"
+        run("runuser","-u",user,"--","python3","-c",script,str(probe))
+        require(probe.read_text()=="synthetic-owner-only" and probe.stat().st_uid==29000+slot,"tenant own file write failed")
+        require(run("runuser","-u",user,"--","test","-r",str(probe)).returncode==0,"tenant own file read failed")
+        probes[user]=probe
+    print("PASS: both tenant effective UID/GID and owned file read/write positive controls")
+    for user,probe in probes.items():
+        for sibling,other in probes.items():
+            if sibling!=user:
+                require(run("runuser","-u",user,"--","test","-r",str(other),check=False).returncode!=0,"tenant could read sibling probe")
         for command in ("/usr/sbin/exim4","/usr/sbin/sendmail"):
             require(run("runuser","-u",user,"--","test","-x",command,check=False).returncode!=0,"tenant could execute native administration binary")
         for path in ("/run/bapx-mail/tls/leaf.key", "/config/manifest.json", "/config/leaf.key", *[f"/etc/exim4/domains/{domain}/passwd" for domain in OWNER]):
+            require(Path(path).is_file(),"expected private material missing")
             require(run("runuser","-u",user,"--","test","-r",path,check=False).returncode!=0,"mailbox tenant could read auth material")
+        require(stat.S_ISSOCK(Path("/run/dovecot/auth-client").stat().st_mode),"expected native auth socket missing")
         require(run("runuser","-u",user,"--","test","-w","/run/dovecot/auth-client",check=False).returncode!=0,"mailbox tenant could use private auth socket")
-    print("PASS: tenant native administration executable, auth hashes, TLS key and auth socket denied")
+    for user,probe in probes.items():
+        run("runuser","-u",user,"--","rm",str(probe))
+        require(not probe.exists(),"synthetic owner probe cleanup failed")
+    print("PASS: sibling files, tenant native administration executable, auth hashes, TLS key and auth socket denied")
     original_phase1()
 def qlogs(qid):
     path=Path("/var/spool/bapx-mail/logs/mainlog")
