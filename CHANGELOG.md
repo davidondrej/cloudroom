@@ -5,7 +5,7 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
-- Allow an otherwise idle sandbox to drain when only a cleaned-up failed/lost session's terminal uncertain close receipt remains. Preserve its saved history and receipt, all work-present guards and recovery authorization; authenticated production runtime acceptance remains pending.
+- Allow an otherwise idle sandbox to drain when only a cleaned-up failed/lost session's selected close receipt with status `unknown` or `unknown_after_restart` remains. Preserve its saved history and receipt, all work-present guards and recovery authorization; authenticated production runtime acceptance remains pending.
 
 - Core containing #224 keeps remaining prompts paused after a matched Codex login rejection, including across restart and archive/restore; generic Resume cannot release an unverified billing-workspace queue. Inspect, cancel or explicitly reissue in a new session. Older Core can release the queue after rollback; restore Core containing the fix before handling held work. Real-account acceptance remains pending.
 
