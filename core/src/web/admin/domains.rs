@@ -126,7 +126,9 @@ async fn records(resolver: &TokioResolver, name: &str, kind: RecordType) -> Resu
         Err(e) if e.is_no_records_found() => "no_data",
         Err(_) => return Err(LOOKUP_FAILED),
     };
-    Ok(json!({"name":name,"type":kind.to_string(),"status":status,"records":records,"answerScope":scope}))
+    Ok(
+        json!({"name":name,"type":kind.to_string(),"status":status,"records":records,"answerScope":scope}),
+    )
 }
 
 #[cfg(test)]
@@ -160,7 +162,9 @@ mod tests {
         let alias = Record::from_rdata(
             owner.clone(),
             300,
-            RData::CNAME(CNAME(Name::from_ascii("mail-target.example.test.").unwrap())),
+            RData::CNAME(CNAME(
+                Name::from_ascii("mail-target.example.test.").unwrap(),
+            )),
         );
         assert_eq!(answer_scope(&owner, RecordType::TXT, &[]), "none");
         assert_eq!(
