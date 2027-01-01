@@ -154,13 +154,8 @@ mod tests {
     #[test]
     fn wrong_owner_and_alias_cannot_be_direct_observations() {
         let owner = Name::from_ascii("_dmarc.bapx.in.").unwrap();
-        let txt = |name: &str| {
-            Record::from_rdata(
-                Name::from_ascii(name).unwrap(),
-                300,
-                dmarc_txt(),
-            )
-        };
+        let txt =
+            |name: &str| Record::from_rdata(Name::from_ascii(name).unwrap(), 300, dmarc_txt());
         let exact = txt("_DMARC.BAPX.IN.");
         let wrong = txt("_dmarc.bapx.in.example.test.");
         let alias = Record::from_rdata(
