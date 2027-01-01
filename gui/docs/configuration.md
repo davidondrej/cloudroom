@@ -222,7 +222,7 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `bapx-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
-For a bapX Core-managed Codex session, a matched login rejection is an exception: the remaining queue stays paused. Even the same email and plan do not verify the original billing workspace, so generic Resume cannot release it. Inspect the queued work, cancel it, or explicitly issue it in a new session instead.
+For a bapX Core-managed Codex session running a revision with [the #224 rejection fix](https://github.com/getwinharris/agency/pull/224), a matched login rejection is an exception: the remaining queue stays paused. Even the same email and plan do not verify the original billing workspace, so generic Resume cannot release it. Inspect the queued work, cancel it, or explicitly issue it in a new session instead. If Core has been rolled back to an earlier revision, do not Resume the held queue: the old binary may release it. Restore a Core revision containing the fix before handling that queue; use inspection, cancellation or a new-session reissue instead of generic Resume.
 
 The "Streamer mode" toggle in Settings → General hides every `customModels`
 entry from `~/.bb/config.json` in all model lists: the web and mobile pickers,
