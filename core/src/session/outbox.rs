@@ -2,7 +2,7 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -299,74 +299,6 @@ impl Journal {
     /// The replay snapshot (`Local::save_snapshot`), if one was saved.
     pub fn read_snapshot(directory: &Path) -> Option<Vec<u8>> {
         fs::read(directory.join(SNAPSHOT)).ok()
-    }
-
-    // This binding is private to the protected journal directory and never part of its
-    // records, snapshots, responses, or upload stream. Old Core versions leave it alone.
-    fn codex_auth_path(&self, request: &str) -> Option<PathBuf> {
-        let suffix = request.strip_prefix(super::state::CODEX_AUTH_PAUSE)?;
-        if suffix.is_empty()
-            || suffix.len() > 48
-            || !suffix.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-        {
-            return None;
-        }
-        Some(self.directory.join(format!("{request}.account")))
-    }
-
-    pub(super) fn store_codex_auth_binding(&self, request: &str, digest: &str) -> io::Result<()> {
-        let path = self
-            .codex_auth_path(request)
-            .ok_or_else(|| io::Error::other("invalid authentication pause"))?;
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(io::Error::other("invalid authentication binding"));
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(digest.as_bytes())?;
-        file.sync_all()?;
-        sync_directory(&self.directory)
-    }
-
-    pub(super) fn codex_auth_binding(&self, request: &str) -> Option<String> {
-        let path = self.codex_auth_path(request)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        let info = file.metadata().ok()?;
-        if !info.is_file()
-            || info.mode() & 0o077 != 0
-            || info.nlink() != 1
-            || info.len() != 64
-            || info.uid() != self.directory.metadata().ok()?.uid()
-        {
-            return None;
-        }
-        let mut bytes = [0u8; 64];
-        file.read_exact(&mut bytes).ok()?;
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return None;
-        }
-        String::from_utf8(bytes.to_vec()).ok()
-    }
-
-    pub(super) fn remove_codex_auth_binding(&self, request: &str) {
-        if let Some(path) = self.codex_auth_path(request) {
-            let _ = fs::remove_file(path);
-            let _ = sync_directory(&self.directory);
-        }
     }
 
     /// Replaces the snapshot whole. It is only a shortcut: a lost or stale one costs a longer replay, never

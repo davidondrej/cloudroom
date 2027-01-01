@@ -35,7 +35,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -149,14 +149,10 @@ pub struct Session {
     /// `tell` lifts it. A user's Stop while paused makes it the user's until a resume.
     #[serde(default)]
     pub agent_paused: bool,
-    /// A rejected Codex login keeps the existing queue paused until a verified explicit Resume.
-    /// The latest Stop receipt identifies the pause, including a later Stop by the user.
+    /// A rejected Codex login keeps the queue paused because its original billing workspace is unverified.
+    /// The latest Stop receipt identifies the hold, including a later Stop by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_auth_pause: Option<String>,
-    #[serde(skip)]
-    codex_auth_origin: Option<String>,
-    #[serde(skip)]
-    codex_turn_account: Option<(String, String, u64, u64)>,
     #[serde(default)]
     pub compacting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,8 +563,6 @@ pub struct Manager {
     antigravity_models: catalog::CatalogSlot,
     claude_probes: catalog::ClaudeProbes,
     codex_auth: runtime::auth::CodexAuth,
-    codex_account_generation: AtomicU64,
-    codex_account_transition: AtomicU64,
     claude_auth: Arc<runtime::claude_auth::ClaudeAuth>,
     claude_login: runtime::claude_login::ClaudeLogin,
     cursor_auth: runtime::cursor_auth::CursorAuth,
@@ -607,12 +601,6 @@ enum TellOrigin<'a> {
 
 enum CommandOrigin<'a> {
     Direct,
-    VerifiedCodexResume {
-        pause: &'a str,
-        binding: &'a str,
-        digest: &'a str,
-        generation: u64,
-    },
     RelatedMessage(Option<&'a str>),
     TellRevival {
         tell: &'a str,
@@ -789,8 +777,6 @@ impl Manager {
             antigravity_models: catalog::CatalogSlot::default(),
             claude_probes: catalog::ClaudeProbes::default(),
             codex_auth: runtime::auth::CodexAuth::default(),
-            codex_account_generation: AtomicU64::new(0),
-            codex_account_transition: AtomicU64::new(0),
             claude_auth: Arc::new(runtime::claude_auth::ClaudeAuth::default()),
             claude_login: runtime::claude_login::ClaudeLogin::default(),
             cursor_auth: runtime::cursor_auth::CursorAuth::default(),
@@ -2333,44 +2319,11 @@ impl Manager {
             if let Some(receipt) = Self::retry(session, &request, command, &input)? {
                 return Ok(receipt);
             }
-            let auth_resume = matches!(&origin, CommandOrigin::VerifiedCodexResume { .. });
-            if command == "resume" && input["keep_paused"] != true {
-                match (&origin, &session.codex_auth_pause) {
-                    (
-                        CommandOrigin::VerifiedCodexResume {
-                            pause: verified,
-                            binding,
-                            digest,
-                            generation,
-                        },
-                        Some(pause),
-                    ) if *verified == pause.as_str()
-                        && self.stable_codex_account_generation() == Some(*generation)
-                        && session.codex_auth_origin.as_deref() == Some(*binding)
-                        && local.journal.codex_auth_binding(binding).as_deref()
-                            == Some(*digest)
-                        && session.harness == runtime::Kind::Codex
-                        && session.queue_paused
-                        && !session.archived
-                        && session.current_request.is_none()
-                        && matches!(
-                            session.state,
-                            SessionState::Idle
-                                | SessionState::Sleeping
-                                | SessionState::ProcessLost
-                                | SessionState::Suspended
-                                | SessionState::Failed
-                        ) => {}
-                    (CommandOrigin::VerifiedCodexResume { .. }, _) => {
-                        return Err(Error::Conflict(
-                            "authentication pause changed; resume again",
-                        ));
-                    }
-                    (_, Some(_)) => {
-                        return Err(Error::Conflict(runtime::auth::LOGIN_REJECTED));
-                    }
-                    _ => {}
-                }
+            if command == "resume"
+                && input["keep_paused"] != true
+                && session.codex_auth_pause.is_some()
+            {
+                return Err(Error::Conflict(runtime::auth::LOGIN_QUEUE_HELD));
             }
             // Revalidate local related messages as they are accepted (#1296).
             if let CommandOrigin::RelatedMessage(Some(sender)) = origin
@@ -2724,17 +2677,6 @@ impl Manager {
                     local.append(id, "state", json!({"state":SessionState::Pending}), None)?;
                     Next::Start(retry_start.expect("checked failed start"))
                 }
-                "resume" if auth_resume => {
-                    local.finish_receipt(id, &request, "completed")?;
-                    // Reload the verified login in the same native conversation, then run the original queue.
-                    // Do not retry the rejected turn or create an extra "keep working" message.
-                    if local.sessions[id].handle.is_some() {
-                        self.release(&mut local, id);
-                        Next::None
-                    } else {
-                        Next::Resume
-                    }
-                }
                 "resume" => {
                     local.finish_receipt(id, &request, "completed")?;
                     Next::Resume
@@ -2912,23 +2854,6 @@ impl Manager {
                 }
                 (input, reasoning, session.harness)
             };
-            if harness == runtime::Kind::Codex {
-                // Compare the private selected login check with this exact native process.
-                // Missing or transitioning identity must not block an otherwise healthy turn.
-                let account = self.codex_turn_account(&handle).await;
-                let mut local = self.local.lock().unwrap();
-                let session = local.sessions.get_mut(&id).unwrap();
-                if !session
-                    .handle
-                    .as_ref()
-                    .is_some_and(|current| current.same_process(&handle))
-                    || session.current_request.as_deref() != Some(request.as_str())
-                {
-                    return;
-                }
-                session.codex_turn_account = account
-                    .map(|(digest, selected, native)| (request.clone(), digest, selected, native));
-            }
             let input = prompt::with_sent_time(input, now_ms(), harness);
             let (input, notice) = prompt::with_notice(&self.config.state_dir, input);
             // A switched session's first prompt carries the note on its history, whoever sends it (#237).
@@ -3724,10 +3649,8 @@ impl Manager {
                     && session.current_request.is_some()
                     && !session.archived
                 {
-                    // Journal the hold before processing the terminal turn event. A crash or restart must
-                    // not send the rest of the queue on the same rejected login. Existing Stops stay held.
-                    let selected = self.stable_codex_account_generation();
-                    local.hold_codex_auth(id, selected, handle.codex_account_generation())?;
+                    // Journal the hold before the terminal event so later prompts cannot be dispatched.
+                    local.hold_codex_auth(id)?;
                 }
             }
             runtime::Event::ChildRequest(child) => {

@@ -389,7 +389,6 @@ struct Progress {
     model: Option<String>,
     processes: HashSet<String>,
     auto: bool,
-    codex_account_generation: u64,
 }
 impl Progress {
     fn started(&mut self) -> Option<Event> {
@@ -1177,33 +1176,6 @@ impl Handle {
     pub fn request_shutdown(&self) {
         self.process.request_shutdown();
     }
-    /// Read the selected ChatGPT identity from this exact native process without refreshing
-    /// credentials or recording its private response. Unknown identities never authorize a pause.
-    pub(crate) async fn codex_native_account(&self) -> Option<String> {
-        if self.kind != Kind::Codex {
-            return None;
-        }
-        let result = self
-            .process
-            .call_timeout(
-                "account/read",
-                json!({"refreshToken":false}),
-                None,
-                Duration::from_secs(2),
-            )
-            .await
-            .ok()?;
-        let account = &result["account"];
-        if account["type"] != "chatgpt" {
-            return None;
-        }
-        account["email"].as_str().map(str::to_owned)
-    }
-
-    pub(crate) fn codex_account_generation(&self) -> u64 {
-        self.process.progress.borrow().codex_account_generation
-    }
-
     async fn call(&self, method: &str, params: Value) -> io::Result<Value> {
         self.process
             .call_timeout(method, params, None, self.rpc_timeout)

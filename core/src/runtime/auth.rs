@@ -323,6 +323,7 @@ fn redacted(message: &str) -> String {
 }
 /// Codex refused the saved login (401 or similar), as opposed to having none.
 pub const LOGIN_REJECTED: &str = "Your Codex login is missing or expired. Sign in again.";
+pub const LOGIN_QUEUE_HELD: &str = "Codex rejected the login. The original billing workspace cannot be verified. Remaining prompts stay paused. Inspect, cancel, or reissue in a new session.";
 /// A failed check goes to Core's local log with Codex's own words, so we can see why Cloud refused a login.
 /// Only a new error is logged, so a long outage's retries don't fill the log.
 fn failure(error: io::Error) -> Status {
@@ -400,18 +401,6 @@ impl CodexAuth {
     pub async fn verify(&self, config: &Config) -> Status {
         Self::inspect(&mut *self.state.lock().await, config, true).await
     }
-    /// Run a synchronous action against a fresh verification without interleaving a different
-    /// local account login or import through this controller.
-    pub(crate) async fn with_verified<T: Send>(
-        &self,
-        config: &Config,
-        action: impl FnOnce(Status) -> T + Send,
-    ) -> T {
-        let mut state = self.state.lock().await;
-        let status = Self::inspect(&mut state, config, true).await;
-        action(status)
-    }
-
     pub async fn take_switched(&self) -> bool {
         std::mem::take(&mut self.state.lock().await.switched)
     }

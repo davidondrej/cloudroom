@@ -356,7 +356,6 @@ pub(super) struct Protocol {
     tail: Tail,
     root: Option<String>,
     prompt_id: Option<u64>,
-    private_account_probe: Option<u64>,
     forking: Option<u64>,
     compaction: Option<(u64, Option<String>)>,
     // Each limit bucket's latest primary and secondary windows. An update without one keeps it, as the app does.
@@ -387,7 +386,6 @@ impl Protocol {
                 .unwrap_or_default(),
             root: resume.map(|s| s.id.clone()),
             prompt_id: None,
-            private_account_probe: None,
             forking: None,
             compaction: None,
             windows: HashMap::new(),
@@ -425,16 +423,7 @@ impl Protocol {
     }
 }
 impl Adapter for Protocol {
-    fn validate(&self, method: &str, _params: &Value) -> io::Result<()> {
-        if method == "account/read" && self.private_account_probe.is_some() {
-            return Err(io::Error::other("account probe already pending"));
-        }
-        Ok(())
-    }
     fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value {
-        if method == "account/read" {
-            self.private_account_probe = Some(id);
-        }
         if request.is_some() {
             self.prompt_id = Some(id);
             // Each turn hears about credits again, so a guarded turn is stopped even if an earlier one saw them.
@@ -459,28 +448,6 @@ impl Adapter for Protocol {
         raw: String,
         state: &mut Progress,
     ) -> io::Result<Vec<Event>> {
-        // The process driver still forwards the correlated RPC result to its private caller.
-        // Never interpret it as a native thread identity, or send account data into history.
-        if matches!(
-            value["method"].as_str(),
-            Some("account/updated" | "account/login/completed")
-        ) {
-            state.codex_account_generation = state.codex_account_generation.wrapping_add(1);
-        }
-        if self.private_account_probe.is_some()
-            && value["id"].as_u64() == self.private_account_probe
-        {
-            if value.get("method").is_none() {
-                self.private_account_probe = None;
-            }
-            return Ok(Vec::new());
-        }
-        if matches!(
-            value["method"].as_str(),
-            Some("account/updated" | "account/login/completed")
-        ) {
-            return Ok(Vec::new());
-        }
         if let Some(path) = value
             .pointer("/params/thread/path")
             .or_else(|| value.pointer("/result/thread/path"))
@@ -573,7 +540,6 @@ impl Adapter for Protocol {
                 *state = Progress {
                     native: Some(id.to_owned()),
                     finished: true,
-                    codex_account_generation: state.codex_account_generation,
                     ..Progress::default()
                 };
                 events.push(Event::Record {
@@ -667,7 +633,6 @@ impl Adapter for Protocol {
                             request: Some(format!("auto_{id}")),
                             native_turn: Some(id.into()),
                             auto: true,
-                            codex_account_generation: state.codex_account_generation,
                             ..Progress::default()
                         };
                         events.splice(0..0, state.started());
@@ -725,7 +690,7 @@ impl Adapter for Protocol {
                     && params["turn"]["error"]["codexErrorInfo"] == "unauthorized"
                 {
                     events.push(Event::Authentication { accepted: false });
-                    error = Some(super::auth::LOGIN_REJECTED.to_owned());
+                    error = Some(super::auth::LOGIN_QUEUE_HELD.to_owned());
                 }
                 events.extend(state.finished(
                     params["turn"]["status"].as_str().unwrap_or("unknown"),
@@ -902,60 +867,6 @@ pub(super) fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_private_account_read_cannot_write_native_history_or_identity() {
-        let profile = HarnessConfig {
-            binary: "codex".into(),
-            home: "/nonexistent".into(),
-            model: "fixture".into(),
-            provider: None,
-        };
-        let mut codex = Protocol::new(&profile, None, None);
-        let mut state = Progress::default();
-        let params = json!({"refreshToken":false});
-        codex.encode(77, "account/read", params.clone(), None);
-        assert!(codex.validate("account/read", &params).is_err());
-        let notification = json!({"id":77,"method":"account/updated","params":{"thread":{"id":"wrong","path":"/wrong"}}});
-        assert!(
-            codex
-                .receive(&notification, notification.to_string(), &mut state)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(codex.validate("account/read", &params).is_err());
-        let result = json!({"id":77,"result":{"account":{"type":"chatgpt","email":"private@example.invalid"},"thread":{"id":"wrong","path":"/wrong"}}});
-        assert!(
-            codex
-                .receive(&result, result.to_string(), &mut state)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            codex.response(&result).unwrap().1.unwrap(),
-            result["result"]
-        );
-        assert!(codex.validate("account/read", &params).is_ok());
-        codex.encode(78, "account/read", params, None);
-        let error = json!({"id":78,"error":{"code":-1,"message":"PRIVATE-ACCOUNT-ERROR"}});
-        assert!(
-            codex
-                .receive(&error, error.to_string(), &mut state)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(codex.response(&error).unwrap().1.is_err());
-        assert!(codex.root.is_none());
-        assert!(codex.tail.path.is_none());
-        let updated = json!({"method":"account/updated","params":{"authMode":"chatgpt"}});
-        assert!(
-            codex
-                .receive(&updated, updated.to_string(), &mut state)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(state.codex_account_generation, 2);
-    }
 
     #[test]
     fn a_refused_turn_says_so_so_its_loop_can_move() {

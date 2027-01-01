@@ -128,8 +128,6 @@ struct Derived {
     harness_pid: Option<u32>,
     usage_limited: bool,
     #[serde(default)]
-    codex_auth_origin: Option<String>,
-    #[serde(default)]
     usage_resets_ms: Option<u64>,
     #[serde(default)]
     resume_loop: Option<String>,
@@ -169,7 +167,6 @@ impl Derived {
             close_request: s.close_request.clone(),
             harness_pid: s.harness_pid,
             usage_limited: s.usage_limited,
-            codex_auth_origin: s.codex_auth_origin.clone(),
             usage_resets_ms: s.usage_resets_ms,
             resume_loop: s.resume_loop.clone(),
             resume_spent: s.resume_spent.clone(),
@@ -196,7 +193,6 @@ impl Derived {
         s.close_request = self.close_request;
         s.harness_pid = self.harness_pid;
         s.usage_limited = self.usage_limited;
-        s.codex_auth_origin = self.codex_auth_origin;
         s.usage_resets_ms = self.usage_resets_ms;
         s.resume_loop = self.resume_loop;
         s.resume_spent = self.resume_spent;
@@ -315,34 +311,15 @@ impl Local {
         counts
     }
 
-    /// Record authentication pause as an ordinary Stop, so an older executable also holds the queue.
-    pub(super) fn hold_codex_auth(
-        &mut self,
-        id: &str,
-        selected_generation: Option<u64>,
-        native_generation: u64,
-    ) -> Result<()> {
-        let session = &self.sessions[id];
-        if session.codex_auth_pause.is_some() {
+    pub(super) fn hold_codex_auth(&mut self, id: &str) -> Result<()> {
+        if self.sessions[id].codex_auth_pause.is_some() {
             return Ok(());
         }
         let request = format!("{CODEX_AUTH_PAUSE}{}_{}", self.journal.last() + 1, now_ms());
-        let account_bound = session
-            .codex_turn_account
-            .as_ref()
-            .filter(|(turn, _, selected, native)| {
-                Some(turn) == session.current_request.as_ref()
-                    && !session.switched_mid_turn
-                    && Some(*selected) == selected_generation
-                    && *native == native_generation
-            })
-            .is_some_and(|(_, account, _, _)| {
-                self.journal
-                    .store_codex_auth_binding(&request, account)
-                    .is_ok()
-            });
+        // The provider account read cannot prove the original billing workspace. Never bind an email
+        // or otherwise infer permission to continue the existing queue from a new login.
         let receipt = json!({"request_id":request,"command":"stop","state":"accepted",
-            "input":{"codex_auth_pause":true,"account_bound":account_bound}});
+            "input":{"codex_auth_pause":true,"account_bound":false}});
         self.append(id, "receipt", receipt, None)?;
         self.finish_receipt(id, &request, "completed")
     }
@@ -555,10 +532,6 @@ impl Local {
                         let authentication = session.harness == runtime::Kind::Codex
                             && receipt.request_id.starts_with(CODEX_AUTH_PAUSE)
                             && receipt.input["codex_auth_pause"] == true;
-                        if authentication {
-                            session.codex_auth_origin = (receipt.input["account_bound"] == true)
-                                .then(|| receipt.request_id.clone());
-                        }
                         // A later Stop changes this revision, never authorizes an unverified resume.
                         if authentication || session.codex_auth_pause.is_some() {
                             session.codex_auth_pause = Some(receipt.request_id.clone());
@@ -573,7 +546,6 @@ impl Local {
                     if receipt.command == "resume" && receipt.input["keep_paused"] != true {
                         session.queue_paused = false;
                         session.codex_auth_pause = None;
-                        session.codex_auth_origin = None;
                     }
                 }
                 if receipt.command == "close" {

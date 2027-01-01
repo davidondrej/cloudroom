@@ -1084,7 +1084,7 @@ async fn resume(
     } else {
         json!({})
     };
-    let receipt = manager.resume_user(&id, body.request_id, input).await?;
+    let receipt = manager.command(&id, body.request_id, "resume", input)?;
     Ok(accepted(&manager, &id, receipt))
 }
 

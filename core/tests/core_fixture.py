@@ -56,17 +56,13 @@ def codex():
                 email = Path('auth-email').read_text() if Path('auth-email').exists() else 'fixture@example.invalid'
                 if native_active and Path('native-auth-email').exists():
                     email = Path('native-auth-email').read_text()
-                if native_active and Path('hold-native-read').exists():
-                    Path('native-read-started').touch()
-                    while not Path('release-native-read').exists():
-                        time.sleep(.01)
+                if native_active:
+                    Path('native-account-read').touch()
                 result = {'account': None if mode == 'missing' else {'type': 'chatgpt', 'email': email, 'planType': 'plus'}, 'requiresOpenaiAuth': True}
             elif method == 'account/rateLimits/read':
                 mode = Path('auth-state').read_text() if Path('auth-state').exists() else 'ready'
-                if Path('hold-auth-check').exists():
-                    Path('auth-check-started').touch()
-                    while not Path('release-auth-check').exists():
-                        time.sleep(.02)
+                if native_active:
+                    Path('native-rate-limit-read').touch()
                 if mode in ('offline', 'unauthorized'):
                     send({'id': message['id'], 'error': {'code': -1, 'message': '401 Unauthorized' if mode == 'unauthorized' else 'Network unavailable'}})
                     continue
@@ -147,7 +143,7 @@ def codex():
                     while not Path("release").exists():
                         time.sleep(.02)
                 if Path("native-account-update").exists():
-                    event("account/updated", email="native-only@example.invalid")
+                    event("account/updated", authMode="chatgpt", planType="plus")
                 turn = str(uuid.uuid4())
                 if text == "limit-delay":
                     # Ends like Codex's plan limit, resetting in 2 minutes.
@@ -1218,6 +1214,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"],
                          "unproved native account must not bind the rejected queue")
         self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
         self.assertNotIn("native-only@example.invalid", json.dumps(state))
         for record in self.state.glob("*.record"):
             self.assertNotIn("native-only@example.invalid", record.read_text())
@@ -1247,23 +1245,6 @@ class RecoveryTests(unittest.TestCase):
         (self.repo / "release").touch()
         self.assert_auth_unbound("switching", "switch_pending", "delay switching")
 
-    def test_rejected_codex_login_switch_during_native_probe_is_unbound(self):
-        self.seed(); self.start(); self.ready()
-        (self.repo / "hold-native-read").touch()
-        self.prompt("probe_switch", "delay probe switch")
-        try:
-            self.wait(lambda: (self.repo / "native-read-started").exists(), "native private check in flight")
-            (self.repo / "auth-email").write_text("other@example.invalid")
-            self.service.request("POST", "/v1/accounts/codex/switched", {})
-        finally:
-            (self.repo / "release-native-read").touch()
-            (self.repo / "hold-native-read").unlink(missing_ok=True)
-        self.wait(lambda: self.turns() == ["delay probe switch"], "native turn after selected switch")
-        self.prompt("probe_pending", "pending")
-        (self.repo / "auth-state").write_text("unauthorized")
-        (self.repo / "release").touch()
-        self.assert_auth_unbound("probe_switch", "probe_pending", "delay probe switch")
-
     def test_rejected_codex_login_native_update_during_turn_is_unbound(self):
         self.seed(); self.start(); self.ready()
         self.prompt("native_update", "delay native update")
@@ -1277,40 +1258,32 @@ class RecoveryTests(unittest.TestCase):
     def test_rejected_codex_login_holds_later_queued_work(self):
         self.seed(); self.start(); self.ready()
         login = self.repo / "auth-state"
+        before = self.service.request("GET", "/v1/accounts/codex")
+        self.assertEqual((before["state"], before["email"], before["plan"]),
+                         ("connected", "fixture@example.invalid", "plus"))
         self.prompt("auth_first", "delay auth first")
         self.wait(lambda: self.status()["current_request"] == "auth_first", "first auth turn running")
-        # The Core receipt precedes its private account probe. Wait for the actual
-        # fake provider turn receipt so the prior login has genuinely been checked.
         self.wait(lambda: self.turns() == ["delay auth first"], "fake provider received first turn")
         self.prompt("auth_second", "auth second")
         self.prompt("auth_third", "auth third")
-        self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
+        original_queue = ["auth_second", "auth_third"]
+        self.assertEqual(self.status()["queue"], original_queue)
         login.write_text("unauthorized")
         (self.repo / "release").touch()
         self.wait(lambda: self.status()["receipts"]["auth_first"]["state"] == "failed", "auth rejection")
         self.wait(lambda: self.status()["state"] == "idle" and not self.status().get("current_request"), "auth queue settles")
         state = self.status()
-        self.assertEqual(
-            (state["queue_paused"], state["queue"], self.turns()),
-            (True, ["auth_second", "auth_third"], ["delay auth first"]),
-        )
-        self.assertIn("Sign in again", state["receipts"]["auth_first"]["error"])
+        self.assertEqual((state["queue_paused"], state["queue"], self.turns()),
+                         (True, original_queue, ["delay auth first"]))
+        self.assertIn("billing workspace cannot be verified", state["receipts"]["auth_first"]["error"])
+        self.assertIn("Remaining prompts stay paused", state["receipts"]["auth_first"]["error"])
         self.assertTrue(state["codex_auth_pause"].startswith("codex_auth_pause_"))
-        self.assertTrue(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"],
-                        "prior verified account binding must be durable")
-        from hashlib import sha256
-        digest = sha256(b"fixture@example.invalid").hexdigest()
-        [binding] = self.state.glob("codex_auth_pause_*.account")
-        self.assertEqual(binding.read_text(), digest)
-        self.assertEqual(binding.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn(digest, json.dumps(state))
-        self.assertNotIn("fixture@example.invalid", json.dumps(state))
-        for record in self.state.glob("*.record"):
-            self.assertNotIn(digest, record.read_text())
-        self.assertNotIn(digest, (self.root / "service.log").read_text())
+        self.assertFalse(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"])
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
 
-        # Candidate -> exact previous Core -> candidate: each binary reads the same synthetic
-        # journal, the old Core sees an ordinary Stop, and no queued request is delivered.
+        # Candidate -> exact previous Core -> candidate. Both readers preserve the ordinary durable Stop.
         self.service.stop()
         snapshot = self.state / "snapshot.json"
         candidate_version = json.loads(snapshot.read_text())["version"]
@@ -1322,42 +1295,47 @@ class RecoveryTests(unittest.TestCase):
                 self.start(); self.ready()
                 old = self.status()
                 self.assertEqual((old["queue_paused"], old["queue"], self.turns()),
-                                 (True, ["auth_second", "auth_third"], ["delay auth first"]))
+                                 (True, original_queue, ["delay auth first"]))
                 self.service.stop()
                 self.assertNotEqual(json.loads(snapshot.read_text())["version"], candidate_version)
             finally:
                 core_e2e.BINARY = candidate
         self.start(); self.ready()
         self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
-                         (True, ["auth_second", "auth_third"], ["delay auth first"]))
+                         (True, original_queue, ["delay auth first"]))
         self.assertTrue(self.status()["codex_auth_pause"])
-        self.assertEqual(binding.read_text(), digest)
         if os.environ.get("BAPX_PREVIOUS_CORE"):
             print("bapX rejected-login rollback: candidate -> previous -> candidate journal replay verified", flush=True)
-        def resume(key, expected):
-            return self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": key}, expected)
-        resume("dead_login", 409)
+
+        def denied_resume(key):
+            response = self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": key}, 409)
+            self.assertIn("billing workspace cannot be verified", response["error"])
+            self.assertIn("Remaining prompts stay paused", response["error"])
+            self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                             (True, original_queue, ["delay auth first"]))
+
+        denied_resume("dead_login")
         login.write_text("ready")
         email = self.repo / "auth-email"
         email.write_text("another@example.invalid")
-        resume("wrong_account", 409)
-        # A verified global account status/switch must not resume the auth-held queue.
+        denied_resume("different_email")
         email.unlink()
-        # Missing, symlinked, or permissive private binding cannot authorize a resume.
-        backup = binding.with_suffix(".fixture-backup")
-        binding.rename(backup)
-        resume("missing_binding", 409)
-        binding.symlink_to(backup)
-        resume("symlink_binding", 409)
-        binding.unlink()
-        backup.rename(binding)
-        binding.chmod(0o644)
-        resume("permissive_binding", 409)
-        binding.chmod(0o600)
-        binding.write_text("0" * 64)
-        resume("different_binding", 409)
-        binding.write_text(digest)
-        self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
+        same = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual((same["account"]["state"], same["account"]["email"], same["account"]["plan"]),
+                         (before["state"], before["email"], before["plan"]))
+        self.assertNotIn("cr_seed", same["continued"])
+        # Same displayed email and plan are not proof of the original billing workspace.
+        denied_resume("same_email_plan")
+        self.service.stop(); self.start(); self.ready()
+        denied_resume("same_email_plan_after_restart")
+        self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "user_stop"}, 202)
+        self.assertEqual(self.status()["codex_auth_pause"], "user_stop")
+        denied_resume("user_stop_stays_held")
+        self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                             {"request_id": "keep_held", "keep_paused": True}, 202)
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, original_queue, ["delay auth first"]))
+
         self.service.request("POST", "/v1/sessions",
                              {"request_id": "sibling", "harness": "codex", "model": "fixture"}, 202)
         sibling = lambda: self.service.session("cr_sibling")
@@ -1374,56 +1352,60 @@ class RecoveryTests(unittest.TestCase):
                   "archived sibling")
         sibling_before = (sibling()["native_id"], sibling()["queue"],
                           sibling()["receipts"]["sibling_queued"]["state"])
-        switched = self.service.request("POST", "/v1/accounts/codex/switched", {})
-        self.assertNotIn("cr_seed", switched["continued"])
-        self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
 
-        # Both a changed binding and a Stop during a fresh account probe must win.
-        def blocked_resume(key, change):
-            (self.repo / "release-auth-check").unlink(missing_ok=True)
-            (self.repo / "auth-check-started").unlink(missing_ok=True)
-            (self.repo / "hold-auth-check").touch()
-            result = []
-            def in_flight():
-                try:
-                    result.append(resume(key, 409))
-                except BaseException as error:
-                    result.append(error)
-            worker = threading.Thread(target=in_flight, daemon=True)
-            worker.start()
-            try:
-                self.wait(lambda: (self.repo / "auth-check-started").exists(), "fresh auth probe in flight")
-                change()
-            finally:
-                (self.repo / "release-auth-check").touch()
-                worker.join(15)
-                (self.repo / "hold-auth-check").unlink()
-            self.assertFalse(worker.is_alive())
-            self.assertEqual(len(result), 1)
-            self.assertNotIsInstance(result[0], BaseException)
-            self.assertTrue(self.status()["queue_paused"])
-            self.assertEqual(self.turns(), ["delay auth first"])
-            self.assertEqual(self.status()["queue"], ["auth_second", "auth_third"])
-        blocked_resume("stale_binding_resume", lambda: binding.chmod(0o644))
-        binding.chmod(0o600)
-        blocked_resume("stale_resume", lambda: self.service.request(
-            "POST", "/v1/sessions/cr_seed/stop", {"request_id": "user_stop"}, 202))
-        self.assertEqual(self.status()["codex_auth_pause"], "user_stop")
-        resume("verified_resume", 202)
-        self.wait(lambda: self.status()["receipts"]["auth_third"]["state"] == "completed",
-                  "verified resume delivered original queue")
-        self.ready()
-        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
-                         (False, [], ["delay auth first", "auth second", "auth third"]))
-        self.assertNotIn("codex_auth_pause", self.status())
+        # Cancel is an explicit user action, not an automatic consequence of a rejected login.
+        self.service.request("POST", "/v1/sessions/cr_seed/cancel",
+                             {"request_id": "cancel_held", "target_request_id": "auth_second"}, 202)
+        self.assertEqual(self.status()["queue"], ["auth_third"])
+        self.assertTrue(self.status()["queue_paused"])
+        self.assertIn("auth_second", self.status()["receipts"])
+        self.assertEqual(self.status()["receipts"]["cancel_held"]["state"], "completed")
         self.assertEqual(self.status()["receipts"]["auth_first"]["state"], "failed")
         self.assertEqual(self.status()["native_id"], self.native)
-        resume("verified_resume", 202)
-        self.assertEqual(self.turns(), ["delay auth first", "auth second", "auth third"])
-        self.assertFalse(binding.exists())
+
+        # Reissuing is a new, explicitly submitted prompt in a separate session under the chosen login.
+        self.service.request("POST", "/v1/sessions",
+                             {"request_id": "reissue", "harness": "codex", "model": "fixture"}, 202)
+        reissue = lambda: self.service.session("cr_reissue")
+        self.wait(lambda: reissue()["state"] == "idle", "new explicit session")
+        self.service.request("POST", "/v1/sessions/cr_reissue/prompts",
+                             {"request_id": "manual_reissue", "text": "auth second"}, 202)
+        self.wait(lambda: reissue()["receipts"]["manual_reissue"]["state"] == "completed",
+                  "explicit new prompt completed")
+        self.service.stop(); self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, ["auth_third"], ["delay auth first"]))
+        self.assertEqual(self.status()["receipts"]["auth_first"]["state"], "failed")
+        self.assertIn("auth_second", self.status()["receipts"])
         self.assertTrue(sibling()["archived"])
         self.assertEqual((sibling()["native_id"], sibling()["queue"],
                           sibling()["receipts"]["sibling_queued"]["state"]), sibling_before)
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
+
+    def test_rejected_codex_legacy_email_binding_cannot_authorize_resume(self):
+        # Even a prior candidate's synthetic bound receipt and sidecar confer no authority.
+        pause = "codex_auth_pause_5_123"
+        pending = {"request_id": "legacy_queued", "command": "prompt", "state": "accepted",
+                   "input": {"text": "hold legacy queue"}}
+        stop = {"request_id": pause, "command": "stop", "state": "completed",
+                "input": {"codex_auth_pause": True, "account_bound": True}}
+        self.seed([("receipt", pending), ("receipt", {**stop, "state": "accepted"}), ("receipt", stop)])
+        sidecar = self.state / f"{pause}.account"
+        from hashlib import sha256
+        legacy_digest = sha256(b"fixture@example.invalid").hexdigest()
+        sidecar.write_text(legacy_digest)
+        sidecar.chmod(0o600)
+        self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"]),
+                         (True, ["legacy_queued"]))
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "legacy_binding_resume"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, ["legacy_queued"], []))
+        self.assertEqual(sidecar.read_text(), legacy_digest)
 
     def test_rejected_codex_without_prior_verified_identity_stays_held(self):
         self.seed(); self.start(); self.ready()
@@ -1466,7 +1448,8 @@ class RecoveryTests(unittest.TestCase):
             self.start(); self.ready()
             self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
                              (True, ["old_pending"], ["delay old auth"]))
-            # Explicit legacy user action with the same now-working fake account.
+            # The old binary can manually release an ordinary Stop. This is rollback behavior,
+            # not a guarantee that the old binary verifies the original workspace.
             (self.repo / "auth-state").write_text("ready")
             self.service.request("POST", "/v1/sessions/cr_seed/resume",
                                  {"request_id": "legacy_resume"}, 202)
@@ -1483,7 +1466,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.status()["receipts"]["old_pending"]["state"], "completed")
         self.assertEqual(self.status()["receipts"]["old_first"]["state"], "failed")
         self.assertEqual(self.status()["native_id"], self.native)
-        # A stale original sidecar/receipt cannot be supplied as a new Stop or Resume.
+        # A stale original authentication receipt cannot be supplied as a new Stop.
         self.service.request("POST", "/v1/sessions/cr_seed/stop",
                              {"request_id": auth_receipt}, 409)
         self.service.request("POST", "/v1/sessions/cr_seed/resume",

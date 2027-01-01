@@ -18,19 +18,6 @@ const REPORT_AGAIN_MS: u64 = 20 * 60 * 1000;
 const SAME_RESET_MS: u64 = 10 * 60 * 1000;
 const PLAN_FILE: &str = "plan-limits.json";
 
-/// Invalidate in-flight account observations without serializing unrelated running turns.
-struct CodexAccountTransition<'a>(&'a Manager);
-impl Drop for CodexAccountTransition<'_> {
-    fn drop(&mut self) {
-        self.0
-            .codex_account_generation
-            .fetch_add(1, Ordering::SeqCst);
-        self.0
-            .codex_account_transition
-            .fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// Plan limits, credits and their ends still to be sent to the website (the newest per harness, with a generation so
 /// an older one in flight never replaces it), what each harness last sent, until when each harness pays with extra
 /// credits (ms), and the login each hold belongs to. Saved in the state folder, so a restart keeps them (ADR 0292).
@@ -68,22 +55,6 @@ impl PlanState {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
-}
-
-/// Bind to the provider-reported, verified ChatGPT account without saving its email.
-fn account_fingerprint(email: &str) -> Option<String> {
-    let email = email.trim().to_ascii_lowercase();
-    if email.is_empty() || email.len() > 320 {
-        return None;
-    }
-    let digest = ring::digest::digest(&ring::digest::SHA256, email.as_bytes());
-    Some(
-        digest
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
 }
 
 /// A plan-limit error that promised a resume time Core will not keep (4 resumes used): point to a switch instead.
@@ -229,16 +200,7 @@ impl Manager {
         if !matches!(status.state, "connected" | "limited") {
             return;
         }
-        {
-            let mut login = self.codex_login.lock().unwrap();
-            if login.is_some()
-                && login.as_deref().and_then(account_fingerprint)
-                    != status.email.as_deref().and_then(account_fingerprint)
-            {
-                self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
-            }
-            *login = status.email.clone();
-        }
+        *self.codex_login.lock().unwrap() = status.email.clone();
         let seen = std::mem::replace(&mut *self.codex_reported.lock().unwrap(), status.limit);
         if seen != status.limit {
             let mut plan = self.plan.lock().unwrap();
@@ -321,135 +283,14 @@ impl Manager {
 
     /// A new Codex login: the old account's limits and credits no longer apply, here or on the website.
     fn codex_login_changed(&self) {
-        self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
         self.invalidate_catalog(runtime::Kind::Codex);
         *self.codex_reported.lock().unwrap() = None;
         self.clear_plan("codex", true);
         self.clear_plan("pi", true);
     }
 
-    fn begin_codex_account_transition(&self) -> CodexAccountTransition<'_> {
-        self.codex_account_transition.fetch_add(1, Ordering::SeqCst);
-        self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
-        CodexAccountTransition(self)
-    }
-
-    pub(super) fn stable_codex_account_generation(&self) -> Option<u64> {
-        let generation = self.codex_account_generation.load(Ordering::SeqCst);
-        if self.codex_account_transition.load(Ordering::SeqCst) != 0
-            || self.codex_account_generation.load(Ordering::SeqCst) != generation
-        {
-            return None;
-        }
-        Some(generation)
-    }
-
-    /// A cached, verified selected login and this particular running Codex process must agree.
-    /// Transitions invalidate the observation through terminal rejection, not just during the probes.
-    pub(super) async fn codex_turn_account(
-        &self,
-        handle: &runtime::Handle,
-    ) -> Option<(String, u64, u64)> {
-        let selected_generation = self.stable_codex_account_generation()?;
-        let native_generation = handle.codex_account_generation();
-        let (status, native) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(5), self.codex_auth.status(&self.config)),
-            handle.codex_native_account(),
-        );
-        let status = status.ok()?;
-        if !matches!(status.state, "connected" | "limited")
-            || self.stable_codex_account_generation() != Some(selected_generation)
-            || handle.codex_account_generation() != native_generation
-        {
-            return None;
-        }
-        let selected = account_fingerprint(status.email.as_deref()?)?;
-        let native = account_fingerprint(&native?)?;
-        if selected != native {
-            return None;
-        }
-        Some((selected, selected_generation, native_generation))
-    }
-
-    /// Only a user's single-session Resume may clear a rejected Codex login's pause. A fresh probe
-    /// checks the selected login without switching it, and the receipt revision is checked again
-    /// under the session lock before release. Ordinary Stop/Resume behavior is untouched.
-    pub async fn resume_user(
-        self: &Arc<Self>,
-        id: &str,
-        request: String,
-        input: Value,
-    ) -> Result<Receipt> {
-        let (pause, binding, expected_account) = {
-            let local = self.local.lock().unwrap();
-            let session = local.sessions.get(id).ok_or(Error::NotFound)?;
-            if let Some(receipt) = Self::retry(session, &request, "resume", &input)? {
-                return Ok(receipt);
-            }
-            if input["keep_paused"] == true {
-                (None, None, None)
-            } else {
-                let binding = session.codex_auth_origin.clone();
-                let expected = binding
-                    .as_deref()
-                    .and_then(|origin| local.journal.codex_auth_binding(origin));
-                (session.codex_auth_pause.clone(), binding, expected)
-            }
-        };
-        let Some(pause) = pause else {
-            return self.command(id, request, "resume", input);
-        };
-        let (Some(binding), Some(expected_account)) = (binding, expected_account) else {
-            return Err(Error::Conflict(
-                "Cannot identify the rejected Codex subscription. Its queue remains paused.",
-            ));
-        };
-        let generation = self
-            .stable_codex_account_generation()
-            .ok_or(Error::Conflict(
-                "Codex login is changing; verify the same subscription again.",
-            ))?;
-        self.codex_auth
-            .with_verified(&self.config, |status| {
-                if self.stable_codex_account_generation() != Some(generation)
-                    || status.state != "connected"
-                    || status.limit.is_some_and(|(credits, _)| credits)
-                {
-                    return Err(Error::Conflict(runtime::auth::LOGIN_REJECTED));
-                }
-                let account = status.email.as_deref().and_then(account_fingerprint);
-                if account.as_deref() != Some(expected_account.as_str()) {
-                    return Err(Error::Conflict(
-                        "Sign in to the same Codex subscription before resuming its queue.",
-                    ));
-                }
-                self.apply_codex_status(&status);
-                let receipt = self.command_inner(
-                    id,
-                    request,
-                    "resume",
-                    input,
-                    false,
-                    CommandOrigin::VerifiedCodexResume {
-                        pause: &pause,
-                        binding: &binding,
-                        digest: &expected_account,
-                        generation,
-                    },
-                )?;
-                self.local
-                    .lock()
-                    .unwrap()
-                    .journal
-                    .remove_codex_auth_binding(&binding);
-                Ok(receipt)
-            })
-            .await
-    }
-
     /// Verify a login installed outside the core, then continue quota-stopped work.
     pub async fn codex_switched(self: &Arc<Self>) -> (runtime::auth::Status, Vec<String>) {
-        let _transition = self.begin_codex_account_transition();
         self.invalidate_catalog(runtime::Kind::Codex);
         let status = self.codex_auth.verify(&self.config).await;
         let continued = if status.state == "connected" {
@@ -900,7 +741,6 @@ impl Manager {
 
     pub async fn codex_login(&self, request: String) -> Result<runtime::auth::Status> {
         self.check_codex_login()?;
-        let _transition = self.begin_codex_account_transition();
         Ok(self.codex_auth.login(&self.config, request).await)
     }
 
@@ -909,7 +749,6 @@ impl Manager {
         credentials: Value,
     ) -> Result<runtime::auth::Status> {
         self.check_codex_login()?;
-        let _transition = self.begin_codex_account_transition();
         let status = self
             .codex_auth
             .import(&self.config, &self.storage, credentials)
