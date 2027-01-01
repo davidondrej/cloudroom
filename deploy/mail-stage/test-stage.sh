@@ -80,7 +80,7 @@ if BAPX_MAIL_DATA="$root/unbounded" "${compose[@]}" run --rm mail-stage >"$root/
 fi
 echo 'CHECK: unbounded storage refusal'
 cat "$root/refusal"
-grep -q 'dedicated root-owned filesystem required' "$root/refusal"
+grep -q 'state filesystem capacity is not bounded' "$root/refusal"
 test -z "$(sudo ls -A "$root/mail")" && test -z "$(sudo ls -A "$root/queue")"
 echo 'PASS: startup refused network, permissive manifest and unbounded state'
 # Reuse the immutable upstream QA script for the native protocol assertions.
