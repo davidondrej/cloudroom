@@ -74,8 +74,8 @@ jobs:
           bash deploy/qa/test-actions-deploy.sh
           bash -n deploy/publish-site.sh
           sudo visudo -cf deploy/web-deploy.sudoers
-      - name: Verify signup availability and private profile regressions
-        run: node --test gui/apps/www/test/signup-retry.test.mjs gui/apps/www/test/business-profile.test.mjs
+      - name: Verify signup, private profile and DNS observation regressions
+        run: node --test gui/apps/www/test/signup-retry.test.mjs gui/apps/www/test/business-profile.test.mjs gui/apps/www/test/dns-owner.test.mjs
       - name: Build
         run: |
           docker build --file deploy/web.Dockerfile --tag agency-web:check \
