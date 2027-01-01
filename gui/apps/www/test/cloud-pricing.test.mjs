@@ -17,12 +17,26 @@ test("planned Cloud cards publish monthly allowances and separate mailbox storag
     for (const term of ["Coming soon", "₹" + price + "/month", limits, storage, mail]) assert.ok(card?.includes(term), name + " " + term);
   }
   assert.match(pricing, /project and website files, media uploads, and saved exports/);
-  assert.match(pricing, /Rendering charges, where applicable, are separate/);
+  assert.match(pricing, /Rendering and compute allowances remain pending before paid checkout opens/);
+  assert.doesNotMatch(pricing, /Rendering charges, where applicable, are separate/i);
   assert.match(pricing, /₹100\/month per GB/);
   assert.match(pricing, /Each additional mailbox costs ₹100\/month/);
   assert.doesNotMatch(pricing, /billed yearly|annual billing|₹21,600|₹43,200/i);
 });
 
+
+test("planned launch uses authorized provider access without a required extra subscription", () => {
+  const pricing = publicPages()["pricing/index.html"];
+  const guide = readFileSync(new URL("../../../docs/cloud-hosting.md", import.meta.url), "utf8");
+  for (const source of [pricing, guide]) {
+    const text = source.replace(/\s+/g, " ");
+    assert.match(text, /Rendering and compute allowances remain pending before paid checkout opens/);
+    assert.match(text, /no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch/i);
+    assert.doesNotMatch(text, /Rendering charges, where applicable, are separate|unlimited (?:rendering|compute)/i);
+  }
+  assert.match(pricing, /Use your own authorized, supported agent plan or API key/);
+  assert.match(guide.replace(/\s+/g, " "), /Bring your own authorized CLI subscription or API credentials/);
+});
 
 test("web launch links and plan preview replace native installer promotion", () => {
   const home = readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8");

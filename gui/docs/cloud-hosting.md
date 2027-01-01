@@ -81,7 +81,7 @@ workspace storage covers project and website files, media uploads and saved
 exports. It is separate from mail storage. Extra shared workspace storage
 is ₹100 per GB per month. An extra mailbox is ₹100 per month and includes its
 own login and 1 GB of mail storage. This does not quote a price to expand an
-existing mailbox. Rendering charges, where applicable, are separate.
+existing mailbox. Rendering and compute allowances remain pending before paid checkout opens.
 
 The plan table describes the intended Cloud/PWA product. Desktop and
 Android installers are not part of its launch. Public checkout, hosted
@@ -98,7 +98,8 @@ For a self-hosted coding session, follow the [Private Core setup](/private-core/
 To install portable skills and register callable tools in your own agent client,
 use the [project skills guide](/project-skills/). Bring your own authorized CLI
 subscription or API credentials. Your bapX account and the agent provider use
-separate credentials and entitlements. Third-party providers may charge
-separately; inherited upstream credit and GPU terms are not bapX
-entitlements. See the [release notes](/release-notes/)
+separate credentials and entitlements. Your AI provider’s own charges remain
+separate; no separate bapX AI-credit subscription or additional
+generation-service subscription is required for the planned launch. Inherited
+upstream credit and GPU terms are not bapX entitlements. See the [release notes](/release-notes/)
 for hosted availability.
