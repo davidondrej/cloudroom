@@ -419,9 +419,8 @@ def terminate_group(child,timeout=3):
         try: child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             raise RuntimeError("native process did not stop; operator recovery required") from None
-    # A daemon leader can exit before its forked children.
-    try: os.killpg(child.pid,signal.SIGKILL)
-    except ProcessLookupError: pass
+    # Do not signal a process-group ID after its leader has been reaped;
+    # an unrelated newly spawned process could reuse that numeric ID.
 
 def serve():
     capacity=guard()

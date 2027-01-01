@@ -19,6 +19,8 @@ cleanup() {
     docker image rm "$image" "$image-wrong" "$BAPX_MAIL_IMAGE_ID" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# CI-only diagnostics for the private held-state journey before cleanup.
+trap 'status=$?; if test -n "${held_id:-}"; then docker inspect "$held_id" --format "HELD state={{json .State}}" || true; docker logs --tail 80 "$held_id" 2>&1 || true; fi; echo "private-stage QA failed at line $LINENO with status $status"; exit "$status"' ERR
 hestia="${1:?exact stable checkout required}"
 qa="${2:?exact existing QA checkout required}"
 test "$(git -C "$hestia" rev-parse HEAD)" = d84cc0afba6e5ee785009aa04569d8a017e86a4a
@@ -279,23 +281,31 @@ held_compose=("${compose[@]}" -f "$root/held.yml")
 "${held_compose[@]}" up -d --no-build
 held_id="$("${held_compose[@]}" ps -aq mail-stage)"
 # The wrapper PID is in the isolated container namespace, not a host PID.
-for i in $(seq 1 40); do
-    if "${held_compose[@]}" exec -T mail-stage python3 -c 'from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); assert p.exists(); assert "\tT " in Path("/proc/"+p.read_text()+"/status").read_text()' >/dev/null 2>&1; then break; fi
+ready=false
+for i in $(seq 1 20); do
+    if docker exec "$held_id" python3 -c 'from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); assert p.exists(); assert next(x for x in Path("/proc/"+p.read_text()+"/status").read_text().splitlines() if x.startswith("State:")).split()[1]=="T"' >/dev/null 2>&1; then ready=true; break; fi
     sleep .2
 done
+test "$ready" = true
+echo "CHECK: native queue child held before exec"
 fixture hold_enqueue | "${held_compose[@]}" exec -T mail-stage python3 -
+echo "CHECK: sending graceful TERM to isolated supervisor"
 docker kill --signal TERM "$held_id" >/dev/null
+echo "CHECK: TERM sent; verifying intake stopped while child held"
 # Intake closed, held native child still alive; release before the bounded
 # drain deadline. This proves graceful stop, not arbitrary crash atomicity.
-"${held_compose[@]}" exec -T mail-stage python3 -c 'import socket,time; from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); pid=p.read_text(); end=time.monotonic()+5
+docker exec "$held_id" python3 -c 'import socket,time; from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); pid=p.read_text(); end=time.monotonic()+5
 while time.monotonic()<end:
     with socket.socket() as s:
         if s.connect_ex(("127.0.0.1",2525))!=0: break
     time.sleep(.1)
 else: raise RuntimeError("SMTP intake still open")
-assert "\tT " in Path("/proc/"+pid+"/status").read_text()'
-"${held_compose[@]}" exec -T mail-stage sh -c 'kill -CONT "$(cat /run/bapx-mail/qa-held)"'
-test "$(docker wait "$held_id")" = 0
+assert next(x for x in Path("/proc/"+pid+"/status").read_text().splitlines() if x.startswith("State:")).split()[1]=="T"'
+echo "CHECK: intake closed and native queue child still held"
+docker exec "$held_id" sh -c 'kill -CONT "$(cat /run/bapx-mail/qa-held)"'
+echo "CHECK: resumed held native queue child"
+exit_status="$(docker wait "$held_id")"; echo "CHECK: held supervisor exit=$exit_status"
+test "$exit_status" = 0
 docker logs "$held_id" 2>&1 | grep 'active native queue drained'
 "${held_compose[@]}" rm -f mail-stage
 bash deploy/mail-stage/start-stage.sh
@@ -307,7 +317,8 @@ fixture hold_received | "${compose[@]}" exec -T mail-stage python3 -
 "${held_compose[@]}" up -d --no-build
 held_id="$("${held_compose[@]}" ps -aq mail-stage)"
 fixture hold_enqueue | "${held_compose[@]}" exec -T mail-stage python3 -
-test "$(docker wait "$held_id")" = 1
+exit_status="$(docker wait "$held_id")"; echo "CHECK: held timeout supervisor exit=$exit_status"
+test "$exit_status" = 1
 docker logs "$held_id" 2>&1 | grep 'native queue runner timed out; operator recovery required'
 test "$(docker inspect "$held_id" --format '{{.RestartCount}}')" = 0
 "${held_compose[@]}" rm -f mail-stage
