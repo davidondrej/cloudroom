@@ -1582,7 +1582,8 @@ mod tests {
                 (Some("archived"), Some("w"))
             );
             // The unrelated thread remains independently visible and must continue to block sandbox archive.
-            let sibling = json!({"request_id":"s2","command":"start","state":"completed","input":{}});
+            let sibling =
+                json!({"request_id":"s2","command":"start","state":"completed","input":{}});
             local.append("sibling", "receipt", sibling, None).unwrap();
             local
                 .append("sibling", "state", json!({"state":"idle"}), None)
