@@ -12,8 +12,9 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
       ca-certificates openssl python3 \
     && rm -rf /var/lib/apt/lists/* \
     && for slot in 1 2 3 4 5 6 7 8; do useradd --no-create-home --uid "$((29000 + slot))" --gid mail --shell /usr/sbin/nologin "bapx-mail-$slot"; done \
-    && usermod -a -G mail Debian-exim \
-    && usermod -a -G mail dovecot \
+    && groupadd --system bapx-mail-auth \
+    && usermod -a -G mail,bapx-mail-auth Debian-exim \
+    && usermod -a -G mail,bapx-mail-auth dovecot \
     && chgrp Debian-exim /usr/sbin/exim4 \
     && chmod 4750 /usr/sbin/exim4 \
     && mkdir -p /opt/bapx-mail/upstream /config /var/lib/bapx-mail /var/spool/bapx-mail \

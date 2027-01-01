@@ -29,6 +29,7 @@ EXCONF = "/etc/exim4/exim4.conf"
 DOVECONF = str(RUNTIME/"dovecot.conf")
 MIB = 1024*1024
 MAX_MAIL, MAX_QUEUE = 512*MIB, 128*MIB
+AUTH_GROUP = "bapx-mail-auth"
 PROVENANCE = {
     "exim4.conf.4.95.template": "12b29f3c3caa483d43850b6d091db6b01dd94159",
     "auth-passwdfile.conf.ext": "04a465413755122e1787c4028c88bfc67b0f9725",
@@ -134,6 +135,14 @@ def guard():
     quota,period=(cg/"cpu.max").read_text().split()
     require(quota.isdigit() and int(quota)<=int(period), "CPU cap required")
     require(re.search(r"(?m)^NoNewPrivs:\s+1$",Path("/proc/self/status").read_text()), "no-new-privileges required")
+    auth=grp.getgrnam(AUTH_GROUP)
+    require(set(auth.gr_mem)=={"Debian-exim","dovecot"} and
+            not any(u.pw_gid==auth.gr_gid for u in pwd.getpwall()),"auth group must contain only service users")
+    for slot in range(1,9):
+        tenant=pwd.getpwnam(owner(slot))
+        require(tenant.pw_uid==29000+slot and tenant.pw_gid==grp.getgrnam("mail").gr_gid
+                and auth.gr_gid not in os.getgrouplist(tenant.pw_name,tenant.pw_gid),
+                "mailbox tenant must not belong to auth group")
     binary=Path(EXIM).stat()
     require(binary.st_uid==0 and binary.st_gid==grp.getgrnam("Debian-exim").gr_gid
             and stat.S_IMODE(binary.st_mode)==0o4750,"private Exim executable mode required")
@@ -207,18 +216,18 @@ def prepare_state(raw,topology,capacity,total):
             finally: os.close(fd)
 
 def materialize(raw):
-    directory(RUNTIME,0o751,group="mail")
-    directory(RUNTIME/"domains",0o751,group="mail")
-    directory(RUNTIME/"tls",0o750,group="mail")
+    directory(RUNTIME,0o751,group=AUTH_GROUP)
+    directory(RUNTIME/"domains",0o750,group=AUTH_GROUP)
+    directory(RUNTIME/"tls",0o750,group=AUTH_GROUP)
     for domain,d in raw["domains"].items():
         usr=owner(d["slot"])
         records=[]
-        directory(RUNTIME/"domains"/domain,0o751,group="mail")
+        directory(RUNTIME/"domains"/domain,0o750,group=AUTH_GROUP)
         for local,b in d["mailboxes"].items():
             home=MAIL/"tenants"/usr/"mail"/domain/local
             q=b["quotaMiB"]
             records.append(f'{local}:{b["hash"]}:{usr}:mail::{home}:{q}:userdb_quota_storage_size={q}M\n')
-        put(RUNTIME/"domains"/domain/"passwd","".join(records),0o640,"dovecot","mail")
+        put(RUNTIME/"domains"/domain/"passwd","".join(records),0o640,"dovecot",AUTH_GROUP)
     ca=secret_file("ca.crt")
     cert=secret_file("leaf.crt")
     key=secret_file("leaf.key",True)
@@ -228,7 +237,7 @@ def materialize(raw):
             run("openssl","pkey","-in",str(key),"-pubout","-passin","pass:").stdout,
             "TLS private key does not match leaf")
     put(RUNTIME/"tls"/"leaf.crt",cert.read_bytes(),0o644)
-    put(RUNTIME/"tls"/"leaf.key",key.read_bytes(),0o640,group="mail")
+    put(RUNTIME/"tls"/"leaf.key",key.read_bytes(),0o640,group=AUTH_GROUP)
 
 def stanza(template, name):
     match = re.search(r"(?m)^" + re.escape(name) + r":\n(?:[^\n]*\n)*?(?=\n\S|\n\n|\Z)", template)
@@ -254,7 +263,7 @@ def configure(raw):
     config = """
 primary_hostname = @HOSTNAME@
 exim_user = Debian-exim
-exim_group = mail
+exim_group = bapx-mail-auth
 add_environment = <; PATH=/bin:/usr/bin
 keep_environment =
 local_interfaces = 127.0.0.1
@@ -353,9 +362,9 @@ service imap-login {
 }
 service auth {
   user = dovecot
-  extra_groups = mail
+  extra_groups = bapx-mail-auth
   unix_listener auth-client {
-    group = mail
+    group = bapx-mail-auth
     mode = 0660
     user = dovecot
   }

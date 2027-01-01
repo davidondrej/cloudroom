@@ -22,8 +22,10 @@ first-party web runtime. Exim and Dovecot handle the actual mail protocols. SMTP
 no-new-privileges; the root supervisor starts one bounded native Exim queue
 run at a time so local delivery can drop to the ordinary mailbox owner
 without privilege regain. Retry timing remains native Exim policy. Restrict the
-native Exim executable to root and the private daemon group because the stock
-mail group is shared by mailbox owners. Tenant users cannot run Exim admin or
+native Exim executable to root and the private daemon group. Only Exim and
+Dovecot service identities belong to the separate authentication group; mailbox
+owners use the ordinary native mail group and cannot read either tenant's
+password hashes, the TLS private key or invoke the auth socket. Tenant users cannot run Exim admin or
 sendmail commands. The supervisor is a trusted container-root operator process,
 not a tenant shell or network API; no privileged container or host maintenance
 identity is granted. See the [native queue-only option](https://www.exim.org/exim-html-current/doc/html/spec_html/ch-main_configuration.html)

@@ -112,7 +112,10 @@ def phase1():
     for user in OWNER.values():
         for command in ("/usr/sbin/exim4","/usr/sbin/sendmail"):
             require(run("runuser","-u",user,"--","test","-x",command,check=False).returncode!=0,"tenant could execute native administration binary")
-    print("PASS: tenant native mail administration executable denied")
+        for path in ("/run/bapx-mail/tls/leaf.key", "/config/manifest.json", "/config/leaf.key", *[f"/etc/exim4/domains/{domain}/passwd" for domain in OWNER]):
+            require(run("runuser","-u",user,"--","test","-r",path,check=False).returncode!=0,"mailbox tenant could read auth material")
+        require(run("runuser","-u",user,"--","test","-w","/run/dovecot/auth-client",check=False).returncode!=0,"mailbox tenant could use private auth socket")
+    print("PASS: tenant native administration executable, auth hashes, TLS key and auth socket denied")
     original_phase1()
 def qlogs(qid):
     path=Path("/var/spool/bapx-mail/logs/mainlog")
