@@ -782,6 +782,31 @@ class RecoveryTests(unittest.TestCase):
         self.wait(lambda: self.status()["state"] == "idle", "resumed idle session")
         self.assertEqual(self.status()["native_id"], self.native)
 
+    def test_cleaned_up_lost_close_does_not_hold_sandbox_drain(self):
+        # A close that did not complete has a terminal unknown receipt after the
+        # native exit. The harness PID was cleared only after cleanup succeeded.
+        self.seed([
+            ("receipt", {"request_id": "close_lost", "command": "close",
+                         "input": {}, "state": "accepted"}),
+            ("harness", {"pid": None}),
+            ("state", {"state": "process_lost", "reason": "fixture exit"}),
+            ("receipt", {"request_id": "close_lost", "command": "close",
+                         "input": {}, "state": "unknown"}),
+        ])
+        self.start()
+        before = self.status()
+        self.assertEqual(before["state"], "process_lost")
+        self.assertEqual(before["queue"], [])
+        self.assertIsNone(before["current_request"])
+        self.assertEqual(before["receipts"]["close_lost"]["state"], "unknown")
+        drained = self.service.request("POST", "/v1/drain", {"hold": True}, 200)
+        self.assertTrue(drained["drained"], drained)
+        after = self.status()
+        self.assertEqual(after["state"], before["state"])
+        self.assertEqual(after["receipts"]["close_lost"], before["receipts"]["close_lost"])
+        self.assertEqual(after["queue"], before["queue"])
+        self.service.request("POST", "/v1/drain", {"hold": False}, 200)
+
     def test_a_switch_continues_the_conversation_once_and_a_move_freezes_the_thread(self):
         # #237: any computer switches through Core, which hands the website the new session before closing the old one.
         from fake_api import FakeApi
