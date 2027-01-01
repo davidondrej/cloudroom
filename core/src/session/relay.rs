@@ -843,8 +843,12 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
                 .values()
                 .any(|o| o.session_id != s.session_id && visible(o))
         };
-        (!waiting && s.parent_session.is_none() && !(archive && (s.busy() || others())))
-            .then(|| (s.session_id.clone(), report.clone()))
+        // Archiving may stop this sandbox; a remote parent must first settle its owed result.
+        let parent_pending = || s.parent_thread().is_some() && owed(s).next().is_some();
+        (!waiting
+            && s.parent_session.is_none()
+            && !(archive && (s.busy() || others() || parent_pending())))
+        .then(|| (s.session_id.clone(), report.clone()))
     })
 }
 
