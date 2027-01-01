@@ -1,4 +1,4 @@
-// Focused #193 QA. Run only from admin-staging.mjs with its disposable image,
+// Focused #193/#206 QA. Run only from admin-staging.mjs with its disposable image,
 // HTTPS proof, loopback namespace and synthetic credentials; no package downloads.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -181,6 +181,116 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       await api("/api/auth/business-profile", 401);
       await api("/api/auth/business-profile", 401, {});
       assert.equal((await api("/api/auth/signup/availability", 200)).emailCodeSignup, false);
+
+      // #206: verify the real closed signup page, then exercise only synthetic
+      // responses in this disposable tab. The mock blocks every auth POST
+      // except its synthetic code-request response; it never asks SMTP or
+      // the real signup service for a code.
+      await goto("/signup/");
+      const signupClosed = () => js(`
+        return document.querySelector('#signup-paused')?.checkVisibility()
+          && !document.querySelector('#signup-retry').disabled
+          && !document.querySelector('#open-signup-request').checkVisibility()
+          && !document.querySelector('#open-signup-finish').checkVisibility()
+          && !document.querySelector('#account-form').checkVisibility();
+      `);
+      await until(signupClosed, "real invitation-only signup");
+      assert.ok(await js(`
+        return document.querySelector('.launch-notice').textContent.includes('5 February 2027 (IST)')
+          && document.body.textContent.includes('Creating an account does not include hosting or start billing.')
+          && document.querySelector('#signup-paused a').getAttribute('href') === '/sign-in/'
+          && document.querySelector('#account-status').textContent.includes('invitation');
+      `));
+      await js(`
+        const original=window.fetch;
+        window.realAvailabilityReads=0;
+        window.fetch=(...args)=>{
+          if(args[0]==='/api/auth/signup/availability') window.realAvailabilityReads++;
+          return original(...args);
+        };
+      `);
+      await click("#signup-retry");
+      await until(async () => await signupClosed() && await js("return window.realAvailabilityReads === 1"), "real retry still closed");
+
+      const setup = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+        const actualFetch=window.fetch.bind(window);
+        window.signupFixture={availability:0,requests:[],blockedPosts:0};
+        window.fetch=async (path, options={})=>{
+          const state=window.signupFixture;
+          if(path==='/api/auth/signup/availability') {
+            state.availability++;
+            switch(state.availability) {
+              case 1:
+                return await new Promise(resolve=>{window.signupLateHeaders=()=>resolve(new Response(JSON.stringify({emailCodeSignup:true}),{status:200}));});
+              case 2:
+                return {status:200,ok:true,json:()=>new Promise(resolve=>{window.signupLateBody=()=>resolve({emailCodeSignup:true});})};
+              case 3:
+                return new Response(JSON.stringify({emailCodeSignup:"true"}),{status:200});
+              case 4:
+                return new Response(JSON.stringify({message:"Synthetic unavailable"}),{status:503});
+              default:
+                return new Response(JSON.stringify({emailCodeSignup:true}),{status:200});
+            }
+          }
+          if(typeof path==='string' && path.startsWith('/api/auth/') && (options.method||'GET')!=='GET') {
+            if(path!=='/api/auth/signup/code/request') {
+              state.blockedPosts++;
+              throw new Error("Synthetic signup does not mutate any account");
+            }
+            const data=JSON.parse(options.body);
+            state.requests.push(data.email);
+            if(state.requests.length===1) return new Response("{}",{status:503});
+            return await new Promise(resolve=>{
+              window.signupReleaseCode=()=>resolve(new Response(JSON.stringify({flow:"a".repeat(32)}),{status:202}));
+            });
+          }
+          return actualFetch(path,options);
+        };
+      ` });
+      assert.ok(setup.identifier);
+      try {
+        await goto("/signup/");
+        await until(() => js("return typeof window.signupLateHeaders==='function' && document.querySelector('#account-status').textContent.includes('Checking')"), "held availability headers");
+        await until(async () => await signupClosed() && await js("return document.querySelector('#account-status').textContent.includes('Could not check')"), "bounded availability headers failure", 16_000);
+        await js("window.signupLateHeaders()");
+        assert.ok(await signupClosed());
+        await click("#signup-retry");
+        await until(() => js("return typeof window.signupLateBody==='function' && document.querySelector('#account-status').textContent.includes('Checking')"), "held availability body");
+        await until(async () => await signupClosed() && await js("return document.querySelector('#account-status').textContent.includes('Could not check')"), "bounded availability body failure", 16_000);
+        await js("window.signupLateBody()");
+        assert.ok(await signupClosed());
+        await click("#signup-retry");
+        await until(async () => await signupClosed() && await js("return window.signupFixture.availability===3 && document.querySelector('#account-status').textContent.includes('invitation')"), "string true stays closed");
+        await click("#signup-retry");
+        await until(async () => await signupClosed() && await js("return window.signupFixture.availability===4 && document.querySelector('#account-status').textContent.includes('Could not check')"), "503 stays closed");
+        await click("#signup-retry");
+        await until(() => js(`
+          return window.signupFixture.availability===5 && document.querySelector('#open-signup-request').checkVisibility()
+            && !document.querySelector('#signup-paused').checkVisibility()
+            && !document.querySelector('#open-signup-finish').checkVisibility();
+        `), "boolean true opens only synthetic code request");
+        const email = "signup-qa@example.test";
+        await fill("signup-email", email);
+        await click("#open-signup-request button[type=submit]");
+        await until(() => js("return !document.querySelector('#signup-email').readOnly && document.querySelector('#account-status').textContent.includes('Could not start')"), "failed synthetic request unlocks field");
+        await click("#open-signup-request button[type=submit]");
+        await until(() => js("return typeof window.signupReleaseCode==='function' && document.querySelector('#signup-email').readOnly && document.querySelector('#account-status').textContent.includes('Requesting')"), "pending request locks destination");
+        await js("document.querySelector('#signup-email').value='other@example.test'; window.signupReleaseCode()");
+        await until(() => js("return document.querySelector('#open-signup-finish').checkVisibility()"), "synthetic verification step");
+        assert.ok(await js(`
+          return document.querySelector('#signup-destination').textContent.includes(arguments[0])
+            && !document.querySelector('#signup-destination').textContent.includes('other@example.test')
+            && document.querySelector('#signup-email').value===arguments[0]
+            && !document.querySelector('#signup-email').readOnly;
+        `, email));
+        assert.deepEqual(await js("return window.signupFixture.requests"), [email,email]);
+        assert.equal(await js("return window.signupFixture.blockedPosts"), 0);
+        await click("#signup-change-email");
+        await until(() => js("return document.querySelector('#open-signup-request').checkVisibility() && document.querySelector('#signup-destination').textContent===''"), "change email clears old destination");
+      } finally {
+        await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: setup.identifier });
+      }
+      console.log(`Disposable signup browser PASS ${width}x${height} revision ${revision}; real closed retry, synthetic timeout and neutral verification only`);
 
       await signIn(operator, password);
       await api("/api/auth/business-profile", 403);

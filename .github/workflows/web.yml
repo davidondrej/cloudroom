@@ -74,6 +74,8 @@ jobs:
           bash deploy/qa/test-actions-deploy.sh
           bash -n deploy/publish-site.sh
           sudo visudo -cf deploy/web-deploy.sudoers
+      - name: Verify pricing, signup, private profile and DNS observation regressions
+        run: node --test gui/apps/www/test/cloud-pricing.test.mjs gui/apps/www/test/signup-retry.test.mjs gui/apps/www/test/business-profile.test.mjs gui/apps/www/test/dns-owner.test.mjs
       - name: Build
         run: |
           docker build --file deploy/web.Dockerfile --tag agency-web:check \
@@ -101,7 +103,7 @@ jobs:
             docker logs agency-web || true
             docker rm -f agency-web
           fi
-      - name: Verify private profile in disposable desktop and phone Chrome
+      - name: Verify signup and private profile in disposable desktop and phone Chrome
         if: github.event_name == 'pull_request'
         run: |
           chrome="$(command -v google-chrome)"

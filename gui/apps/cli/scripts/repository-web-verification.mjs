@@ -154,7 +154,7 @@ async function verifyWeb(origin, revision) {
     }
     verifyPaidPlans(host, "/", homepage, true);
     checkPage({ status: 200, body: homepage }, host, "/", [plannedLaunch, "Paid checkout is not open", "Your API provider may charge separately"]);
-    const pricing = await page(host, "/pricing/", [plannedLaunch, "Paid checkout is not open yet", "There is no free bapX hosting plan or trial", "Use your own supported agent plan or API key", "₹100/month per GB", "Each additional mailbox costs ₹100/month"]);
+    const pricing = await page(host, "/pricing/", [plannedLaunch, "Paid checkout is not open yet", "There is no free bapX hosting plan or trial", "Use your own authorized, supported agent plan or API key", "Your AI provider’s own charges remain separate", "Rendering and compute allowances remain pending before paid checkout opens", "no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch", "₹100/month per GB", "Each additional mailbox costs ₹100/month"]);
     verifyPaidPlans(host, "/pricing/", pricing, false);
     for (const [path, content] of [["/", homepage], ["/pricing/", pricing]]) {
       checkPage({ status: 200, body: content }, host, path, ['href="https://app.bapx.in/"']);

@@ -4,7 +4,9 @@
 
 Open [App](https://app.bapx.in/) and sign in on bapx.in. Use **Create account**
 to check availability: creating an account still requires an invitation from
-your operator. Keep invitation links private. Signed-in members can use
+your operator. If signup is paused or temporarily unavailable, use **Check
+availability again** to refresh the current status without requesting a code.
+Keep invitation links private. Signed-in members can use
 **Account** and **Help** in the header. Help searches the published guides
 and links to the relevant section. Creating an identity or accepting a team
 invitation does not provision hosting or start billing.
@@ -28,14 +30,20 @@ visit the public pilot but cannot use operator management tools. Git-based
 publish and rollback were rehearsed in staging. A [three-plan static hosting
 fixture](https://github.com/getwinharris/bapX-control-panel/actions/runs/53011468430/job/164142099534)
 also passed isolated native publication and rollback over strict local HTTPS,
-including site-limit denial and preservation of newer private data. This is
-not customer self-service, a paid entitlement or an external domain test.
+including site-limit denial and preservation of newer private data. A separate
+[Node edge fixture](https://github.com/getwinharris/bapX-control-panel/actions/runs/53060980561/job/164305646059)
+rehearsed Git-based Node 24 rollback in isolated workers behind Hestia's HTTPS
+edge, not a live customer runtime. These are not customer self-service, paid
+entitlement or external domain tests.
 
 ## Connect a custom domain
 
 The pilot uses an assigned bapX hostname. Operators can inspect bapX DNS
-records in **Admin → Domains**. The panel is read-only: it does not attach a
-customer domain, change DNS, or issue a certificate. Self-service ownership
+records in **Admin → Domains**. An exact record owner is only a resolver
+observation; an alias may return another record owner. Neither a cached record
+nor its absence proves customer-domain control, ingress readiness or mail
+delivery. The panel is read-only: it does not attach a customer domain, change
+DNS, or issue a certificate. Self-service ownership
 verification, DNS connection and HTTPS are pending. Keep your current
 records in place until you have a verified target for your site.
 
@@ -73,7 +81,7 @@ workspace storage covers project and website files, media uploads and saved
 exports. It is separate from mail storage. Extra shared workspace storage
 is ₹100 per GB per month. An extra mailbox is ₹100 per month and includes its
 own login and 1 GB of mail storage. This does not quote a price to expand an
-existing mailbox. Rendering charges, where applicable, are separate.
+existing mailbox. Rendering and compute allowances remain pending before paid checkout opens.
 
 The plan table describes the intended Cloud/PWA product. Desktop and
 Android installers are not part of its launch. Public checkout, hosted
@@ -90,7 +98,8 @@ For a self-hosted coding session, follow the [Private Core setup](/private-core/
 To install portable skills and register callable tools in your own agent client,
 use the [project skills guide](/project-skills/). Bring your own authorized CLI
 subscription or API credentials. Your bapX account and the agent provider use
-separate credentials and entitlements. Third-party providers may charge
-separately; inherited upstream credit and GPU terms are not bapX
-entitlements. See the [release notes](/release-notes/)
+separate credentials and entitlements. Your AI provider’s own charges remain
+separate; no separate bapX AI-credit subscription or additional
+generation-service subscription is required for the planned launch. Inherited
+upstream credit and GPU terms are not bapX entitlements. See the [release notes](/release-notes/)
 for hosted availability.
