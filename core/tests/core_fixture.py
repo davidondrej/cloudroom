@@ -139,6 +139,22 @@ def codex():
                 if text == "no-reply":
                     Path("no-reply").touch()
                     continue
+                if text == "delay archive rejected login":
+                    # A real accepted native turn, blocked before its terminal event. The archive
+                    # can queue an interrupt, but this fixture cannot read it until the release.
+                    turn = str(uuid.uuid4())
+                    send({"id": message["id"], "result": {"turn": {"id": turn}}})
+                    event("turn/started", turn={"id": turn, "status": "inProgress"})
+                    Path("archive-native-started").touch()
+                    while not Path("release").exists():
+                        time.sleep(.02)
+                    if Path("auth-state").read_text() == "unauthorized":
+                        refused = {"message": "fixture login rejected", "codexErrorInfo": "unauthorized"}
+                        event("error", turnId=turn, error=refused, willRetry=False)
+                        event("turn/completed", turn={"id": turn, "status": "failed", "error": refused})
+                    else:
+                        event("turn/completed", turn={"id": turn, "status": "completed"})
+                    continue
                 if text in ("delay", "limit-delay") or text.startswith("delay "):
                     while not Path("release").exists():
                         time.sleep(.02)
@@ -1254,6 +1270,68 @@ class RecoveryTests(unittest.TestCase):
         (self.repo / "auth-state").write_text("unauthorized")
         (self.repo / "release").touch()
         self.assert_auth_unbound("native_update", "native_pending", "delay native update")
+
+    def test_rejected_codex_login_during_archive_remains_held_after_restore(self):
+        self.seed(); self.start(); self.ready()
+        login = self.repo / "auth-state"
+        before = self.service.request("GET", "/v1/accounts/codex")
+        self.assertEqual((before["state"], before["email"], before["plan"]),
+                         ("connected", "fixture@example.invalid", "plus"))
+        self.prompt("archive_first", "delay archive rejected login")
+        self.wait(lambda: (self.repo / "archive-native-started").exists(), "accepted fake native turn blocked on release")
+        self.wait(lambda: self.status()["current_request"] == "archive_first"
+                  and self.status().get("current_turn"), "matching accepted native turn")
+        self.assertEqual(self.turns(), ["delay archive rejected login"])
+        self.prompt("archive_second", "must stay queued")
+        self.prompt("archive_third", "also stays queued")
+        original_queue = ["archive_second", "archive_third"]
+        self.assertEqual(self.status()["queue"], original_queue)
+        self.service.request("POST", "/v1/sessions/cr_seed/archive",
+                             {"request_id": "archive_during_turn", "archived": True})
+        # The fake provider cannot finish or read the queued interrupt before the release file exists.
+        # Observe the actual archived same-session current request before letting rejection arrive.
+        self.assertFalse((self.repo / "release").exists())
+        self.wait(lambda: self.status()["archived"]
+                  and self.status()["current_request"] == "archive_first",
+                  "archive landed while matching native turn is still blocked")
+        self.assertEqual(self.status()["queue"], original_queue)
+        login.write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["receipts"]["archive_first"]["state"] == "failed",
+                  "archived native rejection settled")
+        self.wait(lambda: not self.status().get("current_request")
+                  and self.status()["state"] in ("idle", "sleeping", "suspended"),
+                  "archived session stopped")
+        held = self.status()
+        self.assertTrue(held["archived"])
+        self.assertTrue(held["codex_auth_pause"].startswith("codex_auth_pause_"))
+        self.assertFalse(held["receipts"][held["codex_auth_pause"]]["input"]["account_bound"])
+        self.assertEqual((held["queue_paused"], held["queue"], self.turns()),
+                         (True, original_queue, ["delay archive rejected login"]))
+
+        self.service.request("POST", "/v1/sessions/cr_seed/archive",
+                             {"request_id": "restore_after_rejection", "archived": False})
+        self.assertFalse(self.status()["archived"])
+        login.write_text("ready")
+        same = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual((same["account"]["state"], same["account"]["email"], same["account"]["plan"]),
+                         (before["state"], before["email"], before["plan"]))
+        self.assertNotIn("cr_seed", same["continued"])
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "restore_same_login"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        email = self.repo / "auth-email"
+        email.write_text("different@example.invalid")
+        changed = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual(changed["account"]["email"], "different@example.invalid")
+        self.assertNotIn("cr_seed", changed["continued"])
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "restore_other_login"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, original_queue, ["delay archive rejected login"]))
+        self.assertEqual(self.status()["receipts"]["archive_first"]["state"], "failed")
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
 
     def test_rejected_codex_login_holds_later_queued_work(self):
         self.seed(); self.start(); self.ready()

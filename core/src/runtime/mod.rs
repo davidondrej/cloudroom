@@ -338,6 +338,8 @@ pub enum Event {
         request: String,
         status: String,
         error: Option<String>,
+        /// Only a matched, accepted Codex terminal event may carry this rejection.
+        codex_login_rejected: bool,
         /// The turn's latest reply text as it ended, before a turn right after it can replace it (#217).
         text: String,
     },
@@ -404,6 +406,15 @@ impl Progress {
         })
     }
     fn finished(&mut self, status: &str, error: Option<String>) -> Option<Event> {
+        self.finished_with_codex_rejection(status, error, false)
+    }
+
+    fn finished_with_codex_rejection(
+        &mut self,
+        status: &str,
+        error: Option<String>,
+        codex_login_rejected: bool,
+    ) -> Option<Event> {
         let request = self.request.clone()?;
         if self.finished {
             return None;
@@ -413,6 +424,7 @@ impl Progress {
             request,
             status: status.into(),
             error,
+            codex_login_rejected,
             text: self.last_text.clone(),
         })
     }

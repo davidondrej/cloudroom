@@ -3641,16 +3641,8 @@ impl Manager {
         }
         match event {
             runtime::Event::Authentication { accepted } => {
-                let session = &local.sessions[id];
-                if session.harness == runtime::Kind::Claude {
+                if local.sessions[id].harness == runtime::Kind::Claude {
                     self.claude_auth.request(accepted, &self.observability);
-                } else if session.harness == runtime::Kind::Codex
-                    && !accepted
-                    && session.current_request.is_some()
-                    && !session.archived
-                {
-                    // Journal the hold before the terminal event so later prompts cannot be dispatched.
-                    local.hold_codex_auth(id)?;
                 }
             }
             runtime::Event::ChildRequest(child) => {
@@ -3826,6 +3818,7 @@ impl Manager {
                 request,
                 status,
                 mut error,
+                codex_login_rejected,
                 text,
             } => {
                 // Only a loop that will fire may promise a resume time.
@@ -3840,6 +3833,14 @@ impl Manager {
                     }
                 }
                 if local.sessions[id].current_request.as_deref() == Some(&request) {
+                    if codex_login_rejected
+                        && status == "failed"
+                        && local.sessions[id].harness == runtime::Kind::Codex
+                    {
+                        // Archive may be restored later. Persist the hold even while archived, before
+                        // settling this same-process, same-request rejected turn.
+                        local.hold_codex_auth(id)?;
+                    }
                     let session = &local.sessions[id];
                     let checkpoint = session
                         .current_turn
