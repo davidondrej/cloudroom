@@ -39,8 +39,11 @@ entitlement or external domain tests.
 ## Connect a custom domain
 
 The pilot uses an assigned bapX hostname. Operators can inspect bapX DNS
-records in **Admin → Domains**. The panel is read-only: it does not attach a
-customer domain, change DNS, or issue a certificate. Self-service ownership
+records in **Admin → Domains**. An exact record owner is only a resolver
+observation; an alias may return another record owner. Neither a cached record
+nor its absence proves customer-domain control, ingress readiness or mail
+delivery. The panel is read-only: it does not attach a customer domain, change
+DNS, or issue a certificate. Self-service ownership
 verification, DNS connection and HTTPS are pending. Keep your current
 records in place until you have a verified target for your site.
 

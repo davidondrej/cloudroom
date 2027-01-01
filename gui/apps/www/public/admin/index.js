@@ -252,8 +252,12 @@ async function loadDnsRecords() {
       notice("dns-status", `The resolver could not find the name ${result.name}.`);
     } else if (result.status === "no_data") {
       notice("dns-status", `The resolver returned no ${result.type} records for ${result.name}.`);
+    } else if (result.answerScope === "direct") {
+      notice("dns-status", `${result.name} · ${result.type} · Exact record owner in resolver response; not ownership or mail delivery verification`);
+    } else if (result.answerScope === "indirect") {
+      notice("dns-status", `${result.name} · ${result.type} · Alias or other record owner; not a direct record`);
     } else {
-      notice("dns-status", `${result.name} · ${result.type} · Resolver response`);
+      notice("dns-status", `${result.name} · ${result.type} · Resolver response; owner not assessed`);
     }
   } catch (error) {
     if (current()) notice("dns-status", error.message, true);
