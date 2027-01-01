@@ -113,7 +113,7 @@ docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml ps
 ~~~
 
 The package fails closed without a read-only root and configuration, bounded
-separate storage, cgroup v2 CPU <=1, memory <=256 MiB and PIDs <=64, exact
+separate storage, cgroup v2 CPU <=1, memory <=256 MiB, no extra swap and PIDs <=64, exact
 Hestia source, private hostname, and loopback-only network. Compose caps
 container logs; native queue/log files live inside the separately bounded
 filesystem. Monitor queue usage and filesystem bytes/inodes, leave reserve,

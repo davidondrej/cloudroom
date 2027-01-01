@@ -73,6 +73,18 @@ echo 'CHECK: permissive manifest refusal'
 cat "$root/refusal"
 grep -q 'unsafe configuration file mode' "$root/refusal"
 sudo chmod 600 "$root/config/manifest.json"
+# An alternate Compose invocation must not silently bypass the swap cap.
+cat >"$root/swap-override.yml" <<'YAML'
+services:
+  mail-stage:
+    memswap_limit: 320m
+YAML
+if "${compose[@]}" -f "$root/swap-override.yml" run --rm mail-stage >"$root/refusal" 2>&1; then
+    echo "Unexpected extra swap acceptance"; exit 1
+fi
+echo 'CHECK: nonzero swap refusal'
+cat "$root/refusal"
+grep -q 'zero extra swap required' "$root/refusal"
 mkdir "$root/unbounded"
 sudo chown root:root "$root/unbounded"
 if BAPX_MAIL_DATA="$root/unbounded" "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
@@ -82,7 +94,7 @@ echo 'CHECK: unbounded storage refusal'
 cat "$root/refusal"
 grep -q 'state filesystem capacity is not bounded' "$root/refusal"
 test -z "$(sudo ls -A "$root/mail")" && test -z "$(sudo ls -A "$root/queue")"
-echo 'PASS: startup refused network, permissive manifest and unbounded state'
+echo 'PASS: startup refused network, permissive manifest, extra swap and unbounded state'
 # Reuse the immutable upstream QA script for the native protocol assertions.
 # It is never copied into the stage image or placed in the source runtime.
 fixture() {
@@ -150,7 +162,9 @@ PY
 "${compose[@]}" up -d --no-build
 id_before="$("${compose[@]}" ps -aq mail-stage)"
 if ! test -n "$id_before"; then "${compose[@]}" logs --tail=80 mail-stage; exit 1; fi
-docker inspect "$id_before" --format 'STAGE network={{.HostConfig.NetworkMode}} root_read_only={{.HostConfig.ReadonlyRootfs}} memory={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} cpu={{.HostConfig.NanoCpus}} port_bindings={{json .HostConfig.PortBindings}}'
+docker inspect "$id_before" --format 'STAGE network={{.HostConfig.NetworkMode}} root_read_only={{.HostConfig.ReadonlyRootfs}} memory={{.HostConfig.Memory}} memory_plus_swap={{.HostConfig.MemorySwap}} pids={{.HostConfig.PidsLimit}} cpu={{.HostConfig.NanoCpus}} port_bindings={{json .HostConfig.PortBindings}}'
+test "$("${compose[@]}" exec -T mail-stage cat /sys/fs/cgroup/memory.swap.max)" = 0
+echo "PASS: actual cgroup memory.swap.max=0"
 if ! fixture phase1 | "${compose[@]}" exec -T mail-stage python3 -; then
     "${compose[@]}" logs --tail=80 mail-stage
     exit 1

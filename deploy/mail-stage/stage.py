@@ -130,6 +130,7 @@ def guard():
     cg=Path("/sys/fs/cgroup")
     require((cg/"memory.max").read_text().strip().isdigit() and
             int((cg/"memory.max").read_text())<=256*MIB, "memory cap required")
+    require((cg/"memory.swap.max").read_text().strip()=="0", "zero extra swap required")
     require((cg/"pids.max").read_text().strip().isdigit() and
             int((cg/"pids.max").read_text())<=64, "process cap required")
     quota,period=(cg/"cpu.max").read_text().split()
