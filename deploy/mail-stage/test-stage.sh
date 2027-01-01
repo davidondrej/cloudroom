@@ -266,7 +266,7 @@ services:
         original=subprocess.Popen
         def held(args,*a,**kw):
             if args==[stage.EXIM,"-q"]:
-                child=original(["/bin/sh","-c","kill -STOP $; exec /usr/sbin/exim4 -q"],*a,**kw)
+                child=original([sys.executable,"-B","-c","import os,signal; os.kill(os.getpid(),signal.SIGSTOP); os.execv('/usr/sbin/exim4',['/usr/sbin/exim4','-q'])"],*a,**kw)
                 pathlib.Path("/run/bapx-mail/qa-held").write_text(str(child.pid))
                 return child
             return original(args,*a,**kw)
