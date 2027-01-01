@@ -228,6 +228,9 @@ struct DeviceState {
     stream: Option<StreamConn>,
     /// When its current stream missed a command and was asked to reconnect. Ends with that stream or a confirmed command.
     missed: Option<Instant>,
+    /// Why its helper refused this sandbox's last command because its check with the website failed, as its last pong
+    /// said (#5682). Older helpers say nothing.
+    refused: Option<String>,
 }
 
 pub struct Mac {
@@ -397,6 +400,7 @@ impl Mac {
                 standby,
                 stream: None,
                 missed: None,
+                refused: None,
             });
         entry.computer = computer;
         while devices.len() > 32 {
@@ -551,6 +555,17 @@ impl Mac {
         Some(format!(
             "{title} not responding: the paired {noun} answers, but didn't pick up the last command {} ago. The next `room-cli mac run` tries again on a fresh connection.",
             ago(at)
+        ))
+    }
+    /// Why `mac status` doesn't say connected though `device` answers checks: its helper couldn't check this sandbox with
+    /// the website at the last command (#5682). Only a text: the next command checks again.
+    fn refused_why(&self, device: &str) -> Option<String> {
+        let devices = self.devices.lock().unwrap();
+        let d = devices.get(device)?;
+        let why = d.refused.as_deref()?;
+        Some(format!(
+            "{} connected, but it refused the last command: {why}",
+            titled(d.os.as_deref()).0
         ))
     }
     /// This exact stream left a job or probe unanswered: a paired one goes stale, a standby one is dropped.
@@ -1036,16 +1051,24 @@ async fn report(
     RoutePath(id): RoutePath<String>,
     Json(input): Json<Report>,
 ) -> Result<Json<Value>> {
-    // Any answer, even one too late for its job, shows the Mac is awake. A late answer must not leave
-    // `mac status` offline until some other job succeeds: agents that wait on status would never send one.
+    let pong = input.state == "pong";
+    let refused = if pong && !input.stderr.is_empty() && input.stderr.len() <= 8000 {
+        unhex(&input.stderr).and_then(|why| String::from_utf8(why).ok())
+    } else {
+        None
+    };
+    // Any answer, even one too late for its job, shows the Mac is awake. Save the reason before waking status.
     if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device)
         && let Some(s) = d.stream.as_mut()
     {
+        if pong {
+            d.refused = refused.map(|why| why.chars().take(1000).collect());
+        }
         s.stale = false;
         d.answered = Some(Instant::now());
         m.mac.touch();
     }
-    if input.state == "pong" {
+    if pong {
         return Ok(Json(json!({"accepted":true})));
     }
     let mut jobs = m.mac.jobs.lock().unwrap();
@@ -1506,8 +1529,11 @@ async fn local_status(
                 };
                 *name.lock().unwrap() = current(&m).and_then(|d| pick::name(&m, &d));
                 if connected {
-                    // An answer to a check, after a command it didn't pick up: say so, and don't wait (#4371).
-                    return match device.and_then(|device| mac.missed_why(&device)) {
+                    // An answer to a check, after a command it didn't pick up (#4371) or refused at its check with the
+                    // website (#5682): say so, and don't wait.
+                    let why =
+                        device.and_then(|d| mac.missed_why(&d).or_else(|| mac.refused_why(&d)));
+                    return match why {
                         Some(why) => Err(Failure(StatusCode::CONFLICT, naming(&m, why))),
                         None => Ok(()),
                     };
@@ -2652,7 +2678,7 @@ mod tests {
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn status_says_a_computer_that_answers_checks_missed_the_last_command() {
         // #4371: a Windows PC answered every ping, so `mac status` said connected while every `mac run` failed.
         use super::*;
@@ -2676,13 +2702,15 @@ mod tests {
             events,
             stale: false,
         });
-        // It answers every ping, but takes commands only once `takes` is set.
-        let (helper, takes, pairs) = (
+        // It answers every ping, but takes commands only once `takes` is set. Its pongs say why its last check with the
+        // website failed, while `refusing` holds one (#5682).
+        let (helper, takes, pairs, refusing) = (
             m.clone(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(String::new())),
         );
-        let (taking, paired) = (takes.clone(), pairs.clone());
+        let (taking, paired, refuses) = (takes.clone(), pairs.clone(), refusing.clone());
         tokio::spawn(async move {
             while let Some(Ok(event)) = got.recv().await {
                 let event = format!("{event:?}");
@@ -2701,9 +2729,12 @@ mod tests {
                     );
                 }
                 for (id, state) in answers {
+                    let why = super::hex(refuses.lock().unwrap().as_bytes());
                     let input = Json(
-                        serde_json::from_value(json!({"device":"a".repeat(32),"state":state}))
-                            .unwrap(),
+                        serde_json::from_value(
+                            json!({"device":"a".repeat(32),"state":state,"stderr":why}),
+                        )
+                        .unwrap(),
                     );
                     let _ = report(State(helper.clone()), RoutePath(id), input).await;
                 }
@@ -2726,6 +2757,15 @@ mod tests {
         // It's only a text: the next command is still sent, and once one is taken, status says connected.
         takes.store(true, Ordering::Relaxed);
         assert_eq!(ran(&m).await.unwrap(), a);
+        assert_eq!(status(&m).await["connected"], true);
+        // #5682: it refused the last command at its check with the website, so status says so until a check passes.
+        *refusing.lock().unwrap() = "Cloudroom did not confirm access in time.".into();
+        let refused = status(&m).await;
+        assert_eq!(refused["connected"], false);
+        assert!(refused["reason"].as_str().unwrap().starts_with(
+            "Computer connected, but it refused the last command: Cloudroom did not confirm access"
+        ));
+        refusing.lock().unwrap().clear();
         assert_eq!(status(&m).await["connected"], true);
         // The mark ends with the stream that missed: a fresh one clears it, and a miss on an old one never sets it.
         m.mac.missed(&a, 0);

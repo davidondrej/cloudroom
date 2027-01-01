@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { memo, useCallback, useMemo, useRef, type ComponentProps, type CSSProperties } from "react";
 import {
   boundedMarkdownPreview, closeUnterminatedMarkdownCodeSpan, computeMutedPrefixLength,
   endsInsideExactRawThreadIdCodeSpan, GENERATED_MESSAGE_COLLAPSED_PREVIEW_CHAR_CAP,
@@ -10,7 +10,7 @@ import type { IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { TimelineTitle, TimelineTitleSegment } from "@cloudroom/thread-view";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
-import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions.js";
+import { useLiveThreadName, useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions.js";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
 import { buildMarkdownMessageLinkRouting } from "@/components/ui/markdown-message-link-routing";
@@ -154,7 +154,7 @@ function AgentSourceHeader({ onTitleAction, resolveSegmentLinkHref, sourceIsPlug
   sourceThreadId: string | null;
   title: TimelineTitle;
 }) {
-  const displayName = useThreadTitleDisplayText(sourceName);
+  const displayName = useLiveThreadName(sourceIsPluginSideChat ? null : sourceThreadId, sourceName);
   const activate = title.action && onTitleAction ? onTitleAction(title.action) : null;
   const href = sourceThreadId && !sourceIsPluginSideChat ? threadHref(sourceThreadId, sourceProjectId, resolveSegmentLinkHref) : null;
   const lead = title.segments[0]?.text ?? "Message from";
@@ -210,7 +210,7 @@ export function PluginSenderMessage({ linkRouting, mentions, pluginId, resolveMe
   );
 }
 
-export const GeneratedConversationMessage = memo(function GeneratedConversationMessage(props: {
+const GeneratedMessageRow = memo(function GeneratedMessageRow(props: {
   attachmentItems: ConversationAttachmentItems;
   originKind: ThreadOriginKind | null;
   mentions: readonly PromptTextMention[];
@@ -334,3 +334,17 @@ export const GeneratedConversationMessage = memo(function GeneratedConversationM
     />
   );
 });
+
+type GeneratedMessageProps = ComponentProps<typeof GeneratedMessageRow>;
+
+function ThreadNotice({ child, ...props }: GeneratedMessageProps & { child: Extract<SystemMessageSubject, { kind: "thread" }> }) {
+  const threadName = useLiveThreadName(child.threadId, child.threadName);
+  const systemMessageSubject = useMemo(() => ({ ...child, threadName }), [child, threadName]);
+  return <GeneratedMessageRow {...props} systemMessageSubject={systemMessageSubject} />;
+}
+
+/** Only notices about a thread look its name up, so a rename doesn't redraw every agent message. */
+export function GeneratedConversationMessage(props: GeneratedMessageProps) {
+  const child = props.systemMessageSubject?.kind === "thread" ? props.systemMessageSubject : null;
+  return child ? <ThreadNotice {...props} child={child} /> : <GeneratedMessageRow {...props} />;
+}

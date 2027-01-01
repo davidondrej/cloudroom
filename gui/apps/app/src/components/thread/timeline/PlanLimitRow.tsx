@@ -1361,6 +1361,7 @@ function providerNamedInLimit(text: string): string | undefined {
     return "codex";
   }
   if (/^Cursor's plan limit\b/mu.test(text)) return "acp-cursor";
+  if (/^Grok Build's plan limit\b/mu.test(text)) return "acp-grok";
   if (/^Kimi Code failed the turn:/mu.test(text)) return "acp-kimi";
   if (/^Pi's plan limit\b/mu.test(text)) return "pi";
   if (
@@ -1401,6 +1402,7 @@ const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-grok": "Grok Build",
   "acp-dsh": "DeepSeek Harness",
   "acp-kimi": "Kimi Code",
   pi: "Pi",

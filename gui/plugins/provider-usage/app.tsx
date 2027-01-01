@@ -584,7 +584,7 @@ function TerminalSignIn({ label, providerId, signIn }: { label: string; provider
 type UsageSignIn = { hostId: string; onSignedIn: () => void };
 
 /** Antigravity's and Cursor's third-party model limits fold under a chevron (Cursor: F#5982). */
-const COLLAPSIBLE_EXTRA = new Set(["acp-antigravity", "acp-cursor"]);
+const COLLAPSIBLE_EXTRA = new Set(["acp-antigravity", "acp-cursor", "acp-grok"]);
 
 function isExtraWindow(label: string): boolean {
   return /\b3p\b/iu.test(label);
@@ -680,6 +680,7 @@ const ACCOUNT_AGENTS = new Set([
   "claude-code",
   "codex",
   "acp-cursor",
+  "acp-grok",
   "acp-antigravity",
 ]);
 

@@ -1,13 +1,17 @@
 import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
-export const providerSchema = z.enum([
+const accountAgents = z.enum([
   "claude-code",
   "codex",
   "acp-cursor",
   "acp-antigravity",
 ]);
-export type Provider = z.infer<typeof providerSchema>;
+export type Provider = z.infer<typeof accountAgents>;
+// Grok Build is Cursor renamed. Both run on the same accounts, keys, and plan, so they share Cursor's list.
+export const providerSchema = accountAgents.or(
+  z.literal("acp-grok").transform((): Provider => "acp-cursor"),
+);
 export const MAX_ACCOUNTS = 30;
 export const LOCAL = "local";
 export const ACCOUNTS_CHANGED = "accounts-changed";

@@ -266,10 +266,12 @@ status|branches|paths|diff|diff-files|diff-file|diff-patch <id>` and
   `room-cli provider models acp-cursor --restart` (or any `acp-*`, `codex`, `pi`)
   restarts model discovery and reloads the list on the selected machine. It
   does not stop threads, reinstall the CLI, or change credentials.
-- OpenCode and Kilo Code list models per project, since a project's
-  `opencode.json` can hide providers. `provider models` lists the calling
-  thread's project; pass `--project <id>` for the list a new thread in another
-  project gets, or `--environment <id>` for a thread there.
+- OpenCode and Kilo Code list a folder's models, which its `opencode.json` can
+  change, only for a thread of theirs there (a model change or a switch).
+  `provider models` shows that folder's last list, else the machine-wide one,
+  and `--restart` lists machine-wide. It shows the calling thread's project;
+  pass `--project <id>` for the list a new thread in another project gets, or
+  `--environment <id>` for a thread there.
 - Top-level `customModels` in the same `config.json` registers extra picker
   models. Use a provider ID returned by the target host's catalog. Acceptance
   of unlisted models is provider-specific; consult that provider's skill.

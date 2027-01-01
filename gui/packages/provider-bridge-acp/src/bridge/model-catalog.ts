@@ -15,7 +15,6 @@ import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 interface ParsedModelLine {
   id: string;
   displayName: string;
-  isDefault?: true;
 }
 
 export interface AcpNativeReasoningSupport {
@@ -25,7 +24,6 @@ export interface AcpNativeReasoningSupport {
 
 export interface AgentModelCatalog {
   models: AvailableModel[];
-  cliDefaultModelId?: string;
   resolveVariant(args: {
     model: string;
     reasoningLevel?: ReasoningLevel;
@@ -37,7 +35,7 @@ export const ACP_NATIVE_REASONING_EFFORTS: AvailableModel["supportedReasoningEff
   [ACP_AGENT_MANAGED_REASONING_EFFORT];
 
 const DASH_LINE_RE = /^(\S+) - (.+)$/;
-const BULLET_LINE_RE = /^[*-]\s+(\S+)(?:\s+\(([^)]*)\))?$/u;
+const BULLET_LINE_RE = /^[*-]\s+(\S+)(?:\s+\([^)]*\))?$/u;
 const SLASH_ID_RE = /^\S+\/\S+$/;
 
 const EFFORT_SUFFIXES: readonly (readonly [string, ReasoningLevel])[] = [
@@ -102,7 +100,7 @@ function compareReasoningLevels(a: ReasoningLevel, b: ReasoningLevel): number {
   return (EFFORT_RANK.get(a) ?? 0) - (EFFORT_RANK.get(b) ?? 0);
 }
 
-function ensureOneDefault(models: AvailableModel[]): AvailableModel[] {
+export function ensureOneDefault(models: AvailableModel[]): AvailableModel[] {
   if (models.length === 0 || models.some((m) => m.isDefault)) {
     return models;
   }
@@ -121,19 +119,10 @@ export function parseAgentModelLines(stdout: string): ParsedModelLine[] {
       parsed.push({ id: dashMatch[1]!, displayName: dashMatch[2]! });
       continue;
     }
-    const bulletMatch = BULLET_LINE_RE.exec(line);
-    if (bulletMatch) {
-      const id = bulletMatch[1]!;
-      const note = bulletMatch[2];
-      parsed.push(
-        note === "default"
-          ? { id, displayName: id, isDefault: true }
-          : { id, displayName: id },
-      );
-      continue;
-    }
-    if (SLASH_ID_RE.test(line)) {
-      parsed.push({ id: line, displayName: line });
+    const id =
+      BULLET_LINE_RE.exec(line)?.[1] ?? SLASH_ID_RE.exec(line)?.[0];
+    if (id !== undefined) {
+      parsed.push({ id, displayName: id });
     }
   }
   return parsed;
@@ -498,7 +487,6 @@ export function buildAgentModelCatalog(
   const catalogModels: AvailableModel[] = [];
   const tierIndex = new Map<string, Map<ReasoningLevel, TierSlots>>();
   const defaultLevelIndex = new Map<string, ReasoningLevel>();
-  let cliDefaultModelId: string | undefined;
 
   for (const members of familyBuckets.values()) {
     const anyThinking = members.some((m) => m.thinking);
@@ -558,16 +546,12 @@ export function buildAgentModelCatalog(
       isDefault: catalogModels.length === 0,
     });
 
-    if (repMember.isDefault) {
-      cliDefaultModelId = repMember.id;
-    }
     tierIndex.set(repMember.id, tiers);
     defaultLevelIndex.set(repMember.id, representative.level);
   }
 
   return {
     models: catalogModels,
-    ...(cliDefaultModelId !== undefined ? { cliDefaultModelId } : {}),
     resolveVariant({ model, reasoningLevel, serviceTier }) {
       const tiers = tierIndex.get(model);
       if (!tiers) {
@@ -592,11 +576,15 @@ export function splitPrimaryModels(
   catalogModels: readonly AvailableModel[],
   primaryModels: readonly string[],
 ): { models: AvailableModel[]; selectedOnlyModels: AvailableModel[] } {
-  const picked = primaryModels.flatMap((id) =>
-    id.includes("*")
-      ? versionsOf(id, catalogModels).slice(0, 1)
-      : catalogModels.filter((model) => model.id === id),
-  );
+  const picked = [
+    ...new Set(
+      primaryModels.flatMap((id) =>
+        id.includes("*")
+          ? versionsOf(id, catalogModels).slice(0, 1)
+          : catalogModels.filter((model) => model.id === id),
+      ),
+    ),
+  ];
   if (picked.length === 0) {
     return { models: [...catalogModels], selectedOnlyModels: [] };
   }

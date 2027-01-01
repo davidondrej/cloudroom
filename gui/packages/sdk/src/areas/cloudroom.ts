@@ -507,7 +507,7 @@ export type CodexAccountsInput =
   | { action: "list" | "start" }
   | { action: "poll"; sessionId: string }
   | { action: "use"; id: string | null }
-  | { action: "remove"; id: string }
+  | { action: "remove" | "check"; id: string }
   | { action: "rename"; id: string; name: string }
   | { action: "move"; id: string; direction: "up" | "down" };
 export interface CodexAccountView { id: string; name: string | null; email: string | null; plan: string | null; inUse: boolean; error: string | null; credits?: { detail: string | null } | null; windows: { label: string; usedPercent: number; resetsAt: number | null }[] }
@@ -989,7 +989,7 @@ export interface RoomImportResult {
 }
 
 export interface NativeSession {
-  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "t3code" | "conductor";
+  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "acp-grok" | "t3code" | "conductor";
   id: string;
   title: string;
   cwd: string;

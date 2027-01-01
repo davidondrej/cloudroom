@@ -213,10 +213,14 @@ REQUIREMENTS = ${JSON.stringify(BROWSER_HARNESS_LOCK)}
 HOME = Path(__file__).resolve().parent.parent / "browser-harness"
 VENV = HOME / VERSION
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-# The default browser's https handler, to its profile folder under %LOCALAPPDATA%, as browser-harness names it.
-PROFILES = {"chromehtml": "Google/Chrome/User Data", "msedgehtm": "Microsoft/Edge/User Data",
-            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data",
-            "vivaldihtm": "Vivaldi/User Data"}
+# HTTPS handlers in browser-control.ts fallback order, with the install paths from browser-control-windows.ts.
+PROFILES = {
+    "chromehtml": ("Google/Chrome", "chrome.exe"),
+    "chromiumhtm": ("Chromium", "chrome.exe"),
+    "bravehtml": ("BraveSoftware/Brave-Browser", "brave.exe"),
+    "msedgehtm": ("Microsoft/Edge", "msedge.exe"),
+    "vivaldihtm": ("Vivaldi", "vivaldi.exe"),
+}
 
 
 def lock():
@@ -571,7 +575,7 @@ def caller_runtime(environ):
 
 
 def default_profile():
-    """The default browser's profile folder, so it wins over other open browsers; "" when unknown."""
+    """Prefer the default browser, then the installed browser named by computer-use status (#5995)."""
     try:
         import winreg
     except ImportError:
@@ -600,7 +604,20 @@ def default_profile():
         version = sid and read(winreg.HKEY_LOCAL_MACHINE, key % sid[1], "HashVersion")
         if version and version.isdigit() and int(version) > 0:
             prog = newer
-    return PROFILES.get(prog.lower().split(".", 1)[0], "")
+    default = PROFILES.get(prog.lower().split(".", 1)[0])
+    if default:
+        return default[0] + "/User Data"
+    local = os.environ.get("LOCALAPPDATA")
+    roots = (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), local)
+    unopened = ""
+    for folder, exe in PROFILES.values():
+        if not any(root and os.path.isfile(Path(root, folder, "Application", exe)) for root in roots):
+            continue
+        profile = folder + "/User Data"
+        if local and os.path.isdir(Path(local, profile)):
+            return profile
+        unopened = unopened or profile
+    return unopened
 
 
 # 0.1.16's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).

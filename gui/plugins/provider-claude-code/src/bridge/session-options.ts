@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
+  experimental_claudeUnsavedSessionsDirName as CLAUDE_UNSAVED_SESSIONS_DIR_NAME,
   experimental_privateDataPaths as privateDataPaths,
   type InstructionMode,
   type ReasoningLevel,
@@ -72,7 +73,10 @@ const ADAPTIVE_THINKING = {
   type: "adaptive",
 } satisfies Exclude<Options["thinking"], undefined>;
 
-const CALLER_PROOFS_BASENAME = "caller-proofs";
+const PRIVATE_WRITE_DENY_BASENAMES = new Set([
+  "caller-proofs",
+  CLAUDE_UNSAVED_SESSIONS_DIR_NAME,
+]);
 
 const TIMER_DISALLOWED_TOOLS = [
   "ScheduleWakeup",
@@ -115,20 +119,22 @@ export function toSdkEffort(
 
 /**
  * Builds `Read(//path)` deny rules for Cloudroom credentials (#2191), enforced
- * on Read/Grep/Glob and mirrored into sandbox `denyRead`. Also adds one
- * `Edit(//path)` rule for `caller-proofs` (#2192) only once the folder exists:
- * on Linux, a missing `denyWrite` path causes bwrap to create an empty mount
- * stub that breaks Cloudroom files (`auth.json`, `plugins/snapshots`).
+ * on Read/Grep/Glob and mirrored into sandbox `denyRead`. Also adds `Edit(//path)`
+ * rules for `caller-proofs` (#2192) and `claude-unsaved-sessions` (#568) only
+ * once each folder exists: on Linux, a missing `denyWrite` path causes bwrap to
+ * create an empty mount stub that breaks Cloudroom files (`auth.json`,
+ * `plugins/snapshots`).
  */
 export function privateDataDenyRules(env: NodeJS.ProcessEnv): string[] {
   const absPaths = privateDataPaths(env.ROOM_DATA_DIR).filter((p) =>
     p.startsWith("/"),
   );
-  const existingProofs = absPaths.find(
-    (p) => basename(p) === CALLER_PROOFS_BASENAME && existsSync(p),
-  );
   const rules = absPaths.map((p) => `Read(/${p})`);
-  if (existingProofs !== undefined) rules.push(`Edit(/${existingProofs})`);
+  for (const p of absPaths) {
+    if (PRIVATE_WRITE_DENY_BASENAMES.has(basename(p)) && existsSync(p)) {
+      rules.push(`Edit(/${p})`);
+    }
+  }
   return rules;
 }
 

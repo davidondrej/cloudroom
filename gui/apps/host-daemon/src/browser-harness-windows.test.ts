@@ -705,6 +705,45 @@ for version in (None, 0, 1):
   },
 );
 
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "the launcher requests Brave for Firefox and keeps an Edge default (#5995)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const code = String.raw`
+import os, runpy, subprocess, sys, types
+from contextlib import nullcontext
+from pathlib import Path
+root = Path(sys.argv[2])
+os.environ.clear()
+os.environ.update(USERPROFILE=str(root), HOME=str(root), LOCALAPPDATA=str(root), PROGRAMFILES=str(root / 'pf'))
+os.environ['PROGRAMFILES(X86)'] = str(root / 'x86')
+for file in ('Google/Chrome/User Data/Local State', 'BraveSoftware/Brave-Browser/User Data/Local State',
+             'Microsoft/Edge/User Data/Local State', 'pf/BraveSoftware/Brave-Browser/Application/brave.exe',
+             'x86/Microsoft/Edge/Application/msedge.exe'):
+    (root / file).parent.mkdir(parents=True)
+    (root / file).touch()
+sys.modules['winreg'] = types.SimpleNamespace(HKEY_CURRENT_USER=0, OpenKey=lambda root, key: nullcontext(key),
+                                            QueryValueEx=lambda key, name: (prog, 1))
+main = runpy.run_path(sys.argv[1])['main']
+main.__globals__.update(lock=lambda: None, unlock=lambda held: None, install=lambda: None, patch=lambda pkg: None)
+subprocess.call = lambda argv, env: print(env['BH_CLOUDROOM_PREFER_PROFILE']) or 0
+for prog in ('FirefoxURL', 'MSEdgeHTM'):
+    main(['-c', 'pass'])
+`;
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "BraveSoftware/Brave-Browser/User Data",
+      "Microsoft/Edge/User Data",
+    ]);
+  },
+);
+
 // #4426: a default Vivaldi (VivaldiHTM.<hash>) maps to its folder. patch() adds that folder last to 0.1.16's list, with
 // vivaldi.exe to its running checks and a way to start Vivaldi, once, and only all together: without admin.py's lines, a
 // folder alone made recovery start Chrome. Runs default_profile() and patch() on any OS with winreg faked.

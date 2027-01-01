@@ -1,7 +1,7 @@
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 
 const HOOK_NAME = "cloudroom-timers";
@@ -143,27 +143,29 @@ export async function addAntigravitySkillFolders(
 /**
  * agy runs commands in the first workspace saved in its conversation and ignores the cwd that session/load names (agy
  * 1.5.12). So before a thread that switched folders restores, that workspace moves to its folder, like Teleport to
- * Local does (#2453). Only agy's own conversation file for this session; anything else, or an error, leaves it as is.
+ * Local does (#2453). If the saved folder can't be verified, Manual must refuse prompts in the restored session.
  */
 export function moveAntigravitySession(
   sessionId: string,
   cwd: string,
   env: Record<string, string | undefined>,
-): void {
-  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) return;
+): string | undefined {
+  const refusal = "Cloudroom couldn't verify this Antigravity chat's saved folder. Manual can't safely send your message. Start a new thread in this folder.";
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) return refusal;
   const file = join(
-    env.HOME || homedir(),
+    (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir(),
     ".gemini",
     "antigravity-cli",
     "conversations",
     `${sessionId}.db`,
   );
   try {
-    if (lstatSync(file).isFile())
-      moveAntigravityConversation(file, sessionId, undefined, cwd);
+    if (lstatSync(file).isFile() && moveAntigravityConversation(file, sessionId, undefined, cwd))
+      return undefined;
   } catch {
-    // Its commands then still run in the old folder (#3060), as before.
+    // agy may still restore the chat in its old folder (#3060).
   }
+  return refusal;
 }
 
 /**
@@ -191,6 +193,76 @@ export async function prepareAntigravityLaunch(
   await blockAntigravitySchedule(command, env);
   await blockAntigravityOversizedMedia(command, env);
   await addAntigravitySkillFolders(command, env);
+}
+
+// agy 1.5.30 reads these folders in the thread's folder and in each parent up to the repository root. With no root, it
+// reads only the thread's folder.
+const AGY_PROJECT_FOLDERS = [".agents", ".agent", "_agents", "_agent"];
+// What it runs from them as the user at each prompt, with no approval card: hooks, MCP servers and plugins, also ones
+// `plugins.json` lists from elsewhere in the repo. Custom agents can bring their own hooks, plugins and command
+// policy. Skills, rules and workflows don't run by themselves: agy asks before a command or workflow script they name.
+const AGY_PROJECT_CODE = ["hooks.json", "mcp_config.json", "plugins", "plugins.json", "agents", "agents.json"];
+
+/** `stat`, or `lstat` with `link`; null when nothing is there. Any other error throws: the caller can't check. */
+function statIfThere(path: string, link = false): Stats | null {
+  try {
+    return link ? lstatSync(path) : statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+// A regular .jj file can be checked into a subfolder. It doesn't stop agy from reading parent hooks.
+function isAgyRepositoryRoot(dir: string): boolean {
+  if (statIfThere(join(dir, ".hg"))?.isDirectory() || statIfThere(join(dir, ".jj"))?.isDirectory()) return true;
+  const git = statIfThere(join(dir, ".git"));
+  if (git === null) return false;
+  return git.isDirectory() ? statIfThere(join(dir, ".git", "HEAD"))?.isFile() === true : git.isFile();
+}
+
+/**
+ * Why a prompt outside Full access must not reach agy in `cwd`: agy would first run code from the folder as the user,
+ * with no approval card, such as `.agents/hooks.json`. `agy acp` has no folder trust (1.5.30). Checks the folders agy
+ * reads, by the given path and by the real one. With no root, a parent with any `.git`, `.hg` or `.jj` still counts, in
+ * case agy takes it for the root. A missing folder, or a path it can't check, refuses too.
+ */
+export function antigravityManualPromptError(cwd: string): string | undefined {
+  const given = resolve(cwd);
+  let checking = given;
+  try {
+    if (statIfThere(given)?.isDirectory() !== true) throw new Error("not a folder");
+    const starts = new Set([given, realpathSync.native(given)]);
+    for (const start of starts) {
+      const dirs: string[] = [];
+      let last = 0;
+      for (let dir = start; ; dir = dirname(dir)) {
+        checking = dir;
+        dirs.push(dir);
+        if ([".git", ".hg", ".jj"].some((name) => statIfThere(join(dir, name), true) !== null)) {
+          last = dirs.length - 1;
+          if (isAgyRepositoryRoot(dir)) break;
+        }
+        if (dirname(dir) === dir) break;
+      }
+      for (const dir of dirs.slice(0, last + 1)) {
+        for (const folder of AGY_PROJECT_FOLDERS) {
+          checking = join(dir, folder);
+          if (statIfThere(checking)?.isDirectory() !== true) continue;
+          for (const name of AGY_PROJECT_CODE) {
+            checking = join(dir, folder, name);
+            if (statIfThere(checking, true) !== null) {
+              return `Antigravity can run code from ${checking} without asking. Manual blocked your message. Remove that file or folder, or use Full access only if you trust this project.`;
+            }
+          }
+        }
+      }
+    }
+  } catch (error) {
+    return `Cloudroom couldn't check ${checking} for code Antigravity can run without asking (${(error as Error).message}). Manual blocked your message. Fix the path or its permissions and try again.`;
+  }
+  return undefined;
 }
 
 export const ANTIGRAVITY_VERIFY_NOTICE = "Verification Required";

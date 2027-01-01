@@ -1,3 +1,4 @@
+import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
 import { and, eq } from "drizzle-orm";
 import {
   events,
@@ -17,7 +18,7 @@ import {
 } from "@cloudroom/host-daemon-contract";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { queueChildThreadTurnNotificationBestEffort } from "../../../src/services/threads/child-thread-notifications.js";
+import { hasHeldChildThreadReport, queueChildThreadTurnNotificationBestEffort } from "../../../src/services/threads/child-thread-notifications.js";
 import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
 import { requestQueuedMessageDispatch } from "../../../src/services/threads/queued-message-dispatch.js";
 import { isHardQueueHeld } from "../../../src/services/threads/thread-parent.js";
@@ -474,6 +475,42 @@ describe("child outcome reconciliation", () => {
     },
     20_000,
   );
+
+  it.each([false, true])("keeps a child's result and skips empty wakes after archive (background job: %s, #540)", async (background) => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "archive-wake");
+      const { child, parent } = fixture;
+      const post = familyPoster(harness, fixture, "archive-wake");
+      const start = { type: "turn/started" };
+      await post(child.id, "original", start);
+      if (background) await post(child.id, "original", { type: "item/started", item: backgroundTask("local_bash", false) });
+      const archive = await harness.app.request(`/api/v1/threads/${child.id}/archive-all`, {
+        method: "POST",
+        headers: { [HUMAN_CLICK_THREAD_HEADER]: child.id },
+      });
+      expect(archive.status).toBe(200);
+      const done = { type: "turn/completed", status: "completed" };
+      const reply = (id: string, text: string) => ({ type: "item/completed", item: { type: "agentMessage", id, text } });
+      await post(child.id, "original", reply("first", background ? "Running tests." : "Review finished."), done);
+      if (background) {
+        await vi.waitFor(() => expect(hasHeldChildThreadReport(child.id, parent.id)).toBe(true));
+        await post(child.id, "result", start,
+          { type: "item/backgroundTask/completed", scope: threadScope(), item: backgroundTask("local_bash", true) },
+          reply("last", "All tests passed."), done);
+      }
+      const wake = await post(child.id, "wake", start, done);
+      expect(wake.status).toBe(200);
+      const { command } = await waitForQueuedCommand(
+        harness,
+        ({ command }) => command.type === "turn.submit" && command.threadId === parent.id,
+        4_000,
+      );
+      if (command.type !== "turn.submit") throw new Error("Expected a turn submission");
+      const input = JSON.stringify(command.input);
+      expect(input).toContain(background ? "All tests passed." : "Review finished.");
+      expect(input).not.toContain("No final output was recorded.");
+    });
+  });
 
   it("releases Hard Queue when a child with a held background report is archived", async () => {
     await withTestHarness(async (harness) => {

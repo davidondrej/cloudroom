@@ -45,6 +45,8 @@ export function checkCommand(command, windows) {
       code[at] = " ";
       if (char === "\\" && at + 1 < command.length) code[++at] = " ";
     } else if (char === "\\") {
+      // After a continuation, # may start a comment whose final backslash cannot join another line.
+      if (command.startsWith("\n#", at + 1)) open = true;
       at++;
       escaped = true;
     } else if (char === '"' && top?.close === '"') {
@@ -107,12 +109,37 @@ export function checkCommand(command, windows) {
     }
   }
   // Words that run text as shell code, however attached (`bash<<'EOF'`, `|sh`, `cmd.exe`), and `case`, whose ) this
-  // pass can't follow. Then a command run by path, by `source` or `.`, from a variable, or a quoted shell.
-  const shells = String.raw`(?:(?:ba|da|k|z|fi|tc|c|a|mk)?sh|ssh|su|eval|trap|watch|xargs|parallel|flock|runuser|busybox|tmux|screen|cmd|powershell|pwsh|wsl|iex|invoke-expression|invoke-command|case)`;
-  const reader = new RegExp(String.raw`(?:^|[^\w.-])${shells}(?:\.exe)?(?![\w./-])|(?:sudo|doas)\s+-[a-zA-Z]*[is](?![\w-])|${cli}(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\$\{?(?:SHELL|BASH)(?!\w)`, "i");
-  const run = new RegExp(String.raw`(?:^|[;&|()\n])[^\S\n]*(?:${prefix}|(?:if|elif|while|until|!|\{)[^\S\n]+)*["']?(?:\$|(?!\w+=)[^\s;&|()<>'"]*[/\\]|(?:source|\.|${shells})["']?(?![\w./-]))`, "mi");
+  // pass can't follow, but not a glob (`ls /bin/*sh`) or the file type, language or glob a search tool's statement
+  // picks files with (`rg -t sh`, `fd -e sh`, `bat -l bash`, `grep --include=*.sh`), also by path or over lines. `runs`:
+  // Git's and script's forms that run a quoted command (`git -C dir rebase -ix '…'`, `script -qc '…'`). Then a command
+  // run by path, by `source` or `.`, from a variable, or a quoted shell. A known tool by path runs like one by name,
+  // unless its folder is . or .. or the call names that file again, as when it writes it. So does a file sourced by its
+  // own name, not under dev/ or proc/, unless the call names it again anywhere, even in quotes. `test -x FILE` and
+  // `[ -f FILE ]` only look, so they don't count. A quoted path crosses no ; & | ( ) < >, so the quote that closes
+  // `"$(date)"` can't hide `; ./s.sh` in one. Over 20 sourced files keep the raw command too, so checks stay fast.
+  // On Windows, a call that names a batch file, which cmd runs (`start x.cmd`), keeps only the exceptions from before
+  // #302 (`fresh`). A name inside quoted text or a heredoc body counts only right before a quote (`"x.cmd"`), not in
+  // a message like 'Fix build.bat; …'.
+  const fresh = !windows || ![...command.matchAll(/\.(?:bat|cmd)(?![\w.-])/gi)].some(found => code[found.index] !== " " || /["']/.test(command[found.index + 4] ?? ""));
+  const shells = String.raw`(?:(?:ba|da|k|z|fi|tc|c|a|mk)?sh|ssh|su|eval|trap|watch|xargs|parallel|flock|runuser|busybox|tmux|screen|cmd|powershell|pwsh|wsl|iex|invoke-expression|invoke-command|diskpart|case)`;
+  const reader = new RegExp(String.raw`(?:^|[^\w.${fresh ? "*?" : ""}-])${shells}(?:\.exe)?(?![\w./-])|(?:sudo|doas)\s+-[a-zA-Z]*[is](?![\w-])|${cli}(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\$\{?(?:SHELL|BASH)(?!\w)`, "i");
+  const runs = new RegExp(String.raw`(?<![\w.-])git(?:\.exe)?(?:[^\S\n]+(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))[^\S\n]+(?!-)${word}|[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+(?:rebase(?:[^\S\n]+(?!rebase\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*x|--exec)(?![^\s=])|bisect[^\S\n]+run|submodule(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+foreach|filter-branch)(?![\w.-])|(?:^|[;&|()\n])[^\S\n]*${prefix}*${path}script(?:[^\S\n]+(?!script\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*c|--command)(?![^\s=])`, "m");
+  const searcher = String.raw`(?:rg|[efz]?grep|ast-grep|ag|ack|fd|fdfind|bat|batcat)`;
+  const search = new RegExp(String.raw`(?:^|[;&|()\n])[^\S\n]*(?:${prefix}|(?:if|elif|while|until|!|\{)[^\S\n]+)*(?:${fresh ? path : ""}${searcher}|git(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+grep)(?:\.exe)?(?![^\s;&|()<>])(?:\\\\|${fresh ? "" : "(?!)"}\\\n|[^;&|()\n])*`, "gm");
+  const tool = String.raw`(?:python[\d.]*|pythonw|py|pip[\d.]*|pytest|uvx?|node|npx|npm|pnpm|yarn|bunx?|deno|tsx|tsc|vitest|jest|ruby|perl|php|java|go|cargo|git|gh${fresh ? "|" + searcher : ""})`;
+  const run = new RegExp(String.raw`(?:^|[;&|()\n])[^\S\n]*(?:${prefix}|(?:if|elif|while|until|!|\{)[^\S\n]+)*(?:(?:"[^"\n;&|()<>]*|'[^'\n;&|()<>]*|(?!\w+=)[^\s;&|()<>'"]*)[^\s"'./\\][/\\](${tool})(?:\.exe)?["']?(?=[\s;&|()<>]|$)|${fresh ? "" : "(?!)"}(?:source|\.)[^\S\n]+["']?(?![\w./-]*\b(?:dev|proc)/)(?:[\w./-]*/)?([\w.-]+)["']?(?=[\s;&|()<>]|$)|["']?(?:\$|(?!\w+=)[^\s;&|()<>'"]*[/\\]|(?:source|\.|${shells})["']?(?![\w./-])))`, "gmi");
   let text = scan.join("");
-  if (open || stack.length || heredocs.length || reader.test(code.join("")) || run.test(text)) text = command;
+  const looks = /(?:^|[;&|()\n])[^\S\n]*(?:(?:if|elif|while|until|!)[^\S\n]+)*(?:test|\[\[?)(?:[^\S\n]+!)?[^\S\n]+-[a-zA-Z]+[^\S\n]+(?:"[^"()\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)/gm;
+  const [named, sourced] = [text, command.replace(/["'\\]/g, "")].map(string => fresh ? string.replace(looks, found => " ".repeat(found.length)) : string);
+  // A search tool's file type is no shell, also on the line after a \ (`rg -t \` then `sh`), where no command starts
+  // (after \\ one does, so the search reads \\ pairs first).
+  // Named inner functions can add esbuild helpers that are missing from the standalone hook.
+  const [typedText, typedCode] = [text, code.join("")].map(string =>
+    string.replace(search, found => found.replace(new RegExp(String.raw`((?:^|\s)(?:-[${fresh ? "e" : ""}gltTs]|--(?:ext(?:ension)?|i?glob|include|exclude|lang(?:uage)?|shell|syntax|type(?:-not)?))(?:=|(?:[^\S\n]|\\\n)+))(?!-)[^\s;&|()<>]+`, "g"), (all, flag) => flag.padEnd(all.length)).replace(/(?<!\\)((?:\\\\)*)\\\n/g, "$1\\ ")));
+  const tools = [...typedText.matchAll(run)].map(found => found[2] === undefined ? found[1]?.toLowerCase() ?? "" : "\0" + found[2].replace(/(?<=.)\.[^.]*$/, ""));
+  if (open || stack.length || heredocs.length || runs.test(code.join("")) ||
+    reader.test(typedCode) ||
+    new Set(tools.filter(name => name[0] === "\0")).size > 20 || [...new Set(tools)].some(name => !name || ((name[0] === "\0" ? sourced.match(new RegExp(String.raw`(?<![\w-])${name.slice(1).replaceAll(".", "\\.")}(?![\w-])`, "gi")) : named.match(new RegExp(String.raw`(?:[/\\]|>[^\S\n]*["']?)${name.replaceAll(".", "\\.")}(?:\.\w+)?(?![\w./\\-])`, "gi")))?.length ?? Infinity) > tools.filter(other => other === name).length)) text = command;
   for (const [reason, pattern] of rules) {
     const found = pattern.exec(text);
     if (found && (text === command || pattern.test(command))) {

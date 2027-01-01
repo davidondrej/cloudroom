@@ -860,10 +860,18 @@ describe("PluginHostManager", () => {
 
   it("forwards typed signals and owns persistent and generation-temp paths", async () => {
     const onSignal = vi.fn();
-    const manager = await createManager({ onSignal });
+    const { manager, dataDir } = await createManagerFixture({ onSignal });
     const command = callCommand({ method: "pathsAndSignal" });
     const result = await manager.call(command);
-    const paths = result.output as { dataDir: string; tempDir: string };
+    const paths = result.output as {
+      dataDir: string;
+      tempDir: string;
+      privateTempDir: string;
+    };
+    // In the daemon's own `.cloudroom-tmp`, which sandboxes can't see (#6145).
+    expect(dirname(paths.privateTempDir)).toBe(
+      join(await fs.realpath(dataDir), ".cloudroom-tmp"),
+    );
 
     await vi.waitFor(() => expect(onSignal).toHaveBeenCalledOnce());
     expect(onSignal).toHaveBeenCalledWith({
@@ -881,6 +889,7 @@ describe("PluginHostManager", () => {
       readFile(join(paths.dataDir, "disposed"), "utf8"),
     ).resolves.toBe("yes");
     await expect(stat(paths.tempDir)).rejects.toThrow();
+    await expect(stat(paths.privateTempDir)).rejects.toThrow();
   });
 
   it("starts a Windows plugin through a junction on realpath EISDIR but still rejects EACCES", async () => {

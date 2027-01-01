@@ -1,8 +1,9 @@
+import { readdirSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DesktopBrowserImportFailureReason } from "@cloudroom/host-daemon-contract";
+import { ensureDataTempDir } from "@cloudroom/process-utils";
 
 export interface ImportedCookie {
   url: string;
@@ -61,11 +62,31 @@ export function openReadOnlyDatabase(path: string): DatabaseSync {
   return new DatabaseSync(path, { readOnly: true });
 }
 
+const SNAPSHOT_PREFIX = "room-cookie-import-";
+let sweptRoot: string | undefined;
+
+// The app's own `.cloudroom-tmp`, not the OS temp folder, where a sandboxed
+// agent could swap the snapshot for its own database before it is read
+// (#6145). A crash leaves real cookies there, so this run's first snapshot
+// removes old ones, in one synchronous step before any of its own exists. One
+// app runs per data folder.
+function snapshotRoot(dataDir: string): string {
+  const root = ensureDataTempDir(dataDir);
+  if (sweptRoot !== root) {
+    sweptRoot = root;
+    for (const name of readdirSync(root))
+      if (name.startsWith(SNAPSHOT_PREFIX))
+        rmSync(join(root, name), { recursive: true, force: true });
+  }
+  return root;
+}
+
 export async function withCookieDatabaseSnapshot<T>(
   cookiePath: string,
+  dataDir: string,
   use: (database: DatabaseSync) => T | Promise<T>,
 ): Promise<T> {
-  const directory = await mkdtemp(join(tmpdir(), "room-cookie-import-"));
+  const directory = await mkdtemp(join(snapshotRoot(dataDir), SNAPSHOT_PREFIX));
   const snapshotPath = join(directory, basename(cookiePath));
   try {
     const source = openReadOnlyDatabase(cookiePath);

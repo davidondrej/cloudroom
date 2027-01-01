@@ -300,6 +300,10 @@ class Tree:
         relative = (native and native['harness'] == 'codex' and self.known_rollout(native['id'], lineage)) or request['path']
         digest = hashlib.sha256()
         count = 0
+        if native and native['harness'] == 'grok':
+            # An older copy goes aside whole: SQLite would replay its leftover log into the new one.
+            with contextlib.suppress(FileNotFoundError), directory(self.root) as root:
+                os.rename(native['id'], f"{native['id']}.before-teleport-{uuid.uuid4().hex}", src_dir_fd=root, dst_dir_fd=root)
         with self.parent(relative, create=True) as (fd, name):
             temporary = '.teleport-' + uuid.uuid4().hex
             try:
@@ -396,6 +400,19 @@ class Tree:
                                     os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                                     os.fsync(fd)
                             return {'path': str(self.root / relative)}
+                if native and native['harness'] == 'grok':
+                    # Grok opens a session through its meta.json, which the database repeats. Commands run in `workspacePaths`.
+                    import sqlite3
+                    with contextlib.closing(sqlite3.connect(f'file:/proc/self/fd/{fd}/{temporary}?mode=ro&immutable=1', uri=True)) as db:
+                        db.execute('PRAGMA trusted_schema=OFF')
+                        saved = lambda key: json.loads((db.execute('SELECT value FROM ItemTable WHERE key=?', ('agentHost:' + key,)).fetchone() or ['{}'])[0])
+                        manifest, listing = saved('sessionManifest'), saved('listingProjection')
+                    if manifest.get('sessionId') != native['id']:
+                        raise ValueError('Grok Build conversation identity mismatch')
+                    meta = {'schemaVersion': 1, 'isArchived': False, 'updatedAtMs': manifest['createdAtMs'], **manifest, **listing, 'workspacePaths': [native['cwd']]}
+                    with os.fdopen(os.open('meta.json', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=fd), 'w') as output:
+                        json.dump(meta, output)
+                        output.flush(); os.fsync(output.fileno())
                 try:
                     os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:

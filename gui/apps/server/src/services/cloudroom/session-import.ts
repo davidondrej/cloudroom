@@ -30,7 +30,7 @@ import { createClientTurnRequestId } from "../threads/thread-events.js";
 import { requireThisComputer, waitForStart } from "./bb-import.js";
 import { folderExists, missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, conductorSessions, hermesSessions, moreTurns, piSessions, scanT3, type MoreHarness } from "./session-import-more.js";
-import { antigravitySessions, cursorSessions, opencodeSessions } from "./session-import-agents.js";
+import { antigravitySessions, cursorSessions, grokSessions, opencodeSessions } from "./session-import-agents.js";
 
 export type SessionHarness = "claude-code" | "codex" | MoreHarness;
 export interface NativeSession { harness: SessionHarness; id: string; title: string; cwd: string; updatedAt: number }
@@ -236,6 +236,7 @@ export async function findSessions(deps: AppDeps, claudeDir: string, { left, wan
     scan("acp-antigravity", antigravitySessions),
     scan("acp-opencode", opencodeSessions),
     scan("acp-cursor", cursorSessions),
+    scan("acp-grok", grokSessions),
   ]);
   if (report) return { sessions: [], t3Error: t3.error };
   const sessions = groups.flat();

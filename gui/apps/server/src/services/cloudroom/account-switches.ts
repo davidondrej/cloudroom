@@ -21,8 +21,8 @@ export function forgetCloudAccountSwitch(provider: string): void {
 }
 
 export function cloudAccountSwitch(provider: string, at: number) {
-  // Other providers can record the login after Core has already resumed the thread.
-  const changes = recent.get(provider);
+  // Other providers can record the login after Core has already resumed the thread. Grok Build uses Cursor's accounts.
+  const changes = recent.get(provider === "acp-grok" ? "acp-cursor" : provider);
   if (provider !== "claude-code") return changes?.[0] ?? null;
   // Core's clock may run behind this Mac's: then the oldest remembered switch is the closest one.
   return changes?.find((change) => change.at <= at) ?? changes?.at(-1) ?? null;

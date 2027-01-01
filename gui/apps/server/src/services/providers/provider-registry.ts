@@ -117,6 +117,7 @@ const LEADING_PROVIDER_IDS = [
   CLOUDROOM_AGENT_ID,
   "pi",
   "acp-hermes-agent",
+  "acp-grok",
   "acp-cursor",
 ];
 function leadingIndex(id: string): number {

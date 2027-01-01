@@ -243,7 +243,7 @@ target? })`. Inside the fixed-tab component,
   `experimental_activate`, and `experimental_Original`. Search activation opens
   the quick palette. No inline search field or query state exists. Cloudroom keeps the
   drawer, thread list, footer, resize handle, and shortcut ownership.
-- `fileOpener` → `{ path: string, source, experimental_lineRange?, Original }` — register as a viewer/editor
+- `fileOpener` → `{ path: string, source, experimental_lineRange?, Original, experimental_FileMenu? }` — register as a viewer/editor
   for file extensions: `{ id, title, extensions: ["md"], component }`.
   Matching files use the first applicable opener in deterministic slot order
   by default. Users can pin Cloudroom's preview or a specific opener per extension
@@ -265,6 +265,13 @@ projectId, experimental_hostId? }` (nullable fields). The optional host ID
   no requested navigation.
   `Original` is Cloudroom's preview bound to this file; render it to
   delegate conditionally without re-entering plugin replacement resolution.
+  `experimental_FileMenu` (SDK 0.6.71) puts the file's buttons in the panel's
+  top bar, next to its tab: download, and a "⋯" menu with "Open in editor",
+  "Copy path" and the like. Render it once instead of a bar of your own, and
+  never with `Original`, which brings its own. Props: `items` (your actions:
+  `{ id, label, icon?, checked?, disabled?, onSelect }`), `status` (a dot in
+  the tab, like "Unsaved changes"), and `onDownload` (replaces Cloudroom's
+  download). Older hosts omit it.
   Applies only to live file content — git-ref snapshots and deleted files
   always use the built-in preview, and a removed/disabled opener degrades
   back to it. Pair with `room.sdk.files` (rpc from your server) to load and

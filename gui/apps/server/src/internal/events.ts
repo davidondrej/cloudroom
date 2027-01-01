@@ -59,6 +59,7 @@ import {
   releaseHeldChildThreadReport,
   trackParentChildReportDelivery,
 } from "../services/threads/child-thread-notifications.js";
+import { getLastThreadOutput } from "../services/threads/thread-data.js";
 import {
   clearTurnEndDeadline,
   countHostInterruptionsSinceLastRequest,
@@ -583,7 +584,14 @@ async function applyEventEffects(
                 deps.db,
                 turnCompleted.thread.id,
               ) > 0);
-          if (!alreadyHandledByCommandFailure) {
+          // A wake before archive cleanup can still carry a background job's result (#540).
+          const emptyWakeAfterArchive =
+            event.status === "completed" &&
+            start !== null &&
+            turnCompleted.thread.archivedAt !== null &&
+            start.startedAt > turnCompleted.thread.archivedAt &&
+            !getLastThreadOutput(deps.db, entry.threadId, turnId, true)?.trim();
+          if (!alreadyHandledByCommandFailure && !emptyWakeAfterArchive) {
             parentNotice = addParentTurnNotificationFollowUp({
               failedParentNotificationThreadIds,
               followUps,

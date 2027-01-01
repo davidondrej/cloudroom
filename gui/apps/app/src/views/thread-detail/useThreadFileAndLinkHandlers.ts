@@ -15,11 +15,14 @@ import type {
   ThreadTimelineOpenPluginPanelHandler,
   TimelineTitleActionResolver,
 } from "@/components/thread/timeline";
+import { isPhoneRelay } from "@/cloud/phone-relay";
 import { appToast } from "@/components/ui/app-toast";
 import type { MarkdownLocalFileContextMenuItem } from "@/components/ui/markdown-link-routing";
 import { openHostFileInBrowser } from "@/hooks/queries/host-file-preview-query";
 import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { SIDE_CHAT_PLUGIN_PANEL_ACTION_ID } from "@/lib/composer/inputs";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { isCloudPreviewUrl, isLocalOnlyUrl } from "@/lib/links/addresses";
 import {
   asksHostIfFolder,
   isThreadHostFolder,
@@ -27,12 +30,14 @@ import {
   resolveThreadLocalFileLink,
   type ThreadLocalFileLinkResolution,
 } from "@/lib/links/file-links";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { isAbsoluteFilePathWithinRoot } from "@/lib/links/paths";
 import {
   getFileBasename,
   toFilePreviewLineRange,
 } from "@/lib/links/plugin-files";
 import { getFileExtension } from "@/lib/plugins/resolvers";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import type { AppFilePreviewIntent } from "@/lib/shell/navigation";
 import { buildOpenInEditorHandler } from "./threadWorkspaceOpenPath";
 import type {
@@ -65,6 +70,23 @@ export function resolveHostPreviewRootPath({
     return storageRoot;
   }
   return null;
+}
+
+/** Opens a localhost link away from the thread's computer: shares that port, only for this account, and opens its link. */
+async function openServerLink(url: string, hostId: string | undefined): Promise<void> {
+  const { port, protocol, pathname, search, hash } = new URL(url);
+  try {
+    const share = (await callPluginRpc(fetch, "connect", "open", {
+      port: Number(port) || (protocol === "https:" ? 443 : 80),
+      ...(hostId && { hostId }),
+    })) as { url: string; unavailableReason?: string };
+    if (!share.url) throw new Error(share.unavailableReason);
+    await openUrlInExternalBrowser(new URL(share.url).origin + pathname + search + hash);
+  } catch (error) {
+    appToast.error("Couldn't open this page", {
+      description: getMutationErrorMessage({ error, fallbackMessage: "Try again." }),
+    });
+  }
 }
 
 export function useThreadFileAndLinkHandlers({
@@ -401,9 +423,15 @@ export function useThreadFileAndLinkHandlers({
     ],
   );
 
+  const hostId = environment?.hostId;
   const openTimelineLink = useCallback<ThreadTimelineLinkHandler>(
-    ({ href }) => openUrlByPreference(href),
-    [openUrlByPreference],
+    ({ href }) => {
+      // A Cloud thread's localhost is its sandbox, which this computer can't share.
+      if (!isPhoneRelay() || isCloudThread || !isLocalOnlyUrl(href) || isCloudPreviewUrl(href)) return openUrlByPreference(href);
+      void openServerLink(href, hostId);
+      return true;
+    },
+    [hostId, isCloudThread, openUrlByPreference],
   );
 
   const resolveTitleAction = useCallback<TimelineTitleActionResolver>(

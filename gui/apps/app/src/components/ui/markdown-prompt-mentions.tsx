@@ -1,6 +1,7 @@
 import { normalizePromptTextMentions } from "@cloudroom/client-core";
 import type { PromptTextMention } from "@cloudroom/domain";
 import { PromptMentionPill } from "@/components/thread/timeline/ConversationMessageMentions.js";
+import { useLiveThreadName } from "@/components/thread/ThreadTitleMentions.js";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
 import type { Processor, Tokenizer } from "./markdown-gfm.js";
@@ -220,8 +221,14 @@ export function PromptMentionView({
   ...props
 }: PromptMentionElementProps & MarkdownPromptMentions<PromptMentionIndex>) {
   const mention = mentions.get(props["data-mention-start"] ?? -1);
+  const saved = mention?.resource;
+  const label = useLiveThreadName(
+    saved?.kind === "thread" ? saved.threadId : null,
+    saved?.label ?? "",
+  );
   if (mention === undefined) return null;
-  const { resource, serializedText } = mention;
+  const { serializedText } = mention;
+  const resource = { ...mention.resource, label };
   return (
     <PromptMentionPill
       resource={resource}

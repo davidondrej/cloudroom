@@ -259,13 +259,18 @@ function validateProviderPermissionMode(
   providerId: string,
   permissionMode: PermissionMode,
   saved?: { threadId: string; passes: (mode: PermissionMode) => boolean },
+  requestedOnCreate?: PermissionMode,
 ): void {
   const supported = registry.getSupportedPermissionModes(providerId);
   if (!supported || supported.includes(permissionMode)) {
     return;
   }
 
-  const message = `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`;
+  let message = `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`;
+  // Only a parent can lower a supported request to an unsupported mode. A machine limit throws its own error.
+  if (requestedOnCreate !== undefined && supported.includes(requestedOnCreate)) {
+    message += ` The parent thread limits this child to ${permissionMode}.`;
+  }
   const narrowest = permissionModeValues.find((mode) =>
     supported.includes(mode),
   );
@@ -558,6 +563,7 @@ export async function resolveExistingThreadExecutionPlan(
           },
         }
       : undefined,
+    fromThreadCreate ? input.permissionMode?.value : undefined,
   );
 
   const explicitReasoningLevel = input.reasoningLevel?.value;

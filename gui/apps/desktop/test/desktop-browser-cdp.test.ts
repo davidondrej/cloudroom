@@ -291,6 +291,31 @@ describe("thread-scoped browser CDP", () => {
     );
   });
 
+  it("discovers and auto-attaches only pages by default and tabs when requested", async () => {
+    for (const type of ["page", "tab"]) {
+      const { bridge, scopeA } = await openBridge();
+      const client = await connect(
+        bridge.grant(scopeA, Date.now() + 60_000).endpoint,
+      );
+      const options: Message = type === "tab" ? { filter: [{ type }] } : {};
+      await client.call("Target.setDiscoverTargets", {
+        discover: true,
+        ...options,
+      });
+      await client.call("Target.setAutoAttach", {
+        autoAttach: true,
+        flatten: true,
+        waitForDebuggerOnStart: true,
+        ...options,
+      });
+      const params = { targetInfo: { type } };
+      expect.soft(client.messages.filter((m) => m.method)).toMatchObject([
+        { method: "Target.targetCreated", params },
+        { method: "Target.attachedToTarget", params },
+      ]);
+    }
+  });
+
   it("supports Puppeteer tab-to-page auto-attach and honors target filters", async () => {
     const { bridge, scopeA } = await openBridge();
     const client = await connect(

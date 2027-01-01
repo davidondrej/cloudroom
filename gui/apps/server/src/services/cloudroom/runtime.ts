@@ -63,9 +63,9 @@ import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
 /** Unified per-thread ephemeral runtime state. */
 export interface ThreadState {
-  /** The live stream. `ran`, once Core answered on it: messages queued here that Core no longer held, so they ran and
-   *  its records follow. */
-  stream?: AbortController & { ran?: string[] };
+  /** The live stream. `connected` once Core answered on it. `ran`, once Core listed its queue: messages queued here that
+   *  Core no longer held, so they ran and its records follow. */
+  stream?: AbortController & { connected?: boolean; ran?: string[] };
   streamClient?: CloudroomClient;
   streamError?: string;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;

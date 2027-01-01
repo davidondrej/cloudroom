@@ -215,6 +215,8 @@ export const automationRpcContract = defineRpcContract({
   },
   // The server calls this when the user's time zone changes (services/system/time-zone.ts).
   move_my_time: { input: z.null(), output: z.null() },
+  // "Fresh thread" (ADR 20270101-193103): what prompted thread `from` prompts `to` now.
+  hand_over: { input: z.object({ from: z.string(), to: z.string() }).strict(), output: z.null() },
   // Cloud automations (ADR 0212) live on the website; the app passes requests through.
   cloud_automations: {
     input: cloudAutomationInputSchema,
@@ -452,6 +454,10 @@ export function createRpcHandlers(
     },
     async move_my_time() {
       await service.moveMyTime();
+      return null;
+    },
+    async hand_over({ from, to }: { from: string; to: string }) {
+      service.handOver(from, to);
       return null;
     },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {

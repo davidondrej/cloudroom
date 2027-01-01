@@ -77,6 +77,13 @@ const filterSchema = z.array(
 );
 type TargetFilter = z.infer<typeof filterSchema>;
 
+// Chrome omits browser and tab targets unless the client asks for them.
+const DEFAULT_TARGET_FILTER: TargetFilter = [
+  { type: "browser", exclude: true },
+  { type: "tab", exclude: true },
+  { exclude: false },
+];
+
 function matchesFilter(type: string, filter: TargetFilter): boolean {
   return !(
     filter.find((entry) => entry.type === undefined || entry.type === type)
@@ -196,7 +203,7 @@ function createConnection(
   const controller = new AbortController();
   const deadlines = new Set<ReturnType<typeof setTimeout>>();
   let discover = false;
-  let discoveryFilter: TargetFilter = [{ exclude: false }];
+  let discoveryFilter = DEFAULT_TARGET_FILTER;
   const autoAttachments = new Map<string | undefined, TargetFilter>();
   let disposed = false;
   const browserTargetId = randomUUID();
@@ -630,7 +637,7 @@ function createConnection(
         discover = z.boolean().parse(params.discover);
         discoveryFilter =
           params.filter === undefined
-            ? [{ exclude: false }]
+            ? DEFAULT_TARGET_FILTER
             : filterSchema.parse(params.filter);
         knownTargets.clear();
         announceTargets();
@@ -642,7 +649,7 @@ function createConnection(
           autoAttachments.set(
             command.sessionId,
             params.filter === undefined
-              ? [{ exclude: false }]
+              ? DEFAULT_TARGET_FILTER
               : filterSchema.parse(params.filter),
           );
         } else {

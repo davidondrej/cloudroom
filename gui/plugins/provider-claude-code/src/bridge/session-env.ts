@@ -48,6 +48,8 @@ export function buildSessionEnv(
   };
   // Keep direct WebFetch when provider subagents are disabled (#1489).
   if (!providerSubagentsEnabled) merged.CLAUDE_CODE_WEB_FETCH_AGENT ??= "0";
+  merged.DISABLE_TELEMETRY ??= "1";
+  merged.DISABLE_ERROR_REPORTING ??= "1";
   const tempDir = claudeTempDir(merged);
   if (tempDir) merged.CLAUDE_CODE_TMPDIR = tempDir;
   delete merged.CLAUDE_AGENT_SDK_CLIENT_APP;

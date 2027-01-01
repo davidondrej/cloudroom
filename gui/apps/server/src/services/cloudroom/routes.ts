@@ -31,6 +31,7 @@ import {
   isFailedStart,
   sessionThreads,
   teleportBlocked,
+  teleportFailure,
   teleportProgress,
 } from "./store.js";
 import { browserRequestProblem } from "../../browser-request-guard.js";
@@ -149,7 +150,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.use("/api/v1/cloudroom", localOnly);
   app.use("/api/v1/cloudroom/*", localOnly);
-  app.get("/api/v1/cloudroom/threads/:id/teleport", context => context.json(teleportProgress(deps.db, context.req.param("id"))));
+  app.get("/api/v1/cloudroom/threads/:id/teleport", context => {
+    const id = context.req.param("id");
+    const progress = teleportProgress(deps.db, id);
+    const error = progress && progress.owner !== id && teleportFailure(deps.db, id, progress);
+    return context.json(error ? { ...progress, phase: "error", error } : progress);
+  });
   app.post("/api/v1/cloudroom/threads/:id/teleport", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
@@ -292,7 +298,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/import/sessions", async context => {
     const input = z.object({
       hostId: z.string().min(1),
-      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "acp-antigravity", "acp-opencode", "acp-cursor", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
+      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "acp-antigravity", "acp-opencode", "acp-cursor", "acp-grok", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
       claudeConfigDir: z.string().min(1).max(4096).optional(),
       allOrNothing: z.boolean().optional(),
     }).strict().parse(await context.req.json());
@@ -644,7 +650,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     z.object({ action: z.literal("settings"), useForCloud: z.boolean().optional(), fallback: z.boolean().optional() }).strict(),
   ]).parse(await context.req.json()))));
   // Cloud automations (ADR 0212): the website stores and runs them, so they keep running while this Mac is off.
-  // A child Cloud thread shares its parent's sandbox, so the website gets the parent and the child's own session.
   app.post("/api/v1/cloudroom/account/automations", async (context) => {
     const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "loop_keys", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
     let body: Record<string, unknown> = input;
@@ -655,7 +660,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (input.action === "create" && project && (!input.thread || !input.project && local && !isCloudThread(local))) {
       const { thread: _thread, ...rest } = input;
       const model = typeof rest.model === "string" ? rest.model : undefined;
-      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected, model) };
+      const names = typeof rest.secrets === "string" && rest.secrets !== "all" ? rest.secrets.split(",") : rest.secrets;
+      const secrets = z.array(z.string().trim()).safeParse(names).data;
+      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected, model, secrets) };
     } else if (input.action === "reports") {
       // Loops → Review (ADR 0298): a Cloud loop run's report is found by the run's request, which started its thread's session.
       const ids = z.object({ runs: z.array(z.string()).max(300), threads: z.array(z.string()).max(300) }).parse(input);
@@ -664,10 +671,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     } else if (input.action === "create") {
       const thread = input.thread ? getThread(deps.db, input.thread) : null;
       if (!thread || !isCloudThread(thread) || thread.archivedAt || thread.deletedAt) throw new ApiError(400, "cloud_automation", "Cloud automations need an open Cloud thread.");
-      let root = thread;
-      for (let parent = root.parentThreadId ? getThread(deps.db, root.parentThreadId) : null; parent && isCloudThread(parent); parent = parent.parentThreadId ? getThread(deps.db, parent.parentThreadId) : null) root = parent;
-      const session = binding(deps.db, thread.id)?.sessionId;
-      body = { ...input, thread: root.id, ...(session ? { session } : {}) };
+      const saved = binding(deps.db, thread.id);
+      if (saved?.sessionId) body = { ...input, thread: sandboxThread(saved.coreUrl) ?? thread.id, session: saved.sessionId };
     } else if (input.action === "list" && input.thread) {
       // A shared-sandbox child's are filed under the sandbox's thread.
       body = { ...input, thread: sandboxThread(binding(deps.db, input.thread)?.coreUrl ?? "") ?? input.thread };
@@ -1158,7 +1163,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ action: z.enum(["list", "start"]) }).strict(),
       z.object({ action: z.literal("poll"), sessionId: id }).strict(),
       z.object({ action: z.literal("use"), id: id.nullable() }).strict(),
-      z.object({ action: z.literal("remove"), id }).strict(),
+      z.object({ action: z.enum(["remove", "check"]), id }).strict(),
       z.object({ action: z.literal("rename"), id, name: z.string().max(60) }).strict(),
       z.object({ action: z.literal("move"), id, direction: z.enum(["up", "down"]) }).strict(),
     ]).safeParse(await context.req.json().catch(() => null));
@@ -1478,7 +1483,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const rename = context.req.method === "PATCH" && suffix === "" && await context.req.json<unknown>().then((body) => Boolean(body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).join() === "title"), () => false);
       const uiOnly = rename || ["/read", "/unread", "/tabs"].includes(suffix);
       if (toLocal && !uiOnly) return context.json({ message: "Teleport to Local is in progress.", code: "teleport_in_progress" }, 409);
-      if (!toLocal && !uiOnly && suffix !== "/archive-all" && !(suffix === "/stop" && teleportProgress(deps.db, id)?.cloudStarted)) return context.json({ message: "Teleport is in progress. Wait for completion, or use Cancel before cloud execution starts.", code: "teleport_in_progress" }, 409);
+      if (!toLocal && !uiOnly && suffix !== "/archive-all" && !(suffix === "/stop" && teleportProgress(deps.db, id)?.cloudStarted)) {
+        const message = teleportFailure(deps.db, id) ?? "Teleport is in progress. Wait for completion, or use Cancel before cloud execution starts.";
+        return context.json({ message, code: "teleport_in_progress" }, 409);
+      }
     }
     if (!thread || !isCloudThread(thread)) return next();
     const path = context.req.path.slice(`/api/v1/threads/${thread.id}`.length);

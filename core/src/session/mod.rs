@@ -265,6 +265,10 @@ pub struct Session {
     /// The session an agent switch is starting from this one. Until it lands, this one takes no new work (#237).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuing: Option<String>,
+    /// The session the website took this one's thread over to in an agent switch or project move: the `taken` of the
+    /// `continuing` record that ended it, which older Cores don't read (#4118).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_by: Option<String>,
     /// For a session that continues another (agent switch, project move): `from`, and the `history` file it got (#237).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued: Option<Value>,
@@ -606,16 +610,20 @@ impl Session {
 
     fn bypasses_hard_queue(&self, request: &str) -> bool {
         request.starts_with("notice_")
-            || self.receipts.get(request).is_some_and(|r| {
-                r.input["sent"].is_u64()
-                    || r.input["sender_thread_id"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                    || r.input["relay_from"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                    || r.input["sender"].as_str().is_some_and(|s| !s.is_empty())
-            })
+            || (self.receipts.get(request)).is_some_and(|r| from_thread(request, &r.input))
+    }
+
+    /// The pause is only the Stop an agent switch or project move carried over from the old session (`carry_stop`),
+    /// its first: no Stop sent to this session since replaced it (#4118).
+    fn carried_pause(&self) -> bool {
+        let mut stops = (self.receipts.values()).filter(|r| r.command == "stop");
+        let carried = |r: &Receipt| {
+            let id = r.request_id.as_str();
+            id.strip_prefix(thread::PARENT_STOP)
+                .unwrap_or(id)
+                .starts_with(CARRIED)
+        };
+        self.queue_paused && stops.next().is_some_and(carried) && stops.next().is_none()
     }
 
     /// The queue with `request`, a person's new message, moved ahead of what agents left at its end
@@ -770,6 +778,8 @@ pub struct Manager {
     stopping: AtomicBool,
     startups: Semaphore,
     teleports: teleport::Transfers,
+    /// The shared children whose reports a watcher sends now, one each (children.rs `watch_child`).
+    watching: Mutex<std::collections::HashSet<String>>,
     /// Asks the history uploader to send now (a drain or stop), instead of at its next 30-second batch.
     uploads: tokio::sync::Notify,
     /// Plan limits, credits and their ends the harnesses reported, still to be sent to the website, and until when
@@ -1020,6 +1030,11 @@ impl Manager {
                 }
                 local.append(&session.session_id, "state", state, None)?;
             }
+            // No rewind runs after a restart, so one still open here never ends: it would refuse every command and
+            // hold every drain for good (#5304). It ends as a dead agent's does (#4166), and the thread keeps its chat.
+            if let Some(request) = local.sessions[&session.session_id].rewind_request.clone() {
+                settle_orphaned_rewind(&mut local, &session.session_id, &request, false)?;
+            }
             // Only a session `restore_all` resumes now: one left for a manual resume (`ProcessLost`) keeps its queue.
             let restored = &local.sessions[&session.session_id];
             if eligible && restored.can_resume() {
@@ -1086,6 +1101,7 @@ impl Manager {
             sync,
             repo_sync,
             teleports: teleport::Transfers::default(),
+            watching: Mutex::default(),
             previews,
             terminals: Default::default(),
             mac: crate::mac::Mac::default(),
@@ -1522,7 +1538,9 @@ impl Manager {
                 }
             }
         }
-        if kind == runtime::Kind::Cursor {
+        if kind == runtime::Kind::Cursor
+            || kind == runtime::Kind::Grok && !runtime::grok::has_own_key(&self.config)
+        {
             match self.cursor_auth_status().await.state {
                 "connected" => {}
                 "unavailable" => {
@@ -1581,7 +1599,10 @@ impl Manager {
                 let selected = model.unwrap_or(&self.config.harnesses[&kind].model);
                 self.reasoning_supported(kind, selected, reasoning).await?
             }
-            runtime::Kind::Pi | runtime::Kind::Fx => runtime::pi_reasoning_accepted(reasoning),
+            // Grok sets an effort only when the model offers it, so "none" is fine.
+            runtime::Kind::Pi | runtime::Kind::Fx | runtime::Kind::Grok => {
+                runtime::pi_reasoning_accepted(reasoning)
+            }
             runtime::Kind::OpenCode => runtime::OPENCODE_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::Hermes => runtime::HERMES_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::Devin => runtime::DEVIN_REASONING_LEVELS.contains(&reasoning),
@@ -1986,6 +2007,13 @@ impl Manager {
                 return Err(error);
             }
         };
+        // A thread the user, or a thread above, stopped stays stopped in its new session from its start, before the
+        // website hears of it: a child's tell never starts it, and a later Resume or message there always wins (#4118).
+        let carried = carry_stop(&mut self.local.lock().unwrap(), &from, &id);
+        if let Err(error) = carried {
+            self.settle_continue(&from, &id, false);
+            return Err(error);
+        }
         // Its history goes into its own folder, where its agent reads it; a note on its first prompt points there.
         // Without it the new agent would start blank, so the switch stops instead.
         *step = "attach_history";
@@ -2256,7 +2284,12 @@ impl Manager {
             {
                 return;
             }
-            let _ = local.append(from, "continuing", json!({"session":null}), None);
+            // Which session took it, for its shared children's tells (#4118).
+            let mut data = json!({"session":null});
+            if taken {
+                data["taken"] = json!(id);
+            }
+            let _ = local.append(from, "continuing", data, None);
             if taken && let Some(s) = local.sessions.get_mut(from) {
                 s.resume_spent.extend(s.resume_loop.take());
             }
@@ -2935,6 +2968,10 @@ impl Manager {
             }) {
                 return Err(Error::Conflict(children::NOT_IN_TREE));
             }
+            // Nor does an archived thread take one from a thread not above it, as through the website (#4118).
+            if reach == Some(Some(false)) && session.archived {
+                return Err(Error::Conflict(children::ARCHIVED));
+            }
             if !local.journal.writable() {
                 return Err(Error::Storage(JOURNAL_UNWRITABLE.into()));
             }
@@ -2998,7 +3035,7 @@ impl Manager {
             if session.close_request.is_some()
                 || (command != "close" && session.interrupt_pending() && !held)
             {
-                return Err(Error::Conflict("wait for the pending close or interrupt"));
+                return Err(Error::Conflict(PENDING));
             }
             if command == "close" && session.state == SessionState::Starting {
                 return Err(Error::Conflict("session is still starting"));
@@ -3295,6 +3332,19 @@ impl Manager {
             {
                 return Err(Error::Conflict("queued message is no longer pending"));
             }
+            // A new turn lifts a Stop carried over by a switch. Editing the queue and Hard Queue
+            // (Option+Enter) leave it paused, just like a Stop sent here (#4118).
+            let lift = matches!(
+                command,
+                "prompt" | "steer" | "compact" | "clear" | "goal" | "rewind"
+            ) && input["hard_queue"] != true
+                && sender.is_none()
+                && !from_thread(&request, &input)
+                && session.carried_pause();
+            if lift {
+                local.settle_pause(id, "resume")?;
+            }
+            let session = &local.sessions[id];
             let idle_queue = command == "prompt"
                 && session.state == SessionState::Idle
                 && (input["hard_queue"] == true || !session.queue.is_empty());
@@ -4122,6 +4172,9 @@ impl Manager {
     /// out a pending interrupt, or return to idle. `turn_ended` bypasses the active
     /// turn guard when the just-finished turn is the reason for advancing.
     fn advance(self: &Arc<Self>, local: &mut Local, id: &str, turn_ended: bool) {
+        // A start, a resume (a Teleport back lands as one) and a restore all end here: a parent thread this session runs
+        // now gets its shared children's reports again (#4118).
+        self.watch_children(local, Some(id));
         self.advance_queue(local, id, turn_ended, None);
     }
 
@@ -4549,11 +4602,12 @@ impl Manager {
         let mut local = self.local.lock().unwrap();
         // A session left in ProcessLost after a crash (e.g. killed mid-resume) can still hold a dead
         // harness PID, which would permanently block manual /resume (`retry_lost`), even after moving servers.
+        // A failed one too, whose PID would also hold every drain for two hours after each wake (#5304).
         let stale_pids: Vec<_> = local
             .sessions
             .values()
             .filter(|s| {
-                s.state == SessionState::ProcessLost
+                matches!(s.state, SessionState::ProcessLost | SessionState::Failed)
                     && s.handle.is_none()
                     && s.harness_pid.is_some_and(|pid| {
                         self.config.storage.is_some() || runtime::process_exited(pid)
@@ -4588,7 +4642,7 @@ impl Manager {
                 });
             }
         }
-        self.watch_children(&local);
+        self.watch_children(&local, None);
         self.watch_reports(&local);
         self.watch_thread_reports(&local);
         self.watch_pushes(&local);
@@ -5521,6 +5575,8 @@ pub const MOVING: &str = "This thread is moving to a computer. Send it again whe
 pub const SWITCHING: &str = "This thread is switching agents. Send it again in a moment.";
 /// Core's refusal of work for an agent that isn't running and can't be restarted from its saved chat.
 pub(crate) const GONE: &str = "process unavailable; history does not restore execution";
+/// Core's refusal while a close or interrupt is pending; the website's retries read its words (web automations).
+pub(crate) const PENDING: &str = "wait for the pending close or interrupt";
 /// A switch waits this long for the website before it answers "pending" and keeps trying (#237).
 const CONTINUE_WAIT: Duration = Duration::from_secs(60);
 /// How long a Teleport's freeze holds without a renewal (#237).
@@ -5608,6 +5664,34 @@ fn unattended(local: &Local, session_id: &str) -> bool {
         }
     }
     false
+}
+
+/// Saves old session `from`'s Stop, the user's or a thread above's (`PARENT_STOP`), on `to`, the new session an agent
+/// switch or project move just created, which has no work yet (#4118). Core's own login pause stays behind. It holds
+/// only other threads' messages (`Session::carried_pause`).
+fn carry_stop(local: &mut Local, from: &str, to: &str) -> Result<()> {
+    let Some(agent) = (local.sessions.get(from))
+        .filter(|s| s.queue_paused && !s.login_paused)
+        .map(|s| s.agent_paused)
+    else {
+        return Ok(());
+    };
+    let by = if agent { thread::PARENT_STOP } else { "" };
+    let request = format!("{by}{CARRIED}{from}");
+    let stop = json!({"request_id":request,"command":"stop","state":"accepted","input":{}});
+    local.append(to, "receipt", stop, None)?;
+    local.finish_receipt(to, &request, "completed")
+}
+
+/// `carry_stop`'s request ID, after any `PARENT_STOP`.
+const CARRIED: &str = "continued_";
+
+/// Another thread's message: a child's report (`notice_`), or a tell, which says when or from which thread it came.
+fn from_thread(request: &str, input: &Value) -> bool {
+    request.starts_with("notice_")
+        || input["sent"].is_u64()
+        || (["sender_thread_id", "relay_from", "sender"].iter())
+            .any(|key| input[*key].as_str().is_some_and(|s| !s.is_empty()))
 }
 
 /// A prompt the user sent from an app (`app_…`, or an older app's UUID) or the phone, not Core's own (notices,

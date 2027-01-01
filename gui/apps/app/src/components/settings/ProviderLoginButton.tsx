@@ -46,6 +46,7 @@ const ENDS_ITSELF: Record<string, string> = {
   "claude-code": " auth login",
   codex: " login",
   "acp-cursor": " login",
+  "acp-grok": " login",
 };
 
 type LoginOutcome = PiSetupEvent["outcome"];

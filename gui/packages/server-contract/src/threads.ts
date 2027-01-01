@@ -231,6 +231,8 @@ export const createThreadRequestSchema = z
     sourceThreadId: optionalText,
     sourceSeqEnd: count.optional(),
     startedOnBehalfOf: startedOnBehalfOfSchema.nullable().default(null),
+    /** "Fresh thread": this one takes over from that thread, with its open subagents (ADR 20270101-193103). */
+    continuesThreadId: optionalText,
     /** The agent thread whose `room-cli` call made this one, for the logs (docs/scopes/credit-burn.md). */
     launcherThreadId: text.regex(/^thr_[a-z0-9]{1,40}$/).optional(),
     originKind: threadOriginKindSchema.nullable().default(null),

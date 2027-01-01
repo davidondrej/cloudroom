@@ -73,7 +73,7 @@ export const cloudroomStatusSchema = z.object({
 });
 
 // Uncensored and Cloudroom run on Core's Pi (ADR 20261206-131201, docs/scopes/cloudroom-agent.md).
-const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-grok": "grok", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
 
 /** Core's name for one of the app's harnesses. */
 export const coreHarnessId = (harness: string) => CORE_HARNESS_IDS[harness] ?? harness;
@@ -98,7 +98,7 @@ export function canCloudChangeModelInSession(
   return providerId === "claude-code" || providerId === "acp-hermes-agent";
 }
 
-const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", DSH.harness, "a0lite"]);
+const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", "grok", DSH.harness, "a0lite"]);
 export function cloudCanRunHarness(harness: string): boolean {
   return CLOUD_HARNESS_IDS.has(coreHarnessId(harness));
 }
@@ -108,7 +108,7 @@ export function cloudCatalogKnown(status: z.infer<typeof cloudroomStatusSchema> 
   return status?.ready === true && status.harnesses !== null;
 }
 
-const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
+const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", grok: "Grok Build", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
 export const cloudHarnessName = (harness: string) => HARNESS_NAMES[coreHarnessId(harness)] ?? harness;
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
@@ -276,7 +276,7 @@ export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
 const cloudMemoryOfferSchema = z.object({ itemId: z.string(), sequence: z.number(), gb: z.number(), creditsPerHour: z.number() });
 /** Twice the memory for a thread whose command ran out of it: which command, which event ended it, and what a click gives. */
 export type CloudMemoryOffer = z.infer<typeof cloudMemoryOfferSchema>;
-const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), commandWaiting: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), commandWaiting: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number(), switchAgent: z.boolean().default(false) }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);

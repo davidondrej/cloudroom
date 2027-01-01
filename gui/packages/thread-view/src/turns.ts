@@ -142,6 +142,34 @@ function findLastTerminalRow(
   return undefined;
 }
 
+/**
+ * The reply a finished turn keeps in view: the last one. But when that is one short line after a few more tools, like
+ * "Archived.", the much longer reply before them is the real answer.
+ */
+function findAnswerRow(
+  rows: readonly TimelineSourceRow[],
+  legacyAssistantIds: ReadonlySet<string>,
+): TimelineSourceRow | undefined {
+  const last = findLastTerminalRow(rows);
+  if (last?.kind !== "conversation") return last;
+  const minLength = Math.max(200, last.text.trim().length * 3);
+  let tools = 0;
+  for (let i = rows.indexOf(last) - 1; i >= 0 && tools <= 5; i -= 1) {
+    const row = rows[i]!;
+    // After a person's message, the last reply answers that message.
+    if (row.kind === "conversation" && row.role === "user" && row.initiator === "user") break;
+    if (row.kind === "work") tools += 1;
+    else if (
+      row.kind === "conversation" &&
+      isAssistantResponse(row, legacyAssistantIds) &&
+      row.text.trim().length >= minLength
+    ) {
+      return row;
+    }
+  }
+  return last;
+}
+
 function summaryCountOf(
   rows: readonly TimelineSourceRow[],
   legacyAssistantIds: ReadonlySet<string>,
@@ -358,7 +386,7 @@ function buildCompletedTurnRows(
   legacyAssistantIds: ReadonlySet<string>,
 ): TimelineRow[] {
   const rows = turn.rows;
-  const terminal = findLastTerminalRow(rows);
+  const terminal = findAnswerRow(rows, legacyAssistantIds);
   const termIdx = terminal ? rows.indexOf(terminal) : -1;
   const preTerminalRows = terminal ? rows.slice(0, termIdx) : rows;
   const trailingAfterTerminal = terminal ? rows.slice(termIdx + 1) : [];
@@ -414,12 +442,12 @@ function buildCompletedTurnRows(
     terminalRows = [];
     trailingRows = [];
   } else {
-    summaryRows = [
-      ...preTerminalRows,
-      ...trailingAfterTerminal.filter(isRetryRow),
-    ];
+    // A retry after the last reply folds into the work. One before a closing line stays in order.
+    const hasCloser = trailingAfterTerminal.some(isTerminalRow);
+    const foldsUp = (r: TimelineSourceRow) => !hasCloser && isRetryRow(r);
+    summaryRows = [...preTerminalRows, ...trailingAfterTerminal.filter(foldsUp)];
     terminalRows = [terminal];
-    trailingRows = trailingAfterTerminal.filter((r) => !isRetryRow(r));
+    trailingRows = trailingAfterTerminal.filter((r) => !foldsUp(r));
   }
 
   // Adjacent assistant responses stay visible (e.g. reply + hook reply).

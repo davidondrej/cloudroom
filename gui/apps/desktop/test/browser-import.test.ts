@@ -1,5 +1,12 @@
 import { createCipheriv, createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -354,6 +361,7 @@ describe("browser cookie readers", () => {
         keychainAccount: undefined,
         linuxSecretApplication: "chrome",
         platform: "linux",
+        dataDir: directory,
       },
       fakeSecretRunner({}),
     );
@@ -406,6 +414,7 @@ describe("browser cookie readers", () => {
           keychainAccount: undefined,
           linuxSecretApplication: "chrome",
           platform: "linux",
+          dataDir: directory,
         },
         fakeSecretRunner({}),
       ),
@@ -431,7 +440,16 @@ describe("browser cookie readers", () => {
         originAttributes: "^userContextId=2",
       },
     ]);
-    const cookies = await readFirefoxCookies(path);
+    // A snapshot a crash left behind goes; nothing else in the folder does.
+    const staging = join(directory, ".cloudroom-tmp");
+    await mkdir(join(staging, "room-cookie-import-old"), { recursive: true });
+    await writeFile(
+      join(staging, "room-cookie-import-old", "cookies.sqlite"),
+      "old",
+    );
+    await mkdir(join(staging, "keep"));
+    const cookies = await readFirefoxCookies(path, directory);
+    expect(await readdir(staging)).toEqual(["keep"]);
     expect(cookies).toEqual([
       {
         url: "https://mozilla.org/",
@@ -456,7 +474,7 @@ describe("browser cookie readers", () => {
         rawSameSite: 0,
       },
     ]);
-    const legacyCookies = await readFirefoxCookies(legacy);
+    const legacyCookies = await readFirefoxCookies(legacy, directory);
     expect(legacyCookies[0]).toMatchObject({
       expirationDate: 5,
       sameSite: "unspecified",
@@ -466,9 +484,10 @@ describe("browser cookie readers", () => {
   it("fails with readFailed when the Firefox database is not SQLite", async () => {
     const path = join(directory, "cookies.sqlite");
     await writeFile(path, "not a database");
-    await expect(readFirefoxCookies(path)).rejects.toMatchObject({
+    await expect(readFirefoxCookies(path, directory)).rejects.toMatchObject({
       reason: "readFailed",
     });
+    expect(await readdir(join(directory, ".cloudroom-tmp"))).toEqual([]);
   });
 
   it("parses Safari binary cookies and rejects malformed jars", () => {
@@ -658,7 +677,7 @@ describe("browser cookie readers", () => {
       { host: ".ok.test", name: "a", value: "1", expiry: 0, sameSite: null },
       { host: "reject.test", name: "b", value: "2", expiry: 0, sameSite: null },
     ]);
-    const service = createBrowserImportService({ context });
+    const service = createBrowserImportService({ context, dataDir: directory });
     const sources = await service.listSources();
     expect(sources.find((source) => source.id === "firefox")).toEqual({
       id: "firefox",

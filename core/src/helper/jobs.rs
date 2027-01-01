@@ -26,6 +26,10 @@ const POST: Duration = Duration::from_secs(60);
 const SCRIPT_TYPES: [&str; 10] = [
     "sh", "bash", "zsh", "py", "js", "mjs", "cjs", "ts", "rb", "pl",
 ];
+const SCRIPT_LIMIT: usize = 8000;
+const SCRIPT_SEP: &str = "\n\n---\n\n";
+const SCRIPT_CUT: &str = "\n...\n";
+const SCRIPT_MAX_FILES: usize = 32;
 // Read-only commands may create and swap paths here (READ_ONLY: copy staging, their own temp folder, bash's sh-thd-N),
 // so agents can change things in it without asking (in_temp).
 pub(super) const PRIVATE_TMP: &str = "/private/tmp";
@@ -161,7 +165,7 @@ pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.
 const DESKTOP_APPS: [&str; 3] = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
 // The user's own SSH, cloud, GitHub, Docker and Keychain logins (ADR 20261223-132238). As client.py's.
 pub(super) const USER_KEYS: &str = ".ssh .aws .azure .gnupg .kube .netrc .git-credentials .config/gh .config/gcloud .docker/config.json Library/Keychains";
-const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
+const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after (item 2 of argv as integer)\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
@@ -174,7 +178,12 @@ const SCOPE_KEEP: Duration = Duration::from_secs(5);
 /// (core/src/mac/mod.rs).
 const NO_MAC_CACHE: Duration = Duration::from_secs(2);
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
-const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
+/// Why the website's check on a sandbox failed (`Jobs::limited`), as its agent reads it: no answer in time, a refused
+/// sign-in, no such sandbox, or anything else. Never the API keys, never only "try again" (#5682). As client.py's.
+const CHECK_SLOW: &str = "Cloudroom did not confirm access in time. The command did not run. Try again once. If it still fails, ask the user to check the computer's internet connection, VPN or proxy.";
+const CHECK_SIGNED_OUT: &str = "Cloudroom could not verify the sign-in on this computer. The command did not run. Ask the user to sign in again before retrying.";
+const CHECK_UNKNOWN: &str = "Cloudroom has no sandbox for this thread on the signed-in account. The command did not run. Ask the user to check which account is signed in on this computer.";
+const CHECK_FAILED: &str = "Cloudroom could not confirm access for this sandbox. The command did not run. If this keeps happening, ask the user to restart Cloudroom on their computer.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
 pub(super) const STAGED_CHANGED: &str =
     "The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.";
@@ -206,6 +215,9 @@ pub(super) fn standing(asked: (Instant, SystemTime), keep: Duration) -> bool {
 /// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
 /// decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets == null` (ADR 0342).
 pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
+    if answer["found"] == json!(false) {
+        return Err(Error::value(CHECK_UNKNOWN));
+    }
     let (Some(secrets), Some(environment)) = (answer.get("secrets"), answer.get("environment"))
     else {
         return Err(Error::value("Unconfirmed sandbox scope"));
@@ -624,8 +636,10 @@ pub(super) fn copy_command(
     command +=
         r#"clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; "#;
     command += "trap 'clean; exit 1' HUP INT TERM; ";
+    // Probe a scratch file on the destination drive. Some WSL mounts refuse to restore timestamps (#686).
+    command += r#"mtime=; preserve=-p; touch -t 200001010000 "$x/time" 2>/dev/null || { mtime=-m; preserve=; }; "#;
     // A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
-    command += &format!(r#"{COPY_TAR} -xzf - -C "$x/i"; c=$?; "#);
+    command += &format!(r#"{COPY_TAR} $mtime -xzf - -C "$x/i"; c=$?; "#);
     // Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says which
     // check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
     command += r#"if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then "#;
@@ -638,8 +652,8 @@ pub(super) fn copy_command(
     // (its umask), and executables stay executable. Any failed stat or chmod fails the push before it places anything.
     command += r#"[ -L "$x/i/$n" ] || chmod -R '=rwX' "$x/i/$n" || { clean; exit 1; }; "#;
     // A hard-linked file that replaces one here first gets its own copy, so its modes can't reach a linked file.
-    command += r#"find "$x/i/$n" -type f -links +1 -exec sh -c 'h=$1/h p=$2 t=$3; shift 3; for f; do d=$t${f#"$p"}; "#;
-    command += r#"[ ! -e "$d" ] || { cp -p -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done' sh "$x" "$x/i/$n" "$to" {} + "#;
+    command += r#"find "$x/i/$n" -type f -links +1 -exec sh -c 'h=$1/h p=$2 t=$3 preserve=$4; shift 4; for f; do d=$t${f#"$p"}; "#;
+    command += r#"[ ! -e "$d" ] || { cp $preserve -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done' sh "$x" "$x/i/$n" "$to" "$preserve" {} + "#;
     // A file that replaces one here, even through a link, gets its modes, so it is never more readable. The owner can
     // always read, and an executable runs wherever readable. One stat for each batch, then one chmod per mode for the
     // files whose mode changes. One with an ACL stops the push, named: the new file would drop it, and its group bits,
@@ -665,7 +679,7 @@ pub(super) fn copy_command(
     if inside {
         command += r#"{ [ ! -e "$to" ] && [ ! -L "$to" ] && mv -- "$x/i/$n" "$to" 2>/dev/null; } || { (cd -- "$x/i" && "#;
         command += &format!(
-            r#"COPYFILE_DISABLE=1 {COPY_TAR} --no-xattrs -cf ../p.tar -- "$n") && (umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} -xf "$x/p.tar" -C "$b"); }}; "#
+            r#"COPYFILE_DISABLE=1 {COPY_TAR} --no-xattrs -cf ../p.tar -- "$n") && (umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} $mtime -xf "$x/p.tar" -C "$b"); }}; "#
         );
     } else {
         command += &format!(r#"{taken} && mv -- "$x/i/$n" "$to"; "#);
@@ -1224,9 +1238,13 @@ pub(super) struct Jobs {
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
     /// Why each sandbox core may not use the Mac (`scope`), or None, asked again after `SCOPE_KEEP` (`NO_MAC_CACHE` for a
-    /// loop's denial) or once `woke` is touched, one question at a time.
+    /// loop's denial) or once `woke` is touched, one question at a time per sandbox (`checking`): a slow check never holds
+    /// up another sandbox's (#5682).
     lists: Mutex<HashMap<Key, CachedScope>>,
-    checking: tokio::sync::Mutex<()>,
+    checking: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// Why each sandbox's last check failed (`limited`), until one passes, so its pongs tell `mac status` (#5682). This
+    /// and `checking` drop a sandbox once it leaves the awake list (`serve`).
+    unconfirmed: Mutex<HashMap<Key, &'static str>>,
     pub(super) wanted: Mutex<HashSet<Key>>,
     /// Each Mac command also goes to the website's Jev check (ADR 0224). It never delays the job: at most four reports
     /// in flight, a repeated command is skipped for an hour, and failures are dropped. Commands are kept as fixed-size
@@ -1246,7 +1264,16 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
             None => Some(Vec::new()),
         };
         if let Some(listed) = listed {
-            *jobs.wanted.lock().unwrap() = listed.iter().map(|core| core.key.clone()).collect();
+            let wanted: HashSet<Key> = listed.iter().map(|core| core.key.clone()).collect();
+            jobs.checking
+                .lock()
+                .unwrap()
+                .retain(|key, _| wanted.contains(key));
+            jobs.unconfirmed
+                .lock()
+                .unwrap()
+                .retain(|key, _| wanted.contains(key));
+            *jobs.wanted.lock().unwrap() = wanted;
             let device = config
                 .as_ref()
                 .and_then(|config| text(config, "device"))
@@ -1299,7 +1326,8 @@ impl Jobs {
             asking: tokio::sync::Mutex::new(()),
             trust: Mutex::default(),
             lists: Mutex::default(),
-            checking: tokio::sync::Mutex::new(()),
+            checking: Mutex::default(),
+            unconfirmed: Mutex::default(),
             wanted: Mutex::default(),
             reviews: Mutex::default(),
             slots: AtomicUsize::new(0),
@@ -1596,13 +1624,17 @@ impl Jobs {
     }
 
     /// Answers Core's liveness probe without running anything on this Mac.
-    fn pong(&self, core: &Core, device: &str, id: &str) {
+    pub(super) fn pong(&self, core: &Core, device: &str, id: &str) {
         if id.is_empty() {
             return;
         }
         let (shared, headers) = (self.shared.clone(), core.headers.clone());
         let url = format!("{}/v1/mac/results/{}", core.url, quote_url(id));
-        let body = json!({"device": device, "state": "pong"});
+        let mut body = json!({"device": device, "state": "pong"});
+        // Why this sandbox's last command failed its check, so `mac status` says so (#5682). Older Cores ignore it.
+        if let Some(why) = self.unconfirmed.lock().unwrap().get(&core.key) {
+            body["stderr"] = json!(hex(why.as_bytes()));
+        }
         tokio::spawn(async move {
             let _ = shared
                 .control(&url, Some(&body), None, &headers, Duration::from_secs(5))
@@ -1700,27 +1732,41 @@ impl Jobs {
             };
             (woke_mtime() == woke && standing(asked, keep)).then_some(limited)
         };
+        let sign_in = || {
+            let file = text(&core.config, "connectionFile")?;
+            let saved = private_json(Path::new(file)).ok()?;
+            (super::account(&saved) == super::account(&core.connection)).then_some(saved)
+        };
+        let mut refreshed = false;
         let mut tries = 0;
         loop {
             // A known answer needs no lock, so one sandbox's check never holds up another's.
             if let Some(limited) = cached() {
                 return limited.map(Into::into);
             }
-            let one = self.checking.lock().await;
+            let gate = (self.checking.lock().unwrap())
+                .entry(core.key.clone())
+                .or_default()
+                .clone();
+            let one = gate.lock().await;
             if let Some(limited) = cached() {
                 return limited.map(Into::into);
             }
             let (woke, asked) = (woke_mtime(), (Instant::now(), SystemTime::now()));
+            let connection = sign_in().unwrap_or(Value::Null);
+            let token = text(&connection, "sandboxToken");
             let answer: Result<Option<&'static str>> = async {
-                let token = text(&core.connection, "sandboxToken")
-                    .ok_or_else(|| Error::value("No sign-in to check"))?;
+                let token = token.ok_or_else(|| Error::value(CHECK_SIGNED_OUT))?;
                 let thread = core
                     .thread
                     .as_deref()
                     .ok_or_else(|| Error::value("No thread to check"))?;
-                let headers = net::basic(&core.connection, token)
+                let headers = net::basic(&connection, token)
                     .ok_or_else(|| Error::value("Invalid account"))?;
-                let url = format!("{}/api/desktop/sandboxes", core.website()?);
+                let url = format!(
+                    "{}/api/desktop/sandboxes",
+                    net::website(&core.config, &connection)?
+                );
                 let answer = self
                     .shared
                     .control(
@@ -1741,24 +1787,51 @@ impl Jobs {
                     .unwrap()
                     .insert(core.key.clone(), (limited, asked, woke));
             }
+            // A dead kept-alive connection fails each try it is picked for, so the next try gets a fresh one (#5682).
+            if matches!(answer, Err(Error::Net { .. })) {
+                self.shared.refresh_network_since(asked.0);
+            }
             // A refusal counts however late it came. A yes that came too late, or while `woke` moved, may be older than a
             // change.
-            match answer.map(|limited| {
+            let why = match answer.map(|limited| {
                 if limited.is_some() {
                     Some(limited)
                 } else {
                     cached()
                 }
             }) {
-                Ok(Some(limited)) => return limited.map(Into::into),
-                // A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes that
-                // came too late. Any other answer decides at once.
-                Ok(None) | Err(Error::Net { .. } | Error::Http(408 | 429 | 500..)) if tries < 3 => {
-                    drop(one);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Some(limited)) => {
+                    self.unconfirmed.lock().unwrap().remove(&core.key);
+                    return limited.map(Into::into);
                 }
-                _ => return Some(UNCONFIRMED_KEYS.into()),
+                Ok(None) | Err(Error::Net { .. } | Error::Http(408 | 429 | 500..)) => CHECK_SLOW,
+                // The app may have renewed the same account's token while the website was answering.
+                Err(Error::Http(401 | 403))
+                    if !refreshed
+                        && tries < 3
+                        && sign_in().is_some_and(|new| {
+                            text(&new, "sandboxToken").is_some_and(|next| Some(next) != token)
+                        }) =>
+                {
+                    refreshed = true;
+                    continue;
+                }
+                Err(Error::Http(401 | 403)) => CHECK_SIGNED_OUT,
+                Err(Error::Value(text)) if text == CHECK_SIGNED_OUT => CHECK_SIGNED_OUT,
+                Err(Error::Value(text)) if text == CHECK_UNKNOWN => CHECK_UNKNOWN,
+                Err(_) => CHECK_FAILED,
+            };
+            // A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes that came
+            // too late. Any other answer decides at once.
+            if why != CHECK_SLOW || tries >= 3 {
+                self.unconfirmed
+                    .lock()
+                    .unwrap()
+                    .insert(core.key.clone(), why);
+                return Some(why.into());
             }
+            drop(one);
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -1843,16 +1916,25 @@ impl Jobs {
     }
 
     async fn approve(&self, core: &Core, job: &Value) -> bool {
-        let _one = self.asking.lock().await;
+        // The five minutes include time behind other sandboxes' popups (#360).
+        let started = Instant::now();
+        let limit = Duration::from_secs(300);
+        let Ok(_one) = tokio::time::timeout(limit, self.asking.lock()).await else {
+            return false;
+        };
+        let seconds = limit.as_secs().saturating_sub(started.elapsed().as_secs());
+        let id = job["id"].as_str().unwrap_or_default().to_owned();
+        if seconds == 0 || self.processes.lock().unwrap().cancelled.contains(&id) {
+            return false;
+        }
         if self.trust.lock().unwrap().0.contains(&core.key) {
             return true;
         }
         let text = popup_text(job, &realpath(&home()));
-        let id = job["id"].as_str().unwrap_or_default().to_owned();
         let popup = {
             let mut processes = self.processes.lock().unwrap();
             let spawned = command("/usr/bin/osascript")
-                .args(["-e", ASK, &text])
+                .args(["-e", ASK, &text, &seconds.to_string()])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -2473,11 +2555,153 @@ fn local_disk(_: &std::fs::File, real: &Path) -> bool {
     !real.starts_with("/Volumes") && !real.starts_with("/Network")
 }
 
-/// A script file the command runs, often one the agent just pushed to /tmp, so the check judges what really runs.
-/// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
-/// regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+fn clip_utf16(text: &str, limit: usize) -> &str {
+    let mut used = 0;
+    for (idx, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if used + width > limit {
+            return &text[..idx];
+        }
+        used += width;
+    }
+    text
+}
+
+fn clip_utf16_ends(text: &str, limit: usize) -> String {
+    if utf16_len(text) <= limit {
+        return text.to_owned();
+    }
+    let cut_len = utf16_len(SCRIPT_CUT);
+    if limit <= cut_len * 2 {
+        return clip_utf16(text, limit).to_owned();
+    }
+    let head_limit = (limit - cut_len) / 2;
+    let tail_limit = limit - cut_len - head_limit;
+    let mut used = 0;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let width = ch.len_utf16();
+        if used + width > tail_limit {
+            break;
+        }
+        used += width;
+        start = idx;
+    }
+    let mut tail = &text[start..];
+    // Keep labels with their values for redaction, even if the last line has no newline.
+    if start > 0 && !text[..start].ends_with('\n') {
+        tail = tail.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    if tail.is_empty() {
+        return clip_utf16(text, limit).to_owned();
+    }
+    let head = clip_utf16(text, head_limit);
+    format!("{head}{SCRIPT_CUT}{tail}")
+}
+
+/// Candidate script paths from a command line, in source order: quoted strings (so paths with spaces match)
+/// plus shell-separated words and the value side of key=value tokens. As in client.py.
+fn script_tokens(command: &str) -> Vec<String> {
+    let mut found: Vec<(usize, u8, &str)> = Vec::new();
+    let bytes = command.as_bytes();
+    for quote in *b"\"'" {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == quote {
+                let start = i;
+                i += 1;
+                let body = i;
+                while i < bytes.len() && bytes[i] != quote && !matches!(bytes[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+                // Reconsider the closing quote as an opener: an apostrophe in "it's" can pair with a path's opener.
+                if i < bytes.len() && bytes[i] == quote && i > body {
+                    found.push((start, 0, &command[body..i]));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let sep = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>');
+    let mut start = None;
+    for (idx, ch) in command.char_indices() {
+        if sep(ch) {
+            if let Some(s) = start.take() {
+                found.push((s, 1, &command[s..idx]));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        found.push((s, 1, &command[s..]));
+    }
+    found.sort_by_key(|(pos, kind, _)| (*pos, *kind));
+    fn trim(s: &str) -> &str {
+        let trimmed = s.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | '`'));
+        trimmed
+            .strip_prefix("$(")
+            .map(|rest| rest.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | '`')))
+            .unwrap_or(trimmed)
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, _, raw) in found {
+        for part in [Some(raw), raw.split_once('=').map(|(_, rhs)| rhs)]
+            .into_iter()
+            .flatten()
+        {
+            let token = trim(part);
+            if !token.is_empty() && !token.contains('\0') && seen.insert(token.to_owned()) {
+                out.push(token.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Combine 1..N script contents within SCRIPT_LIMIT UTF-16 code units (parseMacJob's JS string cap).
+/// A single script stays unchanged; multiple scripts share the budget via water-filling so a huge decoy
+/// cannot push a short script out. As in client.py.
+fn combine_scripts(texts: &[String]) -> Option<String> {
+    if texts.is_empty() {
+        return None;
+    }
+    if texts.len() == 1 {
+        return Some(clip_utf16(&texts[0], SCRIPT_LIMIT).to_owned());
+    }
+    let mut budget = SCRIPT_LIMIT.saturating_sub(utf16_len(SCRIPT_SEP) * (texts.len() - 1));
+    let lengths: Vec<usize> = texts.iter().map(|t| utf16_len(t)).collect();
+    let mut limits = vec![0usize; texts.len()];
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&i| lengths[i]);
+    for (pos, &idx) in order.iter().enumerate() {
+        let share = budget / (order.len() - pos);
+        let take = lengths[idx].min(share);
+        limits[idx] = take;
+        budget -= take;
+    }
+    Some(
+        texts
+            .iter()
+            .zip(limits)
+            .map(|(text, limit)| clip_utf16_ends(text, limit))
+            .collect::<Vec<_>>()
+            .join(SCRIPT_SEP),
+    )
+}
+
+/// Script files the command runs, often ones the agent just pushed to /tmp, so the check judges what really runs.
+/// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only
+/// regular files with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
 /// real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
-/// as in in_temp). Anything it can't tell attaches nothing. As in client.py. `home` is the user's home folder.
+/// as in in_temp). Unusable candidates are skipped so a decoy or hardlinked file cannot suppress later scripts (#6128).
+/// As in client.py. `home` is the user's home folder.
 pub(super) fn script_of(job: &Value, data: &Path, home: &Path) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(target_os = "macos")]
@@ -2487,7 +2711,11 @@ pub(super) fn script_of(job: &Value, data: &Path, home: &Path) -> Option<String>
     let script = |path: &Path| {
         path.extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| SCRIPT_TYPES.contains(&extension))
+            .is_some_and(|extension| {
+                SCRIPT_TYPES
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+            })
     };
     let usable = |info: &std::fs::Metadata| {
         #[cfg(target_os = "macos")]
@@ -2504,55 +2732,91 @@ pub(super) fn script_of(job: &Value, data: &Path, home: &Path) -> Option<String>
             .unwrap_or("~"),
         home,
     ));
-    for word in job["command"].as_str()?.split_whitespace() {
-        let path = folder.join(expanduser(
-            word.trim_matches(|c| "'\"();&|".contains(c)),
-            home,
-        ));
+    let candidates: Vec<String> = script_tokens(job["command"].as_str()?)
+        .into_iter()
+        .filter(|token| script(Path::new(token)))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    // Check from both ends so decoys at either the start or end can't crowd out the executed script.
+    let mut order = Vec::with_capacity(candidates.len());
+    let (mut left, mut right) = (0usize, candidates.len() - 1);
+    while left <= right {
+        order.push(left);
+        if left != right {
+            order.push(right);
+        }
+        left += 1;
+        if right == 0 {
+            break;
+        }
+        right -= 1;
+    }
+    let mut hidden: Option<Vec<(u64, u64)>> = None;
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut collected: Vec<(usize, String)> = Vec::new();
+    for idx in order {
+        if collected.len() >= SCRIPT_MAX_FILES {
+            break;
+        }
+        let path = folder.join(expanduser(&candidates[idx], home));
         let remote = path.starts_with("/Volumes") || path.starts_with("/Network");
-        if !script(&path) || (!cfg!(target_os = "macos") && remote) {
+        if !cfg!(target_os = "macos") && remote {
             continue;
         }
-        let Ok(before) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !before.file_type().is_file() {
-            continue;
-        }
-        if !usable(&before) {
-            return None;
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
-            .open(&path)
-            .ok()?;
-        let info = file.metadata().ok()?;
-        let real = fd_path(&file)?;
-        if !usable(&info)
-            || id(&info) != id(&before)
-            || !local_disk(&file, &real)
-            || !script(&real)
-            || id(&std::fs::symlink_metadata(&real).ok()?) != id(&info)
-        {
-            return None;
-        }
-        let (folders, machines) = hidden_folders(data, home);
-        let hidden: Vec<_> = folders
-            .iter()
-            .chain(&machines)
-            .filter_map(|root| std::fs::metadata(root).ok().map(|info| id(&info)))
-            .collect();
-        for above in real.ancestors() {
-            if hidden.contains(&id(&std::fs::metadata(above).ok()?)) {
+        let mut read_one = || -> Option<((u64, u64), String)> {
+            let before = std::fs::symlink_metadata(&path).ok()?;
+            if !usable(&before) {
                 return None;
             }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
+                .open(&path)
+                .ok()?;
+            let info = file.metadata().ok()?;
+            let key = id(&info);
+            if !usable(&info) || key != id(&before) || seen.contains(&key) {
+                return None;
+            }
+            let real = fd_path(&file)?;
+            if !local_disk(&file, &real)
+                || !script(&real)
+                || id(&std::fs::symlink_metadata(&real).ok()?) != key
+            {
+                return None;
+            }
+            let hidden_ids = hidden.get_or_insert_with(|| {
+                let (folders, machines) = hidden_folders(data, home);
+                folders
+                    .iter()
+                    .chain(&machines)
+                    .filter_map(|root| std::fs::metadata(root).ok().map(|info| id(&info)))
+                    .collect()
+            });
+            for above in real.ancestors() {
+                if hidden_ids.contains(&id(&std::fs::metadata(above).ok()?)) {
+                    return None;
+                }
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, 32_000), &mut bytes).ok()?;
+            Some((
+                key,
+                clip_utf16(&String::from_utf8_lossy(&bytes), SCRIPT_LIMIT).to_owned(),
+            ))
+        };
+        if let Some((key, text)) = read_one() {
+            seen.insert(key);
+            if !text.trim().is_empty() {
+                collected.push((idx, text));
+            }
         }
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, 32_000), &mut bytes).ok()?;
-        return Some(String::from_utf8_lossy(&bytes).chars().take(8000).collect());
     }
-    None
+    collected.sort_by_key(|(idx, _)| *idx);
+    let texts: Vec<String> = collected.into_iter().map(|(_, text)| text).collect();
+    combine_scripts(&texts)
 }
 
 /// Large output travels in parts, then `done` carries the rest. A core without parts (HTTP 422) gets it whole.

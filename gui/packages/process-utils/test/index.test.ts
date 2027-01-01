@@ -383,29 +383,33 @@ describe("process utils", () => {
     expect(env).toEqual(originalEnv);
   });
 
-  it("runs Node-mode children on the macOS app's Helper, which gets no Dock icon (#3765)", () => {
-    const root = mkdtempSync(join(tmpdir(), "node-mode-exec-"));
-    try {
-      const app = join(root, "Cloudroom.app", "Contents");
-      const main = join(app, "MacOS", "Cloudroom");
-      const helper = join(
-        app,
-        "Frameworks",
-        "Cloudroom Helper.app",
-        "Contents",
-        "MacOS",
-        "Cloudroom Helper",
-      );
-      expect(nodeModeExecPath(main, "darwin")).toBe(main);
-      mkdirSync(dirname(helper), { recursive: true });
-      writeFileSync(helper, "");
-      expect(nodeModeExecPath(main, "darwin")).toBe(helper);
-      expect(nodeModeExecPath(helper, "darwin")).toBe(helper);
-      expect(nodeModeExecPath(main, "linux")).toBe(main);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  // macOS paths only: on Windows, join() writes backslashes that no Mac path has.
+  it.skipIf(process.platform === "win32")(
+    "runs Node-mode children on the macOS app's Helper, which gets no Dock icon (#3765)",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "node-mode-exec-"));
+      try {
+        const app = join(root, "Cloudroom.app", "Contents");
+        const main = join(app, "MacOS", "Cloudroom");
+        const helper = join(
+          app,
+          "Frameworks",
+          "Cloudroom Helper.app",
+          "Contents",
+          "MacOS",
+          "Cloudroom Helper",
+        );
+        expect(nodeModeExecPath(main, "darwin")).toBe(main);
+        mkdirSync(dirname(helper), { recursive: true });
+        writeFileSync(helper, "");
+        expect(nodeModeExecPath(main, "darwin")).toBe(helper);
+        expect(nodeModeExecPath(helper, "darwin")).toBe(helper);
+        expect(nodeModeExecPath(main, "linux")).toBe(main);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("prefers OpenAI's official Codex over a codex on PATH", () => {
     const home = mkdtempSync(join(tmpdir(), "codex-pick-"));

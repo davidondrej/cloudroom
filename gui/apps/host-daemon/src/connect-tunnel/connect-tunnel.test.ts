@@ -309,7 +309,7 @@ describe("ConnectTunnelClient", () => {
       .join("");
     expect(body).toBe("origin-ok");
     expect(originRequests).toEqual([
-      { host: `127.0.0.1:${originPort}`, path: "/health?source=tunnel" },
+      { host: `localhost:${originPort}`, path: "/health?source=tunnel" },
     ]);
 
     sendOpenHttp(gateSocket!, {

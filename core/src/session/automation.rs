@@ -523,8 +523,7 @@ fn flag<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
         .and_then(|i| words.get(i + 1).copied())
 }
 
-/// The desktop's Local-only target flags, read as the request reads `--name` and the rest: a Cloud loop can't move,
-/// so update refuses them before any request (#2361).
+/// Create and update refuse the desktop's Local-only targets before any request (#5895, #2361).
 fn target_flag(words: &[&str]) -> Option<&'static str> {
     ["--target-thread", "--environment", "--new-environment"]
         .into_iter()
@@ -825,6 +824,12 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                     return Ok(2);
                 }
             } else if !wake_call {
+                if let Some(name) = target_flag(&words) {
+                    eprintln!(
+                        "{name} is for Local loops. Run room-cli loop create with --same-thread in the Cloud thread you want to re-prompt."
+                    );
+                    return Ok(2);
+                }
                 // The website files a Cloud loop under the caller's thread, so another project was silently ignored (#1880).
                 let own = std::env::var("ROOM_PROJECT_ID").unwrap_or_default();
                 if bad_project(&words, &own) {
@@ -1204,6 +1209,20 @@ mod tests {
             answer,
             serde_json::json!({"automations": [{"id": "a", "project_id": "p1"}]})
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_local_targets_before_reading_the_prompt() {
+        // An empty path stops even a valid target before it can reach the real socket.
+        let create =
+            ["create", "--name", "n", "--in", "1h", "--prompt-file", ""].map(str::to_owned);
+        for flag in ["--target-thread", "--environment", "--new-environment"] {
+            let args = [&create[..], &[flag.to_owned(), "t".to_owned()]].concat();
+            assert_eq!(super::cli(&args).await.unwrap(), 2, "{flag}");
+        }
+        let args = [&create[..], &["--same-thread".to_owned()]].concat();
+        let error = super::cli(&args).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

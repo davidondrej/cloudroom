@@ -15,7 +15,7 @@ type Config = StandardSchemaV1InferOutput<
 const ITEMS: readonly [Provider, string][] = [
   ["claude-code", "Claude Code"],
   ["codex", "Codex"],
-  ["acp-cursor", "Cursor"],
+  ["acp-cursor", "Grok Build & Cursor"],
   ["acp-antigravity", "Antigravity"],
 ];
 

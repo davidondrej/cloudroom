@@ -1064,7 +1064,7 @@ describe("Cloudroom Official plugin detail routing", () => {
       new URLSearchParams(
         screen.getByTestId("route-search").textContent ?? "",
       ).get("author"),
-    ).toBe("11:room-official:github:cloudroom-dev");
+    ).toBe("13:room-official:github:cloudroom-dev");
   });
 });
 

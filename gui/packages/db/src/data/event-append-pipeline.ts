@@ -20,6 +20,7 @@ import {
   threadSearchSegments,
 } from "../schema.js";
 import { deriveStoredEventItemFieldsFromSource } from "../stored-event-item-fields.js";
+import { forgetBackgroundCount } from "./event-background-and-usage-queries.js";
 import { bumpThreadEventRewriteGeneration } from "./event-rewrite-generation.js";
 import {
   canEventProduceSearchSegments,
@@ -336,6 +337,8 @@ function writeEventBatchInTransaction(
       }
       continue;
     }
+
+    if (item.itemKind === "backgroundTask") forgetBackgroundCount(db, threadId);
 
     if (preparedOutput?.retainedOutput) {
       insertPreparedRetainedEventOutput(db, {

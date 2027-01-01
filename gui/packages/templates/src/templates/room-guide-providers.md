@@ -42,9 +42,12 @@ its models. It preserves conversation threads, credentials, and project files.
 Use it when model loading fails, or when the model list looks stale after a CLI
 upgrade, a Pi `models.json` edit, or an `opencode.json` provider change; it does not
 repair login or installation problems. Other providers must explicitly support
-this action. OpenCode and Kilo Code list models per project, since a project's
-`opencode.json` can hide providers. `provider models` lists the calling thread's
-project; pass `--project <id>` for another project, or `--environment <id>`.
+this action. OpenCode and Kilo Code list a folder's models, which its
+`opencode.json` can change, only for a thread of theirs there (a model change
+or a switch). `provider models` shows that folder's last list, else the
+machine-wide one, and `--restart` lists machine-wide. It shows the calling
+thread's project; pass `--project <id>` for another project, or
+`--environment <id>`.
 
 Model lists answer from the machine's last stored list while a background
 refresh runs, so a list can be hours old. A provider whose refresh keeps

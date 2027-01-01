@@ -50,8 +50,8 @@ import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { useThreadActions } from "./ThreadActionsProvider";
 import { useThreadSectionMove } from "./ThreadSectionMoveProvider";
 
-const CLOUD_TO_LOCAL_PROVIDERS = new Set(["codex", "pi", "uncensored", "cloudroom-agent", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"]);
-const LOCAL_TO_CLOUD_PROVIDERS = new Set(["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"]);
+const CLOUD_TO_LOCAL_PROVIDERS = new Set(["codex", "pi", "uncensored", "cloudroom-agent", "claude-code", "acp-cursor", "acp-grok", "acp-opencode", "acp-antigravity"]);
+const LOCAL_TO_CLOUD_PROVIDERS = new Set(["codex", "pi", "claude-code", "acp-grok", "acp-opencode", "acp-antigravity"]);
 const PR_RETURN_PROMPT =
   "Commit all your work on this thread's branch, push the branch to origin, and open a pull request into the default branch with gh. Reply with the pull request link.";
 

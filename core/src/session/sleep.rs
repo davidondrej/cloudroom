@@ -15,8 +15,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// suites and builds, and half the website's 2-hour cap on background work. A lost clearing list costs at most this;
 /// a longer job that the process count also misses then sleeps as before.
 const BASH_TRUST_MS: u64 = 60 * 60 * 1000;
-/// A leftover flag stops holding a resting session's sandbox awake this long after its last activity, and after Core
-/// started (#5304): the website's two hours for a working agent with no output.
+/// A leftover on a live agent at rest, or on one whose exit was never confirmed, stops holding its sandbox awake this
+/// long after its last activity, and after Core started (#5304): the website's two hours for a working agent.
 const LEFTOVER_MS: u64 = 2 * 60 * 60 * 1000;
 /// How long after the user's setup script began a sandbox's first agent still waits for it (#2628).
 const SETUP_WAIT: Duration = Duration::from_secs(600);
@@ -110,11 +110,14 @@ impl Session {
 
     /// What makes a drain refuse a sleep (`session_busy`). Closed sessions keep their close request forever, but
     /// nothing of theirs is running. A low-disk pause may never lift on its own, so it must not keep the machine awake.
-    /// A resting session with no queued work held only by a leftover (a close that never finished, an interrupt that
-    /// never settled, a dead turn's request) no longer holds it once its own last activity and Core's `awake` time
-    /// are both past `LEFTOVER_MS` (#5304). A compaction can run on a live agent at rest and a rewind settles on its
-    /// own, so both hold. So does a failed or lost agent whose process was never cleaned up: it would survive a
-    /// memory snapshot and keep the next Core from starting.
+    /// Saved work always holds: any queued prompt (a Hard Queue one waits on children only this Core checks), a
+    /// start, files, a compaction, a rewind still waiting for its answer, a turn. Only leftovers on an agent at rest
+    /// (idle, failed or lost) lapse (#5304): a close that never finished (Teleport to Local's), an interrupt that never
+    /// settled, a dead turn's request, and a rewind that gave up (its receipt no longer accepted, as the exit handler
+    /// tests), whose late answer may still land while nothing else runs. None of them is work to bring back after the
+    /// sleep, and the next Core ends a rewind the sleep cut. With no agent process left they never hold. On a live
+    /// agent, or one whose exit was never confirmed (the next Core's reconcile ends what is left), they hold until its
+    /// own last activity and Core's `awake` time are both past `LEFTOVER_MS`.
     pub(super) fn holds_drain(&self, now: u64, awake: u64) -> bool {
         if self.state == SessionState::Closed || self.storage_paused {
             return false;
@@ -124,15 +127,23 @@ impl Session {
             || self.rewind_request.is_some()
             || self.close_request.is_some()
             || self.interrupt_pending();
+        let gave_up = (self.rewind_request.as_ref())
+            .is_some_and(|r| self.receipts.get(r).is_some_and(|r| r.state != "accepted"));
+        let resting = matches!(
+            self.state,
+            SessionState::Idle | SessionState::Failed | SessionState::ProcessLost
+        ) || (self.state == SessionState::Rewinding
+            && gave_up
+            && self.current_request.is_none());
+        let work = !self.queue.is_empty()
+            || self.compacting
+            || (self.rewind_request.is_some() && !gave_up);
+        if !held || !resting || work {
+            return held;
+        }
         let gone = self.harness_pid.is_none() && self.handle.is_none() && self.leftover.is_none();
-        let resting = match self.state {
-            SessionState::Idle => true,
-            SessionState::Failed | SessionState::ProcessLost => gone,
-            _ => false,
-        };
         let old = (self.last_activity).is_some_and(|at| now.saturating_sub(at) > LEFTOVER_MS);
-        let settles = self.compacting || self.rewind_request.is_some();
-        held && !(resting && self.queue.is_empty() && !settles && old && awake > LEFTOVER_MS)
+        (self.state == SessionState::Idle || !gone) && !(old && awake > LEFTOVER_MS)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -815,58 +826,112 @@ mod tests {
         assert!(!session.listed_bash(at));
     }
 
-    /// #5304: an unfinished close can block sleep even after the agent's exit and cleanup are confirmed.
+    /// #5304: a leftover (Teleport to Local's unfinished close) never holds a dead agent's sandbox, and holds a live
+    /// or unconfirmed one for two hours at most. Saved work always holds, however quiet, as before.
     #[test]
     fn a_leftover_holds_a_drain_for_two_hours_and_work_always_does() {
         let (now, past) = (10 * LEFTOVER_MS, LEFTOVER_MS + 1);
+        let (recent, quiet) = (Some(now - 60_000), Some(now - past));
         let leftover = Session {
             session_id: "s".into(),
             state: SessionState::ProcessLost,
             close_request: Some("close_1".into()),
-            last_activity: Some(now - past),
+            last_activity: recent,
             ..Default::default()
         };
         assert!(
-            !leftover.holds_drain(now, past),
-            "two hours quiet, Core awake as long, no process left: it sleeps"
+            !leftover.holds_drain(now, 0),
+            "no process left: it sleeps at once"
         );
-        assert!(
-            leftover.holds_drain(now, LEFTOVER_MS),
-            "a fresh Core waits its own two hours"
-        );
-        let recent = Some(now - 60_000);
+        // A rewind whose fork timed out on a live agent: its late answer may still land, so it waits like a leftover.
+        // One still waiting for its first answer (`accepted`) is work.
+        let rewind = |state: &str| Session {
+            state: SessionState::Rewinding,
+            close_request: None,
+            harness_pid: Some(42),
+            rewind_request: Some("r1".into()),
+            receipts: [(
+                "r1".into(),
+                serde_json::from_value(
+                    json!({"request_id":"r1","command":"rewind","input":{},"state":state}),
+                )
+                .unwrap(),
+            )]
+            .into(),
+            ..leftover.clone()
+        };
+        // An agent at rest, or one whose exit was never confirmed: the next Core's reconcile ends what is left.
         for held in [
             Session {
-                last_activity: recent,
+                state: SessionState::Idle,
                 ..leftover.clone()
             },
-            Session {
-                queue: vec!["p1".into()],
-                ..leftover.clone()
-            },
-            Session {
-                state: SessionState::Running,
-                ..leftover.clone()
-            },
-            Session {
-                state: SessionState::WaitingForFiles,
-                ..leftover.clone()
-            },
-            Session {
-                compacting: true,
-                ..leftover.clone()
-            },
-            Session {
-                rewind_request: Some("r1".into()),
-                ..leftover.clone()
-            },
-            // A lost agent whose process was never cleaned up would block the next Core's start.
             Session {
                 harness_pid: Some(42),
                 ..leftover.clone()
             },
+            rewind("unknown"),
         ] {
-            assert!(held.holds_drain(now, past), "{:?}", held.state);
+            assert!(held.holds_drain(now, past), "recent: {:?}", held.state);
+            let held = Session {
+                last_activity: quiet,
+                ..held
+            };
+            assert!(
+                held.holds_drain(now, LEFTOVER_MS),
+                "fresh Core: {:?}",
+                held.state
+            );
+            assert!(!held.holds_drain(now, past), "quiet: {:?}", held.state);
+        }
+        let quiet = Session {
+            last_activity: quiet,
+            ..leftover.clone()
+        };
+        for work in [
+            Session {
+                queue: vec!["p1".into()],
+                ..quiet.clone()
+            },
+            Session {
+                state: SessionState::Running,
+                ..quiet.clone()
+            },
+            Session {
+                state: SessionState::Pending,
+                ..quiet.clone()
+            },
+            Session {
+                state: SessionState::WaitingForFiles,
+                ..quiet.clone()
+            },
+            Session {
+                compacting: true,
+                ..quiet.clone()
+            },
+            // A live rewind: a sleep would cut it, and the user's edit with it.
+            Session {
+                last_activity: quiet.last_activity,
+                ..rewind("accepted")
+            },
+            // Nothing that waits behind a rewind that gave up lapses with it.
+            Session {
+                last_activity: quiet.last_activity,
+                queue: vec!["p1".into()],
+                ..rewind("unknown")
+            },
+            Session {
+                last_activity: quiet.last_activity,
+                compacting: true,
+                ..rewind("unknown")
+            },
+            Session {
+                last_activity: quiet.last_activity,
+                current_request: Some("p1".into()),
+                ..rewind("unknown")
+            },
+        ] {
+            assert!(work.holds_drain(now, past), "{:?}", work.state);
         }
         // A prompt accepted just before the drain: its record is new activity and queued work.
         let dir = std::env::temp_dir().join(format!("cloudroom-5304-{}", std::process::id()));
@@ -883,6 +948,17 @@ mod tests {
         let prompt = json!({"request_id":"p1","command":"prompt","input":{"text":"go on"},"state":"accepted"});
         local.append("s", "receipt", prompt, None).unwrap();
         assert!(local.sessions["s"].holds_drain(now_ms(), past));
+        // A Hard Queue prompt waits on children only this Core checks: hours of quiet never let its sandbox sleep.
+        let idle = Session {
+            session_id: "h".into(),
+            state: SessionState::Idle,
+            ..Default::default()
+        };
+        local.sessions.insert("h".into(), idle);
+        let hard = json!({"request_id":"p2","command":"prompt","input":{"text":"after the kids","hard_queue":true},"state":"accepted"});
+        local.append("h", "receipt", hard, None).unwrap();
+        assert!(local.sessions["h"].hard_queued(&local.sessions["h"].queue[0]));
+        assert!(local.sessions["h"].holds_drain(now_ms() + 3 * LEFTOVER_MS, past));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

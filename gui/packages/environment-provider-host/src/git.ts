@@ -125,6 +125,8 @@ function hiddenProgram(key: string, value: string): string | undefined {
 }
 /** A config hook's key (Git 2.54+): `hook.<name>.command` runs on each `hook.<name>.event`. The name is the subsection. */
 const HOOK_KEY = /^hook\.(.*)\.[^.]+$/su;
+/** Any key of a remote, which defines it: the remote's name is the subsection. `remotes.<group>` lists names instead. */
+const REMOTE_KEY = /^remote\.(.*)\.[^.]+$/su;
 /** Git uses the first of these (or runs them all), so no later setting overrides the checkout's: turn off what would run them. */
 const FIRST_WINS_KEYS: [RegExp, string[]][] = [
   // Over SSH an upload or receive pack runs on the server; on this computer only for a remote that is a local path.
@@ -270,8 +272,9 @@ async function stampFiles(
  * and the checkout's `core.unsetEnvVars`, which could drop them.
  * Reads the config with `git config`, which runs nothing, and keeps the answer for the folder until a config file or
  * `.git` changes. Throws for a hook, or a checkout program, whose key no setting can name ("=" in it, or not UTF-8),
- * and for a checkout entry that hides a program key from Git where Git LFS finds it. Git before 2.26 can't tell the
- * checkout's config apart, so it then runs unguarded, or throws when `strict`.
+ * for a checkout entry that hides a program key from Git where Git LFS finds it, and for a checkout remote, or remote
+ * group member, whose name starts with "-". Git before 2.26 can't tell the checkout's config apart, so it then runs
+ * unguarded, or throws when `strict`.
  */
 export async function repoConfigSafety(
   cwd: string,
@@ -477,6 +480,20 @@ export async function repoConfigSafety(
       throw new WorkspaceError(
         "untrusted_git_config",
         `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which Git LFS reads as ${hidden}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
+      );
+    }
+    // `git fetch --all`, and `git fetch <group>` for each name the group lists, put each remote's name on the command
+    // line of the Git they start for it, with no `--end-of-options`. A name that starts with "-" is an option there
+    // (`--upload-pack=<program>`), and no setting can rename it.
+    const remoteNames = trusted
+      ? []
+      : key.startsWith("remotes.")
+        ? value.split(/[ \t\n]/u)
+        : [REMOTE_KEY.exec(key)?.[1] ?? ""];
+    if (remoteNames.some((name) => name.startsWith("-"))) {
+      throw new WorkspaceError(
+        "untrusted_git_config",
+        `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which names a remote that starts with "-", and Git reads that as an option. Rename or remove the remote.`,
       );
     }
     const hook = HOOK_KEY.exec(key);

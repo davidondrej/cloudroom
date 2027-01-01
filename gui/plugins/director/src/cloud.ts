@@ -23,7 +23,7 @@ export const CLOUD_DIRECTOR_PROVIDERS = new Set([
   "pi",
   "uncensored",
   "claude-code",
-  ...["cursor", "fx", "opencode", "hermes-agent", "devin", "droid", "kimi",
+  ...["grok", "cursor", "fx", "opencode", "hermes-agent", "devin", "droid", "kimi",
     "antigravity", "openclaw", "agent-zero", "a0lite", "dsh"].map((id) => `acp-${id}`),
 ]);
 

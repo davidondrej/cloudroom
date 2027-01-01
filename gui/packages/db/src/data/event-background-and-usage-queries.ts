@@ -22,7 +22,11 @@ import {
 } from "@cloudroom/domain";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { environments, events, threads } from "../schema.js";
-import { bumpThreadEventRewriteGeneration } from "./event-rewrite-generation.js";
+import {
+  bumpThreadEventRewriteGeneration,
+  getDatabaseDataVersion,
+  getThreadEventRewriteGeneration,
+} from "./event-rewrite-generation.js";
 import { getLatestCompletedThreadContextClearSequence } from "./event-turn-queries.js";
 import {
   isContextCompaction,
@@ -45,6 +49,7 @@ import {
   type StoredEventRow,
 } from "./event-types.js";
 import { queryInSqliteVariableBatches } from "./sqlite-batches.js";
+import { getCachedStatement, resolveSqliteClient } from "./statement-cache.js";
 import {
   allOf,
   deleteWhere,
@@ -229,12 +234,58 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
   }).sort((a, b) => a.sequence - b.sequence);
 }
 
+interface CachedBackgroundCount {
+  generation: number;
+  row: ActiveBackgroundTaskCountRow | undefined;
+}
+
+const backgroundCounts = new WeakMap<object, {
+  dataVersion: number;
+  entries: Map<string, CachedBackgroundCount>;
+}>();
+
+export function forgetBackgroundCount(db: DbQueryConnection, threadId: string): void {
+  const client = resolveSqliteClient(db);
+  if (client) backgroundCounts.get(client)?.entries.delete(threadId);
+}
+
+function backgroundCountCache(db: DbQueryConnection) {
+  // A transaction may roll back. Never read or publish cached counts inside it.
+  if (!("$client" in db) || db.$client.inTransaction) return null;
+  const dataVersion = getDatabaseDataVersion(db);
+  let cache = backgroundCounts.get(db.$client);
+  if (cache?.dataVersion !== dataVersion) {
+    cache = { dataVersion, entries: new Map() };
+    backgroundCounts.set(db.$client, cache);
+  }
+  return cache.entries;
+}
+
 export function listActiveBackgroundTaskCountsByThreadIds(
   db: DbQueryConnection,
   args: ListActiveBackgroundTaskCountsByThreadIdsArgs,
 ): ActiveBackgroundTaskCountRow[] {
+  if (args.threadIds.length === 0) return [];
+  const cache = backgroundCountCache(db);
+  const hits: ActiveBackgroundTaskCountRow[] = [];
+  const missing: string[] = [];
+  for (const id of new Set(args.threadIds)) {
+    const entry = cache?.get(id);
+    if (!entry || entry.generation !== getThreadEventRewriteGeneration(id)) {
+      missing.push(id);
+    } else if (entry.row) {
+      // A hard thread or project delete cascades to events without rewriting the thread.
+      const exists = getCachedStatement<[string]>(db, `
+        SELECT 1 FROM events INDEXED BY events_background_task_thread_type_item_sequence_idx
+        WHERE thread_id = ? AND item_kind = 'backgroundTask' LIMIT 1
+      `).get(id);
+      if (exists) hits.push({ ...entry.row });
+      else cache?.delete(id);
+    }
+  }
+
   const rows = queryInSqliteVariableBatches({
-    values: args.threadIds,
+    values: missing,
     dedupeKey: (id) => id,
     fixedVariableCount: 14,
     variableCountPerValue: 1,
@@ -275,6 +326,14 @@ export function listActiveBackgroundTaskCountsByThreadIds(
       `),
   });
 
+  if (cache && missing.length) {
+    const byId = new Map(rows.map((row) => [row.threadId, { ...row }]));
+    for (const id of missing) {
+      cache.set(id, { generation: getThreadEventRewriteGeneration(id), row: byId.get(id) });
+      if (cache.size > 4096) cache.delete(cache.keys().next().value!);
+    }
+  }
+  for (const hit of hits) rows.push(hit);
   return rows.sort((a, b) =>
     a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0,
   );
@@ -295,6 +354,26 @@ export function listOpenBackgroundTaskItemRowsForThread(
     kind: "thread",
     threadId: args.threadId,
   });
+}
+
+/** A background task's newest event. Every row of a task has kind backgroundTask, and these are all the types such a
+ *  row can have, so the task index finds it: without the pin SQLite walks the whole thread by sequence (#6111). */
+export function getLatestBackgroundTaskEventRow(
+  db: DbQueryConnection,
+  args: { threadId: string; itemId: string },
+): { type: string; data: string; createdAt: number } | undefined {
+  return db
+    .select({ type: sql<string>`${events.type}`, data: sql<string>`${events.data}`, createdAt: sql<number>`${events.createdAt}` })
+    .from(sql`${events} INDEXED BY events_background_task_thread_type_item_sequence_idx`)
+    .where(allOf(
+      eq(events.threadId, args.threadId),
+      sql`${events.itemKind} = 'backgroundTask'`,
+      inArray(events.type, ["item/started", "item/completed", "item/backgroundTask/progress", "item/backgroundTask/completed"]),
+      eq(events.itemId, args.itemId),
+    ))
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
 }
 
 export function listContextWindowUsageRows(

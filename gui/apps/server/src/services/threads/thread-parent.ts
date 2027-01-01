@@ -9,7 +9,7 @@ import type { Thread, ThreadStatus } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { throwParentThreadInvalid } from "../lib/lifecycle-api-errors.js";
 
-import { teleportBlocked } from "../cloudroom/store.js";
+import { teleportBlocked, teleportFailure } from "../cloudroom/store.js";
 import { ApiError } from "../../errors.js";
 import { hasHeldChildThreadReport, hasPendingChildThreadNotifications } from "./child-thread-notifications.js";
 
@@ -177,7 +177,9 @@ export function assertValidParentThread(
   args: AssertValidParentThreadArgs,
 ): Thread {
   const parentThread = getThread(deps.db, args.parentThreadId);
-  if (teleportBlocked(deps.db, args.parentThreadId) || (parentThread?.executionTarget === "cloud" && !args.cloudChild)) throw new ApiError(409, "teleport_in_progress", "Local children cannot start during or after Teleport.");
+  if (teleportBlocked(deps.db, args.parentThreadId) || (parentThread?.executionTarget === "cloud" && !args.cloudChild)) {
+    throw new ApiError(409, "teleport_in_progress", teleportFailure(deps.db, args.parentThreadId) ?? "Local children cannot start during or after Teleport.");
+  }
   if (parentThread === null) {
     throwParentThreadInvalid("not_found");
   }

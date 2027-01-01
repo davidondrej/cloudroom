@@ -41,6 +41,7 @@ import {
   LOCAL,
   MAX_ACCOUNTS,
   USAGE_STALE_MS,
+  providerSchema,
   type AccountView,
   type Provider,
   type accountsRpcContract,
@@ -1042,7 +1043,7 @@ function AccountsSection({
   useEffect(() => {
     if (
       loaded &&
-      new URLSearchParams(window.location.search).get("agent") === provider
+      providerSchema.safeParse(new URLSearchParams(window.location.search).get("agent")).data === provider
     )
       section.current?.scrollIntoView({ block: "nearest" });
   }, [loaded, provider]);
@@ -1295,7 +1296,7 @@ const AGENTS: readonly {
 }[] = [
   { provider: "claude-code", name: "Claude Code" },
   { provider: "codex", name: "Codex" },
-  { provider: "acp-cursor", name: "Cursor" },
+  { provider: "acp-cursor", name: "Grok Build & Cursor" },
   { provider: "acp-antigravity", name: "Antigravity", hideWhenEmpty: true },
 ];
 
@@ -1442,7 +1443,7 @@ export default definePluginApp((app) => {
     id: "accounts",
     // Not shown on the page (the tab names it). Settings search finds the page by these.
     title: "Agent accounts",
-    description: "Add and switch Claude Code, Codex, Cursor, and Antigravity subscriptions.",
+    description: "Add and switch Claude Code, Codex, Grok Build, Cursor, and Antigravity subscriptions.",
     component: AccountsPage,
   });
 });

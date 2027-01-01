@@ -145,7 +145,7 @@ impl Manager {
 }
 
 /// Harnesses a child sharing its parent's sandbox may run. Cursor and fx children run in sandboxes of their own.
-const CHILD_HARNESSES: [runtime::Kind; 14] = [
+const CHILD_HARNESSES: [runtime::Kind; 15] = [
     runtime::Kind::Codex,
     runtime::Kind::Claude,
     runtime::Kind::Pi,
@@ -158,6 +158,7 @@ const CHILD_HARNESSES: [runtime::Kind; 14] = [
     runtime::Kind::OpenClaw,
     runtime::Kind::AgentZero,
     runtime::Kind::Omp,
+    runtime::Kind::Grok,
     runtime::Kind::Dsh,
     runtime::Kind::A0Lite,
 ];
@@ -410,15 +411,42 @@ fn fnv(text: &str) -> u64 {
 }
 
 /// A child's turns its parent hasn't heard of, if it tells one: in another sandbox through the website, or in this one
-/// (`true`), as long as that parent is open. A turn marked reported counts as heard of either way.
-fn owed_by<'a>(local: &'a Local, c: &'a Session) -> Option<(Vec<(&'a Receipt, u64)>, bool)> {
+/// (`true`). Only delivery needs an open parent. A newer result still supersedes progress while the parent is away.
+fn owed_by<'a>(
+    local: &'a Local,
+    c: &'a Session,
+    for_delivery: bool,
+) -> Option<(Vec<(&'a Receipt, u64)>, bool)> {
     if c.parent_thread().is_some() {
         return Some((untold(c, |r| c.reported.contains(&r.request_id)), false));
     }
-    let p = (c.parent_session.as_ref())
-        .and_then(|p| local.sessions.get(p))
-        .filter(|p| p.close_request.is_none() && p.state != SessionState::Closed)?;
-    notifies(c).then(|| (untold(c, |r| notified(p, c, r)), true))
+    let parents = parents(local, c);
+    let p = parents.first()?;
+    if for_delivery && (p.archived || p.close_request.is_some() || p.state == SessionState::Closed)
+    {
+        return None;
+    }
+    notifies(c).then(|| (untold(c, |r| notified(&parents, c, r)), true))
+}
+
+/// Shared child `c`'s parent thread here: the session that runs it now (`parent_now`), first, then, after an agent
+/// switch, project move or Teleport back, its earlier sessions, which hold the notices sent before it (#4118).
+fn parents<'a>(local: &'a Local, c: &Session) -> Vec<&'a Session> {
+    let Some(old) = (c.parent_session.as_deref()).and_then(|p| local.sessions.get(p)) else {
+        return Vec::new();
+    };
+    let now = parent_now(local, &old.session_id);
+    let Some(p) = local.sessions.get(now) else {
+        return vec![old];
+    };
+    let earlier = (p.session_id != old.session_id)
+        .then(|| of_thread(local, old).filter(|s| s.session_id != old.session_id))
+        .into_iter()
+        .flatten();
+    let earlier = std::iter::once(old)
+        .chain(earlier)
+        .filter(|s| s.session_id != now);
+    (std::iter::once(p).chain(earlier)).collect()
 }
 
 /// The reports children here hold until they are quiet (#217): whether one still waits, and whether one is due for a
@@ -427,7 +455,7 @@ fn holding(local: &Local) -> (bool, bool) {
     let now = now_ms();
     let (mut held, mut unqueued) = (false, false);
     for c in local.sessions.values() {
-        let Some((owed, here)) = owed_by(local, c) else {
+        let Some((owed, here)) = owed_by(local, c, true) else {
             continue;
         };
         for (_, at) in owed
@@ -467,7 +495,7 @@ pub(super) fn supersede(local: &mut Local, id: &str, ended: &Receipt) -> Result<
     else {
         return Ok(());
     };
-    let moot: Vec<String> = owed_by(local, c).map_or(vec![], |(owed, _)| {
+    let moot: Vec<String> = owed_by(local, c, false).map_or(vec![], |(owed, _)| {
         (owed.into_iter())
             .filter(|(r, _)| replied(r).is_some())
             .map(|(r, _)| r.request_id.clone())
@@ -492,24 +520,29 @@ pub(super) fn steered(p: &Session, s: &Receipt) -> bool {
     s.state == "completed" || (s.state == "accepted" && p.handle.is_some())
 }
 
-/// Whether the parent has the notice for child `c`'s turn: delivered, or still being steered into the turn it targets,
-/// or none is owed since a newer turn's report covers it (`supersede`).
-fn notified(p: &Session, c: &Session, r: &Receipt) -> bool {
+/// Whether the parent has the notice for child `c`'s turn, in any of its sessions (`parents`): delivered, or still being
+/// steered into the turn it targets, or none is owed since a newer turn's report covers it (`supersede`).
+fn notified(parents: &[&Session], c: &Session, r: &Receipt) -> bool {
     let (steer, queued) = notice_ids(&c.session_id, &r.request_id);
     let legacy = legacy_notice_id(&c.session_id, &r.request_id);
-    let sent = |steer: &str| p.receipts.get(steer).is_some_and(|s| steered(p, s));
     c.reported.contains(&r.request_id)
-        || p.receipts.contains_key(&queued)
-        || p.receipts.contains_key(&legacy)
-        || sent(&steer)
-        || sent(&format!("{legacy}_steer"))
+        || parents.iter().any(|p| {
+            let sent = |steer: &str| p.receipts.get(steer).is_some_and(|s| steered(p, s));
+            p.receipts.contains_key(&queued)
+                || p.receipts.contains_key(&legacy)
+                || sent(&steer)
+                || sent(&format!("{legacy}_steer"))
+        })
 }
 
-/// A notice for one of child `c`'s turns still being steered into `p`: its watcher stays, even once `c` closes, so one
-/// that fails still falls back to the queue (#1579).
-fn steering(p: &Session, c: &Session) -> bool {
+/// A notice for one of child `c`'s turns still being steered into its parent: its watcher stays, even once `c` closes,
+/// so one that fails still falls back to the queue (#1579).
+fn steering(parents: &[&Session], c: &Session) -> bool {
+    let accepted =
+        |p: &&Session, steer: &str| p.receipts.get(steer).is_some_and(|s| s.state == "accepted");
     (c.receipts.keys()).any(|r| {
-        (p.receipts.get(&notice_ids(&c.session_id, r).0)).is_some_and(|s| s.state == "accepted")
+        let steer = notice_ids(&c.session_id, r).0;
+        parents.iter().any(|p| accepted(p, &steer))
     })
 }
 
@@ -709,19 +742,17 @@ impl Local {
     }
 }
 
-fn skip_after_restart(parent: Option<&Session>, child: &Session, r: &Receipt) -> bool {
+fn skip_after_restart(parents: &[&Session], child: &Session, r: &Receipt) -> bool {
     if !matches!(r.state.as_str(), "unknown" | "unknown_after_restart") {
         return false;
     }
     let steer = notice_ids(&child.session_id, &r.request_id).0;
-    let went_on = parent.and_then(|p| {
-        p.receipts
-            .values()
-            .filter(|r| r.state == "completed")
-            .filter_map(|r| r.input["ended"].as_u64())
-            .max()
-    });
-    !parent.is_some_and(|p| p.receipts.contains_key(&steer))
+    let went_on = (parents.iter())
+        .flat_map(|p| p.receipts.values())
+        .filter(|r| r.state == "completed")
+        .filter_map(|r| r.input["ended"].as_u64())
+        .max();
+    !parents.iter().any(|p| p.receipts.contains_key(&steer))
         && (r.input["restart"] != true || r.input["ended"].as_u64() < went_on)
 }
 
@@ -767,18 +798,15 @@ pub(super) fn shared_work(local: &Local, id: &str) -> bool {
         if child.busy() || child.compacting || child.interrupt_pending() {
             return true;
         }
-        let Some(parent) = child
-            .parent_session
-            .as_ref()
-            .and_then(|p| local.sessions.get(p))
-        else {
+        let parents = parents(local, child);
+        if parents.first().is_none_or(|p| p.archived) {
             return false;
-        };
+        }
         notifies(child)
-            && (steering(parent, child)
-                || untold(child, |r| notified(parent, child, r))
+            && (steering(&parents, child)
+                || untold(child, |r| notified(&parents, child, r))
                     .iter()
-                    .any(|(r, _)| !skip_after_restart(Some(parent), child, r)))
+                    .any(|(r, _)| !skip_after_restart(&parents, child, r)))
     })
 }
 
@@ -1106,19 +1134,45 @@ const PARENT_UNCONFIRMED: &str = "Cloudroom's website didn't answer, so `parent`
 
 pub(super) const MOVED_OUT: &str = "this child was moved to the top level, out of this thread's tree, so this thread can no longer read, tell or stop it";
 
+/// A tell to an archived thread not under its sender, refused as the website refuses one (#4118).
+pub(super) const ARCHIVED: &str =
+    "That thread is archived: agents can read it, not message it, until the user restores it.";
+
 pub(super) const NOT_IN_TREE: &str = "not in this thread's tree: tell reaches its subagents, its parent (`room-cli thread tell --parent TEXT`) and the threads under its parent";
 
-/// `thread tell` also reaches the caller's parent and every thread under that parent, like Local threads (#177).
-/// Some(true) for a thread the caller may use, Some(false) for the others, which see who sent it.
+/// `thread tell` also reaches the caller's parent and every thread under that parent, like Local threads (#177), also
+/// through the session that runs that parent's thread now (`parent_now`), on both sides: a sibling started before the
+/// parent's agent switch and one started after it reach each other. Some(true) for a thread the caller may use,
+/// Some(false) for the others, which see who sent it.
 pub(super) fn may_tell(local: &Local, caller: &str, target: &str) -> Option<bool> {
     let t = local.sessions.get(target)?;
     let parent = local.sessions.get(caller)?.parent_session.as_deref();
+    let now = parent.map(|p| parent_now(local, p));
     if may_use(local, caller, t) {
         Some(true)
     } else {
-        (target != caller && parent.is_some_and(|p| p == target || under(local, p, t)))
-            .then_some(false)
+        (target != caller
+            && ([parent, now].into_iter().flatten().any(|p| p == target)
+                || now.is_some_and(|now| under_now(local, now, t))))
+        .then_some(false)
     }
+}
+
+/// Whether `child` is under a session whose thread session `now` runs now (`parent_now`), at any depth (#4118).
+fn under_now(local: &Local, now: &str, child: &Session) -> bool {
+    let mut parent = child.parent_session.as_deref();
+    // Bounded, in case saved history ever holds a parent loop.
+    for _ in 0..local.sessions.len() {
+        let Some(p) = parent else { return false };
+        if parent_now(local, p) == now {
+            return true;
+        }
+        parent = local
+            .sessions
+            .get(p)
+            .and_then(|s| s.parent_session.as_deref());
+    }
+    false
 }
 
 /// The latest saved history of a side chat's source, read as the side chat launches.
@@ -1201,9 +1255,127 @@ fn item(local: &Local, c: &Session) -> Value {
 
 /// The shared child's parent session when `id` is the thread ID its `status` names that parent by, so a `tell` to it
 /// stays in this sandbox, as `tell --parent` does, instead of going to the website, which can't send it back (#1803).
+/// The session that runs that thread now (`parent_now`).
 pub(super) fn local_parent(local: &Local, sender: &str, id: &str) -> Option<String> {
     let parent = local.sessions.get(sender)?.parent_session.as_deref()?;
-    (local.sessions.get(parent)?.thread_id() == Some(id)).then(|| parent.to_owned())
+    let now = parent_now(local, parent);
+    ([parent, now].iter())
+        .any(|p| local.sessions.get(*p).and_then(Session::thread_id) == Some(id))
+        .then(|| now.to_owned())
+}
+
+/// The session that runs parent session `id`'s thread here now (#4118): `id`, or the one that took it over, which its
+/// shared children don't know, at any depth (`takers`). With none, or more than one, `id` stays and refuses as before.
+pub(super) fn parent_now<'a>(local: &'a Local, id: &'a str) -> &'a str {
+    let mut now = id;
+    // Bounded, in case saved history ever holds a loop.
+    for _ in 0..local.sessions.len() {
+        match takers(local, now)[..] {
+            [next] if next != now => now = next,
+            _ => break,
+        }
+    }
+    now
+}
+
+/// The sessions that may have taken session `id`'s thread over here. An agent switch or project move (#237) names the
+/// one the website took (`continued_by`), whatever state `id` is in: a lost agent refuses its close. A closed `id`
+/// without it, from a switch saved before Core kept it or a Teleport back to Cloud with its thread's ID: the sessions
+/// that continued it or have that ID, whose agent started, and aren't closed, archived, children, handed on, or a
+/// switch the website hasn't taken yet.
+pub(super) fn takers<'a>(local: &'a Local, id: &str) -> Vec<&'a str> {
+    let Some(old) = local.sessions.get(id) else {
+        return Vec::new();
+    };
+    if let Some(next) = (old.continued_by.as_deref()).filter(|n| local.sessions.contains_key(*n)) {
+        return vec![next];
+    }
+    let gone = |s: &Session| s.close_request.is_some() || s.state == SessionState::Closed;
+    if !gone(old) {
+        return Vec::new();
+    }
+    let taking = |s: &Session| {
+        (s.continued.as_ref().and_then(|c| c["from"].as_str()))
+            .and_then(|f| local.sessions.get(f))
+            .is_some_and(|f| f.continuing.as_deref() == Some(&s.session_id))
+    };
+    let candidates: Vec<_> = of_thread(local, old)
+        .filter(|s| !gone(s) && !s.archived && !s.shared_child() && started(s))
+        .filter(|s| s.continued_by.is_none() && !taking(s))
+        .collect();
+    // Older switches couldn't close a lost agent. Only skip it if another viable
+    // session actually continued it. Unrelated live candidates remain ambiguous.
+    candidates
+        .iter()
+        .filter(|s| {
+            s.state != SessionState::ProcessLost
+                || !candidates
+                    .iter()
+                    .any(|next| continues(local, next, &s.session_id))
+        })
+        .map(|s| s.session_id.as_str())
+        .collect()
+}
+
+fn started(s: &Session) -> bool {
+    s.receipts
+        .values()
+        .any(|r| r.command == "start" && r.state == "completed")
+}
+
+/// How an earlier session of the thread `now` runs for `sender`'s parent (`parent_now`) took tell `request`: the closed
+/// parent or a session that continued it, as `deliver` counts it there (any copy but a failed steer). A retry it took
+/// isn't sent again, as the website's isn't (`taken_before`).
+pub(super) fn told_before(local: &Local, sender: &str, now: &str, request: &str) -> Option<String> {
+    let parent = local.sessions.get(sender)?.parent_session.as_deref()?;
+    if parent == now || parent_now(local, parent) != now {
+        return None;
+    }
+    let steer = format!("{request}_steer");
+    let old = local.sessions.get(parent)?;
+    (std::iter::once(old).chain(of_thread(local, old)))
+        .filter(|s| s.session_id != now)
+        .find_map(|s| {
+            let steered = s.receipts.get(&steer).filter(|r| r.state != "failed");
+            s.receipts.get(request).or(steered).map(|r| r.state.clone())
+        })
+}
+
+/// The other sessions of closed session `old`'s thread: the ones that continued it in agent switches or project moves
+/// (#237), at any depth, and ones with its thread ID.
+fn of_thread<'a>(local: &'a Local, old: &'a Session) -> impl Iterator<Item = &'a Session> {
+    // Older sessions first learned their thread ID on a switch. A Teleport back
+    // has only that ID, so use it for routing and retries if the switches agree.
+    let thread = old.thread_id().or_else(|| {
+        let mut ids = local
+            .sessions
+            .values()
+            .filter(|s| continues(local, s, &old.session_id) && started(s))
+            .filter_map(Session::thread_id);
+        let id = ids.next()?;
+        ids.all(|other| other == id).then_some(id)
+    });
+    (local.sessions.values()).filter(move |s| {
+        continues(local, s, &old.session_id) || thread.is_some_and(|t| s.thread_id() == Some(t))
+    })
+}
+
+/// Whether `s` continued session `id` in agent switches or project moves (#237), at any depth.
+fn continues<'a>(local: &'a Local, mut s: &'a Session, id: &str) -> bool {
+    // Bounded, in case saved history ever holds a loop.
+    for _ in 0..local.sessions.len() {
+        let Some(from) = s.continued.as_ref().and_then(|c| c["from"].as_str()) else {
+            return false;
+        };
+        if from == id {
+            return true;
+        }
+        let Some(next) = local.sessions.get(from) else {
+            return false;
+        };
+        s = next;
+    }
+    false
 }
 
 /// The calling thread under the app's thread ID, as `ROOM_THREAD_ID`, spawn and the website name it, not Core's
@@ -1410,7 +1582,7 @@ impl Manager {
             let kind = spawn.harness.unwrap_or(p.harness);
             if !CHILD_HARNESSES.contains(&kind) {
                 return Err(Error::Conflict(
-                    "Only codex, claude-code, pi, opencode, hermes, devin, droid, kimi, antigravity, openclaw, agent-zero, omp, dsh and a0lite children can share this sandbox. Omit --shared-sandbox to start it in a sandbox of its own.",
+                    "Only codex, claude-code, pi, opencode, hermes, devin, droid, kimi, antigravity, openclaw, agent-zero, omp, grok, dsh and a0lite children can share this sandbox. Omit --shared-sandbox to start it in a sandbox of its own.",
                 ));
             }
             let same = kind == p.harness;
@@ -1812,19 +1984,30 @@ impl Manager {
     /// tell which ones lost their turn (#4500). Only one this Core marked as reportable when it lost it, and not one older than
     /// the parent's newest completed turn: that parent went on without it. Older Cores never reported those, so they
     /// stay quiet. One whose notice was already being delivered ended before it, so that notice still falls back to
-    /// the queue (#1579).
-    pub(super) fn watch_children(self: &Arc<Self>, local: &Local) {
-        for child in local.sessions.values() {
-            if notifies(child) {
-                let parent = (child.parent_session.as_ref()).and_then(|p| local.sessions.get(p));
-                let cut = child
-                    .receipts
-                    .values()
-                    .filter(|r| skip_after_restart(parent, child, r))
-                    .map(|r| r.request_id.clone())
-                    .collect();
-                self.watch_child(local, child.session_id.clone(), cut);
-            }
+    /// the queue (#1579). With `taker`, only the unwatched children whose parent thread that session runs here now, as
+    /// after a Teleport back to Cloud or a restore: their watchers ended when an earlier session closed with none to take
+    /// it (#4118). Cheap checks go first: `advance` asks on every step.
+    pub(super) fn watch_children(self: &Arc<Self>, local: &Local, taker: Option<&str>) {
+        let taken = |c: &Session| {
+            let Some(id) = taker else {
+                return notifies(c);
+            };
+            let closed = c.close_request.is_some() || c.state == SessionState::Closed;
+            (c.parent_session.as_deref()).is_some_and(|p| p != id)
+                && !self.watching.lock().unwrap().contains(&c.session_id)
+                && notifies(c)
+                && (c.parent_session.as_deref()).is_some_and(|p| parent_now(local, p) == id)
+                && (!closed || owed_by(local, c, true).is_some_and(|(owed, _)| !owed.is_empty()))
+        };
+        for child in (local.sessions.values()).filter(|c| taken(c)) {
+            let parents = parents(local, child);
+            let cut = child
+                .receipts
+                .values()
+                .filter(|r| skip_after_restart(&parents, child, r))
+                .map(|r| r.request_id.clone())
+                .collect();
+            self.watch_child(local, child.session_id.clone(), cut);
         }
     }
 
@@ -1836,7 +2019,19 @@ impl Manager {
 
     /// Tells the parent about each finished child turn, until either thread closes. A busy parent
     /// gets the notice in its running turn, as in Local threads; otherwise it waits in the queue.
+    /// The parent is the session that runs its thread now, after an agent switch or Teleport (`parents`, #4118).
     fn watch_child(self: &Arc<Self>, local: &Local, child: String, cut: Vec<String>) {
+        // One watcher per child, until it ends: a Teleport back or a restore starts it again (`watch_children`).
+        struct Watching(Arc<Manager>, String);
+        impl Drop for Watching {
+            fn drop(&mut self) {
+                self.0.watching.lock().unwrap().remove(&self.1);
+            }
+        }
+        if !self.watching.lock().unwrap().insert(child.clone()) {
+            return;
+        }
+        let watching = Watching(self.clone(), child.clone());
         let manager = self.clone();
         let mut changed = local.changed.subscribe();
         tokio::spawn(async move {
@@ -1846,26 +2041,25 @@ impl Manager {
                     let Some(c) = local.sessions.get(&child) else {
                         return;
                     };
-                    let Some(p) = c
-                        .parent_session
-                        .as_ref()
-                        .and_then(|p| local.sessions.get(p))
-                    else {
+                    let parents = parents(&local, c);
+                    let Some(p) = parents.first() else {
                         return;
                     };
                     if p.close_request.is_some() || p.state == SessionState::Closed {
+                        // Unregister before unlocking so a concurrent Teleport back can start the next watcher.
+                        drop(watching);
                         return;
                     }
                     let now = now_ms();
-                    let owed = untold(c, |r| notified(p, c, r));
+                    let owed = untold(c, |r| notified(&parents, c, r));
                     let owed = owed.iter().filter(|(r, _)| !cut.contains(&r.request_id));
+                    // An archived parent hears nothing until the user restores it: a report would give it a turn (#4118).
+                    let waits = p.archived && owed.clone().next().is_some();
+                    let owed = owed.filter(|_| !p.archived);
                     let held = owed.clone().map(|(_, at)| *at).filter(|at| *at > now).min();
                     let finished = owed.clone().find(|(_, at)| *at <= now).map(|(r, _)| {
-                        (
-                            *r,
-                            !p.receipts
-                                .contains_key(&notice_ids(&child, &r.request_id).0),
-                        )
+                        let steer = notice_ids(&child, &r.request_id).0;
+                        (*r, !parents.iter().any(|p| p.receipts.contains_key(&steer)))
                     });
                     let due = match finished {
                         Some((r, steer)) => Some((
@@ -1884,8 +2078,9 @@ impl Manager {
                             r.input["background"] == true,
                             wait_until(asked(c, r)),
                         )),
-                        None if (c.close_request.is_some() || c.state == SessionState::Closed)
-                            && !steering(p, c) =>
+                        None if !waits
+                            && (c.close_request.is_some() || c.state == SessionState::Closed)
+                            && !steering(&parents, c) =>
                         {
                             return;
                         }
@@ -1920,23 +2115,25 @@ impl Manager {
                     let (steer, queued) = notice_ids(&child, &request);
                     // A turn that just ended, or a harness that cannot steer, falls back to the queue.
                     // Storage or a drain can refuse both; retry after a pause, or after the next restart.
-                    if target.is_some_and(|target| {
-                        manager
-                            .command(
-                                &parent,
-                                steer,
-                                "steer",
-                                json!({"text":text,"target_request_id":target}),
-                            )
-                            .is_ok()
-                    }) || manager
-                        .command(
+                    // From the child, as its tells: a parent archived meanwhile refuses it under the same lock.
+                    let send = |request, command, input| {
+                        let sent = manager.command_from(
                             &parent,
-                            queued,
-                            "prompt",
-                            json!({"text":text,"wait_until":until}),
+                            request,
+                            command,
+                            input,
+                            false,
+                            Some(&child),
+                        );
+                        sent.is_ok()
+                    };
+                    if target.is_some_and(|target| {
+                        send(
+                            steer,
+                            "steer",
+                            json!({"text":text,"target_request_id":target}),
                         )
-                        .is_ok()
+                    }) || send(queued, "prompt", json!({"text":text,"wait_until":until}))
                     {
                         // Not `request_id`: a steer lost later still falls back to the queue (#1579).
                         let _ = manager.note(&child, "parent_report", json!({"reply":key}));
@@ -2139,7 +2336,7 @@ mod tests {
             previous_exit_wait: Duration::ZERO,
         };
         let m = Manager::open(config).unwrap();
-        m.watch_children(&m.local.lock().unwrap());
+        m.watch_children(&m.local.lock().unwrap(), None);
         let told = |kid: &str| m.receipt("p", &notice_ids(kid, "t").1);
         for _ in 0..100 {
             if ["k1", "k2", "k3", "k4", "k5"]

@@ -20,7 +20,7 @@ import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
 import { automaticReasoning, LOOPS_PLUGIN_ID } from "./protocol.js";
 import { SANDBOX_PREFIX, type SandboxDirectory, type ThreadChange } from "./sandboxes.js";
-import { binding, commands, coreInUse, saveBinding } from "./store.js";
+import { binding, commands, coreInUse, localTeleports, saveBinding } from "./store.js";
 
 /** A row's tag here (`originPluginId`): the app shows an experiment's flask, and the Director scan skips Loop runs. */
 const tagOf = (row: ThreadChange) => row.experiment ? EXPERIMENT_TAG : row.loop ? LOOPS_PLUGIN_ID : null;
@@ -59,6 +59,10 @@ const syncSchema = z.object({
   pendingDeletesByAccount: z.record(z.string(), z.array(z.string())).default({}),
   /** Sandbox-owning threads archived here per owning account whose website archive call has not yet succeeded. */
   pendingArchivesByAccount: z.record(z.string(), z.array(z.string())).default({}),
+  /** Teleport to Local moves the website hasn't saved yet (markLocal: its loops pause, its Cloud subagents stop reporting
+   *  there), per owning account: thread → the Cloud session it closed. Saved before the switch, so a failed call or an
+   *  app quit never loses one (#3640, #5304). */
+  pendingLocalByAccount: z.record(z.string(), z.record(z.string(), z.string())).default({}),
   /** The website's project ID → this computer's, for projects found by repo or name. */
   projects: z.record(z.string(), z.string()).default({}),
   /** A Cloud thread's sandbox went to sleep: the row's `updated_at` when this computer first saw it asleep. */
@@ -146,8 +150,13 @@ export class CloudSync {
   private every = { up: 3_600_000, down: 600_000 };
   private readonly removing = new Set<string>();
   private readonly archiving = new Set<string>();
+  private localPass: Promise<{ threadId: string; error: unknown } | null> | null = null;
+  private localSoon: ReturnType<typeof setTimeout> | null = null;
   /** Kept parents `keptParent` holds before it reads the state: rows applied meanwhile keep them too (`keeps`). */
   private readonly keeping = new Map<string, string>();
+  /** Label changes currently sending, or landed during the current sync page, so a stale row never reverts them (#6110). */
+  private readonly pendingLabels = new Map<string, Map<string, { inflight: number; sentSeq: number }>>();
+  private syncSeq = 0;
   private flushingDeletes: Promise<void> | null = null;
   private flushingArchives: Promise<void> | null = null;
   private reflushArchives = false;
@@ -182,23 +191,25 @@ export class CloudSync {
         const pendingArchivesByAccount = cleanPendingMap(saved.pendingArchivesByAccount);
         const state = saved.account === account
           ? { ...saved, pendingDeletes: [], pendingDeletesByAccount, pendingArchivesByAccount }
-          : syncSchema.parse({ account, pendingDeletesByAccount, pendingArchivesByAccount });
+          : syncSchema.parse({ account, pendingDeletesByAccount, pendingArchivesByAccount, pendingLocalByAccount: saved.pendingLocalByAccount });
         asleepSince.clear();
         for (const [id, at] of Object.entries(state.asleep)) asleepSince.set(id, at);
         return state;
       });
   }
-  private save(): Promise<void> {
+  /** `strict` rejects when the write failed; otherwise it is only logged. */
+  private save(strict = false): Promise<void> {
     const path = join(this.deps.config.dataDir, "cloudroom-thread-sync.json"), loaded = this.loaded;
     if (!loaded) return this.writing;
-    this.writing = this.writing.then(async () => {
+    const write = this.writing.then(async () => {
       const temporary = `${path}.${randomUUID()}`;
       try {
         await writeFile(temporary, JSON.stringify(await loaded), { mode: 0o600, flag: "wx" });
         await rename(temporary, path);
       } finally { await rm(temporary, { force: true }); }
-    }).catch((error: unknown) => this.deps.logger?.warn({ error: String(error) }, "Cloud thread list state not saved"));
-    return this.writing;
+    });
+    this.writing = write.catch((error: unknown) => this.deps.logger?.warn({ error: String(error) }, "Cloud thread list state not saved"));
+    return strict ? write : this.writing;
   }
 
   start(): void {
@@ -210,7 +221,8 @@ export class CloudSync {
     this.stopped = true;
     if (this.soon) clearTimeout(this.soon);
     if (this.recheck) clearInterval(this.recheck);
-    this.soon = this.recheck = null;
+    if (this.localSoon) clearTimeout(this.localSoon);
+    this.soon = this.recheck = this.localSoon = null;
   }
   /** The relay's signal, a reconnect (`tunnel` says which way), or a change Core reported: at most one list every 5 s. */
   changed(tunnel?: boolean): void {
@@ -243,7 +255,7 @@ export class CloudSync {
       try {
         do { this.queued = false; this.lastRun = Date.now(); await this.once(); } while (this.queued);
       } catch (error) { this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Cloud threads could not be listed"); this.retry(); }
-      finally { this.running = null; }
+      finally { this.running = null; this.prunePendingLabels(); }
     })();
     return this.running;
   }
@@ -254,6 +266,8 @@ export class CloudSync {
     const preState = await this.state();
     if (preState && pendingFor(preState.pendingDeletesByAccount, account).length) this.kickPendingDeletes(account, preState);
     if (preState && pendingFor(preState.pendingArchivesByAccount, account).length) this.kickPendingArchives(account, preState);
+    const movedBeforeSync = preState?.pendingLocalByAccount[account] ? { ...preState.pendingLocalByAccount[account] } : null;
+    if (movedBeforeSync) this.kickMovesToLocal();
     const follows = await this.host.sandboxes.followsThreads(true);
     if (follows === null) {
       this.deps.logger?.warn("Cloud threads not listed: the website didn't answer whether it lists them");
@@ -275,6 +289,7 @@ export class CloudSync {
     }
     for (let more = true; more;) {
       this.asked = Date.now();
+      this.syncSeq += 1;
       const page = await this.host.sandboxes.threads(state.cursor), buffer = new NotificationBuffer(), first = state.first;
       // Another account signed in meanwhile: this page is the old account's.
       if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
@@ -285,7 +300,7 @@ export class CloudSync {
       this.host.quietly(null, () => {
         for (const [index, row] of page.threads.entries()) {
           try {
-            this.apply(row, state, buffer, first, movedAttachments);
+            this.apply(row, state, buffer, first, movedAttachments, movedBeforeSync);
             if (!first && row.state === "open" && row.sandbox === "awake") awakeThreads.push(row.thread);
             if (state.failing?.thread === row.thread) state.failing = null;
           } catch (error) {
@@ -330,7 +345,7 @@ export class CloudSync {
       this.unknownAgent = "warned";
       try { this.deps.logger?.warn("A Cloud thread uses an agent this version of Cloudroom doesn't know, so it isn't shown here. Update Cloudroom."); } catch { /* the log only */ }
     }
-    if (!state.first && !state.pinsSynced) await this.backfillPins(account, state);
+    if (!state.first && !state.pinsSynced) await this.backfillPins(account, state, movedBeforeSync);
     if (!state.first && !this.pinsPushed) await this.pushLocalPins(account, state);
     if (!state.first && !state.archivesSynced) await this.backfillArchives(account, state);
     await this.cascadeMissed();
@@ -339,12 +354,13 @@ export class CloudSync {
 
   /** Upgraded installs already advanced `cursor` past pins older apps ignored: fetch pinned rows once without moving
    *  `cursor`, so sleeping threads pinned before the upgrade still pin on wake. */
-  private async backfillPins(account: string, state: SyncState): Promise<void> {
+  private async backfillPins(account: string, state: SyncState, movedBeforeSync?: Record<string, string> | null): Promise<void> {
     if (this.pinBackfillUnsupported) return;
     let cursor: string | null = null;
     try {
       for (let more = true; more;) {
         this.asked = Date.now();
+        this.syncSeq += 1;
         const page = await this.host.sandboxes.threads(cursor, { pinnedOnly: true });
         if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
         const buffer = new NotificationBuffer();
@@ -353,7 +369,7 @@ export class CloudSync {
         this.host.quietly(null, () => {
           for (const row of page.threads) {
             try {
-              this.apply(row, state, buffer, false, movedAttachments);
+              this.apply(row, state, buffer, false, movedAttachments, movedBeforeSync);
             } catch (error) {
               failed = true;
               this.deps.logger?.warn({ threadId: row.thread, error: error instanceof Error ? error.message : String(error) }, "A pinned Cloud thread could not be backfilled");
@@ -415,7 +431,7 @@ export class CloudSync {
    *  after SQLite commits, so a failed write retries. */
   private applyPin(row: ThreadChange, state: SyncState, buffer: NotificationBuffer, threadId: string): Thread | null {
     const seen = state.pins[threadId];
-    if (!row.pinned_at && seen && !state.labels[threadId]?.changes.includes("pin")) {
+    if (!row.pinned_at && seen && !this.labelPending(threadId, "pin", state)) {
       const unpinned = unpinThread(this.deps.db, buffer, { threadId });
       delete state.pins[threadId];
       return unpinned;
@@ -450,6 +466,7 @@ export class CloudSync {
     buffer: NotificationBuffer,
     first: boolean,
     movedAttachments?: { threadId: string; sourceProjectId: string; targetProjectId: string }[],
+    movedBeforeSync?: Record<string, string> | null,
   ): void {
     if (row.state === "deleted") {
       state.deleted = state.deleted.filter((id) => id !== row.thread);
@@ -465,7 +482,11 @@ export class CloudSync {
       // A top-level launch (from a Cloud thread or the phone) archived before this computer saw it shows archived, from
       // the last week (#1072). Loop runs and other archived rows stay out.
       const late = row.state === "archived" && /^cr_(launch|phone)_/.test(row.session) && !row.loop && !row.parent && Date.now() - Date.parse(row.created_at) < LAUNCH_WINDOW_MS;
-      if ((row.state === "open" || late) && !state.deleted.includes(row.thread)) this.adopt(row, state, buffer);
+      // A moved-to-Local thread deleted before markLocal landed must not re-adopt its old Cloud session (#5304).
+      const movedOldSession =
+        (state.account !== null && state.pendingLocalByAccount[state.account]?.[row.thread] === row.session)
+        || movedBeforeSync?.[row.thread] === row.session;
+      if ((row.state === "open" || late) && !state.deleted.includes(row.thread) && !movedOldSession) this.adopt(row, state, buffer);
       // Then archived here only: no cascade and nothing sent, so a child that waited for it stays open, at the top level.
       const adopted = late ? getThread(this.deps.db, row.thread) : null;
       if (adopted) {
@@ -518,15 +539,14 @@ export class CloudSync {
     }
     // A change made here that the website hasn't taken yet wins over the row. The website shows an untitled thread's
     // fallback (its first words), which is no title: taking it would stop the generated one.
-    const unsent = state.labels[thread.id]?.changes ?? [];
     const fallbackOnly = thread.title === null && row.title === thread.titleFallback;
-    if (row.title && row.title !== thread.title && !fallbackOnly && !unsent.includes("title")) updateThread(this.deps.db, buffer, thread.id, { title: row.title });
-    const parent = unsent.includes("parent") ? undefined : this.parentOf(row, state, thread);
+    if (row.title && row.title !== thread.title && !fallbackOnly && !this.labelPending(thread.id, "title", state)) updateThread(this.deps.db, buffer, thread.id, { title: row.title });
+    const parent = this.labelPending(thread.id, "parent", state) ? undefined : this.parentOf(row, state, thread);
     if (parent !== undefined && parent !== thread.parentThreadId) {
       this.host.sandboxes.cancelTransferWake(thread.id);
       updateThread(this.deps.db, buffer, thread.id, { parentThreadId: parent });
     }
-    const project = unsent.includes("project") ? null : this.project(row, state);
+    const project = this.labelPending(thread.id, "project", state) ? null : this.project(row, state);
     if (project && project !== thread.projectId) {
       this.host.sandboxes.cancelTransferWake(thread.id);
       movedAttachments?.push({ threadId: thread.id, sourceProjectId: thread.projectId, targetProjectId: project });
@@ -564,7 +584,7 @@ export class CloudSync {
       });
     }
     // A model or effort picked here wins over the row until Core and the website have it; a new session always wins.
-    const pickedHere = () => unsent.includes("model") || commands(this.deps.db, thread.id).some((item) => item.command === "model" && item.state === "sending");
+    const pickedHere = () => this.labelPending(thread.id, "model", state) || commands(this.deps.db, thread.id).some((item) => item.command === "model" && item.state === "sending");
     if (row.model && row.model !== saved.model && (row.session !== saved.sessionId || !pickedHere())) saveBinding(this.deps.db, thread.id, { model: row.model });
     // An effort the agent changed (Core reports it) or another device picked, so the next prompt uses it. Only a
     // change in the row since this computer last saw it: the row is as old as its last writer, and a thread already
@@ -698,7 +718,7 @@ export class CloudSync {
     // one's, or one adopted archived (a Restore must not replay its archive), are shown only, from Core's
     // `last_sequence` on. Who acts until a tagged prompt says (Who acts): a website child's parent's home; for a loop
     // run or launch, each computer with its project ID (main's rule); else not here.
-    const child = row.session.startsWith("cr_sub_"), byId = (row.loop || row.session.startsWith("cr_launch_")) && projectId === row.project;
+    const child = row.session.startsWith("cr_sub_"), byId = (row.loop || /^cr_(launch|fresh)_/.test(row.session)) && projectId === row.project;
     this.host.threadStates.set(row.thread, { session: row.session, actFrom: row.state === "open" && Date.now() - Date.parse(row.created_at) < FRESH_MS ? 0 : null, home: child ? null : byId && this.tag ? this.tag : ELSEWHERE, from: child ? parent : null, adopted: true });
     this.host.adopted(row.thread, row.sandbox === "awake");
     emitPluginThreadCreated(shown);
@@ -831,6 +851,7 @@ export class CloudSync {
     }
     state.archived = state.archived.filter((id) => id !== threadId);
     delete state.labels[threadId];
+    this.pendingLabels.delete(threadId);
     delete state.efforts[threadId];
     delete state.pins[threadId];
     delete state.keptParents[threadId];
@@ -887,6 +908,66 @@ export class CloudSync {
         if (dropPending(state.pendingDeletesByAccount, account, threadId)) await this.save();
       }
     }
+  }
+
+  /** Teleport to Local switches `threadId` here from Cloud `session` once this is true: saved first, under the account
+   *  the Teleport started with, so a failed send or an app quit right after is sent again. False when that account
+   *  changed or the write failed: the Teleport stops. */
+  async willMoveToLocal(threadId: string, session: string, account: string): Promise<boolean> {
+    const state = await this.state();
+    if (state?.account !== account) return false;
+    (state.pendingLocalByAccount[account] ??= {})[threadId] = session;
+    return await this.save(true).then(() => true, () => false) && state === await this.state();
+  }
+  /** The switch to Local didn't happen, or the website has it now: `account`'s entry goes, whoever is signed in. */
+  async forgetMoveToLocal(threadId: string, session: string, account: string): Promise<void> {
+    const state = await this.state(), moves = state?.pendingLocalByAccount[account];
+    if (!state || moves?.[threadId] !== session) return;
+    delete moves[threadId];
+    if (!Object.keys(moves).length) delete state.pendingLocalByAccount[account];
+    await this.save();
+  }
+  /** A Teleport's own `move`, while still saved, is tried again 2 s and 4 s later under its account only, as the next
+   *  sync can be an hour away (a sandbox going to sleep sends no signal), then said once. A switch or Stop ends it. */
+  kickMovesToLocal(move?: { account: string; threadId: string; session: string }, tries = 1): void {
+    void this.sendMovesToLocal(move?.account).then(async (failed) => {
+      if (!move || this.stopped || (await this.host.sandboxes.account().catch(() => null))?.userId !== move.account) return;
+      if ((await this.state())?.pendingLocalByAccount[move.account]?.[move.threadId] !== move.session) return;
+      if (tries === 3) return void this.deps.logger?.warn({ threadId: move.threadId, error: failed?.error instanceof Error ? failed.error.message : null }, "Cloud did not save the move to the Mac");
+      if (this.localSoon) clearTimeout(this.localSoon);
+      (this.localSoon = setTimeout(() => { this.localSoon = null; this.kickMovesToLocal(move, tries + 1); }, tries * 2000)).unref?.();
+    }).catch((error: unknown) => this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Moves to the Mac could not be sent"));
+  }
+  /** One pass at a time: a caller while one runs gets its answer, so no move is sent twice. */
+  sendMovesToLocal(only?: string): Promise<{ threadId: string; error: unknown } | null> {
+    return this.localPass ??= this.sendEachMove(only).finally(() => { this.localPass = null; });
+  }
+  /** Saves the moves to Local the website lacks, each with the session it closed: markLocal marks only that session's
+   *  row, so a late save never touches a newer Cloud session, and a Local thread deleted or archived since still gets
+   *  it. A thread in Cloud again, or whose switch never happened, drops it unsent. The website refuses a move for good
+   *  only as invalid (400): any other failure keeps it for the next sync that already runs (a signal, a reconnect, the
+   *  recheck) and is returned. `only` sends nothing for another account. */
+  private async sendEachMove(only?: string): Promise<{ threadId: string; error: unknown } | null> {
+    const account = (await this.host.sandboxes.account().catch(() => null))?.userId;
+    const state = account && (!only || only === account) ? await this.state() : null;
+    if (!account || !state) return null;
+    let failed: { threadId: string; error: unknown } | null = null;
+    for (const [threadId, session] of Object.entries(state.pendingLocalByAccount[account] ?? {})) {
+      if (this.stopped || (await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return null;
+      const bound = binding(this.deps.db, threadId);
+      // Switching now (it sends this itself), or a Teleport to Cloud is starting.
+      if ((bound?.sessionId === session && localTeleports.has(threadId)) || (bound && !bound.sessionId)) continue;
+      try {
+        if (bound || await this.host.sandboxes.markLocal(threadId, session, account)) await this.forgetMoveToLocal(threadId, session, account);
+      } catch (error) {
+        if (!(error instanceof CloudroomError && error.status === 400)) failed = { threadId, error };
+        else {
+          this.deps.logger?.warn({ threadId, error: error.message }, "Cloud refused the move to the Mac");
+          await this.forgetMoveToLocal(threadId, session, account);
+        }
+      }
+    }
+    return failed;
   }
 
   /** Drops a queued sandbox archive after an Undo or restore so a late retry can never re-archive it. */
@@ -1036,6 +1117,42 @@ export class CloudSync {
       if (stopPass) break;
     }
     if (needsRetry && !pausedAuth && !this.stopped) this.later(BLIP_MS);
+  }
+
+  /** Marks a label change in flight so a concurrent sync page fetched before the website took it never reverts the
+   *  local change (#6110). Call the returned function once the save settles (`sent`: the website took it). */
+  beginLabel(threadId: string, change: string): (sent: boolean) => void {
+    let changes = this.pendingLabels.get(threadId);
+    if (!changes) { changes = new Map(); this.pendingLabels.set(threadId, changes); }
+    const entry = changes.get(change) ?? { inflight: 0, sentSeq: -1 };
+    entry.inflight += 1;
+    changes.set(change, entry);
+    let done = false;
+    return (sent: boolean) => {
+      if (done) return;
+      done = true;
+      if (sent && this.running) entry.sentSeq = Math.max(entry.sentSeq, this.syncSeq);
+      entry.inflight = Math.max(0, entry.inflight - 1);
+      if (entry.inflight === 0 && (entry.sentSeq < 0 || !this.running)) {
+        changes.delete(change);
+        if (changes.size === 0 && this.pendingLabels.get(threadId) === changes) this.pendingLabels.delete(threadId);
+      }
+    };
+  }
+
+  private labelPending(threadId: string, change: string, state: SyncState): boolean {
+    if (state.labels[threadId]?.changes.includes(change)) return true;
+    const pending = this.pendingLabels.get(threadId)?.get(change);
+    return Boolean(pending && (pending.inflight > 0 || pending.sentSeq >= this.syncSeq));
+  }
+
+  private prunePendingLabels(): void {
+    for (const [threadId, changes] of this.pendingLabels) {
+      for (const [change, entry] of changes) {
+        if (entry.inflight === 0 && entry.sentSeq <= this.syncSeq) changes.delete(change);
+      }
+      if (changes.size === 0) this.pendingLabels.delete(threadId);
+    }
   }
 
   /** A label change the website didn't take (`sent`: it did now, or refused it for good). The hour counts from the

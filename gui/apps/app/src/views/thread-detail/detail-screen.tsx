@@ -1721,7 +1721,6 @@ function ThreadDetailInner({ projectId, threadId }: ThreadRoutePathArgs) {
             onOpenInBrowser={links.openInBrowser}
             onSelectionAddToChat={addSelectionToChat}
             source={tab.source}
-            statusLabel={tab.statusLabel}
             threadId={thread.id}
           />
         );

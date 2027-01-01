@@ -330,11 +330,36 @@ const TABLES: Partial<Record<NodeJS.Platform, ProcessTable>> = {
 
 export const currentProcessTable = TABLES[process.platform];
 
+// Bulk archives share one scan at a time. Only join a scan that hasn't started
+// yet, so checks after releasing an agent always see a fresh process table.
+function batchCleanupScans(table: ProcessTable): ProcessTable {
+  let tail = Promise.resolve();
+  let queued: Promise<ProcessRow[]> | undefined;
+  return {
+    list() {
+      if (queued) return queued;
+      queued = tail.then(() => {
+        queued = undefined;
+        return table.list();
+      });
+      tail = queued.then(
+        () => undefined,
+        () => undefined,
+      );
+      return queued;
+    },
+    started: (pids) => table.started(pids),
+  };
+}
+
+const cleanupTable =
+  currentProcessTable && batchCleanupScans(currentProcessTable);
+
 /** After a stop or archive (#607): processes the thread still runs, its agent's included. */
 export async function countThreadProcesses(
   threadId: string,
   serverUrl: string | undefined,
-  table = TABLES[process.platform],
+  table = cleanupTable,
 ): Promise<number> {
   if (!table) return 0;
   const rows = await table.list();
@@ -354,7 +379,7 @@ export async function countThreadProcesses(
 export async function stopThreadProcesses(
   threadId: string,
   serverUrl: string | undefined,
-  table = TABLES[process.platform],
+  table = cleanupTable,
   options: { includeLive?: boolean; graceMs?: number } = {},
 ): Promise<number> {
   if (!table) return 0;
@@ -400,7 +425,7 @@ export async function stopStaleThreadAgents(
 export async function listAgentTree(
   threadId: string,
   serverUrl: string | undefined,
-  table = TABLES[process.platform],
+  table = cleanupTable,
 ): Promise<() => Promise<number>> {
   if (!table) return async () => 0;
   // A listing error never blocks the stop itself.

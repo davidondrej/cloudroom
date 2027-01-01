@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, openSync } from "node:fs";
 import {
   access,
   constants,
@@ -78,6 +78,21 @@ export function driverEnv(home: string): NodeJS.ProcessEnv {
   for (const key of [...keys, "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"])
     if (process.env[key]) env[key] = process.env[key];
   return env;
+}
+
+// The driver's socket has no login: any process that can see it can connect, even from a folder it can't write. So on
+// Linux it goes in the daemon's private folder, which agent sandboxes can't see. macOS keeps the OS temp folder until
+// the move is checked on a real Mac (#6145).
+export function driverSocketRoot(
+  paths: Paths,
+  platform = process.platform,
+): string {
+  if (platform === "darwin") return tmpdir();
+  if (!paths.privateTempDir)
+    throw new Error(
+      "Cua Driver did not start: this Cloudroom is too old to give it a private folder. Update Cloudroom on this computer.",
+    );
+  return paths.privateTempDir;
 }
 
 // HOME is private, so X11 needs XAUTHORITY for its cookie (#2450). But a set XAUTHORITY stops
@@ -937,6 +952,7 @@ export async function reconcileSheetPress(
 export function createHostEntry() {
   let daemon: ChildProcess | null = null;
   let socket: string | null = null;
+  let starting: Promise<string> | null = null;
   let installing: Promise<void> | null = null;
   let verified = false;
   let lastUsed = 0;
@@ -1048,6 +1064,20 @@ export function createHostEntry() {
     lease = null;
   }
 
+  // Linux allows 107 bytes for a socket path, too few for some data folders. So the driver, its calls and ours reach
+  // the private folder through this worker's handle to it, at most about 40 bytes. It stays open until the worker
+  // exits, so the address can't come to mean another folder (#6145).
+  let privateFolder: { dir: string; fd: number } | null = null;
+  function socketAddress(root: string) {
+    if (process.platform === "darwin") return root;
+    if (privateFolder?.dir !== root)
+      privateFolder = {
+        dir: root,
+        fd: openSync(root, constants.O_RDONLY | constants.O_DIRECTORY),
+      };
+    return `/proc/${process.pid}/fd/${privateFolder.fd}`;
+  }
+
   async function reachable(path: string) {
     return new Promise<boolean>((resolve) => {
       const client = connect(path);
@@ -1064,10 +1094,21 @@ export function createHostEntry() {
     if (reason) throw new Error(reason);
     await ensureInstalled(context.lifecycle.signal);
     lastUsed = Date.now();
+    // Concurrent sessions must share one driver and wait until its socket accepts calls.
+    if (starting) return starting;
     if (daemon && daemon.exitCode === null && socket) return socket;
+    starting = startDaemon(context).finally(() => {
+      starting = null;
+    });
+    return starting;
+  }
+
+  async function startDaemon(context: ExperimentalHostRpcContext) {
     await mkdir(home(), { recursive: true });
-    const socketDir = await mkdtemp(join(tmpdir(), "crcu-"));
-    const path = join(socketDir, "d.sock");
+    const root = driverSocketRoot(paths!);
+    const address = socketAddress(root);
+    const socketDir = await mkdtemp(join(root, "crcu-"));
+    const path = join(address, basename(socketDir), "d.sock");
     const args = ["serve", "--socket", path];
     if (process.platform === "darwin")
       args.push("--embedded", "--host-bundle-id", process.env.__CFBundleIdentifier ?? "dev.cloudroom.gui");
@@ -1083,16 +1124,17 @@ export function createHostEntry() {
     await log.close();
     child.stdin?.on("error", () => {});
     child.once("exit", () => {
+      // After stopDaemon too: the driver leaves its lock file there.
+      void rm(socketDir, { recursive: true, force: true }).catch(() => {});
       if (daemon !== child) return;
       driverExits++;
       stopDaemon();
-      void rm(socketDir, { recursive: true, force: true });
     });
     daemon = child;
     socket = path;
     lease ??= context.experimental_retainWorker();
     for (let attempt = 0; attempt < 100; attempt++) {
-      if (child.exitCode !== null) break;
+      if (daemon !== child || child.exitCode !== null) break;
       if (await reachable(path)) return path;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -1233,7 +1275,19 @@ export function createHostEntry() {
           if (key) return { key, name: name ?? key };
           const app = JSON.parse(
             await osascript(
-              `ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); JSON.stringify(a.isNil() ? {} : {key: a.bundleIdentifier.js, name: a.localizedName.js})`,
+              `ObjC.import("AppKit");
+(() => {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});
+  if (!app || app.isNil()) return "{}";
+  const id = app.bundleIdentifier, name = app.localizedName;
+  let key = id && !id.isNil() && id.js;
+  if (!key) {
+    const url = app.executableURL;
+    if (!url || url.isNil()) return "{}";
+    key = url.lastPathComponent.js;
+  }
+  return JSON.stringify({ key, name: name && !name.isNil() ? name.js : key });
+})()`,
             ),
           ) as { key?: string; name?: string };
           return app.key ? { key: app.key, name: app.name ?? app.key } : null;

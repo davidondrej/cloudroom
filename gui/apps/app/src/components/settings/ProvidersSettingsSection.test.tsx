@@ -20,6 +20,7 @@ import type {
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
+import { ProviderCliInstallLogDialogHost } from "@/components/provider-cli/provider-cli-install";
 import { resetProviderCliInstallStoreForTests } from "@/components/provider-cli/provider-cli-install-store";
 import { sdk } from "@/lib/net/sdk";
 import { ProvidersSettingsSection } from "./ProvidersSettingsSection";
@@ -108,6 +109,37 @@ function withQueryClient({ children }: { children: ReactNode }) {
 }
 
 describe("ProvidersSettingsSection", () => {
+  it("keeps a failed first install's log through a version refresh until installed", async () => {
+    mocks.primaryHostId = "host_1";
+    mocks.providers = [provider("acp-antigravity", "Antigravity")];
+    mocks.cliStatus = { "acp-antigravity": agyStatus(false) };
+    vi.spyOn(sdk.hosts, "installProviderCli").mockResolvedValue([
+      { type: "error", provider: "acp-antigravity", message: "Permission denied" },
+    ]);
+    const section = () => (
+      <>
+        <ProvidersSettingsSection
+          disabled={false}
+          generalSettings={defaultAppSettings}
+          onGeneralSettingsChange={vi.fn()}
+        />
+        <ProviderCliInstallLogDialogHost />
+      </>
+    );
+    const view = render(section(), { wrapper: withQueryClient });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Install Antigravity" }));
+    });
+    mocks.cliStatus = { "acp-antigravity": { ...agyStatus(false), latestVersion: null } };
+    view.rerender(section());
+    fireEvent.click(screen.getByRole("button", { name: "View Antigravity install log" }));
+    expect(screen.getByRole("dialog").textContent).toContain("Permission denied");
+
+    mocks.cliStatus = { "acp-antigravity": agyStatus(true) };
+    view.rerender(section());
+    expect(screen.queryByText("Failed")).toBeNull();
+  });
+
   it("shows a slow install's elapsed time through Remove and Add back, then the installed row", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     mocks.primaryHostId = "host_1";

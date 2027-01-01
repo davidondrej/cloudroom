@@ -1,7 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { rm, writeFile } from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type {
   ExperimentalAiInferenceCompleteInput,
@@ -200,11 +197,14 @@ function cleanConversation(
   } catch {}
 }
 
-/** One-shot structured inference through the signed-in `agy` CLI. */
+/**
+ * One-shot structured inference through the signed-in `agy` CLI, always in the plugin's own temp folder. It ignores
+ * `input.folder`: agy would first run that folder's own hooks and MCP servers, with no approval card.
+ */
 export async function completeAntigravityInference(
   input: ExperimentalAiInferenceCompleteInput,
-  signal?: AbortSignal,
-  tempDir?: string,
+  signal: AbortSignal | undefined,
+  tempDir: string,
 ): Promise<ExperimentalAiInferenceCompleteOutput> {
   if (signal?.aborted) {
     return failure("request_failed", "Antigravity request was cancelled.");
@@ -232,19 +232,10 @@ export async function completeAntigravityInference(
     return failure("request_failed", "Antigravity request was cancelled.");
   }
 
-  const workDir = tempDir ?? os.tmpdir();
   const schema = JSON.stringify(input.outputSchema);
-  // `--json-schema` adds a second model round (~2-3s). Without a folder, asking for JSON in the prompt avoids it.
-  const schemaPath = input.folder
-    ? path.join(workDir, `agy-schema-${randomUUID()}.json`)
-    : null;
-  if (schemaPath) await writeFile(schemaPath, schema, "utf8");
-  const prompt = schemaPath
-    ? input.prompt
-    : `Answer with only a JSON object that matches this JSON schema. No other text, no code fence.\n${schema}\n\n${input.prompt}`;
-
+  const prompt = `Answer with only a JSON object that matches this JSON schema. No other text, no code fence.\n${schema}\n\n${input.prompt}`;
   const deny = [
-    ...(input.folder ? [] : ["read_file(*)"]),
+    "read_file(*)",
     "write_file(*)",
     "command(*)",
     "read_url(*)",
@@ -252,127 +243,119 @@ export async function completeAntigravityInference(
     "mcp(*)",
   ];
 
-  try {
-    return await new Promise<ExperimentalAiInferenceCompleteOutput>(
-      (resolve) => {
-        const hasEffortSuffix =
-          /(?:-(?:none|low|medium|high|xhigh|max))$/u.test(input.model);
-        const args = [
-          "--input-format",
-          "stream-json",
-          "--output-format",
-          "stream-json",
-          "--model",
-          input.model,
-          ...(hasEffortSuffix || input.reasoningEffort === "none"
-            ? []
-            : ["--effort", input.reasoningEffort]),
-          ...(schemaPath ? ["--json-schema", schemaPath] : []),
-          "--disable-slash-commands",
-          "--settings",
-          JSON.stringify({
-            toolPermission: "strict",
-            permissions: { deny },
-          }),
-        ];
-        const child = experimental_spawnPortableProcess({
-          command,
-          args,
-          cwd: input.folder ?? workDir,
-          env,
-          stdio: ["pipe", "pipe", "pipe"],
-          detached: process.platform !== "win32",
-          windowsHide: true,
-        });
-
-        let stdout = "";
-        let stderr = "";
-        let conversationId: string | null = null;
-        let settled = false;
-        let cleaned = false;
-        let killGraceTimer: ReturnType<typeof setTimeout> | null = null;
-        const cleanup = () => {
-          if (cleaned || !conversationId) return;
-          cleaned = true;
-          cleanConversation(command, conversationId, env);
-        };
-        const finish = (outcome: ExperimentalAiInferenceCompleteOutput) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-          resolve(outcome);
-        };
-        const onAbort = () => {
-          killGroup(child, "SIGKILL");
-          finish(
-            failure("request_failed", "Antigravity request was cancelled."),
-          );
-        };
-        const timer = setTimeout(() => {
-          killGroup(child, "SIGKILL");
-          finish(
-            failure(
-              "timeout",
-              `Antigravity did not answer within ${input.timeoutMs}ms.`,
-            ),
-          );
-        }, input.timeoutMs);
-        timer.unref();
-        signal?.addEventListener("abort", onAbort, { once: true });
-
-        child.stdout?.setEncoding("utf8");
-        child.stdout?.on("data", (chunk: string) => {
-          stdout += chunk;
-          const parsed = parseStreamEvents(stdout);
-          if (parsed.conversationId) conversationId = parsed.conversationId;
-          if (!settled && parsed.result) {
-            finish(extractOutcome(parsed.result, input.model));
-            killGroup(child, "SIGTERM");
-            killGraceTimer = setTimeout(
-              () => killGroup(child, "SIGKILL"),
-              KILL_GRACE_MS,
-            );
-            killGraceTimer.unref();
-          }
-        });
-        child.stderr?.setEncoding("utf8");
-        child.stderr?.on("data", (chunk: string) => {
-          stderr = (stderr + chunk).slice(-2_000);
-        });
-        child.once("error", (error) => {
-          finish(
-            failure(
-              "request_failed",
-              `Could not run Antigravity: ${error.message}`,
-            ),
-          );
-        });
-        child.once("close", (code) => {
-          if (killGraceTimer) clearTimeout(killGraceTimer);
-          const parsed = parseStreamEvents(stdout);
-          if (parsed.conversationId) conversationId = parsed.conversationId;
-          cleanup();
-          const result = extractOutcome(parsed.result, input.model);
-          finish(
-            code !== 0 && !result.ok
-              ? failure(
-                  "request_failed",
-                  stderr.trim() ||
-                    (result.code === "request_failed"
-                      ? result.message
-                      : `Antigravity exited with code ${code}.`),
-                )
-              : result,
-          );
-        });
-        child.stdin?.once("error", () => {});
-        child.stdin?.end(
-          `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
-        );
-      },
+  return await new Promise<ExperimentalAiInferenceCompleteOutput>((resolve) => {
+    const hasEffortSuffix = /(?:-(?:none|low|medium|high|xhigh|max))$/u.test(
+      input.model,
     );
-  } finally {
-    if (schemaPath) await rm(schemaPath, { force: true }).catch(() => {});
-  }
+    const args = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--model",
+      input.model,
+      ...(hasEffortSuffix || input.reasoningEffort === "none"
+        ? []
+        : ["--effort", input.reasoningEffort]),
+      "--disable-slash-commands",
+      "--settings",
+      JSON.stringify({
+        toolPermission: "strict",
+        permissions: { deny },
+      }),
+    ];
+    const child = experimental_spawnPortableProcess({
+      command,
+      args,
+      cwd: tempDir,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let conversationId: string | null = null;
+    let settled = false;
+    let cleaned = false;
+    let killGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (cleaned || !conversationId) return;
+      cleaned = true;
+      cleanConversation(command, conversationId, env);
+    };
+    const finish = (outcome: ExperimentalAiInferenceCompleteOutput) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => {
+      killGroup(child, "SIGKILL");
+      finish(failure("request_failed", "Antigravity request was cancelled."));
+    };
+    const timer = setTimeout(() => {
+      killGroup(child, "SIGKILL");
+      finish(
+        failure(
+          "timeout",
+          `Antigravity did not answer within ${input.timeoutMs}ms.`,
+        ),
+      );
+    }, input.timeoutMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+      const parsed = parseStreamEvents(stdout);
+      if (parsed.conversationId) conversationId = parsed.conversationId;
+      if (!settled && parsed.result) {
+        finish(extractOutcome(parsed.result, input.model));
+        killGroup(child, "SIGTERM");
+        killGraceTimer = setTimeout(
+          () => killGroup(child, "SIGKILL"),
+          KILL_GRACE_MS,
+        );
+        killGraceTimer.unref();
+      }
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-2_000);
+    });
+    child.once("error", (error) => {
+      finish(
+        failure(
+          "request_failed",
+          `Could not run Antigravity: ${error.message}`,
+        ),
+      );
+    });
+    child.once("close", (code) => {
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      const parsed = parseStreamEvents(stdout);
+      if (parsed.conversationId) conversationId = parsed.conversationId;
+      cleanup();
+      const result = extractOutcome(parsed.result, input.model);
+      finish(
+        code !== 0 && !result.ok
+          ? failure(
+              "request_failed",
+              stderr.trim() ||
+                (result.code === "request_failed"
+                  ? result.message
+                  : `Antigravity exited with code ${code}.`),
+            )
+          : result,
+      );
+    });
+    child.stdin?.once("error", () => {});
+    child.stdin?.end(
+      `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
+    );
+  });
 }

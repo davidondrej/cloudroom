@@ -313,7 +313,7 @@ export async function cliFetch(
   return waitForHumanClick(url, method, await callerProofFetch(input, init));
 }
 
-export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
+export function createCliRoomSdk(baseUrl: string, timeoutMs?: number, userAgent?: string): RoomSdk {
   if (timeoutMs === undefined) {
     return createNodeRoomSdk({ baseUrl, fetch: cliFetch });
   }
@@ -324,6 +324,11 @@ export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
   return createNodeRoomSdk({
     baseUrl,
     fetch: async (input, init) => {
+      if (userAgent) {
+        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+        headers.set("user-agent", userAgent);
+        init = { ...init, headers };
+      }
       const nextInit = withAutomationRunHeader(input, init);
       try {
         return await retryRefused(input, nextInit, () =>

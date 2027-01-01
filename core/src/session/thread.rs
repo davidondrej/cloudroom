@@ -33,8 +33,8 @@ room-cli thread move --self --project PROJECT
 room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
-room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|dsh|a0lite [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] [--experiment] [--secrets KEY,.env|none [--allow-mac]] --prompt TEXT|--prompt-file PATH
-room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|dsh|a0lite] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
+room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|grok|dsh|a0lite [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] [--experiment] [--secrets KEY,.env|none [--allow-mac]] --prompt TEXT|--prompt-file PATH
+room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|grok|dsh|a0lite] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread search WORDS [--include-archived]
 room-cli thread wait --children
@@ -575,13 +575,19 @@ async fn teleport_local(
     })))
 }
 
-const TELEPORT_LOCAL_HARNESSES: &str = "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.";
+const TELEPORT_LOCAL_HARNESSES: &str = "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, Grok Build, opencode, Antigravity, or Cursor cloud parent thread.";
 
 fn teleports_to_local(harness: crate::runtime::Kind) -> bool {
     use crate::runtime::Kind;
     matches!(
         harness,
-        Kind::Codex | Kind::Pi | Kind::Claude | Kind::Cursor | Kind::OpenCode | Kind::Antigravity
+        Kind::Codex
+            | Kind::Pi
+            | Kind::Claude
+            | Kind::Cursor
+            | Kind::Grok
+            | Kind::OpenCode
+            | Kind::Antigravity
     )
 }
 
@@ -963,7 +969,7 @@ fn check_start(
     provider
         .map(|p| {
             crate::runtime::Kind::named(p).ok_or_else(|| {
-                bad("Use --provider codex, claude-code, cursor, pi, opencode, hermes, devin, droid, kimi, antigravity, fx, openclaw, agent-zero, omp, dsh or a0lite")
+                bad("Use --provider codex, claude-code, cursor, pi, opencode, hermes, devin, droid, kimi, antigravity, fx, openclaw, agent-zero, omp, grok, dsh or a0lite")
             })
         })
         .transpose()
@@ -1795,8 +1801,8 @@ pub(super) async fn send_tell(
         let local = m.local.lock().unwrap();
         let session = local.sessions.get(&sender);
         let up = session.and_then(|s| {
-            s.parent_session
-                .clone()
+            (s.parent_session.as_deref())
+                .map(|p| super::children::parent_now(&local, p).to_owned())
                 .or_else(|| s.parent_thread().map(str::to_owned))
         });
         match up {
@@ -1854,6 +1860,12 @@ pub(super) async fn send_tell(
         prompt["relay_from"] = json!(&sender);
     }
     let request = format!("tell_{key}");
+    let earlier = super::children::told_before(&m.local.lock().unwrap(), &sender, &id, &request);
+    if let Some(state) = earlier {
+        let repeat =
+            json!({"id":id,"state":state,"note":REPEAT_NOTE,"repeat":true,"request_id":key});
+        return Ok(Json(repeat));
+    }
     if under {
         revive(m, &id, &request, Some(&sender), true);
     } else {
@@ -1865,7 +1877,7 @@ pub(super) async fn send_tell(
         "that thread"
     };
     let mut answer = (deliver(m, &id, &request, prompt, under, Some(&sender), queue).await)
-        .map_err(|failure| resend(not_running(failure, told), &key))?;
+        .map_err(|e| resend(pending(m, &id, not_running(e, told), told, &key), &key))?;
     answer["request_id"] = json!(key);
     Ok(answer)
 }
@@ -2042,6 +2054,44 @@ fn not_running(failure: Failure, told: &str) -> Failure {
     fail(StatusCode::CONFLICT, &error)
 }
 
+/// A tell to a thread here that refuses it while a close or interrupt is pending, while it switches agents, or once
+/// it is archived says which thread, and why, instead of Core's own words, which the website's retries still read
+/// (#4118).
+fn pending(m: &Manager, id: &str, failure: Failure, told: &str, key: &str) -> Failure {
+    let said = &failure.1.0["error"];
+    let (switching, archived) = (said == super::SWITCHING, said == super::children::ARCHIVED);
+    if said != super::PENDING && !switching && !archived {
+        return failure;
+    }
+    let local = m.local.lock().unwrap();
+    let Some(s) = local.sessions.get(id) else {
+        return failure;
+    };
+    let name = s.thread_id().unwrap_or(id);
+    let error = if switching {
+        format!(
+            "Not delivered yet: {told} ({name}) is switching agents. Retry in a moment with --request-id {key}: a message with the same ID is delivered once."
+        )
+    } else if archived {
+        format!(
+            "Not delivered: {told} ({name}) is archived: agents can read it, not message it, until the user restores it."
+        )
+    } else if super::children::takers(&local, id).len() > 1 {
+        format!(
+            "Not delivered: {told} ({name}) closed in this sandbox, and more than one session here continues that thread, so Cloudroom can't tell which one runs it now. Sending it again won't help; say what it needed in your reply instead, the user sees it."
+        )
+    } else if s.close_request.is_some() || s.state == super::SessionState::Closed {
+        format!(
+            "Not delivered: {told} ({name}) closed in this sandbox: its agent was switched, moved to another computer or archived, and no session runs that thread here now. Sending it again won't help until it runs here again; say what it needed in your reply instead, the user sees it."
+        )
+    } else {
+        format!(
+            "Not delivered yet: {told} ({name}) is still stopping its turn: an interrupt is pending. Retry in a few seconds with --request-id {key}: a message with the same ID is delivered once."
+        )
+    };
+    fail(StatusCode::CONFLICT, &error)
+}
+
 /// A tell from a thread that started this one first restarts its lost agent (a crash after its one automatic
 /// recovery) from its saved chat, as the app's message does (#154, #1629), or starts again one whose start failed
 /// before it existed (#2036). With `unpause` (a tell, not a report), it also resumes one a thread above stopped
@@ -2091,7 +2141,7 @@ fn revive_if(
 
 /// A `thread stop` from the thread above, in this sandbox; one relayed from another sandbox has `relay_`. The user's
 /// stops (the app, the phone) have UUIDs.
-const PARENT_STOP: &str = "parent_stop_";
+pub(super) const PARENT_STOP: &str = "parent_stop_";
 
 /// Whether a stop came from a thread above, not the user.
 pub(super) fn agent_stop(request: &str) -> bool {
@@ -2743,16 +2793,22 @@ fn parse_teleport(rest: &[&str], own_thread_id: Option<&str>) -> Result<(), Tele
     }
 }
 
-async fn call(method: &str, path: &str, body: Option<Value>) -> io::Result<Value> {
+fn call_limit(method: &str, path: &str) -> Option<Duration> {
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let output = route
+        .strip_prefix("/children/")
+        .is_some_and(relay::thread_id);
     // Reads never hang on a stalled Core (#1977); changes keep waiting for Core's own limits.
-    let limit = match (method, path) {
+    match (method, path) {
         ("GET", "/thread" | "/working") => Some(crate::mac::QUICK),
-        ("GET", p) if p.starts_with("/threads") || p.contains("/output") => {
-            Some(crate::mac::UNLOCK_WAIT)
-        }
+        ("GET", p) if p.starts_with("/threads") || output => Some(crate::mac::UNLOCK_WAIT),
         ("GET", _) => Some(crate::mac::READ),
         _ => None,
-    };
+    }
+}
+
+async fn call(method: &str, path: &str, body: Option<Value>) -> io::Result<Value> {
+    let limit = call_limit(method, path);
     crate::mac::request_within(crate::mac::SOCKET, method, path, body, limit).await
 }
 
@@ -3329,6 +3385,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn thread_output_and_log_wait_for_access_unlock() {
+        let limit = |path| super::call_limit("GET", path);
+        for path in ["/children/thr_child", "/children/thr_child?all=true"] {
+            assert_eq!(limit(path), Some(crate::mac::UNLOCK_WAIT), "{path}");
+        }
+        for path in ["/children/cr_shared", "/children/thr_child/queue"] {
+            assert_eq!(limit(path), Some(crate::mac::READ), "{path}");
+        }
+    }
+
+    #[test]
     fn only_thread_output_with_json_includes_the_local_output_key() {
         let chat = json!({"id":"thr_child","reply":"Done","state":"idle","truncated":false});
         let flags = ["--json".to_owned()];
@@ -3858,6 +3925,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn a_same_id_spawn_retries_a_failed_file_copy_but_not_other_conflicts() {
+        use super::own_child;
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::{collections::HashSet, sync::Arc, sync::Mutex};
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let child = move |Json(body): Json<serde_json::Value>| async move {
+            let key = body["request_id"].as_str().unwrap();
+            if seen.lock().unwrap().insert(key.to_owned()) {
+                let code = (key == "files").then_some("automation_files_not_saved");
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"refused","code":code})),
+                );
+            }
+            (StatusCode::OK, Json(json!({"id":"thr_kid","started":true})))
+        };
+        let routes = Router::new().route("/child", post(child));
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir = std::env::temp_dir().join(format!("cloudroom-3735-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, Some(url));
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p3735", "receipt", start).unwrap();
+        m.watch_child_starts(&m.local.lock().unwrap());
+        let spawn = |key: &str| {
+            let input = serde_json::from_value(json!({"prompt":"go"})).unwrap();
+            own_child(&m, "p3735", key.into(), None, input)
+        };
+        assert!(spawn("files").await.is_err());
+        assert_eq!(spawn("files").await.unwrap().0["id"], "thr_kid");
+        assert!(spawn("other").await.is_err());
+        assert!(spawn("other").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // A child an unattended loop's agent spawns takes the loop's mark to the website; a person's thread's doesn't (#5005).
     // Fewer keys asked for a child go there too (#3489), and so does the computer this thread chose (#4039).
     #[tokio::test]
@@ -3967,6 +4073,327 @@ mod tests {
         let warned = &local.sessions["p4327"].prompts["tell_w"];
         assert!(warned.input.get("relay_from").is_none());
         drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #4118: a shared child's parent thread went on in a new session (an agent switch, a Teleport back), and each of the
+    // child's tells went to the closed one, refused for hours with "wait for the pending close or interrupt".
+    #[tokio::test]
+    async fn a_child_tells_the_session_that_runs_its_parent_thread_now() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-4118-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, None);
+        let start =
+            |input| json!({"request_id":"s","command":"start","state":"completed","input":input});
+        let close = json!({"request_id":"bye","command":"close","state":"completed","input":{}});
+        m.note("p", "receipt", start(json!({"thread_id":"thr_p"})))
+            .unwrap();
+        m.note("p", "receipt", close.clone()).unwrap();
+        m.note("k", "receipt", start(json!({"parent_session":"p"})))
+            .unwrap();
+        // `p` switched to `q`, which switches on to `r`: the website hasn't taken `r` yet.
+        for (id, from) in [("q", "p"), ("r", "q")] {
+            m.note(id, "receipt", start(json!({}))).unwrap();
+            m.note(id, "continued", json!({"from":from})).unwrap();
+        }
+        m.note("q", "continuing", json!({"session":"r"})).unwrap();
+        let tell = |to: &str, key: &str| {
+            let (to, key) = (to.to_owned(), key.to_owned());
+            super::send_tell(&m, "k".into(), to, "hi".into(), key, None, true)
+        };
+        let error = |r: Result<_, super::Failure>| r.unwrap_err().1.0["error"].clone();
+        let said =
+            |e: serde_json::Value, words: &str| assert!(e.as_str().unwrap().contains(words), "{e}");
+        said(error(tell("parent", "a").await), "(q) is switching agents");
+        // Taken: `q` closes, and `r` gets it, by `--parent` and by the thread ID the child knows its parent by.
+        m.note("q", "continuing", json!({"session":null})).unwrap();
+        m.note("q", "receipt", close.clone()).unwrap();
+        assert_eq!(tell("parent", "b").await.unwrap().0["id"], "r");
+        assert_eq!(tell("thr_p", "c").await.unwrap().0["id"], "r");
+        // To Local and back: a Teleport's session with the thread's ID; an archived one or a second never counts.
+        m.note("r", "receipt", close.clone()).unwrap();
+        m.note("t", "receipt", start(json!({"thread_id":"thr_p"})))
+            .unwrap();
+        assert_eq!(tell("parent", "d").await.unwrap().0["id"], "t");
+        // A retry of one an earlier session took is not sent again.
+        assert_eq!(tell("parent", "b").await.unwrap().0["repeat"], true);
+        m.note("u", "receipt", start(json!({"thread_id":"thr_p"})))
+            .unwrap();
+        let closed = error(tell("parent", "e").await);
+        assert!(
+            closed.as_str().unwrap().contains(
+                "(thr_p) closed in this sandbox, and more than one session here continues"
+            )
+        );
+        m.note("u", "archive", json!({"archived":true})).unwrap();
+        // A refusal while an interrupt lands names it.
+        let interrupt =
+            json!({"request_id":"i","command":"interrupt","state":"accepted","input":{}});
+        m.note("t", "receipt", interrupt).unwrap();
+        let landing = error(tell("parent", "f").await);
+        assert!(
+            landing
+                .as_str()
+                .unwrap()
+                .contains("(thr_p) is still stopping its turn")
+        );
+        // A switch whose agent never started, then one the website took: the child follows the one it took, also from
+        // a lost agent, whose close is refused (`p2`), and for a switch saved before Core kept which (`p3`).
+        for (p, kept) in [("p2", true), ("p3", false)] {
+            let (k, f, n) = (format!("k{p}"), format!("f{p}"), format!("n{p}"));
+            m.note(p, "receipt", start(json!({"thread_id":p}))).unwrap();
+            m.note(&k, "receipt", start(json!({"parent_session":p})))
+                .unwrap();
+            let failed = json!({"request_id":"s","command":"start","state":"failed","input":{"thread_id":p}});
+            m.note(&f, "receipt", failed).unwrap();
+            m.note(&f, "state", json!({"state":"failed"})).unwrap();
+            m.note(&n, "receipt", start(json!({"thread_id":p})))
+                .unwrap();
+            for c in [&f, &n] {
+                m.note(c, "continued", json!({"from":p})).unwrap();
+            }
+            m.note(p, "continuing", json!({"session":n})).unwrap();
+            if kept {
+                // A thread above stopped it first: its new session is stopped when Core creates it, as by that thread.
+                m.command(p, "relay_u".into(), "stop", json!({})).unwrap();
+                super::super::carry_stop(&mut m.local.lock().unwrap(), p, &n).unwrap();
+                assert!(m.local.lock().unwrap().sessions[&n].agent_paused);
+                m.note(p, "state", json!({"state":"process_lost"})).unwrap();
+                m.settle_continue(p, &n, true);
+            } else {
+                // Core's own login pause stays behind.
+                for state in ["accepted", "completed"] {
+                    let login = json!({"request_id":"login_stop_1","command":"stop","state":state,"input":{}});
+                    m.note(p, "receipt", login).unwrap();
+                }
+                super::super::carry_stop(&mut m.local.lock().unwrap(), p, &n).unwrap();
+                m.note(p, "continuing", json!({"session":null})).unwrap();
+                m.note(p, "receipt", close.clone()).unwrap();
+            }
+            let sent =
+                super::send_tell(&m, k, "parent".into(), "hi".into(), "g".into(), None, true);
+            let sent = sent.await.unwrap().0;
+            let paused = sent["paused"].as_bool();
+            assert_eq!(
+                (sent["id"].as_str(), paused),
+                (Some(n.as_str()), kept.then_some(true))
+            );
+            if kept {
+                // Editing and Hard Queue leave the tell paused. A normal send lifts the carried Stop.
+                m.command(
+                    &n,
+                    "edit".into(),
+                    "edit",
+                    json!({"target_request_id":"tell_g","expected_revision":1,"text":"edited"}),
+                )
+                .unwrap();
+                assert!(m.local.lock().unwrap().sessions[&n].queue_paused);
+                m.command(
+                    &n,
+                    "later".into(),
+                    "prompt",
+                    json!({"text":"later","hard_queue":true}),
+                )
+                .unwrap();
+                assert!(m.local.lock().unwrap().sessions[&n].queue_paused);
+                let paused = |key: &str| {
+                    m.command(&n, key.into(), "prompt", json!({"text":"go"}))
+                        .unwrap();
+                    m.local.lock().unwrap().sessions[&n].queue_paused
+                };
+                assert!(!paused("app_1"));
+                m.command(&n, "own".into(), "stop", json!({})).unwrap();
+                assert!(paused("app_2"));
+            }
+        }
+        // A parent started before Core saved thread IDs. Its first switch supplied the ID, then a
+        // Teleport broke the chain of switches. Retrying after another switch must not send twice.
+        m.note("old", "receipt", start(json!({}))).unwrap();
+        m.note("kid", "receipt", start(json!({"parent_session":"old"})))
+            .unwrap();
+        m.note("old", "receipt", close.clone()).unwrap();
+        let legacy = |key: &str| {
+            super::send_tell(
+                &m,
+                "kid".into(),
+                "parent".into(),
+                "hi".into(),
+                key.into(),
+                None,
+                true,
+            )
+        };
+        for (id, from) in [
+            ("middle", Some("old")),
+            ("back", None),
+            ("last", Some("back")),
+        ] {
+            m.note(id, "receipt", start(json!({"thread_id":"thr_old"})))
+                .unwrap();
+            if let Some(from) = from {
+                m.note(id, "continued", json!({"from":from})).unwrap();
+            }
+            if id == "last" {
+                assert_eq!(legacy("back").await.unwrap().0["repeat"], true);
+            }
+            assert_eq!(legacy(id).await.unwrap().0["id"], id);
+            m.note(id, "receipt", close.clone()).unwrap();
+        }
+        // Older switches couldn't close a lost middle session or record which one replaced it.
+        m.note("lost", "receipt", start(json!({"thread_id":"thr_old"})))
+            .unwrap();
+        m.note("lost", "continued", json!({"from":"last"})).unwrap();
+        m.note("lost", "state", json!({"state":"process_lost"}))
+            .unwrap();
+        m.note("live", "receipt", start(json!({"thread_id":"thr_old"})))
+            .unwrap();
+        m.note("live", "continued", json!({"from":"lost"})).unwrap();
+        assert_eq!(legacy("live").await.unwrap().0["id"], "live");
+        // Siblings started before and after the parent's switch reach each other, also after its next switch.
+        m.note("bp2", "receipt", start(json!({"parent_session":"np2"})))
+            .unwrap();
+        let both = || {
+            let local = m.local.lock().unwrap();
+            [("kp2", "bp2"), ("bp2", "kp2")]
+                .map(|(a, b)| super::super::children::may_tell(&local, a, b))
+        };
+        assert_eq!(both(), [Some(false); 2]);
+        m.note("mp2", "receipt", start(json!({"thread_id":"p2"})))
+            .unwrap();
+        m.note("mp2", "continued", json!({"from":"np2"})).unwrap();
+        m.note("np2", "continuing", json!({"session":null,"taken":"mp2"}))
+            .unwrap();
+        assert_eq!(both(), [Some(false); 2]);
+        // A sibling that archived itself, here under the parent's new session, takes no tell.
+        m.note("sp2", "receipt", start(json!({"parent_session":"np2"})))
+            .unwrap();
+        m.note("sp2", "archive", json!({"archived":true,"self":true}))
+            .unwrap();
+        let sent = super::send_tell(
+            &m,
+            "kp2".into(),
+            "sp2".into(),
+            "hi".into(),
+            "h".into(),
+            None,
+            true,
+        );
+        said(error(sent.await), "(sp2) is archived");
+        let local = m.local.lock().unwrap();
+        let has = |id: &str, key: &str| {
+            local.sessions[id]
+                .prompts
+                .contains_key(&format!("tell_{key}"))
+        };
+        assert!(
+            !has("t", "b")
+                && ["a", "e", "f"]
+                    .iter()
+                    .all(|k| !["p", "q", "r", "t", "u"].iter().any(|s| has(s, k)))
+        );
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #4118: a shared child's automatic report watched only the parent session it started under, so after an agent
+    // switch or a Teleport back it never reached the session that runs that thread now.
+    #[tokio::test]
+    async fn a_childs_report_reaches_the_session_that_runs_its_parent_thread_now() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-4118-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, None);
+        let start =
+            |input| json!({"request_id":"s","command":"start","state":"completed","input":input});
+        let turn = |id: &str, ended: u64| json!({"request_id":id,"command":"prompt","state":"completed","input":{"ended":ended}});
+        let close = json!({"request_id":"bye","command":"close","state":"completed","input":{}});
+        let notice = |turn: &str| super::super::children::notice_ids("k", turn).1;
+        for s in ["p", "q"] {
+            m.note(s, "receipt", start(json!({"thread_id":"thr_p"})))
+                .unwrap();
+        }
+        m.note(
+            "k",
+            "receipt",
+            start(json!({"parent_session":"p","notify":true})),
+        )
+        .unwrap();
+        // Told before the switch, to the old session; then `p` switched to `q`, and the child ended another turn.
+        m.note("k", "receipt", turn("t1", 1)).unwrap();
+        let told =
+            json!({"request_id":notice("t1"),"command":"prompt","state":"completed","input":{}});
+        m.note("p", "receipt", told).unwrap();
+        m.note("q", "continued", json!({"from":"p"})).unwrap();
+        m.note("p", "continuing", json!({"session":null,"taken":"q"}))
+            .unwrap();
+        m.note("p", "receipt", close.clone()).unwrap();
+        m.note("k", "receipt", turn("t2", 2)).unwrap();
+        let sent = |s: &str, t: &str| m.receipt(s, &notice(t)).is_some();
+        let until = async |s: &str, t: &str| {
+            for _ in 0..100 {
+                if sent(s, t) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            false
+        };
+        // One watcher, even when asked twice.
+        for _ in 0..2 {
+            m.watch_children(&m.local.lock().unwrap(), None);
+        }
+        assert!(until("q", "t2").await && !sent("p", "t2") && !sent("q", "t1"));
+        assert_eq!(m.watching.lock().unwrap().len(), 1);
+        // Archived, it hears nothing, until a restore; then each report once.
+        let archive = json!({"archived":true,"self":true});
+        m.note("q", "archive", archive.clone()).unwrap();
+        // A final answer still replaces a pending progress update while the parent is archived.
+        let progress = json!({"request_id":"progress","command":"auto","state":"completed",
+            "input":{"report":true,"replied":true,"ended":3}});
+        m.note("k", "receipt", progress).unwrap();
+        let mut pending = turn("t3", 4);
+        pending["state"] = json!("running");
+        m.note("k", "receipt", pending).unwrap();
+        m.local
+            .lock()
+            .unwrap()
+            .finish_receipt("k", "t3", "completed")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!sent("q", "t3"));
+        m.set_archived("q", false).unwrap();
+        assert!(until("q", "t3").await && !sent("q", "progress"));
+        // To Local: its watcher ends with the closed session. Back to Cloud: the new session gets the next report.
+        m.note("q", "receipt", close.clone()).unwrap();
+        for _ in 0..100 {
+            if m.watching.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(m.watching.lock().unwrap().is_empty());
+        // Back to Cloud, archived: nothing watches it, and its restore (`advance`) starts the watcher again.
+        m.note("t", "receipt", start(json!({"thread_id":"thr_p"})))
+            .unwrap();
+        m.note("t", "archive", archive.clone()).unwrap();
+        m.note("k", "receipt", turn("t4", 4)).unwrap();
+        m.set_archived("t", false).unwrap();
+        assert!(until("t", "t4").await && !sent("t", "t3"));
+        // A closed child that owes an archived parent nothing leaves no watcher behind.
+        m.note("a", "receipt", start(json!({}))).unwrap();
+        m.note("a", "archive", archive).unwrap();
+        m.note(
+            "k2",
+            "receipt",
+            start(json!({"parent_session":"a","notify":true})),
+        )
+        .unwrap();
+        m.note("k2", "receipt", close).unwrap();
+        m.watch_children(&m.local.lock().unwrap(), None);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!m.watching.lock().unwrap().contains("k2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

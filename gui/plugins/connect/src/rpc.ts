@@ -93,6 +93,8 @@ export const connectRpcContract = defineRpcContract({
     output: z.object({ revoked: z.boolean() }).strict(),
   },
   expose: { input: portInputSchema, output: shareListingSchema },
+  /** `expose` for a localhost link someone tapped away from this computer: answers at once. */
+  open: { input: portInputSchema, output: shareListingSchema },
   unexpose: {
     input: portInputSchema,
     output: z
@@ -142,6 +144,8 @@ export function createRpcHandlers(args: {
 }): ConnectRpcHandlers {
   const { relay, phone, status, hostResolver, remoteAccess, remoteInstructions, listMacs, setupJobs } = args;
   const tunnel = relay;
+  const hostOf = (hostId: string | undefined) =>
+    hostId === undefined ? hostResolver.serverHost() : hostResolver.byId(hostId);
   return {
     async status() {
       return { ...status(), shares: await relay.listShares() };
@@ -156,11 +160,10 @@ export function createRpcHandlers(args: {
       return z.object({ revoked: z.boolean() }).strict().parse(await phone.revokeSession(args.sessionId));
     },
     async expose(args) {
-      const host =
-        args.hostId === undefined
-          ? await hostResolver.serverHost()
-          : await hostResolver.byId(args.hostId);
-      return tunnel.expose(args.port, host);
+      return tunnel.expose(args.port, await hostOf(args.hostId));
+    },
+    async open(args) {
+      return tunnel.open(args.port, await hostOf(args.hostId));
     },
     async unexpose(args) {
       return tunnel.unexpose(

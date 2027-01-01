@@ -522,6 +522,7 @@ pub(super) fn delete_session_queued(
 pub(super) fn session_queue_json(session: &Session) -> Value {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
+    let mut clipped = false;
     for id in &session.queue {
         if !seen.insert(id.as_str()) || !is_queued_follow_up(session, id) {
             continue;
@@ -531,7 +532,8 @@ pub(super) fn session_queue_json(session: &Session) -> Value {
             .unwrap_or_default();
         let visible = super::prompt::visible_text(&raw);
         let mut text: String = visible.chars().take(4_000).collect();
-        if text.len() < visible.len() {
+        let cut = text.len() < visible.len();
+        if cut {
             text.pop();
             text.push('…');
         }
@@ -547,6 +549,11 @@ pub(super) fn session_queue_json(session: &Session) -> Value {
         if session.hard_queued(id) {
             entry["hardQueue"] = json!(true);
         }
+        // Clipped to bound the answer (the website reads at most 1 MB of it): say so (#6106).
+        if cut {
+            entry["truncated"] = json!(true);
+            clipped = true;
+        }
         if let Some(sent) = sent {
             entry["createdAt"] = json!(sent);
         }
@@ -556,7 +563,7 @@ pub(super) fn session_queue_json(session: &Session) -> Value {
         "state": session.state,
         "paused": session.queue_paused,
         "queuedMessages": items,
-        "truncated": false,
+        "truncated": clipped,
     })
 }
 
@@ -1348,7 +1355,7 @@ async fn drive_start(
         {
             let mut failing = STARTS_FAILING.lock().unwrap();
             *failing = match &answer {
-                Ok(_) | Err(ApiError::Status(..500, _)) => None,
+                Ok(_) | Err(ApiError::Status(..500, _) | ApiError::ChildFilesNotSaved(_)) => None,
                 Err(_) => failing.or(Some(Instant::now())),
             };
         }
@@ -1384,8 +1391,8 @@ async fn drive_start(
                 // The website keeps starting it meanwhile.
                 wait = Duration::from_secs(10);
             }
-            // Refused: a missing login, an archived parent. A Cloud cap or Cloud Credits (429) refuse only for now, so
-            // a spawn with the same request ID asks again (#2908).
+            // A same-ID spawn can try again after the files change (#3735) or a Cloud cap resets (#2908).
+            Err(ApiError::ChildFilesNotSaved(error)) => break Some((error, true)),
             Err(ApiError::Status(status, error)) if status < 500 => {
                 break Some((error, status == 429));
             }
@@ -2772,7 +2779,7 @@ mod tests {
         let mut session = Session {
             first_prompt: Some("first".into()),
             current_request: Some("running".into()),
-            queue: ["first", "handoff", "running", "follow", "follow"]
+            queue: ["first", "handoff", "running", "follow", "follow", "long"]
                 .map(String::from)
                 .to_vec(),
             ..Session::default()
@@ -2788,15 +2795,21 @@ mod tests {
                 "follow",
                 json!({"text": "next<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>", "sent": 7}),
             ),
+            ("long", json!({"text": "x".repeat(4_001)})),
         ] {
             session.receipts.insert(id.into(), receipt(id, input));
         }
         let listed = session_queue_json(&session);
         let items = listed["queuedMessages"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "{listed}");
+        assert_eq!(items.len(), 2, "{listed}");
         assert_eq!(items[0]["id"], "follow");
         assert_eq!(items[0]["text"], "next");
         assert_eq!(items[0]["createdAt"], 7);
+        assert_eq!(items[0].get("truncated"), None);
+        // #6106: a clipped message says so, and so does the list.
+        assert_eq!(items[1]["text"], format!("{}…", "x".repeat(3_999)));
+        assert_eq!(items[1]["truncated"], true);
+        assert_eq!(listed["truncated"], true);
         assert!(is_protected_prompt(&session, "first"));
         assert!(is_protected_prompt(&session, "handoff"));
         assert!(!is_queued_follow_up(&session, "running"));

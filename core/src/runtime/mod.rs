@@ -31,6 +31,7 @@ mod droid;
 mod dsh;
 mod files;
 mod fx;
+pub(crate) mod grok;
 pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
@@ -84,6 +85,7 @@ pub enum Kind {
     Dsh,
     #[serde(rename = "a0lite")]
     A0Lite,
+    Grok,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
@@ -744,12 +746,7 @@ impl Handle {
         });
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
-        let login = match kind {
-            Kind::Claude => Some(claude::login(config)),
-            Kind::Antigravity => Some(antigravity::login(config)),
-            Kind::Codex => codex::login(config),
-            _ => None,
-        };
+        let login = saved_login(kind, config);
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
         let mut claude_model = None;
         let (command, adapter, session_file, context_file): (_, Box<dyn Adapter>, _, _) = match kind
@@ -874,6 +871,12 @@ impl Handle {
             Kind::Omp => (
                 omp::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(&profile, resume.as_ref(), omp::OMP)),
+                None,
+                None,
+            ),
+            Kind::Grok => (
+                grok::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), grok::GROK)),
                 None,
                 None,
             ),
@@ -1015,16 +1018,12 @@ impl Handle {
     pub(super) fn stderr_tail(&self) -> String {
         self.process.stderr_tail()
     }
-    /// A new Claude, Antigravity or Codex sign-in or API key was saved after this agent started.
+    /// A new sign-in or API key was saved after this agent started (`saved_login`).
     pub fn login_changed(&self, config: &Config) -> bool {
-        let current = match self.kind {
-            Kind::Claude => Some(claude::login(config)),
-            Kind::Antigravity => Some(antigravity::login(config)),
-            Kind::Codex => codex::login(config),
-            _ => return false,
-        };
         // Only a known login that differs counts; an unknown one (Codex mid-write) is no switch.
-        self.login.zip(current).is_some_and(|(old, new)| old != new)
+        self.login
+            .zip(saved_login(self.kind, config))
+            .is_some_and(|(old, new)| old != new)
     }
     /// A new cloud MCP sign-in was saved after this agent started.
     pub fn mcp_login_changed(&self, config: &Config) -> bool {
@@ -1075,6 +1074,7 @@ impl Handle {
                 | Kind::AgentZero
                 | Kind::Dsh
                 | Kind::Omp
+                | Kind::Grok
                 | Kind::A0Lite
         ) {
             return cursor::capabilities(self.kind);
@@ -1102,6 +1102,7 @@ impl Handle {
             Kind::AgentZero => agent_zero::start(&startup).await,
             Kind::Dsh => dsh::start(&startup).await,
             Kind::Omp => omp::start(&startup).await,
+            Kind::Grok => grok::start(&startup).await,
             Kind::A0Lite => a0lite::start(&startup).await,
         }
     }
@@ -1166,6 +1167,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => cursor::send(self, request, input)
                 .await
                 .map(|()| Vec::new()),
@@ -1195,6 +1197,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
         }
@@ -1204,7 +1207,9 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
-            Kind::Antigravity | Kind::Omp | Kind::A0Lite => cursor::compact(self).await,
+            Kind::Antigravity | Kind::Grok | Kind::Omp | Kind::A0Lite => {
+                cursor::compact(self).await
+            }
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -1255,6 +1260,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP rewind is not supported",
@@ -1387,6 +1393,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => Ok(None),
         }
     }
@@ -1414,6 +1421,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => cursor::interrupt(self, state).await,
         }
     }
@@ -1434,6 +1442,7 @@ impl Handle {
             | Kind::AgentZero
             | Kind::Dsh
             | Kind::Omp
+            | Kind::Grok
             | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP context-only notices are unavailable",
@@ -1489,6 +1498,7 @@ pub fn check_resume_history(
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
         Kind::Dsh => return dsh::validate(profile, saved, identity),
         Kind::Omp => return omp::validate(profile, saved, identity),
+        Kind::Grok => return grok::validate(profile, saved, identity),
         Kind::A0Lite => return a0lite::validate(profile, saved, identity),
         _ => {}
     }
@@ -1544,6 +1554,7 @@ pub fn recover_records(
         }
         Kind::Dsh => dsh::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
         Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::Grok => grok::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
         Kind::A0Lite => {
             a0lite::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
@@ -1621,6 +1632,7 @@ pub fn checkpoint(
         | Kind::AgentZero
         | Kind::Dsh
         | Kind::Omp
+        | Kind::Grok
         | Kind::A0Lite => Err(io::Error::other("ACP stream has no native records")),
     }
 }
@@ -1737,6 +1749,17 @@ pub(crate) const PLAN_LIMIT: &str = "plan limit (not Cloudroom's).";
 pub(crate) const LOGIN_REJECTED: &str = "login was rejected (not Cloudroom's).";
 /// Core resumes a limited thread at the reset only if it is this soon (provider-retry's rule).
 pub(crate) const RESUME_WITHIN_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// Fingerprint of the login an agent of this harness starts on. None for those that read it for every turn, or unknown.
+fn saved_login(kind: Kind, config: &Config) -> Option<u64> {
+    match kind {
+        Kind::Claude => Some(claude::login(config)),
+        Kind::Antigravity => Some(antigravity::login(config)),
+        Kind::Codex => codex::login(config),
+        Kind::Grok => grok::login(config),
+        _ => None,
+    }
+}
 
 /// A provider's plan limit stopped the turn; `resets` is when, in ms, if the provider said.
 fn plan_limited(harness: &str, resets: Option<u64>) -> Event {

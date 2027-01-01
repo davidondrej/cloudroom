@@ -77,6 +77,21 @@ const TRANSFER_READ_FLAGS =
 const signature = (s: Awaited<ReturnType<typeof stat>>) =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
+const CONVERSATION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+/** Agents that keep each conversation in one SQLite file, and the query that finds its ID there. */
+const DATABASES: Partial<Record<string, { name: string; path: (id: string) => string; identity: string }>> = {
+  antigravity: {
+    name: "Antigravity",
+    path: (id) => join(homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`),
+    identity: "SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1",
+  },
+  grok: {
+    name: "Grok Build",
+    path: (id) => join(process.env.GROK_HOME || join(homedir(), ".grok"), "agent-host", "sessions", id, "session.sqlite"),
+    identity: "SELECT 1 FROM ItemTable WHERE key='agentHost:sessionManifest' AND json_extract(value,'$.sessionId')=?",
+  },
+};
+
 async function digest(path: string): Promise<string> {
   const hash = createHash("sha256");
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -208,10 +223,11 @@ async function nativeSizes(command: CommandOf<"thread.teleport">) {
     if (session.harness === "opencode") continue;
     const parent = session.threadId === command.threadId;
     const kind = parent ? "native" : "context";
+    const database = DATABASES[session.harness];
     const source =
-      session.harness === "antigravity"
-        ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(session.nativeId)
-          ? join(homedir(), ".gemini", "antigravity-cli", "conversations", `${session.nativeId}.db`)
+      database
+        ? CONVERSATION_ID.test(session.nativeId)
+          ? database.path(session.nativeId)
           : null
         : await nativePath(command, session.harness, session.threadId, session.nativeId, true);
     if (!source || !(await fits(session.threadId, source, kind).catch(() => false))) continue;
@@ -453,23 +469,24 @@ async function runCapture(
       .map((session) => session.nativeId),
   );
   for (const session of sessions) {
-    if (session.harness === "antigravity") {
-      if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(session.nativeId)) throw new Error("Invalid Antigravity conversation ID");
+    const database = DATABASES[session.harness];
+    if (database) {
+      if (!CONVERSATION_ID.test(session.nativeId)) throw new Error(`Invalid ${database.name} conversation ID`);
       const name = session.nativeId + ".db";
-      const source = join(homedir(), ".gemini", "antigravity-cli", "conversations", name);
+      const source = database.path(session.nativeId);
       const info = await lstat(source).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
       if (!info && session.optional && session.threadId !== command.threadId) {
-        capture.omitted.push(session.threadId + " has no saved Antigravity conversation");
+        capture.omitted.push(`${session.threadId} has no saved ${database.name} conversation`);
         continue;
       }
-      if (!info?.isFile()) throw new Error("Antigravity conversation unavailable");
+      if (!info?.isFile()) throw new Error(`${database.name} conversation unavailable`);
       // The server ends a transfer on this exact text like a Cancel (#2280).
       if (info.size > HOST_ARTIFACT_MAX_BYTES) throw new Error("Native history exceeds the bounded capture size");
       const frozen = join(root, session.threadId + ".db");
       const db = new DatabaseSync(source, { readOnly: true });
       try {
         db.exec("PRAGMA trusted_schema=OFF");
-        if (!db.prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1").get(session.nativeId)) throw new Error("Antigravity conversation identity mismatch");
+        if (!db.prepare(database.identity).get(session.nativeId)) throw new Error(`${database.name} conversation identity mismatch`);
         await backup(db, frozen);
       } finally { db.close(); }
       const parent = session.threadId === command.threadId;

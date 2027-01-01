@@ -7,6 +7,7 @@ import {
   type AgentRuntimeBridgeLaunch,
 } from "@cloudroom/agent-runtime";
 import { deleteChatFileCopies } from "@cloudroom/config/chat-file-copies";
+import { CLAUDE_UNSAVED_SESSIONS_DIR_NAME } from "@cloudroom/process-utils";
 import {
   flattenPromptInputGroups,
   isStandaloneBuiltinCompactCommand,
@@ -83,11 +84,20 @@ export async function deleteThreadStorage(
   );
   await fs.rm(storagePath, { recursive: true, force: true });
   await deleteChatFileCopies(options.dataDir, command.threadId);
-  if (/^[a-zA-Z0-9_-]+$/.test(command.threadId))
+  if (/^[a-zA-Z0-9_-]+$/.test(command.threadId)) {
     await fs.rm(teleportStagingPath(options.dataDir, command.threadId), {
       recursive: true,
       force: true,
     });
+    await fs.rm(
+      path.join(
+        options.dataDir,
+        CLAUDE_UNSAVED_SESSIONS_DIR_NAME,
+        `${command.threadId}.json`,
+      ),
+      { force: true },
+    );
+  }
 }
 
 type ThreadStartRuntimeCommand =
@@ -313,6 +323,31 @@ function assertSessionOpenBeforeSend(options: CommandDispatchOptions): void {
 }
 
 /**
+ * Windows waits up to 2 minutes for a slow agent, and a Stop waits behind it.
+ * So a Stop ends the agent being reopened, which fails the reopen at once.
+ */
+async function endReopenOnStop<T>(
+  { command: { threadId }, entry, options }: ResumeThreadRuntimeIfMissingArgs,
+  stopped: () => boolean,
+  reopen: Promise<T>,
+): Promise<T> {
+  if (process.platform !== "win32") return reopen;
+  let ending: Promise<unknown> | undefined;
+  const timer = setInterval(() => {
+    if (options.sessionSignal?.aborted || !stopped()) return;
+    if (!entry.runtime.hasThread(threadId)) return;
+    clearInterval(timer);
+    ending = entry.runtime.stopThread({ threadId }).catch(() => undefined);
+  }, STOP_CHECK_MS);
+  try {
+    return await reopen;
+  } finally {
+    clearInterval(timer);
+    await ending;
+  }
+}
+
+/**
  * Reopens a thread for a message, waiting out an agent's outage. A failed
  * resume ends that agent and the message is sent only after one succeeds, so a
  * retry can't send it twice. A Stop during the reopen means it is never sent.
@@ -343,7 +378,11 @@ async function resumeBeforeTurn(
   if (stopped()) throw stoppedBeforeSend();
   for (;;) {
     try {
-      const reopened = await resumeThreadRuntimeIfMissing(args);
+      const reopened = await endReopenOnStop(
+        args,
+        stopped,
+        resumeThreadRuntimeIfMissing(args),
+      );
       if (reopened && stopped()) throw stoppedBeforeSend();
       return;
     } catch (error) {

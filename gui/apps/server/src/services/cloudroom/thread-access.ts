@@ -90,6 +90,17 @@ export function reachLookup(rt: { host: { db: DbQueryConnection }; sandboxes: { 
 }
 export type ReachLookup = ReturnType<typeof reachLookup>;
 
+/** Whether a teammate may steer the sandbox `childId` runs in (#5871); a child without one (a VM's) has no mark. The
+ *  website signed in here answers only for its own account, with no row for any other: another account's child rejects,
+ *  so its mark never reads as none. */
+export async function guestMark(rt: { host: { db: DbQueryConnection }; sandboxes: { sandboxReach(thread: string, fresh?: boolean, mac?: boolean): Promise<SandboxReach | undefined> }; otherAccountThread(saved: Binding): Promise<boolean> }, childId: string): Promise<boolean> {
+  const saved = binding(rt.host.db, childId), sandbox = sandboxThread(saved?.coreUrl ?? ""), mine = async () => { if (saved && await rt.otherAccountThread(saved)) throw new Error("This subagent is another Cloudroom account's."); };
+  await mine();
+  const reach = sandbox ? await rt.sandboxes.sandboxReach(sandbox, false, false) : undefined;
+  await mine();
+  return reach?.guest === true;
+}
+
 /** Whether each thread on `path` (a thread, then each parent up to the one that would steer, read or hear from it) runs
  *  in a sandbox its parent's holds (`reachHolds`), as the website checks each link (web/lib/mobile.ts `subagent`, #5045).
  *  Threads sharing a sandbox hold each other, and a Local one holds all. A reach the website confirms it can't say (no
@@ -233,17 +244,22 @@ function queuedMessagePreview(message: ThreadQueuedMessage): string {
 export function queueListAnswer(target: Thread, messages: ThreadQueuedMessage[], paused: boolean) {
   const state = target.archivedAt ? "archived" : target.status;
   const head = { id: target.id, title: threadTitle(target), state, paused };
-  const items = messages.map((m) => ({
-    id: m.id,
-    text: clip(queuedMessagePreview(m), 4_000),
-    initiator: m.initiator,
-    ...(m.senderThreadId ? { senderThreadId: m.senderThreadId } : {}),
-    ...(m.pausedByStop ? { pausedByStop: true } : {}),
-    ...(m.waitingOn ? { waitingOn: m.waitingOn } : {}),
-    ...(m.failureReason ? { failureReason: clip(m.failureReason, 500) } : {}),
-    ...(m.sendAt !== null ? { sendAt: m.sendAt } : {}),
-    createdAt: m.createdAt,
-  }));
+  const items = messages.map((m) => {
+    const preview = queuedMessagePreview(m), text = clip(preview, 4_000);
+    return {
+      id: m.id,
+      text,
+      // Clipped to bound the answer: said per message and in the list's `truncated` (#6106).
+      ...(text !== preview ? { truncated: true } : {}),
+      initiator: m.initiator,
+      ...(m.senderThreadId ? { senderThreadId: m.senderThreadId } : {}),
+      ...(m.pausedByStop ? { pausedByStop: true } : {}),
+      ...(m.waitingOn ? { waitingOn: m.waitingOn } : {}),
+      ...(m.failureReason ? { failureReason: clip(m.failureReason, 500) } : {}),
+      ...(m.sendAt !== null ? { sendAt: m.sendAt } : {}),
+      createdAt: m.createdAt,
+    };
+  });
   let room = ANSWER_BYTES - bytes(head) - 64;
   const kept: typeof items = [];
   for (const item of items) {
@@ -252,7 +268,7 @@ export function queueListAnswer(target: Thread, messages: ThreadQueuedMessage[],
     room -= size;
     kept.push(item);
   }
-  return { ...head, queuedMessages: kept, truncated: kept.length < items.length };
+  return { ...head, queuedMessages: kept, truncated: kept.length < items.length || kept.some((m) => m.truncated) };
 }
 
 export interface CloudQueueAccess {

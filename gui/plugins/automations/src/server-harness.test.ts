@@ -50,6 +50,7 @@ const rpcMethods = [
   "running_in_thread",
   "loop_grant",
   "move_my_time",
+  "hand_over",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",

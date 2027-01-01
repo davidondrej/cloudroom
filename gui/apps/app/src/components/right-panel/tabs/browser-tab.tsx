@@ -550,6 +550,10 @@ function BrowserPageLoadError({
   );
 }
 
+/** A page that comes back by itself leaves the keyboard in the message box. */
+const isWritingMessage = () =>
+  document.activeElement?.closest("[data-promptbox]") != null;
+
 export function BrowserTabContent({
   tabId,
   existingOnly,
@@ -825,7 +829,7 @@ export function BrowserTabContent({
     if (!visibilityCoordinator) return;
     if (isViewVisible) {
       visibilityCoordinator.show(tabId, syncBoundsForce, {
-        focus: canHandleBrowserCommands,
+        focus: canHandleBrowserCommands && !isWritingMessage(),
       });
       return () => visibilityCoordinator.hide(tabId);
     }
@@ -846,7 +850,7 @@ export function BrowserTabContent({
   }, [desktopBrowser, onNativeFocus, tabId]);
 
   useEffect(() => {
-    if (isViewVisible && canHandleBrowserCommands) {
+    if (isViewVisible && canHandleBrowserCommands && !isWritingMessage()) {
       desktopBrowser?.focus?.(tabId);
     }
   }, [canHandleBrowserCommands, desktopBrowser, isViewVisible, tabId]);

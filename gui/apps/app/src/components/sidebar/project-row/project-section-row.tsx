@@ -13,9 +13,11 @@ import type { ProjectResponse } from "@cloudroom/server-contract";
 import {
   COARSE_POINTER_ICON_SIZE_CLASS,
   COARSE_POINTER_ROW_ACTION_SIZE_CLASS,
+  COARSE_POINTER_ROW_HEIGHT_CLASS,
 } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useAtomValue } from "jotai";
 import {
   memo,
   useCallback,
@@ -31,11 +33,13 @@ import {
 import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";
 import { useChronologicalSectionThreadDnd } from "../SectionThreadDndContext";
+import { ghostRowsAtom } from "../sidebarCollapsedAtoms";
 import { SidebarHeaderControls } from "../SidebarHeaderControls";
 import type { SidebarSortableDragBindings } from "../sortableMotion";
 import { TopLevelSidebarSection } from "../TopLevelSidebarSection";
 import {
   ProjectThreadTree,
+  ProjectTreeEmptyNotice,
   type ProjectThreadListState,
 } from "./project-thread-tree";
 
@@ -136,6 +140,63 @@ function InvalidPathLink({
   );
 }
 
+/**
+ * A project without threads. Its "New thread" button shows only while the mouse is in the project's area
+ * (David, 2027-01-01, docs/scopes/sidebar.md). Open, it takes the place of "No threads", so nothing moves.
+ * Collapsed, or under faded chats, room opens for it.
+ */
+function EmptyProject({
+  isCollapsed,
+  onNewThread,
+  project,
+  threadListState,
+}: Pick<ProjectRowProps, "isCollapsed" | "project" | "threadListState"> & {
+  onNewThread: () => void;
+}) {
+  const ghostRows = useAtomValue(ghostRowsAtom)?.rows(project.id) ?? null;
+  const showNotice = !isCollapsed && ghostRows === null;
+
+  return (
+    <>
+      {isCollapsed ? null : ghostRows}
+      <div
+        // Faded chats fill the free space, so they must not count room that only opens on hover (useFreeHeight).
+        data-hover-room={showNotice ? undefined : ""}
+        className={cn(
+          !showNotice &&
+            "grid grid-rows-[0fr] transition-[grid-template-rows] duration-200 ease-out group-hover/sidebar-section:grid-rows-[1fr] group-hover/sidebar-section:delay-100 has-focus-visible:grid-rows-[1fr] motion-reduce:duration-0",
+          isCollapsed ? "-mt-1" : "[@media(hover:none)]:grid-rows-[1fr]",
+        )}
+      >
+        <div className="relative min-h-0 overflow-hidden">
+          <button
+            type="button"
+            aria-label={`New thread in ${project.name}`}
+            onClick={onNewThread}
+            className={cn(
+              "peer flex w-full cursor-pointer items-center gap-1.5 rounded-md border border-dashed border-foreground/30 px-[7px] text-sm text-muted-foreground opacity-0 outline-none ring-sidebar-ring ring-inset transition-opacity duration-150 hover:border-solid hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:border-solid focus-visible:opacity-100 focus-visible:ring-2 group-hover/sidebar-section:opacity-100 group-hover/sidebar-section:delay-100 [@media(hover:none)]:opacity-100",
+              COARSE_POINTER_ROW_HEIGHT_CLASS,
+              isCollapsed ? "mt-1" : ghostRows && "mt-0.5",
+            )}
+          >
+            <Icon
+              name="MessageSquarePlus"
+              className="size-3.5 shrink-0"
+              aria-hidden
+            />
+            New thread
+          </button>
+          {showNotice ? (
+            <div className="pointer-events-none absolute inset-0 flex items-center transition-opacity duration-150 peer-focus-visible:opacity-0 group-hover/sidebar-section:opacity-0 group-hover/sidebar-section:delay-100 [@media(hover:none)]:hidden">
+              <ProjectTreeEmptyNotice state={threadListState} />
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </>
+  );
+}
+
 function ProjectSectionRowImpl(props: ProjectRowProps) {
   const {
     project,
@@ -182,12 +243,19 @@ function ProjectSectionRowImpl(props: ProjectRowProps) {
     [],
   );
 
+  const isEmpty =
+    !isLocalPathInvalid &&
+    onCreateProjectThread !== undefined &&
+    threadListState.status === "ready" &&
+    !threadListState.pinnedCount &&
+    (rootItems ?? threadListState.threads).length === 0;
+
   const headerControls =
     isLocalPathInvalid && isCollapsed ? undefined : (
       <SidebarHeaderControls
         label={project.name}
         sectionId={sectionId}
-        showNewThread={!isLocalPathInvalid}
+        showNewThread={!isLocalPathInvalid && !isEmpty}
         onNewThread={onCreateProjectThread ? startNewThread : undefined}
         onOpenChange={setDropdownOpen}
       >
@@ -223,19 +291,29 @@ function ProjectSectionRowImpl(props: ProjectRowProps) {
           isDropTargetActive={dnd?.dragOverParentKey === sectionId}
           sectionRef={projectRowRef}
           sectionStyle={projectRowStyle}
+          showChildrenWhenCollapsed={isEmpty && !dnd?.activeThread}
         >
-          <ProjectThreadTree
-            projectId={project.id}
-            dndParentKey={sectionId}
-            rootItems={rootItems}
-            threadListState={threadListState}
-            progressiveDisclosureEnabled={progressiveDisclosureEnabled}
-            selectedThreadId={selectedThreadId}
-            collapsedThreadIds={collapsedThreadIds}
-            compareThreads={compareThreads}
-            onProjectSelect={onProjectSelect}
-            onToggleThreadCollapsed={onToggleThreadCollapsed}
-          />
+          {isEmpty ? (
+            <EmptyProject
+              isCollapsed={isCollapsed}
+              onNewThread={startNewThread}
+              project={project}
+              threadListState={threadListState}
+            />
+          ) : (
+            <ProjectThreadTree
+              projectId={project.id}
+              dndParentKey={sectionId}
+              rootItems={rootItems}
+              threadListState={threadListState}
+              progressiveDisclosureEnabled={progressiveDisclosureEnabled}
+              selectedThreadId={selectedThreadId}
+              collapsedThreadIds={collapsedThreadIds}
+              compareThreads={compareThreads}
+              onProjectSelect={onProjectSelect}
+              onToggleThreadCollapsed={onToggleThreadCollapsed}
+            />
+          )}
         </TopLevelSidebarSection>
       </div>
     </ProjectActionsContextMenu>

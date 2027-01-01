@@ -74,6 +74,23 @@ describe("room-cli shim", () => {
     expect(await readlink(shimPath)).toBe(cliPath);
   });
 
+  it("runs room-cli by name from mac run without replacing a user's local CLI", async () => {
+    const cliPath = await installApp("Cloudroom.app");
+    const dataDir = join(homeDir, "app data");
+    await writeFile(cliPath, '#!/bin/sh\necho "bundled $*"\n');
+    await mkdir(dirname(shimPath), { recursive: true });
+    await writeFile(shimPath, "#!/bin/sh\necho mine\n", { mode: 0o755 });
+
+    await ensureRoomCliShim({ cliPath, homeDir, dataDir });
+    const run = (PATH: string) =>
+      execFileSync("/bin/sh", ["-c", "room-cli loop list --cloud"], {
+        env: { PATH },
+        encoding: "utf8",
+      });
+    expect(run(join(dataDir, "bin"))).toBe("bundled loop list --cloud\n");
+    expect(run(dirname(shimPath))).toBe("mine\n");
+  });
+
   it("repoints a link left by a moved app or an old CLI name", async () => {
     const cliPath = await installApp("Moved/Cloudroom.app");
     await mkdir(dirname(shimPath), { recursive: true });

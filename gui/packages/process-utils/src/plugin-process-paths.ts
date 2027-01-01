@@ -204,6 +204,12 @@ export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
 export const SEARCH_INDEX_DIR_NAME = "search";
 export const PI_BRIDGE_SESSIONS_DIR_NAME = "pi-bridge-sessions";
 /**
+ * `<dataDir>/claude-unsaved-sessions`: Local Claude Code bridge notes tracking
+ * fresh sessions Claude has not saved yet (#568). Owner-only and on the list
+ * below, so sandboxed agents cannot read or alter which session resumes.
+ */
+export const CLAUDE_UNSAVED_SESSIONS_DIR_NAME = "claude-unsaved-sessions";
+/**
  * `<dataDir>/worktree-notes`: parked Local worktrees' `private/` notes and
  * own ignored files (such as `.env` files). Owner-only and on the list below,
  * so sandboxed agents can't read another thread's parked secrets.
@@ -232,6 +238,7 @@ const PRIVATE_DATA_DIRS = [
   CACHE_DIR_NAME,
   SEARCH_INDEX_DIR_NAME,
   PI_BRIDGE_SESSIONS_DIR_NAME,
+  CLAUDE_UNSAVED_SESSIONS_DIR_NAME,
   ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
   CALLER_PROOF_DIR_NAME,
 ];
@@ -362,6 +369,7 @@ function dataFolderPaths(root: string): string[] {
   const plugins = join(root, "plugins");
   const guarded = [
     join(root, CALLER_PROOF_DIR_NAME),
+    join(root, CLAUDE_UNSAVED_SESSIONS_DIR_NAME),
     join(root, DATA_TEMP_DIR_NAME),
     join(root, WORKTREE_NOTES_DIR_NAME),
   ];

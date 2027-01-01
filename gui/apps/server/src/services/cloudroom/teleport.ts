@@ -76,6 +76,7 @@ import {
   pendingTeleports,
   saveBinding,
   saveTeleportProgress,
+  teleportFailure,
   teleportProgress,
   TIMED_OUT,
   type TeleportProgress,
@@ -118,6 +119,7 @@ const HARNESSES = {
   "acp-cursor": "cursor",
   "acp-opencode": "opencode",
   "acp-antigravity": "antigravity",
+  "acp-grok": "grok",
 } as const;
 type Harness = (typeof HARNESSES)[keyof typeof HARNESSES];
 function harnessOf(providerId: string): Harness | undefined {
@@ -421,7 +423,7 @@ class Teleport {
         "teleport_unavailable",
         thread.providerId === "acp-cursor"
           ? `Cursor threads can't Teleport to Cloud yet, so this thread stays on this ${HERE}. Start a new Cloud thread to keep working in Cloud.`
-          : "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
+          : "Teleport supports Codex, Pi, Claude Code, Grok Build, opencode, and Antigravity.",
       );
     const all = [thread];
     for (let i = 0; i < all.length; i++)
@@ -514,7 +516,7 @@ class Teleport {
         env && env.hostId !== environment.hostId
           ? `${name} runs on another computer, so Teleport can't take its conversation from this ${HERE}. Archive it to leave it out, then Teleport.`
           : !harnessOf(source.providerId)
-            ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
+            ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Grok Build, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
             : !env?.path
               ? `${name} has no workspace folder on this ${HERE} yet. Open its workspace or archive it to leave it out, then Teleport.`
               : !nativeId && pendingImportFork(this.deps.db, source.id)
@@ -589,7 +591,7 @@ class Teleport {
   ): Promise<{ model: string; reasoning: string; warnings: string[] }> {
     const existing = teleportProgress(this.deps.db, threadId);
     if (existing && !["cancelled", "complete"].includes(existing.phase))
-      throw new ApiError(409, "teleport_in_progress", "Teleport is already running for this thread.");
+      throw new ApiError(409, "teleport_in_progress", teleportFailure(this.deps.db, threadId, existing) ?? "Teleport is already running for this thread.");
     const { thread, environment, all, sessions, execution } = this.validate(
       threadId,
       choice,
@@ -836,6 +838,8 @@ class Teleport {
         "teleport_running",
         "The cloud agent has started. Use Stop.",
       );
+    // A failed check saved no transfer. Archive keeps the binding if Cloud may have started.
+    if (progress.phase === "cancelled" && !binding(this.deps.db, threadId)) return;
     const state = this.load(progress.id);
     state.cancelRequested = true;
     this.save(state);

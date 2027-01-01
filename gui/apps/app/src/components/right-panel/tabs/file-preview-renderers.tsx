@@ -1052,10 +1052,10 @@ export function ReadyDocumentPreview({
   );
 }
 
-export function appendMediaRefreshParam(url: string, count: number): string {
+export function appendMediaRefreshParam(url: string, count: number, key = "v"): string {
   if (count <= 0 || /^(?:blob|data):/iu.test(url)) return url;
   const hashIdx = url.indexOf("#");
   const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
   const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
-  return `${base}${base.includes("?") ? "&" : "?"}v=${count}${hash}`;
+  return `${base}${base.includes("?") ? "&" : "?"}${key}=${count}${hash}`;
 }

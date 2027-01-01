@@ -5,6 +5,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { useStoringAccount } from "@/hooks/queries/cloudroom-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
@@ -46,7 +47,8 @@ export function Ring({ percent, className }: { percent: number; className?: stri
 
 /**
  * The file preview's Save button (docs/scopes/storage-offering.md#save-card): a card to download the file, or to keep it
- * in the account's cloud storage. White and neutral gray on purpose: David wants no lime here.
+ * in the account's cloud storage. White and neutral gray on purpose: David wants no lime here. In a narrow panel it's only
+ * its icon, which leaves the file's name the room.
  */
 export function SaveFile({ threadId, path, onDownload }: SaveTarget & { onDownload: () => void }) {
   const client = useQueryClient(), computer = useThisComputer();
@@ -96,14 +98,18 @@ export function SaveFile({ threadId, path, onDownload }: SaveTarget & { onDownlo
   const touch = "max-md:pointer-coarse:h-10";
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button type="button" variant="outline" size="sm" onPointerEnter={() => void client.prefetchQuery({ ...query, staleTime: 2_000 })} className={cn("ml-auto h-6 shrink-0 gap-1.5 px-2 font-normal max-md:pointer-coarse:h-9", LINE, RING, !open && (saving || key) ? "text-foreground" : "text-muted-foreground")}>
-          {open || (!saving && !key) ? <><Icon name="Download" className="size-3.5!" aria-hidden />Save</>
-            : saving ? <><Ring percent={percent} /><span className="tabular-nums">Saving {percent}%</span></>
-            : <><Icon name="Check" className="size-3.5!" aria-hidden /><span>Saved<span className="@max-sm/page:hidden"> to cloud storage</span></span></>}
-          <Icon name="ChevronDown" className="-mr-0.5 size-3!" aria-hidden />
-        </Button>
-      </PopoverTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <Button type="button" variant="outline" size="sm" onPointerEnter={() => void client.prefetchQuery({ ...query, staleTime: 2_000 })} className={cn("h-7 shrink-0 gap-1.5 px-2 font-normal max-md:pointer-coarse:h-9 @max-[35rem]/chrome:w-7 @max-[35rem]/chrome:border-transparent @max-[35rem]/chrome:px-0 max-md:pointer-coarse:w-9", LINE, RING, !open && (saving || key) ? "text-foreground" : "text-muted-foreground")}>
+              {saving && !open ? <Ring percent={percent} className="@max-[35rem]/chrome:size-4!" /> : <Icon name={key && !open ? "Check" : "Download"} className="size-3.5! @max-[35rem]/chrome:size-4!" aria-hidden />}
+              <span className="tabular-nums @max-[35rem]/chrome:sr-only">{open || (!saving && !key) ? "Save" : saving ? `Saving ${percent}%` : "Saved"}</span>
+              <Icon name="ChevronDown" className="-mr-0.5 size-3! @max-[35rem]/chrome:hidden" aria-hidden />
+            </Button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Save this file</TooltipContent>
+      </Tooltip>
       <PopoverContent align="end" sideOffset={6} mobileTitle="Save this file" autoFocusRef={main} className="w-72 rounded-xl border-menu-border bg-menu-surface p-3.5 shadow-menu">
         <div className="grid gap-2">
           <Button type="button" variant="outline" size="sm" className={cn("w-full text-foreground", touch, LINE, RING)} onClick={() => { onDownload(); setOpen(false); }}>

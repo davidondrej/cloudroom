@@ -306,7 +306,9 @@ export class CloudAccountAuth {
     const waiting = (threadId: string) => {
       const saved = binding(this.rt.host.db, threadId);
       const thread = this.rt.host.getThread(threadId);
-      return Boolean(saved && !saved.sessionId && authRequiredMessages.has(saved.error ?? "") && thread?.providerId === providerId && !thread.archivedAt && !thread.deletedAt);
+      // Grok Build signs in to Cloud with Cursor's login.
+      const login = thread?.providerId === "acp-grok" ? "acp-cursor" : thread?.providerId;
+      return Boolean(saved && !saved.sessionId && authRequiredMessages.has(saved.error ?? "") && thread && login === providerId && !thread.archivedAt && !thread.deletedAt);
     };
     for (const { threadId } of bindings(this.rt.host.db)) {
       if (this.resumingStarts.has(threadId) || !waiting(threadId)) continue;
@@ -498,7 +500,7 @@ export class CloudAccountAuth {
   cursorAccount(requestId: string, apiKey: string | null, follow = false) {
     return this.rt.sandboxes.withLogins(async () => {
       if (apiKey === null) {
-        if (!await macCursorLogin()) throw new ApiError(409, "cursor_auth_required", `Cursor is not signed in on this ${COMPUTER}. Run \`cursor-agent login\`, then pick This ${COMPUTER_TITLE} again.`);
+        if (!await macCursorLogin()) throw new ApiError(409, "cursor_auth_required", `Cloud can't use Grok Build's own login. Add this account with a Cursor API key, or sign in to Cursor's CLI (\`cursor-agent login\`) and pick This ${COMPUTER_TITLE} again.`);
         const status = await this.cursorAuth("login", requestId, undefined, follow);
         if (status.state === "connected") await setCopyMacLogin(this.rt.host.deps, "cursor", true);
         return status;

@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
-import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, events, projects, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
 import { reasoningLevelSchema, type ProjectCopyProgress, type TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
 import { noteTurnFailed, type CloudFailure } from "../system/auth-failure-telemetry.js";
@@ -44,6 +44,13 @@ export function teleportBlocked(db: DbQueryConnection, threadId: string): boolea
   const progress = teleportProgress(db, threadId);
   return Boolean(progress && !["checking", "complete", "cancelled"].includes(progress.phase));
 }
+/** Children stay in "stopping" until completion or cancellation. Only the owner records failures and retries. */
+export function teleportFailure(db: DbQueryConnection, threadId: string, progress = teleportProgress(db, threadId)): string | null {
+  if (!progress) return null;
+  const owner = progress.owner !== threadId && progress.phase === "stopping" ? teleportProgress(db, progress.owner) : progress;
+  if (owner?.id !== progress.id || owner.phase !== "error") return null;
+  return `Teleport failed. Run room-cli cloud teleport ${progress.owner} to retry, or ${owner.cloudStarted ? "use Stop on that thread" : "add --cancel"}.`;
+}
 export function saveTeleportProgress(db: DbQueryConnection, threadId: string, value: TeleportProgress): void {
   db.insert(threadPluginMetadata).values({ threadId, pluginId: teleportNamespace, metadataJson: JSON.stringify(value) })
     .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson: JSON.stringify(value) } }).run();
@@ -58,12 +65,14 @@ export function pendingTeleports(db: DbQueryConnection): { threadId: string; pro
     .filter(row => row.threadId === row.progress.owner && (!["complete", "cancelled", "error"].includes(row.progress.phase) || (row.progress.phase === "error" && row.progress.error === TIMED_OUT)));
 }
 const projectCopyNamespace = "cloudroom.project-copy";
-export function projectCopyProgress(db: DbQueryConnection, threadId: string): ProjectCopyProgress | null {
+/** `planning`, only here and never shown: the copy's plan had not finished when it was saved, so nothing landed yet. */
+export type SavedCopyProgress = ProjectCopyProgress & { planning?: true };
+export function projectCopyProgress(db: DbQueryConnection, threadId: string): SavedCopyProgress | null {
   const row = db.select({ value: threadPluginMetadata.metadataJson }).from(threadPluginMetadata)
     .where(and(eq(threadPluginMetadata.threadId, threadId), eq(threadPluginMetadata.pluginId, projectCopyNamespace))).get();
-  return row ? JSON.parse(row.value) as ProjectCopyProgress : null;
+  return row ? JSON.parse(row.value) as SavedCopyProgress : null;
 }
-export function saveProjectCopyProgress(db: DbQueryConnection, threadId: string, value: ProjectCopyProgress): void {
+export function saveProjectCopyProgress(db: DbQueryConnection, threadId: string, value: SavedCopyProgress): void {
   db.insert(threadPluginMetadata).values({ threadId, pluginId: projectCopyNamespace, metadataJson: JSON.stringify(value) })
     .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson: JSON.stringify(value) } }).run();
 }
@@ -334,6 +343,19 @@ export function openUnder(db: DbQueryConnection, ids: string[]): string[] {
     )
     .all()
     .map((row) => row.parent ?? row.source!);
+}
+
+/** Only load command history for threads that could have a queued prompt. */
+export function cloudQueueThreads(db: DbQueryConnection, threadId?: string) {
+  const pending = db.select({ id: cloudroomCommands.id }).from(cloudroomCommands)
+    .where(and(eq(cloudroomCommands.threadId, threads.id), eq(cloudroomCommands.command, "prompt"), inArray(cloudroomCommands.state, ["sending", "accepted"])));
+  return db.select({ id: threads.id, providerId: threads.providerId }).from(threads)
+    .innerJoin(projects, eq(projects.id, threads.projectId))
+    .where(and(
+      threadId === undefined ? undefined : eq(threads.id, threadId),
+      eq(threads.executionTarget, "cloud"), isNull(threads.deletedAt), isNull(projects.deletedAt),
+      exists(pending),
+    )).all();
 }
 
 export function queuedPrompts(db: DbQueryConnection, threadId: string, all = commands(db, threadId)): Command[] {

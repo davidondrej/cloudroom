@@ -29,6 +29,7 @@ export type RoomCliShimResult =
 interface EnsureRoomCliShimArgs {
   appImagePath?: string;
   cliPath: string;
+  dataDir?: string;
   homeDir: string;
 }
 
@@ -147,13 +148,21 @@ export async function ensureRoomCliShim(
   } catch {
     return { kind: "skipped", reason: "missing-cli", shimPath };
   }
-  return ensureShim({
+  const shim = {
     cliPath: args.cliPath,
     executable: true,
     marker: SHIM_MARKER,
     script: args.appImagePath ? appImageRoomCliShim(args.appImagePath) : null,
-    shimPath,
-  });
+  };
+  // Both Mac helpers put the app's bin on PATH even when the login shell omits ~/.local/bin.
+  const helperPath = args.dataDir && join(args.dataDir, "bin", "room-cli");
+  const [local] = await Promise.all([
+    ensureShim({ ...shim, shimPath }),
+    helperPath &&
+      helperPath !== shimPath &&
+      ensureShim({ ...shim, shimPath: helperPath }),
+  ]);
+  return local;
 }
 
 export async function ensureWindowsRoomCliShims(

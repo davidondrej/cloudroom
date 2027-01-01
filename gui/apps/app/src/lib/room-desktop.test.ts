@@ -50,9 +50,10 @@ describe("desktop chrome geometry", () => {
 
   it("clears the same window-controls width for the title and the sidebar", () => {
     const controlsWidth = (value: string): number => {
-      const match = /calc\((\d+)px ?\/ ?var\(--room-desktop-zoom, ?1\)/.exec(
-        value,
-      );
+      const match =
+        /calc\(\(?(\d+)px(?:\+var\(--room-back-chip-w,0px\)\))? ?\/ ?var\(--room-desktop-zoom, ?1\)/.exec(
+          value,
+        );
       if (match === null) {
         throw new Error(`no zoom-locked width in "${value}"`);
       }

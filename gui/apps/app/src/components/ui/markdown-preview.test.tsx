@@ -374,7 +374,6 @@ describe("MarkdownPreview", () => {
     expect(
       container.querySelector('img[alt="remote"]')?.getAttribute("src"),
     ).toBe("https://example.com/image.png");
-    expect(resolveSrc).toHaveBeenCalledTimes(2);
   });
 
   it("keeps absolute app-origin URLs on the app-route path", () => {

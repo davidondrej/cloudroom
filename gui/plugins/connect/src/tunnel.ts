@@ -104,6 +104,14 @@ export class ConnectTunnel {
     return listing;
   }
 
+  /** For a tapped localhost link: the link the port has now, at once. A name can't contain "--", so that link has none yet
+   *  and gets one meanwhile. One with a name keeps it, or the page just opened would lose its address. */
+  async open(port: number, host: ShareHost): Promise<ShareListing> {
+    const listing = await this.options.shares.add(port, host);
+    if (listing.url.includes("--")) void this.expose(port, host).catch(() => {});
+    return listing;
+  }
+
   async unexpose(
     port: number,
     hostSelector: string,

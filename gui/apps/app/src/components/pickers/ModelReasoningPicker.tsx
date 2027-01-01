@@ -88,6 +88,7 @@ import {
 import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
+  HermesStarting,
   MissingModelsNote,
   ModelUnavailable,
   refreshLoginModels,
@@ -1707,6 +1708,8 @@ export function ModelReasoningPicker({
                         <Icon name="Spinner" className="size-5 animate-spin text-primary" />
                         Checking Pi models…
                       </div>
+                    ) : activeModelIsLoading && activeProviderId === "acp-hermes-agent" ? (
+                      <HermesStarting />
                     ) : activeModelIsLoading ? (
                       <PickerLoadingRows
                         label="Loading models"

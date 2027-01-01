@@ -260,7 +260,7 @@ export function storageMessage(storage: Storage | null): string | null {
   if (!storage?.enabled || storage.level !== "blocked") return null;
   if (storage.reason === "measurement_unavailable") return "Cloud disk space could not be measured. Work is paused until storage can be verified.";
   const bytes = storage.workspace_available_bytes === null || storage.history_available_bytes === null ? null : Math.min(storage.workspace_available_bytes, storage.history_available_bytes);
-  return `The cloud disk is almost full${bytes === null ? "" : ` (${(bytes / 1e9).toFixed(1)} GB free)`}. Within 30 seconds Cloudroom stops the command filling it, and work resumes. Saved messages are kept.`;
+  return `The cloud disk is almost full${bytes === null ? "" : ` (${(bytes / 1e9).toFixed(1)} GB free)`}. Cloudroom may stop the command filling it. If work stays paused, free up disk space. Saved messages are kept.`;
 }
 
 /** The project folder a thread's first message copies into, if it has one. */

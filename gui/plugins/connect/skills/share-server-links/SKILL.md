@@ -40,10 +40,10 @@ remove and re-add it under Settings > Machines.
 
 ## Apps that build absolute URLs
 
-- The app sees `Host: 127.0.0.1:<port>` and `X-Forwarded-Proto: https`.
-- A same-site `Origin` arrives as `http://127.0.0.1:<port>`.
+- The app sees `Host: localhost:<port>` and `X-Forwarded-Proto: https`.
+- A same-site `Origin` arrives as `http://localhost:<port>`, so Vite and Next.js need no setup.
 - No `X-Forwarded-Host` arrives.
-- So Rails redirects to `https://127.0.0.1:<port>` and fails CSRF on form posts.
+- So Rails redirects to `https://localhost:<port>` and fails CSRF on form posts.
 - Fix it in the app, in development only.
 - Set `SHARE_URL` to the URL from `room-cli connect shares`.
 - The `https` check leaves local browsing unchanged.

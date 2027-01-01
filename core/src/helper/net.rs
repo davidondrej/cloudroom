@@ -240,6 +240,14 @@ impl Shared {
         }
     }
 
+    /// A new client unless one was made since `since`: a request that failed may have used a dead kept-alive
+    /// connection, and the pool may hold more like it (#5682).
+    pub(super) fn refresh_network_since(&self, since: Instant) {
+        if self.net.read().unwrap().at < since {
+            *self.net.write().unwrap() = network();
+        }
+    }
+
     pub(super) fn client(&self) -> reqwest::Client {
         self.net.read().unwrap().client.clone()
     }

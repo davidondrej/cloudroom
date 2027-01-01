@@ -12,7 +12,7 @@ import {
   PAGE_TOOLS_REFRESH_CHANNEL,
   PAGE_TOOLS_STATE_CHANNEL,
 } from "./desktop-browser-ipc.js";
-import { hasTyping, isOutdated, watchPage } from "./page-refresh.js";
+import { check, hasInput, watchPage } from "./page-refresh.js";
 
 type Tool = "comment" | "draw" | "tag";
 type Point = readonly [x: number, y: number];
@@ -735,9 +735,10 @@ function createPageTools(first: RoomDesktopPageToolsState) {
 
   const loadAgain = () => ipcRenderer.send(PAGE_TOOLS_REFRESH_CHANNEL);
   update.addEventListener("click", loadAgain);
+  const isFree = () => tool === null && strokes.length === 0 && !hasInput();
   /** At once, or when the user is done here. Until then, a button. */
   function refresh(): void {
-    update.hidden = tool === null && strokes.length === 0 && !hasTyping();
+    update.hidden = isFree();
     if (update.hidden) loadAgain();
   }
 
@@ -804,7 +805,11 @@ function createPageTools(first: RoomDesktopPageToolsState) {
   }
   // The page changes under the pins without any event.
   const watch = setInterval(() => {
-    if (!update.hidden) refresh();
+    // The server may have stopped meanwhile, so it is asked again.
+    if (!update.hidden && isFree()) {
+      update.hidden = true;
+      void check();
+    }
     if (state.pins.length > 0 || note) follow();
     if (strokes[0] && !strokes[0].view.startsWith(`${page()} `)) clearDrawing();
     if (!host.isConnected) document.documentElement.append(host);
@@ -884,11 +889,8 @@ ipcRenderer.on(
     tools?.show(isSeen);
   },
 );
-const check = async () => {
-  if (tools && (await isOutdated())) tools?.refresh();
-};
 ipcRenderer.on(PAGE_TOOLS_REFRESH_CHANNEL, () => void check());
-watchPage(() => void check());
+watchPage(() => tools?.refresh());
 // Before any script of the page, so these come first.
 for (const type of [
   "pointerdown",

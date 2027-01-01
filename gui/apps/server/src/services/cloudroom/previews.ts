@@ -164,6 +164,10 @@ export async function setupPreviews(deps: Deps, account: string | undefined): Pr
   const access = await macAccess(deps) ?? "off";
   const computer = await pickerId(account, access);
   const restart = restartedThisLaunch ? [] : ["--restart"];
+  // A slow Windows PC can start the helper after we gave up on it: a retry must keep that one, not stop it again.
+  const windows = process.platform === "win32";
+  if (windows) restartedThisLaunch = true;
+  const timeout = windows ? 90_000 : 30_000;
   try {
     const args = [
       "configure", folder(deps), "--connection", join(deps.config.dataDir, "cloudroom.json"),
@@ -171,12 +175,12 @@ export async function setupPreviews(deps: Deps, account: string | undefined): Pr
     ];
     if (computer) args.push("--computer", computer);
     if (devBuild(deps)) args.push("--own-threads");
-    await promisify(execFile)(...helper(deps, args), { timeout: 30_000, maxBuffer: 64 * 1024, windowsHide: true, env: helperEnv(deps) });
+    await promisify(execFile)(...helper(deps, args), { timeout, maxBuffer: 64 * 1024, windowsHide: true, env: helperEnv(deps) });
     restartedThisLaunch = true;
   } catch (error) {
     // The helper's own reason, such as launchctl's, so Settings and the API say why (#109).
     const { stderr, killed, code } = error as { stderr?: string; killed?: boolean; code?: unknown };
-    const reason = killed ? "setup took over 30 seconds" : String(stderr ?? "").trim().split("\n").at(-1)?.slice(0, 300).replace(/\.$/, "") || String(code ?? "unknown error");
+    const reason = killed ? `setup took over ${timeout / 1000} seconds` : String(stderr ?? "").trim().split("\n").at(-1)?.slice(0, 300).replace(/\.$/, "") || String(code ?? "unknown error");
     const repair = process.platform === "win32" ? windowsPreviewRepair(reason, folder(deps), `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ""}${userInfo().username}`) : null;
     throw new ApiError(503, "cloudroom_preview_setup", `Previews and ${COMPUTER_TITLE} access could not start: ${repair ?? `${reason}.`}`);
   }

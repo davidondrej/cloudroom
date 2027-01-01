@@ -1580,6 +1580,104 @@ it("This Mac's Codex bars read this computer's own login, never the saved accoun
   }
 });
 
+// A Local Codex turn on an added account can fail on a token OpenAI stopped accepting: a check reads the login that
+// turn used, and the Cloudroom service renews it on a 401 (#4704). Plan limits, other failures, restarts, Cloud
+// threads, and This Mac aren't checked. The thread is read once, as before.
+it("a failed Local Codex turn checks the added account it ran on", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  let executionTarget: "local" | "cloud" = "local",
+    inUse = true;
+  let reads = 0;
+  const codexAccounts = vi.fn(async (_input: { action: string }) => ({
+    signedIn: true,
+    accounts: [
+      {
+        id: "w",
+        name: null,
+        email: "w@example.com",
+        plan: "Go",
+        inUse,
+        error: null,
+        credits: null,
+        windows: [],
+      },
+    ],
+  }));
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          reads++;
+          return makeThreadResponse({
+            id: threadId,
+            providerId: "codex",
+            executionTarget,
+          });
+        },
+      },
+      cloudroom: { codexAccounts },
+      plugins: { callRpc: async () => null },
+    },
+  });
+  const fail = async (
+    category:
+      | "stream-disconnected"
+      | "rate-limit"
+      | "unauthorized"
+      | "context-window-exceeded",
+    interruptionReason: "host-daemon-restarted" | null = null,
+    httpStatusCode: number | null = null,
+  ) => {
+    codexAccounts.mockClear();
+    reads = 0;
+    await harness.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "t",
+        errorInfo: { category, providerCode: null, httpStatusCode },
+        interruptionReason,
+      }),
+    );
+    return codexAccounts.mock.calls.flatMap(([input]) =>
+      input.action === "check" ? [input] : [],
+    );
+  };
+  const turn = () =>
+    harness.resolveProviderEnv("codex", {
+      threadId: "t",
+      projectId: "p",
+      hostId: "h",
+    });
+  try {
+    await plugin(bb);
+    await harness.callRpc("accounts.list", { provider: "codex" });
+    await turn();
+    expect(await fail("stream-disconnected")).toEqual([
+      { action: "check", id: "w" },
+    ]);
+    expect(await fail("unauthorized")).toHaveLength(1);
+    expect(reads).toBe(1);
+    expect(await fail("rate-limit")).toHaveLength(0);
+    expect(await fail("context-window-exceeded")).toHaveLength(0);
+    expect(await fail("unauthorized", "host-daemon-restarted")).toHaveLength(0);
+    expect(await fail("stream-disconnected", null, 500)).toHaveLength(0);
+    executionTarget = "cloud";
+    expect(await fail("unauthorized")).toHaveLength(0);
+    executionTarget = "local";
+    // Switched to This Mac after the turn began: the turn's own login is checked, and the next turn's isn't.
+    inUse = false;
+    await harness.callRpc("accounts.list", { provider: "codex" });
+    expect(await fail("unauthorized")).toEqual([{ action: "check", id: "w" }]);
+    await turn();
+    expect(await fail("unauthorized")).toHaveLength(0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 // Reload waits for a new This Mac read, even within 5 minutes of the last (#4447). A failed read keeps the last bars
 // with their check time, so the page greys them once old.
 it("Codex Reload reads This Mac again and a failed read keeps its bars' check time", async () => {

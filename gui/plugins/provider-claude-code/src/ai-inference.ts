@@ -86,6 +86,8 @@ export function completeClaudeInference(
       ...withoutBridgeRuntimeEnv(process.env),
       ...input.env,
     });
+    env.DISABLE_TELEMETRY ??= "1";
+    env.DISABLE_ERROR_REPORTING ??= "1";
     delete env.CLAUDECODE;
     delete env.CLAUDE_AGENT_SDK_CLIENT_APP;
     // Without a folder it answers from the prompt alone: the user's own CLAUDE.md and memory could name an

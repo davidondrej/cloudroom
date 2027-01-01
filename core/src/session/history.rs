@@ -22,6 +22,7 @@ pub struct Api {
 #[derive(Debug)]
 pub enum ApiError {
     Status(u16, String),
+    ChildFilesNotSaved(String),
     /// HTTP 403 `sandbox_restricted`: a Default-environment loop sandbox lacks keys or Mac access and can ask to unlock.
     Restricted(String),
     Network(String),
@@ -33,6 +34,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status(status, message) => write!(f, "HTTP {status}: {message}"),
+            Self::ChildFilesNotSaved(message) => write!(f, "HTTP 409: {message}"),
             Self::Restricted(message) => write!(f, "HTTP 403: {message}"),
             Self::Network(message) => write!(f, "unreachable: {message}"),
             Self::Conflict => f.write_str("conflicting history record"),
@@ -142,6 +144,7 @@ impl Api {
             return Ok(response);
         }
         let status = response.status().as_u16();
+        let child = response.url().path().ends_with("/child");
         let body: Value = response.json().await.unwrap_or(Value::Null);
         let message = body["error"]
             .as_str()
@@ -149,6 +152,9 @@ impl Api {
             .to_owned();
         if status == 403 && body["code"].as_str() == Some("sandbox_restricted") {
             return Err(ApiError::Restricted(message));
+        }
+        if child && status == 409 && body["code"] == "automation_files_not_saved" {
+            return Err(ApiError::ChildFilesNotSaved(message));
         }
         Err(ApiError::Status(status, message))
     }

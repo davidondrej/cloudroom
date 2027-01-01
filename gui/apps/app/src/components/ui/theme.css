@@ -245,9 +245,10 @@
 
   /* The shared active-context surface is translucent so it can tint tabs and
      other content surfaces. A sticky sidebar row needs an opaque sidebar layer
-     beneath that tint, or scrolled descendant text paints through the row. */
+     beneath that tint, or scrolled descendant text paints through the row.
+     The computer-use glow is opaque already. */
   [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-tier].bb-sidebar-selected-row {
+    :not(.bb-sidebar-computer-use-row)[data-sidebar-sticky-tier].bb-sidebar-selected-row {
     background-image:
       linear-gradient(var(--state-active), var(--state-active)),
       linear-gradient(var(--sidebar), var(--sidebar));
@@ -337,7 +338,6 @@
     --room-computer-use-accent: #0284c7;
     --room-computer-use-stop-1: 15%;
     --room-computer-use-stop-2: 6%;
-    --room-computer-use-selected: 24%;
     background-image: linear-gradient(
       90deg,
       color-mix(
@@ -360,7 +360,6 @@
     --room-computer-use-accent: #38bdf8;
     --room-computer-use-stop-1: 18%;
     --room-computer-use-stop-2: 7%;
-    --room-computer-use-selected: 32%;
   }
 
   .bb-sidebar-computer-use-row:is(:hover, :has([data-state="open"])) {
@@ -382,20 +381,15 @@
     );
   }
 
-  /* The open thread: its whole highlight is one even blue (David, 2026-12-24, design 2 of 4). Opaque, so a pinned
-     row never shows rows scrolling under it. */
-  .bb-sidebar-computer-use-row.bb-sidebar-selected-row,
-  [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-tier].bb-sidebar-computer-use-row.bb-sidebar-selected-row {
-    --room-computer-use-fill: color-mix(
-      in oklab,
-      var(--room-computer-use-accent) var(--room-computer-use-selected),
-      var(--sidebar)
-    );
-    background-image: linear-gradient(
-      var(--room-computer-use-fill),
-      var(--room-computer-use-fill)
-    );
+  /* The open thread: the same glow, about twice as strong (David, 2027-01-01, design 1 of 5). */
+  .bb-sidebar-computer-use-row.bb-sidebar-selected-row {
+    --room-computer-use-stop-1: 30%;
+    --room-computer-use-stop-2: 12%;
+  }
+
+  .dark .bb-sidebar-computer-use-row.bb-sidebar-selected-row {
+    --room-computer-use-stop-1: 38%;
+    --room-computer-use-stop-2: 15%;
   }
 
   .bb-sidebar-computer-use-laptop {
@@ -1326,8 +1320,8 @@
    * Per-harness "Working..." icon and Cloudroom's grid, taking turns in one
    * box. A strip of 28px frames, shown at 14px, slides through once (40% of the
    * cycle). Then nine pieces of its first frame shrink onto the nine cubes, the
-   * lime wave crosses twice, and the pieces grow back into the icon. All of it
-   * moves on the GPU. Still (reduced motion), it is the icon's first frame.
+   * wave crosses twice, and the pieces grow back into the icon. All of it moves
+   * on the GPU. Still (reduced motion), it is the icon's first frame.
    */
   .harness-fusion {
     position: relative;
@@ -1336,6 +1330,21 @@
     width: 14px;
     height: 14px;
     --fusion-duration: calc(var(--spinner-duration) * 2.5);
+    /* Light brand colors fade on the light canvas; darken them there. */
+    --logo-color: color-mix(in oklab, var(--spinner-color), black 30%);
+  }
+
+  /* A full-color logo stays as it is, and our own lime already has a light-mode shade. */
+  .dark .harness-fusion,
+  .harness-fusion[data-mode="color"],
+  .harness-fusion[data-color="primary"] {
+    --logo-color: var(--spinner-color);
+  }
+
+  /* The cubes take the logo's color instead of lime. */
+  .harness-fusion[data-cubes="logo"] .working-grid i::before,
+  .harness-fusion[data-cubes="logo"] .working-grid i::after {
+    background: var(--logo-color);
   }
 
   .harness-fusion .working-grid {
@@ -1371,17 +1380,12 @@
       calc(14px * var(--spinner-frames)) 14px no-repeat;
   }
 
-  /* Light brand colors fade on the light canvas; darken them there. */
-  .harness-spinner[data-mode="mask"] > * {
-    background: color-mix(in oklab, var(--spinner-color), black 30%);
+  [data-mode="mask"] > .harness-spinner > * {
+    background: var(--logo-color);
     mask: var(--strip);
   }
 
-  .dark .harness-spinner[data-mode="mask"] > * {
-    background: var(--spinner-color);
-  }
-
-  .harness-spinner[data-mode="color"] > * {
+  [data-mode="color"] > .harness-spinner > * {
     background: var(--strip);
   }
 

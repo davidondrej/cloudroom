@@ -54,6 +54,8 @@ const EMPTY_FRESH_MS = 60_000;
 const VALIDATION_MIN_AGE_MS = 60_000;
 const FAILURE_TTL_MS = 30_000;
 const PREWARM_MIN_AGE_MS = 4 * 60 * 60_000;
+/** Above the host's own 90 s, so its error arrives instead of a bare timeout. */
+const HERMES_LIST_TIMEOUT_MS = 100_000;
 const WORKSPACE_ROW_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
 type ProviderModelCatalogFailureCode = Exclude<
@@ -69,6 +71,9 @@ export type ProviderModelCatalogAccess =
       kind: "validation";
       requiredModel: string | null;
       failOnUnverifiedRefresh?: boolean;
+      /** A thread of this agent works in the folder, or a switch to it passed its access check: a per-folder list
+       *  may start the agent there. Without it, see execution-options' `wouldRunFolderCode`. */
+      agentRunsHere?: boolean;
     };
 
 type ProviderModelCatalogReadResult =
@@ -113,6 +118,11 @@ export interface ProviderModelCatalogStore {
       fresh?: boolean;
     },
   ): Promise<void>;
+  /** The folder's list if a listing there is current, else null. It never starts one (execution-options' `wouldRunFolderCode`). */
+  storedList(
+    deps: WorkSessionDeps,
+    args: { hostId: string; provider: ProviderInfo; cwd: string },
+  ): Promise<ProviderModelCatalogReadResult | null>;
   /** Models this host last listed, even under an older fingerprint (#1399). */
   lastListedModels(
     deps: WorkSessionDeps,
@@ -1083,7 +1093,10 @@ export function createProviderModelCatalogStore(options: {
     entry.listedAt = refresh.startedAt;
     refresh.promise = callHostOnlineRpc(deps, {
       hostId,
-      timeoutMs: COMMAND_TIMEOUT_MS,
+      timeoutMs:
+        providerId === "acp-hermes-agent"
+          ? HERMES_LIST_TIMEOUT_MS
+          : COMMAND_TIMEOUT_MS,
       command: {
         type: "provider.list_models",
         providerId,
@@ -1330,6 +1343,22 @@ export function createProviderModelCatalogStore(options: {
       ) {
         schedulePush(deps, args.hostId);
       }
+    },
+
+    async storedList(deps, args) {
+      const bridgeLaunch = resolveBridgeLaunchForProviderId(deps, args.provider.id);
+      if (bridgeLaunch === null) return null;
+      const read = ++loginRead;
+      const login = await catalogLogin(deps, args.hostId, args.provider.id);
+      const entry = loadEntryForLogin(deps, catalogKey(args), login, read);
+      if (!entry) return null;
+      noteCliFile(deps, entry);
+      if (entry.relist || entry.refresh?.relist) return null;
+      const { servable } = currentState(entry, catalogFingerprint(args.provider.id, bridgeLaunch));
+      // A list marked stale (Restart, a refusal in another folder, a new login) waits for the folder's next listing.
+      return servable !== null && servable.fetchedAt > 0
+        ? { kind: "catalog", ...withoutRefused(servable, entry.refused) }
+        : null;
     },
 
     lastListedModels(deps, args) {

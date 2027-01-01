@@ -1914,7 +1914,11 @@ export async function detectLocalInference(options?: {
     : llama8080.running
       ? llama8080.baseUrl
       : `http://127.0.0.1:${LLAMACPP_PORT}/v1`;
-  const llamaModels = [...llamaManaged.models];
+  // Both live and saved router lists can name each shard separately, with or without .gguf.
+  const llamaModels = llamaManaged.models.filter(({ id }) => {
+    const shard = id.match(/-(\d{5})-of-\d{5}(?:\.gguf)?$/iu);
+    return !shard || shard[1] === "00001";
+  });
   const seenLlama = new Set(llamaModels.map((m) => m.id));
   for (const m of llama8080.models) {
     if (!seenLlama.has(m.id)) llamaModels.push(m);

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { getThread, cloudroomThreads, createThread, setPluginKvValue, threads } from "@cloudroom/db";
+import { getThread, cloudroomCommands, cloudroomThreads, createThread, setPluginKvValue, threads } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, threadScope, turnScope } from "@cloudroom/domain";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { appRequestId } from "../../src/services/cloudroom/cloud-threads.js";
@@ -649,6 +649,199 @@ it("a Cloud parent steers, reads, stops and hears from a thread under it only wh
       await drains.delivering;
       expect([saved(top.id).length, saved(boss.id).length, await queue()]).toEqual([5, 4, {}]);
     } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("a Local parent never hears from, nor gets the edits of, a Cloud subagent a teammate may steer, and hears from any other as before (#5871)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals & { childTurnEnded: unknown; childTold: unknown; rt: { state(id: string): object }; stream: { handleStreamRecord(...args: unknown[]): Promise<unknown> }; children: { edits(...args: unknown[]): unknown; reports: { deliver(tries?: number): Promise<void> } }; sandboxes: { remember(view: object): void; account(): Promise<unknown>; markLocal(thread: string, session: string, account: string): Promise<boolean>; recheckReach(): void } };
+    const full = { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true }, asked: string[] = [];
+    let busy = 0, onAsk: (() => void) | undefined, switched = false;
+    service.sandboxes.call = async (body) => {
+      if (body.action === "local") return { saved: true };
+      asked.push(body.thread!);
+      if (busy && busy--) throw new CloudroomError("Cloudroom is busy.", 503);
+      onAsk?.();
+      onAsk = undefined;
+      // Another account's website has no row for any of these sandboxes.
+      if (switched) return { ...full, found: false };
+      return body.thread === marked.id || body.thread === copier.id ? { ...full, allow_mac: false, mac_jobs: false, guest: true } : full;
+    };
+    (service.rt as unknown as { client: unknown }).client = async () => ({ listSessions: async () => ({ sessions: [] }) });
+    const ended = vi.fn(), told = vi.fn(async (..._args: unknown[]) => ({})), edits = vi.spyOn(service.children, "edits");
+    Object.assign(service, { childTurnEnded: ended, childTold: told });
+    const me = await service.rt.me(), { host } = seedHostSession(harness.deps), { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const lead = seedThread(harness.deps, { projectId: project.id });
+    const cloud = (codeFrom?: string) => {
+      const thread = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: lead.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: `cr_${thread.id}`, nativeId: "native", startRequestId: `start_${thread.id}`, model: "test-model", reasoning: "medium" }).run();
+      if (codeFrom) harness.db.insert(cloudroomCommands).values({ id: `first_${thread.id}`, threadId: thread.id, command: "prompt", input: JSON.stringify({ text: "Start", code_from: codeFrom }), state: "completed", createdAt: 1 }).run();
+      return thread;
+    };
+    // `marked` and `copier` (started from the parent's folder) have the mark; `plain`'s website says nothing, as an older one.
+    const marked = cloud(), copier = cloud(lead.id), plain = cloud();
+    let sequence = 0;
+    const record = (thread: string, kind: string, data: object) => service.stream.handleStreamRecord(binding(harness.db, thread), null, { sequence: ++sequence, timestamp_ms: Date.now(), session_id: `cr_${thread}`, kind, data }, new AbortController().signal, false, false, null, 0, 0, () => Object.assign(service.rt.state(thread), { actFrom: 0 }), () => {});
+    const end = async (...ids: string[]) => { for (const id of ids) await record(id, "receipt", { request_id: appRequestId(me, `turn-${++sequence}`), command: "prompt", state: "completed" }); await (service.children.reports as unknown as { delivering?: Promise<void> }).delivering; };
+    const heard = () => [marked, copier, plain].map(({ id }) => ended.mock.calls.filter(([child]) => (child as { id: string }).id === id).length);
+    try {
+      // Each awake view says so, at no extra call; a move to Local here asks each sandbox again once.
+      for (const { id } of [marked, plain]) service.sandboxes.remember({ thread: id, state: "awake", generation: 1, issue: null, origin: "https://core.example", token: `tok_${id}`, reach: { ...full, ...(id === marked.id ? { guest: true } : {}) } });
+      await end(marked.id, plain.id);
+      expect([heard(), asked]).toEqual([[0, 0, 1], []]);
+      vi.spyOn(service.sandboxes, "account").mockResolvedValueOnce({ userId: "acct" });
+      await service.sandboxes.markLocal(lead.id, "cr_lead", "acct");
+      await end(marked.id, plain.id);
+      expect([heard(), asked]).toEqual([[0, 0, 2], [marked.id, plain.id]]);
+      // Its edits never go to the parent's folder, nor its tells. One the website couldn't confirm at first is asked again.
+      await end(copier.id);
+      service.sandboxes.recheckReach();
+      busy = 3;
+      for (const { id } of [plain, marked]) await record(id, "parent_tell", { text: `from ${id}`, queue: true });
+      await vi.waitFor(() => expect((service.children as unknown as { telling: Map<string, unknown> }).telling.size).toBe(0), { timeout: 5_000 });
+      expect([told.mock.calls.map((call) => call[1]), heard(), edits.mock.calls.filter(([id]) => id !== plain.id)]).toEqual([[plain.id], [0, 0, 2], []]);
+      // Held while the parent moves, or kept while the website can't answer, its report is checked as it goes.
+      localTeleports.set(lead.id, "uploading" as never);
+      const moving = end(marked.id, plain.id);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      localTeleports.delete(lead.id);
+      await moving;
+      service.sandboxes.recheckReach();
+      busy = 6;
+      await end(marked.id, plain.id);
+      expect(heard()).toEqual([0, 0, 3]);
+      await service.children.reports.deliver(1);
+      expect(heard()).toEqual([0, 0, 4]);
+      // A tell asked about as its parent starts moving is asked again once it lands, not lost, even if the computer
+      // sleeps for 11 minutes meanwhile.
+      const telling = (service.children as unknown as { telling: Map<string, Promise<void>> }).telling;
+      service.sandboxes.recheckReach();
+      onAsk = () => { localTeleports.set(lead.id, "uploading" as never); setTimeout(() => vi.spyOn(Date, "now").mockReturnValue(Date.now() + 660_000), 300); setTimeout(() => localTeleports.delete(lead.id), 2_500); };
+      await record(plain.id, "parent_tell", { text: "while it moves", queue: true });
+      await telling.get(lead.id);
+      vi.mocked(Date.now).mockRestore();
+      expect(told.mock.calls.map((call) => call[1])).toEqual([plain.id, plain.id]);
+      // Kept, or waiting, while the website can't answer, then signed in to another account: a marked child's report and
+      // tell stay unsent. One without a row under its own account still reports.
+      let account = "acct_before";
+      Object.assign(service.rt, { savedConnection: async () => ({ account: { id: account } }) });
+      harness.db.update(cloudroomThreads).set({ accountId: account }).where(eq(cloudroomThreads.threadId, marked.id)).run();
+      service.sandboxes.recheckReach();
+      busy = 6;
+      await end(marked.id);
+      await record(marked.id, "parent_tell", { text: "after a switch", queue: true });
+      [account, switched] = ["acct_after", true];
+      await service.children.reports.deliver(1);
+      await end(plain.id);
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      expect([heard(), told.mock.calls.length, telling.size]).toEqual([[0, 0, 5], 2, 1]);
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("never skips the teammate mark when a Local parent finishes moving mid-check or an in-flight reach lookup predates recheckReach (#5871)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals & { childTurnEnded: unknown; rt: { state(id: string): object }; stream: { handleStreamRecord(...args: unknown[]): Promise<unknown> }; children: { reports: { hold(child: string, status: string, turn: string): Promise<void>; deliver(tries?: number): Promise<void> } }; sandboxes: { remember(view: object): void; recheckReach(): void; sandboxReach(thread: string, fresh?: boolean, mac?: boolean): Promise<{ guest?: boolean } | undefined> } };
+    const full = { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true };
+    let resolveStarted!: () => void, releaseFirst!: () => void;
+    const startedFirst = new Promise<void>((resolve) => { resolveStarted = resolve; });
+    const firstAnswer = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let calls = 0;
+    service.sandboxes.call = async () => {
+      calls++;
+      if (calls === 1) {
+        resolveStarted();
+        await firstAnswer;
+        return full;
+      }
+      return { ...full, allow_mac: false, mac_jobs: false, guest: true };
+    };
+    const ended = vi.fn();
+    Object.assign(service, { childTurnEnded: ended });
+    const me = await service.rt.me(), { host } = seedHostSession(harness.deps), { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const lead = seedThread(harness.deps, { projectId: project.id });
+    const marked = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: lead.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: marked.id, coreUrl: `sandbox:${marked.id}`, sessionId: `cr_${marked.id}`, nativeId: "native", startRequestId: `start_${marked.id}`, model: "test-model", reasoning: "medium" }).run();
+    service.sandboxes.remember({ thread: marked.id, state: "awake", generation: 1, issue: null, origin: "https://core.example", token: `tok_${marked.id}` });
+    try {
+      // An in-flight secrets lookup predating recheckReach must not poison confirmedReach with stale unmarked reach.
+      const stale = service.sandboxes.sandboxReach(marked.id, false, false);
+      await startedFirst;
+      service.sandboxes.recheckReach();
+      const fresh = service.sandboxes.sandboxReach(marked.id, false, false);
+      releaseFirst();
+      expect([(await stale)?.guest, (await fresh)?.guest]).toEqual([undefined, true]);
+      expect((await service.sandboxes.sandboxReach(marked.id, false, false))?.guest).toBe(true);
+
+      // A Teleport finishing on the microtask right as handleStreamRecord or sendReport runs must still check guestMark.
+      localTeleports.set(lead.id, "uploading" as never);
+      queueMicrotask(() => localTeleports.delete(lead.id));
+      await service.stream.handleStreamRecord(binding(harness.db, marked.id), null, { sequence: 1, timestamp_ms: Date.now(), session_id: `cr_${marked.id}`, kind: "receipt", data: { request_id: appRequestId(me, "turn-1"), command: "prompt", state: "completed" } }, new AbortController().signal, false, false, null, 0, 0, () => Object.assign(service.rt.state(marked.id), { actFrom: 0 }), () => {});
+      await (service.children.reports as unknown as { delivering?: Promise<void> }).delivering;
+      expect(ended).not.toHaveBeenCalled();
+
+      await service.children.reports.hold(marked.id, "completed", appRequestId(me, "turn-2"));
+      localTeleports.set(lead.id, "uploading" as never);
+      queueMicrotask(() => localTeleports.delete(lead.id));
+      await service.children.reports.deliver();
+      expect(ended).not.toHaveBeenCalled();
+
+      // Delayed wake and lookup responses that started before recheckReach/invalidateReach must not overwrite reach.
+      const wakeStarted = new Promise<void>((resolve) => { resolveStarted = resolve; });
+      let releaseWake!: () => void;
+      const wakeAnswer = new Promise<void>((resolve) => { releaseWake = resolve; });
+      let resolveLookupStarted!: () => void, releaseLookup!: () => void;
+      const lookupStarted = new Promise<void>((resolve) => { resolveLookupStarted = resolve; });
+      const lookupAnswer = new Promise<void>((resolve) => { releaseLookup = resolve; });
+      const staleView = { thread: marked.id, state: "awake", generation: 1, issue: null, origin: "https://core.example", token: `tok_${marked.id}`, reach: { keys: null, environment: null, allow_mac: true, mac_jobs: true, unlockable: true } };
+      let secretsAsked = 0;
+      service.sandboxes.call = async (body) => {
+        if (body.action === "wake") {
+          resolveStarted();
+          await wakeAnswer;
+          return staleView;
+        }
+        if (body.action === "lookup") {
+          resolveLookupStarted();
+          await lookupAnswer;
+          return staleView;
+        }
+        secretsAsked++;
+        return { ...full, allow_mac: false, mac_jobs: false, guest: true };
+      };
+      const sandboxes = service.sandboxes as unknown as {
+        connection(thread: string, project: { id: string; name: string }, wake: boolean): Promise<unknown>;
+        drop(thread: string): void;
+        onVps(thread: string): boolean;
+        vpsConnected: boolean;
+        invalidateReach(thread: string): void;
+      };
+      // 1) Delayed wake completing after recheckReach must not seed stale unmarked reach.
+      sandboxes.drop(marked.id);
+      const waking = sandboxes.connection(marked.id, { id: project.id, name: project.name }, true);
+      await wakeStarted;
+      service.sandboxes.recheckReach();
+      releaseWake();
+      await waking;
+      await service.stream.handleStreamRecord(binding(harness.db, marked.id), null, { sequence: 2, timestamp_ms: Date.now(), session_id: `cr_${marked.id}`, kind: "receipt", data: { request_id: appRequestId(me, "turn-3"), command: "prompt", state: "completed" } }, new AbortController().signal, false, false, null, 0, 0, () => Object.assign(service.rt.state(marked.id), { actFrom: 0 }), () => {});
+      expect(secretsAsked).toBe(1);
+      expect(ended).not.toHaveBeenCalled();
+
+      // 2) Delayed lookup (onVps) completing after invalidateReach must not overwrite confirmed guest reach.
+      sandboxes.vpsConnected = true;
+      (sandboxes as unknown as { placed: Map<string, boolean> }).placed.delete(marked.id);
+      sandboxes.onVps(marked.id);
+      await lookupStarted;
+      sandboxes.invalidateReach(marked.id);
+      releaseLookup();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await service.stream.handleStreamRecord(binding(harness.db, marked.id), null, { sequence: 3, timestamp_ms: Date.now(), session_id: `cr_${marked.id}`, kind: "receipt", data: { request_id: appRequestId(me, "turn-4"), command: "prompt", state: "completed" } }, new AbortController().signal, false, false, null, 0, 0, () => Object.assign(service.rt.state(marked.id), { actFrom: 0 }), () => {});
+      expect(secretsAsked).toBe(2);
+      expect(ended).not.toHaveBeenCalled();
+    } finally {
+      localTeleports.delete(lead.id);
+      service.stop();
+    }
   });
 }, 30_000);
 

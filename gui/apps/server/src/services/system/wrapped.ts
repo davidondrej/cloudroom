@@ -3,6 +3,8 @@ import { GIT_NO_FETCH_ENV, runGit } from "@cloudroom/host-workspace";
 import { sql } from "drizzle-orm";
 import type { AppDeps } from "../../types.js";
 import { cloudroom } from "../cloudroom/commands.js";
+import { githubAccount } from "../cloudroom/github-login.js";
+import { macGithubAccount } from "../cloudroom/sandboxes.js";
 import { timeInApp } from "../cloudroom/time-in-app.js";
 import { readSkillUseRows, skillNameFromUse } from "./skill-usage.js";
 import { models, prompts, readPrompts, tokenTotalsDetailed, type Range } from "./usage-analytics.js";
@@ -12,7 +14,7 @@ import { models, prompts, readPrompts, tokenTotalsDetailed, type Range } from ".
 // the website, which gets the period and nothing else.
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const RANK_WAIT_MS = 4000;
+const WEBSITE_WAIT_MS = 4000;
 const GIT_TIMEOUT_MS = 1500;
 const MAX_GIT_REPOS = 40;
 const MONTH_LABELS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"] as const;
@@ -81,7 +83,7 @@ async function rank(deps: AppDeps, period: string): Promise<number | null> {
   if (!ranks.has(key)) {
     const top = await Promise.race([
       cloudroom(deps).sandboxes.wrappedTop(period).catch(() => undefined),
-      new Promise<undefined>((resolve) => setTimeout(resolve, RANK_WAIT_MS)),
+      new Promise<undefined>((resolve) => setTimeout(resolve, WEBSITE_WAIT_MS)),
     ]);
     if (top === undefined) return null;
     ranks.set(key, top);
@@ -109,6 +111,26 @@ async function gitOutput(args: string[], cwd: string): Promise<string | null> {
   }
 }
 
+const userEmail = async (cwd: string) => (await gitOutput(["config", "--get", "user.email"], cwd))?.trim() || null;
+
+/**
+ * `git log --author` texts for the user's own commits: this computer's email, and the private addresses GitHub gives
+ * their accounts. Cloud agents commit with those (web/lib/sandbox-secrets.ts).
+ */
+async function readMyAuthors(deps: AppDeps): Promise<string[]> {
+  const [email, local, cloud] = await Promise.all([
+    userEmail(process.cwd()),
+    macGithubAccount(),
+    Promise.race([githubAccount(deps), new Promise<null>((resolve) => setTimeout(resolve, WEBSITE_WAIT_MS, null))]),
+  ]);
+  const logins = new Set([local?.login, cloud?.login].flatMap((login) => login ? [login.toLowerCase()] : []));
+  return [
+    ...(email ? [`<${email}>`] : []),
+    // `<id>+<login>@`, or `<login>@` on accounts from before July 2017.
+    ...[...logins].flatMap((login) => [`+${login}@users.noreply.github.com>`, `<${login}@users.noreply.github.com>`]),
+  ];
+}
+
 /** Counts local git commits authored by this user across Cloudroom projects, bucketed by local month (0–11). */
 async function readYearlyGitCommits(deps: AppDeps, year: number, range: Range, end: number): Promise<number[]> {
   const counts = new Array<number>(12).fill(0);
@@ -119,8 +141,7 @@ async function readYearlyGitCommits(deps: AppDeps, year: number, range: Range, e
   `);
   if (paths.length === 0) return counts;
 
-  // Read where the server runs, as before: the user's own email.
-  const email = (await gitOutput(["config", "--get", "user.email"], process.cwd()))?.trim() || null;
+  const mine = await readMyAuthors(deps);
   const sinceSec = Math.floor(range.start / 1000);
   const untilSec = Math.floor((end - 1) / 1000);
   const seenRepos = new Set<string>();
@@ -131,27 +152,36 @@ async function readYearlyGitCommits(deps: AppDeps, year: number, range: Range, e
     if (!root || seenRepos.has(root)) continue;
     seenRepos.add(root);
 
+    // A project can set its own email, like a work address.
+    const email = await userEmail(root);
+    const authors = [...new Set([...mine, ...(email ? [`<${email}>`] : [])])];
+    // Without a known author, Git would list everyone's commits.
+    if (authors.length === 0) continue;
+
     const args = [
       "log",
       "--all",
       "--no-merges",
       `--since=@${sinceSec}`,
       `--until=@${untilSec}`,
-      ...(email ? [`--author=${email}`] : []),
-      "--format=%H %ct",
+      "--fixed-strings",
+      "--regexp-ignore-case",
+      ...authors.map((author) => `--author=${author}`),
+      "--format=%ct %at %ae %s",
     ];
     const out = await gitOutput(args, root);
     if (!out) continue;
     for (const line of out.split("\n")) {
       const space = line.indexOf(" ");
       if (space <= 0) continue;
-      const sha = line.slice(0, space);
-      if (seenCommits.has(sha)) continue;
-      const sec = Number(line.slice(space + 1));
+      // A rebase or cherry-pick makes a new commit but keeps its author, author time, and title: count it once.
+      const commit = line.slice(space + 1);
+      if (seenCommits.has(commit)) continue;
+      const sec = Number(line.slice(0, space));
       if (!Number.isFinite(sec)) continue;
       const ms = sec * 1000;
       if (ms < range.start || ms >= end) continue;
-      seenCommits.add(sha);
+      seenCommits.add(commit);
       const local = new Date(ms + range.offset);
       if (local.getUTCFullYear() === year) {
         counts[local.getUTCMonth()]! += 1;

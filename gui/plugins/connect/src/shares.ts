@@ -103,12 +103,14 @@ function nameOffers(names: string[], ours: Set<string>): string[] {
     .slice(0, MAX_SHARE_NAMES);
 }
 
+/** `localhost`, not 127.0.0.1: Next.js's dev server takes its live connection only from that name, and its page is dead
+ *  without it. */
 export function shareLoopbackOrigin(port: number): string {
-  return `http://127.0.0.1:${port}`;
+  return `http://localhost:${port}`;
 }
 
 export function shareLoopbackHost(port: number): string {
-  return `127.0.0.1:${port}`;
+  return `localhost:${port}`;
 }
 
 export function serverOwnPort(loopbackBaseUrl: string): number {

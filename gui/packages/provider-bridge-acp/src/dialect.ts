@@ -6,6 +6,7 @@ import {
   ANTIGRAVITY_EXECUTOR_ERROR_PREFIX,
   ANTIGRAVITY_VERIFY_NOTICE,
   antigravityExecutorError,
+  antigravityManualPromptError,
   antigravityVerifyError,
   moveAntigravitySession,
   prepareAntigravityLaunch,
@@ -18,6 +19,7 @@ import {
 import {
   ANTIGRAVITY_ACP_MAINTENANCE,
   CURSOR_ACP_MAINTENANCE,
+  GROK_ACP_MAINTENANCE,
   type AcpMaintenanceDialect,
 } from "./bridge/provider-maintenance.js";
 import { OPENCLAW_ACP_DIALECT } from "./openclaw.js";
@@ -70,12 +72,12 @@ export interface AcpDialect {
     command: string,
     env: Record<string, string | undefined>,
   ): Promise<void>;
-  // Runs before a saved session restores in `cwd`, the thread's folder now, which may not be where it last ran.
+  // Prepare the saved folder and return any reason Manual must refuse prompts if the restore succeeds.
   prepareRestore?(
     sessionId: string,
     cwd: string,
     env: Record<string, string | undefined>,
-  ): void;
+  ): string | undefined;
   openSession?(opening: AcpSessionOpening): Promise<string>;
   sessionMcpServers?: false;
   hidesModel?(id: string): boolean;
@@ -94,6 +96,8 @@ export interface AcpDialect {
   defaultModelName?(stdout: string): string | undefined;
   // What the picker says when listing its models runs out of time, e.g. how to keep its daemon running.
   modelListTimeoutError?: string;
+  // How long listing its models may take, when it starts slower than most.
+  modelListBudgetMs?: number;
   emptyTurnError?: string;
   toolIdentity?(event: AcpToolCallUpdateEvent): AcpToolIdentity | undefined;
   classifyToolCall?(
@@ -105,6 +109,11 @@ export interface AcpDialect {
     method: string,
     params: unknown,
   ): AcpClientRequestOutcome | undefined;
+  // Reads the agent's own request to approve its plan. The answer is `{ outcome: "approved" | "cancelled" }`.
+  planRequest?(
+    method: string,
+    params: unknown,
+  ): { toolCallId: string; plan: string } | undefined;
   isNotice?(text: string): boolean;
   // Exact agent messages that mean the turn failed, mapped to a clearer error.
   errorMessages?: Readonly<Record<string, string>>;
@@ -136,6 +145,8 @@ export interface AcpDialect {
   systemPromptLimit?: number;
   // Instructions the agent needs about the thread's folder, sent with the first prompt.
   workspaceInstructions?(cwd: string): string;
+  // Why no prompt may reach it outside Full access: it would first run the folder's own code, with no approval card.
+  manualPromptError?(cwd: string): string | undefined;
   // Each message chunk repeats the whole message so far.
   cumulativeText?: boolean;
   // Cancelling leaves the agent unable to take the next prompt, so a steer waits for the turn to end.
@@ -156,6 +167,8 @@ export interface AcpDialect {
   commandTitleInCodeTicks?: true;
   // Part of its restore error when it can't reach its servers: the session is intact, so never start fresh.
   unreachableError?: string;
+  // What to say when a saved chat can't open now but is intact, so it never starts fresh.
+  restoreError?(message: string): string | undefined;
   maintenance?: AcpMaintenanceDialect;
   contextEstimate?: AcpContextEstimateTuning;
   readContextUsage?(args: {
@@ -265,10 +278,37 @@ function grokClassifyToolCall(
   };
 }
 
+const grokPlanSchema = z.object({
+  toolCallId: z.string().min(1),
+  planContent: z.string().nullish(),
+});
+
+/** Unanswered, the plan never reaches the user (#547). Its text starts with settings between `---` lines. */
+function grokPlanRequest(method: string, params: unknown) {
+  if (method !== "_x.ai/exit_plan_mode") return undefined;
+  const { data } = grokPlanSchema.safeParse(params);
+  return (
+    data && {
+      toolCallId: data.toolCallId,
+      plan:
+        data.planContent?.replace(/^---\n[^]*?\n---\s*/u, "").trim() ||
+        "Grok sent no plan text.",
+    }
+  );
+}
+
 export const GROK_ACP_DIALECT: AcpDialect = {
   id: "grok",
   toolIdentity: grokToolIdentity,
   classifyToolCall: grokClassifyToolCall,
+  planRequest: grokPlanRequest,
+  switchesModelInPlace: true,
+  restoreError: (message) =>
+    message.includes("held_by_other_process")
+      ? "This chat is open in another Grok window. Close it there, then send your message again."
+      : undefined,
+  deleteSessionArgs: (_launchArgs, id) => ["sessions", "delete", id],
+  maintenance: GROK_ACP_MAINTENANCE,
 };
 
 const CURSOR_TASK_TOOL = "task";
@@ -336,6 +376,11 @@ function cursorHandleClientRequest(
 
 export const CURSOR_ACP_DIALECT: AcpDialect = {
   id: "cursor",
+  // Grok Build 2.x can take over the `cursor-agent` command. It refuses Cursor's launch flags.
+  startError: (message) =>
+    message.includes("Usage: grok")
+      ? "Cursor's CLI on this machine is now Grok Build. Switch this thread to Grok Build to carry on, or reinstall Cursor's CLI in Settings → Agents."
+      : undefined,
   unreachableError: "Failed to initialize session services",
   commandTitleInCodeTicks: true,
   classifyToolCall: cursorClassifyToolCall,
@@ -679,6 +724,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
   prepareLaunch: prepareAntigravityLaunch,
   prepareRestore: moveAntigravitySession,
+  manualPromptError: antigravityManualPromptError,
   defaultReasoningLevel: "high",
   // agy 1.5.12 lists no models when its own model list failed to load, yet takes one a second later, effort included.
   unlistedModelConfigId: "model",
@@ -866,6 +912,8 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
   // `hermes acp` starts Hermes's gateway when it isn't running, and a gateway it started stops once idle (#3605).
   modelListTimeoutError:
     "Hermes's gateway may still be starting. Retry in a moment, or run `hermes gateway install` to keep it running.",
+  // A first start took 25 s on a fast machine. Below the runtime's 90 s and the server's 100 s, so the text above shows.
+  modelListBudgetMs: 80_000,
   isBusySession: (message) =>
     /Session is busy|Gateway draining:\s*update_paused/i.test(message),
   startError: hermesStartError,

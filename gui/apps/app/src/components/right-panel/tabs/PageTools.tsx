@@ -124,7 +124,7 @@ export function PageTools({
       timers.forEach(clearTimeout);
       stop();
     };
-  }, [canCheck, desktopBrowser, tabId, threadId]);
+  }, [canCheck, desktopBrowser, isPageShown, tabId, threadId]);
 
   /** A new drawing on the same view replaces its picture. An empty one takes it away. */
   async function putDrawing(view: string, picture: string | null) {

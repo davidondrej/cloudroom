@@ -9,7 +9,7 @@ import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { macClis } from "../../src/services/cloudroom/clis.js";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
-import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
+import { binding, command, projectCopyProgress, saveProjectCopyProgress, saveStatus } from "../../src/services/cloudroom/store.js";
 import { cloudroomSystemPrompt } from "../../src/services/threads/custom-instructions.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
 import { CloudChildren } from "../../src/services/cloudroom/children.js";
@@ -26,7 +26,7 @@ import {
 import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID, turnScope } from "@cloudroom/domain";
 import { seedEnvironment, seedEvent, seedHostSession, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
-import { cloudroomCommands, cloudroomThreads, createThread, getThread, setProjectGitRemoteUrlIfMissing, threads } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, createRemoteProject, createThread, getThread, setProjectGitRemoteUrlIfMissing, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 
 // The Cursor key check runs this computer's Cursor CLI, which rejects the tests' fake keys.
@@ -1013,6 +1013,8 @@ it("sends a new thread's first message before its project copy starts, so a slow
 // killed branch switch ends as failed. A failed check or status write holds the first message until a retry marks it,
 // and one that keeps failing fails the start. A Personal child's folder comes from its session.
 it.each([
+  ["existing checkout", "plain missing base"], ["existing checkout", "detached missing base"], ["fresh clone", "remote base"], ["fresh clone", "tag missing base"], ["existing checkout", "deleted missing base"],
+  ["fresh clone", "missing base"], ["existing checkout", "missing base"], ["existing checkout", "leftover missing base"], ["fresh clone", "no remote"], ["existing checkout", "remote base"],
   ["existing checkout", null], ["fresh clone", null], ["fresh clone", "room base"], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
   ["existing checkout", "checkout probe"], ["personal child", "checkout probe"], ["existing checkout", "status write"], ["existing checkout", "status write x3"],
   ["existing checkout", "agent branch"], ["existing checkout", "leftover branch"], ["existing checkout", "leftover tag"], ["child", null], ["child", "agent branch"], ["child", "leftover env"], ["fresh clone", "clone 504"], ["existing checkout", "branch dropped"], ["existing checkout", "workspace slow"], ["child", "workspace late"],
@@ -1025,8 +1027,13 @@ it.each([
   for (let i = 0; i < 20; i++) await writeFile(join(root, "seed", `file${i}.txt`), `${i}\n`);
   git(join(root, "seed"), "add", "-A"); git(join(root, "seed"), "commit", "-q", "-m", "Base");
   git(root, "clone", "-q", "--bare", "seed", origin);
-  if (kind !== "fresh clone") git(root, "clone", "-q", origin, folder);
-  const baseBranch = fault === "room base" ? "room/other-1234" : fault === "leftover tag" ? "origin/main" : undefined;
+  if (fault === "plain missing base") await writeFile(join(folder, "local.txt"), "local");
+  else if (kind !== "fresh clone") git(root, "clone", "-q", origin, folder);
+  if (fault === "detached missing base") git(folder, "checkout", "-q", "--detach");
+  const missingBase = fault?.endsWith("missing base") || fault === "no remote";
+  const baseBranch = missingBase ? "unpublished" : fault === "room base" ? "room/other-1234" : fault === "leftover tag" || fault === "remote base" ? "origin/main" : undefined;
+  if (fault === "tag missing base") git(origin, "tag", "unpublished");
+  if (fault === "deleted missing base") git(folder, "checkout", "-qb", "unpublished");
   if (fault === "room base") {
     git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Other thread");
     git(join(root, "seed"), "push", "-q", origin, `HEAD:refs/heads/${baseBranch}`);
@@ -1052,7 +1059,8 @@ it.each([
   const project = kind === "personal child" ? { id: PERSONAL_PROJECT_ID } : own;
   const parent = kind.endsWith("child") ? createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" }) : null;
   if (parent) harness.deps.db.insert(cloudroomThreads).values({ threadId: parent.id, coreUrl: `sandbox:${parent.id}`, sessionId: kind === "child" ? "cr_parent" : null, startRequestId: "parent", model: "test-model", reasoning: "medium" }).run();
-  setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, "https://github.com/example/project");
+  if (fault === "no remote") await writeFile(join(mac, "local.txt"), "local");
+  else setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, "https://github.com/example/project");
   const service = cloudroom(harness.deps);
   const marker = () => readFile(`${folder}.cloudroom-files`, "utf8").catch(() => null);
   const checkout = () => ({ branch: spawnSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd: folder, encoding: "utf8" }).stdout.trim(), status: spawnSync("git", ["status", "--porcelain"], { cwd: folder, encoding: "utf8" }).stdout.trim() });
@@ -1066,12 +1074,12 @@ it.each([
     // A child's code is uploaded raw, in pieces.
     if (req.url?.startsWith("/v1/vm/run/raw?")) {
       const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
-      const result = spawnSync("/bin/bash", ["-c", new URL(req.url, "http://core").searchParams.get("command")!], { input: Buffer.concat(chunks) });
+      const result = spawnSync("/bin/bash", ["-c", new URL(req.url, "http://core").searchParams.get("command")!], { cwd: root, input: Buffer.concat(chunks) });
       return json({ code: result.status, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex"), truncated: false });
     }
     // Branch setup's workspace read outlasts the client's own deadline once, shortened below (#2023).
     if (req.url === "/v1/sessions/cr_one/workspace" && fault?.startsWith("workspace") && await marker() === "copying" && faults-- > 0) await new Promise(resolve => setTimeout(resolve, 3_000));
-    if (req.url === "/v1/sessions/cr_one/workspace") return fault === "checkout probe" && faults-- > 0 ? json({ error: "busy" }, 500) : json({ path: folder, branch: null, head: checkout().branch ? "head" : null });
+    if (req.url === "/v1/sessions/cr_one/workspace") return fault === "checkout probe" && faults-- > 0 ? json({ error: "busy" }, 500) : json({ path: folder, branch: null, head: fault === "detached missing base" || checkout().branch ? "head" : null });
     const input = await body(req);
     if (req.url?.split("?")[0] === "/v1/vm/run") {
       // Core runs it in bash; the "GitHub" clone comes from a local repository. The thread's branch setup is slow.
@@ -1140,7 +1148,8 @@ it.each([
     }
     await waitFor(() => atFirstPrompt !== undefined, "first message");
     // The agent's first `room-cli files wait` must wait: with no status, a folder with files reads as nothing running.
-    expect(atFirstPrompt).toBe("copying");
+    if (fault === "plain missing base" || fault === "detached missing base") expect(atFirstPrompt).toMatch(/^(copying|failed: )/);
+    else expect(atFirstPrompt).toBe("copying");
     if (fault === "workspace late") {
       for (let i = 0; i < 400 && !(await marker())?.startsWith("failed"); i++) await new Promise(resolve => later(resolve, 25));
       // It fails at once, as main does, and nothing changes the branch or the marker after the deadline.
@@ -1149,6 +1158,10 @@ it.each([
       return;
     }
     await waitFor(() => atDone !== undefined, "ready or failed", 15_000);
+    if (missingBase) {
+      expect(atDone!.marker).toMatch(/^failed: .*base branch unpublished/);
+      return;
+    }
     if (fault === "index.lock" || fault === "terminated") expect(atDone).toMatchObject({ marker: expect.stringMatching(fault === "index.lock" ? /^failed: Cloudroom could not switch the folder to the thread's branch room\/.*, so it is still on main\. Git said: .*index\.lock/s : /^failed: .*Git said: exit code null$/), branch: "main" });
     // The child's parent has no folder, so its code (none) ends as failed, after the branch.
     // The agent's own branch keeps its commit; a child's code lands only on the thread's branch (#1377).
@@ -1161,6 +1174,12 @@ it.each([
       expect(git(folder, "rev-parse", `${baseBranch}@{upstream}`)).toBe(git(folder, "rev-parse", "HEAD"));
     }
     if (kind === "child" && !fault) expect(git(folder, "log", "-1", "--format=%s")).toBe("Parent work");
+    if (fault === "remote base") {
+      git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Newer");
+      git(join(root, "seed"), "push", "-q", origin, "main");
+      git(folder, "fetch", "-q");
+      expect(git(folder, "log", "-1", "--format=%s", "origin/main")).toBe("Newer");
+    }
     if (fault?.startsWith("leftover")) {
       // A refused switch renames the old branch, as main's child landing does; a refreshed one keeps it.
       expect({ old: git(folder, "branch", "--list", leftover), branch: checkout().branch, head: git(folder, "log", "-1", "--format=%s"), env: await readFile(join(folder, ".env"), "utf8").catch(() => null) }).toEqual(fault === "leftover env"
@@ -1243,6 +1262,116 @@ it("never switches the agent's own clone when a new thread's late `.env`-only co
   }
 }, 40_000);
 
+it.each([true, false])("clones the destination repo on a Cloud move (stale project label: %s, #6110)", async (stale) =>
+  withTestHarness(async ({ app, deps, db, hub }) => {
+    const from = createRemoteProject(db, hub, { name: "Old", gitRemoteUrl: "https://github.com/example/old" });
+    const to = createRemoteProject(db, hub, { name: "New", gitRemoteUrl: "https://github.com/example/new" });
+    const thread = createThread(db, hub, { projectId: from.id, providerId: "codex", executionTarget: "cloud", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const service = cloudroom(deps), listed = stale ? from : to;
+    const clones: string[] = [];
+    const core = createServer(async (req, res) => {
+      const input = await body(req);
+      res.writeHead(req.url === "/v1/sessions" ? 202 : 200, { "Content-Type": "application/json" });
+      const json = (value: unknown) => res.end(JSON.stringify(value));
+      if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/Old", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "codex", model: "test-model" }] });
+      if (req.url === "/v1/sessions/cr_old") return json({ session: { session_id: "cr_old", harness: "codex", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [], receipts: { start: { request_id: "old", command: "start", state: "completed", input: {}, workspace: { id: `bb_${from.id}`, path: "/code/Old" } } } } });
+      if (req.url === "/v1/sessions") return json({ session_id: "cr_new", receipt: { request_id: input.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false });
+      if (req.url === "/v1/sessions/cr_new/workspace") {
+        // Core publishes the new session before the app's project label reaches the website.
+        if (!clones.length) await service.sync.run();
+        return json({ path: "/code/New", head: null, branch: null });
+      }
+      if (req.url === `/v1/workspaces/bb_${to.id}`) return json({ id: `bb_${to.id}`, path: "/code/New" });
+      if (input.command?.includes("git clone")) clones.push(input.command);
+      json({ code: 0, stdout: "", stderr: "", truncated: false });
+    });
+    try {
+      const url = await listen(core);
+      vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url, token: "x".repeat(40) });
+      vi.spyOn(service.sandboxes, "account").mockResolvedValue({ website: url, userId: "test", token: "x".repeat(64) });
+      vi.spyOn(service.sandboxes, "followsThreads").mockResolvedValue(true);
+      vi.spyOn(service.sandboxes, "label").mockResolvedValue(true);
+      const now = new Date().toISOString();
+      const row = { thread: thread.id, session: "cr_new", project: listed.id, project_name: listed.name, repository: listed.gitRemoteUrl, title: null, state: "open" as const, sandbox: "awake", harness: "codex", model: "test-model", reasoning: "medium", parent: null, parent_state: null, loop: false, pinned_at: null, created_at: now, updated_at: now, woke_at: null };
+      vi.spyOn(service.sandboxes, "threads").mockResolvedValue({ threads: [row], next: now, more: false, recheck_ms: 60000, recheck_offline_ms: 60000 });
+      const moved = await app.request(`/api/v1/threads/${thread.id}/move`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: to.id }) });
+      expect(moved.status, await moved.clone().text()).toBe(200);
+      await waitFor(() => !copyRunning(thread.id), "project copy");
+      expect(clones).toEqual([expect.stringContaining(`'${to.gitRemoteUrl}' '/code/New.cloudroom-clone'`)]);
+    } finally { service.stop(); core.closeAllConnections(); core.close(); vi.restoreAllMocks(); }
+  }));
+
+it("keeps the moved project when sync runs while the project label is still in flight or lands mid-page (#6110)", () =>
+  withTestHarness(async ({ app, deps, db, hub }) => {
+    const from = createRemoteProject(db, hub, { name: "Old", gitRemoteUrl: "https://github.com/example/old" });
+    const to = createRemoteProject(db, hub, { name: "New", gitRemoteUrl: "https://github.com/example/new" });
+    const third = createRemoteProject(db, hub, { name: "Third", gitRemoteUrl: "https://github.com/example/third" });
+    const thread = createThread(db, hub, { projectId: from.id, providerId: "codex", executionTarget: "cloud", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const service = cloudroom(deps);
+    const clones: string[] = [];
+    let releaseLabel!: (value: boolean) => void;
+    let labelStarted!: () => void;
+    const labelInFlight = new Promise<void>((resolve) => { labelStarted = resolve; });
+    const labelGate = new Promise<boolean>((resolve) => { releaseLabel = resolve; });
+    let releasePage!: () => void;
+    let pageStarted!: () => void;
+    const pageInFlight = new Promise<void>((resolve) => { pageStarted = resolve; });
+    const pageGate = new Promise<void>((resolve) => { releasePage = resolve; });
+    const core = createServer(async (req, res) => {
+      const input = await body(req);
+      res.writeHead(req.url === "/v1/sessions" ? 202 : 200, { "Content-Type": "application/json" });
+      const json = (value: unknown) => res.end(JSON.stringify(value));
+      if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/Old", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "codex", model: "test-model" }] });
+      if (req.url === "/v1/sessions/cr_old") return json({ session: { session_id: "cr_old", harness: "codex", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [], receipts: { start: { request_id: "old", command: "start", state: "completed", input: {}, workspace: { id: `bb_${from.id}`, path: "/code/Old" } } } } });
+      if (req.url === "/v1/sessions") return json({ session_id: "cr_new", receipt: { request_id: input.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false });
+      if (req.url === "/v1/sessions/cr_new/workspace") {
+        // Sync runs once while the label is still in flight, then starts a second page that finishes after the label lands.
+        if (!clones.length) {
+          await labelInFlight;
+          await service.sync.run();
+        }
+        return json({ path: "/code/New", head: null, branch: null });
+      }
+      if (req.url === `/v1/workspaces/bb_${to.id}`) return json({ id: `bb_${to.id}`, path: "/code/New" });
+      if (input.command?.includes("git clone")) clones.push(input.command);
+      json({ code: 0, stdout: "", stderr: "", truncated: false });
+    });
+    try {
+      const url = await listen(core);
+      vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url, token: "x".repeat(40) });
+      vi.spyOn(service.sandboxes, "account").mockResolvedValue({ website: url, userId: "test", token: "x".repeat(64) });
+      vi.spyOn(service.sandboxes, "followsThreads").mockResolvedValue(true);
+      vi.spyOn(service.sandboxes, "label").mockImplementation(() => { labelStarted(); return labelGate; });
+      const now = new Date().toISOString();
+      const rowFor = (project: typeof from) => ({ thread: thread.id, session: "cr_new", project: project.id, project_name: project.name, repository: project.gitRemoteUrl, title: null, state: "open" as const, sandbox: "awake", harness: "codex", model: "test-model", reasoning: "medium", parent: null, parent_state: null, loop: false, pinned_at: null, created_at: now, updated_at: now, woke_at: null });
+      let calls = 0;
+      vi.spyOn(service.sandboxes, "threads").mockImplementation(async () => {
+        calls += 1;
+        if (calls === 2) { pageStarted(); await pageGate; }
+        return { threads: [rowFor(calls === 3 ? third : from)], next: now, more: false, recheck_ms: 60000, recheck_offline_ms: 60000 };
+      });
+      const moved = await app.request(`/api/v1/threads/${thread.id}/move`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: to.id }) });
+      expect(moved.status, await moved.clone().text()).toBe(200);
+      expect((await moved.json() as { thread: { projectId: string } }).thread.projectId).toBe(to.id);
+      expect(getThread(db, thread.id)?.projectId).toBe(to.id);
+      await waitFor(() => !copyRunning(thread.id), "project copy");
+      expect(clones).toEqual([expect.stringContaining(`'${to.gitRemoteUrl}' '/code/New.cloudroom-clone'`)]);
+      // Start a stale page before the label finishes, then finish the label before the page returns.
+      const midPageSync = service.sync.run();
+      await pageInFlight;
+      releaseLabel(true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      releasePage();
+      await midPageSync;
+      expect(getThread(db, thread.id)?.projectId).toBe(to.id);
+      // A subsequent sync after the label landed applies a later remote project move.
+      await service.sync.run();
+      expect(getThread(db, thread.id)?.projectId).toBe(third.id);
+    } finally { releaseLabel(true); releasePage(); service.stop(); core.closeAllConnections(); core.close(); vi.restoreAllMocks(); }
+  }));
+
 // A move into a folder getting only `.env` files: only a checkout there before the copy gets the branch (#1370).
 it.each([[null, [".env copy"]], ["head", [".env copy", "branch"]], ["fails", [".env copy"]]] as const)("sets a moved thread's branch only on a checkout there before its `.env`-only copy (#1370, head: %s)", async (head, expected) => {
   const mac = await mkdtemp(join(tmpdir(), "cloudroom-move-env-"));
@@ -1260,9 +1389,12 @@ it.each([[null, [".env copy"]], ["head", [".env copy", "branch"]], ["fails", [".
   vi.spyOn(service.lifecycle, "restartSession").mockResolvedValue(false);
   vi.spyOn(service.transfers, "copyInto").mockImplementation((_, job, done) => void order.push(`${job.clone ? "clone" : ".env"} copy${done ? ", then branch" : ""}`));
   vi.spyOn(service.transfers, "ensureBranch").mockImplementation(async () => (order.push("branch"), null));
+  // The old project's copy was still being planned, so its "Preparing files" notice goes.
+  saveProjectCopyProgress(harness.deps.db, thread.id, { phase: "uploading", completed: 0, total: 0, planning: true });
   try {
     await service.lifecycle.moveProject(thread, project.id, async () => () => {});
     expect(order).toEqual(expected);
+    expect(projectCopyProgress(harness.deps.db, thread.id)).toEqual({ phase: "complete", completed: 0, total: 0 });
   } finally {
     vi.restoreAllMocks();
     await harness.cleanup();
@@ -2637,6 +2769,51 @@ it("uploads selected skills even when tar defaults to an unavailable device (#49
   }
 });
 
+it("backs off repeated skills upload timeouts unless files change or a sync is forced (#6214)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-retry-"));
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  let puts = 0;
+  const upload = "https://example.test/config.tgz";
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url === "https://example.test/api/desktop/config") return Response.json({ url: upload });
+    if (url !== upload || init.method !== "PUT") return Response.json({});
+    puts++;
+    if (puts === 4) return new Response();
+    vi.setSystemTime(Date.now() + 120_000);
+    throw new DOMException("Upload timed out", "TimeoutError");
+  });
+  try {
+    await mkdir(join(home, ".agents/skills/demo"), { recursive: true });
+    const skill = join(home, ".agents/skills/demo/SKILL.md");
+    await writeFile(skill, "demo");
+    const sync = (force = false) => directory.copyMacConfig(() => true, force);
+    const minutes = (n: number) => vi.setSystemTime(Date.now() + n * 60_000);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    minutes(1);
+    await sync();
+    expect(puts).toBe(1);
+    minutes(1);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    minutes(2);
+    await sync();
+    expect(puts).toBe(2);
+    await writeFile(skill, "changed");
+    minutes(1);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    await sync(true);
+    expect(puts).toBe(4);
+  } finally {
+    directory.reset();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it("skips skills upload when another computer owns Cloud skills, stops retrying, exposes skillsOwnedBy, and transfers ownership cleanly on claim", async () => {
   const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-owner-"));
   const savedHome = process.env.HOME;
@@ -3118,6 +3295,25 @@ it("a spawn that lands on the account's own idle VPS skips a cached Cloud credit
     expect([await directory.startRefusal(), await directory.startRefusal("vps")]).toEqual([account, null]);
   } finally { directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it("blocks Cloud spawns only until the rolling thread cap resets (#6132)", async () => {
+  const reset = Date.parse("2026-12-31T21:27:00Z");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(reset - 60_000);
+  const versions = vi.spyOn(await import("../../src/services/cloudroom/harness-versions.js"), "macHarnessVersions").mockResolvedValue({});
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  const error = "You started 5 new Cloud threads in the last hour. The next one can start at Dec 31, 21:27 UTC.";
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) =>
+    JSON.parse(String(init.body)).action === "wake"
+      ? Response.json({ code: "cloud_thread_limit", error }, { status: 429 })
+      : Response.json({ sandboxes: true, plan: "free" }));
+  try {
+    await expect(directory.connection("thr_old", { id: "p", repository: null, folder: "/tmp" }, true)).rejects.toThrow(error);
+    clock.mockReturnValue(reset - 1);
+    expect(await directory.startRefusal("cloud")).toBe(error);
+    clock.mockReturnValue(reset);
+    expect(await directory.startRefusal("cloud")).toBeNull();
+  } finally { directory.reset(); clock.mockRestore(); versions.mockRestore(); vi.unstubAllGlobals(); }
+});
 
 it("caps new starts at a minute offline and keeps the deadline when an early retry finds a busy lock", async () => {
   const versions = vi.spyOn(await import("../../src/services/cloudroom/harness-versions.js"), "macHarnessVersions").mockResolvedValue({});

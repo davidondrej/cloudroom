@@ -42,6 +42,7 @@ import {
   ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER,
   prepareCloudInstructionInput,
   resolveCustomInstructions,
+  SLASH_COMMAND,
 } from "../threads/custom-instructions.js";
 import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../threads/deferred-first-turn-context.js";
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
@@ -85,7 +86,7 @@ export interface HostHooks {
 export { createKeyedLock };
 export { TELEMETRY_ID_FILE_NAME } from "../system/telemetry.js";
 export { forgetSentMessage } from "../system/first-response-telemetry.js";
-export { defuseInstructions } from "../threads/custom-instructions.js";
+export { defuseInstructions, SLASH_COMMAND } from "../threads/custom-instructions.js";
 
 /** Threads made by importing old chats. They are not agents the user started (ADR 20261102-073449). */
 export const importedThreadIds = async (deps: Pick<AppDeps, "config">): Promise<string[]> => [
@@ -592,7 +593,12 @@ export class CloudHostBridge {
     // Checked with the instructions even when this message won't carry them. The core's real limit is checked again on send.
     prepareCloudInstructionInput(prompt, resolveCustomInstructions(context), cloudPromptLimit(null));
     // An edit replaces a queued message and a rewind drops later ones, either of which may have carried them.
-    return { ...input, customInstructions: dueCustomInstructions(db, context, action === "edit" || action === "rewind") };
+    const fresh = action === "edit" || action === "rewind";
+    if (SLASH_COMMAND.test(prompt.text)) {
+      if (fresh) markCustomInstructionsLost(db, thread.id);
+      return { ...input, customInstructions: "" };
+    }
+    return { ...input, customInstructions: dueCustomInstructions(db, context, fresh) };
   }
 
   markInstructionsLost(db: DbQueryConnection, threadId: string): void { markCustomInstructionsLost(db, threadId); }

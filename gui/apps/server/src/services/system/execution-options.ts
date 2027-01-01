@@ -9,6 +9,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { type CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import {
+  providerModelCatalogDependsOnWorkspace,
   reasoningEffortsForLevels,
   type AvailableModel,
   type ProviderInfo,
@@ -359,6 +360,8 @@ export async function resolveSystemProviderModels(
     providerId: string;
     /** A listing older than a minute that lacks it is refreshed first, as PATCH's check does. */
     requiredModel?: string;
+    /** The thread's own agent works in `cwd` (see `wouldRunFolderCode`). A create leaves it out. */
+    agentRunsHere?: boolean;
   },
 ): Promise<ModelListResult> {
   await deps.providerRegistry.whenProviderRegistered(args.providerId);
@@ -383,6 +386,7 @@ export async function resolveSystemProviderModels(
       kind: "validation",
       requiredModel: args.requiredModel ?? null,
       ...(args.requiredModel ? { failOnUnverifiedRefresh: true } : {}),
+      ...(args.agentRunsHere ? { agentRunsHere: true } : {}),
     },
   });
   // No built-in fallback (Codex): a failed or slow listing reuses what this host listed last,
@@ -513,10 +517,12 @@ export function resolveSystemExecutionOptionsForValidation(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsQuery,
   requiredModel: string | null,
+  agentRunsHere = false,
 ): Promise<SystemExecutionOptionsResponse> {
   return resolveExecutionOptions(deps, query, {
     kind: "validation",
     requiredModel,
+    ...(agentRunsHere ? { agentRunsHere: true } : {}),
   });
 }
 
@@ -680,22 +686,53 @@ export function projectCheckoutPathOnHost(
   return source?.type === "local_path" ? source.path : undefined;
 }
 
+interface ModelListRequest {
+  cwd: string | null;
+  hostId: string;
+  provider: ProviderInfo;
+  access: ProviderModelCatalogAccess;
+}
+
+/**
+ * A per-folder list starts the agent in the folder, where it loads the folder's own config. So Cloudroom lists a
+ * folder only for a thread of that agent working there: a model change, a switch after its access check, or a model
+ * the agent refused. A create, the picker and `provider models` use that folder's stored list, else the machine-wide
+ * one, and Restart lists machine-wide. An agent that asks before it loads a folder's code (Pi) lists any folder.
+ */
+function wouldRunFolderCode(args: ModelListRequest): args is ModelListRequest & { cwd: string } {
+  const { access, provider } = args;
+  return (
+    args.cwd !== null &&
+    !(access.kind === "validation" && access.agentRunsHere === true) &&
+    providerModelCatalogDependsOnWorkspace(provider.capabilities.modelCatalogScope) &&
+    provider.capabilities.modelCatalogAsksFolderTrust !== true
+  );
+}
+
+function readModelList(deps: LoggedWorkSessionDeps, args: ModelListRequest) {
+  const catalogs = deps.lifecycleDedupers.providerModelCatalogs;
+  if (!wouldRunFolderCode(args)) return catalogs.read(deps, args);
+  const machineWide = () => catalogs.read(deps, { ...args, cwd: null });
+  // A machine's own lookup (no login) never gets the owner's stored list.
+  if (
+    args.access.kind === "restart" ||
+    (args.access.kind === "picker" && args.access.omitProviderLoginEnv === true)
+  ) {
+    return machineWide();
+  }
+  return catalogs
+    .storedList(deps, { hostId: args.hostId, provider: args.provider, cwd: args.cwd })
+    .then((stored) => stored ?? machineWide());
+}
+
 async function loadSystemProviderModels(
   deps: LoggedWorkSessionDeps,
-  args: {
-    cwd: string | null;
-    hostId: string;
-    provider: ProviderInfo;
-    access: ProviderModelCatalogAccess;
-  },
+  args: ModelListRequest,
 ): Promise<ModelListResult> {
   if (!args.provider.available) {
     return unavailableProviderModelResult(args.provider.id);
   }
-  const result = await deps.lifecycleDedupers.providerModelCatalogs.read(
-    deps,
-    args,
-  );
+  const result = await readModelList(deps, args);
   if (result.kind === "catalog") {
     return {
       models: result.models,

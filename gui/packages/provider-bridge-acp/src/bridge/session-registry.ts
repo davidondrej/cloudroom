@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AcpThreadSession } from "./bridge-types.js";
 import { revokeCursorSessionMcpServer } from "./cursor-mcp-approval.js";
 
@@ -203,6 +204,7 @@ export function createSessionRegistry(
       return session.stopPromise;
     }
     session.stopping = true;
+    const wasWake = session.wake.active;
     session.wake.disarm();
 
     const dropReason =
@@ -222,7 +224,14 @@ export function createSessionRegistry(
         session.connection.notify("session/cancel", {
           sessionId: session.providerThreadId,
         });
-        if (session.turnSettled) {
+        // A wake has no prompt reply to wait for. Give SSH time to forward cancel
+        // before killing it, unless a new start has already replaced this session.
+        if (
+          wasWake &&
+          slots.get(session.threadId)?.generation === session.generation
+        ) {
+          await delay(100);
+        } else if (session.turnSettled) {
           await waitForTurnWithTimeout(
             session.turnSettled,
             THREAD_STOP_CANCEL_TIMEOUT_MS,

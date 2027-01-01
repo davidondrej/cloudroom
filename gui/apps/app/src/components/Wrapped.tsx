@@ -43,8 +43,8 @@ import { autoCreditWrappedAtom, useReferrals } from "@/components/settings/Refer
 const PATH = "/api/v1/cloudroom/wrapped";
 /** The period whose card was opened or closed on this computer. */
 const ANSWERED_KEY = "cloudroom.wrapped.answered";
-/** The last primary period worked out, so it is read from thread history only once. */
-const SAVED_KEY = "cloudroom.wrapped.saved";
+/** The last primary period worked out, so it is read from thread history only once. `.2`: commits were counted wrong before. */
+const SAVED_KEY = "cloudroom.wrapped.saved.2";
 /** Fewer agents than this is not a period worth wrapping. */
 const MIN_AGENTS = 5;
 /** The numbers take a few seconds on a big history, so the app starts first. */

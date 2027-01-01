@@ -3583,6 +3583,7 @@ async function runDesktopApp(): Promise<void> {
             appImagePath:
               process.platform === "linux" ? appImagePath : undefined,
             cliPath,
+            dataDir: appDataDir(),
             homeDir: homedir(),
           }).then((result) => [result])
     )
@@ -4034,6 +4035,7 @@ async function runDesktopApp(): Promise<void> {
       ? undefined
       : createBrowserImportService({
           context: { platform: process.platform, home: homedir() },
+          dataDir: app.getPath("userData"),
           resolveIcon: (appPath) => readMacAppIcon(appPath),
           log(message, details) {
             desktopLogger.info(

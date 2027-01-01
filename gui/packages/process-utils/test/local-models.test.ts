@@ -775,6 +775,26 @@ describe("local-models", () => {
     ]);
   });
 
+  it("lists only the first shard of each split GGUF on the managed llama.cpp router", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const data = [
+      { id: "chat-00002-of-00002" },
+      { id: "chat-00001-of-00002" },
+      { id: "reason-00001-of-00003.gguf" },
+      { id: "reason-00003-of-00003.gguf" },
+      { id: "single.gguf" },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith(":9931/v1/models")
+        ? Response.json({ data })
+        : new Response(null, { status: 404 }),
+    );
+    const { models } = await detectLocalInference();
+    expect(models.filter((m) => m.engine === "llamacpp").map((m) => m.id)).toEqual([
+      "chat-00001-of-00002", "reason-00001-of-00003.gguf", "single.gguf",
+    ]);
+  });
+
   it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {

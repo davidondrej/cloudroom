@@ -859,6 +859,13 @@ export function snapshotScript(ref: string, keep: boolean, skip: readonly string
     `trap 'rm -f "$index" "$index.lock" "$paths" "$subs" "$err"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
     // Preserve the index timestamp so Git rechecks same-size edits made in the same second as staging.
     `cp -p "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
+    // Keep Git's quoting and prefix ./ so a leading colon is a filename. Only an ignored
+    // parent of a gitlink makes add -A reject its exclusion (#5973).
+    String.raw`ignoredParent() (
+      cd -P "./$(git rev-parse --show-cdup)" &&
+      LC_ALL=C sed -n -e 's|^"\(.*\)/[^/]*$|"./\1"|p' -e 's|^\([^"].*\)/[^/]*$|./\1|p' "$subs" |
+        git check-ignore --no-index --stdin >/dev/null
+    )`,
     // A submodule's own Git config can run outside the agent sandbox. Exclude gitlinks from add and stage their
     // HEADs with update-index. Refresh before each pass because add -u can turn a tracked file into a gitlink.
     `add() {
@@ -867,7 +874,16 @@ export function snapshotScript(ref: string, keep: boolean, skip: readonly string
       LC_ALL=C sed -n 's/^160000 [^\t]*\t//p' "$paths" > "$subs" &&
       printf '%s\\n' :/ "$@" > "$paths" &&
       LC_ALL=C sed 's/^"\\{0,1\\}/&:(top,exclude,literal)/' "$subs" >> "$paths" &&
-      GIT_INDEX_FILE="$index" git add "$flag" --pathspec-from-file="$paths"
+      if [ "$flag" = -A ] && [ -s "$subs" ] && ignoredParent; then
+        # With skip rules the first pass already staged tracked files.
+        if [ "$#" = 0 ]; then
+          GIT_INDEX_FILE="$index" git add -u --pathspec-from-file="$paths" || return 1
+        fi
+        GIT_INDEX_FILE="$index" git ls-files -z --others --exclude-standard -- :/ "$@" > "$paths" &&
+        { [ ! -s "$paths" ] || GIT_INDEX_FILE="$index" git --literal-pathspecs add --pathspec-from-file="$paths" --pathspec-file-nul; }
+      else
+        GIT_INDEX_FILE="$index" git add "$flag" --pathspec-from-file="$paths"
+      fi
     }`,
     `{ ${add}; } >/dev/null 2>"$err" || { cat "$err" >&2; exit 1; }`,
     `[ ! -s "$subs" ] || (cd -P "./$(git rev-parse --show-cdup)" && GIT_INDEX_FILE="$index" git update-index --add --remove --ignore-skip-worktree-entries --stdin < "$subs") || exit 1`,

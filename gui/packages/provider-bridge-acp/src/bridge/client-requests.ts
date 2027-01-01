@@ -126,6 +126,8 @@ function handlePermissionRequest(
   session: AcpThreadSession,
   params: unknown,
   responder: AcpAgentRequestResponder,
+  // Grok's plan (`planRequest`). Like Claude's, it waits for the user even in Full access.
+  plan?: string,
 ): void {
   const parsed = acpRequestPermissionParamsSchema.safeParse(params);
   if (!parsed.success) {
@@ -136,7 +138,9 @@ function handlePermissionRequest(
   const expectedGeneration = session.generation;
   if (
     !deps.registry.isCurrentActive(session.threadId, expectedGeneration) ||
-    session.cancelRequested
+    session.cancelRequested ||
+    // Nobody can approve a plan outside a turn.
+    (plan !== undefined && deps.registry.getPromptKind(session) !== "turn")
   ) {
     responder.result({ outcome: { outcome: "cancelled" } });
     return;
@@ -171,7 +175,7 @@ function handlePermissionRequest(
     options: parsed.data.options,
   };
 
-  if (session.policy.permissionMode === "full") {
+  if (session.policy.permissionMode === "full" && plan === undefined) {
     answerPermission(pending, "allow_once");
     return;
   }
@@ -193,6 +197,7 @@ function handlePermissionRequest(
 
   const payload = buildAcpPermissionInteractionPayload({
     toolCall: normalizedToolCall,
+    plan,
     options: parsed.data.options,
     cwd: session.cwd,
     classifyToolCall: session.dialect.classifyToolCall,
@@ -401,7 +406,33 @@ export function handleAgentClientRequest(
     case "fs/write_text_file":
       void handleFsWriteTextFile(deps, session, params, responder);
       return;
-    default:
-      handleDialectClientRequest(deps, session, method, params, responder);
+    default: {
+      const request = session.dialect.planRequest?.(method, params);
+      if (request === undefined) {
+        handleDialectClientRequest(deps, session, method, params, responder);
+        return;
+      }
+      const { toolCallId, plan } = request;
+      handlePermissionRequest(
+        deps,
+        session,
+        {
+          sessionId: session.providerThreadId,
+          toolCall: { toolCallId, kind: "switch_mode" },
+          options: [
+            { optionId: "approved", name: "Approve", kind: "allow_once" },
+            { optionId: "cancelled", name: "Revise", kind: "reject_once" },
+          ],
+        },
+        {
+          error: responder.error,
+          result: (answer) => {
+            const { outcome } = answer as { outcome: { optionId?: string } };
+            responder.result({ outcome: outcome.optionId ?? "cancelled" });
+          },
+        },
+        plan,
+      );
+    }
   }
 }

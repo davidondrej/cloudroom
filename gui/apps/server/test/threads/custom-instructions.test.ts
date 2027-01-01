@@ -1,12 +1,15 @@
 import { threadScope, turnScope } from "@cloudroom/domain";
 import { afterEach, describe, expect, it } from "vitest";
+import { CloudHostBridge } from "../../src/services/cloudroom/host-bridge.js";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import {
   cloudPluginInstructions,
   dueCustomInstructions,
   markCustomInstructionsLost,
+  prepareCustomInstructionInput,
 } from "../../src/services/threads/custom-instructions.js";
-import { seedStoredEvent, seedThreadFixture } from "../helpers/seed.js";
+import { textInput } from "../helpers/prompt-input.js";
+import { seedStoredEvent, seedThread, seedThreadFixture } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
 const REMOVED = /^None now\./u;
@@ -31,6 +34,24 @@ function setup(harness: TestAppHarness, text: string) {
 
 describe("custom instructions go out once per thread", () => {
   afterEach(() => setPluginAgentContributions(undefined));
+
+  it("keeps slash arguments intact and sends instructions with the next Local or Cloud message", () =>
+    withTestHarness(async (harness) => {
+      const { thread } = setup(harness, "Be concise.");
+      const context = { threadId: thread.id, projectId: thread.projectId };
+      const host = new CloudHostBridge(harness.deps);
+      const cloud = seedThread(harness.deps, { projectId: thread.projectId });
+      const localInput = (text: string) => prepareCustomInstructionInput(harness.db, context, { input: textInput(text) }).input;
+      const snapshot = (text: string) => host.snapshotInstructions(harness.db, cloud, "prompt", { text });
+
+      for (const text of ["/goal clear", "/my-command arg", "/plugin:review"]) {
+        expect(localInput(text)).toEqual(textInput(text));
+        expect(snapshot(text)).toEqual({ text, customInstructions: "" });
+      }
+      const path = "/Users/me/file.ts is broken";
+      expect(localInput(path).at(-1)).toMatchObject({ text: expect.stringContaining("Be concise.") });
+      expect(snapshot(path)).toEqual({ text: path, customInstructions: "Be concise." });
+    }));
 
   it("sends them on the first message, after a change, and every 20 messages", () =>
     withTestHarness(async (harness) => {

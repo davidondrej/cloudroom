@@ -325,6 +325,13 @@ async function switchThenResend(
       );
       return thread;
     }
+    // Access first, once the target's modes are known: listing its models can start it in the thread's folder.
+    await deps.providerRegistry.whenProviderRegistered(target.providerId);
+    const permissionMode = resolveExistingThreadPermissionMode(
+      deps,
+      thread.id,
+      { providerId: target.providerId, requested: options.permissionMode },
+    );
     run.step = "override";
     const resolveOverride = await resolveHarnessSwitchOverride(
       deps,
@@ -333,11 +340,6 @@ async function switchThenResend(
     );
     if (run.late) throw switchTimeout();
     run.step = "validate";
-    const permissionMode = resolveExistingThreadPermissionMode(
-      deps,
-      thread.id,
-      { providerId: target.providerId, requested: options.permissionMode },
-    );
     await requireReady(deps, thread, target, permissionMode);
     if (run.late) throw switchTimeout();
     if (options.isCancelled?.()) throw new ApiError(409, "never_stop_stale", "Harness switch cancelled.");

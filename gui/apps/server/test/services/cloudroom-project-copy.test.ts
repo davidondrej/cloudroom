@@ -549,6 +549,43 @@ it("a lost session's copy plan asks for its key list only with a folder here to 
   }
 });
 
+it.skipIf(process.platform === "win32")("slow Git on this computer never uses up the sandbox's time, and holds a new thread's note for 2 seconds at most (ADR 0160)", async () => {
+  const harness = await createTestAppHarness();
+  const folder = mkdtempSync(join(tmpdir(), "cloudroom-slow-git-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_slow_git" });
+    seedPrimaryHost(deps, host.id);
+    const seed = (name: string, remote: string | null) => {
+      mkdirSync(join(folder, name));
+      const { project } = seedProjectWithSource(deps, { hostId: host.id, path: join(folder, name) });
+      if (remote) setProjectGithubRepo(deps.db, deps.hub, project.id, { githubRepoId: 1, gitRemoteUrl: remote });
+      return project;
+    };
+    const github = seed("github", "https://github.com/example/app"), plain = seed("plain", null);
+    const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: github.id, providerId: "codex", status: "idle" });
+    mkdirSync(join(folder, "bin"));
+    writeFileSync(join(folder, "bin", "git"), `#!/bin/sh\ncase "$*" in *"remote get-url origin") sleep "$SLOW_GIT";; esac\nPATH='${process.env.PATH}' exec git "$@"\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${join(folder, "bin")}:${process.env.PATH}`);
+    // The sandbox's 6 seconds are 300 ms here, and Git takes longer than that.
+    vi.stubEnv("SLOW_GIT", "0.6");
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(Math.ceil(ms / 20)));
+    const workspace = vi.fn(async (_: string, signal?: AbortSignal) => { signal?.throwIfAborted(); return null; });
+    expect(await planNewProjectCopy(deps, { workspace } as unknown as CloudroomClient, thread.id, "w", { key: thread.id, keyList: async () => null })).toMatchObject({ clone: true });
+    expect(workspace).toHaveBeenCalledOnce();
+    vi.stubEnv("SLOW_GIT", "4");
+    const began = Date.now();
+    expect(await Promise.all([localProjectNote(deps, github.id), localProjectNote(deps, plain.id)])).toEqual([undefined, expect.stringMatching(/^This project has no supported Git remote saved, and its folder was too slow to check.*room-cli mac pull/)]);
+    expect(Date.now() - began).toBeLessThan(3_500);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(folder, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
 it("parseGhHostsLogin only reads github.com entries and never crosses into other hosts", () => {
   expect(parseGhHostsLogin("github.com:\n    user: alice\n")).toEqual({ found: true, user: "alice" });
   expect(parseGhHostsLogin("github.com:\n    oauth_token: gho_fake\n")).toEqual({ found: true, user: null });

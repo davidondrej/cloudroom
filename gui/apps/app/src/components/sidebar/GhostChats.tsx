@@ -62,13 +62,13 @@ function fit(chats: GhostChat[], free: number) {
   return end === -1 ? chats : end > 1 ? chats.slice(0, end) : [];
 }
 
-/** The sidebar's empty height, counted as if no faded chat were there. No deps: when chats land, it's right before anything is drawn. */
+/** The sidebar's empty height, counted as if no faded chat or hover-only button were there. No deps: when chats land, it's right before anything is drawn. */
 function useFreeHeight(root: RefObject<HTMLElement | null>, on: boolean) {
   const [free, setFree] = useState(0);
   useLayoutEffect(() => {
     const box = root.current?.parentElement, list = box?.firstElementChild;
     if (!on || !box || !(list instanceof HTMLElement)) return;
-    const measure = () => setFree([...list.querySelectorAll<HTMLElement>("[data-ghost-chats]")]
+    const measure = () => setFree([...list.querySelectorAll<HTMLElement>("[data-ghost-chats], [data-hover-room]")]
       .reduce((sum, rows) => sum + rows.offsetHeight, box.clientHeight - list.offsetHeight));
     measure();
     const observer = new ResizeObserver(measure);

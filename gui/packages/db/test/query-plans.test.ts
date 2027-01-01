@@ -21,6 +21,7 @@ import {
   appendDaemonEventsInTransaction,
   countContextCompactions,
   getFirstParentedTimelineBoundarySequence,
+  getLatestBackgroundTaskEventRow,
   getLatestStoredConversationOutlineSequence,
   hasTimelineGroupingContextRowsInRange,
   listStoredEventRowsInSequenceRange,
@@ -774,6 +775,48 @@ describe("slow query index plans", () => {
     db.$client.close();
   });
 
+  it("reuses background counts across list and detail reads until a task completes (#6134)", () => {
+    const { db, thread, project } = setup();
+    const other = createThread(db, noopNotifier, {
+      projectId: project.id,
+      providerId: "codex",
+    });
+    const task = {
+      threadId: thread.id,
+      itemId: "task:command",
+      itemKind: "backgroundTask",
+      parentToolCallId: null,
+    } as const;
+    insertEvents(db, noopNotifier, [{
+      ...task,
+      scope: turnScope("turn-1"),
+      sequence: 1,
+      type: "item/started",
+      data: JSON.stringify({ item: { status: "pending", taskType: "local_bash" } }),
+    }]);
+    const counts = (...threadIds: string[]) =>
+      listActiveBackgroundTaskCountsByThreadIds(db, { threadIds });
+    const first = counts(thread.id);
+    expect(first).toMatchObject([{ threadId: thread.id, activeBackgroundCommandCount: 1 }]);
+    expect(counts(other.id)).toEqual([]);
+    upsertHost(db, noopNotifier, { name: "unrelated-host" });
+    const reads = captureStatements(db, () => {
+      expect(counts(thread.id)).toEqual(first);
+      expect(counts(other.id)).toEqual([]);
+    });
+    expect(reads.some(({ sql }) => sql.includes("latest_background_task_state"))).toBe(false);
+
+    insertEvents(db, noopNotifier, [{
+      ...task,
+      scope: threadScope(),
+      sequence: 2,
+      type: "item/backgroundTask/completed",
+      data: "{}",
+    }]);
+    expect(counts(thread.id, other.id)).toEqual([]);
+    db.$client.close();
+  });
+
   it("uses selective indexes for conversation-outline events", () => {
     const { db, thread } = setup();
 
@@ -932,6 +975,30 @@ describe("slow query index plans", () => {
     expect(
       queryPlanDetails({ db, params, sql: debugLog.fields.sql }),
     ).not.toMatch(/CORRELATED/);
+
+    db.$client.close();
+  });
+
+  it("finds a background command's newest event through the task index, not a whole-thread walk (#6111)", () => {
+    const { db, thread } = setup();
+    const row = (sequence: number, type: string, itemId: string, itemKind: string | null) => ({
+      data: JSON.stringify({ seq: sequence }), itemId, itemKind, parentToolCallId: null, scope: turnScope("turn_a"), sequence, threadId: thread.id, type,
+    });
+    insertEvents(db, noopNotifier, [
+      row(1, "item/backgroundTask/progress", "task:a", "backgroundTask"),
+      row(2, "item/completed", "tool_1", "toolCall"),
+      row(3, "item/backgroundTask/completed", "task:a", "backgroundTask"),
+      row(4, "item/backgroundTask/progress", "task:b", "backgroundTask"),
+      row(5, "item/agentMessage/delta", "msg_1", null),
+    ] as Parameters<typeof insertEvents>[2]);
+
+    const latest = (itemId: string) => getLatestBackgroundTaskEventRow(db, { threadId: thread.id, itemId });
+    expect(latest("task:a")).toMatchObject({ type: "item/backgroundTask/completed", data: JSON.stringify({ seq: 3 }) });
+    expect(latest("task:b")).toMatchObject({ type: "item/backgroundTask/progress", data: JSON.stringify({ seq: 4 }) });
+    const captured = captureStatements(db, () => expect(latest("task:missing")).toBeUndefined());
+    const details = captured.map((query) => queryPlanDetails({ db, ...query })).join("\n");
+    expect(details).toContain("SEARCH events USING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id=?)");
+    expect(details).not.toMatch(/events_thread_sequence_idx/u);
 
     db.$client.close();
   });

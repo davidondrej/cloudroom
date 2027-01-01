@@ -27,6 +27,7 @@ import {
   markRunReport,
   parseCachedScriptAgents,
   recoverFailedRun,
+  retargetAutomations,
   setAutomationEnabled,
   setReviewed,
   settleSkippedRun,
@@ -123,6 +124,8 @@ export interface AutomationService {
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
   /** Moves the loops on My time to the user's zone now. */
   moveMyTime(): Promise<void>;
+  /** Points thread `from`'s loops and wake events at the fresh thread `to`. */
+  handOver(from: string, to: string): void;
   /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
@@ -1166,6 +1169,11 @@ export function createAutomationService(args: {
         onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
       return withMyTimeMark(db, toAutomationResponse(updated));
+    },
+
+    handOver(from, to) {
+      for (const projectId of new Set(retargetAutomations(db, from, to)))
+        publishAutomationChange(bb, projectId, "automations-changed");
     },
 
     async moveMyTime() {

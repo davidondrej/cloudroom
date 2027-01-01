@@ -187,6 +187,29 @@ describe("background Git authentication", () => {
     await expect(fs.access(ran)).rejects.toThrow();
   });
 
+  it("never reads a checkout remote's name as a fetch option", async () => {
+    const repo = await initRepo();
+    const upstream = await initRepo();
+    const ran = path.join(repo, "ran");
+    const pack = await writeScript(
+      repo,
+      "pack.sh",
+      `touch ${quote(ran)}\nexec git-upload-pack "$@"`,
+    );
+    await runGit(["remote", "add", "origin", upstream], { cwd: repo });
+    // With two remotes, `git fetch --all` starts `git fetch ... <name>` for each: this name is its `--upload-pack`.
+    await runGit(["config", `remote.--upload-pack=${pack}.url`, upstream], {
+      cwd: repo,
+    });
+
+    for (const interactive of [false, true]) {
+      await expect(
+        fetchRemoteBranches(repo, { interactive, timeoutMs: 5_000 }),
+      ).rejects.toMatchObject({ code: "untrusted_git_config" });
+    }
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
+
   it.skipIf(process.platform === "win32")(
     "runs plain ssh for a checkout's SSH command, keeping only its key file (#3721)",
     async () => {

@@ -1972,7 +1972,8 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     return { exitCode: 0, stdout: optionalJson(args, found) ?? printCloudAutomation(found) };
   }
   if (args.command === "create") {
-    if (args.flags.has("environment")) throw new Error("Cloud loops run in their Cloud thread's project. Drop --environment.");
+    const target = AGENT_TARGET_FLAG_NAMES.find((name) => args.flags.has(name));
+    if (target) throw new Error(`--${target} is for Local loops. Use --thread <cloudThreadId> --same-thread or --project <id> instead.`);
     // A fresh-thread loop belongs to its project (ADR 20261101-004659); --thread is for a loop that re-prompts that thread.
     const project = flag(args, "project");
     const thread = flag(args, "thread") ?? (project ? undefined : ctx.threadId);

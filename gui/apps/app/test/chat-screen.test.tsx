@@ -361,15 +361,16 @@ it("asks for approval", async () => {
 it("sends an attached file, and switches the agent in the same thread", async () => {
   const id = await startThread();
   const chat = await openChat(id);
-  fireEvent.change(document.querySelector("input[type='file']")!, { target: { files: [new File(["some notes"], "notes.txt")] } });
+  const composer = (await chat.findByLabelText(BOX)).closest("form")!;
+  fireEvent.change(composer.querySelector("input[type='file']")!, { target: { files: [new File(["some notes"], "notes.txt")] } });
   await chat.findByLabelText("Remove notes.txt");
   await say(chat, "read this");
   await chat.findByText("Response to: read this");
   expect(agentGot(id)[1]).toMatch(/^read this\n.*notes.*\.txt$/);
-  await click(chat, /^Provider and model/);
-  await click(chat, "fake-alpha");
-  await waitFor(() => expect(chat.getAllByText("Fake Model")).toHaveLength(2)); // On the picker's button and in its list.
-  fireEvent.click(chat.getAllByText("Fake Model")[1]!);
+  await click(within(composer), /^Provider and model/);
+  const picker = within(await chat.findByRole("dialog"));
+  await click(picker, "fake-alpha");
+  await click(picker, "Fake Model");
   await waitFor(async () => expect((await sdk.threads.get({ threadId: id })).providerId).toBe("fake-alpha"));
   await say(chat, "who are you");
   await waitFor(() => expect(agentGot(id)[2]).toMatch(/hello[^]*who are you$/));

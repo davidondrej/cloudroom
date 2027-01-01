@@ -934,13 +934,18 @@ class RecoveryTests(unittest.TestCase):
             self.env.pop("CLOUDROOM_LOCAL_HISTORY", None); self.env.update(api.env())
             api.row_session, api.lose_continue = "cr_seed", True
             self.seed(); self.start(); self.ready()
+            self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "stop"}, 202)
             threading.Thread(target=lambda: self.service.request("POST", "/v1/sessions", {"request_id": "next", "continue_from": "cr_seed", "harness": "codex"}, None), daemon=True).start()
             self.wait(lambda: api.row_session == "cr_next", "website took the switch")
+            # #4118: stopped from its start, before the website heard of it; the user's Resume there beats the late answer.
+            self.assertTrue(self.service.session("cr_next")["queue_paused"])
+            self.service.request("POST", "/v1/sessions/cr_next/resume", {"request_id": "resume"}, 202)
             self.service.stop(crash=True)
             api.lose_continue = False
             self.start()
             self.wait(lambda: self.status()["state"] == "closed", "old session closed after the restart")
             self.assertNotIn(self.service.session("cr_next")["state"], ("closed", "closing"))
+            self.assertFalse(self.service.session("cr_next")["queue_paused"])
             self.assertIsNone(self.status().get("continuing"))
             # A user's restore of a session is its own record kind: apps before #237 archive on any `archive` record.
             self.service.request("POST", "/v1/sessions/cr_next/archive", {"request_id": "ua", "archived": False})
@@ -1405,7 +1410,8 @@ class RecoveryTests(unittest.TestCase):
             self.service.request("POST", path, {"request_id": f"relay_{key}_queue", "action": "tell", "text": text})
         listed = self.service.request("POST", path, {"request_id": "list", "action": "queue_list"})
         self.assertEqual([m["text"] for m in listed["queuedMessages"]], [prefix + "…", prefix + "x"])
-        self.assertFalse(listed["truncated"])
+        self.assertEqual([m.get("truncated") for m in listed["queuedMessages"]], [True, None])
+        self.assertTrue(listed["truncated"])
 
     def test_a_tell_during_a_stop_waits_paused_once(self):
         # #982: a child's tell while its parent's Stop was landing was refused, so the report was lost.
@@ -2060,6 +2066,26 @@ for line in sys.stdin:
         self.prompt("after", "hello again")
         self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
 
+    def test_a_rewind_a_crash_cut_off_ends_at_the_restart(self):
+        # #5304: no rewind runs after a restart; one left open refused every command and held every drain for good.
+        self.seed(); self.start(); self.ready()
+        self.prompt("original", "hello")
+        self.wait(lambda: self.status()["receipts"]["original"]["state"] == "completed", "original")
+        (self.repo / "hold-fork").touch()
+        body = {"request_id": "rewind", "before": "original-turn", "replacement": {"request_id": "corrected", "text": "corrected"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202)
+        self.wait(lambda: (self.repo / "fork-ready").exists(), "fork waiting")
+        self.assertFalse(self.service.request("POST", "/v1/drain", {"hold": True})["drained"], "a live rewind holds")
+        self.service.stop(crash=True); (self.repo / "hold-fork").unlink(); self.start()
+        self.assertEqual((self.status()["state"], self.status()["receipts"]["rewind"]["state"]), ("process_lost", "unknown_after_restart"))
+        self.assertTrue(self.service.request("POST", "/v1/drain", {"hold": True})["drained"])
+        self.service.request("POST", "/v1/drain", {"hold": False})
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "resume"}, 202)
+        self.ready()
+        self.prompt("after", "hello again")
+        self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
+        self.assertNotIn("corrected", self.status()["receipts"])  # The edit never ran, so nothing runs twice.
+
     def test_antigravity_lists_models_its_saved_list_lacks(self):
         # #3350: the sign-in sandbox saved only Hydrogen; this login's CLI also offers Neon.
         agy_home = self.root / "home" / ".gemini" / "antigravity-cli"
@@ -2210,6 +2236,16 @@ for line in sys.stdin:
         self.assertEqual(state()["state"], "process_lost")
         refused = self.service.request("POST", f"/v1/sessions/{sid}/resume", {"request_id": "after_lost"}, 409)
         self.assertIn("saved conversation", refused["error"])  # This fake agent can't resume; no longer the rewind.
+
+    def test_a_failed_agent_left_mid_close_never_holds_the_drain_after_a_restart(self):
+        # #5304: a close (Teleport to Local's) whose agent exit was never confirmed, and that process is gone now.
+        dead = subprocess.Popen(["true"]); dead.wait()
+        close = {"request_id": "close_1", "command": "close", "input": {}, "state": "accepted"}
+        self.seed([("harness", {"pid": dead.pid}), ("receipt", close), ("state", {"state": "failed", "reason": "x"})])
+        self.start()
+        self.assertEqual((self.status()["state"], self.status()["native_id"]), ("failed", self.native))
+        self.assertTrue(self.service.request("POST", "/v1/drain", {"hold": True})["drained"], "its old PID is cleared")
+        self.service.request("POST", "/v1/drain", {"hold": False})
 
     def test_reused_pid_never_kills_unrelated_process(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", self.env["CLOUDROOM_CODEX_BINARY"]],

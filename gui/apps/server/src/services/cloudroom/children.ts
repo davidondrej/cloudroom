@@ -12,11 +12,12 @@ import { sharedChildId } from "./cloud-threads.js";
 import { codeFromOf } from "./fork.js";
 import { bringEditsHome } from "./child-edits.js";
 import { appProvider, HARNESS_NAMES, isCloudProvider, isPi, projectFollowUp, type CloudProvider } from "./events.js";
+import { hedge } from "./hedge.js";
 import { defuseInstructions } from "./host-bridge.js";
 import { AGENT_FORK_WAIT, AGENT_FORKS, feature, harnessProfile, isCloudThread, LABEL_FIELDS, LOOP_RUN_SESSION, LOOPS_PLUGIN_ID, publicError, takesNoEffort, WEBSITE_CHILD, type Capabilities, type LabelChange } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, tellModeSchema, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, guestMark, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, tellModeSchema, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -93,16 +94,18 @@ export class CloudChildren {
    *  change failed. Nothing changes if the first save fails. */
   /** `resend`: a change kept from earlier; failing again doesn't restart its hour. */
   syncLabel(threadId: string, change: LabelChange, tries = 0, resend = false): void {
+    const finish = change !== "start" && change !== "backfill" ? this.rt.sync.beginLabel(threadId, change) : null;
     void this.oneLabelSave(threadId, () => this.saveLabel(threadId, change)).then((stored) => {
+      finish?.(stored !== null);
       if (stored !== null) void this.rt.sync.unsentLabel(threadId, change, true);
     }, (error: unknown) => {
       this.rt.host.warn("Cloud thread label not saved", error, { threadId });
       // Refused for good (not sign-in, a timeout or a busy website): it's dropped, never sent again.
       if (error instanceof CloudroomError && error.status !== null && error.status < 500 && ![401, 403, 408, 409, 429].includes(error.status)) {
-        return void this.rt.sync.unsentLabel(threadId, change, true);
+        finish?.(false); return void this.rt.sync.unsentLabel(threadId, change, true);
       }
-      // Kept for an hour from the change and sent again on each list (#237).
-      if (change !== "start" && change !== "backfill") void this.rt.sync.unsentLabel(threadId, change, false, resend);
+      // Kept for an hour from the change and sent again on each list (#237). Persist before clearing inflight (#6110).
+      if (finish) void this.rt.sync.unsentLabel(threadId, change, false, resend).then(() => finish(false), () => finish(false));
       // A missed label keeps the website on the old session after an agent switch, so its children's reports retry
       // until it lands. A few spaced tries, then the next change or app start sends it.
       if (tries < 3 && !this.rt.stopped) setTimeout(() => this.syncLabel(threadId, change, tries + 1, resend), 60_000 * (tries + 1)).unref();
@@ -299,12 +302,14 @@ export class CloudChildren {
 
   /** A session sharing this thread's sandbox, from the parent's `child` record or Core's session list (#237). Every
    *  computer gives it the same thread ID; home names it. `live`: its records so far are this computer's to act on. */
-  async followChild(parent: Binding, client: CloudroomClient, childId: string, live: boolean, parentSessions = [parent.sessionId!]): Promise<void> {
+  async followChild(parent: Binding, client: CloudroomClient, childId: string, live: boolean, signal?: AbortSignal, parentSessions = [parent.sessionId!]): Promise<void> {
     const parentThread = this.rt.host.getThread(parent.threadId);
     if (!parentThread) return;
     const existing = this.rt.host.db.select().from(cloudroomThreads).where(and(eq(cloudroomThreads.coreUrl, parent.coreUrl), eq(cloudroomThreads.sessionId, childId))).get();
     if (existing) { this.hooks.follow(existing, client); return; }
-    const session = await client.session(childId);
+    const epoch = this.rt.epoch;
+    const session = await hedge((attempt) => client.session(childId, attempt), { signal });
+    if (signal?.aborted || epoch !== this.rt.epoch) return;
     const start = Object.values(session.receipts).find((receipt) => receipt.command === "start");
     const input = z.object({
       parent_session: z.string().refine((id) => parentSessions.includes(id)),
@@ -347,7 +352,7 @@ export class CloudChildren {
     const parents = [parent.sessionId!, ...(from ? [from] : [])];
     for (const summary of (await client.listSessions()).sessions) {
       if (summary.parent_session && parents.includes(summary.parent_session) && !summary.archived && summary.state !== "closed") {
-        await this.followChild(parent, client, summary.session_id, false, parents).catch((error: unknown) => this.rt.host.warn("A Cloud child thread could not be shown", error, { threadId: parent.threadId }));
+        await this.followChild(parent, client, summary.session_id, false, undefined, parents).catch((error: unknown) => this.rt.host.warn("A Cloud child thread could not be shown", error, { threadId: parent.threadId }));
       }
     }
   }
@@ -358,6 +363,15 @@ export class CloudChildren {
     const parent = thread && this.rt.host.isParentNotifiableChild(thread) ? this.rt.host.getThread(thread.parentThreadId) : null;
     if (!parent || !isCloudThread(parent)) return parent;
     return look.row(thread!.id, thread!)?.coreUrl !== look.row(parent.id)?.coreUrl ? parent : null;
+  }
+
+  /** Whether this child's turns, tells and edits must not reach `parent` on this computer: a teammate may steer the child
+   *  (web/lib/org-guests.ts), and the website gives their words to no Local parent (web/lib/mobile/relay.ts `report`,
+   *  tree.ts `subagent`). Null when `parent` is absent, Cloud, or moving (asked once it lands). Its sandbox's answer holds
+   *  for the wake, until an account signal or a move to Local here (`recheckReach`). An older website never says: false.
+   *  One it couldn't answer, or another account's child (`guestMark`), rejects, so a report is kept (`ChildReports`). */
+  async steeredHome(childId: string, parent = this.reportedParent(this.rt.host.getThread(childId))): Promise<boolean | null> {
+    return parent && !isCloudThread(parent) && !this.moving(parent.id) ? await guestMark(this.rt, childId) : null;
   }
 
   /** Reports a finished child turn to a Local parent (after the record is shown, as before). */
@@ -381,18 +395,20 @@ export class CloudChildren {
     // Core's own limits on a tell (MAX_PROMPT): the record comes from a sandbox whose agent could write anything.
     const input = z.object({ text: z.string().refine((text) => text.trim() !== "" && Buffer.byteLength(text, "utf8") <= 262_144), queue: z.boolean().optional() }).safeParse(data);
     if (!parentId || !input.success) return;
-    const { text, queue = false } = input.data;
     const send = async () => {
-      // A Teleport either way refuses sends until it lands: wait for it, for up to 10 minutes.
-      for (let waits = 0; this.moving(parentId) && waits < 300 && !this.rt.stopped; waits++) await new Promise((resolve) => setTimeout(resolve, 2000));
-      if (this.moving(parentId)) throw new Error("its parent was still moving after 10 minutes");
-      const parent = this.rt.host.getThread(parentId);
+      // A Teleport either way refuses sends until it lands, and a teammate's mark (`steeredHome`) counts only when asked
+      // with the parent at rest, before and after: `ask` gives the parent to tell, null if none should hear (it is gone,
+      // or a teammate may steer the child), undefined while it moves or the website can't say. Asked for up to 300 waits.
+      const ask = async (parent = this.rt.host.getThread(parentId)) => !parent || parent.archivedAt || parent.deletedAt ? null : this.moving(parentId) ? undefined : this.steeredHome(childId, parent).then((steered) => { const after = this.rt.host.getThread(parentId); return this.moving(parentId) || (steered === null && after && !isCloudThread(after)) ? undefined : steered ? null : after; }, () => undefined);
+      let parent = await ask();
+      for (let waits = 0; parent === undefined && waits < 300 && !this.rt.stopped; waits++, parent = await ask()) await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (parent === undefined) throw new Error("its parent was still moving, or its teammate's mark unconfirmed, after 10 minutes");
       if (!parent || parent.archivedAt || parent.deletedAt) return;
       // A Cloud parent (a stale move mark, one sharing a sandbox, or a Teleport that landed there) shows on every computer
       // of the account: only the child's home sends it, and never to another account's thread.
       const saved = isCloudThread(parent) ? binding(this.rt.host.db, parentId) : null;
       if (isCloudThread(parent) && (!saved || !this.rt.isHome(childId) || await this.rt.otherAccountThread(saved))) return;
-      await this.rt.host.hooks.childTold?.(parent, childId, defuseInstructions(text), queue);
+      await this.rt.host.hooks.childTold?.(parent, childId, defuseInstructions(input.data.text), input.data.queue ?? false);
     };
     const next: Promise<void> = (this.telling.get(parentId) ?? Promise.resolve()).then(send)
       .catch((error: unknown) => this.rt.host.warn("A Cloud child's message to its parent was not delivered", error, { threadId: parentId, childId }))
@@ -402,14 +418,8 @@ export class CloudChildren {
 
   /** A parent moving either way holds its children's reports until it lands. Teleport to Local closes the Cloud session
    *  that Core's reports go to, so without the hold a turn ending meanwhile reaches neither copy. */
-  teleportingParent(threadId: string): boolean {
-    const parent = this.reportedParent(this.rt.host.getThread(threadId));
-    return Boolean(parent && this.moving(parent.id));
-  }
-
-  private moving(threadId: string): boolean {
-    return teleportBlocked(this.rt.host.db, threadId) || localTeleports.has(threadId);
-  }
+  teleportingParent(threadId: string): boolean { const parent = this.reportedParent(this.rt.host.getThread(threadId)); return Boolean(parent && this.moving(parent.id)); }
+  private moving(threadId: string): boolean { return teleportBlocked(this.rt.host.db, threadId) || localTeleports.has(threadId); }
 
   /** Says how a Local parent takes the edits it hasn't heard of yet, from a child that started from its folder; null for any
    *  other child. A completed turn's are copied into its repo first, as the turn ends, so a swarm's copies run side by side.
@@ -431,12 +441,12 @@ export class CloudChildren {
 
   /** Sends one queued report, or drops one gone stale: "waiting" while its parent moves. */
   private async sendReport(report: ChildReport): Promise<"done" | "waiting"> {
-    const edits = await this.edits(report.child, report.turn, report.status);
+    const steered = await this.steeredHome(report.child), edits = steered === false ? await this.edits(report.child, report.turn, report.status) : undefined;
     const thread = this.rt.host.getThread(report.child), parent = this.reportedParent(thread), status = report.status as ThreadEventTurnStatus;
-    if (parent && this.moving(parent.id)) return "waiting";
+    if (parent && (this.moving(parent.id) || (steered === null && !isCloudThread(parent)))) return "waiting";
     this.homing.delete(`${report.child}:${report.turn}`);
     if (parent && isCloudThread(parent)) await this.noticeCloudParent(report.child, status, report.turn, undefined, true);
-    else if (parent && thread?.parentThreadId) this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn, ...(edits ? [edits] : []));
+    else if (parent && thread?.parentThreadId && steered === false) this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn, ...(edits ? [edits] : []));
     return "done";
   }
 

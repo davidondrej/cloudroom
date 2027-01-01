@@ -61,6 +61,12 @@ import {
 import type { BridgeJsonRpcOutputMessage } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 
 import { BRIDGE_INBOUND_REQUEST_METHODS } from "@cloudroom/provider-bridge-protocol";
+import {
+  COMMITTED_RECORDINGS_ROOT,
+  readBridgeRecordingLane,
+} from "@cloudroom/provider-bridge-protocol/testing";
+import { createBridgeLineHandler } from "@cloudroom/plugin-sdk/provider-bridge";
+import { ClaudeBridgeRuntime } from "../bridge-runtime.js";
 
 type BridgeSessionOptions = ReturnType<typeof buildSessionOptions>;
 type BridgeSessionHooks = NonNullable<BridgeSessionOptions["hooks"]>;
@@ -250,6 +256,41 @@ function getBridgeErrorMessages(
       ? [message.params.message]
       : [];
   });
+}
+
+const UNSAVED_SESSIONS_DIR = "claude-unsaved-sessions";
+
+/** A bridge of its own, so a second one models a bridge restart. */
+function createOwnBridge(): BridgeJsonRpcTestHarness {
+  const runtime = new ClaudeBridgeRuntime();
+  return createBridgeJsonRpcTestHarness(
+    createBridgeLineHandler({
+      handleParsedMessage: (parsed) => runtime.handleParsedMessage(parsed),
+    }),
+  );
+}
+
+function writeClaudeTranscript(
+  configDir: string,
+  sessionId: string,
+  lineTypes: readonly string[],
+): string {
+  const dir = join(configDir, "projects", "-tmp-worktree");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${sessionId}.jsonl`);
+  writeFileSync(
+    file,
+    lineTypes
+      .map((type) => `${JSON.stringify({ type, sessionId })}\n`)
+      .join(""),
+  );
+  return file;
+}
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
 }
 
 function getLastCanUseTool(): CanUseTool {
@@ -1509,13 +1550,16 @@ describe("bridge", () => {
       const rules = privateDataDenyRules({ ROOM_DATA_DIR: dataDir });
       // The list makes caller-proofs; auth.json and the others stay missing.
       expect(existsSync(join(dataDir, "caller-proofs"))).toBe(true);
+      expect(existsSync(join(dataDir, UNSAVED_SESSIONS_DIR))).toBe(true);
       expect(rules).toEqual(
         expect.arrayContaining([
           `Read(/${join(dataDir, "caller-proofs")})`,
+          `Read(/${join(dataDir, UNSAVED_SESSIONS_DIR)})`,
           `Read(/${join(dataDir, "auth.json")})`,
         ]),
       );
       expect(rules.filter((rule) => rule.startsWith("Edit("))).toEqual([
+        `Edit(/${join(dataDir, UNSAVED_SESSIONS_DIR)})`,
         `Edit(/${join(dataDir, "caller-proofs")})`,
       ]);
 
@@ -5035,7 +5079,7 @@ describe("bridge", () => {
     }
   });
 
-  it("resumes a Claude session when follow-up arrives after an SDK stream error", async () => {
+  it("starts a new Claude session when the first one fails before taking a prompt (#568)", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];
     queryMock.mockImplementation(() => {
@@ -5093,10 +5137,18 @@ describe("bridge", () => {
       });
       await bridge.flushWork();
 
+      // Claude saved nothing under the first ID, so resuming it would fail.
       expect(queries).toHaveLength(2);
-      expect(getLatestQueryOptions()).toMatchObject({
-        resume: providerThreadId,
-      });
+      const freshId = getLatestQueryOptions().sessionId;
+      expect(getLatestQueryOptions().resume).toBeUndefined();
+      expect(freshId).toEqual(expect.any(String));
+      expect(freshId).not.toBe(providerThreadId);
+      expect(bridge.messages).toContainEqual(
+        expect.objectContaining({
+          method: "thread/identity",
+          params: expect.objectContaining({ providerThreadId: freshId }),
+        }),
+      );
       await expect(readNextPromptText(getLatestQueryCall())).resolves.toBe(
         inputText,
       );
@@ -5764,6 +5816,551 @@ describe("bridge", () => {
     }
   });
 
+  it.each([
+    { claude: "fails its start", moves: false },
+    { claude: "inits, then fails its start", moves: false },
+    { claude: "clears into a new session", moves: true },
+  ])(
+    "moves a resumed thread to another session ID only once Claude works in it: $claude (#568)",
+    async ({ claude, moves }) => {
+      const bridge = createBridgeJsonRpcTestHarness(handleLine);
+      const queries: ControlledClaudeQuery[] = [];
+      queryMock.mockImplementation(() => {
+        const query = createControlledClaudeQuery();
+        queries.push(query);
+        return query;
+      });
+      const threadId = "thread-resume-other-id";
+      const savedId = "saved-provider-thread";
+      const otherId = "never-saved-provider-thread";
+      const turn = async (id: number) => {
+        bridge.sendRequest(
+          id,
+          "turn/start",
+          canonicalTurnParams({
+            threadId,
+            providerThreadId: savedId,
+            input: [{ type: "text", text: `turn ${id}` }],
+          }),
+        );
+        await bridge.flushWork();
+        const prompt = await readNextPrompt(getLatestQueryCall());
+        await bridge.waitForResponse(id);
+        return prompt;
+      };
+      try {
+        bridge.sendRequest(1, "thread/resume", {
+          threadId,
+          cwd: "/tmp/worktree",
+          instructionMode: "append",
+          providerThreadId: savedId,
+          options: canonicalOptions(),
+        });
+        await bridge.waitForResponse(1);
+        const init = {
+          type: "system",
+          subtype: "init",
+          claude_code_version: "2.1.358",
+          session_id: otherId,
+        } as unknown as SDKMessage;
+        // Claude Code 2.1.358 says this for a start its org settings gate stopped (F#11347).
+        const failed = {
+          ...createStaleResumeErrorMessage({
+            missingSessionId: otherId,
+            sessionId: otherId,
+          }),
+          errors: [
+            "Claude Code couldn't reach Anthropic to load your organization's settings (could not connect).",
+          ],
+        } as SDKMessage;
+        const messages = {
+          "fails its start": [failed],
+          "inits, then fails its start": [
+            init,
+            createAuthenticationErrorMessage(otherId),
+            { ...createSuccessfulResultMessage(otherId), is_error: true },
+          ],
+          // What /clear sends: the old session ends, and a clean result names the new one.
+          "clears into a new session": [
+            { type: "conversation_reset", session_id: savedId },
+            init,
+            createSuccessfulResultMessage(otherId),
+          ],
+        }[claude] as SDKMessage[];
+        for (const message of messages) queries[0]?.emit(message);
+        await bridge.flushWork();
+
+        const expectedId = moves ? otherId : savedId;
+        expect(
+          bridge.messages.some(
+            (message) =>
+              message.method === "thread/identity" &&
+              JSON.stringify(message.params).includes(otherId),
+          ),
+        ).toBe(moves);
+        // The same Claude takes the next prompt under the session it really runs in.
+        expect((await turn(2)).session_id).toBe(expectedId);
+        queries[0]?.finish();
+        await bridge.flushWork();
+        await turn(3);
+        expect(queries).toHaveLength(2);
+        expect(getLatestQueryOptions()).toMatchObject({ resume: expectedId });
+        queries[1]?.finish();
+        await bridge.flushWork();
+      } finally {
+        bridge.restore();
+      }
+    },
+  );
+
+  /** A thread whose Claude saves under `configDir` and whose host data folder holds the note (#568). */
+  function setUpUnsavedSessionThread(threadId: string) {
+    const dataDir = makeTempDir("bb-claude-data-");
+    const storage = makeTempDir("bb-claude-storage-");
+    const configDir = makeTempDir("bb-claude-config-");
+    const notePath = join(dataDir, UNSAVED_SESSIONS_DIR, `${threadId}.json`);
+    const queries: ControlledClaudeQuery[] = [];
+    const cli = { missing: false };
+    queryMock.mockImplementation(() => {
+      if (cli.missing) throw new Error("spawn claude ENOENT");
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const options = (token = "a") => ({
+      ...canonicalOptions(),
+      envVars: {
+        CLAUDE_CONFIG_DIR: configDir,
+        PLUGIN_ACCESS_TOKEN: token,
+        ROOM_DATA_DIR: dataDir,
+        ROOM_THREAD_STORAGE: storage,
+      },
+    });
+    const thread = {
+      cwd: "/tmp/worktree",
+      instructionMode: "append",
+      options: options(),
+      threadId,
+    };
+    const sendTurn = async (
+      bridge: BridgeJsonRpcTestHarness,
+      id: number,
+      providerThreadId: string,
+      token?: string,
+    ) => {
+      bridge.sendRequest(id, "turn/start", {
+        clientRequestId: "creq_abcdefghjk",
+        input: [{ type: "text", text: `turn ${id}` }],
+        options: options(token),
+        providerThreadId,
+        threadId,
+      });
+      await bridge.flushWork();
+      const prompt = await readNextPromptText(getLatestQueryCall());
+      await bridge.waitForResponse(id);
+      return prompt;
+    };
+    return { cli, configDir, dataDir, notePath, queries, sendTurn, storage, thread };
+  }
+
+  it.each([
+    { transcript: "none", resumes: false },
+    { transcript: "a queued prompt only", resumes: false },
+    { transcript: "a conversation", resumes: true },
+    { transcript: "unreadable", resumes: true },
+  ] as const)(
+    "after a bridge restart, resumes a first session unless Claude's transcript shows it unsaved: $transcript (#568)",
+    async ({ transcript, resumes }) => {
+      const { configDir, notePath, queries, storage, thread } =
+        setUpUnsavedSessionThread("thread-unsaved-restart");
+      const first = createOwnBridge();
+      let startedId: string;
+      try {
+        first.sendRequest(1, "thread/start", thread);
+        startedId = getProviderThreadIdFromResult(
+          await first.waitForResponse(1),
+        );
+        // Stored in host-private data dir, never in agent-writable thread storage.
+        expect(existsSync(notePath)).toBe(true);
+        expect(
+          existsSync(join(storage, ".cloudroom-unsaved-claude-session.json")),
+        ).toBe(false);
+        // A forged note planted in agent-writable thread storage is ignored.
+        writeFileSync(
+          join(storage, ".cloudroom-unsaved-claude-session.json"),
+          JSON.stringify({
+            configDir,
+            saved: true,
+            sessionIds: [startedId, "victim-session"],
+          }),
+        );
+        // The host daemon goes away before Claude takes the first prompt,
+        // after a SessionStart hook ran.
+        queries[0]?.emit({
+          type: "system",
+          subtype: "hook_started",
+          hook_name: "SessionStart:startup",
+          session_id: startedId,
+        } as unknown as SDKMessage);
+        queries[0]?.finish();
+        await first.flushWork();
+      } finally {
+        first.restore();
+      }
+      if (transcript === "a queued prompt only") {
+        writeClaudeTranscript(configDir, startedId, [
+          "api-request-route",
+          "queue-operation",
+        ]);
+      } else if (transcript === "a conversation") {
+        writeClaudeTranscript(configDir, startedId, [
+          "queue-operation",
+          "user",
+        ]);
+      } else if (transcript === "unreadable") {
+        const dir = join(configDir, "projects", "-tmp-worktree");
+        mkdirSync(join(dir, `${startedId}.jsonl`), { recursive: true });
+      }
+
+      const second = createOwnBridge();
+      try {
+        second.sendRequest(1, "thread/resume", {
+          ...thread,
+          providerThreadId: startedId,
+        });
+        const resumedId = getProviderThreadIdFromResult(
+          await second.waitForResponse(1),
+        );
+        if (resumes) {
+          expect(resumedId).toBe(startedId);
+          expect(getLatestQueryOptions()).toMatchObject({ resume: startedId });
+        } else {
+          // Claude refuses an ID it wrote a queued prompt for, so it is a new one.
+          expect(resumedId).not.toBe(startedId);
+          expect(getLatestQueryOptions().resume).toBeUndefined();
+          expect(getLatestQueryOptions().sessionId).toBe(resumedId);
+        }
+        queries[1]?.finish();
+        await second.flushWork();
+      } finally {
+        second.restore();
+      }
+    },
+  );
+
+  it.each([
+    { first: "a login rejection", transcript: "a conversation" },
+    // Saved in a `claude` wrapper's own CLAUDE_CONFIG_DIR, or cut off unsaved.
+    { first: "a Stop before the first word", transcript: "none" },
+    { first: "a 429", transcript: "none" },
+    { first: "a 429", transcript: "unreadable" },
+    { first: "a login rejection", transcript: "a queued prompt only" },
+  ] as const)(
+    "after Claude took a first prompt and sent $first, with $transcript where the bridge looks, a restarted bridge resumes only what Claude can load (#568)",
+    async ({ first, transcript }) => {
+      const { configDir, notePath, queries, sendTurn, thread } =
+        setUpUnsavedSessionThread("thread-rejected-first-turn");
+      let bridge = createOwnBridge();
+      try {
+        bridge.sendRequest(1, "thread/start", thread);
+        const startedId = getProviderThreadIdFromResult(
+          await bridge.waitForResponse(1),
+        );
+        await sendTurn(bridge, 2, startedId);
+        const file = join(
+          configDir,
+          "projects",
+          "-tmp-worktree",
+          `${startedId}.jsonl`,
+        );
+        if (transcript === "unreadable") mkdirSync(file, { recursive: true });
+        else if (transcript !== "none") {
+          writeClaudeTranscript(
+            configDir,
+            startedId,
+            transcript === "a conversation"
+              ? ["queue-operation", "user"]
+              : ["api-request-route"],
+          );
+        }
+        // Claude's own messages for a signed-out first turn: a checkpoint ID and zero usage either way.
+        const recorded = readBridgeRecordingLane(
+          join(COMMITTED_RECORDINGS_ROOT, "claude-code", "auth-failure"),
+          "provider→bridge",
+        )
+          .map((entry) => JSON.parse(entry.line) as SDKMessage)
+          .filter((message) =>
+            ["system", "assistant", "result"].includes(message.type),
+          )
+          .map(
+            (message) => ({ ...message, session_id: startedId }) as SDKMessage,
+          );
+        const rejection = createStaleResumeErrorMessage({
+          missingSessionId: startedId,
+          sessionId: startedId,
+        });
+        // What Claude 2.1.358 sends for each, before it saved anything.
+        const messages: Record<typeof first, SDKMessage[]> = {
+          "a login rejection": recorded,
+          "a Stop before the first word": [
+            {
+              type: "command_lifecycle",
+              command_uuid: "stopped-prompt",
+              state: "started",
+              session_id: startedId,
+            } as unknown as SDKMessage,
+            {
+              ...rejection,
+              errors: ["[ede_diagnostic] result_type=user stop_reason=null"],
+            } as SDKMessage,
+          ],
+          "a 429": [
+            recorded.find((message) => message.type === "system")!,
+            {
+              ...createAuthenticationErrorMessage(startedId),
+              error: "rate_limit",
+            } as SDKMessage,
+            {
+              ...createSuccessfulResultMessage(startedId),
+              is_error: true,
+            } as SDKMessage,
+          ],
+        };
+        for (const message of messages[first]) queries[0]?.emit(message);
+        await bridge.flushWork();
+        const saved = transcript === "a conversation";
+        expect(existsSync(notePath)).toBe(!saved);
+        if (saved) rmSync(file);
+        queries[0]?.finish();
+        await bridge.flushWork();
+        bridge.restore();
+
+        bridge = createOwnBridge();
+        bridge.sendRequest(3, "thread/resume", {
+          ...thread,
+          providerThreadId: startedId,
+        });
+        await bridge.waitForResponse(3);
+        expect(queries).toHaveLength(2);
+        if (transcript === "a queued prompt only") {
+          // Claude refuses an ID it wrote a queued prompt for.
+          expect(getLatestQueryOptions().resume).toBeUndefined();
+          expect(getLatestQueryOptions().sessionId).not.toBe(startedId);
+        } else {
+          expect(getLatestQueryOptions()).toMatchObject({ resume: startedId });
+        }
+        if (transcript === "none" || transcript === "unreadable") {
+          // Cut off unsaved: Claude's refusal proves it, so the next turn starts anew, without resending.
+          await sendTurn(bridge, 4, startedId);
+          queries[1]?.emit(rejection);
+          queries[1]?.finish();
+          await bridge.flushWork();
+          expect(getFailedTurns(bridge.messages)).toHaveLength(1);
+          expect(await sendTurn(bridge, 5, startedId)).toBe("turn 5");
+          expect(queries).toHaveLength(3);
+          expect(getLatestQueryOptions().resume).toBeUndefined();
+          expect(getLatestQueryOptions().sessionId).not.toBe(startedId);
+        }
+        queries.forEach((query) => query.finish());
+        await bridge.flushWork();
+      } finally {
+        bridge.restore();
+      }
+    },
+  );
+
+  it.each([
+    { next: "a bridge restart", answer: "a streamed reply, then a crash" },
+    { next: "an idle release", answer: "a model reply" },
+    { next: "an env change", answer: "a result with output" },
+  ] as const)(
+    "resumes a first session Claude answered in but saved in another folder, after $next: $answer (#568)",
+    async ({ next, answer }) => {
+      const { notePath, queries, sendTurn, thread } = setUpUnsavedSessionThread(
+        "thread-answered-elsewhere",
+      );
+      let bridge = createOwnBridge();
+      try {
+        bridge.sendRequest(1, "thread/start", thread);
+        const startedId = getProviderThreadIdFromResult(
+          await bridge.waitForResponse(1),
+        );
+        await sendTurn(bridge, 2, startedId);
+        // A `claude` wrapper with its own CLAUDE_CONFIG_DIR saves here.
+        writeClaudeTranscript(makeTempDir("bb-claude-own-"), startedId, [
+          "user",
+        ]);
+        const rejection = createAuthenticationErrorMessage(
+          startedId,
+        ) as Extract<SDKMessage, { type: "assistant" }>;
+        const answers: Record<typeof answer, SDKMessage> = {
+          "a streamed reply, then a crash": {
+            type: "stream_event",
+            session_id: startedId,
+            event: {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "Hel" },
+            },
+          } as unknown as SDKMessage,
+          "a model reply": {
+            ...rejection,
+            error: undefined,
+            message: { ...rejection.message, model: "claude-sonnet-5-6" },
+          },
+          "a result with output": {
+            ...createSuccessfulResultMessage(startedId),
+            usage: { ...createResultUsage(), output_tokens: 3 },
+          } as SDKMessage,
+        };
+        queries[0]?.emit(answers[answer]);
+        await bridge.flushWork();
+        expect(existsSync(notePath)).toBe(false);
+
+        if (next === "an env change") {
+          await sendTurn(bridge, 3, startedId, "b");
+        } else {
+          if (next === "a bridge restart") {
+            queries[0]?.finish();
+            await bridge.flushWork();
+            bridge.restore();
+            bridge = createOwnBridge();
+          } else {
+            bridge.sendRequest(3, "thread/stop", {
+              threadId: thread.threadId,
+              providerThreadId: startedId,
+              intent: "release",
+              activeTurnId: null,
+            });
+            await bridge.flushWork();
+            queries[0]?.finish();
+            await bridge.waitForResponse(3);
+          }
+          bridge.sendRequest(4, "thread/resume", {
+            ...thread,
+            providerThreadId: startedId,
+          });
+          await bridge.waitForResponse(4);
+        }
+        expect(queries).toHaveLength(2);
+        expect(getLatestQueryOptions()).toMatchObject({ resume: startedId });
+        queries.forEach((query) => query.finish());
+        await bridge.flushWork();
+      } finally {
+        bridge.restore();
+      }
+    },
+  );
+
+  it("keeps recognising the thread's first session ID across failed replacements (#568)", async () => {
+    const { cli, queries, thread } = setUpUnsavedSessionThread(
+      "thread-failed-replacements",
+    );
+    const resume = async (id: number, providerThreadId = startedId) => {
+      bridge.sendRequest(id, "thread/resume", { ...thread, providerThreadId });
+      return bridge.waitForResponse(id);
+    };
+    let bridge = createOwnBridge();
+    bridge.sendRequest(1, "thread/start", thread);
+    const startedId = getProviderThreadIdFromResult(
+      await bridge.waitForResponse(1),
+    );
+    queries[0]?.finish();
+    await bridge.flushWork();
+    bridge.restore();
+    bridge = createOwnBridge();
+    try {
+      // The server never learns of a replacement that fails, so it asks for
+      // the first ID again, more times than the note keeps IDs for.
+      cli.missing = true;
+      for (let id = 2; id < 23; id++) {
+        expect((await resume(id)).error).toBeDefined();
+      }
+      cli.missing = false;
+      const freshId = getProviderThreadIdFromResult(await resume(23));
+      expect(freshId).not.toBe(startedId);
+      expect(getLatestQueryOptions()).toMatchObject({ sessionId: freshId });
+      expect(getLatestQueryOptions().resume).toBeUndefined();
+      expect(bridge.messages.at(-3)).toMatchObject({
+        method: "thread/identity",
+        params: { providerThreadId: freshId },
+      });
+
+      // Claude answers in the new session, but its ID never reaches the server.
+      queries[1]?.emit({
+        type: "stream_event",
+        session_id: freshId,
+        event: { type: "message_start", message: {} },
+      } as unknown as SDKMessage);
+      queries[1]?.finish();
+      await bridge.flushWork();
+      bridge.restore();
+      bridge = createOwnBridge();
+      // Its transcript is in another folder, yet the kept link never starts it anew.
+      expect(getProviderThreadIdFromResult(await resume(24))).toBe(freshId);
+      expect(getLatestQueryOptions()).toMatchObject({ resume: freshId });
+      queries[2]?.finish();
+      await bridge.flushWork();
+
+      // A thread that starts over never links its saved session to the new one.
+      bridge.sendRequest(25, "thread/start", thread);
+      await bridge.waitForResponse(25);
+      queries[3]?.finish();
+      await bridge.flushWork();
+      expect(getProviderThreadIdFromResult(await resume(26, freshId))).toBe(
+        freshId,
+      );
+      expect(getLatestQueryOptions()).toMatchObject({ resume: freshId });
+      queries[4]?.finish();
+      await bridge.flushWork();
+    } finally {
+      bridge.restore();
+    }
+  });
+
+  it.each([
+    "a link to another file",
+    "a file Cloudroom didn't write",
+    "an empty note a full disk cut off",
+  ])(
+    "overwrites or deletes only its own note at the note's path: %s (#568)",
+    async (kind) => {
+      const { dataDir, notePath: note, queries, thread } =
+        setUpUnsavedSessionThread("thread-note-collision");
+      const userFile = join(makeTempDir("bb-claude-user-"), "keep.json");
+      mkdirSync(join(dataDir, UNSAVED_SESSIONS_DIR), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const cutOff = kind === "an empty note a full disk cut off";
+      writeFileSync(userFile, "{}");
+      if (kind === "a link to another file") symlinkSync(userFile, note);
+      else writeFileSync(note, cutOff ? "" : "{}");
+      const bridge = createOwnBridge();
+      try {
+        bridge.sendRequest(1, "thread/start", thread);
+        const startedId = getProviderThreadIdFromResult(
+          await bridge.waitForResponse(1),
+        );
+        // An empty note holds nothing to lose, so it is written again.
+        expect(readFileSync(note, "utf8").includes(startedId)).toBe(cutOff);
+        queries[0]?.emit({
+          ...createSuccessfulResultMessage(startedId),
+          usage: { ...createResultUsage(), output_tokens: 3 },
+        } as SDKMessage);
+        await bridge.flushWork();
+        expect(readFileSync(userFile, "utf8")).toBe("{}");
+        expect(existsSync(note) ? readFileSync(note, "utf8") : null).toBe(
+          cutOff ? null : "{}",
+        );
+        queries[0]?.finish();
+        await bridge.flushWork();
+      } finally {
+        bridge.restore();
+      }
+    },
+  );
+
   it("holds thread stop open until the Claude SDK stream closes", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];
@@ -6395,7 +6992,7 @@ describe("canonical model context-window hint", () => {
     permissionEscalation: null,
   };
 
-  it("rebuilds with the same provider session when the turn environment changes", async () => {
+  it("rebuilds the provider session when the turn environment changes", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];
     queryMock.mockImplementation(() => {
@@ -6435,10 +7032,12 @@ describe("canonical model context-window hint", () => {
 
       expect(queries).toHaveLength(2);
       expect(queries[0]?.close).toHaveBeenCalledOnce();
+      // Claude never took a prompt in the first session, so it starts anew (#568).
       expect(getLatestQueryOptions()).toMatchObject({
         env: { PLUGIN_ACCESS_TOKEN: "second" },
-        resume: providerThreadId,
       });
+      expect(getLatestQueryOptions().resume).toBeUndefined();
+      expect(getLatestQueryOptions().sessionId).not.toBe(providerThreadId);
       // Each Claude gets its own bridge MCP server: on Windows the replaced Claude still holds the old one while it stops (#2597).
       const [oldServer, newServer] = queryMock.mock.calls
         .slice(-2)

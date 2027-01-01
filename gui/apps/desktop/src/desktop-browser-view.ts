@@ -753,7 +753,10 @@ export function createDesktopBrowserViewManager(
     webContents.on("dom-ready", () => {
       if (entry.pageTools !== null) sendPageTools(entry);
     });
-    webContents.ipc.on(PAGE_TOOLS_REFRESH_CHANNEL, () => loadAgain(entry));
+    // Out of sight, an agent may be using it. The page checks again when the user is back.
+    webContents.ipc.on(PAGE_TOOLS_REFRESH_CHANNEL, () => {
+      if (entry.visible) loadAgain(entry);
+    });
     webContents.ipc.handle(
       PAGE_TOOLS_EVENT_CHANNEL,
       async ({ senderFrame }, payload: unknown) => {
@@ -1541,10 +1544,9 @@ export function createDesktopBrowserViewManager(
       if (lastErrorText === null) webContents.send(PAGE_TOOLS_REFRESH_CHANNEL);
       else if (rendererRecoveryState === "healthy") {
         // Nothing answered there. Once something does, it shows.
-        const url = webContents.getURL();
-        webContents.session.fetch(url).then(
+        webContents.session.fetch(webContents.getURL()).then(
           () => {
-            if (!webContents.isDestroyed() && webContents.getURL() === url)
+            if (!webContents.isDestroyed() && entry.lastErrorText !== null)
               loadAgain(entry);
           },
           () => undefined,

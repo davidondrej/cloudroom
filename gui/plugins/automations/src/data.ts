@@ -2060,6 +2060,18 @@ export function hasTargetAutomation(db: Db, threadId: string): boolean {
   );
 }
 
+/** Points every loop and wake event of thread `from` at `to`, and returns their projects. */
+export function retargetAutomations(db: Db, from: string, to: string): string[] {
+  return stmt(
+    db,
+    `UPDATE automations SET target_thread_id = @to, updated_at = @now,
+       execution = json_set(execution, '$.targetThreadId', @to)
+      WHERE target_thread_id = @from RETURNING project_id`,
+  )
+    .pluck()
+    .all({ from, to, now: Date.now() }) as string[];
+}
+
 /** How many wake events a thread set for itself have not fired yet. */
 export function countWaitingWakes(db: Db, threadId: string): number {
   const row = stmt(

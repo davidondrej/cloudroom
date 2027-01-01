@@ -1350,6 +1350,80 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     expect((await scan()).map(([id]) => id)).toEqual(["agy-app", "agy-ws"]);
   });
 
+  it("reads Antigravity chats kept only in conversations/<id>.db or under app_data_dir, and names those it can't read (#4940)", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "import-agy-db-"))), gemini = join(root, ".gemini"), outside = join(root, "outside");
+    const cli = join(gemini, "antigravity-cli"), app = join(gemini, "antigravity"), beta = join(gemini, "antigravity-beta"), disk = join(root, "disk");
+    stubHome(root);
+    vi.stubEnv("ANTIGRAVITY_CLI_DIR", cli);
+    for (const dir of [cli, beta, outside, disk]) await mkdir(join(dir, "conversations"), { recursive: true });
+    // The app's whole folder is a link to another disk; links out of ~/.gemini through app_data_dir or a database file are never read.
+    await symlink(disk, app);
+    await symlink(outside, join(gemini, "linked"));
+    await symlink(join(outside, "conversations", "agy-out.db"), join(cli, "conversations", "agy-dblink.db"));
+    // Made-up steps in the layout of Antigravity CLI 1.5.30: f1 step type, f5 metadata (f3 source: 4 = the user), f19.f2 user text, f20.f1 reply text.
+    const msg = (...parts: Buffer[]) => Buffer.concat(parts), text = (num: number, value: string) => protoField(num, Buffer.from(value));
+    const meta = (source: number) => protoField(5, msg(protoField(1, protoField(1, 1767085200)), protoField(3, source)));
+    const user = (value: string, source = 4) => msg(protoField(1, 14), meta(source), protoField(19, text(2, value)));
+    const reply = (value?: string) => msg(protoField(1, 15), meta(2), protoField(20, msg(...(value ? [text(1, value)] : []), text(3, "THINKING_HIDDEN"), protoField(7, text(1, "TOOL_CALL")))));
+    const add = (db: Database.Database, idx: number, type: number, payload: Buffer) => db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?, ?, 3, ?, 0)").run(idx, type, payload);
+    const chat = (path: string, steps: [number, Buffer][], open = false) => {
+      const db = new Database(path);
+      db.pragma("journal_mode = WAL");
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER)");
+      steps.forEach(([type, payload], idx) => add(db, idx, type, payload));
+      if (!open) db.close();
+      return db;
+    };
+    const steps: [string, string, [number, Buffer][]][] = [
+      [cli, "agy-db", [[14, user("Model-sourced", 2)], [14, user("Fix the build")], [15, reply()], [132, msg(protoField(1, 132), text(2, "TOOL_RESULT"))], [15, reply("Build fixed.")]]],
+      [cli, "agy-both", [[14, user("From the database")]]],
+      [beta, "agy-beta", [[14, user("Beta task")], [15, reply("Beta reply")]]],
+      [outside, "agy-out", [[14, user("OUTSIDE")]]],
+      [cli, "agy-garbled", [[14, Buffer.from([0x0a, 0xff])]]],
+      [cli, "agy-own", [[14, user("[Cloudroom system prompt] hi")]]],
+      [disk, "agy-disk", [[14, user("On another disk")]]],
+      [cli, "agy-zero-db", [[14, user("Zero steps")]]],
+    ];
+    for (const [dir, id, rows] of steps) chat(join(dir, "conversations", `${id}.db`), rows);
+    // A chat still being written: its steps sit in the -wal until Antigravity checkpoints.
+    const live = chat(join(cli, "conversations", "agy-live.db"), [], true);
+    onTestFinished(() => { live.close(); });
+    for (const id of ["agy-bad", "agy-zero-bad"]) await writeFile(join(cli, "conversations", `${id}.db`), "not a database");
+    for (const dir of [app, cli]) await writeFile(join(dir, "conversations", dir === app ? "agy-pb.pb" : "agy-zero-pb.pb"), "binary");
+    const logs = join(cli, "brain", "agy-both", ".system_generated", "logs");
+    await mkdir(logs, { recursive: true });
+    await writeFile(join(logs, "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "From the transcript" }));
+    const summaries = new Database(join(cli, "conversation_summaries.db"));
+    summaries.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, step_count INTEGER, app_data_dir TEXT NOT NULL DEFAULT '')");
+    const rows: [string, string, number][] = [["agy-db", "antigravity-cli", 2], ["agy-both", "", 2], ["agy-beta", "antigravity-beta", 2], ["agy-out", "linked", 2], ["agy-garbled", "", 2],
+      ["agy-own", "", 2], ["agy-bad", "", 2], ["agy-pb", "antigravity", 2], ["agy-disk", "antigravity", 2], ["agy-dblink", "", 2], ["agy-live", "", 2],
+      // A chat with no steps is never imported, but a .pb or an unreadable database still names the reason.
+      ["agy-zero-db", "", 0], ["agy-zero-bad", "", 0], ["agy-zero-pb", "", 0]];
+    for (const row of rows) summaries.prepare("INSERT INTO conversation_summaries VALUES (?, NULL, ?, ?)").run(row[0], row[2], row[1]);
+    summaries.close();
+    const scan = async (reasons: string[] = []) => (await antigravitySessions({ harness: "acp-antigravity", exclude: (reason) => (reasons.push(reason), null), exists: existsSync }))
+      .map((chat) => [chat.id, chat.title, chat.path.slice(root.length + 1)]).sort((a, b) => a[0]!.localeCompare(b[0]!));
+    const reasons: string[] = [], found = [
+      ["agy-beta", "Beta task", ".gemini/antigravity-beta/conversations/agy-beta.db"],
+      ["agy-both", "From the transcript", ".gemini/antigravity-cli/brain/agy-both/.system_generated/logs/transcript.jsonl"],
+      ["agy-db", "Fix the build", ".gemini/antigravity-cli/conversations/agy-db.db"],
+      ["agy-disk", "On another disk", "disk/conversations/agy-disk.db"],
+    ];
+    expect(await scan(reasons)).toEqual(found);
+    const pb = "saved only as Antigravity IDE .pb files, which Cloudroom can't read", bad = "with a chat database Cloudroom can't read", empty = "with no messages";
+    expect(reasons.sort()).toEqual(["run by a script or another app, Cloudroom included", pb, pb, bad, bad, bad, empty, empty, empty, empty]);
+    // The live chat's first message shows on the next listing, though only its -wal changed.
+    add(live, 0, 14, user("Written while listing"));
+    expect(await scan()).toEqual([...found, ["agy-live", "Written while listing", ".gemini/antigravity-cli/conversations/agy-live.db"]].sort((a, b) => a[0]!.localeCompare(b[0]!)));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agy-db" });
+      const result = await importAll(harness, host.id, [{ harness: "acp-antigravity", id: "agy-db" }]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([{ role: "user", text: "Fix the build" }, { role: "agent", text: "Build fixed." }]);
+    });
+    // Listing and importing leave no -wal or -shm beside a closed database.
+    expect([cli, beta, disk].flatMap((dir) => fs.readdirSync(join(dir, "conversations"))).filter((name) => /-(?:wal|shm)$/.test(name) && !name.startsWith("agy-live"))).toEqual([]);
+  });
+
   it("preserves imported history after a failed first start on a Claude-to-Codex switch and on a text-only import (#137)", async () => {
     await fixtures();
     await withTestHarness(async (harness) => {

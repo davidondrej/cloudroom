@@ -9,6 +9,7 @@ export {
   resolveThreadTitleDisplayText,
   ThreadTitleMentionResourcesProvider,
   ThreadTitleMentions,
+  useLiveThreadName,
   useRawThreadMentionResource,
   useRawThreadMentionResources,
   useSidebarProjectName,

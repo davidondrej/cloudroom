@@ -45,6 +45,8 @@ export interface AcpAgentDefinition {
         powershellSha256?: string;
         args?: readonly string[];
         powershellArgs?: readonly string[];
+        env?: Readonly<Record<string, string>>;
+        powershellEnv?: Readonly<Record<string, string>>;
         windowsNpmPackage?: string;
       }
     | { npmPackage: string };

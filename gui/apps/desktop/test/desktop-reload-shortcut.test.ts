@@ -95,6 +95,55 @@ describe("reloadWhenRendererGone", () => {
 });
 
 describe("createRendererAutoRefresh", () => {
+  it("cancels a RAM reload after recovery but keeps a reload for sustained freezes", async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const on: Record<string, () => void> = {};
+      const reload = vi.fn();
+      const refresh = createRendererAutoRefresh({
+        platform: "win32",
+        beforeReload: () => {},
+        isQuitting: () => false,
+        log: () => {},
+        sendCheck: () => refresh.handleCheckResponse(7, true),
+        systemIdleSeconds: () => 0,
+      });
+      refresh.watch({
+        isDestroyed: () => false,
+        isFocused: () => true,
+        on: () => {},
+        webContents: {
+          id: 7,
+          on: (name: string, fn: () => void) => (on[name] = fn),
+          getOSProcessId: () => 42,
+          isLoading: () => false,
+          isDevToolsOpened: () => false,
+          reload,
+        },
+      } as never);
+      on["did-finish-load"]!();
+      vi.setSystemTime(30 * 60_000);
+      const sample = (mb: number) =>
+        refresh.onMetrics([{ type: "Tab", pid: 42, memory: { privateBytes: mb * 1024 } } as never]);
+      [1500, 1500, 1500, 1121].forEach(sample);
+      refresh.onPowerEvent("lock-screen");
+      await Promise.resolve();
+      expect(reload).not.toHaveBeenCalled();
+
+      [1500, 1500, 1500].forEach(sample);
+      for (const minute of [31, 32, 33]) {
+        vi.setSystemTime(minute * 60_000);
+        refresh.reportFreezes(7, 3);
+      }
+      sample(1400);
+      refresh.onPowerEvent("lock-screen");
+      await Promise.resolve();
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reloads for freezes only after 3 bad minutes within 5 minutes", async () => {
     vi.useFakeTimers({ now: 0 });
     try {

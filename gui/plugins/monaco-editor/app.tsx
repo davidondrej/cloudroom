@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
   experimental_useCodeTheme,
+  useRoomNavigate,
   useRpc,
   type PluginFileOpenerProps,
 } from "@cloudroom/plugin-sdk/app";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type * as Monaco from "monaco-editor";
 import type { rpcContract } from "./server.js";
 import { FileTreeDrawer, type PathEntry } from "./src/file-tree.js";
@@ -24,7 +26,6 @@ import {
   setActiveEditor,
   syncOverflowTheme,
 } from "./src/monaco.js";
-import { EditorToolbar, StatusBanner, type SaveIndicator } from "./src/toolbar.js";
 
 type SaveStatus =
   | { state: "clean" | "dirty" | "saving" | "conflict" }
@@ -59,8 +60,41 @@ function scrollToLines(
   ed.revealRangeInCenter(sel);
 }
 
-function FileEditorView({ path, source, Original, experimental_lineRange }: PluginFileOpenerProps) {
+function StatusBanner({
+  tone,
+  message,
+  actions,
+}: {
+  tone: "error" | "warning";
+  message: string;
+  actions?: readonly { label: string; onClick: () => void }[];
+}) {
+  return (
+    <div
+      role="status"
+      className={cn(
+        "flex shrink-0 items-center gap-2 px-4 py-1.5 text-xs",
+        tone === "error" ? "bg-destructive/10 text-destructive" : "bg-surface-recessed text-foreground",
+      )}
+    >
+      <span>{message}</span>
+      {actions?.map((a) => (
+        <button
+          key={a.label}
+          type="button"
+          onClick={a.onClick}
+          className="cursor-pointer rounded-sm font-medium underline underline-offset-2 hover:opacity-80 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {a.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function FileEditorView({ path, source, Original, experimental_lineRange, experimental_FileMenu: FileMenu }: PluginFileOpenerProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useRoomNavigate();
   const codeTheme = experimental_useCodeTheme();
   const themeRef = useRef(codeTheme);
   themeRef.current = codeTheme;
@@ -71,8 +105,10 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
   const navRef = useRef({ path, lineRange: experimental_lineRange });
   const digestRef = useRef<string | null>(null);
 
-  const [currentPath, setCurrentPath] = useState(path);
-  useEffect(() => setCurrentPath(path), [path]);
+  // Another file picked in the tree, where it can't get its own tab. Ends when the tab itself changes file.
+  const [picked, setPicked] = useState<{ tabPath: string; path: string } | null>(null);
+  const currentPath = picked?.tabPath === path ? picked.path : path;
+  const setCurrentPath = (next: string) => setPicked({ tabPath: path, path: next });
 
   const [loadStatus, setLoadStatus] = useState<LoadStatus>({ state: "loading" });
   const [saveStatus, setSaveStatusRaw] = useState<SaveStatus>({ state: "clean" });
@@ -269,14 +305,22 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
 
   if (loadStatus.state === "fallback") return <Original />;
 
-  const indicator: SaveIndicator =
-    loadStatus.state === "error" || saveStatus.state === "error" || saveStatus.state === "conflict"
-      ? "error"
-      : saveStatus.state === "saving"
-        ? "saving"
-        : saveStatus.state === "dirty"
-          ? "dirty"
-          : "clean";
+  const status =
+    saveStatus.state === "saving" ? "Saving…"
+      : saveStatus.state === "error" || saveStatus.state === "conflict" ? "Could not save. Unsaved changes"
+      : saveStatus.state === "dirty" ? "Unsaved changes"
+      : null;
+
+  /** Each file gets its own tab, so a tab always names the file it shows. */
+  const openInOwnTab = (next: string) => {
+    const target =
+      source.kind === "workspace" && source.environmentId
+        ? { kind: source.kind, environmentId: source.environmentId, path: next }
+        : source.kind === "thread-storage" && source.threadId
+          ? { kind: source.kind, threadId: source.threadId, path: next }
+          : null;
+    return target !== null && navigate.experimental_openFilePreview({ target, location: null });
+  };
 
   const banner =
     loadStatus.state === "error" ? (
@@ -322,6 +366,12 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
       />
     ) : saveStatus.state === "error" ? (
       <StatusBanner tone="error" message={saveStatus.detail} />
+    ) : currentPath !== path ? (
+      <StatusBanner
+        tone="warning"
+        message={`Showing ${currentPath}`}
+        actions={[{ label: `Back to ${path.split("/").at(-1)}`, onClick: () => setCurrentPath(path) }]}
+      />
     ) : null;
 
   return (
@@ -337,25 +387,31 @@ function FileEditorView({ path, source, Original, experimental_lineRange }: Plug
           background={resolveEditorBg(codeTheme.theme)}
           onClose={() => setFilesOpen(false)}
           onSelectFile={(next) => {
-            if (next === currentPath) return;
+            if (next === currentPath || openInOwnTab(next)) return;
             if (saveStatusRef.current.state === "dirty") setConfirmSwitchTo(next);
             else setCurrentPath(next);
           }}
         />
       ) : null}
-      <EditorToolbar
-        path={currentPath}
-        indicator={indicator}
-        refreshing={refreshing}
-        wrapped={wrapped}
-        filesOpen={filesOpen}
-        onRefresh={() => {
-          if (["dirty", "error"].includes(saveStatusRef.current.state)) setConfirmDiscard(true);
-          else void reloadDisk();
-        }}
-        onToggleWrap={() => setWrapped((w) => !w)}
-        onToggleFiles={() => setFilesOpen((o) => !o)}
-      />
+      {FileMenu ? (
+        <FileMenu
+          status={status}
+          items={[
+            { id: "wrap", label: "Wrap lines", icon: "TextWrap", checked: wrapped, onSelect: () => setWrapped((w) => !w) },
+            { id: "files", label: "Show files", icon: "Folder", checked: filesOpen, onSelect: () => setFilesOpen((o) => !o) },
+            {
+              id: "reload",
+              label: "Reload from disk",
+              icon: "RotateCcw",
+              disabled: refreshing,
+              onSelect: () => {
+                if (["dirty", "error"].includes(saveStatusRef.current.state)) setConfirmDiscard(true);
+                else void reloadDisk();
+              },
+            },
+          ]}
+        />
+      ) : null}
       {banner}
       <div ref={hostRef} className="min-h-0 flex-1" />
     </div>

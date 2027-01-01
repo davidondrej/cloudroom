@@ -167,6 +167,9 @@ export function carriesCustomInstructions(input: readonly PromptInput[]): boolea
   return input.some((part) => part.type === "text" && part.text.includes(BLOCK));
 }
 
+/** Harnesses read everything after a leading command as arguments. A path like /tmp/file isn't a command. */
+export const SLASH_COMMAND = /^\s*\/[\w:-]+(?:\s|$)/u;
+
 /** Commands and empty messages never reach the agent as a message, so they carry no instructions. */
 export function takesInstructions(input: PromptInput[]): boolean {
   return input.length > 0 &&
@@ -199,7 +202,8 @@ export function prepareCustomInstructionInput(
   original: Input,
   fresh = false,
 ): Input {
-  const takes = takesInstructions(original.input);
+  const first = original.input[0];
+  const takes = takesInstructions(original.input) && !(first?.type === "text" && SLASH_COMMAND.test(first.text));
   // A new session that starts without a message gets them with its first one.
   if (fresh && !takes) markCustomInstructionsLost(db, context.threadId);
   const input = takes

@@ -310,8 +310,11 @@ export function registerUpdatesCommands(
           }
         }
 
-        if (outputJson(opts, { results })) return;
         const failed = results.filter((r) => !r.success).length;
+        if (outputJson(opts, { results })) {
+          if (failed > 0) process.exitCode = 1;
+          return;
+        }
         if (failed > 0) {
           throw new Error(
             `${failed} update${failed === 1 ? "" : "s"} failed.`,

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useContext, useMemo, useState } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import {
   buildDirectMediaFilePreview,
@@ -6,13 +6,14 @@ import {
   type EnvironmentFilePreviewSource,
   type FilePreview,
   type FilePreviewLineRange,
-  type WorkspaceFilePreviewStatusLabel,
 } from "@cloudroom/client-core";
 import {
   AgentFileEditContext,
   useAgentFileEdit,
 } from "@/components/right-panel/tabs/agent-file-edit";
+import { PluginFileMenuContext } from "@/components/right-panel/shell/file-bar";
 import { SecondaryPanelFilePreview } from "@/components/right-panel/tabs/file-preview";
+import { appendMediaRefreshParam } from "@/components/right-panel/tabs/file-preview-renderers";
 import { useSaveTarget } from "@/components/right-panel/tabs/SaveFile";
 import {
   buildMarkdownFileImageRouting,
@@ -26,6 +27,7 @@ import {
 import { useHostFilePreview } from "@/hooks/queries/host-file-preview-query";
 import { useProjectFilePreview } from "@/hooks/queries/project-queries";
 import {
+  useThread,
   useThreadHostFilePreview,
   useThreadStorageFilePreview,
 } from "@/hooks/queries/thread-queries";
@@ -69,6 +71,26 @@ function toPreviewBinding(q: UseQueryResult<FilePreview>) {
   };
 }
 
+// Direct images reuse the same URL even when a reply overwrites the file.
+// Read the cached thread only, and defer reloads of a closed panel until it reopens.
+function useThreadImage(
+  preview: FilePreview | undefined,
+  threadId: string | null | undefined,
+  isPanelOpen: boolean,
+) {
+  const id = preview?.kind === "image" ? threadId : null;
+  const repliedAt = useThread(id ?? "", { enabled: false }).data?.latestAttentionAt;
+  const [version, setVersion] = useState(repliedAt);
+  if (isPanelOpen && version !== repliedAt) setVersion(repliedAt);
+  if (!id || !version || !preview) return preview;
+  return { ...preview, url: appendMediaRefreshParam(preview.url, version, "reply") };
+}
+
+/** A plugin that shows the file reads it itself. */
+function useNeedsContents(isPanelOpen: boolean): boolean {
+  return useContext(PluginFileMenuContext) === null && isPanelOpen;
+}
+
 export function WorkspaceFilePreviewTabContent({
   activePath,
   copyPath = null,
@@ -82,7 +104,6 @@ export function WorkspaceFilePreviewTabContent({
   onRevealInFinder,
   onOpenInBrowser,
   source,
-  statusLabel,
   threadId,
 }: {
   activePath: string;
@@ -97,9 +118,9 @@ export function WorkspaceFilePreviewTabContent({
   onRevealInFinder?: (path: string) => void;
   onOpenInBrowser?: (path: string) => void;
   source: EnvironmentFilePreviewSource | null;
-  statusLabel: WorkspaceFilePreviewStatusLabel | null;
   threadId?: string | null;
 }) {
+  const needsContents = useNeedsContents(isPanelOpen);
   const workingTreeMedia =
     source?.kind === "working-tree" &&
     getMediaFilePreviewType(activePath) !== null;
@@ -159,7 +180,7 @@ export function WorkspaceFilePreviewTabContent({
     activePath,
     source,
     {
-      enabled: isPanelOpen && !directMedia && !awaitingMediaUrl,
+      enabled: needsContents && !directMedia && !awaitingMediaUrl,
     },
   );
 
@@ -211,6 +232,12 @@ export function WorkspaceFilePreviewTabContent({
     threadId,
   ]);
 
+  const preview = useThreadImage(
+    binding.filePreview,
+    source?.kind === "working-tree" ? threadId : null,
+    isPanelOpen,
+  );
+
   // A Local thread reads the same path as a host file, like a link to its real path. Git refs stay jailed.
   if (
     hostFallbackPath !== null &&
@@ -241,6 +268,7 @@ export function WorkspaceFilePreviewTabContent({
     <AgentFileEditContext.Provider value={activeEdit}>
       <SecondaryPanelFilePreview
         {...binding}
+        filePreview={preview}
         activePath={activePath}
         copyPath={copyPath}
         htmlPreviewUrl={
@@ -258,7 +286,6 @@ export function WorkspaceFilePreviewTabContent({
           downloadUrl ? () => downloadFrom(downloadUrl, activePath) : undefined
         }
         saveTarget={saveTarget}
-        statusLabel={statusLabel}
       />
     </AgentFileEditContext.Provider>
   );
@@ -298,7 +325,7 @@ export function ProjectFilePreviewTabContent({
     activePath,
     { environmentId, hostId },
     {
-      enabled: isPanelOpen,
+      enabled: useNeedsContents(isPanelOpen),
     },
   );
   const routing = useMemo(
@@ -329,9 +356,11 @@ export function ProjectFilePreviewTabContent({
       threadId,
     ],
   );
+  const preview = useThreadImage(q.data, threadId, isPanelOpen);
   return (
     <SecondaryPanelFilePreview
       {...toPreviewBinding(q)}
+      filePreview={preview}
       activePath={activePath}
       copyPath={copyPath}
       lineRange={lineRange}
@@ -339,7 +368,6 @@ export function ProjectFilePreviewTabContent({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
-      statusLabel={null}
     />
   );
 }
@@ -373,7 +401,7 @@ export function HostFilePreviewTabContent({
   threadId: string;
 }) {
   const q = useThreadHostFilePreview(threadId, environmentId, activePath, {
-    enabled: isPanelOpen,
+    enabled: useNeedsContents(isPanelOpen),
   });
   const saveTarget = useSaveTarget(threadId, activePath);
   const routing = useMemo(
@@ -390,9 +418,11 @@ export function HostFilePreviewTabContent({
       }),
     [activePath, markdownLinkRouting, threadId],
   );
+  const preview = useThreadImage(q.data, threadId, isPanelOpen);
   return (
     <SecondaryPanelFilePreview
       {...toPreviewBinding(q)}
+      filePreview={preview}
       activePath={activePath}
       copyPath={copyPath}
       htmlPreviewUrl={buildRawFilesystemHtmlContentUrl(threadId, activePath)}
@@ -411,7 +441,6 @@ export function HostFilePreviewTabContent({
           ))
       }
       saveTarget={saveTarget}
-      statusLabel={null}
     />
   );
 }
@@ -431,7 +460,9 @@ export function HostScopedFilePreviewTabContent({
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
 }) {
-  const q = useHostFilePreview(hostId, activePath, { enabled: isPanelOpen });
+  const q = useHostFilePreview(hostId, activePath, {
+    enabled: useNeedsContents(isPanelOpen),
+  });
   const leaseUrl = q.data?.url;
   const routing = useMemo(
     () =>
@@ -452,7 +483,6 @@ export function HostScopedFilePreviewTabContent({
       markdownLinkRouting={routing}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
-      statusLabel={null}
     />
   );
 }
@@ -481,7 +511,7 @@ export function ThreadStorageFilePreviewTabContent({
   threadId: string;
 }) {
   const q = useThreadStorageFilePreview(threadId, activePath, {
-    enabled: isPanelOpen,
+    enabled: useNeedsContents(isPanelOpen),
   });
   const saveTarget = useSaveTarget(threadId, copyPath);
   const rawUrl = buildThreadStorageRawContentUrl(threadId, activePath);
@@ -497,9 +527,11 @@ export function ThreadStorageFilePreviewTabContent({
       }),
     [activePath, markdownLinkRouting, threadId],
   );
+  const preview = useThreadImage(q.data, threadId, isPanelOpen);
   return (
     <SecondaryPanelFilePreview
       {...toPreviewBinding(q)}
+      filePreview={preview}
       activePath={activePath}
       copyPath={copyPath}
       htmlPreviewUrl={rawUrl}
@@ -511,7 +543,6 @@ export function ThreadStorageFilePreviewTabContent({
       onOpenInBrowser={onOpenInBrowser}
       onDownload={() => downloadFrom(rawUrl, activePath)}
       saveTarget={saveTarget}
-      statusLabel={null}
     />
   );
 }

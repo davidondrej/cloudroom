@@ -1133,7 +1133,12 @@ impl Local {
                     .thread_reports
                     .retain(|report| report["kind"] != "archived");
             }
-            "continuing" => session.continuing = record.data["session"].as_str().map(str::to_owned),
+            "continuing" => {
+                session.continuing = record.data["session"].as_str().map(str::to_owned);
+                if let Some(taken) = record.data["taken"].as_str() {
+                    session.continued_by = Some(taken.to_owned());
+                }
+            }
             "continued" => {
                 session.continued = Some(record.data.clone());
                 session.service_tier = prompt::service_tier(&record.data);

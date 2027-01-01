@@ -309,13 +309,18 @@ function CompactThreadChat({
             ...(tier ? { serviceTier: tier } : {}),
           }
         : {}),
-      ...(exec.effectivePermissionMode !== undefined && !isCloud ? { permissionMode: exec.effectivePermissionMode } : {}),
+      // Send a mode only from the server's defaults, like the thread composer. Without them the picker is hidden, and a
+      // saved mode the agent no longer offers (Manual on a Full-only agent) clamps to Full here. The server refuses it instead.
+      ...(exec.effectivePermissionMode !== undefined && !isCloud && exec.hasConcreteDefaults
+        ? { permissionMode: exec.effectivePermissionMode }
+        : {}),
     };
   }, [
     exec.creation.supportsServiceTier,
     exec.effectivePermissionMode,
     exec.effectiveSelectedModel,
     exec.followUpReasoningLevel,
+    exec.hasConcreteDefaults,
     exec.omitInheritedReasoningDuringLocalSwitch,
     exec.serviceTier,
     isCloud,

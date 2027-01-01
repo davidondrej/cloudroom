@@ -67,6 +67,12 @@ export interface ExperimentalHostPaths {
   readonly dataDir: string;
   /** Temporary directory scoped to this worker process. */
   readonly tempDir: string;
+  /**
+   * Temporary directory scoped to this worker process in the daemon's own
+   * `.cloudroom-tmp`, which agent sandboxes can't see. Older daemons don't
+   * set it.
+   */
+  readonly privateTempDir?: string;
 }
 
 export type ExperimentalHostWatchChangeType = "create" | "update" | "delete";

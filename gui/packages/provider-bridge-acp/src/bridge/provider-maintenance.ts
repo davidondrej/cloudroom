@@ -17,6 +17,8 @@ import type {
   ProviderUsageWindow,
 } from "@cloudroom/provider-bridge-protocol";
 import {
+  CURL_HTTPS_ONLY,
+  POWERSHELL_TLS12,
   clampPercent,
   compareVersions,
   downloadedInstallerCommand,
@@ -154,8 +156,8 @@ function readAccountEmail(): string | null {
 
 export interface AcpMaintenanceDialect {
   loginCommand: string;
-  /** `installedExecutable` is the resolved CLI, or null when it is missing. */
-  installer(installedExecutable: string | null): ProviderInstallationCommand;
+  /** `installedExecutable` is the resolved CLI, or null when it is missing. The agent's own installer by default. */
+  installer?(installedExecutable: string | null): ProviderInstallationCommand;
   /** The newest released version, when the agent publishes one. */
   latestVersion?(): Promise<string | null>;
   /** The lowest version that counts as having `latestVersion`; that version itself by default. */
@@ -181,6 +183,14 @@ const npmPackageSchema = z
   .string()
   .regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u);
 
+/** Variables for the script, such as which release it installs (#6175). Values are single-quoted in both shells. */
+const installerEnvSchema = z
+  .record(
+    z.string().regex(/^[A-Z][A-Z0-9_]*$/u),
+    z.string().regex(/^[A-Za-z0-9 @:/._=+-]+$/u),
+  )
+  .optional();
+
 const acpScriptInstallerSchema = z.object({
   scriptUrl: installerUrlSchema,
   scriptSha256: installerSha256Schema.optional(),
@@ -190,6 +200,8 @@ const acpScriptInstallerSchema = z.object({
   args: z.array(installerArgSchema).max(8).default([]),
   /** Script-level flags for the Windows PowerShell installer (#2715). */
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
+  env: installerEnvSchema,
+  powershellEnv: installerEnvSchema,
   /** Windows installs this npm package instead when Git Bash has no unzip (#3441). */
   windowsNpmPackage: npmPackageSchema.optional(),
 });
@@ -268,24 +280,29 @@ export function acpInstallerCommand(
     );
     const url = installer.powershellUrl;
     const sha256 = installer.powershellSha256;
-    if (powershellArgs.length > 0 || sha256 !== undefined) {
+    const env = Object.entries(installer.powershellEnv ?? {});
+    if (powershellArgs.length > 0 || sha256 !== undefined || env.length > 0) {
       const run = (source: string) =>
-        [`& ([scriptblock]::Create(${source}))`, ...powershellArgs].join(" ");
+        [
+          ...env.map(([name, value]) => `$env:${name} = '${value}';`),
+          `& ([scriptblock]::Create(${source}))`,
+          ...powershellArgs,
+        ].join(" ");
       // A pinned script is downloaded into memory, hashed, and those same
-      // bytes run (#3823): no file to outlive a killed install. TLS 1.2 is
-      // off by default in older Windows PowerShell.
-      const displayCommand =
-        sha256 === undefined
-          ? run(`(irm ${url})`)
+      // bytes run (#3823): no file to outlive a killed install.
+      const displayCommand = [
+        POWERSHELL_TLS12,
+        ...(sha256 === undefined
+          ? [run(`(irm ${url})`)]
           : [
-              "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;",
               `$b = (New-Object Net.WebClient).DownloadData('${url}');`,
               "$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower();",
               `if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" };`,
               run(
                 "[Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF)",
               ),
-            ].join(" ");
+            ]),
+      ].join(" ");
       // Fail on download errors (a null irm result otherwise creates an empty
       // scriptblock and exits 0) and propagate $LASTEXITCODE, which scriptblock-run
       // installers like Hermes set on failure instead of calling exit (#2715).
@@ -314,7 +331,7 @@ export function acpInstallerCommand(
   const script = [
     'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
     "trap 'rm -f \"$tmp\"' EXIT",
-    `curl -fsSL ${installer.scriptUrl} -o "$tmp"`,
+    `curl -fsSL ${CURL_HTTPS_ONLY} ${installer.scriptUrl} -o "$tmp"`,
     ...(installer.scriptSha256 === undefined
       ? []
       : [
@@ -322,7 +339,14 @@ export function acpInstallerCommand(
           'sha=$( (sha256sum "$tmp" || shasum -a 256 "$tmp") 2>/dev/null | cut -c1-64)',
           `{ [ "$sha" = ${installer.scriptSha256} ] || { echo "Refusing to run ${installer.scriptUrl}: its SHA-256 $sha is not the pinned ${installer.scriptSha256}" >&2; exit 1; }; }`,
         ]),
-    ['bash "$tmp"', ...installer.args, "</dev/null"].join(" "),
+    [
+      ...Object.entries(installer.env ?? {}).map(
+        ([name, value]) => `${name}='${value}'`,
+      ),
+      'bash "$tmp"',
+      ...installer.args,
+      "</dev/null",
+    ].join(" "),
   ].join(" && ");
   if (platform === "win32" && installer.windowsNpmPackage !== undefined) {
     // OpenCode's script needs unzip, which MinGit lacks (#3441). Git's sh runs
@@ -515,6 +539,10 @@ async function probeAcpCli(
     return { version: null, missing: true };
   }
   const { version, failedOutput } = await probeCliVersion(command);
+  // Grok Build 2.x also takes the name `cursor-agent`. Cursor's own versions are dates, like 2026.12.29.
+  if (name === "cursor-agent" && /^\d\./u.test(version ?? "")) {
+    return { version: null, missing: true };
+  }
   return {
     version,
     missing: name === "grok" && GROK_WRAPPER_MISSING.test(failedOutput ?? ""),
@@ -845,7 +873,13 @@ export async function getAcpProviderUsage(
   if (args.maintenance === undefined) return { supported: false };
   const executable =
     args.command === null ? null : await resolveExecutablePath(args.command);
-  if (executable === null) {
+  if (
+    args.command === null ||
+    executable === null ||
+    // Grok Build can hold the name `cursor-agent`, and cmux's `grok` can be a stand-in.
+    (/^(?:cursor-agent|grok)$/u.test(path.parse(args.command).name) &&
+      (await probeAcpCli(args.command, executable)).missing)
+  ) {
     return { supported: true, usage: { status: "not_installed" } };
   }
   return args.maintenance.readUsage(executable);
@@ -966,6 +1000,95 @@ async function readCursorUsage(): Promise<ProviderUsageResult> {
     };
   }
 }
+
+/** Runs Grok's CLI for one JSON answer. Its error, in its own words, is what the user sees. */
+async function readGrokJson<T>(
+  command: string,
+  args: string[],
+  schema: z.ZodType<T>,
+): Promise<T> {
+  const { stdout } = await execFileAsync(command, args, {
+    timeout: USAGE_FETCH_TIMEOUT_MS,
+    windowsHide: true,
+  }).catch((error: { stderr?: string; message: string }) => {
+    throw new Error(
+      error.stderr?.trim().split("\n")[0]?.replace(/^Error: /u, "") ||
+        error.message,
+    );
+  });
+  return schema.parse(JSON.parse(stdout));
+}
+
+const readGrokAccount = async (command: string) => {
+  const account = await readGrokJson(
+    command,
+    ["whoami", "--format", "json"],
+    z.object({
+      isAuthenticated: z.boolean(),
+      userInfo: z.object({ email: z.string().nullish() }).nullish(),
+    }),
+  );
+  return account.isAuthenticated
+    ? { email: account.userInfo?.email ?? null }
+    : null;
+};
+
+const grokUsageSchema = z.object({
+  plan: z.string().nullish(),
+  period: z.string().nullish(),
+  usedPercent: z.number().nullish(),
+  resetsAt: z.string().nullish(),
+});
+
+export const GROK_ACP_MAINTENANCE: AcpMaintenanceDialect = {
+  loginCommand: "grok login",
+  latestVersion: hourlyLatestVersion(() =>
+    fetchText("https://x.ai/cli/unified/latest"),
+  ),
+  readAccount: readGrokAccount,
+  readUsage: async (command) => {
+    try {
+      const account = await readGrokAccount(command);
+      if (account === null) {
+        return { supported: true, usage: { status: "unauthenticated" } };
+      }
+      const { plan, period, usedPercent, resetsAt } = await readGrokJson(
+        command,
+        ["usage", "--json"],
+        grokUsageSchema,
+      );
+      return {
+        supported: true,
+        usage: {
+          status: "ok",
+          accountEmail: account.email,
+          planLabel: plan ?? null,
+          windows:
+            usedPercent == null
+              ? []
+              : [
+                  {
+                    label:
+                      period === "monthly" ? "Monthly limit" : "Weekly limit",
+                    usedPercent: clampPercent(usedPercent),
+                    resetsAt: resetsAt ?? null,
+                  },
+                ],
+        },
+      };
+    } catch (error) {
+      return {
+        supported: true,
+        usage: {
+          status: "error",
+          message: error instanceof Error ? error.message : String(error),
+          planLabel: null,
+          accountEmail: null,
+        },
+      };
+    }
+  },
+};
 
 const ANTIGRAVITY_ACCOUNT_TTL_MS = 60_000;
 const ANTIGRAVITY_TIER_TTL_MS = 60 * 60_000;

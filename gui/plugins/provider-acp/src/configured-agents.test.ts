@@ -111,6 +111,26 @@ describe("resolveConfiguredAcpAgents", () => {
     expect(resolved.agents[0]?.permissionModes).toEqual(["full"]);
   });
 
+  it("keeps Devin Full access only when an entry replaces it", () => {
+    const resolved = resolveConfiguredAcpAgents({
+      settingValue: JSON.stringify([
+        {
+          id: "devin",
+          displayName: "Devin",
+          command: "/opt/devin",
+          args: ["acp"],
+        },
+      ]),
+      legacyEntries: [],
+      reservedProviderIds: reserved,
+      shippedAgents: KNOWN_ACP_AGENTS,
+    });
+
+    expect(resolved.agents.map((agent) => agent.id)).toEqual(["acp-devin"]);
+    expect(resolved.warnings).toEqual([]);
+    expect(resolved.agents[0]?.permissionModes).toEqual(["full"]);
+  });
+
   it("keeps a legacy entry's native skill roots and declares them", () => {
     const resolved = resolveConfiguredAcpAgents({
       settingValue: "",

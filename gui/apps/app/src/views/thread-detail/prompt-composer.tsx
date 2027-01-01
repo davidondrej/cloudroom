@@ -1141,10 +1141,11 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
     ? cloudFeatureSupported(exec.cloudConnection.data, thread.providerId, "compact")
     : exec.creation.providers.find((p) => p.id === thread.providerId)
         ?.capabilities.supportsManualCompaction === true;
+  // A hidden thread (the Director, a side chat) would come back as a normal one.
   const canFresh =
-    !isCloud &&
+    thread.visibility === "visible" &&
     thread.parentThreadId === null &&
-    onCreateNewThreadInEnvironment !== undefined;
+    (isCloud || onCreateNewThreadInEnvironment !== undefined);
   const isCodex = thread.providerId === "codex";
   const generalSettings = useSystemConfig({ enabled: isCodex }).data
     ?.generalSettings;

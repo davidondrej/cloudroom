@@ -23,7 +23,7 @@ export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor" | A
 
 const APPS: Record<MoreHarness, string> = {
   pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor",
-  "acp-antigravity": "Antigravity", "acp-opencode": "OpenCode", "acp-cursor": "Cursor",
+  "acp-antigravity": "Antigravity", "acp-opencode": "OpenCode", "acp-cursor": "Cursor", "acp-grok": "Grok Build",
 };
 const piAgentDir = () => process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 const piBridgeDir = () =>

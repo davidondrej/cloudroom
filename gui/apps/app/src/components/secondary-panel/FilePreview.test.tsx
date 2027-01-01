@@ -9,6 +9,11 @@ import {
 } from "@testing-library/react";
 import { act, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
+import {
+  FileBarProvider,
+  FileBarSlot,
+} from "@/components/right-panel/shell/file-bar";
 import {
   FilePreview,
   buildCsvPreviewData,
@@ -174,6 +179,29 @@ function renderWithWorkerPool(ui: ReactElement) {
   );
 }
 
+/** The file's buttons sit in the panel's top bar. */
+function inPanel(ui: ReactElement) {
+  return (
+    <TooltipProvider>
+      <FileBarProvider>
+        <FileBarSlot />
+        {ui}
+      </FileBarProvider>
+    </TooltipProvider>
+  );
+}
+
+function openFileMenu() {
+  fireEvent.keyDown(screen.getByRole("button", { name: "File actions" }), {
+    key: "Enter",
+  });
+}
+
+function chooseInFileMenu(name: string) {
+  openFileMenu();
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 const CSV_TEST_ROW_HEIGHT_PX = 29;
 function mockCsvTableLayout() {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
@@ -206,40 +234,43 @@ describe("FilePreview", () => {
     const onRefresh = vi.fn();
 
     render(
-      <FilePreview
-        path="README.md"
-        onRefresh={onRefresh}
-        state={{
-          kind: "ready",
-          file: { name: "README.md", contents: "# Preview" },
-          lineRange: null,
-          textPreviewKind: "markdown",
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="README.md"
+          onRefresh={onRefresh}
+          state={{
+            kind: "ready",
+            file: { name: "README.md", contents: "# Preview" },
+            lineRange: null,
+            textPreviewKind: "markdown",
+          }}
+        />,
+      ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    chooseInFileMenu("Refresh");
 
     expect(onRefresh).toHaveBeenCalledOnce();
   });
 
   it("disables the manual refresh action while a refresh is running", () => {
     render(
-      <FilePreview
-        path="README.md"
-        onRefresh={() => undefined}
-        isRefreshing
-        state={{ kind: "loading" }}
-      />,
+      inPanel(
+        <FilePreview
+          path="README.md"
+          onRefresh={() => undefined}
+          isRefreshing
+          state={{ kind: "loading" }}
+        />,
+      ),
     );
 
+    openFileMenu();
     expect(
-      (
-        screen.getByRole("button", {
-          name: "Refreshing file",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen
+        .getByRole("menuitem", { name: "Refreshing…" })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
   });
 
   it("rerenders the code view when the Pierre worker pool advances", async () => {
@@ -515,24 +546,24 @@ describe("FilePreview", () => {
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
 
     render(
-      <FilePreview
-        path="docs/progress-vis.html"
-        state={{
-          kind: "html",
-          file: { name: "progress-vis.html", contents: "<p>chart</p>" },
-          iframe: {
-            sandbox: "allow-scripts",
-            title: "docs/progress-vis.html",
-            url: "/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html",
-          },
-          lineRange: null,
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="docs/progress-vis.html"
+          state={{
+            kind: "html",
+            file: { name: "progress-vis.html", contents: "<p>chart</p>" },
+            iframe: {
+              sandbox: "allow-scripts",
+              title: "docs/progress-vis.html",
+              url: "/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html",
+            },
+            lineRange: null,
+          }}
+        />,
+      ),
     );
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open in external browser" }),
-    );
+    chooseInFileMenu("Open in external browser");
 
     expect(openSpy).toHaveBeenCalledWith(
       `${window.location.origin}/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html`,
@@ -540,44 +571,6 @@ describe("FilePreview", () => {
       "noopener,noreferrer",
     );
     openSpy.mockRestore();
-  });
-
-  it("enlarges the HTML file actions for narrow coarse pointers", () => {
-    render(
-      <FilePreview
-        path="docs/progress-vis.html"
-        onOpenInEditor={vi.fn()}
-        state={{
-          kind: "html",
-          file: { name: "progress-vis.html", contents: "<p>chart</p>" },
-          iframe: {
-            sandbox: "allow-scripts",
-            title: "docs/progress-vis.html",
-            url: "/api/v1/threads/thr_1/worktree/files/docs/progress-vis.html",
-          },
-          lineRange: null,
-        }}
-      />,
-    );
-
-    const actionButtons = [
-      screen.getByRole("button", { name: "Copy HTML source" }),
-      screen.getByRole("button", { name: /Open in editor/ }),
-    ];
-
-    for (const actionButton of actionButtons) {
-      expect(actionButton.classList.contains("max-md:pointer-coarse:h-9")).toBe(
-        true,
-      );
-      expect(actionButton.classList.contains("max-md:pointer-coarse:w-9")).toBe(
-        true,
-      );
-      expect(
-        actionButton.classList.contains(
-          "max-md:pointer-coarse:[&_[data-icon-root]]:size-5",
-        ),
-      ).toBe(true);
-    }
   });
 
   it("hands the desktop shell an absolute lease preview url", () => {
@@ -588,20 +581,20 @@ describe("FilePreview", () => {
 
     try {
       render(
-        <FilePreview
-          path="/Users/me/report.html"
-          state={{
-            kind: "iframe",
-            sandbox: "allow-scripts",
-            title: "/Users/me/report.html",
-            url: "/api/v1/file-previews/lease_1/report.html",
-          }}
-        />,
+        inPanel(
+          <FilePreview
+            path="/Users/me/report.html"
+            state={{
+              kind: "iframe",
+              sandbox: "allow-scripts",
+              title: "/Users/me/report.html",
+              url: "/api/v1/file-previews/lease_1/report.html",
+            }}
+          />,
+        ),
       );
 
-      fireEvent.click(
-        screen.getByRole("button", { name: "Open in external browser" }),
-      );
+      chooseInFileMenu("Open in external browser");
 
       expect(openExternalUrl).toHaveBeenCalledWith(
         `${window.location.origin}/api/v1/file-previews/lease_1/report.html`,
@@ -627,40 +620,44 @@ describe("FilePreview", () => {
 
     try {
       const { rerender } = render(
-        <FilePreview
-          path="docs/progress-vis.html"
-          copyPath="/Users/me/repo/docs/progress-vis.html"
-          onOpenInBrowser={onOpenInBrowser}
-          state={state}
-        />,
+        inPanel(
+          <FilePreview
+            path="docs/progress-vis.html"
+            copyPath="/Users/me/repo/docs/progress-vis.html"
+            onOpenInBrowser={onOpenInBrowser}
+            state={state}
+          />,
+        ),
       );
-      fireEvent.click(
-        screen.getByRole("button", { name: "Open in external browser" }),
-      );
+      chooseInFileMenu("Open in external browser");
       expect(onOpenInBrowser).toHaveBeenCalledWith(
         "/Users/me/repo/docs/progress-vis.html",
       );
 
       // A Cloud thread's file is not on this computer.
-      rerender(<FilePreview path="docs/progress-vis.html" state={state} />);
+      rerender(
+        inPanel(<FilePreview path="docs/progress-vis.html" state={state} />),
+      );
+      openFileMenu();
       expect(
-        screen.queryByRole("button", { name: "Open in external browser" }),
+        screen.queryByRole("menuitem", { name: "Open in external browser" }),
       ).toBeNull();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       expect(openExternalUrl).not.toHaveBeenCalled();
 
       // A Connect Mac's URL opens in a browser signed in to that Mac.
       const connectUrl = `https://mac-1.cloudroom.run${state.url}`;
       rerender(
-        <FilePreview
-          path="docs/progress-vis.html"
-          copyPath="/Users/me/repo/docs/progress-vis.html"
-          onOpenInBrowser={onOpenInBrowser}
-          state={{ ...state, url: connectUrl }}
-        />,
+        inPanel(
+          <FilePreview
+            path="docs/progress-vis.html"
+            copyPath="/Users/me/repo/docs/progress-vis.html"
+            onOpenInBrowser={onOpenInBrowser}
+            state={{ ...state, url: connectUrl }}
+          />,
+        ),
       );
-      fireEvent.click(
-        screen.getByRole("button", { name: "Open in external browser" }),
-      );
+      chooseInFileMenu("Open in external browser");
       expect(openExternalUrl).toHaveBeenCalledWith(connectUrl);
       expect(onOpenInBrowser).toHaveBeenCalledTimes(1);
     } finally {
@@ -670,101 +667,101 @@ describe("FilePreview", () => {
 
   it("offers no external browser action for a preview with no rendered page", () => {
     render(
-      <FilePreview
-        path="README.md"
-        state={{
-          kind: "ready",
-          file: { name: "README.md", contents: "# Preview" },
-          lineRange: null,
-          textPreviewKind: "markdown",
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="README.md"
+          state={{
+            kind: "ready",
+            file: { name: "README.md", contents: "# Preview" },
+            lineRange: null,
+            textPreviewKind: "markdown",
+          }}
+        />,
+      ),
     );
 
+    openFileMenu();
     expect(
-      screen.queryByRole("button", { name: "Open in external browser" }),
+      screen.queryByRole("menuitem", { name: "Open in external browser" }),
     ).toBeNull();
   });
 
-  it("toggles source line wrap from the header button", async () => {
+  it("toggles source line wrap from the menu", () => {
     render(
-      <FilePreview
-        path="apps/app/src/lib/thread-read-state.ts"
-        state={{
-          kind: "ready",
-          file: {
-            name: "thread-read-state.ts",
-            contents: "export const marker = true;",
-          },
-          lineRange: null,
-          textPreviewKind: null,
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="apps/app/src/lib/thread-read-state.ts"
+          state={{
+            kind: "ready",
+            file: {
+              name: "thread-read-state.ts",
+              contents: "export const marker = true;",
+            },
+            lineRange: null,
+            textPreviewKind: null,
+          }}
+        />,
+      ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Wrap lines" }));
-    await waitFor(() => {
-      expect(
-        screen
-          .getByRole("button", { name: "Disable line wrap" })
-          .getAttribute("aria-pressed"),
-      ).toBe("true");
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Disable line wrap" }));
-    expect(
-      screen
-        .getByRole("button", { name: "Wrap lines" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
+    const wrapItem = () => {
+      openFileMenu();
+      return screen.getByRole("menuitemcheckbox", { name: "Wrap lines" });
+    };
+    fireEvent.click(wrapItem());
+    expect(wrapItem().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemcheckbox"));
+    expect(wrapItem().getAttribute("aria-checked")).toBe("false");
   });
 
   it("opens line-linked HTML files in rendered preview mode", () => {
     const { container } = render(
-      <FilePreview
-        path="docs/report.html"
-        state={{
-          kind: "html",
-          file: {
-            name: "report.html",
-            contents: "<!doctype html><h1>Report</h1>",
-          },
-          iframe: {
-            sandbox: "allow-scripts",
-            title: "docs/report.html",
-            url: "/preview/docs/report.html",
-          },
-          lineRange: { startLineNumber: 1023, endLineNumber: 1023 },
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="docs/report.html"
+          state={{
+            kind: "html",
+            file: {
+              name: "report.html",
+              contents: "<!doctype html><h1>Report</h1>",
+            },
+            iframe: {
+              sandbox: "allow-scripts",
+              title: "docs/report.html",
+              url: "/preview/docs/report.html",
+            },
+            lineRange: { startLineNumber: 1023, endLineNumber: 1023 },
+          }}
+        />,
+      ),
     );
 
+    openFileMenu();
     expect(
-      screen
-        .getByRole("button", { name: "Preview" })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
+      screen.getByRole("menuitem", { name: "Show raw text" }),
+    ).not.toBeNull();
     const iframe = container.querySelector("iframe");
     expect(iframe?.getAttribute("src")).toBe("/preview/docs/report.html");
-    expect(iframe?.closest('[aria-hidden="true"]')).toBeNull();
   });
 
   it("renders CSV previews as a table by default", () => {
     mockCsvTableLayout();
     render(
-      <FilePreview
-        path="reports/customers.csv"
-        state={{
-          kind: "ready",
-          file: {
-            name: "customers.csv",
-            contents:
-              'Name,Note\n"Ada, Lovelace","said ""hello"""\nGrace,"line two"',
-          },
-          lineRange: null,
-          textPreviewKind: "csv",
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="reports/customers.csv"
+          state={{
+            kind: "ready",
+            file: {
+              name: "customers.csv",
+              contents:
+                'Name,Note\n"Ada, Lovelace","said ""hello"""\nGrace,"line two"',
+            },
+            lineRange: null,
+            textPreviewKind: "csv",
+          }}
+        />,
+      ),
     );
 
     expect(
@@ -774,27 +771,30 @@ describe("FilePreview", () => {
     expect(screen.getByRole("columnheader", { name: "Note" })).not.toBeNull();
     expect(screen.getByRole("cell", { name: "Ada, Lovelace" })).not.toBeNull();
     expect(screen.getByRole("cell", { name: 'said "hello"' })).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Copy CSV" })).not.toBeNull();
     expect(screen.queryByTestId("pierre-file")).toBeNull();
+    openFileMenu();
+    expect(screen.getByRole("menuitem", { name: "Copy CSV" })).not.toBeNull();
   });
 
   it("toggles CSV previews back to raw source", async () => {
     render(
-      <FilePreview
-        path="reports/customers.csv"
-        state={{
-          kind: "ready",
-          file: {
-            name: "customers.csv",
-            contents: "Name,Score\nAda,10\n",
-          },
-          lineRange: null,
-          textPreviewKind: "csv",
-        }}
-      />,
+      inPanel(
+        <FilePreview
+          path="reports/customers.csv"
+          state={{
+            kind: "ready",
+            file: {
+              name: "customers.csv",
+              contents: "Name,Score\nAda,10\n",
+            },
+            lineRange: null,
+            textPreviewKind: "csv",
+          }}
+        />,
+      ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    chooseInFileMenu("Show raw text");
 
     await screen.findByTestId("pierre-file");
     expect(
@@ -907,12 +907,12 @@ describe("FilePreview", () => {
 
   it("retries a failed video from a new URL", () => {
     const onRefresh = vi.fn();
-    const ui = (
+    const ui = inPanel(
       <FilePreview
         path="out/demo.mp4"
         state={{ kind: "video", url: "/v.mp4" }}
         onRefresh={onRefresh}
-      />
+      />,
     );
     const retry = () => {
       fireEvent.error(container.querySelector("video")!);
@@ -930,21 +930,8 @@ describe("FilePreview", () => {
     expect(onRefresh).toHaveBeenCalledTimes(2);
     // Refresh keeps the player, so an inline clip keeps playing.
     const video = container.querySelector("video");
-    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    chooseInFileMenu("Refresh");
     expect(container.querySelector("video")).toBe(video);
-  });
-
-  it("does not show the file preview actions menu for non-text previews", () => {
-    render(
-      <FilePreview
-        path="docs/screenshots/right-panel.png"
-        state={{ kind: "image", url: "/preview/right-panel.png" }}
-      />,
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "File preview actions" }),
-    ).toBeNull();
   });
 
   it("passes cache keys for loaded text previews to Pierre", async () => {

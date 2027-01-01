@@ -367,6 +367,7 @@ const settledCommands = [
                 "cursor",
                 "opencode",
                 "antigravity",
+                "grok",
               ]),
               /** An archived child that never started, left out when it saved no conversation (#1767). */
               optional: flag.optional(),

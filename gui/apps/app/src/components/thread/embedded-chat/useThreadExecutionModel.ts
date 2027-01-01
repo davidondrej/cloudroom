@@ -118,22 +118,25 @@ export function useThreadExecutionModel({
     threadStatus !== undefined &&
     threadStatus !== "idle" &&
     threadStatus !== "error";
-  const canQueueCloudModelChange = canCloudChangeModelInSession(
+  const macOff = macIsOff();
+  // With the computer off, only Claude Code uses set_model. Other models require an idle session.
+  const canQueueCloudModelChange = (!macOff || threadProviderId === "claude-code") && canCloudChangeModelInSession(
     cloudConnection.data,
     threadProviderId,
     cloudState.data?.sessionId,
   );
-  const macOff = macIsOff();
+  // With the Mac off, the website switches a Cloud thread's agent itself when it says it can (cloud-server.ts).
+  const macOffLocked = macOff && !(isCloud && cloudState.data?.switchAgent === true);
 
   const providerSwitchDisabledReason = isBusyForSwitch
     ? "Wait until the agent finishes to switch agents."
-    : macOff
+    : macOffLocked
       ? `Open Cloudroom on your ${COMPUTER} to switch agents.`
       : undefined;
   const modelSwitchDisabledReason =
     isBusyForSwitch && isCloud && !canQueueCloudModelChange
       ? "Wait until the agent finishes to switch models."
-      : macOff && threadProviderId !== "claude-code"
+      : macOffLocked && threadProviderId !== "claude-code"
         ? `Open Cloudroom on your ${COMPUTER} to switch models for this agent.`
         : undefined;
 

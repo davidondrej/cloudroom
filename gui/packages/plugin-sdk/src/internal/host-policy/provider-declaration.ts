@@ -140,6 +140,7 @@ export type NormalizedPluginProviderDeclaration = Omit<
   readonly models: {
     readonly fallback?: readonly PluginProviderFallbackModel[];
     readonly scope: PluginProviderModelCatalogScope;
+    readonly experimental_asksFolderTrust?: boolean;
   };
 };
 
@@ -354,6 +355,11 @@ function validateProviderMetadataExtras(
     id,
     declaration.models?.scope,
   );
+  const asksFolderTrust = validateOptionalBooleanFlag(
+    id,
+    "models.experimental_asksFolderTrust",
+    declaration.models?.experimental_asksFolderTrust,
+  );
   const envPassthrough =
     declaration.env === undefined
       ? undefined
@@ -400,6 +406,7 @@ function validateProviderMetadataExtras(
     extensionKinds,
     fallbackModels,
     modelCatalogScope,
+    asksFolderTrust,
     envPassthrough,
     nativeSkillRoots,
     nativeCommandRoots,
@@ -552,6 +559,9 @@ export function validatePluginProviderDeclaration(
         ? {}
         : { fallback: extras.fallbackModels }),
       scope: extras.modelCatalogScope,
+      ...(extras.asksFolderTrust === undefined
+        ? {}
+        : { experimental_asksFolderTrust: extras.asksFolderTrust }),
     }),
     ...(extras.envPassthrough === undefined
       ? {}

@@ -46,7 +46,6 @@ const registry = await createTestProviderRegistry();
 const INSTALLED_ONLY_PROVIDER_IDS = [
   "acp-opencode",
   "acp-omp",
-  "acp-grok",
   "acp-fx",
   "acp-openclaw",
   "acp-devin",
@@ -466,25 +465,9 @@ describe("resolveSystemExecutionOptions", () => {
               command: "grok",
               args: ["agent", "stdio"],
               env: {},
-              modelCli: {
-                listArgs: ["models"],
-                selectFlag: "--model",
-                primaryModels: ["grok-4.5", "grok-composer-2.5-fast"],
-              },
               permissionCli: {
                 full: ["--always-approve"],
                 insertAfterArgs: 1,
-              },
-              reasoningCli: {
-                flag: "--reasoning-effort",
-                supportedLevels: ["low", "medium", "high"],
-                levelValues: {
-                  none: "low",
-                  xhigh: "high",
-                  ultracode: "high",
-                  max: "high",
-                },
-                defaultLevel: "high",
               },
             },
           },
@@ -626,6 +609,7 @@ describe("resolveSystemExecutionOptions", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-dsh",
       ]);
@@ -1348,6 +1332,7 @@ describe("resolveSystemExecutionOptions", () => {
             "acp-antigravity",
             "pi",
             "acp-hermes-agent",
+            "acp-grok",
             "acp-cursor",
             "acp-dsh",
           ],
@@ -1700,6 +1685,101 @@ describe("resolveSystemExecutionOptions provider model catalog", () => {
           .filter((command) => command.type === "provider.list_models")
           .map((command) => command.cwd),
       ).toEqual(["/tmp/memo-pi-a", "/tmp/memo-pi-b", "/tmp/memo-pi-project"]);
+    });
+  });
+
+  it("lists OpenCode in a folder only for a thread of it there, and the picker and a create then use that list", async () => {
+    await withTestHarness({}, async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-model-memo-folder-code",
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) => {
+          if (request.command.type === "provider.health") {
+            return {
+              ok: true,
+              result: providerDiscoveryHealth(
+                request.command.providerId === "acp-opencode",
+              ),
+            };
+          }
+          if (request.command.type === "provider.list_models") {
+            const model =
+              request.command.cwd === undefined ? "opencode/machine" : "opencode/folder";
+            return {
+              ok: true,
+              result: {
+                models: [availableModelFixture({ model })],
+                selectedOnlyModels: [],
+              },
+            };
+          }
+          throw new Error(`Unexpected RPC command ${request.command.type}`);
+        },
+      });
+      // Listing starts OpenCode in the folder, and a repo's opencode.json can start programs there.
+      const path = "/tmp/memo-opencode-repo";
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path,
+      });
+      const environmentId = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path,
+      }).id;
+      const listedCwds = () =>
+        responder.requests
+          .map((request) => request.command)
+          .filter((command) => command.type === "provider.list_models")
+          .map((command) => command.cwd);
+      const pickerModels = async () => {
+        const lists: string[][] = [];
+        for (const route of [
+          { environmentId },
+          { hostId: host.id, projectId: project.id },
+        ]) {
+          const options = await resolveSystemExecutionOptions(harness.deps, {
+            ...route,
+            providerId: "acp-opencode",
+          });
+          lists.push(options.models.map((model) => model.model));
+        }
+        return lists;
+      };
+
+      const createCheck = async () =>
+        (
+          await resolveSystemProviderModels(harness.deps, {
+            cwd: path,
+            hostId: host.id,
+            providerId: "acp-opencode",
+          })
+        ).models.map((model) => model.model);
+
+      expect(await pickerModels()).toEqual([
+        ["opencode/machine"],
+        ["opencode/machine"],
+      ]);
+      // A create checks its model before its access is checked, so it doesn't start OpenCode there either.
+      expect(await createCheck()).toEqual(["opencode/machine"]);
+      expect(listedCwds()).toEqual([undefined]);
+
+      // A thread of OpenCode there (a model change, or a switch after its access check) lists the folder.
+      await resolveSystemProviderModels(harness.deps, {
+        cwd: path,
+        hostId: host.id,
+        providerId: "acp-opencode",
+        agentRunsHere: true,
+      });
+      expect(await pickerModels()).toEqual([
+        ["opencode/folder"],
+        ["opencode/folder"],
+      ]);
+      expect(await createCheck()).toEqual(["opencode/folder"]);
+      expect(listedCwds()).toEqual([undefined, path]);
     });
   });
 

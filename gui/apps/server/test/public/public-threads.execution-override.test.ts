@@ -105,6 +105,45 @@ function patchThread(harness: TestAppHarness, threadId: string, body: unknown) {
   });
 }
 
+it("explains when a parent limits a Pi child's requested permission mode (#5996)", async () => {
+  await withTestHarness(async (harness) => {
+    const { host, session, thread: parent } = seedProviderThread(harness);
+    const model = "openai/gpt-5.4";
+    stubProviderCatalog(harness, host.id, session.id, "pi", model);
+    seedThreadRuntimeState(harness.deps, {
+      threadId: parent.id,
+      environmentId: parent.environmentId,
+      providerThreadId: "claude-parent",
+      permissionMode: "auto",
+    });
+    const spawn = async (permissionMode: string) => {
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          origin: "cli",
+          projectId: parent.projectId,
+          parentThreadId: parent.id,
+          startedOnBehalfOf: { initiator: "agent", senderThreadId: parent.id },
+          environment: { type: "reuse", environmentId: parent.environmentId },
+          providerId: "pi",
+          model,
+          permissionMode,
+          input: textInput("Start child"),
+        }),
+      });
+      expect(response.status).toBe(400);
+      return readJson(response);
+    };
+    const message = "Provider pi only supports full permission mode.";
+    await expect(spawn("auto")).resolves.toEqual({ code: "invalid_request", message });
+    await expect(spawn("full")).resolves.toEqual({
+      code: "invalid_request",
+      message: `${message} The parent thread limits this child to auto.`,
+    });
+  });
+});
+
 it("keeps a Local child's spawn effort on tells before its first turn (#5885)", async () => {
   await withTestHarness(async (harness) => {
     const { host, session, thread: parent } = seedProviderThread(harness);
@@ -1000,12 +1039,14 @@ describe("PATCH /threads/:id execution override", () => {
 
       let stopCalls = 0;
       const startedModes: string[] = [];
+      const listedProviders: string[] = [];
       registerHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
         handle: ({ command }) => {
           if (command.type === "provider.health") return healthAnswer("ready");
           if (command.type === "provider.list_models") {
+            listedProviders.push(command.providerId);
             return catalogAnswer([
               availableModelFixture({ model: "opencode/model-a" }),
               availableModelFixture({ model: "gemini-3-pro" }),
@@ -1033,6 +1074,8 @@ describe("PATCH /threads/:id execution override", () => {
       });
       expect(rejected.status).toBe(400);
       expect(stopCalls).toBe(0);
+      // Nor does it list OpenCode's models first: that starts OpenCode in the thread's folder.
+      expect(listedProviders).not.toContain("acp-opencode");
       expect(getThread(harness.db, thread.id)?.providerId).toBe("claude-code");
 
       // acp-antigravity supports accept-edits and full: auto steps down to accept-edits.

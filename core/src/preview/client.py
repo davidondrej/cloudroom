@@ -39,6 +39,7 @@ WINDOWS = sys.platform == 'win32'
 if WINDOWS:
     import msvcrt
 else:
+    msvcrt = None
     import fcntl
     import pwd
 # Windows files have no owner IDs or mode bits; the user's profile folder ACL keeps this folder private there.
@@ -161,6 +162,7 @@ WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config
 # A plugin's own database and SQLite's files beside it: Loops' holds its scripts' API keys.
 WINDOWS_PLUGIN_DATABASE = tuple(f'data.db{end}' for end in ('', '-wal', '-shm', '-journal'))
 WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'worktree-notes', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
+                             'claude-unsaved-sessions',
                              'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
                              *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
@@ -627,6 +629,11 @@ def set_keepalive(stream):
             sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15_000, 5_000))
 
 
+# Git Bash find -exec and its xargs children need room for file names even with a large login environment (#6080).
+# Keep Git's tools and the same /tmp mapping, including a read-only job's private temp folder.
+WINDOWS_FIND = '/usr/bin/env -i PATH=/usr/bin LC_ALL=C.UTF-8 TMP="$TMP" TEMP="$TEMP" TMPDIR="$TMPDIR" /usr/bin/find'
+
+
 def sweep_windows_copies():
     """Removes Core's copy staging (/tmp/cloudroom.*, /tmp/cloudroom-copy-*) over a day old: a `room-cli mac` copy whose
     CLI was stopped never asks for its cleanup, and Git Bash's /tmp is the user's temp folder, which Windows keeps (#958)."""
@@ -635,7 +642,7 @@ def sweep_windows_copies():
         if not bash:
             return
         # Explicit /usr/bin paths: non-login bash.exe doesn't add /usr/bin to PATH, so bare `find` hits System32\find.exe.
-        subprocess.run([bash, '-c', "/usr/bin/find /tmp -maxdepth 1 -type d \\( -name 'cloudroom.*' -o -name 'cloudroom-copy-*' \\) -mmin +1440 "
+        subprocess.run([bash, '-c', f"{WINDOWS_FIND} /tmp -maxdepth 1 -type d \\( -name 'cloudroom.*' -o -name 'cloudroom-copy-*' \\) -mmin +1440 "
                         "-exec /usr/bin/rm -rf {} +"], stdin=subprocess.DEVNULL, capture_output=True, timeout=300, creationflags=NO_WINDOW)
 
 
@@ -1799,7 +1806,7 @@ def end(mark, allowed=None, seconds=5):
 
 ASK = '''on run argv
 activate
-display dialog (item 1 of argv) with title "Cloudroom" buttons {"Allow", "Allow for this sandbox", "Deny"} default button "Deny" cancel button "Deny" with icon caution giving up after 300
+display dialog (item 1 of argv) with title "Cloudroom" buttons {"Allow", "Allow for this sandbox", "Deny"} default button "Deny" cancel button "Deny" with icon caution giving up after (item 2 of argv as integer)
 return button returned of result
 end run'''
 
@@ -1814,7 +1821,7 @@ WINDOWS_ASK = (
     "$script:ans='Deny';"
     "foreach($l in 'Deny','Allow for this sandbox','Allow'){$btn=New-Object Windows.Forms.Button -Property @{Text=$l;AutoSize=$true};"
     "$btn.Add_Click({$script:ans=$this.Text;$f.Close()});$p.Controls.Add($btn);if($l -eq 'Deny'){$f.AcceptButton=$btn;$f.CancelButton=$btn}};"
-    "$tm=New-Object Windows.Forms.Timer -Property @{Interval=300000};$tm.Add_Tick({$tm.Stop();$f.Close()});$tm.Start();"
+    "$tm=New-Object Windows.Forms.Timer -Property @{Interval=%d};$tm.Add_Tick({$tm.Stop();$f.Close()});$tm.Start();"
     "$f.Controls.Add($b);$f.Controls.Add($p);$f.Add_Shown({$f.Activate();$f.AcceptButton.Focus()});[void]$f.ShowDialog();$tm.Dispose();"
     "[Console]::Out.WriteLine($script:ans)"
 )
@@ -1955,15 +1962,51 @@ def saved_level(config):
 # kept as fixed-size hashes, at most 4,096 of them, so a sandbox's many long commands can't fill memory.
 REVIEWS = {'sent': {}, 'lock': threading.Lock(), 'slots': threading.BoundedSemaphore(4), 'read': threading.Lock()}
 SCRIPT_TYPES = ('.sh', '.bash', '.zsh', '.py', '.js', '.mjs', '.cjs', '.ts', '.rb', '.pl')
+WINDOWS_SCRIPT_TYPES = ('.ps1', '.bat', '.cmd')
+SCRIPT_LIMIT = 8000
+SCRIPT_SEP = '\n\n---\n\n'
+SCRIPT_CUT = '\n...\n'
+SCRIPT_MAX_FILES = 32
+_SCRIPT_SPLIT = re.compile(r'[\s;&|<>]+')
+# Reconsider the closing quote as an opener. An apostrophe in "it's" can pair with a later path's opening quote.
+_SCRIPT_DQUOTED = re.compile(r'"([^"\r\n]+)(?=")')
+_SCRIPT_SQUOTED = re.compile(r"'([^'\r\n]+)(?=')")
 
 
 REMOTE = ('/Volumes/', '/Network/')
 
 
+def windows_remote(path):
+    """Windows: whether a path is UNC (//server/...), a device/volume path (\\?\\..., \\.\\...), an NTFS Alternate Data
+    Stream (: after the drive), or a mapped network drive (GetDriveTypeW not removable, fixed, or RAM)."""
+    text = str(path).replace('\\', '/')
+    if text.startswith('//') or text.startswith('/?/'):
+        return True
+    drive = len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ':'
+    if ':' in (text[2:] if drive else text):
+        return True
+    if drive:
+        import ctypes
+        if hasattr(ctypes, 'WinDLL'):
+            from ctypes import wintypes as w
+            k = ctypes.WinDLL('kernel32', use_last_error=True)
+            k.GetDriveTypeW.argtypes = (w.LPCWSTR,)
+            k.GetDriveTypeW.restype = w.UINT
+            return k.GetDriveTypeW(text[0] + ':\\') not in (2, 3, 6)
+    return False
+
+
 def local_disk(fd, real):
     """macOS: whether an open file is on a local disk (fstatfs's MNT_LOCAL), not a network one that can block for long.
-    f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. Elsewhere, whether its
-    real path is outside REMOTE."""
+    f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. Windows: not a UNC,
+    device/volume, ADS, or network drive. Elsewhere: whether its real path is outside REMOTE."""
+    if WINDOWS:
+        if windows_remote(real):
+            return False
+        if sys.platform == 'win32':
+            text = str(real).replace('\\', '/')
+            return len(text) >= 3 and text[0].isascii() and text[0].isalpha() and text[1:3] == ':/'
+        return True
     if sys.platform != 'darwin':
         return not real.startswith(REMOTE)
     import ctypes
@@ -1975,43 +2018,202 @@ def local_disk(fd, real):
     return bool(int.from_bytes(found.raw[64:68], sys.byteorder) & 0x1000)
 
 
+def _utf16_len(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def _clip_utf16(text, limit):
+    if _utf16_len(text) <= limit:
+        return text
+    out, used = [], 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        out.append(ch)
+        used += width
+    return ''.join(out)
+
+
+def _clip_utf16_ends(text, limit):
+    if _utf16_len(text) <= limit:
+        return text
+    cut_len = _utf16_len(SCRIPT_CUT)
+    if limit <= cut_len * 2:
+        return _clip_utf16(text, limit)
+    head_limit = (limit - cut_len) // 2
+    tail_limit = limit - cut_len - head_limit
+    used, start = 0, len(text)
+    for idx in range(len(text) - 1, -1, -1):
+        width = 2 if ord(text[idx]) > 0xFFFF else 1
+        if used + width > tail_limit:
+            break
+        used += width
+        start = idx
+    tail = text[start:]
+    # Keep labels with their values for redaction, even if the last line has no newline.
+    if start > 0 and text[start - 1] != '\n':
+        tail = tail.partition('\n')[2]
+    if not tail:
+        return _clip_utf16(text, limit)
+    return _clip_utf16(text, head_limit) + SCRIPT_CUT + tail
+
+
+def _script_tokens(command):
+    """Candidate script paths from a command line, in source order: quoted strings (so paths with spaces match)
+    plus shell-separated words and the value side of key=value tokens."""
+    found = []
+    for pattern in (_SCRIPT_DQUOTED, _SCRIPT_SQUOTED):
+        for match in pattern.finditer(command):
+            found.append((match.start(), 0, match.group(1)))
+    pos = 0
+    for match in _SCRIPT_SPLIT.finditer(command):
+        if match.start() > pos:
+            found.append((pos, 1, command[pos:match.start()]))
+        pos = match.end()
+    if pos < len(command):
+        found.append((pos, 1, command[pos:]))
+    found.sort(key=lambda item: (item[0], item[1]))
+    out, seen = [], set()
+    for _, _, raw in found:
+        parts = (raw, raw.split('=', 1)[1]) if '=' in raw else (raw,)
+        for part in parts:
+            token = part.strip('\'"()`')
+            if token.startswith('$('):
+                token = token[2:].strip('\'"()`')
+            if token and '\0' not in token and token not in seen:
+                seen.add(token)
+                out.append(token)
+    return out
+
+
+def _combine_scripts(texts):
+    """Combine 1..N script contents within SCRIPT_LIMIT UTF-16 code units (parseMacJob's JS string cap).
+    A single script stays unchanged; multiple scripts share the budget via water-filling so a huge decoy cannot
+    push a short script out."""
+    if not texts:
+        return None
+    if len(texts) == 1:
+        return _clip_utf16(texts[0], SCRIPT_LIMIT)
+    budget = SCRIPT_LIMIT - _utf16_len(SCRIPT_SEP) * (len(texts) - 1)
+    lengths = [_utf16_len(text) for text in texts]
+    limits = [0] * len(texts)
+    order = sorted(range(len(texts)), key=lambda i: lengths[i])
+    for pos, idx in enumerate(order):
+        share = budget // (len(order) - pos)
+        take = min(lengths[idx], share)
+        limits[idx] = take
+        budget -= take
+    return SCRIPT_SEP.join(_clip_utf16_ends(text, limit) for text, limit in zip(texts, limits))
+
+
 def script_of(job, data):
-    """A script file the command runs, often one the agent just pushed to /tmp, so the check judges what really runs.
-    It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
-    regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
-    real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
-    as in in_temp). Anything it can't tell attaches nothing."""
-    folder = Path.home() / os.path.expanduser(job.get('cwd') or '~')
+    """Script files the command runs, often ones the agent just pushed to /tmp, so the check judges what really runs.
+    It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only
+    regular files with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS, and
+    Windows OneDrive placeholders have OFFLINE/RECALL attributes), whose real path from the open file names that same
+    file and is not in Cloudroom's hidden folders (compared by identity, as in in_temp). Unusable candidates are
+    skipped so a decoy or hardlinked file cannot suppress later scripts (#6128)."""
+    command = job.get('command')
+    if not isinstance(command, str):
+        return None
+    types = (*SCRIPT_TYPES, *WINDOWS_SCRIPT_TYPES) if WINDOWS else SCRIPT_TYPES
+    tmp_root = [False]
+    tmp_extra = [0]
+
+    def map_windows(raw):
+        if raw == '/tmp' or raw.startswith('/tmp/'):
+            if tmp_root[0] is False:
+                tmp_root[0] = bash_tmp('/tmp')
+            if '..' not in raw.split('/') and tmp_root[0]:
+                return tmp_root[0].rstrip('/') + raw[4:]
+            if tmp_extra[0] < 4:
+                tmp_extra[0] += 1
+                if mapped := bash_tmp(raw):
+                    return mapped
+        mapped = native(raw)
+        if mapped.startswith('//?/') and len(mapped) >= 7 and mapped[4].isascii() and mapped[4].isalpha() and mapped[5:7] == ':/':
+            return mapped[4:]
+        return mapped
+
+    raw_cwd = job.get('cwd') or '~'
+    folder = Path.home() / os.path.expanduser(map_windows(raw_cwd) if WINDOWS else raw_cwd)
     usable = lambda info: (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
-                           not getattr(info, 'st_flags', 0) & 0x40000000)
-    for word in job['command'].split():
-        path = folder / os.path.expanduser(word.strip('\'"();&|'))
-        if path.suffix not in SCRIPT_TYPES or sys.platform != 'darwin' and str(path).startswith(REMOTE):
+                           not getattr(info, 'st_flags', 0) & 0x40000000 and
+                           not getattr(info, 'st_file_attributes', 0) & 0x00441000)
+
+    candidates = [token for token in _script_tokens(command) if Path(native(token) if WINDOWS else token).suffix.lower() in types]
+    if not candidates:
+        return None
+
+    # Check from both ends so decoys at either the start or end can't crowd out the executed script.
+    order = []
+    left, right = 0, len(candidates) - 1
+    while left <= right:
+        order.append(left)
+        if left != right:
+            order.append(right)
+        left += 1
+        right -= 1
+
+    hidden = None
+    seen = set()
+    collected = []
+    for idx in order:
+        if len(collected) >= SCRIPT_MAX_FILES:
+            break
+        token = candidates[idx]
+        mapped = map_windows(token) if WINDOWS else token
+        path = folder / os.path.expanduser(mapped)
+        if WINDOWS:
+            if windows_remote(mapped) or windows_remote(path):
+                continue
+        elif sys.platform != 'darwin' and str(path).startswith(REMOTE):
             continue
         try:
             before = os.lstat(path)
         except OSError:
             continue
-        if not stat.S_ISREG(before.st_mode):
-            continue
         if not usable(before):
-            return None
-        fd = os.open(path, os.O_RDONLY | NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
-        with open(fd, errors='replace') as file:
-            info, real = os.fstat(fd), fd_path(fd)
-            if not real or not usable(info) or not os.path.samestat(info, before) or not local_disk(fd, real):
-                return None
-            real = Path(real)
-            if real.suffix not in SCRIPT_TYPES or not os.path.samestat(os.lstat(real), info):
-                return None
-            hidden = []
-            for root in sum(hidden_folders(data), []):
-                with contextlib.suppress(OSError):
-                    hidden.append(os.stat(root))
-            if any(os.path.samestat(root, os.stat(above)) for above in (real, *real.parents) for root in hidden):
-                return None
-            return file.read(8000)
-    return None
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        except OSError:
+            continue
+        try:
+            stream = open(fd, encoding='utf-8', errors='replace')
+        except OSError:
+            os.close(fd)
+            continue
+        try:
+            with stream as file:
+                info = os.fstat(fd)
+                if not usable(info) or not os.path.samestat(info, before):
+                    continue
+                real = fd_path(fd)
+                if not real or not local_disk(fd, real):
+                    continue
+                key = (info.st_dev, info.st_ino) if (info.st_dev or info.st_ino) else os.path.normcase(real)
+                if key in seen:
+                    continue
+                real_path = Path(real)
+                if real_path.suffix.lower() not in types or not os.path.samestat(os.lstat(real_path), info):
+                    continue
+                if hidden is None:
+                    hidden = []
+                    for root in sum(hidden_folders(data), []):
+                        with contextlib.suppress(OSError):
+                            hidden.append(os.stat(root))
+                if any(os.path.samestat(root, os.stat(above)) for above in (real_path, *real_path.parents) for root in hidden):
+                    continue
+                text = file.read(SCRIPT_LIMIT)
+        except OSError:
+            continue
+        seen.add(key)
+        if text.strip():
+            collected.append((idx, text))
+    collected.sort(key=lambda item: item[0])
+    return _combine_scripts([text for _, text in collected])
 
 
 def review_enabled(config):
@@ -2124,9 +2326,39 @@ def disk_path(path):
         return None
 
 
+def windows_fd_path(fd):
+    """Windows: an open file's normalized path via GetFinalPathNameByHandleW, dropping \\\\?\\ (and turning
+    \\\\?\\UNC\\ into \\\\). None if it can't tell."""
+    import ctypes
+    from ctypes import wintypes as w
+    handle = msvcrt.get_osfhandle(fd)
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetFinalPathNameByHandleW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
+    k.GetFinalPathNameByHandleW.restype = w.DWORD
+    size = 1024
+    for _ in range(2):
+        buf = ctypes.create_unicode_buffer(size)
+        need = k.GetFinalPathNameByHandleW(handle, buf, size, 0)
+        if not need:
+            return None
+        if need < size:
+            path = buf.value
+            if path[:8].upper() == '\\\\?\\UNC\\':
+                return '\\\\' + path[8:]
+            if path.startswith('\\\\?\\') and len(path) >= 7 and path[4].isascii() and path[4].isalpha() and path[5:7] == ':\\':
+                return path[4:]
+            return path or None
+        if need > 32768:
+            return None
+        size = need + 1
+    return None
+
+
 def fd_path(fd):
-    """An open file's real path: macOS's F_GETPATH, or Linux's /proc. None if it can't tell."""
+    """An open file's real path: macOS's F_GETPATH, Linux's /proc, or Windows's GetFinalPathNameByHandleW. None if it can't tell."""
     try:
+        if WINDOWS:
+            return windows_fd_path(fd)
         if sys.platform == 'darwin' and hasattr(fcntl, 'F_GETPATH'):
             return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0]) or None
         return os.readlink(f'/proc/self/fd/{fd}') if sys.platform.startswith('linux') else None
@@ -2224,20 +2456,23 @@ def copy_command(copy, token=None, tmp=True):
     # One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/cloudroom.*). Others use a hidden
     # name read-only commands can't write.
     scratch = 'cloudroom.' if temp else '.cloudroom.'
+    find = WINDOWS_FIND if WINDOWS else 'find'
     taken = '{ [ ! -e "$to" ] && [ ! -L "$to" ] || taken; }'
     return (f"b={shlex.quote(posix(folder))}; n={shlex.quote(name)}; to={shlex.quote(posix(place))}; s={staged or ''}; "
             "taken() { printf '%s already exists; nothing was copied\\n' \"$to\" >&2; return 1; }; "
             + ('' if inside else f'{taken} || exit 1; ') +
             (f'mkdir -p -- "$b" && x="$b/.cloudroom.{token}" && mkdir -- "$x" && mkdir -- "$x/i" || exit 1; ' if token else
                f'mkdir -p -- "$b" && x=$(mktemp -d "$b/{scratch}XXXXXX") && mkdir -- "$x/i" || exit 1; ') +
-            'clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; '
+            'clean() { ' + find + ' "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; '
             "trap 'clean; exit 1' HUP INT TERM; "
+            # Probe a scratch file on the destination drive. Some WSL mounts refuse to restore timestamps (#686).
+            'mtime=; preserve=-p; touch -t 200001010000 "$x/time" 2>/dev/null || { mtime=-m; preserve=; }; '
             + ('cat > "$x/a.tgz"; c=$?; '
                f'if [ $c = 0 ] && ! {COPY_TAR} -tzf "$x/a.tgz" | awk {shlex.quote(WINDOWS_ARCHIVE_NAMES)}; then '
                'echo "The copy holds names Windows cannot store, or names that differ only in case, so nothing was copied" >&2; c=1; fi; '
-               f'[ $c != 0 ] || {{ {COPY_TAR} -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
+               f'[ $c != 0 ] || {{ {COPY_TAR} $mtime -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
                # A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
-               f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
+               f'{COPY_TAR} $mtime -xzf - -C "$x/i"; c=$?; ') +
             # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says
             # which check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
             'if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then '
@@ -2251,13 +2486,13 @@ def copy_command(copy, token=None, tmp=True):
             # anything.
             '[ -L "$x/i/$n" ] || chmod -R \'=rwX\' "$x/i/$n" || { clean; exit 1; }; '
             # A hard-linked file that replaces one here first gets its own copy, so its modes can't reach a linked file.
-            'find "$x/i/$n" -type f -links +1 -exec sh -c \'h=$1/h p=$2 t=$3; shift 3; for f; do d=$t${f#"$p"}; '
-            '[ ! -e "$d" ] || { cp -p -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done\' sh "$x" "$x/i/$n" "$to" {} + '
+            + find + ' "$x/i/$n" -type f -links +1 -exec sh -c \'h=$1/h p=$2 t=$3 preserve=$4; shift 4; for f; do d=$t${f#"$p"}; '
+            '[ ! -e "$d" ] || { cp $preserve -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done\' sh "$x" "$x/i/$n" "$to" "$preserve" {} + '
             # A file that replaces one here, even through a link, gets its modes, so it is never more readable. The owner
             # can always read, and an executable runs wherever readable. One stat for each batch, then one chmod per mode for
             # the files whose mode changes. One with an ACL stops the push, named: the new file would drop it, and its group
             # bits, which on Linux show the ACL's mask, would let its whole group read it. One listing for each batch.
-            '|| { clean; exit 1; }; find "$x/i/$n" -type f -exec sh -c \'x=$1 p=$2 t=$3 e="^.{10}[+]|^ [0-9]+: "; shift 3; for f; do d=$t${f#"$p"}; '
+            '|| { clean; exit 1; }; ' + find + ' "$x/i/$n" -type f -exec sh -c \'x=$1 p=$2 t=$3 e="^.{10}[+]|^ [0-9]+: "; shift 3; for f; do d=$t${f#"$p"}; '
             f'if [ -f "$d" ]; then printf "%s\\0" "$d" >&3; else d=$f; fi; printf "%s\\0" "$d" "$f"; done 3>"$x/r" | xargs -0 {COPY_MODE} >"$x/s" || exit; '
             f'[ ! -s "$x/r" ] || {{ xargs -0 {COPY_ACL} <"$x/r" >"$x/a" || exit; ! grep -Eq "$e" "$x/a" || for f; do d=$t${{f#"$p"}}; '
             f'[ -f "$d" ] && {COPY_ACL} "$d" | grep -Eq "$e" && {{ printf "%s has an access control list (ACL) that replacing it would drop, so nothing was copied\\n" "$d" >&2; exit 1; }}; done; }}; '
@@ -2271,7 +2506,7 @@ def copy_command(copy, token=None, tmp=True):
             # as is without -p and ignores TAR_OPTIONS; GNU tar does only with both of these options.
             + (f'{{ [ ! -e "$to" ] && [ ! -L "$to" ] && mv -- "$x/i/$n" "$to" 2>/dev/null; }} || {{ (cd -- "$x/i" && '
                f'COPYFILE_DISABLE=1 {COPY_TAR} --no-xattrs -cf ../p.tar -- "$n") && '
-               f'(umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} -xf "$x/p.tar" -C "$b"); }}; ' if inside else
+               f'(umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} $mtime -xf "$x/p.tar" -C "$b"); }}; ' if inside else
                f'{taken} && mv -- "$x/i/$n" "$to"; ')
             # Keep the destination last even when the login shell prints at logout (#2614).
             + """c=$?; fi; clean; [ $c != 0 ] || { printf '%s\\n' "$to"; exec >/dev/null; }; exit $c"""), place, inside, temp
@@ -2293,10 +2528,128 @@ def as_copy(job):
     return None
 
 
-def windows_wipe(command, powershell=False):
+def windows_wipe(command, powershell=False, plain=False):
     r"""Windows (#5435): why a Git Bash or PowerShell command may wipe a drive or home folder, or None. The rules, and why
     each is there, are Command Guard's checkWindowsCommand in gui/packages/plugin-sdk/src/internal/command-guard-windows.ts:
-    keep both the same. It prevents accidents and is no sandbox: variables, pipelines and scripts pass."""
+    keep both the same. It prevents accidents and is no sandbox: variables, pipelines and scripts pass.
+
+    Like Command Guard (#302), the rules read the command with text no shell runs as code turned to spaces: comments,
+    quoted heredoc bodies and here-strings, and quoted text (a path's only loses ; & | ( ) < > and line breaks). Git Bash
+    follows checkCommand in core/src/runtime/command-guard.mjs, more simply: $( ) or a backtick in a string keeps the raw
+    command, unless the string is one unnested substitution, as in `git commit -m "$(cat <<'EOF' … )"`. So does a call that could run the
+    text: a shell, eval, iex, `git rebase -x`, a script by path, or anything left open. A block needs the raw command to
+    match too, so nothing new is blocked. `plain` reads the command as it is."""
+    if not plain:
+        text, code, at, raw, heredocs, substitution, dollar = list(command), list(command), 0, False, [], False, False
+        token = re.compile(r"""`[\s\S]|(?<![^\s;|&(){}])<#|(?<![^\s;|&(){}])#[^\n]*|@(['"])[ \t]*\r?\n|'(?:''|[^'])*'|"(?:`[\s\S]|""|[^"`])*"|['"]""" if powershell else
+                           r"""\\[\s\S]|\$'(?:\\[\s\S]|[^\\'])*'|'[^']*'|"\$\(|[()]|"(?:\\[\s\S]|[^"\\])*"|(?<![^\s;&|()])#[^\n]*|<<<|"""
+                           r"""<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\\\n]*"|\\.|[^\s;&|()<>'"\\`])+)|\n|[`'"]""")
+        while not raw and (found := token.search(command, at)):
+            part, start, at = found[0], found.start(), found.end()
+            if powershell and (part == '<#' or found[1]):  # A here-string ends at '@ or "@ that starts a line.
+                end = command.find(f'\n{found[1]}@' if found[1] else '#>', at - bool(found[1]))
+                raw, at = end < 0, end + (3 if found[1] else 2)
+                part = command[start:at]
+            if raw:
+                break
+            if not powershell and found[2]:
+                heredocs.append((re.sub(r"""'([^'\n]*)'|"([^"\\\n]*)"|\\(.)""", lambda q: q[1] or q[2] or q[3] or '', found[2]),
+                                 bool(re.search(r"""['"\\]""", found[2])), r'\t*' if found[1] else ''))
+                code[found.start(2):at] = ' ' * (at - found.start(2))
+            elif not powershell and part == '\n':
+                # With multiple bodies an early EOF) can close the substitution before the last body.
+                if substitution and len(heredocs) > 1:
+                    raw = True
+                    break
+                for delimiter, quoted, tabs in heredocs:  # Bodies start on the next line, one after another.
+                    # Bash also ends a heredoc inside $( ) at a line like EOF).
+                    end = r'(?:\r?$|(?=[ \t]*\)))' if substitution else r'\r?$'
+                    close = re.compile(rf'^{tabs}{re.escape(delimiter)}{end}', re.M).search(command, at)
+                    if not close:
+                        raw = True
+                        break
+                    for chars in (text, code) if quoted else (code,):
+                        chars[at:close.end()] = ' ' * (close.end() - at)
+                    at = close.end() + command.startswith('\n', close.end())
+                heredocs = []
+            elif not powershell and part == '"$(':
+                raw = substitution or bool(heredocs)
+                substitution = dollar = True
+            elif substitution and part in ('(', ')'):
+                # Nested parentheses or a suffix like "$(date) starting" need the raw check.
+                # Otherwise the closing quote could be read as the start of the next string.
+                raw = part == '(' or bool(heredocs) or not command.startswith('"', at)
+                substitution = False
+                at += 1
+            elif part in ('`', "'", '"') or re.match(r'@?"', part) and ('$(' in part or '`' in part and not powershell):
+                raw = True
+            elif part[0] == '#' or powershell and part[0] in '<@':
+                text[start:at] = code[start:at] = re.sub(r'[^\n]', ' ', part) if part[0] != '@' else part[:2] + ' ' * (len(part) - 4) + part[-2:]
+            elif part[0] in '\'"$':
+                path = not powershell or re.match(r"""['"]\s*(?:[a-z]:|[\\/~$%])""", part, re.I)
+                text[start:at] = re.sub(r'[;&|()<>\r\n]', ' ', part) if path else part[0] + ' ' * (len(part) - 2) + part[-1]
+                code[start:at] = ' ' * len(part)
+        text, code = ''.join(text), ''.join(code)
+        # As in checkCommand, a call that names a batch file, which cmd runs, keeps only the exceptions from before #302. A
+        # name inside quoted text or a heredoc body counts only right before a quote.
+        fresh = powershell or not any(code[found.start()] != ' ' or command[found.end():found.end() + 1] in ('"', "'")
+                                      for found in re.finditer(r'\.(?:bat|cmd)(?![\w.-])', command, re.I | re.A))
+        raw = raw or dollar and not fresh
+        # Git's runners, case-sensitive: `git -C dir rebase -ix '…'`, `bisect run`, `submodule foreach`, `filter-branch`.
+        git = (r"""(?<![\w.-])git(?:\.exe)?(?:[^\S\n]+(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))[^\S\n]+(?!-)(?:'[^'\n]*'|"[^"\n]*"|[^\s;&|()'"]+)|"""
+               r"""[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+(?:rebase(?:[^\S\n]+(?!rebase\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*x|--exec)(?![^\s=])|bisect[^\S\n]+run|"""
+               r"""submodule(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+foreach|filter-branch)(?![\w.-])""")
+        searcher = r'(?:rg|[efz]?grep|ast-grep|ag|ack|fd|fdfind|bat|batcat)'
+        tool = rf'(?:python[\d.]*|pythonw|py|pip[\d.]*|pytest|uvx?|node|npx|npm|pnpm|yarn|bunx?|deno|tsx|tsc|vitest|jest|ruby|perl|php|java|go|cargo|git|gh{"|" + searcher if fresh else ""})'
+        # A line after a \ in Git Bash or ` in PowerShell goes on, so no command starts there (`rg -t \` then `sh`), but after \\
+        # or `` one does.
+        types = lambda found: re.sub(r'(?<!\\)((?:\\\\)*)\\\n|`\r?\n', lambda line: line[0][:-1].replace('\r', ' ') + ' ', re.sub(
+            rf"""((?:^|\s)(?:-[{"e" if fresh else ""}gltTs]|--(?:ext(?:ension)?|i?glob|include|exclude|lang(?:uage)?|shell|syntax|type(?:-not)?))(?:=|(?:[^\S\n]|\\\n|`\r?\n)+))"""
+            r"""(?!-)[^\s;&|()<>]+""", lambda part: part[1].ljust(len(part[0])), found[0]))
+        if powershell:
+            # Only treat a quoted, absolute .exe path as a known tool. Check the raw command if it names the file again
+            # or names more than 20 tools. A file type in a search like `rg -t sh` is not a shell.
+            tools = []
+            plain_text = re.sub(rf"""((?:^|[;|&({{}}=\n])[^\S\n]*)&[^\S\n]*(["'])[a-z]:[\\/](?:[\w .\\/-]*[\w-][\\/])?({tool})\.exe\2(?=[\s;|&(){{}}]|$)""",
+                                lambda found: tools.append(found[3].lower()) or found[1] + found[3].lower(), text, flags=re.I | re.M | re.A)
+            plain_text = re.sub(rf"""(?:^|[;|&({{}}\n])[^\S\n]*(?:{searcher}|git[^\S\n]+grep)(?:\.exe)?(?![^\s;|&(){{}}])(?:`(?:\r?\n|[\s\S])|[^;|&(){{}}\n`])*""", types, plain_text, flags=re.I | re.M)
+            raw = raw or len(set(tools)) > 20 or any(len(re.findall(rf'(?<![\w-]){re.escape(name)}(?:\.\w+)?(?![\w.\\/-])', command, re.I | re.A)) > tools.count(name)
+                                                     for name in set(tools)) or re.search(
+                r"""(?<![\w.-])(?:iex|invoke-(?:expression|command|item)|icm|ii|saps|sajb|start-(?:process|job)|cmd|powershell|pwsh|wsl|"""
+                r"""(?:ba|da|k|z|fi|tc|c|a)?sh|ssh|[cw]script|scriptblock|gsudo|diskpart)(?:\.exe)?(?![\w.\\/-])|"""
+                r"""(?<![\w.-])(?:room-cli|cloudroom)(?:\.exe)?(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\.(?:run|exec|invoke\w*)\s*\(|"""
+                r"""(?:^|[;|&({}=\n])[^\S\n]*(?:[&.][^\S\n]*[$'"]|(?:[&.][^\S\n]+)?[^\s;|&(){}='"]*[\\/]|(?:\.[^\S\n]+)?start(?![\w.\\/-]))""", plain_text, re.I | re.M | re.A) or re.search(git, plain_text, re.M | re.A)
+        else:
+            # checkCommand's words that run text as shell code and commands run by path, with the same exceptions.
+            word, path = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()'"]+)""", r"""(?:[^\s;&|()'"]*/)?"""
+            wrapper = r'(?:sudo|doas|command|builtin|exec|env|nohup|setpriv|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)'
+            shells = (r'(?:(?:ba|da|k|z|fi|tc|c|a|mk)?sh|ssh|su|eval|trap|watch|xargs|parallel|flock|runuser|busybox|tmux|screen|cmd|powershell|'
+                      r'pwsh|wsl|iex|invoke-expression|invoke-command|diskpart|case)')
+            value = rf"""[^\S\n]+(?![-\d]|\w+=|{path}(?:{wrapper}|(?:ba|da|k|z)?sh|room-cli|cloudroom)(?=\s)){word}"""
+            prefix = (rf"""(?:\w+={word}?[^\S\n]+|{path}{wrapper}(?:[^\S\n]+(?:-(?![vV](?:\s|$))[^\s;&|()'"]*(?:{value})?|\d[\w.]*))*[^\S\n]+|"""
+                      r'(?:if|elif|while|until|!|\{)[^\S\n]+)')
+            looks = lambda string: re.sub(r"""(?:^|[;&|()\n])[^\S\n]*(?:(?:if|elif|while|until|!)[^\S\n]+)*(?:test|\[\[?)(?:[^\S\n]+!)?[^\S\n]+-[a-zA-Z]+[^\S\n]+"""
+                                          r"""(?:"[^"()\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)""", lambda found: ' ' * len(found[0]), string, flags=re.M | re.A)
+            named, sourced = (looks(text), looks(re.sub(r"""["'\\]""", '', command))) if fresh else (text, command)
+            # A search tool's file type is no shell, also on the line after a \ (`rg -t \` then `sh`), but after \\ one starts.
+            # A quoted path crosses no ; & | ( ) < >, as in checkCommand.
+            typed = lambda string: re.sub(rf"""(?:^|[;&|()\n])[^\S\n]*{prefix}*(?:{path if fresh else ""}{searcher}|git(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+grep)"""
+                                          rf"""(?:\.exe)?(?![^\s;&|()<>])(?:\\\\|{"" if fresh else "(?!)"}\\\n|[^;&|()\n])*""", types, string, flags=re.M)
+            tools = [(found[1] or '').lower() if found[2] is None else '\0' + re.sub(r'(?<=.)\.[^.]*$', '', found[2]) for found in re.finditer(
+                rf"""(?:^|[;&|()\n])[^\S\n]*{prefix}*(?:(?:"[^"\n;&|()<>]*|'[^'\n;&|()<>]*|(?!\w+=)[^\s;&|()<>'"]*)[^\s"'./\\][/\\]({tool})(?:\.exe)?["']?(?=[\s;&|()<>]|$)|"""
+                rf"""{"" if fresh else "(?!)"}(?:source|\.)[^\S\n]+["']?(?![\w./-]*\b(?:dev|proc)/)(?:[\w./-]*/)?([\w.-]+)["']?(?=[\s;&|()<>]|$)|"""
+                rf"""["']?(?:\$|(?!\w+=)[^\s;&|()<>'"]*[/\\]|(?:source|\.|{shells})["']?(?![\w./-])))""", typed(text), re.M | re.I | re.A)]
+            raw = raw or re.search(rf"""{git}|(?:^|[;&|()\n])[^\S\n]*{prefix}*{path}script(?:[^\S\n]+(?!script\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*c|--command)"""
+                                   r"""(?![^\s=])""", code, re.M | re.A)
+            code = typed(code)
+            raw = raw or heredocs or substitution or re.search(rf"""(?:^|[^\w.{"*?" if fresh else ""}-]){shells}(?:\.exe)?(?![\w./-])|(?:sudo|doas)\s+-[a-zA-Z]*[is](?![\w-])|"""
+                                               r"""(?:room-cli|cloudroom)(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\$\{?(?:SHELL|BASH)(?!\w)""", code, re.I | re.A) or len({name for name in tools if name[:1] == '\0'}) > 20 or any(
+                not name or len(re.findall(rf'(?<![\w-]){re.escape(name[1:])}(?![\w-])', sourced, re.I | re.A) if name[0] == '\0' else
+                                re.findall(rf"""(?:[/\\]|>[^\S\n]*["']?){re.escape(name)}(?:\.\w+)?(?![\w./\\-])""", named, re.I | re.A)) > tools.count(name)
+                for name in set(tools))
+        text = command if raw else text
+        wipe = windows_wipe(text, powershell, True)
+        return wipe if wipe and (text == command or windows_wipe(command, powershell, True)) else None
     kept = lambda found: found[1].strip() or ('_' if found[1] == ' ' else ' ')
     if powershell:
         text = re.sub(r'`(\r?\n|["\'$` ])', kept, command)
@@ -2307,6 +2660,9 @@ def windows_wipe(command, powershell=False):
     misquoted = re.search(r"""(?:^|[\s"'])\\+\"""", text)
     text = re.sub(r"""(^|[\s"'])\\+\"""", r'\1\\ ', text)
     text = re.sub(r'\{[^{}\s]*,[^{}\s]*\}', '_', re.sub(r'\$\{([^{}\s]*)\}', r'$\1', text))
+    # Also through a batch file or ssh to Windows. A script's variable named cmd is no call, as in checkWindowsCommand.
+    via_cmd = re.search(r"""\bcmd\.(?:exe|com)\b|\bcmd(?=[\s;&|<>()'"`]|\Z)(?![^\S\n]*\+?=(?!=)[^\S\n]*[^-/\s])(?!(?<=\w\(cmd)\))|\bssh\b|comspec|\.bat\b""",
+                        command, re.I | re.A)
     groups = []
 
     def group(found):
@@ -2330,6 +2686,11 @@ def windows_wipe(command, powershell=False):
                     break
                 if name == 'rm' and args and args[-1] == '\\':
                     args.pop()
+                # `rd = lambda p: …` in a script sets a variable (#302): Git Bash and PowerShell pass = on as a word, so with no
+                # flag (-r, /s; none starts with a digit, so not -1) a lone p: or / after the next word is code. cmd reads = like
+                # a space, so not when it may run.
+                if args[:1] == ['='] and not any(re.match(r'[-/](?!-?(?:$|\d))', arg) for arg in args) and not via_cmd:
+                    args = args[:2] + [arg for arg in args[2:] if not re.fullmatch(r'[a-z]:|[\\/]', arg, re.I)]
                 for arg in args:
                     path = re.sub(r'^-\w+:', '', arg, flags=re.A)
                     if name == 'rm':
@@ -2422,6 +2783,12 @@ NO_MAC_SCOPE = ("Mac access is turned off for this Cloud loop. Do not retry. "
                 'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
 LIMITED_SCOPE = ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
                  'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+# Why the website's check on a sandbox failed (MacJobs.limited), as its agent reads it: no answer in time, a refused sign-in,
+# no such sandbox, or anything else. Never the API keys, never only "try again" (#5682). As jobs.rs's.
+CHECK_SLOW = "Cloudroom did not confirm access in time. The command did not run. Try again once. If it still fails, ask the user to check the computer's internet connection, VPN or proxy."
+CHECK_SIGNED_OUT = "Cloudroom could not verify the sign-in on this computer. The command did not run. Ask the user to sign in again before retrying."
+CHECK_UNKNOWN = "Cloudroom has no sandbox for this thread on the signed-in account. The command did not run. Ask the user to check which account is signed in on this computer."
+CHECK_FAILED = "Cloudroom could not confirm access for this sandbox. The command did not run. If this keeps happening, ask the user to restart Cloudroom on their computer."
 # How many seconds after asking the website's answer on a sandbox stands (MacJobs.limited): a teammate typing in the
 # thread takes its Mac access away mid-wake, and the website waits as long before it delivers their first message
 # (`MAC_KEEP_MS` in web/lib/thread-metadata.ts). Change them together.
@@ -2441,6 +2808,8 @@ def sandbox_scope(answer):
     """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). A named Cloud environment
     (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
     decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets is None` (ADR 0342)."""
+    if answer.get('found') is False:
+        raise ValueError(CHECK_UNKNOWN)
     secrets, environment = answer['secrets'], answer['environment']
     has_allow_mac = 'allow_mac' in answer
     allow_mac = answer.get('allow_mac')
@@ -2471,8 +2840,11 @@ class MacJobs:
         # thread), until the helper restarts or the access level changes.
         self.asking, self.trusted, self.level = threading.Lock(), set(), None
         # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked again after SCOPE_KEEP s (NO_MAC_CACHE s for
-        # a loop's denial, limited), one question at a time. The helper restarts with every app launch, so this stays small.
-        self.lists, self.checking = {}, threading.Lock()
+        # a loop's denial, limited), one question at a time per sandbox (`checking`): a slow check never holds up another
+        # sandbox's (#5682). The helper restarts with every app launch, so this stays small. `unconfirmed`: why each sandbox's
+        # last check failed, until one passes, so its pongs tell `mac status` (#5682). It and `checking` drop a sandbox once
+        # it leaves the awake list (serve).
+        self.lists, self.checking, self.unconfirmed = {}, {}, {}
         # Read-only commands carry this helper's mark, this run's (`boot`), and their own (read_only). `sandboxes` maps
         # each mark to end to the core whose stream keeps it (None: none), the name its processes must allow (marked), and
         # its running shell; end_unwanted ends each until nothing carries it, starting with what earlier runs left.
@@ -2497,7 +2869,15 @@ class MacJobs:
         return config if mac_level(config) != 'off' and not config.get('revoked') else None
 
     def approve(self, core, job):
-        with self.asking:
+        # The five minutes include time behind other sandboxes' popups (#360).
+        started = time.monotonic()
+        if not self.asking.acquire(timeout=300):
+            return False
+        try:
+            seconds = 300 - int(time.monotonic() - started)
+            with self.lock:
+                if seconds <= 0 or job['id'] in self.cancelled:
+                    return False
             if core.key in self.trusted:
                 return True
             # Show what will run, including a script sent as input. Hidden parts still run: warn above them, where
@@ -2511,7 +2891,7 @@ class MacJobs:
                 note = ('It replaces a file with the same name there, and merges into a folder with the same name.' if inside else
                         'It gets this new name.')
                 text = f"A cloud agent wants to copy a file or folder to your {device_word}.\n\nCopy to: {lands}{'…' if cut else ''}\n\nOnly this one item is copied. {note}"
-                return self.ask(core, job, text)
+                return self.ask(core, job, text, seconds)
             command, hidden = visible(job['command'].rstrip(), 600, 10)
             warnings = f"Warning: {hidden:,} more characters of this command are not shown, and will also run.\n\n" if hidden else ''
             # The folder is the real path the command runs in (refusal resolves it), so `.`, `..` and links can't hide it.
@@ -2536,19 +2916,21 @@ class MacJobs:
                 except ValueError:  # Not text, such as an archive.
                     warnings += (f"Warning: the command also reads {len(job['stdin']) // 2:,} bytes of input that cannot be shown, such as an archive. "
                                  'What it changes can depend on that input.\n\n')
-            return self.ask(core, job, f"A cloud agent wants to change your {device_word}.\n\n{warnings}{text}")
+            return self.ask(core, job, f"A cloud agent wants to change your {device_word}.\n\n{warnings}{text}", seconds)
+        finally:
+            self.asking.release()
 
-    def ask(self, core, job, text):
+    def ask(self, core, job, text, seconds):
         """Shows the Ask first popup; call it holding `asking`. Allow and "Allow for this sandbox" approve."""
         if WINDOWS:
             ps = str(Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
-            process = subprocess.Popen([ps, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', WINDOWS_ASK],
+            process = subprocess.Popen([ps, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', WINDOWS_ASK % (seconds * 1000)],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
             with self.lock:
                 self.running[job['id']] = process
             answer = process.communicate(input=text.encode('utf-8'))[0].decode('utf-8', 'replace').strip()
         else:
-            process = subprocess.Popen(['/usr/bin/osascript', '-e', ASK, text], stdout=subprocess.PIPE,
+            process = subprocess.Popen(['/usr/bin/osascript', '-e', ASK, text, str(seconds)], stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True, start_new_session=True)
             with self.lock:
                 self.running[job['id']] = process
@@ -2584,20 +2966,30 @@ class MacJobs:
             if woke_mtime() != woke or not standing(asked, NO_MAC_CACHE if value in (NO_MAC_SCOPE, LIMITED_SCOPE) else SCOPE_KEEP):
                 return None
             return value
+        def sign_in():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                saved = private_json(core.config['connectionFile'])
+                if saved['account']['id'] == core.connection['account']['id']:
+                    return saved
+            return {}
+        refreshed = False
         for attempt in range(3):
             limited = cached()  # A known answer needs no lock, so one sandbox's check never holds up another's.
             if limited is None:
-                with self.checking:
-                    limited = cached()
+                with self.checking.setdefault(core.key, threading.Lock()):
+                    limited, began, answer = cached(), time.monotonic(), None
                     try:
                         if limited is None:
                             woke, asked = woke_mtime(), (time.monotonic(), time.time())
-                            account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
+                            connection = sign_in()
+                            account, token = (connection.get('account') or {}).get('id'), connection.get('sandboxToken')
+                            if not token:
+                                raise ValueError(CHECK_SIGNED_OUT)
                             uuid.UUID(account)
-                            if not token or not core.thread:
-                                raise ValueError('No thread or sign-in to check')
+                            if not core.thread:
+                                raise ValueError('No thread to check')
                             credential = base64.b64encode((account + ':' + token).encode()).decode()
-                            answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
+                            answer = control(website(core.config, connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
                                              'POST', {'Authorization': 'Basic ' + credential})
                             value = sandbox_scope(answer)
                             self.lists[core.key] = (value, asked, woke)
@@ -2606,11 +2998,28 @@ class MacJobs:
                             limited = value or cached()
                             if limited is None:
                                 raise TimeoutError('Sandbox scope answer too old')
+                            self.unconfirmed.pop(core.key, None)
                     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-                        # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
-                        # decides at once.
-                        if attempt == 2 or not (isinstance(error, OSError) or isinstance(error, ControlError) and (error.code in (408, 429) or error.code >= 500)):
-                            return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
+                        # A changed proxy fails each try that gets no answer, so the next one rereads it, as Rust's gets a new
+                        # connection (#5682).
+                        if isinstance(error, OSError) and answer is None and NET['at'] < began:
+                            with contextlib.suppress(OSError, ValueError):
+                                network()
+                        code = error.code if isinstance(error, ControlError) else None
+                        # Retry a refused sign-in once if the app renewed this account's token during the check.
+                        if code in (401, 403) and not refreshed and attempt < 2:
+                            new = sign_in().get('sandboxToken')
+                            if new and new != token:
+                                refreshed = True
+                                continue
+                        why = (CHECK_SLOW if isinstance(error, OSError) or code in (408, 429) or (code or 0) >= 500 else
+                               CHECK_SIGNED_OUT if code in (401, 403) or str(error) == CHECK_SIGNED_OUT else
+                               CHECK_UNKNOWN if str(error) == CHECK_UNKNOWN else CHECK_FAILED)
+                        # A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes
+                        # that came too late. Any other answer decides at once.
+                        if attempt == 2 or why != CHECK_SLOW:
+                            self.unconfirmed[core.key] = why
+                            return why
             if limited is not None:
                 break
             time.sleep(1)
@@ -2686,6 +3095,10 @@ class MacJobs:
                     threading.Thread(target=sweep_windows_copies, daemon=True).start()
                 listed = {core.key: core for core in cores(config)} if config else {}
                 self.wanted = set(listed)
+                for state in (self.checking, self.unconfirmed):
+                    for key in list(state):  # A copy: checks may add to it meanwhile.
+                        if key not in self.wanted:
+                            state.pop(key, None)
                 for key, core in listed.items():
                     if key not in streams or not streams[key].is_alive():
                         streams[key] = threading.Thread(target=self.follow, args=(core, config['device'], config.get('computer')), daemon=True)
@@ -2833,10 +3246,12 @@ class MacJobs:
         """Answers Core's liveness probe without running anything on this Mac."""
         if not job_id:
             return
-        url = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id)
+        url, body = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id), {'device': device, 'state': 'pong'}
+        if why := self.unconfirmed.get(core.key):  # Why this sandbox's last command failed its check, for `mac status` (#5682).
+            body['stderr'] = why.encode().hex()  # Older Cores ignore it.
         def send():
             with contextlib.suppress(OSError, ValueError):
-                core.fetch(url, {'device': device, 'state': 'pong'}, None, core.headers, 5)
+                core.fetch(url, body, None, core.headers, 5)
         threading.Thread(target=send, daemon=True).start()
 
     def take(self, core, device, job):
@@ -3518,7 +3933,7 @@ def windows(folder, stop):
             (folder / 'ports.json').open('rb').close()
         (folder / 'start.token').write_text(start)
         if windows_task(folder, False):
-            deadline = time.monotonic() + 8
+            deadline = time.monotonic() + 25  # A busy PC needs over 8 s to start Python.
             while time.monotonic() < deadline:
                 with contextlib.suppress(OSError):
                     if (folder / 'started').read_text() == start:
@@ -3540,7 +3955,7 @@ def windows(folder, stop):
             except OSError:
                 if not extra:
                     raise
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 25
         while True:
             with contextlib.suppress(OSError):
                 if (folder / 'started').read_text() == start:

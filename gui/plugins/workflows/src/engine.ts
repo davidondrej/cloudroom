@@ -471,15 +471,23 @@ export class WorkflowEngine {
   }
 
   onThreadFailed(threadId: string, error: string): void {
+    if (this.#failWorker(threadId, error)) {
+      // Stop also cancels provider retries that could restart the worker after its call ended.
+      void this.#api.sdk.threads.stop({ threadId }).catch(() => {});
+    }
+  }
+
+  #failWorker(threadId: string, error: string): boolean {
     const worker = this.#workersByThread.get(threadId);
-    if (!worker) return;
+    if (!worker) return false;
     this.#workersByThread.delete(threadId);
     this.#store.settleCall(worker.callId, "failed", null, error);
     worker.reject(new Error(error));
+    return true;
   }
 
   onThreadDeleted(threadId: string): void {
-    this.onThreadFailed(threadId, "Worker thread was deleted");
+    this.#failWorker(threadId, "Worker thread was deleted");
   }
 
   async #stopV175Workers(signal: AbortSignal): Promise<void> {
