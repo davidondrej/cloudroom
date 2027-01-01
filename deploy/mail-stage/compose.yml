@@ -1,7 +1,7 @@
 # Private staging only. No dependency on the first-party web project or proxy.
 services:
   mail-stage:
-    image: ${BAPX_MAIL_IMAGE:?exact locally reviewed image required}
+    image: ${BAPX_MAIL_IMAGE_ID:?immutable local sha256 image ID required}
     pull_policy: never
     hostname: ${BAPX_MAIL_HOSTNAME:?private manifest hostname required}
     extra_hosts:
@@ -38,7 +38,7 @@ services:
         bind:
           create_host_path: false
     restart: "no"
-    stop_grace_period: 30s
+    stop_grace_period: 40s
     logging:
       driver: json-file
       options:

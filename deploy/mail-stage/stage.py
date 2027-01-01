@@ -45,7 +45,11 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 def run(*args, check=True):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=25)
+    # Fixed native executable/operation set; hostname is validated .test and
+    # mounted file paths are constructed internally. No shell interpretation.
+    require(args[:2] in (("openssl","verify"),("openssl","x509"),("openssl","pkey"),
+                         (EXIM,"-bV"),("doveconf","-c")),"unsupported native command")
+    result = subprocess.run(args, shell=False, capture_output=True, text=True, timeout=25)
     if check and result.returncode:
         raise RuntimeError(f"{Path(args[0]).name} failed ({result.returncode})")
     return result
@@ -186,7 +190,9 @@ def prepare_state(raw,topology,capacity,total):
     fresh=all(not any(x.iterdir()) for x in (MAIL,QUEUE))
     if not fresh:
         for p in marks:
-            s=p.lstat()
+            try: s=p.lstat()
+            except FileNotFoundError:
+                raise RuntimeError("incomplete stage state; preserve both volumes for operator recovery") from None
             require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1
                     and stat.S_IMODE(s.st_mode)==0o600 and p.read_text()==marker,
                     "unmatched stage identity/topology; refuse automatic migration")
@@ -195,7 +201,7 @@ def prepare_state(raw,topology,capacity,total):
         os.chown(QUEUE,0,grp.getgrnam("mail").gr_gid); QUEUE.chmod(0o751)
     directory(MAIL,0o751,group="mail",create=False)
     directory(QUEUE,0o751,group="mail",create=False)
-    directory(MAIL/"tenants",0o751,group="mail",create=fresh)
+    directory(MAIL/"tenants",0o711,create=fresh)
     directory(MAIL/"dovecot-state",0o755,create=fresh)
     directory(QUEUE/"spool",0o750,"Debian-exim","Debian-exim",create=fresh)
     directory(QUEUE/"logs",0o750,"Debian-exim","Debian-exim",create=fresh)
@@ -203,7 +209,9 @@ def prepare_state(raw,topology,capacity,total):
         usr=owner(d["slot"])
         tenant=MAIL/"tenants"/usr
         for p in (tenant, tenant/"mail", tenant/"mail"/domain):
-            directory(p,0o750,group="mail",create=fresh)
+            # Root-owned, traverse-only ancestors do not reveal mailbox names
+            # to any tenant and cannot be chmodded or renamed by a mailbox UID.
+            directory(p,0o711,create=fresh)
         for local in d["mailboxes"]:
             home=tenant/"mail"/domain/local
             directory(home,0o700,usr,"mail",create=fresh)
@@ -303,6 +311,9 @@ check_mail:
 check_rcpt:
   deny domains = !+local_domains
        message = Private stage forbids relay
+  deny authenticated = *
+       condition = ${if eqi{$domain}{${domain:$authenticated_id}}{no}{yes}}
+       message = Private stage tenant recipient mismatch
   require verify = recipient
   accept
 check_data:
@@ -396,6 +407,22 @@ def acquire_state_locks():
         raise RuntimeError("state filesystem already owned by running stage")
     return locks
 
+def terminate_group(child,timeout=3):
+    """Stop only a dedicated child process group, including native descendants."""
+    if child is None: return
+    try: os.killpg(child.pid,signal.SIGTERM)
+    except ProcessLookupError: pass
+    try: child.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(child.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        try: child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("native process did not stop; operator recovery required") from None
+    # A daemon leader can exit before its forked children.
+    try: os.killpg(child.pid,signal.SIGKILL)
+    except ProcessLookupError: pass
+
 def serve():
     capacity=guard()
     locks=acquire_state_locks()  # held by PID1 until death; never inherited by children
@@ -406,8 +433,7 @@ def serve():
     prepare_state(raw,topology,capacity,total)
     configure(raw)
     directory(Path("/run/dovecot"),0o755)
-    children=[]
-    queue_job=None
+    dovecot=smtp=queue_job=None
     next_queue=time.monotonic()
     queue_started=0.0
     stopping=False
@@ -416,12 +442,13 @@ def serve():
         stopping=True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    graceful=False
     try:
-        children.append(subprocess.Popen(["dovecot","-F","-c",DOVECONF]))
-        children.append(subprocess.Popen([EXIM,"-bdf"]))
+        dovecot=subprocess.Popen(["dovecot","-F","-c",DOVECONF],start_new_session=True)
+        smtp=subprocess.Popen([EXIM,"-bdf"],start_new_session=True)
         print("private mail stage started",flush=True)
         while not stopping:
-            require(all(c.poll() is None for c in children),"native daemon exited")
+            require(dovecot.poll() is None and smtp.poll() is None,"native daemon exited")
             now=time.monotonic()
             if queue_job is not None:
                 if queue_job.poll() is not None:
@@ -429,22 +456,36 @@ def serve():
                     queue_job=None
                     next_queue=now+3
                 else:
-                    require(now-queue_started<=25,"native queue runner timed out")
-            if queue_job is None and now>=next_queue:
+                    require(now-queue_started<=25,"native queue runner timed out; operator recovery required")
+            if queue_job is None and now>=next_queue and not stopping:
                 # Single native queue run, already effective root, so native
                 # local_delivery can drop to the owner without setuid regain.
                 # Never force retries or launch a second concurrent runner.
-                queue_job=subprocess.Popen([EXIM,"-q"])
+                queue_job=subprocess.Popen([EXIM,"-q"],start_new_session=True)
                 queue_started=now
             time.sleep(.5)
+        graceful=True
     finally:
-        if queue_job is not None: children.append(queue_job)
-        for c in children:
-            if c.poll() is None: c.terminate()
-        for c in children:
-            try: c.wait(timeout=8)
-            except subprocess.TimeoutExpired: c.kill(); c.wait()
+        # Stop accepting SMTP and its active protocol sessions before draining
+        # the already-started native queue. No new scheduled run on shutdown.
+        terminate_group(smtp)
+        drain_error=None
+        if queue_job is not None:
+            if graceful:
+                remaining=max(0,25-(time.monotonic()-queue_started))
+                print("private stage intake stopped; draining active native queue",flush=True)
+                try:
+                    if queue_job.wait(timeout=remaining)!=0:
+                        drain_error="native queue drain failed; operator recovery required"
+                    else:
+                        print("private stage active native queue drained",flush=True)
+                        queue_job=None
+                except subprocess.TimeoutExpired:
+                    drain_error="native queue drain timed out; operator recovery required"
+            terminate_group(queue_job)
+        terminate_group(dovecot)
         for fd in locks: os.close(fd)
+        if drain_error: raise RuntimeError(drain_error)
 
 if __name__=="__main__":
     try:

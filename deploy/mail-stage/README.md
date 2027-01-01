@@ -31,8 +31,10 @@ not a tenant shell or network API; no privileged container or host maintenance
 identity is granted. See the [native queue-only option](https://www.exim.org/exim-html-current/doc/html/spec_html/ch-main_configuration.html)
 and [one-shot queue command](https://www.exim.org/exim-html-current/doc/html/spec_html/ch-the_exim_command_line.html).
 The package is intentionally a local-only **stage** (private .test identities,
-SMTP 2525 STARTTLS and IMAPS 2993 on the container's loopback). It cannot send
-outside the stage or receive public mail. No ingress, no Docker socket, no
+SMTP 2525 STARTTLS and IMAPS 2993 on the container's loopback). It cannot send outside the stage or receive public mail. A submitted authenticated
+message is restricted to the sender's configured .test tenant domain (same-domain
+recipient only); unauthenticated synthetic inbound is separate. This is not a
+policy for eventual public Internet mail. No ingress, no Docker socket, no
 Traefik network, no remote router, no public certificates or DNS changes.
 It is not a live webmail server.
 
@@ -41,7 +43,9 @@ distro package versions. APT verifies the distro signatures. Build dependencies
 are still resolved by APT; the package versions alone do not imply
 bit-for-bit identical builds. Save the actual built image ID, exact source SHA,
 package listing and image archive SHA256 in the operator's private receipt.
-Do not use a mutable tag alone as release identity. Do not publish an image or
+Start by the full immutable local image ID, never a mutable tag. The launcher
+rejects a tag and verifies the local image ID before passing it unchanged to
+Compose; no image pull or tag lookup occurs against persistent state. Do not publish an image or
 accept an upstream/package update without re-running the private verification.
 Preserve all component notices and obtain corresponding source under the
 applicable licenses if distributing any derivative image.
@@ -76,7 +80,9 @@ directory with root-owned regular files. Required:
   mailboxes (localpart keys mapping to hash and quotaMiB). At most 32
   mailboxes total, each 1–64 MiB, aggregate <=256 MiB and <=75% of the
   private mail filesystem. Slots are fixed local Unix isolation identities,
-  not real customer accounts or paid entitlements. Use unrelated disposable
+  not real customer accounts or paid entitlements. Root-owned traverse-only
+  namespace ancestors deny mailbox-name enumeration; each mailbox data directory
+  remains private to its tenant uid. Use unrelated disposable
   addresses and independently generated strong credentials. Generate each
   hash using the pinned image's native doveadm pw -s BLF-CRYPT -r 12
   interactive prompt, with no plaintext credential written to argv, logs,
@@ -100,15 +106,15 @@ directory with root-owned regular files. Required:
   resizing, deletion or foreign-volume adoption.
 
 The distinct Compose project is not part of the Agency web project.
-Set BAPX_MAIL_IMAGE to the local reviewed image tag only after confirming
-its exact image ID; BAPX_MAIL_HOSTNAME to the manifest hostname, and
+Set BAPX_MAIL_IMAGE_ID to the exact reviewed full local sha256 image ID,
+BAPX_MAIL_HOSTNAME to the manifest hostname, and
 BAPX_MAIL_CONFIG, BAPX_MAIL_DATA, BAPX_MAIL_QUEUE to the approved absolute
 paths. Inspect resolved compose config and refuse any network or published
 port. Then start only this project:
 
 ~~~sh
 docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml config
-docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml up -d --no-build
+bash deploy/mail-stage/start-stage.sh
 docker compose -p bapx-mail-stage -f deploy/mail-stage/compose.yml ps
 ~~~
 
@@ -118,8 +124,17 @@ Hestia source, private hostname, and loopback-only network. Compose caps
 container logs; native queue/log files live inside the separately bounded
 filesystem. Monitor queue usage and filesystem bytes/inodes, leave reserve,
 and stop sending synthetic test traffic before exhaustion. There is no
-claim of capacity for customer use or production mail. The stage will only
-be accessed through approved local container execution, not public ingress.
+claim of capacity for customer use or production mail. The stage will only be accessed through approved local container execution,
+not public ingress. The operator remains the trusted in-container supervisor.
+A queue run has a 25-second maximum. On SIGTERM the supervisor closes SMTP
+intake first and drains the already-active native queue run within its original
+remaining deadline before stopping Dovecot and releasing state ownership; no
+new run is started during shutdown. If the runner or drain times out, the
+container exits nonzero, keeps both persistent volumes, and does not restart
+blindly. Inspect the native queue and logs with approved private operator access,
+check filesystem/resource headroom, then explicitly restart the same reviewed
+image and state only after the cause is understood. This is a small private
+stage, not a public background SLA.
 
 ## Acceptance and rollback
 
@@ -129,8 +144,15 @@ QA at revision 790a0af. The QA harness is not built into the runtime image.
 Run bash deploy/mail-stage/test-stage.sh <stable-checkout> <qa-checkout>
 only in the GitHub-hosted disposable workflow, never on the VPS. It builds
 from exact source, exercises refusals and local native SMTP/IMAP, then
-replaces the container keeping separate state mounts. A failed acceptance
-leaves readiness pending, not released.
+replaces the container keeping separate state mounts. A failed acceptance leaves readiness pending, not released. The CI-only held
+queue wrapper deterministically holds the native queue child before exec;
+SMTP can accept a real synthetic queued message, then the test signals graceful
+stop, confirms intake closed while the queue is held, resumes the native
+command, and verifies the message after replacement. A separate timed hold
+establishes fail-closed timeout and explicit recovery. Native SMTP retry
+semantics can produce a duplicate after abrupt interruption between Maildir
+write and queue acknowledgement; graceful acceptance is not arbitrary-crash
+exactly-once delivery.
 
 For a separately approved existing-VPS stage, generate fresh synthetic
 config and run the same local protocol scenarios with owner-controlled
@@ -146,8 +168,14 @@ fails, stop just the stage project and preserve both state mounts. Do not
 remove volumes or restart existing services. Rollback to the previously
 verified image using the original protected config and same supported state
 contract only after read-only compatibility review; never overwrite newer
-mail with an older backup. In a partial setup or incompatible layout, stop,
-preserve both state roots, and use a separately approved restore rehearsal.
+mail with an older backup. In a partial first initialization or incompatible layout, stop and preserve
+both state roots and config. Absence of one marker is not cross-filesystem
+atomicity and does not establish that the stage is empty. The supervisor must
+not adopt, repair or delete partial state. Only after an operator independently
+verifies it was a never-started synthetic setup with no queued/mail records,
+may the operator explicitly discard those disposable roots and create new
+empty paired resources; otherwise retain them and use a separately approved
+restore rehearsal.
 An actual successful backup/restore and VPS stage remain required.
 
 Public mail routing, PTR/MX/SPF/DKIM/DMARC, public trusted TLS, anti-spam,

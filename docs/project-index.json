@@ -140,6 +140,15 @@
     "image": "deploy/web.Dockerfile"
   },
   "workspace_config": "gui/pnpm-workspace.yaml",
+  "private_mail_stage": {
+    "compose": "deploy/mail-stage/compose.yml",
+    "entrypoint": "deploy/mail-stage/stage.py",
+    "image": "deploy/mail-stage/Dockerfile",
+    "launcher": "deploy/mail-stage/start-stage.sh",
+    "acceptance": "deploy/mail-stage/test-stage.sh",
+    "workflow": ".github/workflows/dynamic-pilot.yml",
+    "runbook": "deploy/mail-stage/README.md"
+  },
   "sources": {
     "workflows": [
       ".github/workflows/android-emulator-qa.yml",

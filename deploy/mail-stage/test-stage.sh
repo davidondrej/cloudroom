@@ -5,16 +5,18 @@ test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_ENVIRONMENT:-}" = github-hos
 test "${GITHUB_EVENT_NAME:-}" = pull_request || test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
 root="$(mktemp -d)"
 image="bapx-mail-stage-qa:${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
-export BAPX_MAIL_IMAGE="$image" BAPX_MAIL_HOSTNAME="mail.bapx.test"
+export BAPX_MAIL_HOSTNAME="mail.bapx.test"
+export BAPX_MAIL_COMPOSE_PROJECT="bapx-mail-stage-qa-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
 export BAPX_MAIL_CONFIG="$root/config" BAPX_MAIL_DATA="$root/mail" BAPX_MAIL_QUEUE="$root/queue"
-compose=(docker compose -p "bapx-mail-stage-qa-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}" -f deploy/mail-stage/compose.yml)
+compose=(docker compose -p "$BAPX_MAIL_COMPOSE_PROJECT" -f deploy/mail-stage/compose.yml)
+export BAPX_MAIL_IMAGE_ID="sha256:$(printf '0%.0s' {1..64})" # cleanup defaults before build
 cleanup() {
     "${compose[@]}" down --remove-orphans || true
-    for mount in "$root/mail" "$root/queue"; do
+    for mount in "$root/mail" "$root/queue" "$root/partial-mail" "$root/partial-queue"; do
       if mountpoint -q "$mount"; then sudo umount "$mount" || return 1; fi
     done
     sudo rm -rf -- "$root"
-    docker image rm "$image" >/dev/null 2>&1 || true
+    docker image rm "$image" "$image-wrong" "$BAPX_MAIL_IMAGE_ID" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 hestia="${1:?exact stable checkout required}"
@@ -22,10 +24,11 @@ qa="${2:?exact existing QA checkout required}"
 test "$(git -C "$hestia" rev-parse HEAD)" = d84cc0afba6e5ee785009aa04569d8a017e86a4a
 test "$(git -C "$qa" rev-parse HEAD)" = 790a0af86aa4172312fd24756667863f3e477cda
 docker build --build-context "hestia=$hestia" --tag "$image" deploy/mail-stage
-docker image inspect "$image" --format 'STAGE image id={{.Id}} bytes={{.Size}}'
-docker run --rm --network none --entrypoint dpkg-query "$image" \
+export BAPX_MAIL_IMAGE_ID="$(docker image inspect "$image" --format '{{.Id}}')"
+docker image inspect "$BAPX_MAIL_IMAGE_ID" --format 'STAGE image id={{.Id}} bytes={{.Size}}'
+docker run --rm --network none --entrypoint dpkg-query "$BAPX_MAIL_IMAGE_ID" \
   -W -f='${Package} ${Version}\n' exim4-daemon-heavy dovecot-core dovecot-imapd
-docker run --rm --network none --entrypoint sh "$image" -ec \
+docker run --rm --network none --entrypoint sh "$BAPX_MAIL_IMAGE_ID" -ec \
   'for p in hestia nginx apache2 mariadb-server mysql-server bind9 vsftpd proftpd-basic dovecot-pop3d clamav-daemon; do if dpkg-query -W -f="\${db:Status-Status}" "$p" 2>/dev/null | grep -qx installed; then echo "Unexpected package: $p"; exit 1; fi; done'
 mkdir "$root/config" "$root/mail" "$root/queue"
 sudo chown root:root "$root/config"
@@ -34,7 +37,7 @@ sudo chmod 700 "$root/config"
 # disposed after this CI run. Never mount customer disks or use a host daemon.
 sudo mount -t tmpfs -o size=64m,mode=0751,nosuid,nodev tmpfs "$root/mail"
 sudo mount -t tmpfs -o size=32m,mode=0751,nosuid,nodev tmpfs "$root/queue"
-sudo -E python3 - "$root/config" "$image" <<'PY'
+sudo -E python3 - "$root/config" "$BAPX_MAIL_IMAGE_ID" <<'PY'
 import json,os,pathlib,secrets,subprocess,sys,uuid
 p=pathlib.Path(sys.argv[1]); image=sys.argv[2]
 os.umask(0o077)
@@ -59,7 +62,7 @@ for slot,domain,locals in [(1,"a.bapx.test",["support","noreply"]),(2,"b.bapx.te
 put("manifest.json",json.dumps({"instanceId":str(uuid.uuid4()),"hostname":host,"domains":domains}))
 put("fixture-passwords.json",json.dumps(passwords))
 PY
-if docker run --rm --network bridge "$image" >"$root/refusal" 2>&1; then
+if docker run --rm --network bridge "$BAPX_MAIL_IMAGE_ID" >"$root/refusal" 2>&1; then
     echo "Unexpected network acceptance"; exit 1
 fi
 echo 'CHECK: nonprivate network refusal'
@@ -95,6 +98,18 @@ cat "$root/refusal"
 grep -q 'state filesystem capacity is not bounded' "$root/refusal"
 test -z "$(sudo ls -A "$root/mail")" && test -z "$(sudo ls -A "$root/queue")"
 echo 'PASS: startup refused network, permissive manifest, extra swap and unbounded state'
+# Simulate interrupted first initialization without storing mail. The runtime
+# must not adopt, delete or mutate either root; only this CI harness removes
+# its own verified empty disposable marker after the refusal.
+sudo mkdir -m 700 "$root/mail/interrupted-setup"
+if "${compose[@]}" run --rm mail-stage >"$root/refusal" 2>&1; then
+    echo "Unexpected partial state adoption"; exit 1
+fi
+cat "$root/refusal"
+grep -q "incomplete stage state" "$root/refusal"
+test "$(sudo ls -A "$root/mail")" = interrupted-setup && test -z "$(sudo ls -A "$root/queue")"
+sudo rmdir "$root/mail/interrupted-setup"
+echo "PASS: partial installation retained without adoption or deletion"
 # Reuse the immutable upstream QA script for the native protocol assertions.
 # It is never copied into the stage image or placed in the source runtime.
 fixture() {
@@ -137,6 +152,17 @@ def phase1():
         require(run("runuser","-u",user,"--","test","-r",str(probe)).returncode==0,"tenant own file read failed")
         probes[user]=probe
     print("PASS: both tenant effective UID/GID and owned file read/write positive controls")
+    for user in OWNER.values():
+        for domain,slot in OWNER.items():
+            for directory in (ROOT/"tenants",ROOT/"tenants"/slot,ROOT/"tenants"/slot/"mail"/domain):
+                require(directory.is_dir(),"expected tenant parent missing")
+                require(run("runuser","-u",user,"--","ls","-A",str(directory),check=False).returncode==2,"mailbox parent enumeration not denied")
+    print("PASS: both tenant mailbox parent enumerations denied")
+    with smtp(SENDER) as client:
+        require(client.mail(SENDER)[0]==250,"same-tenant sender denied")
+        require(client.rcpt(OTHER)[0]>=500,"authenticated cross-tenant recipient accepted")
+        require(client.rcpt(SUPPORT)[0]==250,"same-tenant recipient denied")
+    print("PASS: native authenticated cross-tenant RCPT denied, same tenant accepted")
     for user,probe in probes.items():
         for sibling,other in probes.items():
             if sibling!=user:
@@ -156,12 +182,44 @@ def phase1():
 def qlogs(qid):
     path=Path("/var/spool/bapx-mail/logs/mainlog")
     return [x for x in path.read_text(errors="replace").splitlines() if qid in x.split()]
+
+def hold_enqueue():
+    wait_ready()
+    mid,qid=send(SENDER,SUPPORT,"graceful native queue drain fixture",SENDER)
+    require(queued(qid),"held message not in native queue")
+    with imap(SUPPORT) as box: require(not search(box,mid),"held message arrived too soon")
+    put(ROOT/"held-receipt.json",json.dumps({"mid":mid,"qid":qid}))
+    print("PASS: actual accepted message pending while native runner is held")
+def hold_received():
+    wait_ready()
+    receipt=json.loads((ROOT/"held-receipt.json").read_text())
+    with imap(SUPPORT) as box: delivered(box,receipt["mid"])
+    require(not queued(receipt["qid"]),"held message still queued")
+    logs=qlogs(receipt["qid"])
+    require(sum(" => " in x and SUPPORT in x and "T=local_delivery" in x for x in logs)==1,"held message delivered more than once")
+    (ROOT/"held-receipt.json").unlink()
+    print("PASS: actual held native queue delivered once after stop and replacement")
+
 PY
     printf '%s()\n' "$1"
 }
-"${compose[@]}" up -d --no-build
+# Deliberately move the mutable build tag to a different local image. The
+# reviewed startup must resolve the immutable ID, not the retagged alias.
+wrong_image="$image-wrong"
+wrong_container="$(docker create --network none --entrypoint /bin/true "$BAPX_MAIL_IMAGE_ID")"
+docker commit --change 'LABEL io.bapx.qa.unreviewed=true' "$wrong_container" "$wrong_image" >/dev/null
+docker rm "$wrong_container" >/dev/null
+docker tag "$wrong_image" "$image"
+test "$(docker image inspect "$image" --format '{{.Id}}')" != "$BAPX_MAIL_IMAGE_ID"
+if BAPX_MAIL_IMAGE_ID="$image" bash deploy/mail-stage/start-stage.sh >"$root/refusal" 2>&1; then
+    echo "Mutable stage image tag accepted"; exit 1
+fi
+grep -q 'requires an immutable local image ID' "$root/refusal"
+bash deploy/mail-stage/start-stage.sh
 id_before="$("${compose[@]}" ps -aq mail-stage)"
 if ! test -n "$id_before"; then "${compose[@]}" logs --tail=80 mail-stage; exit 1; fi
+test "$(docker inspect "$id_before" --format '{{.Image}}')" = "$BAPX_MAIL_IMAGE_ID"
+echo "PASS: retagged alias cannot replace reviewed immutable stage image"
 docker inspect "$id_before" --format 'STAGE network={{.HostConfig.NetworkMode}} root_read_only={{.HostConfig.ReadonlyRootfs}} memory={{.HostConfig.Memory}} memory_plus_swap={{.HostConfig.MemorySwap}} pids={{.HostConfig.PidsLimit}} cpu={{.HostConfig.NanoCpus}} port_bindings={{json .HostConfig.PortBindings}}'
 test "$("${compose[@]}" exec -T mail-stage cat /sys/fs/cgroup/memory.swap.max)" = 0
 echo "PASS: actual cgroup memory.swap.max=0"
@@ -179,7 +237,7 @@ grep -q 'state filesystem already owned by running stage' "$root/refusal"
 echo 'PASS: simultaneous state owner denied'
 "${compose[@]}" stop mail-stage
 "${compose[@]}" rm -f mail-stage
-"${compose[@]}" up -d --no-build
+bash deploy/mail-stage/start-stage.sh
 id_after="$("${compose[@]}" ps -aq mail-stage)"
 if ! test -n "$id_after" || test "$id_before" = "$id_after"; then "${compose[@]}" logs --tail=80 mail-stage; exit 1; fi
 if ! fixture phase2 | "${compose[@]}" exec -T mail-stage python3 -; then
@@ -189,6 +247,75 @@ fi
 docker stats --no-stream --format 'STAGE memory={{.MemUsage}} processes={{.PIDs}}' "$id_after"
 "${compose[@]}" stop mail-stage
 "${compose[@]}" rm -f mail-stage
+# CI-only deterministic queue-start hold. The actual production supervisor
+# is unmodified; only this disposable test entrypoint wraps its exact native
+# queue child before exec. It then resumes the real Exim queue command.
+cat >"$root/held.yml" <<'YAML'
+services:
+  mail-stage:
+    entrypoint:
+      - python3
+      - -B
+      - -c
+      - |
+        import sys, pathlib, subprocess
+        sys.path.insert(0,"/opt/bapx-mail")
+        import stage
+        original=subprocess.Popen
+        def held(args,*a,**kw):
+            if args==[stage.EXIM,"-q"]:
+                child=original(["/bin/sh","-c","kill -STOP $; exec /usr/sbin/exim4 -q"],*a,**kw)
+                pathlib.Path("/run/bapx-mail/qa-held").write_text(str(child.pid))
+                return child
+            return original(args,*a,**kw)
+        subprocess.Popen=held
+        try:
+            stage.serve()
+        except RuntimeError as error:
+            print("Private stage refused:",str(error),flush=True)
+            raise SystemExit(1)
+YAML
+held_compose=("${compose[@]}" -f "$root/held.yml")
+"${held_compose[@]}" up -d --no-build
+held_id="$("${held_compose[@]}" ps -aq mail-stage)"
+# The wrapper PID is in the isolated container namespace, not a host PID.
+for i in $(seq 1 40); do
+    if "${held_compose[@]}" exec -T mail-stage python3 -c 'from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); assert p.exists(); assert "\tT " in Path("/proc/"+p.read_text()+"/status").read_text()' >/dev/null 2>&1; then break; fi
+    sleep .2
+done
+fixture hold_enqueue | "${held_compose[@]}" exec -T mail-stage python3 -
+docker kill --signal TERM "$held_id" >/dev/null
+# Intake closed, held native child still alive; release before the bounded
+# drain deadline. This proves graceful stop, not arbitrary crash atomicity.
+"${held_compose[@]}" exec -T mail-stage python3 -c 'import socket,time; from pathlib import Path; p=Path("/run/bapx-mail/qa-held"); pid=p.read_text(); end=time.monotonic()+5
+while time.monotonic()<end:
+    with socket.socket() as s:
+        if s.connect_ex(("127.0.0.1",2525))!=0: break
+    time.sleep(.1)
+else: raise RuntimeError("SMTP intake still open")
+assert "\tT " in Path("/proc/"+pid+"/status").read_text()'
+"${held_compose[@]}" exec -T mail-stage sh -c 'kill -CONT "$(cat /run/bapx-mail/qa-held)"'
+test "$(docker wait "$held_id")" = 0
+docker logs "$held_id" 2>&1 | grep 'active native queue drained'
+"${held_compose[@]}" rm -f mail-stage
+bash deploy/mail-stage/start-stage.sh
+fixture hold_received | "${compose[@]}" exec -T mail-stage python3 -
+"${compose[@]}" stop mail-stage
+"${compose[@]}" rm -f mail-stage
+# A genuinely held queue exceeds its deadline: private stage stops nonzero,
+# no restart loop, accepted native queue survives and operator restart drains it.
+"${held_compose[@]}" up -d --no-build
+held_id="$("${held_compose[@]}" ps -aq mail-stage)"
+fixture hold_enqueue | "${held_compose[@]}" exec -T mail-stage python3 -
+test "$(docker wait "$held_id")" = 1
+docker logs "$held_id" 2>&1 | grep 'native queue runner timed out; operator recovery required'
+test "$(docker inspect "$held_id" --format '{{.RestartCount}}')" = 0
+"${held_compose[@]}" rm -f mail-stage
+bash deploy/mail-stage/start-stage.sh
+fixture hold_received | "${compose[@]}" exec -T mail-stage python3 -
+"${compose[@]}" stop mail-stage
+"${compose[@]}" rm -f mail-stage
+echo 'PASS: bounded timeout failed closed without restart and pending native queue recovered on explicit replacement'
 sudo python3 - "$root/config/manifest.json" <<'PY'
 import json,pathlib,sys,uuid
 p=pathlib.Path(sys.argv[1]); data=json.loads(p.read_text())
